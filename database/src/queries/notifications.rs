@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::BoolExpressionMethods as _;
 use diesel::ExpressionMethods as _;
+use diesel::JoinOnDsl as _;
 use diesel::QueryDsl as _;
 use diesel::SelectableHelper as _;
 
@@ -409,6 +410,36 @@ pub async fn list_enabled_notification_channels_for_project(
     Ok(rows.into_iter().map(NotificationChannelMeta::from).collect())
 }
 
+pub async fn list_enabled_notification_channels_for_projects(
+    connection: &mut crate::WriteConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<NotificationChannelMeta>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(project_ids.iter().all(|project_id| **project_id > 0));
+    let projects_per_chunk = usize::from(u16::MAX / CHANNELS_PER_PROJECT_MAX);
+    let mut channels = Vec::new();
+    for chunk in project_ids.chunks(projects_per_chunk) {
+        let max_channels = u16::try_from(chunk.len() * usize::from(CHANNELS_PER_PROJECT_MAX))
+            .unwrap_or_else(|_| unreachable!("chunk * CHANNELS_PER_PROJECT_MAX fits u16"));
+        let rows: Vec<NotificationChannelMetaRow> =
+            crate::schema::project_notification_channels::table
+                .filter(crate::schema::project_notification_channels::project_id.eq_any(chunk))
+                .filter(crate::schema::project_notification_channels::enabled.eq(true))
+                .select(NotificationChannelMetaRow::as_select())
+                .order((
+                    crate::schema::project_notification_channels::project_id.asc(),
+                    crate::schema::project_notification_channels::id.asc(),
+                ))
+                .load_at_most(connection, max_channels)
+                .await?;
+        assert!(rows.len() <= usize::from(max_channels));
+        channels.extend(rows.into_iter().map(NotificationChannelMeta::from));
+    }
+    Ok(channels)
+}
+
 pub async fn get_stored_notification_channel(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -799,59 +830,200 @@ pub async fn load_run_notification_context(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunNotificationEval {
+pub struct RunNotificationMeta {
     pub run_id: crate::types::RunId,
     pub project_id: crate::types::ProjectId,
     pub ref_name: crate::types::GitRefName,
     pub trigger_event: crate::types::RunTriggerEvent,
     pub state: crate::types::RunState,
-    pub has_fuzz_crash: bool,
-    pub previous_concluded_state: Option<crate::types::RunState>,
 }
 
-pub async fn load_run_notification_eval(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct RunNotificationMetaRow {
+    id: crate::types::RunId,
+    project_id: crate::types::ProjectId,
+    ref_name: crate::types::GitRefName,
+    trigger_event: crate::types::RunTriggerEvent,
+    state: crate::types::RunState,
+}
+
+impl From<RunNotificationMetaRow> for RunNotificationMeta {
+    fn from(row: RunNotificationMetaRow) -> Self {
+        Self {
+            run_id: row.id,
+            project_id: row.project_id,
+            ref_name: row.ref_name,
+            trigger_event: row.trigger_event,
+            state: row.state,
+        }
+    }
+}
+
+pub async fn load_run_notification_meta(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
-) -> Result<Option<RunNotificationEval>, crate::Error> {
+) -> Result<Option<RunNotificationMeta>, crate::Error> {
     assert!(*run_id > 0);
-    let run: Option<RunContextRow> = crate::schema::runs::table
+    let run: Option<RunNotificationMetaRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
-        .select(RunContextRow::as_select())
+        .select(RunNotificationMetaRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    let Some(run) = run else {
-        return Ok(None);
-    };
-    let crashed_jobs: Vec<crate::types::JobId> = crate::schema::jobs::table
+    Ok(run.map(RunNotificationMeta::from))
+}
+
+pub async fn load_runs_notification_meta(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<RunNotificationMeta>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(run_ids.iter().all(|run_id| **run_id > 0));
+    let mut runs = Vec::with_capacity(run_ids.len());
+    for chunk in run_ids.chunks(usize::from(u16::MAX)) {
+        let limit =
+            u16::try_from(chunk.len()).unwrap_or_else(|_| unreachable!("chunk length fits u16"));
+        let rows: Vec<RunNotificationMetaRow> = crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq_any(chunk))
+            .select(RunNotificationMetaRow::as_select())
+            .load_at_most(connection, limit)
+            .await?;
+        assert!(rows.len() <= chunk.len());
+        runs.extend(rows.into_iter().map(RunNotificationMeta::from));
+    }
+    Ok(runs)
+}
+
+pub async fn run_has_crashed_job(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<bool, crate::Error> {
+    assert!(*run_id > 0);
+    let crashed: Vec<crate::types::JobId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(run_id))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
         .select(crate::schema::jobs::id)
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    let previous_concluded_state = if run.state == crate::types::RunState::Succeeded {
-        crate::schema::runs::table
-            .filter(crate::schema::runs::project_id.eq(run.project_id))
-            .filter(crate::schema::runs::ref_name.eq(&run.ref_name))
-            .filter(crate::schema::runs::id.lt(run.id))
+    Ok(!crashed.is_empty())
+}
+
+pub async fn load_crashed_job_run_ids(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<crate::types::RunId>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(run_ids.iter().all(|run_id| **run_id > 0));
+    let mut crashed = Vec::new();
+    for chunk in run_ids.chunks(usize::from(u16::MAX)) {
+        let limit =
+            u16::try_from(chunk.len()).unwrap_or_else(|_| unreachable!("chunk length fits u16"));
+        let rows: Vec<crate::types::RunId> = crate::schema::jobs::table
+            .filter(crate::schema::jobs::run_id.eq_any(chunk))
+            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
+            .distinct_on(crate::schema::jobs::run_id)
+            .order(crate::schema::jobs::run_id.asc())
+            .select(crate::schema::jobs::run_id)
+            .load_at_most(connection, limit)
+            .await?;
+        assert!(rows.len() <= chunk.len());
+        crashed.extend(rows);
+    }
+    Ok(crashed)
+}
+
+pub async fn load_previous_concluded_state(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::GitRefName,
+    run_id: crate::types::RunId,
+) -> Result<Option<crate::types::RunState>, crate::Error> {
+    assert!(*project_id > 0);
+    assert!(*run_id > 0);
+    Ok(crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::ref_name.eq(ref_name))
+        .filter(crate::schema::runs::id.lt(run_id))
+        .filter(
+            crate::schema::runs::state
+                .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
+        )
+        .select(crate::schema::runs::state)
+        .order(crate::schema::runs::id.desc())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .pop())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviousConcludedState {
+    pub run_id: crate::types::RunId,
+    pub previous_state: crate::types::RunState,
+}
+
+diesel::alias! {
+    const PREVIOUS_RUNS: Alias<PreviousRunsAlias> = crate::schema::runs as previous_runs;
+}
+
+#[derive(diesel::deserialize::Queryable)]
+struct PreviousConcludedRunRow {
+    run_id: crate::types::RunId,
+    previous_state: crate::types::RunState,
+}
+
+impl diesel::Selectable<diesel::pg::Pg> for PreviousConcludedRunRow {
+    type SelectExpression = (
+        crate::schema::runs::id,
+        diesel::query_source::AliasedField<PreviousRunsAlias, crate::schema::runs::state>,
+    );
+
+    fn construct_selection() -> Self::SelectExpression {
+        (crate::schema::runs::id, PREVIOUS_RUNS.field(crate::schema::runs::state))
+    }
+}
+
+pub async fn load_previous_concluded_states(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<PreviousConcludedState>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(run_ids.iter().all(|run_id| **run_id > 0));
+    let prev = PREVIOUS_RUNS;
+    let mut results = Vec::new();
+    for chunk in run_ids.chunks(usize::from(u16::MAX)) {
+        let limit =
+            u16::try_from(chunk.len()).unwrap_or_else(|_| unreachable!("chunk length fits u16"));
+        let rows: Vec<PreviousConcludedRunRow> = crate::schema::runs::table
+            .inner_join(
+                prev.on(prev
+                    .field(crate::schema::runs::project_id)
+                    .eq(crate::schema::runs::project_id)
+                    .and(
+                        prev.field(crate::schema::runs::ref_name).eq(crate::schema::runs::ref_name),
+                    )
+                    .and(prev.field(crate::schema::runs::id).lt(crate::schema::runs::id))),
+            )
+            .filter(crate::schema::runs::id.eq_any(chunk))
             .filter(
-                crate::schema::runs::state
+                prev.field(crate::schema::runs::state)
                     .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
             )
-            .select(crate::schema::runs::state)
-            .order(crate::schema::runs::id.desc())
-            .load_up_to(connection, std::num::NonZeroU16::MIN)
-            .await?
-            .pop()
-    } else {
-        None
-    };
-    Ok(Some(RunNotificationEval {
-        run_id: run.id,
-        project_id: run.project_id,
-        ref_name: run.ref_name,
-        trigger_event: run.trigger_event,
-        state: run.state,
-        has_fuzz_crash: !crashed_jobs.is_empty(),
-        previous_concluded_state,
-    }))
+            .distinct_on(crate::schema::runs::id)
+            .order((crate::schema::runs::id.asc(), prev.field(crate::schema::runs::id).desc()))
+            .select(PreviousConcludedRunRow::as_select())
+            .load_at_most(connection, limit)
+            .await?;
+        assert!(rows.len() <= chunk.len());
+        results.extend(rows.into_iter().map(|row| PreviousConcludedState {
+            run_id: row.run_id,
+            previous_state: row.previous_state,
+        }));
+    }
+    Ok(results)
 }

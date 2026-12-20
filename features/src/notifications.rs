@@ -855,42 +855,74 @@ pub fn event_for_channel(
 pub(crate) async fn enqueue_run_notifications(
     connection: &mut database::WriteConnection<'_>,
     run_id: database::types::RunId,
+    project_id: Option<database::types::ProjectId>,
 ) -> Result<(), database::Error> {
-    let Some(eval) =
-        database::queries::notifications::load_run_notification_eval(connection, run_id).await?
-    else {
-        return Ok(());
-    };
-    if !eval.has_fuzz_crash
-        && eval.state != database::types::RunState::Failed
-        && !(eval.state == database::types::RunState::Succeeded
-            && eval.previous_concluded_state == Some(database::types::RunState::Failed))
-    {
-        return Ok(());
-    }
-    let channels =
-        database::queries::notifications::list_enabled_notification_channels_for_project(
-            connection,
-            eval.project_id,
-        )
-        .await?;
-    if channels.is_empty() {
-        return Ok(());
-    }
-    let mut outgoing = Vec::with_capacity(channels.len());
-    for channel in &channels {
-        if !channel_matches_run(channel, &eval.ref_name, eval.trigger_event) {
-            continue;
+    let (run, channels) = if let Some(project_id) = project_id {
+        let channels =
+            database::queries::notifications::list_enabled_notification_channels_for_project(
+                connection, project_id,
+            )
+            .await?;
+        if channels.is_empty() {
+            return Ok(());
         }
-        let Some(event) = event_for_channel(
-            channel,
-            eval.state,
-            eval.has_fuzz_crash,
-            eval.previous_concluded_state,
-        ) else {
+        let Some(run) =
+            database::queries::notifications::load_run_notification_meta(connection, run_id)
+                .await?
+        else {
+            return Ok(());
+        };
+        assert_eq!(run.project_id, project_id);
+        (run, channels)
+    } else {
+        let Some(run) =
+            database::queries::notifications::load_run_notification_meta(connection, run_id)
+                .await?
+        else {
+            return Ok(());
+        };
+        let channels =
+            database::queries::notifications::list_enabled_notification_channels_for_project(
+                connection,
+                run.project_id,
+            )
+            .await?;
+        if channels.is_empty() {
+            return Ok(());
+        }
+        (run, channels)
+    };
+    let matching: Vec<&database::queries::notifications::NotificationChannelMeta> = channels
+        .iter()
+        .filter(|channel| channel_matches_run(channel, &run.ref_name, run.trigger_event))
+        .collect();
+    if matching.is_empty() {
+        return Ok(());
+    }
+    let needs_fuzz_crash = matching.iter().any(|channel| channel.notify_on_fuzz_crash);
+    let has_fuzz_crash = needs_fuzz_crash
+        && database::queries::notifications::run_has_crashed_job(connection, run.run_id).await?;
+    let needs_recovery = run.state == database::types::RunState::Succeeded
+        && matching.iter().any(|channel| channel.notify_on_recovery);
+    let previous_concluded_state = if needs_recovery {
+        database::queries::notifications::load_previous_concluded_state(
+            connection,
+            run.project_id,
+            &run.ref_name,
+            run.run_id,
+        )
+        .await?
+    } else {
+        None
+    };
+    let mut outgoing = Vec::with_capacity(matching.len());
+    for channel in matching {
+        let Some(event) =
+            event_for_channel(channel, run.state, has_fuzz_crash, previous_concluded_state)
+        else {
             continue;
         };
-        let message = DeliverNotification { channel_id: *channel.id, run_id: *eval.run_id, event };
+        let message = DeliverNotification { channel_id: *channel.id, run_id: *run.run_id, event };
         let encoded = crate::outbox::Outgoing::new(&message)
             .unwrap_or_else(|error| unreachable!("DeliverNotification encodes to JSON: {error}"));
         outgoing.push(encoded);
@@ -906,8 +938,120 @@ pub(crate) async fn enqueue_runs_notifications(
     connection: &mut database::WriteConnection<'_>,
     run_ids: &[database::types::RunId],
 ) -> Result<(), database::Error> {
-    for &run_id in run_ids {
-        enqueue_run_notifications(connection, run_id).await?;
+    if run_ids.is_empty() {
+        return Ok(());
+    }
+    let mut seen_run_ids = std::collections::HashSet::with_capacity(run_ids.len());
+    let unique_run_ids: Vec<database::types::RunId> =
+        run_ids.iter().copied().filter(|run_id| seen_run_ids.insert(*run_id)).collect();
+    let runs =
+        database::queries::notifications::load_runs_notification_meta(connection, &unique_run_ids)
+            .await?;
+    if runs.is_empty() {
+        return Ok(());
+    }
+    let mut seen_project_ids = std::collections::HashSet::new();
+    let mut project_ids = Vec::new();
+    let mut runs_by_id = std::collections::HashMap::with_capacity(runs.len());
+    for run in runs {
+        if seen_project_ids.insert(run.project_id) {
+            project_ids.push(run.project_id);
+        }
+        runs_by_id.insert(run.run_id, run);
+    }
+    let channels =
+        database::queries::notifications::list_enabled_notification_channels_for_projects(
+            connection,
+            &project_ids,
+        )
+        .await?;
+    if channels.is_empty() {
+        return Ok(());
+    }
+    let mut channels_by_project: std::collections::HashMap<
+        database::types::ProjectId,
+        Vec<database::queries::notifications::NotificationChannelMeta>,
+    > = std::collections::HashMap::with_capacity(project_ids.len());
+    for channel in channels {
+        channels_by_project.entry(channel.project_id).or_default().push(channel);
+    }
+    let mut matched_runs = Vec::new();
+    let mut crash_check_run_ids = Vec::new();
+    let mut recovery_check_run_ids = Vec::new();
+    for &run_id in &unique_run_ids {
+        let Some(run) = runs_by_id.get(&run_id) else {
+            continue;
+        };
+        let Some(project_channels) = channels_by_project.get(&run.project_id) else {
+            continue;
+        };
+        let matching: Vec<&database::queries::notifications::NotificationChannelMeta> =
+            project_channels
+                .iter()
+                .filter(|channel| channel_matches_run(channel, &run.ref_name, run.trigger_event))
+                .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        if matching.iter().any(|channel| channel.notify_on_fuzz_crash) {
+            crash_check_run_ids.push(run.run_id);
+        }
+        if run.state == database::types::RunState::Succeeded
+            && matching.iter().any(|channel| channel.notify_on_recovery)
+        {
+            recovery_check_run_ids.push(run.run_id);
+        }
+        matched_runs.push((run, matching));
+    }
+    if matched_runs.is_empty() {
+        return Ok(());
+    }
+    let crashed_run_ids: std::collections::HashSet<database::types::RunId> = if crash_check_run_ids
+        .is_empty()
+    {
+        std::collections::HashSet::new()
+    } else {
+        database::queries::notifications::load_crashed_job_run_ids(connection, &crash_check_run_ids)
+            .await?
+            .into_iter()
+            .collect()
+    };
+    let previous_states: std::collections::HashMap<
+        database::types::RunId,
+        database::types::RunState,
+    > = if recovery_check_run_ids.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        database::queries::notifications::load_previous_concluded_states(
+            connection,
+            &recovery_check_run_ids,
+        )
+        .await?
+        .into_iter()
+        .map(|entry| (entry.run_id, entry.previous_state))
+        .collect()
+    };
+    let mut outgoing = Vec::new();
+    for (run, matching) in matched_runs {
+        let has_fuzz_crash = crashed_run_ids.contains(&run.run_id);
+        let previous_concluded_state = previous_states.get(&run.run_id).copied();
+        for channel in matching {
+            let Some(event) =
+                event_for_channel(channel, run.state, has_fuzz_crash, previous_concluded_state)
+            else {
+                continue;
+            };
+            let message =
+                DeliverNotification { channel_id: *channel.id, run_id: *run.run_id, event };
+            let encoded = crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+                unreachable!("DeliverNotification encodes to JSON: {error}")
+            });
+            outgoing.push(encoded);
+        }
+    }
+    if !outgoing.is_empty() {
+        let ids = crate::outbox::send_many(connection, &outgoing).await?;
+        assert_eq!(ids.len(), outgoing.len());
     }
     Ok(())
 }
