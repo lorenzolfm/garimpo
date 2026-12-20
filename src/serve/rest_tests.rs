@@ -99,3 +99,231 @@ async fn a_connection_waits_on_its_client_and_not_on_the_service() {
     drop(tokio::time::timeout(WAIT_MAX, stalled.read_to_end(&mut response)).await.unwrap());
     assert_eq!(String::from_utf8_lossy(&response), "");
 }
+
+pub(super) async fn upsert_badge_project(
+    admin_url: &str,
+    token: &str,
+    slug: &str,
+    repo_id: i64,
+    private: bool,
+    default_branch: &str,
+) -> crate::proto::DomainProject {
+    let mut projects =
+        crate::proto::projects_service_client::ProjectsServiceClient::connect(admin_url.to_owned())
+            .await
+            .unwrap();
+    let visibility = if private {
+        crate::proto::project_visibility_choice::Visibility::Private(())
+    } else {
+        crate::proto::project_visibility_choice::Visibility::Public(())
+    };
+    let mut request = tonic::Request::new(crate::proto::UpsertDomainProjectRequest {
+        slug: slug.to_owned(),
+        github_owner: "lorenzolfm".to_owned(),
+        github_repo: slug.to_owned(),
+        github_repo_id: repo_id,
+        installation_id: 42,
+        default_branch: default_branch.to_owned(),
+        visibility: Some(crate::proto::ProjectVisibilityChoice { visibility: Some(visibility) }),
+        trust_policy: Some(crate::proto::TrustPolicyChoice {
+            policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+        }),
+        default_labels: vec!["homelab".to_owned()],
+        config_override_toml: None,
+        enabled: true,
+    });
+    let auth = format!("{}{token}", handlers::grpc::admin::BEARER).parse().unwrap();
+    request.metadata_mut().insert("authorization", auth);
+    projects.upsert_domain_project(request).await.unwrap().into_inner().project.unwrap()
+}
+
+pub(super) async fn insert_run(
+    client: &tokio_postgres::Client,
+    project_id: i64,
+    public_id: &str,
+    ref_name: &str,
+    state: &str,
+) {
+    let started_at = matches!(state, "running" | "succeeded" | "failed");
+    let finished_at = matches!(state, "succeeded" | "failed" | "cancelled");
+    let cancel_reason: Option<&str> = (state == "cancelled").then_some("manual");
+    client
+        .execute(
+            "INSERT INTO runs \
+             (public_id, project_id, trigger_event, ref_name, head_sha, actor, state, \
+              cancel_reason, version, created_at, started_at, finished_at, updated_at) \
+             VALUES ($1::text::uuid, $2, 'push', $3::text::git_ref_name, \
+                     $4::text::git_commit, 'alice', $5::text::run_state, \
+                     $6::text::run_cancel_reason, 1, now(), \
+                     CASE WHEN $7 THEN now() ELSE NULL END, \
+                     CASE WHEN $8 THEN now() ELSE NULL END, now())",
+            &[
+                &public_id,
+                &project_id,
+                &ref_name,
+                &"0123456789abcdef0123456789abcdef01234567",
+                &state,
+                &cancel_reason,
+                &started_at,
+                &finished_at,
+            ],
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn public_badge_returns_svg_for_default_branch_overrides_and_missing_runs() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &[features::admin_permissions::Permission::PROJECTS_UPSERT_DOMAIN_PROJECT],
+    )
+    .await;
+    let project = upsert_badge_project(
+        &served.admin_url,
+        &token,
+        "public-demo",
+        91_001,
+        false,
+        "refs/heads/main",
+    )
+    .await;
+    assert_eq!(project.badge_token, None);
+
+    let missing_suffix =
+        axum::http::Request::get("/badges/public-demo").body(axum::body::Body::empty()).unwrap();
+    assert_eq!(served.rest(missing_suffix).await.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let unknown_slug = axum::http::Request::get("/badges/does-not-exist.svg")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    assert_eq!(served.rest(unknown_slug).await.status(), axum::http::StatusCode::NOT_FOUND);
+
+    let no_runs = axum::http::Request::get("/badges/public-demo.svg")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = served.rest(no_runs).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml; charset=utf-8",
+    );
+    assert_eq!(response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
+    assert_eq!(
+        response.headers().get(axum::http::header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff",
+    );
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<title>build: unknown</title>"), "{body}");
+
+    let db = served.look().await.unwrap();
+    insert_run(
+        &db,
+        project.id,
+        "018f0000-0000-7000-8000-000000000010",
+        "refs/heads/refs/heads/main",
+        "succeeded",
+    )
+    .await;
+    insert_run(
+        &db,
+        project.id,
+        "018f0000-0000-7000-8000-000000000011",
+        "refs/heads/release",
+        "failed",
+    )
+    .await;
+
+    let default_branch = axum::http::Request::get("/badges/public-demo.svg")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = served.rest(default_branch).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<title>build: passing</title>"), "{body}");
+
+    for branch in ["release", "refs/heads/release"] {
+        let request = axum::http::Request::get(format!("/badges/public-demo.svg?branch={branch}"))
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), 4096).await.unwrap();
+        let svg = std::str::from_utf8(&body).unwrap();
+        assert!(svg.contains("<title>build: failing</title>"), "{svg}");
+    }
+
+    let other_branch = axum::http::Request::get("/badges/public-demo.svg?branch=missing")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = served.rest(other_branch).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<title>build: unknown</title>"), "{body}");
+}
+
+#[tokio::test]
+async fn private_badge_requires_valid_scoped_token_and_hides_unauthorized_projects() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let admin_token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &[features::admin_permissions::Permission::PROJECTS_UPSERT_DOMAIN_PROJECT],
+    )
+    .await;
+    let project =
+        upsert_badge_project(&served.admin_url, &admin_token, "private-demo", 91_002, true, "main")
+            .await;
+    let token = project.badge_token.expect("private project exposes scoped badge token");
+    let db = served.look().await.unwrap();
+    insert_run(
+        &db,
+        project.id,
+        "018f0000-0000-7000-8000-000000000020",
+        "refs/heads/main",
+        "running",
+    )
+    .await;
+
+    for uri in [
+        "/badges/private-demo.svg",
+        "/badges/private-demo.svg?token=",
+        "/badges/private-demo.svg?token=not-hex",
+        "/badges/private-demo.svg?token=deadbeefdeadbeefdeadbeefdeadbeef",
+    ] {
+        let request = axum::http::Request::get(uri).body(axum::body::Body::empty()).unwrap();
+        let response = served.rest(request).await;
+        assert_eq!(response.status(), axum::http::StatusCode::NOT_FOUND, "{uri}");
+    }
+
+    let authorized = axum::http::Request::get(format!("/badges/private-demo.svg?token={token}"))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = served.rest(authorized).await;
+    assert_eq!(response.status(), axum::http::StatusCode::OK);
+    assert_eq!(
+        response.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        "image/svg+xml; charset=utf-8",
+    );
+    assert_eq!(response.headers().get(axum::http::header::CACHE_CONTROL).unwrap(), "no-cache");
+    assert_eq!(
+        response.headers().get(axum::http::header::X_CONTENT_TYPE_OPTIONS).unwrap(),
+        "nosniff",
+    );
+    let body = String::from_utf8(
+        axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap().to_vec(),
+    )
+    .unwrap();
+    assert!(body.contains("<title>build: running</title>"), "{body}");
+}

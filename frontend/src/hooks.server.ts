@@ -19,6 +19,7 @@ type RouteId = string | null;
 function isPublicRoute(routeId: RouteId): boolean {
   return (
     routeId === "/healthz" ||
+    routeId === "/badges/[slug]" ||
     routeId === "/login" ||
     routeId === "/login/passkey/begin" ||
     routeId === "/login/passkey/finish" ||
@@ -70,7 +71,7 @@ export const handle: Handle = async ({ event, resolve }) => {
   const routeId = event.route.id;
   event.locals.session = null;
 
-  if (routeId === "/healthz") {
+  if (routeId === "/healthz" || routeId === "/badges/[slug]") {
     return resolve(event);
   }
 

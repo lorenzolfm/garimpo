@@ -435,6 +435,7 @@ async fn serve(
                     Some((
                         listener,
                         handlers::rest::webhook::WebhookState {
+                            badges: databases.badges.pool(),
                             database: databases.public.pool(),
                             secret: std::sync::Arc::new(secret.into_exposed()),
                             trusted_senders: std::sync::Arc::new(trusted_senders),

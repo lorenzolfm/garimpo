@@ -4,6 +4,12 @@ const PUBLIC: database_runtime::PoolOptions = database_runtime::PoolOptions::new
     database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
 );
 
+const BADGES: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
+    "badges",
+    std::num::NonZeroU16::MIN,
+    database::WaitTimeout::new(std::time::Duration::from_millis(250)).unwrap(),
+);
+
 const ADMIN: database_runtime::PoolOptions = database_runtime::PoolOptions::new(
     "admin",
     std::num::NonZeroU16::new(2).unwrap(),
@@ -34,12 +40,14 @@ enum ServedPool {
     Admin,
     Outbox,
     Crons,
+    Badges,
 }
 
 impl ServedPool {
-    const COUNT: usize = 4;
+    const COUNT: usize = 5;
 
-    const ALL: [Self; Self::COUNT] = [Self::Public, Self::Admin, Self::Outbox, Self::Crons];
+    const ALL: [Self; Self::COUNT] =
+        [Self::Public, Self::Admin, Self::Outbox, Self::Crons, Self::Badges];
 
     const fn index(self) -> usize {
         match self {
@@ -47,6 +55,7 @@ impl ServedPool {
             Self::Admin => 1,
             Self::Outbox => 2,
             Self::Crons => 3,
+            Self::Badges => 4,
         }
     }
 
@@ -56,6 +65,7 @@ impl ServedPool {
             Self::Admin => ADMIN,
             Self::Outbox => OUTBOX,
             Self::Crons => CRONS,
+            Self::Badges => BADGES,
         }
     }
 }
@@ -64,6 +74,7 @@ const _: () = {
     assert!(matches!(ServedPool::ALL[ServedPool::Public.index()], ServedPool::Public));
     assert!(matches!(ServedPool::ALL[ServedPool::Admin.index()], ServedPool::Admin));
     assert!(matches!(ServedPool::ALL[ServedPool::Outbox.index()], ServedPool::Outbox));
+    assert!(matches!(ServedPool::ALL[ServedPool::Badges.index()], ServedPool::Badges));
     assert!(matches!(ServedPool::ALL[ServedPool::Crons.index()], ServedPool::Crons));
 };
 
@@ -72,6 +83,7 @@ const SERVED: [database_runtime::PoolOptions; ServedPool::COUNT] = [
     ServedPool::Admin.options(),
     ServedPool::Outbox.options(),
     ServedPool::Crons.options(),
+    ServedPool::Badges.options(),
 ];
 
 const ALL: [database_runtime::PoolOptions; ServedPool::COUNT + 1] = [
@@ -79,6 +91,7 @@ const ALL: [database_runtime::PoolOptions; ServedPool::COUNT + 1] = [
     ServedPool::Admin.options(),
     ServedPool::Outbox.options(),
     ServedPool::Crons.options(),
+    ServedPool::Badges.options(),
     COMMAND,
 ];
 
@@ -184,6 +197,7 @@ pub(crate) async fn check_capacity(sessions: &database_runtime::Sessions) -> Res
 
 pub(crate) struct Databases {
     pub(crate) public: database_runtime::Database,
+    pub(crate) badges: database_runtime::Database,
     pub(crate) admin: database_runtime::Database,
     pub(crate) outbox: database_runtime::Database,
     pub(crate) crons: database_runtime::Database,
@@ -195,6 +209,8 @@ impl Databases {
     pub(crate) fn build(url: &database_runtime::Url) -> Self {
         let (public, close_public) =
             database_runtime::Database::build(url, ServedPool::Public.options());
+        let (badges, close_badges) =
+            database_runtime::Database::build(url, ServedPool::Badges.options());
         let (admin, close_admin) =
             database_runtime::Database::build(url, ServedPool::Admin.options());
         let (outbox, close_outbox) =
@@ -204,16 +220,25 @@ impl Databases {
         let (sessions, close_sessions) = database_runtime::Sessions::new(url);
         Self {
             public,
+            badges,
             admin,
             outbox,
             crons,
             sessions,
-            closers: [close_public, close_admin, close_outbox, close_crons, close_sessions],
+            closers: [
+                close_public,
+                close_badges,
+                close_admin,
+                close_outbox,
+                close_crons,
+                close_sessions,
+            ],
         }
     }
 
     pub(crate) fn close(self) {
-        let Self { public: _, admin: _, outbox: _, crons: _, sessions: _, closers } = self;
+        let Self { public: _, badges: _, admin: _, outbox: _, crons: _, sessions: _, closers } =
+            self;
         for closer in closers {
             closer.close();
         }
@@ -241,10 +266,10 @@ mod tests {
             ]),
             Some(12)
         );
-        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(40));
+        assert_eq!(crate::databases::connections_total(&crate::databases::SERVED), Some(41));
         let overflow = [pool("a", database_runtime::CONNECTIONS_MAX, 1); 65];
         assert_eq!(crate::databases::connections_total(&overflow), None);
-        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 87);
+        assert_eq!(crate::databases::CONNECTIONS_REQUIRED, 89);
     }
 
     #[test]
@@ -340,7 +365,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_full_public_pool_leaves_the_admin_the_outbox_and_the_crons_their_own() {
+    async fn a_full_public_pool_leaves_the_other_pools_available() {
         let test_database = database::testing::test_database().await;
         let databases = crate::databases::Databases::build(test_database.database_url());
         let holders = usize::from(crate::databases::PUBLIC.connections_max().get());
@@ -398,6 +423,9 @@ mod tests {
         )
         .await;
         let crons_took = began.elapsed();
+        database::within(one, databases.badges.read(async |connection| Ok(connection.now())))
+            .await
+            .unwrap();
         let public =
             database::within(one, databases.public.read(async |connection| Ok(connection.now())))
                 .await;

@@ -1,3 +1,5 @@
+import * as env from "$app/env/private";
+import { projectBadge } from "$lib/badges";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcProblem, parseId, runView } from "$lib/server/ci";
 import { authMetadata, control, unary } from "$lib/server/grpc";
@@ -6,7 +8,7 @@ import type { PageServerLoad } from "./$types";
 
 const RECENT_RUNS_LIMIT = 15;
 
-export const load: PageServerLoad = async ({ locals, parent }) => {
+export const load: PageServerLoad = async ({ locals, parent, url }) => {
   const session = requireAuthenticatedSession(locals);
   const { project } = await parent();
   const projectId = parseId(project.id);
@@ -36,5 +38,6 @@ export const load: PageServerLoad = async ({ locals, parent }) => {
     pageTitle: project.slug,
     recentRuns,
     runsProblem,
+    badge: projectBadge(project, url.origin, env.GARIMPO_PUBLIC_BADGE_URL, env.GARIMPO_REST_URL),
   };
 };
