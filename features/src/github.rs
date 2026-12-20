@@ -3318,7 +3318,11 @@ fn build_pull_request_run_input(
     let ref_name =
         database::types::GitRefName::try_from(format!("refs/pull/{}/head", pull_request.number()))
             .map_err(|error| format!("invalid ref_name: {error}"))?;
-    let trigger = database::queries::ci_runs::RunTrigger::PullRequest { base_sha, pr_number };
+    let trigger = database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: pull_request.sender_is_bot(),
+        base_sha,
+        pr_number,
+    };
     Ok(ci_input(project, trigger, ref_name, head_sha, actor))
 }
 

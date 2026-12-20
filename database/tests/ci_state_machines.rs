@@ -2780,7 +2780,7 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     let bot = create_triggered_run_as(
         &setup.database,
         project.id,
-        push_trigger(),
+        database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
         "refs/heads/topic",
         100,
         "google-labs-stitch[bot]",
@@ -3497,7 +3497,11 @@ async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_hea
     };
     let pr_number = database::types::PositiveInteger::try_from(118).unwrap();
     let pr = database::queries::ci_runs::CreateRunInput {
-        trigger: database::queries::ci_runs::RunTrigger::PullRequest { pr_number, base_sha },
+        trigger: database::queries::ci_runs::RunTrigger::PullRequest {
+            sender_is_bot: None,
+            pr_number,
+            base_sha,
+        },
         ref_name: database::types::GitRefName::try_from("refs/pull/118/head").unwrap(),
         ..push.clone()
     };
@@ -3849,7 +3853,8 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     let (worker, _) = pair_named_worker(pool, "priority-worker", vec!["nix".to_owned()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
     let lease = || lease_ready_job(pool, worker.id, ttl);
-    let pr = |number| database::queries::ci_runs::RunTrigger::PullRequest {
+    let pr = |number, bot| database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: Some(bot),
         pr_number: database::types::PositiveInteger::try_from(number).unwrap(),
         base_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
     };
@@ -3858,7 +3863,7 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
         let bot = create_triggered_run_as(
             pool,
             project.id,
-            pr(number),
+            pr(number, true),
             &format!("refs/pull/{number}/head"),
             usize::try_from(number)?,
             "google-labs-stitch[bot]",
@@ -3868,24 +3873,28 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
         bots.push(bot.run.id);
     }
     setup.advance(std::time::Duration::from_secs(1));
-    let push =
-        create_triggered_run(pool, project.id, push_trigger(), "refs/heads/topic", 11).await?;
-    assert_eq!(push.run.priority, database::types::ci::RunPriority::Normal);
+    let ship =
+        create_triggered_run(pool, project.id, pr(12, false), "refs/pull/12/head", 12).await?;
+    assert_eq!(ship.run.priority, database::types::ci::RunPriority::Normal);
     setup.advance(std::time::Duration::from_secs(1));
-    let ship = create_triggered_run(pool, project.id, pr(12), "refs/pull/12/head", 12).await?;
-    assert_eq!(ship.run.priority, database::types::ci::RunPriority::High);
-    setup.advance(std::time::Duration::from_secs(3598));
-    assert_eq!(lease().await?.job.run_id, ship.run.id);
-    assert_eq!(lease().await?.job.run_id, push.run.id);
-
     let main =
         create_triggered_run(pool, project.id, push_trigger(), "refs/heads/main", 13).await?;
     assert_eq!(main.run.priority, database::types::ci::RunPriority::High);
+    setup.advance(std::time::Duration::from_secs(3598));
+    assert_eq!(lease().await?.job.run_id, main.run.id);
+    assert_eq!(lease().await?.job.run_id, ship.run.id);
+    let active = lease().await?;
+    assert_eq!(active.job.run_id, bots[0]);
+
+    let push =
+        create_triggered_run(pool, project.id, push_trigger(), "refs/heads/topic", 14).await?;
+    assert_eq!(push.run.priority, database::types::ci::RunPriority::High);
+    succeed_leased_job(pool, worker.id, active.job.id, active.lease_id, ttl).await?;
     setup.advance(std::time::Duration::from_secs(1));
     let promoted = lease().await?;
-    assert_eq!(promoted.job.run_id, bots[0]);
+    assert_eq!(promoted.job.run_id, bots[1]);
     assert_eq!(promoted.run.priority, database::types::ci::RunPriority::Low);
-    assert_eq!(lease().await?.job.run_id, main.run.id);
+    assert_eq!(lease().await?.job.run_id, push.run.id);
     Ok(())
 }
 
@@ -4391,6 +4400,7 @@ async fn supersede_cancels_only_older_webhook_runs_on_the_given_refs() {
     let queued_push =
         create_triggered_run(pool, project.id, push_trigger(), branch, 2).await.unwrap();
     let pull_request = database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: None,
         base_sha: database::types::Commit::try_from("9".repeat(40)).unwrap(),
         pr_number: database::types::PositiveInteger::try_from(7).unwrap(),
     };
@@ -4841,6 +4851,7 @@ async fn list_runs_filters_by_state_ref_trigger_actor_and_sha_prefix_with_cursor
             "cafebabe00000000000000000000000000000004",
             "bob",
             database::queries::ci_runs::RunTrigger::PullRequest {
+                sender_is_bot: None,
                 pr_number: database::types::PositiveInteger::try_from(12).unwrap(),
                 base_sha: database::types::Commit::try_from(
                     "1111111111111111111111111111111111111111",
@@ -8121,6 +8132,7 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
 fn pull_request_trigger()
 -> Result<database::queries::ci_runs::RunTrigger, Box<dyn std::error::Error>> {
     Ok(database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: None,
         pr_number: database::types::PositiveInteger::try_from(7)?,
         base_sha: database::types::Commit::try_from("b".repeat(40))?,
     })

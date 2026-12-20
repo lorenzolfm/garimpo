@@ -424,6 +424,20 @@ describe("run detail page", () => {
     finishedAt: "2026-12-13T10:04:20.000Z",
   };
 
+  it("explains pull request priority using the recorded sender type", () => {
+    const label = (/** @type {boolean | undefined} */ prSenderIsBot) =>
+      runsLib.runPriorityLabel({
+        ...baseRun,
+        supersededByRunId: null,
+        trigger: "pull_request",
+        priority: prSenderIsBot === false ? "normal" : "low",
+        prSenderIsBot,
+      });
+    assert.equal(label(false), "normal priority (human sender)");
+    assert.equal(label(true), "low priority (bot sender)");
+    assert.equal(label(undefined), "low priority (sender type unavailable)");
+  });
+
   it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {
     const { body } = render(runDetailPage, {
       props: {
@@ -475,7 +489,7 @@ describe("run detail page", () => {
       },
     });
 
-    assert.match(body, /high priority/);
+    assert.match(body, /high priority \(push\)/);
     assert.match(body, /homelab-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);

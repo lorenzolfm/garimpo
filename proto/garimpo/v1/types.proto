@@ -282,6 +282,7 @@ message Run {
   RunPriority priority = 17;
   optional int64 superseded_by_run_id = 18;
   optional string public_id = 19;
+  optional bool pr_sender_is_bot = 20;
 }
 
 message Job {

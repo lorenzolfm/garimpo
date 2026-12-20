@@ -1558,6 +1558,7 @@ mod tests {
         };
         let base_sha = database::types::Commit::try_from("b".repeat(40)).unwrap();
         let pr_trigger = database::queries::ci_runs::RunTrigger::PullRequest {
+            sender_is_bot: None,
             pr_number: database::types::PositiveInteger::try_from(42).unwrap(),
             base_sha,
         };

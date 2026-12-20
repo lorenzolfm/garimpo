@@ -340,6 +340,11 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "run sender type overwritten after assignment",
+        "UPDATE runs SET pr_sender_is_bot = FALSE",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "run priority overwritten after assignment",
         "UPDATE runs SET priority = 'low'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,

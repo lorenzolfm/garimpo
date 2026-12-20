@@ -197,6 +197,15 @@ If the only run was cancelled, the next eligible delivery starts a fresh run. La
 reuse that replacement even if you rerun the original. Manual and scheduled runs stay independent,
 as do runs requested directly through the API.
 
+When a worker is free, it takes eligible push jobs first (`high`), then pull request jobs
+started by people (`normal`), then those started by bots (`low`). The GitHub webhook's
+`sender.type` decides. A person (`User`) pushing to a bot's pull request gets normal priority.
+A `Bot` or an unknown sender type gets low priority. The first delivery that creates a shared
+run sets its priority.
+
+Within a priority, older jobs go first. After an hour in the queue, a job can move ahead of
+higher-priority work. Priority never interrupts a running job.
+
 A newer commit on the same ref cancels pending webhook runs. On the default branch, a run
 that has already started finishes. On other refs, workers stop superseded jobs when they renew
 their leases. A shared run stays live while another ref still points to its commit. Cancelled
