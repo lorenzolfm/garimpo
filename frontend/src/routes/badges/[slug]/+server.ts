@@ -25,10 +25,10 @@ async function readBadge(body: ReadableStream<Uint8Array>) {
   }
 }
 
-export const GET: RequestHandler = async ({ params, url, setHeaders }) => {
-  setHeaders({ "cache-control": "no-store, no-cache, max-age=0, must-revalidate" });
+export const GET: RequestHandler = async ({ params, url }) => {
   const rawSlug = params.slug;
-  const slug = rawSlug.endsWith(".svg") ? rawSlug.slice(0, -".svg".length) : "";
+  if (!rawSlug.endsWith(".svg")) return new Response(null, { status: 404 });
+  const slug = rawSlug.slice(0, -".svg".length);
   const baseUrl = badgeOrigin(env.GARIMPO_REST_URL);
   if (!isValidProjectSlug(slug) || !baseUrl) {
     return new Response(null, { status: 404 });

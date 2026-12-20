@@ -232,6 +232,14 @@ describe("public /badges/[slug] route", () => {
     assert.equal(await response.text(), SAMPLE_SVG);
   });
 
+  it("prevents caching when the router rejects the method before proxying", async () => {
+    upstreamRequests.length = 0;
+    const response = await fetch(origin + "/badges/garimpo.svg", { method: "POST" });
+    assert.equal(response.status, 405);
+    assert.equal(response.headers.get("cache-control"), BADGE_CACHE_CONTROL);
+    assert.deepEqual(upstreamRequests, []);
+  });
+
   it("prevents caching when the badge service is busy", async () => {
     const response = await fetch(origin + "/badges/busy.svg");
     assert.equal(response.status, 503);
