@@ -109,16 +109,27 @@ let
         "garimpo.toml: no [[triggers.schedules]] entry runs main,"
         + " so nothing would publish the fuzz and mutants images"
       );
+
+  knownOutputs = lib.assertMsg (
+    unknown == [ ]
+  ) "ci.toml: unknown outputs: ${lib.concatStringsSep ", " unknown}";
+  evaluatesDeploy = lib.assertMsg (lib.elem "packages.${system}.deploy" built) (
+    "ci.toml: extra_outputs must include deploy" + " to check derivation coverage"
+  );
+
+  configuration =
+    noneMayFail
+    && noneMaySkip
+    && onlyOnMain
+    && neverOnAPush
+    && registryOnly
+    && scheduled
+    && knownOutputs
+    && evaluatesDeploy
+    && same "the deploy step's needs" deploy.needs gates
+    && same "the publish-batch-images step's needs" publish.needs gates;
 in
-noneMayFail
-&& noneMaySkip
-&& onlyOnMain
-&& neverOnAPush
-&& registryOnly
-&& scheduled
-&& lib.assertMsg (unknown == [ ]) "ci.toml: unknown outputs: ${lib.concatStringsSep ", " unknown}"
-&& distinct
-&& noRedundant
-&& complete
-&& same "the deploy step's needs" deploy.needs gates
-&& same "the publish-batch-images step's needs" publish.needs gates
+{
+  inherit configuration;
+  valid = configuration && distinct && noRedundant && complete;
+}
