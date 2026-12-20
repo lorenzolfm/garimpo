@@ -697,6 +697,22 @@ export async function listPasskeys(token: string): Promise<PasskeySummary[]> {
   }));
 }
 
+export async function checkHasPasskeys(token: string): Promise<boolean | null> {
+  try {
+    const passkeys = await listPasskeys(token);
+    return passkeys.length > 0;
+  } catch (caught) {
+    const info = describeGrpcError(caught);
+    if (info.isUnauthenticated) {
+      redirect(303, "/login");
+    }
+    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
+      redirect(303, "/admin/password");
+    }
+    return null;
+  }
+}
+
 export async function beginAddPasskey(token: string): Promise<BeginAddPasskeyResponse> {
   const client = admin();
   return unary(

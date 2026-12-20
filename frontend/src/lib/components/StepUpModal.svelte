@@ -1,8 +1,6 @@
 <script module lang="ts">
   import type { PasskeyAssertionPayload } from "$lib/webauthn";
 
-  export type StepUpMethod = "passkey" | "password";
-
   export type StepUpPayload =
     | {
         kind: "password";
@@ -38,17 +36,17 @@
 </script>
 
 <script lang="ts">
-  import {
-    AlertBanner,
-    Button,
-    SegmentedToggle,
-    SelectInput,
-    TextInput,
-    type SegmentedToggleOption,
-  } from "$lib/components/ui";
+  import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
+  import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
   import { trapDialogTabKey } from "$lib/focus-trap";
   import { permissionLabel } from "$lib/labels";
   import { shortRpcName } from "$lib/permissions";
+  import {
+    passkeyAvailability,
+    usableStepUpMethod,
+    type StepUpMethod,
+    type WebAuthnSupport,
+  } from "$lib/step-up";
   import { getStepUpAssertion, isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
 
@@ -59,8 +57,8 @@
     summaryItems?: StepUpSummaryItem[];
     confirmLabel: string;
     confirmTone?: "primary" | "danger";
-    hasPasskeys?: boolean | null;
-    totpEnabled?: boolean;
+    hasPasskeys: boolean | null;
+    totpEnabled: boolean;
     initialMethod?: StepUpMethod;
     onConfirm: (stepUp: StepUpPayload) => Promise<void>;
     onClose: () => void;
@@ -73,8 +71,8 @@
     summaryItems = [],
     confirmLabel,
     confirmTone = "primary",
-    hasPasskeys = false,
-    totpEnabled = false,
+    hasPasskeys,
+    totpEnabled,
     initialMethod = "passkey",
     onConfirm,
     onClose,
@@ -88,9 +86,8 @@
   const secondFactorCodeId = `${uid}-2fa-code`;
   const stepUpGroupId = `${uid}-step-up-method`;
 
-  let mounted = $state(false);
-  let webauthnSupported = $state(false);
-  let method = $state<StepUpMethod>("password");
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
+  let chosenMethod = $state<StepUpMethod | null>(null);
   let password = $state("");
   let selectedSecondFactor = $state<"totp" | "recovery">("totp");
   let secondFactorCode = $state("");
@@ -99,33 +96,13 @@
   let requiredPermission = $state<string | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
   let wasOpen = false;
-  let userSelectedMethod = false;
   let previouslyFocused: HTMLElement | null = null;
 
-  const canUsePasskey = $derived(webauthnSupported && hasPasskeys === true);
-  const passwordLabel = $derived(totpEnabled ? "Password + 2FA" : "Password");
+  const availability = $derived(passkeyAvailability(webauthnSupport, hasPasskeys));
+  const method = $derived(usableStepUpMethod(chosenMethod ?? initialMethod, availability));
   const secondFactorKind = $derived<"none" | "totp" | "recovery">(
     totpEnabled ? selectedSecondFactor : "none",
   );
-  const stepUpOptions = $derived<readonly SegmentedToggleOption<StepUpMethod>[]>([
-    { value: "passkey", label: "Passkey", disabled: !canUsePasskey },
-    { value: "password", label: passwordLabel },
-  ]);
-  const passkeyUnavailableNote = $derived.by((): string | null => {
-    if (canUsePasskey) {
-      return null;
-    }
-    if (mounted && !webauthnSupported) {
-      return `WebAuthn passkeys are not supported in this browser. Verify with ${passwordLabel}.`;
-    }
-    if (hasPasskeys === false) {
-      return `No passkeys registered. Add one under Passkeys or verify with ${passwordLabel}.`;
-    }
-    if (hasPasskeys === null) {
-      return `Passkey status unavailable. Verify with ${passwordLabel}.`;
-    }
-    return null;
-  });
 
   function clearSecrets() {
     password = "";
@@ -133,17 +110,7 @@
   }
 
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
-    mounted = true;
-    if (
-      open &&
-      !userSelectedMethod &&
-      initialMethod === "passkey" &&
-      webauthnSupported &&
-      hasPasskeys === true
-    ) {
-      method = "passkey";
-    }
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
   });
 
   $effect(() => {
@@ -153,12 +120,7 @@
       errorMessage = null;
       requiredPermission = null;
       submitting = false;
-      userSelectedMethod = false;
-      if (initialMethod === "passkey" && canUsePasskey) {
-        method = "passkey";
-      } else {
-        method = "password";
-      }
+      chosenMethod = null;
       if (typeof document !== "undefined") {
         previouslyFocused =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -171,13 +133,11 @@
       selectedSecondFactor = "totp";
       errorMessage = null;
       requiredPermission = null;
-      userSelectedMethod = false;
+      chosenMethod = null;
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus();
       }
       previouslyFocused = null;
-    } else if (open && method === "passkey" && !canUsePasskey) {
-      method = "password";
     }
     wasOpen = open;
   });
@@ -195,7 +155,7 @@
   }
 
   function handleMethodChange(nextMethod: StepUpMethod) {
-    userSelectedMethod = true;
+    chosenMethod = nextMethod;
     if (nextMethod === "passkey") {
       clearSecrets();
     }
@@ -211,13 +171,6 @@
 
     errorMessage = null;
     requiredPermission = null;
-
-    if (method === "passkey" && !canUsePasskey) {
-      errorMessage =
-        passkeyUnavailableNote ??
-        `Passkey verification is unavailable. Verify with ${passwordLabel} instead.`;
-      return;
-    }
 
     if (method === "password") {
       if (!password) {
@@ -345,20 +298,14 @@
       {/if}
 
       <form class="mt-4 space-y-4" onsubmit={handleSubmit}>
-        <div class="space-y-2">
-          <SegmentedToggle
-            id={stepUpGroupId}
-            label="Step-Up Verification"
-            options={stepUpOptions}
-            bind:value={method}
-            disabled={submitting}
-            tone="neutral"
-            onchange={handleMethodChange}
-          />
-          {#if passkeyUnavailableNote}
-            <p class="text-xs text-status-warning-text">{passkeyUnavailableNote}</p>
-          {/if}
-        </div>
+        <StepUpMethodToggle
+          id={stepUpGroupId}
+          {method}
+          {availability}
+          {totpEnabled}
+          disabled={submitting}
+          onchange={handleMethodChange}
+        />
 
         {#if method === "passkey"}
           <p class="text-xs text-fg-secondary">
@@ -414,7 +361,7 @@
             type="submit"
             variant={confirmTone === "danger" ? "danger" : "primary"}
             size="sm"
-            disabled={submitting || (method === "passkey" && !canUsePasskey)}
+            disabled={submitting}
           >
             {#if submitting}
               Verifying...

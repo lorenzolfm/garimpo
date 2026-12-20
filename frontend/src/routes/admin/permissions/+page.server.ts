@@ -2,7 +2,7 @@ import { ADMIN_ERROR_FORBIDDEN, parseAdminPublicId, type AdminPublicId } from "$
 import {
   LIST_PERMISSIONS_METHOD,
   MUST_CHANGE_PASSWORD_MESSAGE,
-  listPasskeys,
+  checkHasPasskeys,
   listPermissions,
   requireAuthenticatedSession,
   type PermissionSummary,
@@ -49,22 +49,6 @@ async function loadTargetPermissions(
       status: "error",
       message: info.message,
     };
-  }
-}
-
-async function checkHasPasskeys(token: string): Promise<boolean | null> {
-  try {
-    const passkeys = await listPasskeys(token);
-    return passkeys.length > 0;
-  } catch (caught) {
-    const info = describeGrpcError(caught);
-    if (info.isUnauthenticated) {
-      redirect(303, "/login");
-    }
-    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
-      redirect(303, "/admin/password");
-    }
-    return null;
   }
 }
 

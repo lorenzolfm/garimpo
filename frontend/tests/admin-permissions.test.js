@@ -31,6 +31,8 @@ let permissionsPage;
 let stepUpModal;
 /** @type {typeof import("../src/lib/focus-trap")} */
 let focusTrap;
+/** @type {typeof import("../src/lib/step-up")} */
+let stepUp;
 
 const SELF_ID = "0195a100-0000-7000-8000-000000000001";
 const OTHER_ID = "0195c4e2-7b1a-7d3e-9f20-4c8b1a92e601";
@@ -106,6 +108,7 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts")
   );
   focusTrap = /** @type {typeof focusTrap} */ (await vite.ssrLoadModule("/src/lib/focus-trap.ts"));
+  stepUp = /** @type {typeof stepUp} */ (await vite.ssrLoadModule("/src/lib/step-up.ts"));
 });
 
 after(async () => {
@@ -761,6 +764,33 @@ describe("/admin/permissions page SSR", () => {
   });
 });
 
+describe("step-up method availability", () => {
+  it("offers a passkey only when the browser and the enrollment both allow it", () => {
+    const { passkeyAvailability, usableStepUpMethod } = stepUp;
+    /** @type {[import("../src/lib/step-up").WebAuthnSupport, boolean | null, string][]} */
+    const cases = [
+      ["supported", true, "available"],
+      ["supported", false, "not_registered"],
+      ["supported", null, "unknown"],
+      ["checking", true, "checking"],
+      ["checking", false, "not_registered"],
+      ["checking", null, "unknown"],
+      ["unsupported", true, "unsupported"],
+      ["unsupported", false, "unsupported"],
+      ["unsupported", null, "unsupported"],
+    ];
+    for (const [support, hasPasskeys, expected] of cases) {
+      const availability = passkeyAvailability(support, hasPasskeys);
+      assert.equal(availability, expected, `${support} with hasPasskeys ${hasPasskeys}`);
+      assert.equal(
+        usableStepUpMethod("passkey", availability),
+        expected === "available" ? "passkey" : "password",
+      );
+      assert.equal(usableStepUpMethod("password", availability), "password");
+    }
+  });
+});
+
 describe("StepUpModal SSR and focus trap", () => {
   it("renders semantic overlay, dialog ARIA attributes, and labeled toggle group", () => {
     const { body } = render(stepUpModal, {
@@ -794,6 +824,13 @@ describe("StepUpModal SSR and focus trap", () => {
   });
 
   it("handles all combinations of hasPasskeys and totpEnabled", () => {
+    /** @param {string} label */
+    const notRegisteredNote = (label) =>
+      new RegExp(
+        "No passkeys registered\\. Add one under\\s*" +
+          '<a href="/admin/passkeys"[^>]*>\\s*Passkeys\\s*</a>\\s*' +
+          `or verify with ${label}\\.`,
+      );
     const baseProps = {
       open: true,
       title: "File GitHub issue",
@@ -801,16 +838,6 @@ describe("StepUpModal SSR and focus trap", () => {
       onConfirm: async () => {},
       onClose: () => {},
     };
-
-    const defaults = render(stepUpModal, { props: baseProps });
-    assert.match(defaults.body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
-    assert.match(
-      defaults.body,
-      /No passkeys registered\. Add one under Passkeys or verify with Password\./,
-    );
-    assert.doesNotMatch(defaults.body, /Password \+ 2FA/);
-    assert.doesNotMatch(defaults.body, /Second Factor/);
-    assert.doesNotMatch(defaults.body, /6-Digit TOTP Code/);
 
     const noPasskeysWithTotp = render(stepUpModal, {
       props: { ...baseProps, hasPasskeys: false, totpEnabled: true },
@@ -820,10 +847,7 @@ describe("StepUpModal SSR and focus trap", () => {
       /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.match(noPasskeysWithTotp.body, /Password \+ 2FA/);
-    assert.match(
-      noPasskeysWithTotp.body,
-      /No passkeys registered\. Add one under Passkeys or verify with Password \+ 2FA\./,
-    );
+    assert.match(noPasskeysWithTotp.body, notRegisteredNote("Password \\+ 2FA"));
     assert.match(noPasskeysWithTotp.body, /Second Factor/);
     assert.doesNotMatch(noPasskeysWithTotp.body, /<option[^>]*value="none"/);
     assert.match(noPasskeysWithTotp.body, /<option[^>]*value="totp"[^>]*>TOTP code<\/option>/);
@@ -841,10 +865,7 @@ describe("StepUpModal SSR and focus trap", () => {
       /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/,
     );
     assert.doesNotMatch(noPasskeysNoTotp.body, /Password \+ 2FA/);
-    assert.match(
-      noPasskeysNoTotp.body,
-      /No passkeys registered\. Add one under Passkeys or verify with Password\./,
-    );
+    assert.match(noPasskeysNoTotp.body, notRegisteredNote("Password"));
     assert.doesNotMatch(noPasskeysNoTotp.body, /Second Factor/);
     assert.doesNotMatch(noPasskeysNoTotp.body, /6-Digit TOTP Code/);
 

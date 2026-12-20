@@ -1,8 +1,8 @@
 <script lang="ts">
   import { invalidateAll } from "$app/navigation";
+  import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import StepUpModal, {
     StepUpActionError,
-    type StepUpMethod,
     type StepUpPayload,
     type StepUpSummaryItem,
   } from "$lib/components/StepUpModal.svelte";
@@ -30,6 +30,13 @@
     type PermissionExpiryPayload,
     type PermissionedAdminMethod,
   } from "$lib/permissions";
+  import {
+    passkeyAvailability,
+    passwordStepUpLabel,
+    usableStepUpMethod,
+    type StepUpMethod,
+    type WebAuthnSupport,
+  } from "$lib/step-up";
   import { isWebAuthnSupported } from "$lib/webauthn";
   import { onMount } from "svelte";
   import type { PageData } from "./$types";
@@ -84,37 +91,25 @@
   let selectedMethod = $state<PermissionedAdminMethod>(LIST_PERMISSIONS_METHOD);
   let expiryPreset = $state<ExpiryPreset>("7d");
   let customExpiryLocal = $state("");
-  let preferredStepUp = $state<StepUpMethod>("password");
-  let mounted = $state(false);
-  let webauthnSupported = $state(false);
+  let preferredStepUp = $state<StepUpMethod>("passkey");
+  let webauthnSupport = $state<WebAuthnSupport>("checking");
   let nowTick = $state(Date.now());
   let pendingAction = $state<PendingAction | null>(null);
   let statusMessage = $state<string | null>(null);
 
   const totpEnabled = $derived(data.admin?.status === "authenticated" && data.admin.totpEnabled);
-  const canUsePasskey = $derived(webauthnSupported && data.hasPasskeys === true);
-  const passwordStepUpLabel = $derived(totpEnabled ? "Password + 2FA" : "Password");
-  const stepUpOptions = $derived<readonly SegmentedToggleOption<StepUpMethod>[]>([
-    { value: "passkey", label: "Passkey", disabled: !canUsePasskey },
-    { value: "password", label: passwordStepUpLabel },
-  ]);
+  const availability = $derived(passkeyAvailability(webauthnSupport, data.hasPasskeys));
+  const stepUpMethod = $derived(usableStepUpMethod(preferredStepUp, availability));
+  const stepUpLabel = $derived(
+    stepUpMethod === "passkey" ? "Passkey" : passwordStepUpLabel(totpEnabled),
+  );
 
   $effect(() => {
     lookupInput = data.targetPublicId;
   });
 
-  $effect(() => {
-    if (!canUsePasskey && preferredStepUp === "passkey") {
-      preferredStepUp = "password";
-    }
-  });
-
   onMount(() => {
-    webauthnSupported = isWebAuthnSupported();
-    mounted = true;
-    if (webauthnSupported && data.hasPasskeys === true) {
-      preferredStepUp = "passkey";
-    }
+    webauthnSupport = isWebAuthnSupported() ? "supported" : "unsupported";
     nowTick = Date.now();
   });
 
@@ -605,38 +600,17 @@
 
       <div class="border-t border-border-subtle pt-3">
         <div class="flex flex-col gap-2">
-          <SegmentedToggle
+          <StepUpMethodToggle
             id="grant-step-up"
-            label="Step-Up Verification"
-            options={stepUpOptions}
-            bind:value={preferredStepUp}
-            tone="neutral"
+            method={stepUpMethod}
+            {availability}
+            {totpEnabled}
+            onchange={(nextMethod) => {
+              preferredStepUp = nextMethod;
+            }}
           />
-          {#if !canUsePasskey}
-            {#if mounted && !webauthnSupported}
-              <p class="text-xs text-status-warning-text">
-                WebAuthn passkeys are not supported in this browser. Verify with
-                {passwordStepUpLabel}.
-              </p>
-            {:else if data.hasPasskeys === false}
-              <p class="text-xs text-status-warning-text">
-                No passkeys registered. Add one under
-                <a
-                  href="/admin/passkeys"
-                  class="underline underline-offset-2 hover:text-fg-primary"
-                >
-                  Passkeys
-                </a>
-                or verify with {passwordStepUpLabel}.
-              </p>
-            {:else if data.hasPasskeys === null}
-              <p class="text-xs text-status-warning-text">
-                Passkey status unavailable. Verify with {passwordStepUpLabel}.
-              </p>
-            {/if}
-          {/if}
           <p class="text-xs text-fg-secondary">
-            {#if preferredStepUp === "passkey"}
+            {#if stepUpMethod === "passkey"}
               Confirm with your registered security key or passkey.
             {:else if totpEnabled}
               Enter your current password and TOTP or recovery code.
@@ -655,11 +629,7 @@
         onclick={openGrantModal}
         class="mt-1"
       >
-        {preferredStepUp === "passkey"
-          ? "Verify with Passkey & Grant"
-          : totpEnabled
-            ? "Verify with Password + 2FA & Grant"
-            : "Verify with Password & Grant"}
+        Verify with {stepUpLabel} & Grant
       </Button>
     </SurfaceCard>
   </div>
@@ -678,7 +648,7 @@
   confirmTone={pendingAction?.kind === "revoke" ? "danger" : "primary"}
   hasPasskeys={data.hasPasskeys}
   {totpEnabled}
-  initialMethod={preferredStepUp}
+  initialMethod={stepUpMethod}
   onConfirm={handleConfirmStepUp}
   onClose={() => {
     pendingAction = null;

@@ -1,11 +1,9 @@
 import {
-  MUST_CHANGE_PASSWORD_MESSAGE,
-  listPasskeys,
+  checkHasPasskeys,
   parseStepUpProof,
   readFormString,
   requireAuthenticatedSession,
 } from "$lib/server/auth";
-import { describeGrpcError } from "$lib/server/grpc";
 import { fileIssue, getFilingStatus, sentinelProblem } from "$lib/server/sentinel";
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -13,22 +11,6 @@ import type { Actions, PageServerLoad } from "./$types";
 function validFingerprint(value: string) {
   if (!/^[0-9a-f]{16}$/.test(value)) error(404, "Finding not found.");
   return value;
-}
-
-async function checkHasPasskeys(token: string): Promise<boolean | null> {
-  try {
-    const passkeys = await listPasskeys(token);
-    return passkeys.length > 0;
-  } catch (caught) {
-    const info = describeGrpcError(caught);
-    if (info.isUnauthenticated) {
-      redirect(303, "/login");
-    }
-    if (info.isPermissionDenied && info.rawMessage === MUST_CHANGE_PASSWORD_MESSAGE) {
-      redirect(303, "/admin/password");
-    }
-    return null;
-  }
 }
 
 export const load: PageServerLoad = async ({ params, url, locals, depends }) => {
