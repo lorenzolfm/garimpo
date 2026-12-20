@@ -131,14 +131,16 @@ enum KindId {
     AdminEmail,
     AdminRecoveryCode,
     AdminPasskeySignInChallenge,
+    ProjectBadgeToken,
 }
 
 impl KindId {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::KeyCheck,
         Self::AdminEmail,
         Self::AdminRecoveryCode,
         Self::AdminPasskeySignInChallenge,
+        Self::ProjectBadgeToken,
     ];
 
     const fn index(self) -> usize {
@@ -147,6 +149,7 @@ impl KindId {
             Self::AdminEmail => 1,
             Self::AdminRecoveryCode => 2,
             Self::AdminPasskeySignInChallenge => 3,
+            Self::ProjectBadgeToken => 4,
         }
     }
 
@@ -155,12 +158,14 @@ impl KindId {
             (Self::KeyCheck, Self::KeyCheck)
             | (Self::AdminEmail, Self::AdminEmail)
             | (Self::AdminRecoveryCode, Self::AdminRecoveryCode)
-            | (Self::AdminPasskeySignInChallenge, Self::AdminPasskeySignInChallenge) => true,
+            | (Self::AdminPasskeySignInChallenge, Self::AdminPasskeySignInChallenge)
+            | (Self::ProjectBadgeToken, Self::ProjectBadgeToken) => true,
             (
                 Self::KeyCheck
                 | Self::AdminEmail
                 | Self::AdminRecoveryCode
-                | Self::AdminPasskeySignInChallenge,
+                | Self::AdminPasskeySignInChallenge
+                | Self::ProjectBadgeToken,
                 _,
             ) => false,
         }
@@ -172,6 +177,7 @@ impl KindId {
             Self::AdminEmail => "admin email",
             Self::AdminRecoveryCode => "admin recovery code",
             Self::AdminPasskeySignInChallenge => "admin passkey sign-in challenge",
+            Self::ProjectBadgeToken => "project badge token",
         }
     }
 
@@ -180,7 +186,7 @@ impl KindId {
             Self::KeyCheck => Some(TagId::KeyCheck),
             Self::AdminEmail => Some(TagId::AdminEmail),
             Self::AdminRecoveryCode => Some(TagId::AdminRecoveryCode),
-            Self::AdminPasskeySignInChallenge => None,
+            Self::AdminPasskeySignInChallenge | Self::ProjectBadgeToken => None,
         }
     }
 }
@@ -359,17 +365,57 @@ impl AdminPasskeySignInChallengeTag {
     }
 }
 
-const TAGGED_KINDS: [KindId; 4] = [
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectBadgeToken([u8; Self::BYTES]);
+
+impl Kind for ProjectBadgeToken {
+    const KIND: KindId = KindId::ProjectBadgeToken;
+}
+
+impl ProjectBadgeToken {
+    pub const BYTES: usize = 16;
+    pub const PROJECT_ID_BYTES: usize = 16;
+
+    #[must_use]
+    pub fn generate(indexes: &Indexes, project_public_id: &[u8; Self::PROJECT_ID_BYTES]) -> Self {
+        let tag = indexes.mac_bytes::<Self>(project_public_id);
+        let mut truncated = [0; Self::BYTES];
+        truncated.copy_from_slice(&tag[..Self::BYTES]);
+        Self(truncated)
+    }
+
+    #[must_use]
+    pub fn verifies(
+        indexes: &Indexes,
+        project_public_id: &[u8; Self::PROJECT_ID_BYTES],
+        token: &[u8; Self::BYTES],
+    ) -> bool {
+        indexes.mac_of_value::<Self>(project_public_id).verify_truncated_left(token).is_ok()
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::BYTES] {
+        &self.0
+    }
+}
+
+const TAGGED_KINDS: [KindId; 5] = [
     KeyCheckBlindIndex::KIND,
     AdminEmailLowerBlindIndex::KIND,
     AdminRecoveryCodeBlindIndex::KIND,
     AdminPasskeySignInChallengeTag::KIND,
+    ProjectBadgeToken::KIND,
 ];
 const STORED_TAG_IDS: [TagId; 3] =
     [KeyCheckBlindIndex::ID, AdminEmailLowerBlindIndex::ID, AdminRecoveryCodeBlindIndex::ID];
 
-const KIND_NAMES: [&str; 4] =
-    [KindId::ALL[0].name(), KindId::ALL[1].name(), KindId::ALL[2].name(), KindId::ALL[3].name()];
+const KIND_NAMES: [&str; 5] = [
+    KindId::ALL[0].name(),
+    KindId::ALL[1].name(),
+    KindId::ALL[2].name(),
+    KindId::ALL[3].name(),
+    KindId::ALL[4].name(),
+];
 
 const _: () = {
     assert!(TAGGED_KINDS.len() == KindId::ALL.len());
@@ -377,14 +423,17 @@ const _: () = {
     assert!(KindId::ALL[1].same(KindId::AdminEmail));
     assert!(KindId::ALL[2].same(KindId::AdminRecoveryCode));
     assert!(KindId::ALL[3].same(KindId::AdminPasskeySignInChallenge));
+    assert!(KindId::ALL[4].same(KindId::ProjectBadgeToken));
     assert!(TAGGED_KINDS[0].same(KindId::KeyCheck));
     assert!(TAGGED_KINDS[1].same(KindId::AdminEmail));
     assert!(TAGGED_KINDS[2].same(KindId::AdminRecoveryCode));
     assert!(TAGGED_KINDS[3].same(KindId::AdminPasskeySignInChallenge));
+    assert!(TAGGED_KINDS[4].same(KindId::ProjectBadgeToken));
     assert!(KindId::KeyCheck.index() == 0);
     assert!(KindId::AdminEmail.index() == 1);
     assert!(KindId::AdminRecoveryCode.index() == 2);
     assert!(KindId::AdminPasskeySignInChallenge.index() == 3);
+    assert!(KindId::ProjectBadgeToken.index() == 4);
     assert!(names_are_valid_and_distinct(&KIND_NAMES));
 };
 const _: () = {
@@ -404,6 +453,8 @@ const _: () = {
 };
 const _: () = assert!(AdminPasskeySignInChallengeTag::BYTES > 0);
 const _: () = assert!(AdminPasskeySignInChallengeTag::BYTES < MAC_BYTES);
+const _: () = assert!(ProjectBadgeToken::BYTES > 0);
+const _: () = assert!(ProjectBadgeToken::BYTES < MAC_BYTES);
 
 #[cfg(test)]
 mod tests {
@@ -448,6 +499,33 @@ mod tests {
             let mut forged = *tag.as_bytes();
             forged[index] ^= 1;
             assert!(!verifies(&indexes, &stamp, &forged), "{index}");
+        }
+    }
+
+    #[test]
+    fn a_project_badge_token_verifies_for_its_project_alone_under_its_key() {
+        let indexes = crate::testing::indexes();
+        let other_key = crate::Indexes::new(&crate::Key(Box::new([9; crate::KEY_BYTES].into())));
+        let project_id = [5; crate::ProjectBadgeToken::PROJECT_ID_BYTES];
+        let token = crate::ProjectBadgeToken::generate(&indexes, &project_id);
+        let full = indexes.mac_bytes::<crate::ProjectBadgeToken>(&project_id);
+
+        assert_eq!(token.as_bytes()[..], full[..crate::ProjectBadgeToken::BYTES]);
+        assert_eq!(token, crate::ProjectBadgeToken::generate(&indexes, &project_id));
+        assert!(crate::ProjectBadgeToken::verifies(&indexes, &project_id, token.as_bytes()));
+        assert!(!crate::ProjectBadgeToken::verifies(&other_key, &project_id, token.as_bytes()));
+        for index in 0..crate::ProjectBadgeToken::PROJECT_ID_BYTES {
+            let mut other_project = project_id;
+            other_project[index] ^= 1;
+            assert!(
+                !crate::ProjectBadgeToken::verifies(&indexes, &other_project, token.as_bytes()),
+                "{index}",
+            );
+        }
+        for index in 0..crate::ProjectBadgeToken::BYTES {
+            let mut forged = *token.as_bytes();
+            forged[index] ^= 1;
+            assert!(!crate::ProjectBadgeToken::verifies(&indexes, &project_id, &forged), "{index}");
         }
     }
 }

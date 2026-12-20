@@ -103,6 +103,7 @@ export type ProjectHeaderView = {
   managedInGit: boolean;
   configSyncError: string | null;
   configSyncErrorAt: string | null;
+  badgeToken: string | null;
 };
 
 export type ProjectFuzzingView = {

@@ -79,6 +79,17 @@ async fn send_http(
     headers: &[(&str, &str)],
     body: Vec<u8>,
 ) -> (http::StatusCode, Vec<u8>) {
+    let (status, _, bytes) = send_with_headers(addr, method, path, headers, body).await;
+    (status, bytes)
+}
+
+async fn send_with_headers(
+    addr: std::net::SocketAddr,
+    method: http::Method,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+) -> (http::StatusCode, http::HeaderMap, Vec<u8>) {
     let tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
     let io = hyper_util::rt::TokioIo::new(tcp);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
@@ -96,9 +107,10 @@ async fn send_http(
     let request = builder.body(http_body_util::Full::new(bytes::Bytes::from(body))).unwrap();
     let response = sender.send_request(request).await.unwrap();
     let status = response.status();
+    let headers = response.headers().clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes().to_vec();
     driver.abort();
-    (status, bytes)
+    (status, headers, bytes)
 }
 
 #[derive(Debug, Clone)]
@@ -615,7 +627,12 @@ impl WalkingHarness {
             notification_sender: None,
             webhook_trusted_senders: std::sync::Arc::clone(&trusted_senders),
         };
+        let (badges, _close_badges) = database_runtime::Database::build(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new("test-badges", std::num::NonZeroU16::MIN, wait),
+        );
         let webhook_state = handlers::rest::webhook::WebhookState {
+            badges: badges.pool(),
             database: public_db.pool(),
             secret: std::sync::Arc::new(WEBHOOK_SECRET.parse().unwrap()),
             trusted_senders,
@@ -763,6 +780,82 @@ fn pr_payload(
         }
     }))
     .unwrap()
+}
+
+#[tokio::test]
+async fn webhook_badges_only_show_the_latest_public_default_branch_run() {
+    let harness = WalkingHarness::start(false).await;
+    let addr = harness.webhook_addr;
+    let public =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "demo", 91001, false, "stable")
+            .await;
+    let private =
+        super::rest_tests::upsert_badge_project(&harness.grpc_url, "secret", 91002, true, "main")
+            .await;
+    let token = private.badge_token.unwrap();
+    let (db, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    for (id, branch, state) in
+        [(1, "stable", "failed"), (2, "stable", "succeeded"), (3, "other", "failed")]
+    {
+        super::rest_tests::insert_run(
+            &db,
+            public.id,
+            &format!("018f0000-0000-7000-8000-{id:012}"),
+            &format!("refs/heads/{branch}"),
+            state,
+        )
+        .await;
+    }
+    db.execute(
+        "INSERT INTO runs \
+         (public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number, \
+          actor, state, version, created_at, updated_at) \
+         VALUES ('018f0000-0000-7000-8000-000000000004', $1, 'pull_request', \
+                 'refs/pull/42/head', repeat('a', 40), repeat('b', 40), 42, \
+                 'alice', 'pending', 1, now(), now())",
+        &[&public.id],
+    )
+    .await
+    .unwrap();
+
+    for path in [
+        "/badges/demo.svg",
+        "/badges/demo.svg?branch=other",
+        "/badges/demo.svg?branch=other&branch=other&token=%FF",
+    ] {
+        let (status, headers, body) =
+            send_with_headers(addr, http::Method::GET, path, &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::OK);
+        assert_eq!(headers["content-type"], "image/svg+xml; charset=utf-8");
+        assert_eq!(headers["cache-control"], "no-cache");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        let svg = String::from_utf8(body).unwrap();
+        assert!(svg.contains("<title>build: passing</title>"), "{svg}");
+    }
+
+    let missing = send_http(addr, http::Method::GET, "/badges/missing.svg", &[], Vec::new()).await;
+    assert_eq!(missing.0, http::StatusCode::NOT_FOUND);
+    for path in [
+        "/badges/secret.svg",
+        &format!("/badges/secret.svg?token={token}"),
+        "/badges/demo",
+        "/badges/%FF.svg",
+        "/badges/!.svg",
+        "/badges/demo/extra.svg",
+    ] {
+        assert_eq!(send_http(addr, http::Method::GET, path, &[], Vec::new()).await, missing);
+    }
+    for method in [http::Method::POST, http::Method::HEAD] {
+        let (status, _) = send_http(addr, method, "/badges/demo.svg", &[], Vec::new()).await;
+        assert_eq!(status, http::StatusCode::METHOD_NOT_ALLOWED);
+    }
+    let (status, _) = send_http(addr, http::Method::GET, "/badges/demo.svg", &[], vec![1]).await;
+    assert_eq!(status, http::StatusCode::PAYLOAD_TOO_LARGE);
+    let (status, _) =
+        send_http(addr, http::Method::POST, "/webhooks/grafana", &[], Vec::new()).await;
+    assert_eq!(status, http::StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

@@ -2,21 +2,40 @@ use tracing::Instrument as _;
 
 #[derive(Clone)]
 pub struct WebhookState {
+    pub badges: database::Pool,
     pub database: database::Pool,
     pub secret: std::sync::Arc<features::github::WebhookSecret>,
     pub trusted_senders: std::sync::Arc<features::github::TrustedSenders>,
 }
 
-fn webhook_routes() -> crate::rest::budgeted::BudgetedRouter<WebhookState> {
+fn webhook_routes(badges: database::Pool) -> crate::rest::budgeted::BudgetedRouter<WebhookState> {
     crate::rest::budgeted::BudgetedRouter::new(
         database::Budget::of(1),
         axum::Router::new().route("/webhooks/github", axum::routing::post(handle_github_webhook)),
     )
+    .merge(crate::rest::badges::public_routes(badges))
+}
+
+async fn reject_badge_body(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, crate::rest::Refusal> {
+    use axum::body::HttpBody as _;
+    if crate::rest::matched_route(request.extensions()) == Some(crate::rest::badges::ROUTE)
+        && !request.body().is_end_stream()
+    {
+        return Err(crate::rest::Refusal::new(
+            axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+            "badges take no request body",
+        ));
+    }
+    Ok(next.run(request).await)
 }
 
 pub fn router(state: WebhookState) -> axum::Router {
-    let routes = crate::rest::with_fallbacks(webhook_routes())
-        .layer(axum::middleware::from_fn(crate::rest::read_body));
+    let routes = crate::rest::with_fallbacks(webhook_routes(state.badges.clone()))
+        .layer(axum::middleware::from_fn(crate::rest::read_body))
+        .layer(axum::middleware::from_fn(reject_badge_body));
     crate::rest::outer_layers_with_limit(routes, features::github::WEBHOOK_PAYLOAD_BYTES_MAX)
         .with_state(state)
 }
@@ -24,11 +43,13 @@ pub fn router(state: WebhookState) -> axum::Router {
 pub fn router_with<C: crate::rest::InService + Clone>(
     state: WebhookState,
 ) -> crate::rest::Served<C> {
-    crate::rest::served_with_limit::<_, C>(
-        webhook_routes(),
+    let mut served = crate::rest::served_with_limit::<_, C>(
+        webhook_routes(state.badges.clone()),
         features::github::WEBHOOK_PAYLOAD_BYTES_MAX,
     )
-    .with_state(state)
+    .with_state(state);
+    served.router = served.router.layer(axum::middleware::from_fn(reject_badge_body));
+    served
 }
 
 enum HeaderLookup<'a> {
