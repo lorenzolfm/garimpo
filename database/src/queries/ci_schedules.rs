@@ -96,6 +96,7 @@ pub async fn delete_removed_ci_schedules(
     .await
 }
 
+#[cfg(feature = "testing")]
 pub async fn list_for_project(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
