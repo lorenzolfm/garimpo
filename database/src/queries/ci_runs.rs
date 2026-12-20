@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::PgArrayExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
+use diesel::PgJsonbExpressionMethods as _;
 use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
@@ -1678,6 +1679,7 @@ async fn apply_cancellation(
     )
     .set((
         crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::finished_at.eq(Some(now.get())),
         summary.map(|summary| crate::schema::jobs::summary_markdown.eq(Some(summary))),
@@ -2020,7 +2022,10 @@ type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
     crate::schema::jobs::attempt,
     crate::schema::jobs::github_check_run_id,
     crate::schema::jobs::created_at,
-    crate::schema::jobs::updated_at,
+    crate::queries::sql_functions::greatest_with_optional_timestamp<
+        crate::schema::jobs::updated_at,
+        crate::schema::jobs::retry_at,
+    >,
 >;
 
 fn job_queued_at() -> JobQueuedAt {
@@ -2031,8 +2036,25 @@ fn job_queued_at() -> JobQueuedAt {
         crate::schema::jobs::attempt,
         crate::schema::jobs::github_check_run_id,
         crate::schema::jobs::created_at,
-        crate::schema::jobs::updated_at,
+        crate::queries::sql_functions::greatest_with_optional_timestamp(
+            crate::schema::jobs::updated_at,
+            crate::schema::jobs::retry_at,
+        ),
     )
+}
+
+type JobReady = diesel::dsl::And<
+    diesel::dsl::IsNotNull<JobQueuedAt>,
+    diesel::dsl::Or<
+        diesel::dsl::IsNull<crate::schema::jobs::retry_at>,
+        diesel::dsl::Le<crate::schema::jobs::retry_at, time::OffsetDateTime>,
+    >,
+>;
+
+fn job_ready(now: time::OffsetDateTime) -> JobReady {
+    job_queued_at()
+        .is_not_null()
+        .and(crate::schema::jobs::retry_at.is_null().or(crate::schema::jobs::retry_at.le(now)))
 }
 
 type JobSecretNames = crate::queries::sql_functions::job_secret_names<
@@ -2095,7 +2117,7 @@ async fn steps_waiting_for_deploy_worker(
         .filter(crate::schema::jobs::id.eq_any(&queued))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
         .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
-        .filter(job_queued_at().is_not_null())
+        .filter(job_ready(connection.now().get()))
         .filter(run_may_receive_secrets())
         .select(crate::schema::jobs::id)
         .load_at_most(connection, RUN_JOBS_MAX)
@@ -2133,7 +2155,7 @@ pub async fn deploy_waits_begun_by(
                 .eq_any(changed)
                 .or(crate::schema::jobs::depends_on.overlaps_with(dependencies)),
         )
-        .filter(job_queued_at().is_not_null())
+        .filter(job_ready(connection.now().get()))
         .filter(run_may_receive_secrets())
         .select(DeployWait::as_select())
         .order(crate::schema::jobs::id.asc())
@@ -2280,7 +2302,7 @@ async fn find_eligible_job(
             .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
             .filter(crate::schema::jobs::required_arch.eq(worker.arch))
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
-            .filter(job_queued_at().is_not_null())
+            .filter(job_ready(connection.now().get()))
             .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -2420,6 +2442,7 @@ async fn skip_replaced_step(
     )
     .set((
         crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+        crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::condition_skipped.eq(Some(crate::types::Tautology)),
         crate::schema::jobs::replaced_by_run_id.eq(Some(replacement)),
         crate::schema::jobs::finished_at.eq(Some(now.get())),
@@ -2644,6 +2667,7 @@ async fn lease_job_inner(
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Leased),
                 crate::schema::jobs::attempt.eq(next_attempt),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::worker_id.eq(Some(worker_id)),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
@@ -2659,6 +2683,7 @@ async fn lease_job_inner(
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Leased),
                 crate::schema::jobs::attempt.eq(next_attempt),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::worker_id.eq(Some(worker_id)),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
@@ -3136,6 +3161,17 @@ async fn try_requeue_job(
     let infrastructure = matches!(completion, JobCompletion::InfraFailed { .. });
     let attempts = crate::schema::jobs::attempt.cast::<diesel::sql_types::SmallInt>();
     let limit = crate::schema::jobs::max_attempts.cast::<diesel::sql_types::SmallInt>();
+    let deadline = diesel::dsl::case_when(
+        attempts.eq(1),
+        (now.get() + time::Duration::minutes(1)).into_sql::<diesel::sql_types::Timestamptz>(),
+    )
+    .otherwise(now.get() + time::Duration::minutes(5));
+    let retry_at = diesel::dsl::case_when(
+        crate::schema::jobs::spec_json
+            .has_key("retries")
+            .and((!infrastructure).into_sql::<diesel::sql_types::Bool>()),
+        deadline,
+    );
     let requeued: Option<JobRow> = diesel::update(
         crate::schema::jobs::table
             .filter(crate::schema::jobs::id.eq(job_id))
@@ -3155,6 +3191,7 @@ async fn try_requeue_job(
     )
     .set((
         crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+        crate::schema::jobs::retry_at.eq(retry_at),
         crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
@@ -4003,7 +4040,7 @@ pub async fn refuse_steps_without_secrets(
         .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
         .filter(declares_secrets())
         .filter(diesel::dsl::not(run_may_receive_secrets()))
-        .filter(job_queued_at().is_not_null())
+        .filter(job_ready(connection.now().get()))
         .select(RefusedStepRow::as_select())
         .order(crate::schema::jobs::id.asc())
         .load_page(connection, batch)
@@ -4084,6 +4121,7 @@ pub async fn refuse_steps_without_secrets(
             )
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Failed),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::summary_markdown.eq(Some(&summary)),
                 crate::schema::jobs::finished_at.eq(Some(now.get())),
                 crate::schema::jobs::updated_at.eq(now),
@@ -4409,6 +4447,7 @@ impl<'a> RerunPlan<'a> {
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Queued),
                 crate::schema::jobs::max_attempts.eq(next_max),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
@@ -4717,6 +4756,14 @@ impl NewJobSpec {
                         SKIP_REASON_KEY: SKIP_REASON_PATHS,
                     });
         }
+        if let Some(retries) = spec.get("retries") {
+            let Some(count @ 1..=3) = retries.as_i64() else {
+                return false;
+            };
+            if i64::from(self.max_attempts.get()) != count + 1 {
+                return false;
+            }
+        }
         if let Some(opt_in) = spec.get("skip_if_newer_ready") {
             if !opt_in.is_boolean() {
                 return false;
@@ -4727,7 +4774,10 @@ impl NewJobSpec {
             if secrets.is_empty() || !secrets.iter().all(serde_json::Value::is_string) {
                 return false;
             }
-        } else if spec.get("allow_failure").is_none() && spec.get("when_status").is_none() {
+        } else if spec.get("allow_failure").is_none()
+            && spec.get("when_status").is_none()
+            && spec.get("retries").is_none()
+        {
             return true;
         }
         let Ok(policy) = StepPolicy::parse(&self.spec_json) else {
@@ -4917,6 +4967,7 @@ async fn reconcile_run_state_locked(
         )
         .set((
             crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+            crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::condition_skipped.eq(skipped),
             crate::schema::jobs::finished_at.eq(Some(now.get())),
             crate::schema::jobs::updated_at.eq(now),

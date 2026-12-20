@@ -3120,6 +3120,9 @@ fn plan_eval_jobs(
             ));
         }
 
+        if let Some(retries) = step.max_attempts.delayed_retries() {
+            spec.insert("retries".to_owned(), serde_json::json!(retries));
+        }
         if step.allow_failure {
             spec.insert("allow_failure".to_owned(), serde_json::Value::Bool(true));
         }
@@ -4931,12 +4934,14 @@ async fn execute(
         );
     };
     logs.system(&format!(
-        "garimpo-worker {} on {}: job {} `{}` of run {}, {} {} at {}",
+        "garimpo-worker {} on {}: job {} `{}` of run {}, attempt {}/{}, {} {} at {}",
         crate::VERSION,
         context.options.name,
         job.id,
         job.name,
         run.id,
+        job.attempt,
+        job.max_attempts,
         project.slug,
         run.ref_name,
         run.head_sha
@@ -8387,7 +8392,7 @@ when.paths = ["docs/**"]
             "command = \"echo unreachable\"\n",
             "[[steps]]\n",
             "name = \"flaky\"\n",
-            "max_attempts = 3\n",
+            "retries = 2\n",
             "allow_failure = true\n",
             "command = \"echo flaky\"\n",
             "[[steps]]\n",
@@ -8416,6 +8421,7 @@ when.paths = ["docs/**"]
         let flaky_spec: serde_json::Value = serde_json::from_str(&flaky.spec_json).unwrap();
         assert_eq!(flaky_spec["ci_toml_step"], "flaky");
         assert_eq!(flaky_spec["allow_failure"], true);
+        assert_eq!(flaky_spec["retries"], 2);
         assert!(flaky_spec.get("when_status").is_none());
 
         let on_fail = recovery_planned.jobs.iter().find(|job| job.name == "on-fail").unwrap();
