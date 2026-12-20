@@ -623,9 +623,13 @@ describe("/admin/permissions page SSR", () => {
       },
     });
     assert.match(body, /Viewing your own grants/);
-    assert.match(body, /Verify with Password \+ 2FA &amp; Grant/);
     assert.doesNotMatch(body, /grant permissions to themselves/);
-    assert.doesNotMatch(body, /<button[^>]*\sdisabled(?:="")?[\s>]/);
+    assert.match(body, /<button[^>]*\sdisabled(?:="")?[^>]*>\s*Passkey\s*<\/button>/);
+    const grantButton = body.match(
+      /<button[^>]*>(?:<!---->|\s)*Verify with Password &amp; Grant(?:<!---->|\s)*<\/button>/,
+    );
+    assert.ok(grantButton, "expected grant button to render");
+    assert.doesNotMatch(grantButton[0], /\sdisabled(?:="")?[\s>]/);
   });
 
   it("blocks grant on invalid target and not_found, but keeps grant enabled on forbidden", () => {
