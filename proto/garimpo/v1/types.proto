@@ -93,6 +93,7 @@ enum JobState {
   JOB_STATE_CRASHED = 10;
   JOB_STATE_INCOMPLETE = 11;
   JOB_STATE_PREEMPTED = 12;
+  JOB_STATE_SKIPPED = 13;
 }
 
 enum JobLogStream {

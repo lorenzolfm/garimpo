@@ -1001,7 +1001,9 @@ pub fn run_check_run_output(
                         if job.is_allowed_failure() { "failed (allowed)" } else { "failed" };
                     (label, summary_markdown.as_ref().map_or("", |text| text.as_str()))
                 },
-                database::queries::ci_runs::JobLifecycle::Skipped { .. } => ("skipped", ""),
+                database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => {
+                    ("skipped", reason.describe())
+                },
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     summary_markdown, ..
                 } => ("cancelled", summary_markdown.as_ref().map_or("", |text| text.as_str())),
@@ -1189,9 +1191,9 @@ pub fn check_run_output_header(
             };
             (title, summary)
         },
-        database::queries::ci_runs::JobLifecycle::Skipped { .. } => (
+        database::queries::ci_runs::JobLifecycle::Skipped { reason, .. } => (
             format!("{name}: skipped"),
-            format!("The step condition did not match in run #{run_id}."),
+            format!("{} Run #{run_id} on `{ref_name}`.", reason.describe()),
         ),
         database::queries::ci_runs::JobLifecycle::Cancelled { summary_markdown, .. } => {
             let title = match mode {
@@ -3883,14 +3885,17 @@ mod tests {
         context.jobs.push(make_job(
             3,
             "report",
-            database::queries::ci_runs::JobLifecycle::Skipped { finished_at: now },
+            database::queries::ci_runs::JobLifecycle::Skipped {
+                reason: database::queries::ci_runs::SkipReason::Paths,
+                finished_at: now,
+            },
         ));
         let (_, summary, text) = crate::github::run_check_run_output(&context);
         assert!(summary.contains("1 allowed failure, 1 skipped"));
         assert!(!summary.contains("all 1"));
         let table = text.unwrap();
         assert!(table.contains("timed_out (allowed)"));
-        assert!(table.contains("skipped"));
+        assert!(table.contains("`skipped` | No changed file matches when.paths. |"), "{table}");
         for index in [0, 2] {
             assert_eq!(
                 crate::github::conclusion_for_job(

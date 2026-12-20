@@ -565,7 +565,7 @@ fn parse_new_jobs(
         };
         if !job.valid_step_policy() {
             return Err(tonic::Status::invalid_argument(
-                "invalid jobs.spec_json allow_failure or when_status for this CI step",
+                "invalid jobs.spec_json allow_failure, when_status or skip_reason for this CI step",
             ));
         }
         parsed.push(job);
@@ -1014,14 +1014,14 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
                 exit_code.map(std::num::NonZeroI32::get),
             ),
-            database::queries::ci_runs::JobLifecycle::Skipped { finished_at } => (
-                crate::proto::JobState::Cancelled,
+            database::queries::ci_runs::JobLifecycle::Skipped { reason, finished_at } => (
+                crate::proto::JobState::Skipped,
                 None,
                 0,
                 None,
                 None,
                 Some(crate::grpc::timestamp(*finished_at)),
-                Some("Skipped because the step condition did not match.".to_owned()),
+                Some(reason.describe().to_owned()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Cancelled {

@@ -1913,7 +1913,8 @@ pub(crate) async fn execute(
                         run: map_run(project_public_id, &project_slug, &run),
                         jobs: jobs
                             .into_iter()
-                            .map(|item| McpJobOutput {
+                            .map(|item| (item.job.skip_reason(), item))
+                            .map(|(skipped, item)| McpJobOutput {
                                 id: *item.job.id,
                                 public_id: item.job.public_id.to_string(),
                                 name: item.job.name.into_string(),
@@ -1926,17 +1927,22 @@ pub(crate) async fn execute(
                                     .into_iter()
                                     .flatten()
                                     .collect(),
-                                state: item.job.state.as_str().to_owned(),
+                                state: skipped
+                                    .map_or(item.job.state.as_str(), |_| "skipped")
+                                    .to_owned(),
                                 attempt: *item.job.attempt,
                                 max_attempts: *item.job.max_attempts,
                                 worker_name: item
                                     .worker_name
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
-                                summary_markdown: item
-                                    .job
-                                    .summary_markdown
-                                    .map(database::types::SummaryMarkdown::into_string),
+                                summary_markdown: skipped
+                                    .map(|reason| reason.describe().to_owned())
+                                    .or_else(|| {
+                                        item.job
+                                            .summary_markdown
+                                            .map(database::types::SummaryMarkdown::into_string)
+                                    }),
                                 created_at: format_timestamp(item.job.created_at),
                                 started_at: item.job.started_at.map(format_timestamp),
                                 stopping_at: item.job.stopping_at.map(format_timestamp),
