@@ -33,6 +33,7 @@ pub struct Claude {
     binary: String,
     model: Option<String>,
     environment: crate::harness::Environment,
+    work_root: std::path::PathBuf,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -162,8 +163,9 @@ impl Claude {
         binary: String,
         model: Option<String>,
         environment: crate::harness::Environment,
+        work_root: std::path::PathBuf,
     ) -> Self {
-        Self { binary, model, environment }
+        Self { binary, model, environment, work_root }
     }
 
     fn command(&self, work_dir: &crate::process::WorkDir) -> tokio::process::Command {
@@ -240,7 +242,7 @@ impl Claude {
         cancel: tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let failed = crate::harness::Outcome::Failed { usage: None };
-        let work_dir = match crate::process::WorkDir::new() {
+        let work_dir = match crate::process::WorkDir::new(&self.work_root) {
             Ok(work_dir) => work_dir,
             Err(error) => {
                 tracing::error!(%error, "failed to make an empty work folder");

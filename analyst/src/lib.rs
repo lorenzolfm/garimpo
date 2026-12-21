@@ -77,9 +77,15 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let Some(bearer) = paired.await.map_err(Error::Credential)? else {
             return Ok(());
         };
-        let harnesses: Vec<Box<dyn crate::harness::Harness>> = vec![Box::new(
-            crate::claude::Claude::new(options.claude_binary, options.claude_model, environment),
-        )];
+        let work_root = options.state_dir.join("work");
+        crate::process::clean_work_root(&work_root);
+        let harnesses: Vec<Box<dyn crate::harness::Harness>> =
+            vec![Box::new(crate::claude::Claude::new(
+                options.claude_binary,
+                options.claude_model,
+                environment,
+                work_root,
+            ))];
         let settings = crate::agent::Settings::new(options.mcp_url);
         crate::agent::work(&crate::agent::client(channel, bearer), &harnesses, &settings, &stop)
             .await

@@ -104,22 +104,92 @@ pub(crate) async fn run(
     }
 }
 
+const WORK_DIR_ATTEMPTS_MAX: usize = 16;
+const WORK_DIR_NONCE_BYTES: usize = 16;
+
+fn ensure_work_root(base_dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(base_dir)?;
+    let metadata = std::fs::symlink_metadata(base_dir)?;
+    if !metadata.file_type().is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "work root is not a directory",
+        ));
+    }
+    if metadata.permissions().mode() & 0o077 != 0 {
+        tracing::warn!(path = %base_dir.display(), "others could access the work root");
+        std::fs::set_permissions(base_dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+pub(crate) fn clean_work_root(base_dir: &std::path::Path) {
+    let metadata = match std::fs::symlink_metadata(base_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+        Err(error) => {
+            tracing::warn!(path = %base_dir.display(), %error, "failed to inspect the work root");
+            return;
+        },
+    };
+    if !metadata.file_type().is_dir() {
+        tracing::warn!(path = %base_dir.display(), "work root is not a directory");
+        return;
+    }
+    let entries = match std::fs::read_dir(base_dir) {
+        Ok(entries) => entries,
+        Err(error) => {
+            tracing::warn!(path = %base_dir.display(), %error, "failed to read the work root");
+            return;
+        },
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(path = %base_dir.display(), %error, "failed to list a work entry");
+                continue;
+            },
+        };
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = removed {
+            tracing::warn!(path = %path.display(), %error, "failed to remove a stale work entry");
+        }
+    }
+}
+
 pub(crate) struct WorkDir(std::path::PathBuf);
 
 impl WorkDir {
-    pub(crate) fn new() -> std::io::Result<Self> {
+    pub(crate) fn new(base_dir: &std::path::Path) -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt as _;
-        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("garimpo-analyst-{}-{count}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
+
+        ensure_work_root(base_dir)?;
+        for _ in 0..WORK_DIR_ATTEMPTS_MAX {
+            let mut nonce = [0_u8; WORK_DIR_NONCE_BYTES];
+            getrandom::fill(&mut nonce).map_err(|error| {
+                std::io::Error::other(format!("random work folder name: {error}"))
+            })?;
+            let name = format!("{:032x}", u128::from_le_bytes(nonce));
+            let path = base_dir.join(name);
+            match std::fs::DirBuilder::new().mode(0o700).create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {},
+                Err(error) => return Err(error),
+            }
         }
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to make a unique work folder",
+        ))
     }
 
     pub(crate) fn path(&self) -> &std::path::Path {
@@ -132,5 +202,119 @@ impl Drop for WorkDir {
         if let Err(error) = std::fs::remove_dir_all(&self.0) {
             tracing::warn!(path = %self.0.display(), %error, "failed to remove a work folder");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct TempRoot(std::path::PathBuf);
+
+    impl TempRoot {
+        fn new(label: &str) -> Self {
+            let mut nonce = [0_u8; 8];
+            getrandom::fill(&mut nonce).unwrap();
+            let suffix = u64::from_le_bytes(nonce);
+            let path = std::env::temp_dir()
+                .join(format!("analyst-process-{label}-{}-{suffix:016x}", std::process::id()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            drop(std::fs::remove_dir_all(&self.0));
+        }
+    }
+
+    struct TempFile(std::path::PathBuf);
+
+    impl Drop for TempFile {
+        fn drop(&mut self) {
+            drop(std::fs::remove_file(&self.0));
+        }
+    }
+
+    #[test]
+    fn work_dir_is_private_random_and_cleaned_up_on_drop() {
+        let root = TempRoot::new("private");
+        let work_root = root.0.join("work");
+        let first = crate::process::WorkDir::new(&work_root).unwrap();
+        let second = crate::process::WorkDir::new(&work_root).unwrap();
+
+        assert_eq!(std::fs::metadata(&work_root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(first.path().parent(), Some(work_root.as_path()));
+        assert_eq!(second.path().parent(), Some(work_root.as_path()));
+        assert_ne!(first.path(), second.path());
+
+        for dir in [&first, &second] {
+            let name = dir.path().file_name().unwrap().to_str().unwrap();
+            assert_eq!(name.len(), 32);
+            assert!(
+                name.bytes().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            );
+            assert_eq!(std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        let first_path = first.path().to_owned();
+        let second_path = second.path().to_owned();
+        drop(first);
+        assert!(!first_path.exists());
+        assert!(second_path.exists());
+        drop(second);
+        assert!(!second_path.exists());
+    }
+
+    #[test]
+    fn work_dir_tightens_base_permissions_and_refuses_symlinks() {
+        let root = TempRoot::new("perms");
+        let work_root = root.0.join("work");
+        std::fs::create_dir_all(&work_root).unwrap();
+        std::fs::set_permissions(&work_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dir = crate::process::WorkDir::new(&work_root).unwrap();
+        assert_eq!(std::fs::metadata(&work_root).unwrap().permissions().mode() & 0o777, 0o700);
+        drop(dir);
+
+        let target = root.0.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = root.0.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let error = crate::process::WorkDir::new(&link).err().unwrap();
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn work_dir_ignores_predicted_temp_dir_entry() {
+        let root = TempRoot::new("predicted");
+        let predicted =
+            std::env::temp_dir().join(format!("garimpo-analyst-{}-0", std::process::id()));
+        std::fs::write(&predicted, b"keep").unwrap();
+        let _guard = TempFile(predicted.clone());
+
+        let work_root = root.0.join("work");
+        let dir = crate::process::WorkDir::new(&work_root).unwrap();
+        assert_eq!(dir.path().parent(), Some(work_root.as_path()));
+        assert_eq!(std::fs::read(&predicted).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn clean_work_root_removes_stale_entries() {
+        let root = TempRoot::new("clean");
+        let work_root = root.0.join("work");
+        crate::process::clean_work_root(&work_root);
+
+        let stale_dir = work_root.join("deadbeef");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("leftover"), b"x").unwrap();
+        let stale_file = work_root.join("stray");
+        std::fs::write(&stale_file, b"y").unwrap();
+
+        crate::process::clean_work_root(&work_root);
+        assert!(work_root.is_dir());
+        assert!(!stale_dir.exists());
+        assert!(!stale_file.exists());
     }
 }
