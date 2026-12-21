@@ -179,7 +179,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
       enabled: true,
       mode: "gate",
     },
-    fuzzing: { unacknowledgedCrashes: [] },
+    fuzzTargetCount: 0,
+    unacknowledgedCrashCount: 0,
     windowDays: 30,
     state: { kind: "performance_error", selectedCheck: null, problem: "timeout" },
     observability: {

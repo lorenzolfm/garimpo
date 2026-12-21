@@ -36,6 +36,7 @@ pub mod outbox;
 pub mod performance;
 pub mod ping;
 pub mod projects;
+pub mod pull_request_sync;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;

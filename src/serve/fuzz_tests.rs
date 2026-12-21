@@ -3011,3 +3011,407 @@ ci_slot_weight = 3
     shutdown.cancel();
     worker_task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_project_fuzz_summary_matches_get_project_fuzzing_across_crash_states() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let (project, target) = setup_fuzz_project(&mut projects).await;
+
+    let pool = database::testing::pool(
+        served.test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+    )
+    .unwrap();
+
+    let missing_lookup = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest { lookup: None })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_lookup.code(), tonic::Code::InvalidArgument);
+
+    let invalid_slug = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                "BAD SLUG".to_owned(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_slug.code(), tonic::Code::InvalidArgument);
+
+    let invalid_public_id = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::PublicId(
+                "not-a-uuid".to_owned(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_public_id.code(), tonic::Code::InvalidArgument);
+
+    let not_found = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                "no-such-project".to_owned(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(not_found.code(), tonic::Code::NotFound);
+
+    let summary_zero_slug = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let summary_zero_id = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::PublicId(
+                project.public_id.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_zero = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_zero_slug.fuzz_target_count, 1);
+    assert_eq!(summary_zero_slug.unacknowledged_crash_group_count, 0);
+    assert_eq!(
+        usize::try_from(summary_zero_slug.fuzz_target_count).unwrap(),
+        full_zero.targets.len()
+    );
+    assert_eq!(
+        usize::try_from(summary_zero_slug.unacknowledged_crash_group_count).unwrap(),
+        full_zero.unacknowledged_crashes.len()
+    );
+    assert_eq!(summary_zero_id.fuzz_target_count, summary_zero_slug.fuzz_target_count);
+    assert_eq!(
+        summary_zero_id.unacknowledged_crash_group_count,
+        summary_zero_slug.unacknowledged_crash_group_count
+    );
+
+    let triggered = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: project.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: TEST_HEAD_SHA.to_owned(),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::TriggerJobInput {
+                name: "fuzz:cbor_reader".to_owned(),
+                kind: Some(crate::proto::JobKindChoice {
+                    kind: Some(crate::proto::job_kind_choice::Kind::Fuzz(())),
+                }),
+                target_public_id: Some(target.public_id.clone()),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchChoice {
+                    arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab".to_owned()],
+                spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
+                max_attempts: None,
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let job_id = database::types::JobId::try_from(triggered.jobs[0].id).unwrap();
+
+    let insert_crash = |pool: database::Pool, idx: u8, signature: &'static str| async move {
+        pool.write(async move |connection| {
+            let row = database::queries::runs::insert_job_artifact(
+                connection,
+                &database::queries::runs::NewJobArtifact {
+                    job_id,
+                    kind: database::types::ArtifactKind::Crash,
+                    relative_path: format!("crashes/crash-{idx}.bin").parse().unwrap(),
+                    size_bytes: database::types::NonNegativeBigint::try_from(4_i64).unwrap(),
+                    sha256: database::types::Sha256Digest::from([idx; 32]),
+                    metadata_json: serde_json::json!({
+                        "filename": format!("cbor_reader-panic-{idx}.bin"),
+                        "target": "cbor_reader",
+                        "kind": "panic",
+                        "signature": signature,
+                    }),
+                },
+            )
+            .await?;
+            Ok(row.public_id.to_string())
+        })
+        .await
+        .unwrap()
+    };
+
+    let sig_a_first = insert_crash(pool.clone(), 1, "cbor_reader-panic-sig-a").await;
+    let summary_single = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_single = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_single.unacknowledged_crash_group_count, 1);
+    assert_eq!(
+        usize::try_from(summary_single.unacknowledged_crash_group_count).unwrap(),
+        full_single.unacknowledged_crashes.len()
+    );
+
+    let sig_a_second = insert_crash(pool.clone(), 2, "cbor_reader-panic-sig-a").await;
+    let other_sig_crash = insert_crash(pool.clone(), 3, "cbor_reader-panic-sig-b").await;
+
+    let summary_dups = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_dups = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_dups.unacknowledged_crash_group_count, 2);
+    assert_eq!(
+        usize::try_from(summary_dups.unacknowledged_crash_group_count).unwrap(),
+        full_dups.unacknowledged_crashes.len()
+    );
+
+    runs.acknowledge_crash(crate::proto::AcknowledgeCrashRequest {
+        artifact_public_id: sig_a_first,
+        acknowledge_matching_signature: false,
+    })
+    .await
+    .unwrap();
+
+    let summary_partial_ack = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_partial_ack = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_partial_ack.unacknowledged_crash_group_count, 2);
+    assert_eq!(
+        usize::try_from(summary_partial_ack.unacknowledged_crash_group_count).unwrap(),
+        full_partial_ack.unacknowledged_crashes.len()
+    );
+
+    runs.acknowledge_crash(crate::proto::AcknowledgeCrashRequest {
+        artifact_public_id: sig_a_second,
+        acknowledge_matching_signature: true,
+    })
+    .await
+    .unwrap();
+
+    let summary_mixed = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_mixed = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_mixed.unacknowledged_crash_group_count, 1);
+    assert_eq!(
+        usize::try_from(summary_mixed.unacknowledged_crash_group_count).unwrap(),
+        full_mixed.unacknowledged_crashes.len()
+    );
+    assert_eq!(full_mixed.acknowledged_crashes.len(), 1);
+
+    runs.acknowledge_crash(crate::proto::AcknowledgeCrashRequest {
+        artifact_public_id: other_sig_crash,
+        acknowledge_matching_signature: true,
+    })
+    .await
+    .unwrap();
+
+    let summary_all_acked = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let full_all_acked = runs
+        .get_project_fuzzing(crate::proto::GetProjectFuzzingRequest {
+            lookup: Some(crate::proto::get_project_fuzzing_request::Lookup::Slug(
+                project.slug.clone(),
+            )),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(summary_all_acked.unacknowledged_crash_group_count, 0);
+    assert_eq!(
+        usize::try_from(summary_all_acked.unacknowledged_crash_group_count).unwrap(),
+        full_all_acked.unacknowledged_crashes.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn get_crash_report_total_occurrence_count_exceeds_occurrences_cap() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut runs = RunsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let (project, target) = setup_fuzz_project(&mut projects).await;
+
+    let pool = database::testing::pool(
+        served.test_database.url(),
+        std::num::NonZeroU16::new(2).unwrap(),
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+    )
+    .unwrap();
+
+    let triggered = runs
+        .trigger_run(crate::proto::RunsServiceTriggerRunRequest {
+            project_public_id: project.public_id.clone(),
+            trigger_event: Some(crate::proto::RunTriggerEventChoice {
+                event: Some(crate::proto::run_trigger_event_choice::Event::Manual(())),
+            }),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: TEST_HEAD_SHA.to_owned(),
+            base_sha: None,
+            pr_number: None,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                crate::proto::TriggerJobInput {
+                    name: "fuzz:cbor_reader:1".to_owned(),
+                    kind: Some(crate::proto::JobKindChoice {
+                        kind: Some(crate::proto::job_kind_choice::Kind::Fuzz(())),
+                    }),
+                    target_public_id: Some(target.public_id.clone()),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchChoice {
+                        arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
+                    max_attempts: None,
+                },
+                crate::proto::TriggerJobInput {
+                    name: "fuzz:cbor_reader:2".to_owned(),
+                    kind: Some(crate::proto::JobKindChoice {
+                        kind: Some(crate::proto::job_kind_choice::Kind::Fuzz(())),
+                    }),
+                    target_public_id: Some(target.public_id.clone()),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchChoice {
+                        arch: Some(crate::proto::worker_arch_choice::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab".to_owned()],
+                    spec_json: serde_json::json!({ "target": "cbor_reader" }).to_string(),
+                    max_attempts: None,
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let job_ids = [
+        database::types::JobId::try_from(triggered.jobs[0].id).unwrap(),
+        database::types::JobId::try_from(triggered.jobs[1].id).unwrap(),
+    ];
+
+    let total_inserted: u32 = 70;
+    let first_artifact_id = pool
+        .write(async move |connection| {
+            let mut first = String::new();
+            for index in 0..total_inserted {
+                let job_id = job_ids[usize::from(index >= 35)];
+                let digest_byte = u8::try_from(index).unwrap();
+                let row = database::queries::runs::insert_job_artifact(
+                    connection,
+                    &database::queries::runs::NewJobArtifact {
+                        job_id,
+                        kind: database::types::ArtifactKind::Crash,
+                        relative_path: format!("crashes/cap-{index}.bin").parse().unwrap(),
+                        size_bytes: database::types::NonNegativeBigint::try_from(4_i64).unwrap(),
+                        sha256: database::types::Sha256Digest::from([digest_byte; 32]),
+                        metadata_json: serde_json::json!({
+                            "filename": format!("cbor_reader-cap-{index}.bin"),
+                            "target": "cbor_reader",
+                            "kind": "panic",
+                            "signature": "cbor_reader-panic-many",
+                        }),
+                    },
+                )
+                .await?;
+                if index == 0 {
+                    first = row.public_id.to_string();
+                }
+            }
+            Ok(first)
+        })
+        .await
+        .unwrap();
+
+    let report = runs
+        .get_crash_report(crate::proto::GetCrashReportRequest {
+            artifact_public_id: first_artifact_id,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(report.occurrences.len(), features::fuzz::CRASH_OCCURRENCES_MAX);
+    assert_eq!(report.total_occurrence_count, total_inserted);
+}

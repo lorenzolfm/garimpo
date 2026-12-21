@@ -18,6 +18,7 @@ service RunsService {
   rpc GetArtifactPayload(GetArtifactPayloadRequest) returns (stream GetArtifactPayloadResponse);
   rpc GetRunFuzzSummary(GetRunFuzzSummaryRequest) returns (GetRunFuzzSummaryResponse);
   rpc GetProjectFuzzing(GetProjectFuzzingRequest) returns (GetProjectFuzzingResponse);
+  rpc GetProjectFuzzSummary(GetProjectFuzzSummaryRequest) returns (GetProjectFuzzSummaryResponse);
   rpc GetCrashReport(GetCrashReportRequest) returns (GetCrashReportResponse);
 }
 
@@ -312,6 +313,19 @@ message GetProjectFuzzingResponse {
   repeated CrashGroup acknowledged_crashes = 4;
 }
 
+message GetProjectFuzzSummaryRequest {
+  oneof lookup {
+    string public_id = 1;
+    string slug = 2;
+  }
+}
+
+message GetProjectFuzzSummaryResponse {
+  DomainProject project = 1;
+  uint32 fuzz_target_count = 2;
+  uint32 unacknowledged_crash_group_count = 3;
+}
+
 message CrashOccurrence {
   string artifact_public_id = 1;
   int64 run_id = 2;
@@ -353,6 +367,7 @@ message GetCrashReportResponse {
   optional CrashPayloadPreview payload_preview = 19;
   optional google.protobuf.Timestamp group_acknowledged_at = 20;
   repeated CrashOccurrence occurrences = 21;
+  uint32 total_occurrence_count = 22;
 }
 
 message ListMutationJobsRequest {
