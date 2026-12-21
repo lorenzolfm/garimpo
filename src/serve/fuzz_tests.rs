@@ -923,6 +923,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             crate::proto::ReleaseLeaseRequest {
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
+                refund_attempt: false,
             },
             &probe_bearer,
         ))

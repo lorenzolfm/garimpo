@@ -4101,16 +4101,9 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     Ok(())
 }
 
-enum NixEvalWebhook {
-    Push {
-        branch: &'static str,
-        actor: &'static str,
-    },
-    PullRequest {
-        number: database::types::PositiveInteger,
-        sender_is_bot: bool,
-        actor: &'static str,
-    },
+enum NixEvalWebhook<'a> {
+    Push { branch: &'a str, actor: &'a str },
+    PullRequest { number: database::types::PositiveInteger, sender_is_bot: bool, actor: &'a str },
 }
 
 struct WorkerFillPlan {
@@ -4121,7 +4114,7 @@ struct WorkerFillPlan {
 async fn create_nix_eval_run(
     pool: &database::Pool,
     project_id: database::types::ProjectId,
-    webhook: NixEvalWebhook,
+    webhook: NixEvalWebhook<'_>,
     sha_seed: usize,
 ) -> Result<database::queries::ci_runs::RunWithJobs, Box<dyn std::error::Error>> {
     let (trigger, ref_name, actor) = match webhook {
@@ -4401,6 +4394,457 @@ async fn human_pr_nix_eval_overtakes_busy_bot_pr_and_aged_bot_job_still_promotes
     assert_eq!(next_push.job.run_id, push.run.id);
     assert_eq!(next_push.job.name.as_str(), "nix-eval");
     assert_eq!(next_push.job.kind, database::types::JobKind::NixEval);
+    Ok(())
+}
+
+#[tokio::test]
+async fn low_priority_root_limit_leaves_headroom_for_normal_and_high_nix_eval()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_hours(1))?;
+
+    let low_max = database::queries::ci_runs::NIX_ROOTED_RUNS_LOW_MAX;
+    let normal_max = database::queries::ci_runs::NIX_ROOTED_RUNS_NORMAL_MAX;
+    let total_max = database::queries::ci_runs::NIX_ROOTED_RUNS_MAX;
+    let mut sha_seed: usize = 100;
+    let mut pr_number: i32 = 100;
+
+    let mut low_runs = Vec::with_capacity(low_max);
+    for _ in 0..low_max {
+        sha_seed += 1;
+        pr_number += 1;
+        let bot_pr = create_nix_eval_run(
+            pool,
+            project.id,
+            NixEvalWebhook::PullRequest {
+                number: database::types::PositiveInteger::try_from(pr_number)?,
+                sender_is_bot: true,
+                actor: "google-labs-stitch[bot]",
+            },
+            sha_seed,
+        )
+        .await?;
+        assert_eq!(bot_pr.run.priority, database::types::ci::RunPriority::Low);
+        low_runs.push(bot_pr.run.id);
+    }
+
+    setup.advance(std::time::Duration::from_secs(1));
+    for &run_id in &low_runs {
+        let eval = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(eval.job.run_id, run_id);
+        assert_eq!(eval.job.kind, database::types::JobKind::NixEval);
+        let builds: Vec<_> = (1..=6)
+            .map(|index| {
+                job_spec(&format!("build-{index}"), database::types::JobKind::NixBuild, vec![], 1)
+            })
+            .collect::<Result<_, _>>()?;
+        report_eval_builds(pool, worker.id, &eval, &builds).await?;
+        succeed_leased_job(pool, worker.id, eval.job.id, eval.lease_id, ttl).await?;
+    }
+
+    sha_seed += 1;
+    pr_number += 1;
+    let extra_bot = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(pr_number)?,
+            sender_is_bot: true,
+            actor: "google-labs-stitch[bot]",
+        },
+        sha_seed,
+    )
+    .await?;
+    assert_eq!(extra_bot.run.priority, database::types::ci::RunPriority::Low);
+
+    setup.advance(std::time::Duration::from_mins(65));
+
+    let mut busy_slots = Vec::with_capacity(4);
+    for _ in 0..4 {
+        let leased = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(leased.job.kind, database::types::JobKind::NixBuild);
+        assert_ne!(leased.job.run_id, extra_bot.run.id);
+        busy_slots.push(leased);
+    }
+    let at_cap = pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, ttl).await
+        })
+        .await?;
+    assert_eq!(at_cap, database::queries::ci_runs::LeaseJobOutcome::AtCapacity);
+
+    let human_pr = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(pr_number + 1)?,
+            sender_is_bot: false,
+            actor: "lorenzolfm",
+        },
+        sha_seed + 1,
+    )
+    .await?;
+    assert_eq!(human_pr.run.priority, database::types::ci::RunPriority::Normal);
+
+    let finished = busy_slots.remove(0);
+    succeed_leased_job(pool, worker.id, finished.job.id, finished.lease_id, ttl).await?;
+
+    let human_eval = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(human_eval.job.run_id, human_pr.run.id);
+    assert_eq!(human_eval.job.kind, database::types::JobKind::NixEval);
+    assert_eq!(human_eval.job.name.as_str(), "nix-eval");
+
+    for active in busy_slots {
+        succeed_leased_job(pool, worker.id, active.job.id, active.lease_id, ttl).await?;
+    }
+
+    sha_seed += 1;
+    pr_number += 1;
+    let mut normal_runs = Vec::with_capacity(normal_max - low_max - 1);
+    for _ in (low_max + 1)..normal_max {
+        sha_seed += 1;
+        pr_number += 1;
+        let normal_pr = create_nix_eval_run(
+            pool,
+            project.id,
+            NixEvalWebhook::PullRequest {
+                number: database::types::PositiveInteger::try_from(pr_number)?,
+                sender_is_bot: false,
+                actor: "lorenzolfm",
+            },
+            sha_seed,
+        )
+        .await?;
+        normal_runs.push(normal_pr.run.id);
+    }
+
+    setup.advance(std::time::Duration::from_secs(1));
+    report_eval_builds(
+        pool,
+        worker.id,
+        &human_eval,
+        &[job_spec("build-1", database::types::JobKind::NixBuild, vec![], 1)?],
+    )
+    .await?;
+    succeed_leased_job(pool, worker.id, human_eval.job.id, human_eval.lease_id, ttl).await?;
+
+    let promoted_low_build = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(promoted_low_build.job.kind, database::types::JobKind::NixBuild);
+    assert_eq!(promoted_low_build.run.priority, database::types::ci::RunPriority::Low);
+    assert_ne!(promoted_low_build.job.run_id, extra_bot.run.id);
+
+    for &run_id in &normal_runs {
+        let eval = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(eval.job.run_id, run_id);
+        assert_eq!(eval.job.kind, database::types::JobKind::NixEval);
+        report_eval_builds(
+            pool,
+            worker.id,
+            &eval,
+            &[job_spec("build-1", database::types::JobKind::NixBuild, vec![], 1)?],
+        )
+        .await?;
+        succeed_leased_job(pool, worker.id, eval.job.id, eval.lease_id, ttl).await?;
+    }
+
+    sha_seed += 1;
+    pr_number += 1;
+    let extra_normal = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::PullRequest {
+            number: database::types::PositiveInteger::try_from(pr_number)?,
+            sender_is_bot: false,
+            actor: "lorenzolfm",
+        },
+        sha_seed,
+    )
+    .await?;
+
+    let mut high_runs = Vec::with_capacity(total_max - normal_max);
+    for index in normal_max..total_max {
+        sha_seed += 1;
+        let branch = format!("release-{index}");
+        let push = create_nix_eval_run(
+            pool,
+            project.id,
+            NixEvalWebhook::Push { branch: &branch, actor: "lorenzolfm" },
+            sha_seed,
+        )
+        .await?;
+        assert_eq!(push.run.priority, database::types::ci::RunPriority::High);
+        high_runs.push(push.run.id);
+    }
+
+    sha_seed += 1;
+    let extra_high = create_nix_eval_run(
+        pool,
+        project.id,
+        NixEvalWebhook::Push { branch: "main", actor: "lorenzolfm" },
+        sha_seed,
+    )
+    .await?;
+
+    setup.advance(std::time::Duration::from_secs(1));
+    for &run_id in &high_runs {
+        let eval = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(eval.job.run_id, run_id);
+        assert_eq!(eval.job.kind, database::types::JobKind::NixEval);
+        report_eval_builds(
+            pool,
+            worker.id,
+            &eval,
+            &[job_spec("build-1", database::types::JobKind::NixBuild, vec![], 1)?],
+        )
+        .await?;
+        succeed_leased_job(pool, worker.id, eval.job.id, eval.lease_id, ttl).await?;
+    }
+
+    let at_total_cap = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(at_total_cap.job.kind, database::types::JobKind::NixBuild);
+    assert_eq!(at_total_cap.run.priority, database::types::ci::RunPriority::High);
+    assert_ne!(at_total_cap.job.run_id, extra_high.run.id);
+    assert_ne!(at_total_cap.job.run_id, extra_normal.run.id);
+    succeed_leased_job(pool, worker.id, at_total_cap.job.id, at_total_cap.lease_id, ttl).await?;
+
+    let unblocked_high = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(unblocked_high.job.run_id, extra_high.run.id);
+    assert_eq!(unblocked_high.job.kind, database::types::JobKind::NixEval);
+    assert!(high_runs.contains(&at_total_cap.job.run_id));
+    assert_eq!(low_runs.len(), low_max);
+    succeed_leased_job(
+        pool,
+        worker.id,
+        promoted_low_build.job.id,
+        promoted_low_build.lease_id,
+        ttl,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_lease_refund_attempt_requeues_nix_eval_with_same_attempt_and_fences_logs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 2).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
+
+    let eval_run = create_run_with_jobs(
+        pool,
+        project.id,
+        200,
+        vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 3)?],
+    )
+    .await?;
+    let eval_id = eval_run.jobs[0].id;
+    assert_eq!(*eval_run.jobs[0].attempt, 0);
+    assert_eq!(eval_run.jobs[0].max_attempts.get(), 3);
+
+    let first = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(first.job.id, eval_id);
+    assert_eq!(*first.job.attempt, 1);
+    assert_eq!(*first.lease_id, 1);
+
+    let chunks = vec![database::queries::ci_runs::LogChunkInput {
+        stream: database::types::JobLogStream::System,
+        data: database::types::ci::JobLogChunkData::try_new(b"no free root\n".to_vec())?,
+        position: None,
+        received_at: None,
+    }];
+    let appended = pool
+        .write(async |connection| {
+            database::queries::ci_runs::append_log_chunks(
+                connection,
+                worker.id,
+                eval_id,
+                first.lease_id,
+                &chunks,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        appended,
+        database::queries::ci_runs::AppendLogChunksOutcome::Appended { .. }
+    ));
+
+    let refunded = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker.id,
+                eval_id,
+                first.lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run } = refunded else {
+        panic!("expected Requeued for refunded nix_eval, got {refunded:?}");
+    };
+    assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(*job.attempt, 0);
+    assert_eq!(job.max_attempts.get(), 3);
+    assert_eq!(run.lifecycle.state(), database::types::RunState::Running);
+
+    let second = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(second.job.id, eval_id);
+    assert_eq!(*second.job.attempt, 1);
+    assert_eq!(*second.lease_id, 2);
+    assert_eq!(second.job.max_attempts.get(), 3);
+
+    let (pg_client, pg_conn) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(pg_conn);
+    let first_log_seq: i64 = pg_client
+        .query_one("SELECT first_log_seq FROM jobs WHERE id = $1", &[&*eval_id])
+        .await?
+        .get(0);
+    assert_eq!(first_log_seq, 1);
+
+    let infra = database::queries::ci_runs::JobCompletion::InfraFailed { summary_markdown: None };
+    let mut current = second;
+    for expected_attempt in 1_i16..=2 {
+        let outcome = pool
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    eval_id,
+                    current.lease_id,
+                    &infra,
+                    None,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+        current = lease_and_start_job(pool, worker.id, ttl).await?;
+        assert_eq!(*current.job.attempt, expected_attempt + 1);
+    }
+    assert_eq!(*current.job.attempt, 3);
+    assert_eq!(current.job.max_attempts.get(), 3);
+
+    let refunded_last = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker.id,
+                eval_id,
+                current.lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job: last_requeued, run } =
+        refunded_last
+    else {
+        panic!("expected Requeued on final attempt refund, got {refunded_last:?}");
+    };
+    assert_eq!(*last_requeued.attempt, 2);
+    assert_eq!(last_requeued.max_attempts.get(), 3);
+    assert_eq!(run.lifecycle.state(), database::types::RunState::Running);
+
+    let bad_drop = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 0, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(bad_drop.as_db_error().and_then(|e| e.constraint()), Some("jobs_state_transition"));
+
+    let step_run = create_run_with_jobs(
+        pool,
+        project.id,
+        201,
+        vec![job_spec("step", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let eval_re_leased = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(eval_re_leased.job.id, eval_id);
+    assert_eq!(*eval_re_leased.job.attempt, 3);
+    let refund_with_max_bump = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 2, max_attempts = 4, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_with_max_bump.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let refund_with_lost = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 2, lost_on_workers = ARRAY['homelab-2'],
+                             worker_id = NULL, lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_with_lost.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let refund_drop_two = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 1, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_drop_two.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    succeed_leased_job(pool, worker.id, eval_re_leased.job.id, eval_re_leased.lease_id, ttl)
+        .await?;
+
+    let step_leased = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(step_leased.job.id, step_run.jobs[0].id);
+    let unsupported = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker.id,
+                step_leased.job.id,
+                step_leased.lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(unsupported, database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported);
+
+    let step_bad_drop = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 0, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*step_leased.job.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        step_bad_drop.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
     Ok(())
 }
 
