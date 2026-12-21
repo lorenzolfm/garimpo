@@ -104,3 +104,10 @@
 .dag-failure-edge {
   filter: drop-shadow(0 0 3px color-mix(in srgb, var(--color-status-error-dot) 40%, transparent));
 }
+
+@utility no-scrollbar {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}

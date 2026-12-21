@@ -115,6 +115,7 @@ message RenewLeaseResponse {
 message ReleaseLeaseRequest {
   int64 job_id = 1;
   int64 lease_id = 2;
+  bool refund_attempt = 3;
 }
 
 message ReleaseLeaseResponse {

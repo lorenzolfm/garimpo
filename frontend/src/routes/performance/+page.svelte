@@ -2,7 +2,7 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
-  import { AlertBanner, Button, SelectField } from "$lib/components/ui";
+  import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
   import { resolveActiveCheck, windowOptions, type WindowDays } from "$lib/performance";
   import type { PageData } from "./$types";
 
@@ -96,78 +96,67 @@
 </script>
 
 <section class="space-y-8" aria-busy={isPending}>
-  <div class="flex flex-wrap items-end justify-between gap-4">
-    <div>
-      <h1 class="text-2xl font-semibold tracking-tight text-fg-primary">Performance</h1>
-      <p class="mt-1 text-sm text-fg-secondary">
-        CI latency, queue wait, machine utilisation, failure split, flaky checks, and tracked
-        insights.
-      </p>
-    </div>
-
-    <div class="flex flex-wrap items-center gap-3">
-      <span
-        role="status"
-        aria-live="polite"
-        class={isPending ? "font-mono text-xs text-fg-muted" : "sr-only"}
-      >
-        {isPending ? "Updating…" : ""}
-      </span>
-
-      {#if projectControls !== null}
-        <label class="flex items-center gap-2 text-xs text-fg-secondary">
-          <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
-          <SelectField
-            aria-label="Project"
-            size="sm"
-            class="w-auto font-mono"
-            value={projectControls.selectedSlug}
-            onchange={(event) => selectProject(event.currentTarget.value)}
-          >
-            {#each projectControls.projects as proj (proj.id)}
-              <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
-            {/each}
-          </SelectField>
-        </label>
-
-        <div class="inline-flex gap-1" role="group" aria-label="Time window">
-          {#each windowOptions() as days (days)}
-            <Button
-              type="button"
-              variant={data.windowDays === days ? "primary" : "secondary"}
-              size="sm"
-              onclick={() => selectWindow(days)}
-              aria-pressed={data.windowDays === days}
-              class="font-mono"
-            >
-              {days}d
-            </Button>
-          {/each}
-        </div>
-        {#if selectedProject}
-          {@const { slug, id } = selectedProject}
-          <a
-            href={`/runs?project=${encodeURIComponent(/^\d+$/.test(slug) ? id : slug)}`}
-            class="inline-flex items-center gap-1.5 rounded-control border border-border-default
-                 bg-surface px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-                 hover:border-border-strong hover:text-accent"
-          >
-            <span>View runs</span>
-            <span aria-hidden="true">→</span>
-          </a>
-        {/if}
-
-        <a
-          href="/projects"
-          class="inline-flex items-center rounded-control border border-border-default bg-surface
-                 px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
-                 hover:border-border-strong hover:text-fg-primary"
+  <PageHeader title="Performance">
+    CI latency, queue wait, machine utilisation, failure split, flaky checks, and tracked insights.
+    {#snippet status()}
+      <div class="flex flex-wrap items-center gap-3">
+        <span
+          role="status"
+          aria-live="polite"
+          class={isPending ? "font-mono text-xs text-fg-muted" : "sr-only"}
         >
-          Projects
-        </a>
-      {/if}
-    </div>
-  </div>
+          {isPending ? "Updating…" : ""}
+        </span>
+
+        {#if projectControls !== null}
+          <label class="flex min-w-0 max-w-full items-center gap-2 text-xs text-fg-secondary">
+            <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
+            <SelectField
+              aria-label="Project"
+              size="sm"
+              class="min-w-0 w-auto font-mono"
+              value={projectControls.selectedSlug}
+              onchange={(event) => selectProject(event.currentTarget.value)}
+            >
+              {#each projectControls.projects as proj (proj.id)}
+                <option value={proj.slug}>{proj.slug} ({proj.repository})</option>
+              {/each}
+            </SelectField>
+          </label>
+
+          <div class="inline-flex gap-1" role="group" aria-label="Time window">
+            {#each windowOptions() as days (days)}
+              <Button
+                type="button"
+                variant={data.windowDays === days ? "primary" : "secondary"}
+                size="sm"
+                onclick={() => selectWindow(days)}
+                aria-pressed={data.windowDays === days}
+                class="font-mono"
+              >
+                {days}d
+              </Button>
+            {/each}
+          </div>
+
+          {#if selectedProject}
+            {@const { slug, id } = selectedProject}
+            <Button
+              href={`/runs?project=${encodeURIComponent(/^\d+$/.test(slug) ? id : slug)}`}
+              variant="secondary"
+              size="sm"
+              class="gap-1.5"
+            >
+              <span>View runs</span>
+              <span aria-hidden="true">→</span>
+            </Button>
+          {/if}
+
+          <Button href="/projects" variant="secondary" size="sm">Projects</Button>
+        {/if}
+      </div>
+    {/snippet}
+  </PageHeader>
 
   {#if projectControls?.unknownRequestedSlug}
     <AlertBanner tone="warning" role="status" class="text-xs">
@@ -197,15 +186,19 @@
       {/snippet}
     </AlertBanner>
   {:else if data.state.kind === "empty"}
-    <p class="text-sm text-fg-secondary">
-      No projects registered yet. Once a project has runs, CI performance trends will appear here.
-      <a
-        href="/projects"
-        class="ml-1 text-accent underline underline-offset-4 hover:text-accent-hover"
-      >
-        Manage projects
-      </a>
-    </p>
+    <SurfaceCard
+      as="section"
+      padding="lg"
+      class="flex flex-wrap items-center justify-between gap-4"
+    >
+      <div class="space-y-1">
+        <p class="text-sm font-medium text-fg-primary">No projects registered yet.</p>
+        <p class="text-xs text-fg-secondary">
+          Once a project has runs, CI performance trends will appear here.
+        </p>
+      </div>
+      <Button href="/projects" variant="secondary" size="sm">Manage projects</Button>
+    </SurfaceCard>
   {:else}
     <PerformanceDashboard
       performance={data.state.performance}

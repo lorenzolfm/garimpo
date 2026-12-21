@@ -2841,6 +2841,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             crate::proto::ReleaseLeaseRequest {
                 job_id: batch_lease.job.as_ref().unwrap().id,
                 lease_id: batch_lease.lease_id,
+                refund_attempt: false,
             },
             &bearer,
         ))
@@ -2947,4 +2948,221 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         assert_eq!(listed_worker.blocked_ci_slots, 0, "{name} must clear its held CI slots");
         assert_eq!(listed_worker.blocked_ci_slots_by, None);
     }
+}
+
+const _: () = assert!(
+    database::queries::ci_runs::NIX_ROOTED_RUNS_MAX == garimpo_worker::nix::roots::ROOTED_RUNS_MAX
+);
+const _: () = assert!(
+    database::queries::ci_runs::NIX_ROOTED_RUNS_NORMAL_MAX
+        == garimpo_worker::nix::roots::ROOTED_RUNS_NORMAL_MAX
+);
+const _: () = assert!(
+    database::queries::ci_runs::NIX_ROOTED_RUNS_LOW_MAX
+        == garimpo_worker::nix::roots::ROOTED_RUNS_LOW_MAX
+);
+
+#[tokio::test]
+async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: false,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "root-requeue".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "root-requeue".to_owned(),
+            github_repo_id: 9001,
+            installation_id: 9002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["homelab-2".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            create_only: false,
+            mode: None,
+            cache_name: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let created = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                crate::proto::NewJobInput {
+                    name: "nix-eval".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab-2".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
+                },
+                crate::proto::NewJobInput {
+                    name: "step".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["homelab-2".to_owned()],
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let run_id = created.run.unwrap().id;
+
+    let first_lease = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let eval_job = first_lease.job.unwrap();
+    assert_eq!(eval_job.name, "nix-eval");
+    assert_eq!(eval_job.attempt, 1);
+
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: eval_job.id,
+                lease_id: first_lease.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let released = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: eval_job.id,
+                lease_id: first_lease.lease_id,
+                refund_attempt: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let released_job = released.job.unwrap();
+    assert_eq!(released_job.state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(released_job.attempt, 0);
+    assert_eq!(released_job.max_attempts, 1);
+    assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+
+    let step_lease = worker_client
+        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let eval_or_step = step_lease.job.unwrap();
+    let step_assignment = if eval_or_step.name == "step" {
+        (eval_or_step, step_lease.lease_id)
+    } else {
+        let next = worker_client
+            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        (next.job.unwrap(), next.lease_id)
+    };
+    assert_eq!(step_assignment.0.name, "step");
+
+    let rejected = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: step_assignment.0.id,
+                lease_id: step_assignment.1,
+                refund_attempt: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.code(), tonic::Code::InvalidArgument);
+
+    let fetched =
+        control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
+    assert_eq!(fetched.run.unwrap().state, i32::from(crate::proto::RunState::Running));
 }

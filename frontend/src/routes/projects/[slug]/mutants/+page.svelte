@@ -19,6 +19,12 @@
   const mutationInsightsHref = $derived(
     `/insights?project=${encodeURIComponent(data.project.slug)}&signal=mutation`,
   );
+  const manageMutationScheduleHref = $derived(
+    `/schedule?project=${encodeURIComponent(data.project.slug)}&kind=mutation&book=0`,
+  );
+  const bookMutationSlotHref = $derived(
+    `/schedule?project=${encodeURIComponent(data.project.slug)}&kind=mutation`,
+  );
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const createdInsightHref = $derived(
@@ -48,7 +54,7 @@
         <h2 id="shard-coverage-heading" class="text-lg font-semibold">
           Mutation shard rotation &amp; cycle coverage
         </h2>
-        <a href="/schedule" class="font-mono text-xs text-accent hover:underline">
+        <a href={manageMutationScheduleHref} class="font-mono text-xs text-accent hover:underline">
           Manage schedule →
         </a>
       </div>
@@ -108,7 +114,8 @@
       <MutationReport {report} projectPage onCreateInsight={openInsightDrawer} />
     {:else}
       <p class="text-sm text-fg-secondary">
-        No mutation results yet. <a href="/schedule" class="text-accent">Book a mutation slot</a>
+        No mutation results yet.
+        <a href={bookMutationSlotHref} class="text-accent">Book a mutation slot</a>
       </p>
     {/each}
   </div>

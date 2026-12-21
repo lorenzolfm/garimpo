@@ -1,7 +1,16 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
-  import { AlertBanner, StatusBadge } from "$lib/components/ui";
+  import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import {
+    computeHorizontalScrollFades,
+    isProjectTabActive,
+    PROJECT_TABS,
+    projectTabHref,
+    resolveTabScrollBehavior,
+    scrollToProjectTab,
+    type HorizontalScrollFades,
+  } from "$lib/project-tabs";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -9,10 +18,78 @@
   const routeId = $derived(page.route.id);
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.fuzzing.unacknowledgedCrashes.length);
-  const isOverview = $derived(routeId === "/projects/[slug]");
-  const isFuzzing = $derived(
-    routeId === "/projects/[slug]/fuzzing" || routeId === "/projects/[slug]/crashes/[artifactId]",
-  );
+
+  let tabRail = $state<HTMLDivElement | undefined>(undefined);
+  let scrollFades = $state<HorizontalScrollFades>({ showStartFade: false, showEndFade: false });
+  let hasScrolledInitialTab = false;
+
+  function updateScrollFades() {
+    if (!tabRail) {
+      scrollFades = { showStartFade: false, showEndFade: false };
+      return;
+    }
+    scrollFades = computeHorizontalScrollFades({
+      scrollLeft: tabRail.scrollLeft,
+      clientWidth: tabRail.clientWidth,
+      scrollWidth: tabRail.scrollWidth,
+    });
+  }
+
+  $effect(() => {
+    const rail = tabRail;
+    void slug;
+    void unackedCount;
+    if (!rail) {
+      return;
+    }
+
+    updateScrollFades();
+
+    if (typeof ResizeObserver !== "undefined") {
+      const observer = new ResizeObserver(() => {
+        updateScrollFades();
+      });
+      observer.observe(rail);
+      return () => {
+        observer.disconnect();
+      };
+    }
+
+    window.addEventListener("resize", updateScrollFades);
+    return () => {
+      window.removeEventListener("resize", updateScrollFades);
+    };
+  });
+
+  $effect(() => {
+    const rail = tabRail;
+    void routeId;
+    void slug;
+    if (!rail) {
+      return;
+    }
+
+    const activeTab = rail.querySelector<HTMLElement>('[aria-current="page"]');
+    if (activeTab) {
+      const prefersReducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      const behavior = resolveTabScrollBehavior(prefersReducedMotion, !hasScrolledInitialTab);
+      hasScrolledInitialTab = true;
+      scrollToProjectTab(rail, activeTab, behavior);
+    }
+    updateScrollFades();
+  });
+  const tabLinkClass = [
+    "relative inline-flex min-h-10 shrink-0 snap-start items-center rounded-sm px-3.5",
+    "text-sm font-medium whitespace-nowrap text-fg-secondary transition-colors",
+    "hover:text-fg-primary focus-visible:-outline-offset-2",
+    "aria-[current=page]:text-fg-primary",
+    "aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0",
+    "aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5",
+    "aria-[current=page]:after:bg-accent",
+  ];
 </script>
 
 <div class="space-y-6">
@@ -57,125 +134,86 @@
         </p>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2 text-xs">
-        <a
+      <div class="grid w-full grid-cols-3 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <Button
           href={`/runs?project=${encodeURIComponent(slug)}`}
-          class="inline-flex min-h-9 items-center rounded border border-border-strong
-                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
-                 hover:border-fg-muted hover:text-fg-primary"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           Runs
-        </a>
-        <a
-          href="/schedule"
-          class="inline-flex min-h-9 items-center rounded border border-border-strong
-                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
-                 hover:border-fg-muted hover:text-fg-primary"
+        </Button>
+        <Button
+          href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           Schedule
-        </a>
-        <a
+        </Button>
+        <Button
           href={`/insights?project=${encodeURIComponent(slug)}`}
-          class="inline-flex min-h-9 items-center rounded border border-border-strong
-                 bg-surface-elevated px-3 font-medium text-fg-secondary transition-colors
-                 hover:border-fg-muted hover:text-fg-primary"
+          variant="secondary"
+          size="sm"
+          class="min-h-9"
         >
           Insights
-        </a>
+        </Button>
       </div>
     </div>
 
-    <nav
-      aria-label={`${slug} sections`}
-      class="flex flex-wrap items-center gap-1 border-b border-border-subtle"
-    >
-      <a
-        href={`/projects/${slug}`}
-        aria-current={isOverview ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
+    <nav aria-label={`${slug} sections`} class="relative border-b border-border-subtle">
+      <div
+        bind:this={tabRail}
+        onscroll={updateScrollFades}
+        class="relative no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto
+               overscroll-x-contain whitespace-nowrap snap-x snap-proximity scroll-px-10"
       >
-        Overview
-      </a>
-      <a
-        href={`/projects/${slug}/fuzzing`}
-        aria-current={isFuzzing ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center gap-2 px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        <span>Fuzzing</span>
-        {#if unackedCount > 0}
-          <StatusBadge tone="error" label={String(unackedCount)} size="sm" live={false} />
-        {/if}
-      </a>
-      <a
-        href={`/projects/${slug}/mutants`}
-        aria-current={routeId === "/projects/[slug]/mutants" ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        Mutants
-      </a>
-      <a
-        href={`/projects/${slug}/observability`}
-        aria-current={routeId === "/projects/[slug]/observability" ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        Observability
-      </a>
-      <a
-        href={`/projects/${slug}/notifications`}
-        aria-current={routeId === "/projects/[slug]/notifications" ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        Notifications
-      </a>
-      <a
-        href={`/projects/${slug}/secrets`}
-        aria-current={routeId === "/projects/[slug]/secrets" ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        Secrets
-      </a>
-      <a
-        href={`/projects/${slug}/webhooks`}
-        aria-current={routeId === "/projects/[slug]/webhooks" ? "page" : undefined}
-        class="relative inline-flex min-h-10 items-center px-3.5 text-sm font-medium
-               text-fg-secondary transition-colors hover:text-fg-primary
-               aria-[current=page]:text-fg-primary
-               aria-[current=page]:after:absolute aria-[current=page]:after:inset-x-0
-               aria-[current=page]:after:bottom-0 aria-[current=page]:after:h-0.5
-               aria-[current=page]:after:bg-accent"
-      >
-        Webhooks
-      </a>
+        {#each PROJECT_TABS as tab (tab.id)}
+          {@const active = isProjectTabActive(tab.id, routeId)}
+          {#if tab.id === "fuzzing"}
+            <a
+              href={projectTabHref(slug, tab)}
+              aria-current={active ? "page" : undefined}
+              class={[...tabLinkClass, "gap-2"]}
+            >
+              <span>{tab.label}</span>
+              {#if unackedCount > 0}
+                <StatusBadge tone="error" label={String(unackedCount)} size="sm" live={false} />
+              {/if}
+            </a>
+          {:else}
+            <a
+              href={projectTabHref(slug, tab)}
+              aria-current={active ? "page" : undefined}
+              class={tabLinkClass}
+            >
+              {tab.label}
+            </a>
+          {/if}
+        {/each}
+      </div>
+
+      <div
+        aria-hidden="true"
+        data-scroll-fade="start"
+        data-visible={scrollFades.showStartFade ? "true" : "false"}
+        class={[
+          "pointer-events-none absolute inset-y-0 left-0 w-8 bg-linear-to-r from-canvas",
+          "to-transparent transition-opacity duration-150",
+          scrollFades.showStartFade ? "opacity-100" : "opacity-0",
+        ]}
+      ></div>
+      <div
+        aria-hidden="true"
+        data-scroll-fade="end"
+        data-visible={scrollFades.showEndFade ? "true" : "false"}
+        class={[
+          "pointer-events-none absolute inset-y-0 right-0 w-8 bg-linear-to-l from-canvas",
+          "to-transparent transition-opacity duration-150",
+          scrollFades.showEndFade ? "opacity-100" : "opacity-0",
+        ]}
+      ></div>
     </nav>
   </div>
 

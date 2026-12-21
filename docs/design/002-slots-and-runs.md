@@ -98,6 +98,29 @@ leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging
 last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
 while gate work is ready.
 
+### Nix Roots
+
+Each worker keeps temporary Nix garbage-collection roots for at most 64 evaluated runs whose
+`nix_build` jobs have not finished, keeping their derivations and outputs alive until the server
+confirms no `nix_build` remains. Roots are shared across run priorities by reserving headroom for
+higher-priority runs:
+
+- `low` runs may lease a `nix_eval` and take a root only while fewer than 16 roots are held on the
+  worker (reserving 48 roots for `normal` and `high`).
+- `normal` runs may lease a `nix_eval` and take a root only while fewer than 48 roots are held
+  (reserving 16 roots for `high`).
+- `high` runs may take any free root up to the 64-run limit.
+
+The server counts the worker's rooted runs (runs evaluated by the worker with unfinished
+`nix_build` jobs plus active `nix_eval` jobs on that worker) and filters `nix_eval` eligibility by
+the run's own priority, not its aged priority. Lease aging therefore cannot start a new
+lower-priority run once its root limit is reached, while the aging bound above continues to hold for
+jobs of runs that already started.
+
+The worker enforces the same priority limits when reserving a root. If an evaluation finds no free
+root for its run's priority, it releases its lease back to the queue without using an attempt and
+without failing the run.
+
 ## Edge Cases
 
 ### Graceful Stop Protocol

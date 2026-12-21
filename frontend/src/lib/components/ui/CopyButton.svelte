@@ -8,12 +8,15 @@
   } from "$lib/copy-button";
 
   interface Props {
+    id?: string;
     value: string;
     label: string;
     copiedLabel?: string;
     failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
+    disabled?: boolean;
+    canCopy?: () => boolean;
     class?: string;
   }
 
@@ -23,12 +26,15 @@
     "text-fg-primary transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
   let {
+    id,
     value,
     label,
     copiedLabel = "Copied",
     failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
+    disabled = false,
+    canCopy,
     class: className = DEFAULT_BUTTON_CLASS,
   }: Props = $props();
 
@@ -81,7 +87,17 @@
 </script>
 
 <span class="inline-flex">
-  <button type="button" onclick={() => void controller.copy(value)} class={className}>
+  <button
+    {id}
+    type="button"
+    {disabled}
+    onclick={() => {
+      if (!disabled && (canCopy?.() ?? true)) {
+        void controller.copy(value);
+      }
+    }}
+    class={[className, disabled && "disabled:cursor-not-allowed disabled:opacity-50"]}
+  >
     {view.buttonText}
   </button>
   <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">

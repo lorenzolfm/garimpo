@@ -2532,6 +2532,32 @@ const BATCH_CONCURRENCY_MAX: usize = 1;
 
 const LEASE_AGING_AFTER: time::Duration = time::Duration::HOUR;
 
+pub const NIX_ROOTED_RUNS_MAX: usize = 64;
+pub const NIX_ROOTED_RUNS_NORMAL_MAX: usize = 48;
+pub const NIX_ROOTED_RUNS_LOW_MAX: usize = 16;
+
+const NIX_ROOTED_RUNS_MAX_SQL: i32 = 64;
+const NIX_ROOTED_RUNS_NORMAL_MAX_SQL: i32 = 48;
+const NIX_ROOTED_RUNS_LOW_MAX_SQL: i32 = 16;
+
+const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX > 0);
+const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX < NIX_ROOTED_RUNS_NORMAL_MAX);
+const _: () = assert!(NIX_ROOTED_RUNS_NORMAL_MAX < NIX_ROOTED_RUNS_MAX);
+const _: () = assert!(NIX_ROOTED_RUNS_MAX == 64);
+const _: () = assert!(NIX_ROOTED_RUNS_MAX_SQL == 64);
+const _: () = assert!(NIX_ROOTED_RUNS_NORMAL_MAX == 48);
+const _: () = assert!(NIX_ROOTED_RUNS_NORMAL_MAX_SQL == 48);
+const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX == 16);
+const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX_SQL == 16);
+
+const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i32 {
+    match priority {
+        crate::types::ci::RunPriority::High => NIX_ROOTED_RUNS_MAX_SQL,
+        crate::types::ci::RunPriority::Normal => NIX_ROOTED_RUNS_NORMAL_MAX_SQL,
+        crate::types::ci::RunPriority::Low => NIX_ROOTED_RUNS_LOW_MAX_SQL,
+    }
+}
+
 enum LeaseQueue {
     Ci,
     Batch { yield_to_ready_ci: bool },
@@ -2555,6 +2581,7 @@ fn aging_ceiling(
 
 async fn find_eligible_job(
     connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
     worker: &WorkerLeaseEligibilityRow,
     queue: LeaseQueue,
     aging_ceiling: crate::types::ci::RunPriority,
@@ -2635,14 +2662,40 @@ async fn find_eligible_job(
                 .or(crate::schema::workers::cap_nix.eq(true)),
         )
         .filter(crate::schema::workers::labels.contains(deploy_labels).eq(deploys));
-    let ci = eligible().filter(crate::schema::jobs::kind.eq_any(supported)).filter(
-        worker
-            .fallback
-            .is_some()
-            .into_sql::<diesel::sql_types::Bool>()
-            .or(crate::schema::jobs::lost_on_workers.is_null())
-            .or(diesel::dsl::not(diesel::dsl::exists(matching_fallback))),
-    );
+    let eval_limit = diesel::dsl::case_when(
+        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::High),
+        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::High)
+            .into_sql::<diesel::sql_types::Integer>(),
+    )
+    .when(
+        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Normal),
+        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::Normal)
+            .into_sql::<diesel::sql_types::Integer>(),
+    )
+    .when(
+        crate::schema::runs::priority.eq(crate::types::ci::RunPriority::Low),
+        nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::Low)
+            .into_sql::<diesel::sql_types::Integer>(),
+    )
+    .otherwise(0_i32.into_sql::<diesel::sql_types::Integer>());
+    let ci = eligible()
+        .filter(crate::schema::jobs::kind.eq_any(supported))
+        .filter(
+            crate::schema::jobs::kind.ne(crate::types::JobKind::NixEval).or(
+                crate::queries::sql_functions::worker_rooted_nix_runs(
+                    (*worker_id).into_sql::<diesel::sql_types::BigInt>(),
+                )
+                .lt(eval_limit),
+            ),
+        )
+        .filter(
+            worker
+                .fallback
+                .is_some()
+                .into_sql::<diesel::sql_types::Bool>()
+                .or(crate::schema::jobs::lost_on_workers.is_null())
+                .or(diesel::dsl::not(diesel::dsl::exists(matching_fallback))),
+        );
     let mut rows = match queue {
         LeaseQueue::Ci => {
             ci.order(order)
@@ -2856,7 +2909,7 @@ async fn lease_job_inner(
         let mut matrix_retries = 0usize;
         loop {
             let Some(candidate) =
-                find_eligible_job(connection, &worker, LeaseQueue::Ci, ceiling).await?
+                find_eligible_job(connection, worker_id, &worker, LeaseQueue::Ci, ceiling).await?
             else {
                 break None;
             };
@@ -2903,6 +2956,7 @@ async fn lease_job_inner(
         let ceiling = aging_ceiling(worker.last_batch_lease_promoted.is_some(), &active, true);
         chosen = find_eligible_job(
             connection,
+            worker_id,
             &worker,
             LeaseQueue::Batch { yield_to_ready_ci: has_ci_capacity },
             ceiling,
@@ -3900,19 +3954,44 @@ pub async fn report_run_flake_checks(
     Ok(ReportRunFlakeChecksOutcome::Updated)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReleaseLeaseMode {
+    ConsumeAttempt,
+    RefundAttempt,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ReleaseLeaseOutcome {
     Requeued { job: Box<JobRecord>, run: Box<RunRecord> },
     WorkerLost { job: Box<JobRecord>, run: Box<RunRecord>, cascaded: Vec<TerminatedJobRef> },
+    RefundUnsupported,
     StaleLease,
 }
 
+#[cfg(feature = "testing")]
 pub async fn release_lease(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
+) -> Result<ReleaseLeaseOutcome, crate::Error> {
+    release_lease_with_mode(
+        connection,
+        worker_id,
+        job_id,
+        lease_id,
+        ReleaseLeaseMode::ConsumeAttempt,
+    )
+    .await
+}
+
+pub async fn release_lease_with_mode(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    mode: ReleaseLeaseMode,
 ) -> Result<ReleaseLeaseOutcome, crate::Error> {
     let now = connection.now();
     let Some(run_row) = lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
@@ -3949,27 +4028,46 @@ pub async fn release_lease(
         *active.attempt,
         active.max_attempts.get(),
     );
-    let target = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(job_id))
-        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-        .filter(crate::schema::jobs::lease_id.eq(lease_id))
-        .filter(crate::schema::jobs::state.eq_any([
-            crate::types::JobState::Leased,
-            crate::types::JobState::Running,
-            crate::types::JobState::Stopping,
-        ]));
-    let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
-    if active.lifecycle.state() != crate::types::JobState::Stopping
-        && let Ok(next_max_attempts) = crate::types::ci::MaxAttempts::try_new(needed)
-    {
-        let requeued: JobRow = diesel::update(target)
+    if mode == ReleaseLeaseMode::RefundAttempt && active.kind != crate::types::JobKind::NixEval {
+        return Ok(ReleaseLeaseOutcome::RefundUnsupported);
+    }
+    let requeue_plan = if active.lifecycle.state() == crate::types::JobState::Stopping {
+        None
+    } else {
+        match mode {
+            ReleaseLeaseMode::RefundAttempt => {
+                let previous_attempt =
+                    crate::types::NonNegativeSmallint::try_from(*active.attempt - 1)
+                        .unwrap_or_else(|_| unreachable!("active attempt is positive"));
+                Some((previous_attempt, active.max_attempts))
+            },
+            ReleaseLeaseMode::ConsumeAttempt => {
+                let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
+                crate::types::ci::MaxAttempts::try_new(needed)
+                    .ok()
+                    .map(|next_max_attempts| (active.attempt, next_max_attempts))
+            },
+        }
+    };
+    if let Some((next_attempt, next_max_attempts)) = requeue_plan {
+        let requeue_target = crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(
+                crate::schema::jobs::state
+                    .eq_any([crate::types::JobState::Leased, crate::types::JobState::Running]),
+            );
+        let requeued: JobRow = diesel::update(requeue_target)
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+                crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::max_attempts.eq(next_max_attempts),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
                 crate::schema::jobs::updated_at.eq(now),
             ))
             .returning(JobRow::as_select())
@@ -3979,6 +4077,7 @@ pub async fn release_lease(
         let job = JobRecord::from_row(requeued)?;
         assert_eq!(job.id, job_id);
         assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
+        assert_eq!(job.attempt, next_attempt);
         assert_eq!(job.max_attempts, next_max_attempts);
         assert!(
             *job.attempt < job.max_attempts.get(),
@@ -3992,10 +4091,20 @@ pub async fn release_lease(
     } else {
         assert!(
             active.lifecycle.state() == crate::types::JobState::Stopping
-                || *active.attempt == crate::types::ci::JOB_MAX_ATTEMPTS_MAX,
-            "release_lease may only mark worker_lost when stopping or attempt reaches the cap",
+                || (mode == ReleaseLeaseMode::ConsumeAttempt
+                    && *active.attempt == crate::types::ci::JOB_MAX_ATTEMPTS_MAX),
+            "release_lease may only mark worker_lost when stopping or consuming at the cap",
         );
-        let lost: JobRow = diesel::update(target)
+        let lost_target = crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
+            .filter(crate::schema::jobs::lease_id.eq(lease_id))
+            .filter(crate::schema::jobs::state.eq_any([
+                crate::types::JobState::Leased,
+                crate::types::JobState::Running,
+                crate::types::JobState::Stopping,
+            ]));
+        let lost: JobRow = diesel::update(lost_target)
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::WorkerLost),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),

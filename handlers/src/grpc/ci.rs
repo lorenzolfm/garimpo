@@ -1894,11 +1894,17 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         async move {
             let lease_id = database::types::LeaseId::try_from(request.lease_id)
                 .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+            let mode = if request.refund_attempt {
+                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt
+            } else {
+                database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt
+            };
             match features::ci_runs::release_lease(
                 &self.state.database,
                 worker.id,
                 job_id,
                 lease_id,
+                mode,
             )
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
@@ -1910,6 +1916,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     job: Some(proto_job(&job)),
                     run: Some(proto_run(&run)),
                 })),
+                database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported => {
+                    Err(tonic::Status::invalid_argument(
+                        "refund_attempt is only valid for nix_eval jobs",
+                    ))
+                },
                 database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => {
                     Err(tonic::Status::failed_precondition("stale or inactive job lease"))
                 },
