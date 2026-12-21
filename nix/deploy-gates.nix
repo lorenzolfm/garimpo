@@ -11,14 +11,63 @@
   dev,
 }:
 let
+  templates = ci.templates or { };
+  extendsList =
+    layer:
+    if !(layer ? extends) then
+      [ ]
+    else if builtins.isString layer.extends then
+      [ layer.extends ]
+    else
+      layer.extends;
+  mergeListField =
+    field: base: layer:
+    if !(layer ? ${field}) then
+      lib.optionalAttrs (base ? ${field}) { ${field} = base.${field}; }
+    else if layer.${field} == [ ] then
+      { ${field} = [ ]; }
+    else
+      { ${field} = lib.unique ((base.${field} or [ ]) ++ layer.${field}); };
+  mergeLayer =
+    base: layer:
+    (base // builtins.removeAttrs layer [ "extends" ])
+    // (mergeListField "needs" base layer)
+    // (mergeListField "labels" base layer)
+    // (mergeListField "secrets" base layer)
+    // lib.optionalAttrs (base ? when || layer ? when) {
+      when = (base.when or { }) // (layer.when or { });
+    }
+    // lib.optionalAttrs (base ? env || layer ? env) {
+      env = (base.env or { }) // (layer.env or { });
+    };
+  resolveTemplate =
+    name:
+    let
+      raw = templates.${name} or (throw "ci.toml extends unknown template ${name}");
+      parents = lib.foldl' (acc: parent: mergeLayer acc (resolveTemplate parent)) { } (
+        extendsList raw
+      );
+    in
+    mergeLayer parents raw;
+  resolveStep =
+    step:
+    let
+      withDefaults = mergeLayer (ci.defaults or { }) { };
+      withTemplates = lib.foldl' (acc: name: mergeLayer acc (resolveTemplate name)) withDefaults (
+        extendsList step
+      );
+    in
+    mergeLayer withTemplates step;
+  steps = map resolveStep ci.steps;
+
   stepNamed =
     name:
     lib.findSingle (
       step: step.name == name
-    ) (throw "ci.toml has no ${name} step") (throw "ci.toml has two ${name} steps") ci.steps;
+    ) (throw "ci.toml has no ${name} step") (throw "ci.toml has two ${name} steps") steps;
   deploy = stepNamed "deploy";
   publish = stepNamed "publish-batch-images";
-  otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) ci.steps;
+  otherSteps = lib.filter (step: step.name != deploy.name && step.name != publish.name) steps;
 
   outputs = lib.mapAttrs' (name: lib.nameValuePair "packages.${system}.${name}") packages;
   built = map (lib.replaceStrings [ "{system}" ] [ system ]) ci.nix.extra_outputs;
@@ -59,7 +108,7 @@ let
       + " and has the unknown [${lib.concatStringsSep ", " unknown}]"
     );
 
-  mayFail = map (step: step.name) (lib.filter (step: step.allow_failure or false) ci.steps);
+  mayFail = map (step: step.name) (lib.filter (step: step.allow_failure or false) steps);
   noneMayFail = lib.assertMsg (mayFail == [ ]) (
     "ci.toml: the deploy would pass over a failure of [${lib.concatStringsSep ", " mayFail}]:"
     + " remove allow_failure"
@@ -108,7 +157,7 @@ let
     else
       false;
   stepSetsCores = step: commandSetsCores (stepCommand step);
-  setsCores = map (step: step.name) (lib.filter stepSetsCores ci.steps);
+  setsCores = map (step: step.name) (lib.filter stepSetsCores steps);
   noCores = lib.assertMsg (setsCores == [ ]) (
     "ci.toml: [${lib.concatStringsSep ", " setsCores}] sets --cores:"
     + " leave build parallelism to the worker's /etc/nix/nix.conf"

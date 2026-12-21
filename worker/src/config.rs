@@ -19,6 +19,7 @@ pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 pub const MAX_WHEN_PATHS: usize = 64;
+pub const MAX_TEMPLATE_DEPTH: usize = 8;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -27,6 +28,7 @@ const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
+const _: () = assert!(MAX_TEMPLATE_DEPTH > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
 const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
@@ -76,6 +78,11 @@ pub enum ConfigError {
     TooManyJunitReports { step: String, count: usize, max: usize },
     DuplicateJunitReport { step: String, pattern: String },
     InvalidArtifact { step: String, reason: &'static str },
+    InvalidWorkingDirectory { step: String, value: String, reason: &'static str },
+    InvalidShell { step: String, value: String, reason: &'static str },
+    UnknownTemplate { owner: String, template: String },
+    TemplateCycle(Vec<String>),
+    TemplateDepthExceeded { owner: String, max_depth: usize },
     SelfDependency(String),
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
@@ -176,6 +183,21 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidArtifact { step, reason } => {
                 write!(f, "step {step:?} has invalid artifact configuration: {reason}")
+            },
+            Self::InvalidWorkingDirectory { step, value, reason } => {
+                write!(f, "step {step:?} has invalid working_directory {value:?}: {reason}")
+            },
+            Self::InvalidShell { step, value, reason } => {
+                write!(f, "step {step:?} has invalid shell {value:?}: {reason}")
+            },
+            Self::UnknownTemplate { owner, template } => {
+                write!(f, "{owner} extends unknown template {template:?}")
+            },
+            Self::TemplateCycle(nodes) => {
+                write!(f, "template inheritance cycle detected: {}", nodes.join(" -> "))
+            },
+            Self::TemplateDepthExceeded { owner, max_depth } => {
+                write!(f, "{owner} exceeds maximum template inheritance depth of {max_depth}")
             },
             Self::SelfDependency(step) => write!(f, "step {step:?} cannot depend on itself"),
             Self::DuplicateDependency { step, dependency } => {
@@ -1041,6 +1063,82 @@ pub struct ArtifactDownloadSpec {
     pub path: Option<ArtifactTargetPath>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkingDirectory(String);
+
+impl WorkingDirectory {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let trimmed = raw.trim_end_matches('/');
+        crate::step_artifacts::check_relative_path(trimmed).map_err(|reason| {
+            ConfigError::InvalidWorkingDirectory {
+                step: step.to_owned(),
+                value: raw.to_owned(),
+                reason,
+            }
+        })?;
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for WorkingDirectory {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StepShell {
+    Sh,
+    Bash,
+    Dash,
+    Zsh,
+}
+
+impl StepShell {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        match raw {
+            "sh" => Ok(Self::Sh),
+            "bash" => Ok(Self::Bash),
+            "dash" => Ok(Self::Dash),
+            "zsh" => Ok(Self::Zsh),
+            _ => Err(ConfigError::InvalidShell {
+                step: step.to_owned(),
+                value: raw.to_owned(),
+                reason: "expected one of sh, bash, dash, or zsh",
+            }),
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Sh => "sh",
+            Self::Bash => "bash",
+            Self::Dash => "dash",
+            Self::Zsh => "zsh",
+        }
+    }
+
+    #[must_use]
+    pub const fn flags(self) -> &'static [&'static str] {
+        match self {
+            Self::Sh | Self::Dash => &["-eu", "-c", "--"],
+            Self::Bash | Self::Zsh => &["-euo", "pipefail", "-c", "--"],
+        }
+    }
+}
+
+impl std::fmt::Display for StepShell {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
@@ -1056,6 +1154,8 @@ pub struct StepConfig {
     pub secrets: Vec<SecretName>,
     pub action: StepAction,
     pub sandbox: SandboxMode,
+    pub working_directory: Option<WorkingDirectory>,
+    pub shell: Option<StepShell>,
     pub junit_reports: Vec<JunitReportPattern>,
     pub artifacts: Vec<ArtifactUploadSpec>,
     pub download_artifacts: Vec<ArtifactDownloadSpec>,
@@ -1317,13 +1417,20 @@ impl CiConfig {
         let inputs = project_config::validate_dispatch_inputs(raw.inputs)
             .map_err(ConfigError::InvalidDispatchInput)?;
 
+        let defaults = raw.defaults.map(RawStepLayer::from_defaults);
+        if let Some(layer) = &defaults {
+            check_layer_retry_conflict("defaults", layer)?;
+        }
+        let resolved_templates = resolve_all_templates(&raw.templates)?;
+
         let mut seen_steps = std::collections::BTreeSet::new();
         let mut group_members: std::collections::BTreeMap<StepName, Vec<StepName>> =
             std::collections::BTreeMap::new();
         let mut steps = Vec::with_capacity(raw.steps.len());
 
         for raw_step in raw.steps {
-            let expanded = expand_raw_step(raw_step, steps.len())?;
+            let resolved_step = resolve_raw_step(raw_step, defaults.as_ref(), &resolved_templates)?;
+            let expanded = expand_raw_step(resolved_step, steps.len())?;
             if let Some(group) = expanded.group {
                 if group_members.contains_key(&group) {
                     return Err(ConfigError::DuplicateStepName(group.as_str().to_owned()));
@@ -1690,9 +1797,10 @@ fn parse_step_config(
 ) -> Result<StepConfig, ConfigError> {
     let name = StepName::parse(&raw.name)?;
 
-    let mut needs = Vec::with_capacity(raw.needs.len());
+    let raw_needs = raw.needs.unwrap_or_default();
+    let mut needs = Vec::with_capacity(raw_needs.len());
     let mut seen_needs = std::collections::BTreeSet::new();
-    for raw_need in raw.needs {
+    for raw_need in raw_needs {
         let need = StepName::parse(&raw_need)?;
         if need == name {
             return Err(ConfigError::SelfDependency(name.as_str().to_owned()));
@@ -1708,15 +1816,21 @@ fn parse_step_config(
 
     let when = match raw.when {
         Some(raw_when) => {
-            let mut branch = Vec::with_capacity(raw_when.branch.len());
-            for pattern in raw_when.branch {
+            let raw_branch = raw_when.branch.unwrap_or_default();
+            let mut branch = Vec::with_capacity(raw_branch.len());
+            for pattern in raw_branch {
                 branch.push(BranchPattern::parse(&pattern)?);
             }
             let paths = match raw_when.paths {
                 Some(paths) => Some(PathFilter::parse(name.as_str(), &paths)?),
                 None => None,
             };
-            StepCondition { branch, event: raw_when.event, status: raw_when.status, paths }
+            StepCondition {
+                branch,
+                event: raw_when.event.unwrap_or_default(),
+                status: raw_when.status.unwrap_or_default(),
+                paths,
+            }
         },
         None => StepCondition::default(),
     };
@@ -1726,9 +1840,10 @@ fn parse_step_config(
         None => None,
     };
 
-    let mut labels = Vec::with_capacity(raw.labels.len());
+    let raw_labels = raw.labels.unwrap_or_default();
+    let mut labels = Vec::with_capacity(raw_labels.len());
     let mut seen_labels = std::collections::BTreeSet::new();
-    for raw_label in raw.labels {
+    for raw_label in raw_labels {
         let label = Label::parse(&raw_label)?;
         if !seen_labels.insert(label.clone()) {
             return Err(ConfigError::DuplicateLabel {
@@ -1762,9 +1877,10 @@ fn parse_step_config(
         env.insert(key, v);
     }
 
-    let mut secrets = Vec::with_capacity(raw.secrets.len());
+    let raw_secrets = raw.secrets.unwrap_or_default();
+    let mut secrets = Vec::with_capacity(raw_secrets.len());
     let mut seen_secrets = std::collections::BTreeSet::new();
-    for raw_secret in raw.secrets {
+    for raw_secret in raw_secrets {
         let secret = SecretName::parse(&raw_secret)?;
         if !seen_secrets.insert(secret.clone()) {
             return Err(ConfigError::DuplicateSecret {
@@ -1783,6 +1899,32 @@ fn parse_step_config(
 
     let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
     let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
+    let working_directory = match raw.working_directory {
+        Some(raw_dir) => Some(WorkingDirectory::parse(name.as_str(), &raw_dir)?),
+        None => None,
+    };
+    let shell = match raw.shell {
+        Some(raw_shell) => {
+            let parsed = StepShell::parse(name.as_str(), &raw_shell)?;
+            let supports_shell = matches!(
+                &action,
+                StepAction::Command(CommandSpec::Shell(_))
+                    | StepAction::NixShell(NixShellSpec { command: CommandSpec::Shell(_), .. })
+            );
+            if supports_shell {
+                Some(parsed)
+            } else if raw.shell_from_defaults_only {
+                None
+            } else {
+                return Err(ConfigError::InvalidShell {
+                    step: name.as_str().to_owned(),
+                    value: raw_shell,
+                    reason: "shell can only be used with string shell commands",
+                });
+            }
+        },
+        None => None,
+    };
     let raw_junit = match raw.junit_reports {
         Some(RawJunitReports::Single(single)) => vec![single],
         Some(RawJunitReports::Multiple(multiple)) => multiple,
@@ -1819,11 +1961,13 @@ fn parse_step_config(
         labels,
         timeout,
         max_attempts,
-        allow_failure: raw.allow_failure,
+        allow_failure: raw.allow_failure.unwrap_or(false),
         env,
         secrets,
         action,
         sandbox,
+        working_directory,
+        shell,
         junit_reports,
         artifacts,
         download_artifacts,
@@ -2095,8 +2239,375 @@ struct RawCiConfig {
     nix: Option<RawNixConfig>,
     #[serde(default)]
     inputs: std::collections::BTreeMap<String, project_config::RawDispatchInput>,
+    defaults: Option<RawDefaultsConfig>,
+    #[serde(default)]
+    templates: std::collections::BTreeMap<String, RawTemplateConfig>,
     #[serde(default)]
     steps: Vec<RawStepConfig>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(untagged)]
+enum RawExtends {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl RawExtends {
+    fn as_slice(&self) -> &[String] {
+        match self {
+            Self::Single(name) => std::slice::from_ref(name),
+            Self::Multiple(names) => names,
+        }
+    }
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDefaultsConfig {
+    needs: Option<Vec<String>>,
+    when: Option<RawStepCondition>,
+    arch: Option<String>,
+    labels: Option<Vec<String>>,
+    timeout_secs: Option<u32>,
+    max_attempts: Option<u32>,
+    retries: Option<u32>,
+    allow_failure: Option<bool>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    secrets: Option<Vec<String>>,
+    sandbox: Option<RawSandbox>,
+    working_directory: Option<String>,
+    shell: Option<String>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawTemplateConfig {
+    extends: Option<RawExtends>,
+    needs: Option<Vec<String>>,
+    when: Option<RawStepCondition>,
+    arch: Option<String>,
+    labels: Option<Vec<String>>,
+    timeout_secs: Option<u32>,
+    max_attempts: Option<u32>,
+    retries: Option<u32>,
+    allow_failure: Option<bool>,
+    #[serde(default)]
+    env: std::collections::BTreeMap<String, String>,
+    secrets: Option<Vec<String>>,
+    sandbox: Option<RawSandbox>,
+    working_directory: Option<String>,
+    shell: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct RawStepLayer {
+    needs: Option<Vec<String>>,
+    when: Option<RawStepCondition>,
+    arch: Option<String>,
+    labels: Option<Vec<String>>,
+    timeout_secs: Option<u32>,
+    max_attempts: Option<u32>,
+    retries: Option<u32>,
+    allow_failure: Option<bool>,
+    env: std::collections::BTreeMap<String, String>,
+    secrets: Option<Vec<String>>,
+    sandbox: Option<RawSandbox>,
+    working_directory: Option<String>,
+    shell: Option<String>,
+}
+
+impl RawStepLayer {
+    fn from_defaults(raw: RawDefaultsConfig) -> Self {
+        Self {
+            needs: raw.needs,
+            when: raw.when,
+            arch: raw.arch,
+            labels: raw.labels,
+            timeout_secs: raw.timeout_secs,
+            max_attempts: raw.max_attempts,
+            retries: raw.retries,
+            allow_failure: raw.allow_failure,
+            env: raw.env,
+            secrets: raw.secrets,
+            sandbox: raw.sandbox,
+            working_directory: raw.working_directory,
+            shell: raw.shell,
+        }
+    }
+
+    fn from_template(raw: &RawTemplateConfig) -> Self {
+        Self {
+            needs: raw.needs.clone(),
+            when: raw.when.clone(),
+            arch: raw.arch.clone(),
+            labels: raw.labels.clone(),
+            timeout_secs: raw.timeout_secs,
+            max_attempts: raw.max_attempts,
+            retries: raw.retries,
+            allow_failure: raw.allow_failure,
+            env: raw.env.clone(),
+            secrets: raw.secrets.clone(),
+            sandbox: raw.sandbox.clone(),
+            working_directory: raw.working_directory.clone(),
+            shell: raw.shell.clone(),
+        }
+    }
+
+    fn apply_layer(&mut self, layer: &Self) {
+        merge_optional_list(&mut self.needs, layer.needs.as_deref());
+        merge_when(&mut self.when, layer.when.as_ref());
+        if let Some(arch) = &layer.arch {
+            self.arch = Some(arch.clone());
+        }
+        merge_optional_list(&mut self.labels, layer.labels.as_deref());
+        if let Some(timeout_secs) = layer.timeout_secs {
+            self.timeout_secs = Some(timeout_secs);
+        }
+        merge_retries(&mut self.max_attempts, &mut self.retries, layer.max_attempts, layer.retries);
+        if let Some(allow_failure) = layer.allow_failure {
+            self.allow_failure = Some(allow_failure);
+        }
+        for (key, value) in &layer.env {
+            self.env.insert(key.clone(), value.clone());
+        }
+        merge_optional_list(&mut self.secrets, layer.secrets.as_deref());
+        if let Some(sandbox) = &layer.sandbox {
+            self.sandbox = Some(sandbox.clone());
+        }
+        if let Some(working_directory) = &layer.working_directory {
+            self.working_directory = Some(working_directory.clone());
+        }
+        if let Some(shell) = &layer.shell {
+            self.shell = Some(shell.clone());
+        }
+    }
+}
+
+fn check_layer_retry_conflict(owner: &str, layer: &RawStepLayer) -> Result<(), ConfigError> {
+    if layer.max_attempts.is_some() && layer.retries.is_some() {
+        return Err(ConfigError::ConflictingRetries { step: owner.to_owned() });
+    }
+    Ok(())
+}
+
+fn merge_optional_list(target: &mut Option<Vec<String>>, layer: Option<&[String]>) {
+    let Some(items) = layer else {
+        return;
+    };
+    if items.is_empty() {
+        *target = Some(Vec::new());
+        return;
+    }
+    let out = target.get_or_insert_with(Vec::new);
+    let existing: std::collections::BTreeSet<String> = out.iter().cloned().collect();
+    for item in items {
+        if !existing.contains(item) {
+            out.push(item.clone());
+        }
+    }
+}
+
+fn merge_when(target: &mut Option<RawStepCondition>, layer: Option<&RawStepCondition>) {
+    let Some(incoming) = layer else {
+        return;
+    };
+    let current = target.get_or_insert_with(RawStepCondition::default);
+    if let Some(branch) = &incoming.branch {
+        current.branch = Some(branch.clone());
+    }
+    if let Some(event) = &incoming.event {
+        current.event = Some(event.clone());
+    }
+    if let Some(status) = incoming.status {
+        current.status = Some(status);
+    }
+    if let Some(paths) = &incoming.paths {
+        current.paths = Some(paths.clone());
+    }
+}
+
+fn merge_retries(
+    target_max_attempts: &mut Option<u32>,
+    target_retries: &mut Option<u32>,
+    layer_max_attempts: Option<u32>,
+    layer_retries: Option<u32>,
+) {
+    match (layer_max_attempts, layer_retries) {
+        (Some(attempts), Some(retries)) => {
+            *target_max_attempts = Some(attempts);
+            *target_retries = Some(retries);
+        },
+        (Some(attempts), None) => {
+            *target_max_attempts = Some(attempts);
+            *target_retries = None;
+        },
+        (None, Some(retries)) => {
+            *target_retries = Some(retries);
+            *target_max_attempts = None;
+        },
+        (None, None) => {},
+    }
+}
+
+struct ResolvedTemplate {
+    layer: RawStepLayer,
+    max_depth: usize,
+}
+
+fn resolve_all_templates(
+    templates: &std::collections::BTreeMap<String, RawTemplateConfig>,
+) -> Result<std::collections::BTreeMap<String, ResolvedTemplate>, ConfigError> {
+    let mut resolved = std::collections::BTreeMap::new();
+    for name in templates.keys() {
+        if !resolved.contains_key(name) {
+            let mut stack = Vec::new();
+            let depth = resolve_template_recursive(name, templates, &mut resolved, &mut stack)?;
+            assert!(depth <= MAX_TEMPLATE_DEPTH);
+        }
+    }
+    Ok(resolved)
+}
+
+fn resolve_template_recursive<'a>(
+    name: &'a str,
+    templates: &'a std::collections::BTreeMap<String, RawTemplateConfig>,
+    resolved: &mut std::collections::BTreeMap<String, ResolvedTemplate>,
+    stack: &mut Vec<&'a str>,
+) -> Result<usize, ConfigError> {
+    if let Some(pos) = stack.iter().position(|active| *active == name) {
+        let mut cycle: Vec<String> = stack[pos..].iter().map(|s| (*s).to_owned()).collect();
+        cycle.push(name.to_owned());
+        return Err(ConfigError::TemplateCycle(cycle));
+    }
+    if let Some(cached) = resolved.get(name) {
+        if stack.len() + cached.max_depth > MAX_TEMPLATE_DEPTH {
+            let owner = format!("template {:?}", stack.first().copied().unwrap_or(name));
+            return Err(ConfigError::TemplateDepthExceeded {
+                owner,
+                max_depth: MAX_TEMPLATE_DEPTH,
+            });
+        }
+        return Ok(cached.max_depth);
+    }
+    if stack.len() >= MAX_TEMPLATE_DEPTH {
+        let owner = format!("template {:?}", stack.first().copied().unwrap_or(name));
+        return Err(ConfigError::TemplateDepthExceeded { owner, max_depth: MAX_TEMPLATE_DEPTH });
+    }
+
+    let Some(raw_template) = templates.get(name) else {
+        let owner = format!("template {:?}", stack.last().copied().unwrap_or(name));
+        return Err(ConfigError::UnknownTemplate { owner, template: name.to_owned() });
+    };
+
+    let own_layer = RawStepLayer::from_template(raw_template);
+    check_layer_retry_conflict(&format!("template {name:?}"), &own_layer)?;
+
+    stack.push(name);
+    let mut merged = RawStepLayer::default();
+    let mut deepest_parent = 0usize;
+    if let Some(extends) = &raw_template.extends {
+        for parent in extends.as_slice() {
+            let Some((parent_key, _)) = templates.get_key_value(parent.as_str()) else {
+                return Err(ConfigError::UnknownTemplate {
+                    owner: format!("template {name:?}"),
+                    template: parent.clone(),
+                });
+            };
+            let parent_depth =
+                resolve_template_recursive(parent_key.as_str(), templates, resolved, stack)?;
+            deepest_parent = deepest_parent.max(parent_depth);
+            if let Some(parent_resolved) = resolved.get(parent_key.as_str()) {
+                merged.apply_layer(&parent_resolved.layer);
+            }
+        }
+    }
+    assert_eq!(stack.pop(), Some(name));
+
+    let total_depth = deepest_parent + 1;
+    if total_depth > MAX_TEMPLATE_DEPTH {
+        return Err(ConfigError::TemplateDepthExceeded {
+            owner: format!("template {name:?}"),
+            max_depth: MAX_TEMPLATE_DEPTH,
+        });
+    }
+    merged.apply_layer(&own_layer);
+    resolved.insert(name.to_owned(), ResolvedTemplate { layer: merged, max_depth: total_depth });
+    Ok(total_depth)
+}
+
+fn resolve_raw_step(
+    mut step: RawStepConfig,
+    defaults: Option<&RawStepLayer>,
+    templates: &std::collections::BTreeMap<String, ResolvedTemplate>,
+) -> Result<RawStepConfig, ConfigError> {
+    let mut merged = RawStepLayer::default();
+    let mut shell_from_defaults_only = false;
+    if let Some(defaults_layer) = defaults {
+        merged.apply_layer(defaults_layer);
+        if defaults_layer.shell.is_some() {
+            shell_from_defaults_only = true;
+        }
+    }
+
+    if let Some(extends) = step.extends.take() {
+        for template_name in extends.as_slice() {
+            let Some(template) = templates.get(template_name.as_str()) else {
+                return Err(ConfigError::UnknownTemplate {
+                    owner: format!("step {:?}", step.name),
+                    template: template_name.clone(),
+                });
+            };
+            if template.max_depth > MAX_TEMPLATE_DEPTH {
+                return Err(ConfigError::TemplateDepthExceeded {
+                    owner: format!("step {:?}", step.name),
+                    max_depth: MAX_TEMPLATE_DEPTH,
+                });
+            }
+            if template.layer.shell.is_some() {
+                shell_from_defaults_only = false;
+            }
+            merged.apply_layer(&template.layer);
+        }
+    }
+
+    if step.shell.is_some() {
+        shell_from_defaults_only = false;
+    }
+
+    let step_layer = RawStepLayer {
+        needs: step.needs.take(),
+        when: step.when.take(),
+        arch: step.arch.take(),
+        labels: step.labels.take(),
+        timeout_secs: step.timeout_secs.take(),
+        max_attempts: step.max_attempts.take(),
+        retries: step.retries.take(),
+        allow_failure: step.allow_failure.take(),
+        env: std::mem::take(&mut step.env),
+        secrets: step.secrets.take(),
+        sandbox: step.sandbox.take(),
+        working_directory: step.working_directory.take(),
+        shell: step.shell.take(),
+    };
+    merged.apply_layer(&step_layer);
+
+    step.needs = merged.needs;
+    step.when = merged.when;
+    step.arch = merged.arch;
+    step.labels = merged.labels;
+    step.timeout_secs = merged.timeout_secs;
+    step.max_attempts = merged.max_attempts;
+    step.retries = merged.retries;
+    step.allow_failure = merged.allow_failure;
+    step.env = merged.env;
+    step.secrets = merged.secrets;
+    step.sandbox = merged.sandbox;
+    step.working_directory = merged.working_directory;
+    step.shell = merged.shell;
+    step.shell_from_defaults_only = shell_from_defaults_only;
+    Ok(step)
 }
 
 #[derive(serde::Deserialize)]
@@ -2118,36 +2629,38 @@ struct RawNixConfig {
 #[serde(deny_unknown_fields)]
 struct RawStepConfig {
     name: String,
-    #[serde(default)]
-    needs: Vec<String>,
+    extends: Option<RawExtends>,
+    needs: Option<Vec<String>>,
     when: Option<RawStepCondition>,
     arch: Option<String>,
-    #[serde(default)]
-    labels: Vec<String>,
+    labels: Option<Vec<String>>,
     timeout_secs: Option<u32>,
     max_attempts: Option<u32>,
     retries: Option<u32>,
-    #[serde(default)]
-    allow_failure: bool,
+    allow_failure: Option<bool>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    secrets: Vec<String>,
+    secrets: Option<Vec<String>>,
     command: Option<RawCommand>,
     nix_run: Option<RawNixRun>,
     nix_shell: Option<RawNixShell>,
     sandbox: Option<RawSandbox>,
+    working_directory: Option<String>,
+    shell: Option<String>,
     matrix: Option<RawStepMatrix>,
     junit_reports: Option<RawJunitReports>,
     artifacts: Option<RawStepArtifacts>,
     #[serde(default)]
     download_artifacts: Vec<RawArtifactDownload>,
+    #[serde(skip)]
+    shell_from_defaults_only: bool,
 }
 
 impl RawStepConfig {
     fn templates_mut(&mut self) -> Vec<&mut String> {
         let Self {
             name: _,
+            extends: _,
             needs,
             when,
             arch,
@@ -2162,20 +2675,23 @@ impl RawStepConfig {
             nix_run,
             nix_shell,
             sandbox,
+            working_directory,
+            shell,
             matrix: _,
             junit_reports,
             artifacts,
             download_artifacts,
+            shell_from_defaults_only: _,
         } = self;
 
         let mut templates = Vec::new();
-        templates.extend(needs);
+        templates.extend(needs.iter_mut().flatten());
         if let Some(RawStepCondition { branch, event: _, status: _, paths }) = when {
-            templates.extend(branch);
+            templates.extend(branch.iter_mut().flatten());
             templates.extend(paths.iter_mut().flatten());
         }
         templates.extend(arch);
-        templates.extend(labels);
+        templates.extend(labels.iter_mut().flatten());
         templates.extend(env.values_mut());
         if let Some(command) = command {
             templates.extend(command.templates_mut());
@@ -2206,6 +2722,8 @@ impl RawStepConfig {
         {
             templates.push(image);
         }
+        templates.extend(working_directory);
+        templates.extend(shell);
         match junit_reports {
             Some(RawJunitReports::Single(pattern)) => templates.push(pattern),
             Some(RawJunitReports::Multiple(patterns)) => templates.extend(patterns),
@@ -2341,15 +2859,12 @@ impl<'de> serde::Deserialize<'de> for RawStepMatrix {
     }
 }
 
-#[derive(Clone, serde::Deserialize)]
+#[derive(Clone, Default, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawStepCondition {
-    #[serde(default)]
-    branch: Vec<String>,
-    #[serde(default)]
-    event: Vec<TriggerEvent>,
-    #[serde(default)]
-    status: StepWhenStatus,
+    branch: Option<Vec<String>>,
+    event: Option<Vec<TriggerEvent>>,
+    status: Option<StepWhenStatus>,
     paths: Option<Vec<String>>,
 }
 
@@ -3699,5 +4214,397 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn applies_defaults_and_allows_step_overrides() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[defaults]
+arch = "x86_64-linux"
+timeout_secs = 900
+allow_failure = true
+labels = ["linux"]
+env = { SHARED = "default", OVERRIDE = "default" }
+secrets = ["BASE_SECRET"]
+working_directory = "packages/app/"
+shell = "bash"
+when.branch = ["main"]
+
+[[steps]]
+name = "inherited"
+command = "echo hi"
+
+[[steps]]
+name = "overridden"
+arch = "aarch64-linux"
+timeout_secs = 300
+allow_failure = false
+labels = ["gpu"]
+env = { OVERRIDE = "step", EXTRA = "1" }
+secrets = ["EXTRA_SECRET"]
+working_directory = "worker"
+shell = "dash"
+when.event = ["push"]
+command = "echo custom"
+
+[[steps]]
+name = "argv-step"
+secrets = []
+command = ["cargo", "test"]
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        assert_eq!(config.steps.len(), 3);
+
+        let inherited = &config.steps[0];
+        assert_eq!(
+            inherited.arch,
+            Some(crate::config::StepArch::System(crate::NixSystem::X86_64Linux))
+        );
+        assert_eq!(inherited.timeout.as_duration(), std::time::Duration::from_mins(15));
+        assert!(inherited.allow_failure);
+        assert_eq!(
+            inherited.labels.iter().map(crate::config::Label::as_str).collect::<Vec<_>>(),
+            ["linux"]
+        );
+        assert_eq!(
+            inherited.env.get(&crate::config::EnvKey::parse("SHARED").unwrap()).map(String::as_str),
+            Some("default")
+        );
+        assert_eq!(
+            inherited.secrets.iter().map(crate::config::SecretName::as_str).collect::<Vec<_>>(),
+            ["BASE_SECRET"]
+        );
+        assert_eq!(
+            inherited.working_directory.as_ref().map(crate::config::WorkingDirectory::as_str),
+            Some("packages/app")
+        );
+        assert_eq!(inherited.shell, Some(crate::config::StepShell::Bash));
+        assert_eq!(inherited.when.branch.len(), 1);
+        assert_eq!(inherited.when.event, Vec::<crate::config::TriggerEvent>::new());
+
+        let overridden = &config.steps[1];
+        assert_eq!(
+            overridden.arch,
+            Some(crate::config::StepArch::System(crate::NixSystem::Aarch64Linux))
+        );
+        assert_eq!(overridden.timeout.as_duration(), std::time::Duration::from_mins(5));
+        assert!(!overridden.allow_failure);
+        assert_eq!(
+            overridden.labels.iter().map(crate::config::Label::as_str).collect::<Vec<_>>(),
+            ["linux", "gpu"]
+        );
+        assert_eq!(
+            overridden
+                .env
+                .get(&crate::config::EnvKey::parse("OVERRIDE").unwrap())
+                .map(String::as_str),
+            Some("step")
+        );
+        assert_eq!(
+            overridden.env.get(&crate::config::EnvKey::parse("EXTRA").unwrap()).map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            overridden.secrets.iter().map(crate::config::SecretName::as_str).collect::<Vec<_>>(),
+            ["BASE_SECRET", "EXTRA_SECRET"]
+        );
+        assert_eq!(
+            overridden.working_directory.as_ref().map(crate::config::WorkingDirectory::as_str),
+            Some("worker")
+        );
+        assert_eq!(overridden.shell, Some(crate::config::StepShell::Dash));
+        assert_eq!(overridden.when.branch.len(), 1);
+        assert_eq!(overridden.when.event, vec![crate::config::TriggerEvent::Push]);
+
+        let argv_step = &config.steps[2];
+        assert_eq!(argv_step.secrets, Vec::<crate::config::SecretName>::new());
+        assert_eq!(argv_step.shell, None);
+    }
+
+    #[test]
+    fn resolves_templates_single_multiple_chained_and_retries_override() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[defaults]
+retries = 2
+env = { A = "defaults", B = "defaults", C = "defaults" }
+
+[templates.base]
+needs = ["setup"]
+labels = ["linux"]
+secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+when.branch = ["main"]
+env = { A = "base", B = "base" }
+
+[templates.chained]
+extends = "base"
+needs = ["setup", "lint"]
+max_attempts = 4
+env = { B = "chained" }
+
+[templates.extra]
+needs = ["lint", "test"]
+labels = ["linux", "deploy"]
+retries = 3
+working_directory = "deploy"
+
+[[steps]]
+name = "setup"
+command = "true"
+
+[[steps]]
+name = "lint"
+command = "true"
+
+[[steps]]
+name = "test"
+command = "true"
+
+[[steps]]
+name = "release"
+extends = ["chained", "extra"]
+needs = ["test"]
+when.event = ["push"]
+secrets = ["GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+env = { C = "step" }
+command = "echo release"
+
+[[steps]]
+name = "reset-needs"
+extends = "chained"
+needs = []
+command = "echo isolated"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let release = config.steps.iter().find(|s| s.name.as_str() == "release").unwrap();
+        assert_eq!(
+            release.needs.iter().map(crate::config::StepName::as_str).collect::<Vec<_>>(),
+            ["setup", "lint", "test"]
+        );
+        assert_eq!(
+            release.labels.iter().map(crate::config::Label::as_str).collect::<Vec<_>>(),
+            ["linux", "deploy"]
+        );
+        assert_eq!(
+            release.secrets.iter().map(crate::config::SecretName::as_str).collect::<Vec<_>>(),
+            ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+        );
+        assert_eq!(release.max_attempts.get(), 4);
+        assert_eq!(release.max_attempts.delayed_retries(), Some(3));
+        assert_eq!(
+            release.working_directory.as_ref().map(crate::config::WorkingDirectory::as_str),
+            Some("deploy")
+        );
+        assert_eq!(release.when.branch.len(), 1);
+        assert_eq!(release.when.event, vec![crate::config::TriggerEvent::Push]);
+        assert_eq!(
+            release.env.get(&crate::config::EnvKey::parse("A").unwrap()).map(String::as_str),
+            Some("base")
+        );
+        assert_eq!(
+            release.env.get(&crate::config::EnvKey::parse("B").unwrap()).map(String::as_str),
+            Some("chained")
+        );
+        assert_eq!(
+            release.env.get(&crate::config::EnvKey::parse("C").unwrap()).map(String::as_str),
+            Some("step")
+        );
+
+        let reset = config.steps.iter().find(|s| s.name.as_str() == "reset-needs").unwrap();
+        assert_eq!(reset.needs, Vec::<crate::config::StepName>::new());
+        assert_eq!(reset.max_attempts.get(), 4);
+        assert_eq!(reset.max_attempts.delayed_retries(), None);
+    }
+
+    #[test]
+    fn rejects_unknown_templates_cycles_depth_and_unknown_fields() {
+        let missing_from_step = r#"
+[[steps]]
+name = "deploy"
+extends = "nope"
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing_from_step),
+            Err(crate::config::ConfigError::UnknownTemplate { owner, template })
+                if owner.contains("deploy") && template == "nope"
+        ));
+
+        let missing_from_template = r#"
+[templates.a]
+extends = "missing"
+[[steps]]
+name = "run"
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(missing_from_template),
+            Err(crate::config::ConfigError::UnknownTemplate { owner, template })
+                if owner.contains('a') && template == "missing"
+        ));
+
+        let cycle = r#"
+[templates.a]
+extends = "b"
+[templates.b]
+extends = "a"
+[[steps]]
+name = "run"
+extends = "a"
+command = "true"
+"#;
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(cycle),
+            Err(crate::config::ConfigError::TemplateCycle(nodes)) if nodes.len() >= 3
+        ));
+
+        let mut deep_ok =
+            String::from("[nix]\nenabled = false\n[templates.t1]\narch = \"x86_64\"\n");
+        for i in 2..=crate::config::MAX_TEMPLATE_DEPTH {
+            std::fmt::Write::write_fmt(
+                &mut deep_ok,
+                format_args!("[templates.t{i}]\nextends = \"t{}\"\n", i - 1),
+            )
+            .unwrap();
+        }
+        std::fmt::Write::write_fmt(
+            &mut deep_ok,
+            format_args!(
+                "[[steps]]\nname = \"ok\"\nextends = \"t{}\"\ncommand = \"true\"\n",
+                crate::config::MAX_TEMPLATE_DEPTH
+            ),
+        )
+        .unwrap();
+        assert!(crate::config::CiConfig::parse_toml(&deep_ok).is_ok());
+
+        let mut too_deep = deep_ok;
+        std::fmt::Write::write_fmt(
+            &mut too_deep,
+            format_args!(
+                "[templates.t{}]\nextends = \"t{}\"\n",
+                crate::config::MAX_TEMPLATE_DEPTH + 1,
+                crate::config::MAX_TEMPLATE_DEPTH
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(&too_deep),
+            Err(crate::config::ConfigError::TemplateDepthExceeded { max_depth, .. })
+                if max_depth == crate::config::MAX_TEMPLATE_DEPTH
+        ));
+
+        let unknown_in_defaults = "[defaults]\nnot_a_field = true\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_in_defaults),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let unknown_in_template = "[templates.a]\ncommand = \"true\"\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_in_template),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn interpolates_matrix_placeholders_in_inherited_template_fields() {
+        let toml = r#"
+[nix]
+enabled = false
+
+[templates.pkg]
+needs = ["prep-{matrix.pkg}"]
+working_directory = "packages/{matrix.pkg}"
+shell = "{matrix.shell}"
+env = { PKG = "{matrix.pkg}" }
+
+[[steps]]
+name = "prep-web"
+command = "true"
+
+[[steps]]
+name = "prep-api"
+command = "true"
+
+[[steps]]
+name = "test"
+extends = "pkg"
+command = "echo {matrix.pkg}"
+[steps.matrix]
+pkg = ["web", "api"]
+shell = ["bash"]
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let web = config.steps.iter().find(|s| s.name.as_str() == "test/web/bash").unwrap();
+        assert_eq!(
+            web.needs.iter().map(crate::config::StepName::as_str).collect::<Vec<_>>(),
+            ["prep-web"]
+        );
+        assert_eq!(
+            web.working_directory.as_ref().map(crate::config::WorkingDirectory::as_str),
+            Some("packages/web")
+        );
+        assert_eq!(web.shell, Some(crate::config::StepShell::Bash));
+        assert_eq!(
+            web.env.get(&crate::config::EnvKey::parse("PKG").unwrap()).map(String::as_str),
+            Some("web")
+        );
+        assert_eq!(
+            web.action,
+            crate::config::StepAction::Command(crate::config::CommandSpec::Shell(
+                "echo web".to_owned()
+            ))
+        );
+    }
+
+    #[test]
+    fn validates_working_directory_and_shell_presets() {
+        for bad_dir in ["/etc", "../escape", "sub/../escape", ".git", "sub/.git", "a\\b", "a\nb"] {
+            let toml = format!(
+                "[[steps]]\nname = \"s\"\nworking_directory = {bad_dir:?}\ncommand = \"true\"\n"
+            );
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&toml),
+                    Err(crate::config::ConfigError::InvalidWorkingDirectory { .. })
+                ),
+                "{bad_dir:?}"
+            );
+        }
+
+        for (raw, expected) in [
+            ("sh", crate::config::StepShell::Sh),
+            ("bash", crate::config::StepShell::Bash),
+            ("dash", crate::config::StepShell::Dash),
+            ("zsh", crate::config::StepShell::Zsh),
+        ] {
+            let toml = format!("[[steps]]\nname = \"s\"\nshell = \"{raw}\"\ncommand = \"true\"\n");
+            let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+            assert_eq!(config.steps[0].shell, Some(expected));
+        }
+
+        let bad_shell = "[[steps]]\nname = \"s\"\nshell = \"fish\"\ncommand = \"true\"\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_shell),
+            Err(crate::config::ConfigError::InvalidShell { .. })
+        ));
+
+        let shell_with_argv =
+            "[[steps]]\nname = \"s\"\nshell = \"bash\"\ncommand = [\"echo\", \"hi\"]\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(shell_with_argv),
+            Err(crate::config::ConfigError::InvalidShell { .. })
+        ));
+
+        let shell_with_nix_run = "[[steps]]\nname = \"s\"\nshell = \"bash\"\nnix_run = \".#dev\"\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(shell_with_nix_run),
+            Err(crate::config::ConfigError::InvalidShell { .. })
+        ));
     }
 }

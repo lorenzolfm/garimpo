@@ -29,64 +29,9 @@ command = [
   ".#lib.rustBuildsIgnoreCommit.x86_64-linux",
 ]
 
-[[steps]]
-name = "deploy"
-env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
-when.event = ["push"]
+[templates.release]
 when.branch = ["main"]
 arch = "x86_64-linux"
-timeout_secs = 5400
-needs = [
-  "deny",
-  "npm-audit",
-  "lint-base",
-  "rust-builds-ignore-commit",
-  "actionlint",
-  "analystImage",
-  "clippy",
-  "darwinModule",
-  "deployScript",
-  "devShell",
-  "fmtNix",
-  "fmtProto",
-  "fmtRust",
-  "formatter",
-  "installGitHooks",
-  "lineWidth",
-  "lint",
-  "lintFrontend",
-  "migrations",
-  "nixosModule",
-  "preCommitHook",
-  "runnerEntrypoint",
-  "selectExpressionsAreOneValue",
-  "shared-ci-actionlint",
-  "shared-ci-checked-image-valid",
-  "shared-ci-fmtNix",
-  "shared-ci-nix-ci-publish-cli",
-  "shared-ci-nix-ci-run-cli",
-  "shared-ci-vulnix-whitelist-valid",
-  "shellcheck",
-  "test",
-  "testOnlyQueries",
-  "testPostgres",
-  "vulnixWhitelist",
-  "webCheck",
-  "workerDeploy",
-  "workerImage",
-  "packages.x86_64-linux.deploy",
-  "packages.x86_64-linux.runnerEntrypoint",
-  "packages.x86_64-linux.serviceClosures",
-]
-secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
-
-[[steps]]
-name = "publish-batch-images"
-when.event = ["schedule", "workflow_dispatch"]
-when.branch = ["main"]
-arch = "x86_64-linux"
-timeout_secs = 3600
 needs = [
   "deny",
   "npm-audit",
@@ -130,4 +75,19 @@ needs = [
   "packages.x86_64-linux.serviceClosures",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
+
+[[steps]]
+name = "deploy"
+extends = "release"
+env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
+when.event = ["push"]
+timeout_secs = 5400
+secrets = ["HOMELAB_REPO_TOKEN"]
+command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
+
+[[steps]]
+name = "publish-batch-images"
+extends = "release"
+when.event = ["schedule", "workflow_dispatch"]
+timeout_secs = 3600
 command = ["nix", "run", "--no-update-lock-file", ".#publishBatchImages"]
