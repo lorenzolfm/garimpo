@@ -160,7 +160,7 @@ pub struct CrashReportView {
     pub payload_preview: Option<artifacts::report::PayloadPreview>,
     pub group_acknowledged_at: Option<time::OffsetDateTime>,
     pub occurrences: Vec<CrashOccurrence>,
-    pub total_occurrence_count: u32,
+    pub total_occurrence_count: std::num::NonZeroU32,
 }
 
 #[must_use]
@@ -800,13 +800,19 @@ pub async fn get_project_fuzz_summary(
 
         let all_targets =
             database::queries::projects::list_targets_for_project(connection, project.id).await?;
+        assert!(
+            all_targets.len() <= usize::from(database::queries::projects::TARGETS_PER_PROJECT_MAX)
+        );
         let fuzz_target_count = u32::try_from(
             all_targets
                 .iter()
                 .filter(|target| target.kind == database::types::JobKind::Fuzz)
                 .count(),
         )
-        .unwrap_or(u32::MAX);
+        .unwrap_or_else(|_| unreachable!("bounded by TARGETS_PER_PROJECT_MAX"));
+        assert!(
+            fuzz_target_count <= u32::from(database::queries::projects::TARGETS_PER_PROJECT_MAX)
+        );
 
         let unacked_artifacts =
             database::queries::fuzz::list_unacknowledged_project_crash_artifacts(
@@ -814,6 +820,9 @@ pub async fn get_project_fuzz_summary(
             )
             .await?
             .into_rows();
+        assert!(
+            unacked_artifacts.len() <= usize::from(database::queries::fuzz::PROJECT_CRASHES_MAX)
+        );
 
         let unacknowledged_crash_group_count = if unacked_artifacts.is_empty() {
             0
@@ -827,6 +836,7 @@ pub async fn get_project_fuzz_summary(
                 unacked_artifacts.iter().map(|artifact| artifact.job_id).collect();
             job_ids.sort_unstable();
             job_ids.dedup();
+            assert!(job_ids.len() <= unacked_artifacts.len());
             let jobs_by_id: std::collections::BTreeMap<
                 database::types::JobId,
                 database::queries::runs::JobRow,
@@ -835,17 +845,24 @@ pub async fn get_project_fuzz_summary(
                 .into_iter()
                 .map(|job| (job.id, job))
                 .collect();
+            assert_eq!(jobs_by_id.len(), job_ids.len());
 
             let mut signatures: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             for artifact in &unacked_artifacts {
-                let Some(job) = jobs_by_id.get(&artifact.job_id) else {
-                    continue;
-                };
+                let job = jobs_by_id.get(&artifact.job_id).unwrap_or_else(|| {
+                    unreachable!("job_id loaded from jobs FK in same serializable snapshot")
+                });
                 signatures.insert(resolve_crash_signature(artifact, job, &targets_by_id));
             }
-            u32::try_from(signatures.len()).unwrap_or(u32::MAX)
+            assert!(!signatures.is_empty());
+            assert!(signatures.len() <= unacked_artifacts.len());
+            u32::try_from(signatures.len())
+                .unwrap_or_else(|_| unreachable!("bounded by PROJECT_CRASHES_MAX"))
         };
+        if !unacked_artifacts.is_empty() {
+            assert!(unacknowledged_crash_group_count > 0);
+        }
 
         Ok(GetProjectFuzzSummaryOutcome::Found {
             project: Box::new(project),
@@ -916,6 +933,7 @@ pub async fn get_crash_report(
 
         let project_crashes =
             database::queries::fuzz::list_project_crash_artifacts(connection, project.id).await?;
+        assert!(project_crashes.len() <= usize::from(database::queries::fuzz::PROJECT_CRASHES_MAX));
         let mut sibling_job_ids: Vec<database::types::JobId> =
             project_crashes.iter().map(|a| a.job_id).collect();
         sibling_job_ids.sort_unstable();
@@ -960,7 +978,9 @@ pub async fn get_crash_report(
             if item_sig != resolved.signature {
                 continue;
             }
-            total_occurrence_count = total_occurrence_count.saturating_add(1);
+            total_occurrence_count = total_occurrence_count
+                .checked_add(1)
+                .unwrap_or_else(|| unreachable!("bounded by PROJECT_CRASHES_MAX"));
             if let Some(ack_at) = item.acknowledged_at {
                 latest_ack = match latest_ack {
                     Some(existing) if existing >= ack_at => Some(existing),
@@ -993,6 +1013,13 @@ pub async fn get_crash_report(
                 created_at: found.artifact.created_at,
             });
         }
+        let listed_occurrence_count = u32::try_from(occurrences.len())
+            .unwrap_or_else(|_| unreachable!("bounded by CRASH_OCCURRENCES_MAX"));
+        assert!(listed_occurrence_count >= 1);
+        assert!(occurrences.len() <= CRASH_OCCURRENCES_MAX);
+        let total_occurrence_count = std::num::NonZeroU32::new(total_occurrence_count)
+            .unwrap_or_else(|| unreachable!("non-empty occurrences guarantees count >= 1"));
+        assert!(total_occurrence_count.get() >= listed_occurrence_count);
 
         let commit_sha = run.head_sha.to_string();
         let commit_url = format!(

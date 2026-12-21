@@ -3026,6 +3026,32 @@ async fn get_project_fuzz_summary_matches_get_project_fuzzing_across_crash_state
     )
     .unwrap();
 
+    let missing_lookup = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest { lookup: None })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_lookup.code(), tonic::Code::InvalidArgument);
+
+    let invalid_slug = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(
+                "BAD SLUG".to_owned(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_slug.code(), tonic::Code::InvalidArgument);
+
+    let invalid_public_id = runs
+        .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
+            lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::PublicId(
+                "not-a-uuid".to_owned(),
+            )),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_public_id.code(), tonic::Code::InvalidArgument);
+
     let not_found = runs
         .get_project_fuzz_summary(crate::proto::GetProjectFuzzSummaryRequest {
             lookup: Some(crate::proto::get_project_fuzz_summary_request::Lookup::Slug(

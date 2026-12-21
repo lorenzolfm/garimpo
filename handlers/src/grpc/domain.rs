@@ -1520,7 +1520,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                     payload_preview,
                     group_acknowledged_at: report.group_acknowledged_at.map(crate::grpc::timestamp),
                     occurrences: report.occurrences.iter().map(proto_crash_occurrence).collect(),
-                    total_occurrence_count: report.total_occurrence_count,
+                    total_occurrence_count: report.total_occurrence_count.get(),
                 }))
             },
             features::fuzz::GetCrashReportOutcome::NotFound => {

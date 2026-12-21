@@ -749,9 +749,6 @@ describe("fuzzing pure helpers", () => {
       { signature: "s2", targetName: "parse_manifest", kind: "oom" },
       { signature: "s3", targetName: "eval_nix_expr", kind: "timeout" },
     ];
-    const largeGroup = [{ signature: "s1", occurrenceCount: 120 }];
-    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "s1", 64), 120);
-    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "missing", 3), 3);
     assert.deepEqual(fuzzLib.collectCrashTargets(sampleCrashes, [{ name: "decode_wire_frame" }]), [
       "decode_wire_frame",
       "eval_nix_expr",
@@ -1012,7 +1009,7 @@ describe("fuzzing results UI", () => {
 
   it("maps totalOccurrenceCount above CRASH_OCCURRENCES_MAX in crashReportView", async () => {
     const serverFuzz = await vite.ssrLoadModule("/src/lib/server/fuzz.ts");
-    const mapped = serverFuzz.crashReportView({
+    const baseReport = {
       project: sampleProject(),
       artifact: {
         publicId: artifactId,
@@ -1046,13 +1043,27 @@ describe("fuzzing results UI", () => {
           commitSha,
           createdAt: { seconds: 1_700_086_400n, nanos: 0 },
         },
+        {
+          artifactPublicId: "01900000-0000-7000-8000-000000000099",
+          runId: 41n,
+          jobId: 101n,
+          commitSha,
+          createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+        },
       ],
       totalOccurrenceCount: 120,
-    });
+    };
+    const mapped = serverFuzz.crashReportView(baseReport);
     assert.equal(mapped.totalOccurrenceCount, 120);
     assert.equal(
       fuzzLib.acknowledgeConfirmPrompt(mapped.totalOccurrenceCount),
       "Acknowledge all 120 occurrences?",
+    );
+    const omitted = serverFuzz.crashReportView({ ...baseReport, totalOccurrenceCount: 0 });
+    assert.equal(omitted.totalOccurrenceCount, 2);
+    assert.throws(
+      () => serverFuzz.crashReportView({ ...baseReport, totalOccurrenceCount: 1 }),
+      /total_occurrence_count \(1\) is less than occurrences length \(2\)/,
     );
   });
 

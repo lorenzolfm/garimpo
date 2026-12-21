@@ -355,15 +355,6 @@ export function filterCrashGroups(
   });
 }
 
-export function crashGroupOccurrenceCount(
-  groups: readonly CrashGroupView[],
-  signature: string,
-  listedOccurrences: number,
-): number {
-  const group = groups.find((candidate) => candidate.signature === signature);
-  return Math.max(group?.occurrenceCount ?? 0, listedOccurrences);
-}
-
 export function acknowledgeConfirmPrompt(occurrenceCount: number): string {
   if (occurrenceCount > 1) {
     return `Acknowledge all ${formatCount(occurrenceCount)} occurrences?`;

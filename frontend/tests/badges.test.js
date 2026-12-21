@@ -142,11 +142,14 @@ describe("project status badge", () => {
     );
     const parent = {
       project: { ...project, id: "" },
-      fuzzing: { unacknowledgedCrashes: [], targets: [] },
+      fuzzTargetCount: 0,
+      unacknowledgedCrashCount: 0,
     };
     const data = { ...parent, ...(await load({ parent: async () => parent, url: new URL(page) })) };
     const { body } = render(component, { props: { data } });
     assert.ok(body.includes(`src="${hooks}/badges/demo.svg"`));
+    assert.ok(body.includes("No fuzz targets synced yet."));
+    assert.doesNotMatch(body, /undefined/);
     const target = "https://github.com/owner/repo/commits/release/v1";
     assert.ok(body.includes(`[![Build status](${hooks}/badges/demo.svg)](${target})`));
     const hidden = render(component, { props: { data: { ...data, badge: null } } });
@@ -172,7 +175,7 @@ describe("project status badge", () => {
 
   it("only exposes private tokens in project data with a usable proxy", async () => {
     assert.ok(vite);
-    const { projectFuzzingView, domainProjectHeaderView } =
+    const { projectFuzzingSummaryView, projectFuzzingView, domainProjectHeaderView } =
       await vite.ssrLoadModule("/src/lib/server/fuzz.ts");
     const { ProjectMode, ProjectVisibility } = await vite.ssrLoadModule(
       "/src/lib/proto/garimpo/v1/types.ts",
@@ -188,12 +191,27 @@ describe("project status badge", () => {
       unacknowledgedCrashes: [],
       acknowledgedCrashes: [],
     };
+    const summaryResponse = {
+      project: {
+        id: 1n,
+        mode: ProjectMode.GATE,
+        visibility: ProjectVisibility.PRIVATE,
+        badgeToken: "secret",
+      },
+      fuzzTargetCount: 1,
+      unacknowledgedCrashGroupCount: 0,
+    };
     assert.equal(domainProjectHeaderView(response.project).badgeToken, null);
     assert.equal(projectFuzzingView(response, undefined).project.badgeToken, null);
     assert.equal(projectFuzzingView(response, "invalid").project.badgeToken, null);
     assert.equal(projectFuzzingView(response, rest).project.badgeToken, "secret");
+    assert.equal(projectFuzzingSummaryView(summaryResponse, undefined).project.badgeToken, null);
+    assert.equal(projectFuzzingSummaryView(summaryResponse, "invalid").project.badgeToken, null);
+    assert.equal(projectFuzzingSummaryView(summaryResponse, rest).project.badgeToken, "secret");
     response.project.visibility = ProjectVisibility.PUBLIC;
+    summaryResponse.project.visibility = ProjectVisibility.PUBLIC;
     assert.equal(projectFuzzingView(response, rest).project.badgeToken, null);
+    assert.equal(projectFuzzingSummaryView(summaryResponse, rest).project.badgeToken, null);
   });
 
   it("requires both REST and a token for the private proxy", () => {
