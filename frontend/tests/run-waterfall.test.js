@@ -187,7 +187,7 @@ describe("run waterfall helpers", () => {
 });
 
 describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
-  it("renders RunWaterfall with keyboard-navigable rows", () => {
+  it("renders RunWaterfall with Jump to first failure and keyboard-navigable rows", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
       makeJob({ id: "2", name: "clippy", state: "failed", exitCode: 1 }),
@@ -195,11 +195,16 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     const { body } = render(runWaterfallComponent, {
       props: {
         timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        failedJob: jobs[1],
         selectedJobId: jobs[1].id,
         onJumpToJob: () => {},
       },
     });
+    assert.match(body, /Job timeline \(2\)/);
+    assert.match(body, /Jump to first failure/);
     assert.match(body, /aria-current="true"/);
+    assert.match(body, /Queue wait/);
+    assert.match(body, /Execution/);
     assert.match(body, /tabindex="0"/);
     assert.match(body, /tabindex="-1"/);
   });
@@ -273,12 +278,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /wait 10s/);
     assert.match(body, /exec 1m 30s/);
     assert.match(body, /wall 1m 40s/);
-    assert.match(body, /Job timeline \(5\)/);
-    assert.match(body, /Queue wait/);
-    assert.match(body, /Execution/);
-    assert.match(body, /Pipeline view/);
-    assert.match(body, /Graph/);
-    assert.match(body, /Timeline/);
+    assert.match(body, /Pipeline and timeline \(5\)/);
     assert.match(body, /Jump to first failure/);
     assert.match(body, /id="job-5"/);
     assert.match(body, /id="job-heading-5"/);

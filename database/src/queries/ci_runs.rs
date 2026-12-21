@@ -4703,6 +4703,12 @@ pub enum RerunRunOutcome {
     MaxAttemptsReached,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RerunJobScope {
+    JobOnly,
+    WithDownstream,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum RerunJobOutcome {
@@ -4710,6 +4716,7 @@ pub enum RerunJobOutcome {
     NotFound,
     NotRerunnable,
     BlockedByDependency,
+    ActiveDependent,
     Disabled,
     MaxAttemptsReached,
 }
@@ -5043,9 +5050,111 @@ pub async fn rerun_run(
     Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs, deploy_waits, annotations })))
 }
 
+#[must_use]
+pub fn dependency_skipped_job_ids(
+    run: &RunRecord,
+    jobs: &[JobRecord],
+) -> std::collections::BTreeSet<crate::types::JobId> {
+    assert!(jobs.len() <= usize::from(RUN_JOBS_MAX));
+    for job in jobs {
+        assert_eq!(job.run_id, run.id);
+    }
+    if run.lifecycle.state() == crate::types::RunState::Cancelled || jobs.is_empty() {
+        return std::collections::BTreeSet::new();
+    }
+    let policies: Vec<Result<StepPolicy, &'static str>> = jobs
+        .iter()
+        .map(|job| {
+            if is_ci_toml_step(job.kind, job.spec_json.as_value()) {
+                StepPolicy::parse(&job.spec_json)
+            } else {
+                Ok(StepPolicy::default())
+            }
+        })
+        .collect();
+    let blocking_names: std::collections::BTreeSet<&str> = jobs
+        .iter()
+        .zip(&policies)
+        .filter(|(job, policy)| {
+            let condition_skipped = matches!(job.lifecycle, JobLifecycle::Skipped { .. });
+            match policy {
+                Ok(policy) => {
+                    policy.outcome(job.lifecycle.state(), condition_skipped)
+                        == DependencyState::Failed
+                },
+                Err(_) => job.lifecycle.state().ended_without_success() && !condition_skipped,
+            }
+        })
+        .map(|(job, _)| job.name.as_str())
+        .collect();
+    let mut skipped = std::collections::BTreeSet::new();
+    for (job, policy) in jobs.iter().zip(&policies) {
+        if job.depends_on.as_slice().is_empty() {
+            continue;
+        }
+        let Ok(policy) = policy else {
+            continue;
+        };
+        if policy.when != JobWhenStatus::OnSuccess {
+            continue;
+        }
+        let never_started_cancel = matches!(
+            job.lifecycle,
+            JobLifecycle::Cancelled {
+                leased_by: None,
+                started_at: None,
+                summary_markdown: None,
+                ..
+            }
+        );
+        if never_started_cancel
+            && job.depends_on.as_slice().iter().any(|dep| blocking_names.contains(dep.as_str()))
+        {
+            skipped.insert(job.id);
+        }
+    }
+    assert!(skipped.len() <= jobs.len());
+    skipped
+}
+
+fn transitive_dependents<'a>(
+    ordered: &[&'a JobRow],
+    target_name: &str,
+) -> std::collections::BTreeSet<&'a str> {
+    assert!(!ordered.is_empty());
+    assert!(ordered.len() <= usize::from(RUN_JOBS_MAX));
+    assert!(ordered.iter().any(|row| row.name.as_str() == target_name));
+    let mut dependents = std::collections::BTreeSet::new();
+    for row in ordered {
+        if row.name.as_str() == target_name {
+            continue;
+        }
+        let depends_on_chain = row
+            .depends_on
+            .as_slice()
+            .iter()
+            .any(|dep| dep.as_str() == target_name || dependents.contains(dep.as_str()));
+        if depends_on_chain {
+            dependents.insert(row.name.as_str());
+        }
+    }
+    assert!(!dependents.contains(target_name));
+    assert!(dependents.len() < ordered.len());
+    dependents
+}
+
+#[cfg(feature = "testing")]
 pub async fn rerun_job(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
+) -> Result<RerunJobOutcome, crate::Error> {
+    rerun_job_with_options(connection, job_id, RerunJobScope::WithDownstream).await
+}
+
+pub async fn rerun_job_with_options(
+    connection: &mut crate::WriteConnection<'_>,
+    job_id: crate::types::JobId,
+    scope: RerunJobScope,
 ) -> Result<RerunJobOutcome, crate::Error> {
     let run_id: Option<crate::types::RunId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::id.eq(job_id))
@@ -5073,6 +5182,13 @@ pub async fn rerun_job(
     let Some(ordered) = ordered_jobs(&locked.rows) else {
         return Ok(RerunJobOutcome::BlockedByDependency);
     };
+    assert!(ordered.len() <= usize::from(RUN_JOBS_MAX));
+    let dependents = transitive_dependents(&ordered, target.name.as_str());
+    if ordered.iter().any(|row| dependents.contains(row.name.as_str()) && !row.state.is_terminal())
+    {
+        return Ok(RerunJobOutcome::ActiveDependent);
+    }
+    let include_downstream = scope == RerunJobScope::WithDownstream;
     let mut plan = RerunPlan::new(&locked);
     for row in ordered {
         let decision = plan.visit(row)?;
@@ -5085,8 +5201,8 @@ pub async fn rerun_job(
             }
             continue;
         }
-        let cascade =
-            row.depends_on.as_slice().iter().any(|dep| plan.targets.contains(dep.as_str()));
+        let cascade = include_downstream
+            && row.depends_on.as_slice().iter().any(|dep| plan.targets.contains(dep.as_str()));
         if row.id != job_id && !cascade {
             continue;
         }
@@ -5100,7 +5216,10 @@ pub async fn rerun_job(
     }
     let mut requeued = plan.requeue(connection).await?;
     let job = requeued.remove(&job_id).unwrap_or_else(|| unreachable!("target was requeued"));
-    let requeued_dependents = requeued.into_values().collect();
+    let requeued_dependents: Vec<JobRecord> = requeued.into_values().collect();
+    if scope == RerunJobScope::JobOnly {
+        assert_eq!(requeued_dependents.len(), 0);
+    }
 
     let run = resume_run_locked(connection, &locked.run).await?;
     Ok(RerunJobOutcome::Requeued { job: Box::new(job), requeued_dependents, run: Box::new(run) })

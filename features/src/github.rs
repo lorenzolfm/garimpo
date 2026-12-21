@@ -3186,6 +3186,7 @@ async fn handle_check_rerun_in_tx(
                     | database::queries::ci_runs::RerunJobOutcome::Disabled
                     | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
                     | database::queries::ci_runs::RerunJobOutcome::BlockedByDependency
+                    | database::queries::ci_runs::RerunJobOutcome::ActiveDependent
                     | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
                         tracing::info!(
                             delivery_id,
@@ -3701,6 +3702,7 @@ mod tests {
                     spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
                     attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+                    matrix: None,
                     lost_on_workers: None,
                     github_check_run_id: None,
                     lifecycle,
@@ -4067,6 +4069,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            matrix: None,
             lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,
@@ -4229,6 +4232,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            matrix: None,
             lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,

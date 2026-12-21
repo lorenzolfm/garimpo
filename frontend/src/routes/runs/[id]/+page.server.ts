@@ -177,6 +177,15 @@ export const actions: Actions = {
     if (jobId === null) {
       return fail(400, { problem: "Invalid job ID." });
     }
+    const rawIncludeDownstreams = formData.getAll("includeDownstream");
+    const rawIncludeDownstream = rawIncludeDownstreams[0];
+    if (
+      rawIncludeDownstreams.length !== 1 ||
+      (rawIncludeDownstream !== "true" && rawIncludeDownstream !== "false")
+    ) {
+      return fail(400, { problem: "Invalid rerun scope." });
+    }
+    const includeDownstream = rawIncludeDownstream === "true";
     try {
       const client = control();
       const current = await unary(client, client.getRun, { runId });
@@ -195,7 +204,7 @@ export const actions: Actions = {
           rerunJobId: jobId.toString(),
         });
       }
-      const response = await unary(client, client.rerunJob, { jobId });
+      const response = await unary(client, client.rerunJob, { jobId, includeDownstream });
       if (response.run !== undefined) {
         invariant(
           response.run.id === runId,
@@ -211,8 +220,10 @@ export const actions: Actions = {
       return {
         rerun: true,
         rerunJobId: jobId.toString(),
+        includeDownstream,
         run: response.run === undefined ? null : runView(response.run),
         job: response.job === undefined ? null : jobView(response.job),
+        requeuedDependents: response.requeuedDependents.map(jobView),
       };
     } catch (caught) {
       const code = grpcCode(caught);

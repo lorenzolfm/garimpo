@@ -13,9 +13,9 @@
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
-  import RunPipelineGraph from "$lib/components/RunPipelineGraph.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
-  import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
+  import type { RerunSubmit, RerunTarget } from "$lib/components/RunDag.svelte";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
@@ -30,9 +30,6 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    type SegmentedToggleOption,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
@@ -80,7 +77,6 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
-  import { buildPipelineDag, defaultPipelineViewMode, type PipelineViewMode } from "$lib/run-dag";
   import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
@@ -94,7 +90,7 @@
     stepVisibleJob,
     type JobListFilter,
   } from "$lib/run-job-selection";
-  import type { ActionData, PageData, SubmitFunction } from "./$types";
+  import type { ActionData, PageData } from "./$types";
 
   const PENDING_CHUNKS_MAX = 256;
   const DESKTOP_LAYOUT_MEDIA_QUERY = "(min-width: 64rem)";
@@ -140,7 +136,7 @@
   let destroyed = false;
   let statusAnnouncement = $state("");
   let streamGeneration = $state(0);
-  type Rerun = { kind: "job"; id: string; name: string } | { kind: "failed_only" | "all" };
+  type Rerun = RerunTarget;
   let rerunning = $state.raw<Rerun | null>(null);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -148,7 +144,6 @@
   let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
-  let userPipelineView = $state<PipelineViewMode | null>(null);
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
@@ -165,14 +160,6 @@
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
-  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
-    { value: "graph", label: "Graph" },
-    { value: "timeline", label: "Timeline" },
-  ];
-  const pipelineDag = $derived(buildPipelineDag(jobs));
-  const pipelineView = $derived<PipelineViewMode>(
-    userPipelineView ?? defaultPipelineViewMode(jobs),
-  );
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -291,7 +278,6 @@
       resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
-      userPipelineView = null;
       jobFilter = "all";
       mobileJobsOpen = false;
     };
@@ -494,7 +480,7 @@
         : `Following live logs for ${job.name}.`;
   }
 
-  function submitRerun(getTarget: () => Rerun): SubmitFunction {
+  function submitRerun(getTarget: () => Rerun): RerunSubmit {
     return ({ cancel }) => {
       if (rerunning !== null) {
         cancel();
@@ -517,7 +503,9 @@
           streamGeneration += 1;
           statusAnnouncement =
             target.kind === "job"
-              ? `Rerunning ${target.name}.`
+              ? target.includeDownstream
+                ? `Rerunning ${target.name} and downstream jobs.`
+                : `Rerunning ${target.name}.`
               : `Rerunning ${target.kind === "all" ? "all" : "failed"} jobs for run #${runId}.`;
         } finally {
           if (rerunning === target) rerunning = null;
@@ -588,7 +576,7 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache" | "summary") {
+  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "cache" | "summary") {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
     statusAnnouncement =
       reason === "failure"
@@ -1129,75 +1117,21 @@
   {/if}
 
   {#if jobs.length > 0}
-    <SurfaceCard as="section" padding="sm" ariaLabelledby="run-pipeline-heading">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-3">
-          <SectionHeading
-            id="run-pipeline-heading"
-            title={`${pipelineView === "graph" ? "Pipeline" : "Job timeline"} (${jobs.length})`}
-          />
-          <SegmentedToggle
-            label="Pipeline view"
-            hideLabel
-            options={viewOptions}
-            value={pipelineView}
-            onchange={(mode) => {
-              userPipelineView = mode;
-            }}
-          />
-          <span class="font-mono text-xs text-fg-muted">span {timeline.totalLabel}</span>
-          {#if pipelineView === "timeline"}
-            <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
-              <span class="inline-flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  class="inline-block h-2.5 w-4 rounded-xs bg-status-neutral-border"
-                ></span>
-                Queue wait
-              </span>
-              <span class="inline-flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  class="inline-block h-2.5 w-4 rounded-xs bg-status-info-dot"
-                ></span>
-                Execution
-              </span>
-            </div>
-          {/if}
-        </div>
-        {#if failedJob !== null}
-          <Button
-            type="button"
-            variant="danger"
-            size="sm"
-            class="min-h-9"
-            onclick={() => void jumpToJob(failedJob, "failure")}
-          >
-            Jump to first failure
-          </Button>
-        {/if}
-      </div>
-      {#if pipelineView === "graph"}
-        <RunPipelineGraph
-          dag={pipelineDag}
-          selectedJobId={selectedJobEntry?.job.id ?? null}
-          {now}
-          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
-          onAnnounce={(message) => {
-            statusAnnouncement = message;
-          }}
-        />
-      {:else}
-        <RunWaterfall
-          {timeline}
-          selectedJobId={selectedJobEntry?.job.id ?? null}
-          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
-          onAnnounce={(message) => {
-            statusAnnouncement = message;
-          }}
-        />
-      {/if}
-    </SurfaceCard>
+    <RunPipelineSplitView
+      {run}
+      {jobs}
+      {now}
+      {timeline}
+      {failedJob}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      {rerunning}
+      {submitRerun}
+      onSelectJob={(job) => selectJob(job)}
+      onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
+      onAnnounce={(message) => {
+        statusAnnouncement = message;
+      }}
+    />
   {/if}
 
   {#if runSummaryItems.length > 0}
@@ -1508,9 +1442,11 @@
                     kind: "job",
                     id: selectedJob.id,
                     name: selectedJob.name,
+                    includeDownstream: true,
                   }))}
                 >
                   <HiddenInput name="jobId" value={selectedJob.id} />
+                  <HiddenInput name="includeDownstream" value="true" />
                   <Button
                     type="submit"
                     variant="warning"

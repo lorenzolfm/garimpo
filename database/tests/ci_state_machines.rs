@@ -10297,6 +10297,107 @@ async fn infra_failed_after_lost_lease_is_not_spoofed_and_revoke_requeues_for_fa
     Ok(())
 }
 
+#[tokio::test]
+async fn rerun_job_with_options_enforces_scope_and_active_dependent_guard()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "scope-worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let run = create_run_with_jobs(
+        pool,
+        project.id,
+        4,
+        vec![
+            ci_step("build", vec![], 1, serde_json::json!({}))?,
+            ci_step("deploy", vec!["build"], 1, serde_json::json!({}))?,
+            ci_step("cleanup", vec!["build"], 1, serde_json::json!({"when_status": "always"}))?,
+        ],
+    )
+    .await?;
+    let build = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(build.job.name.as_str(), "build");
+    let failure = database::queries::ci_runs::JobCompletion::Failed {
+        exit_code: std::num::NonZeroI32::new(1),
+        summary_markdown: None,
+    };
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { .. } =
+        finish_step(pool, worker.id, &build, failure.clone()).await?
+    else {
+        panic!("expected build failure");
+    };
+
+    let cleanup = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(cleanup.job.name.as_str(), "cleanup");
+
+    for scope in [
+        database::queries::ci_runs::RerunJobScope::JobOnly,
+        database::queries::ci_runs::RerunJobScope::WithDownstream,
+    ] {
+        let active = pool
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_job_with_options(connection, build.job.id, scope)
+                    .await
+            })
+            .await?;
+        assert_eq!(active, database::queries::ci_runs::RerunJobOutcome::ActiveDependent);
+    }
+
+    succeed_leased_job(pool, worker.id, cleanup.job.id, cleanup.lease_id, ttl).await?;
+
+    let job_only = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job_with_options(
+                connection,
+                build.job.id,
+                database::queries::ci_runs::RerunJobScope::JobOnly,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunJobOutcome::Requeued { requeued_dependents, .. } =
+        job_only
+    else {
+        panic!("expected JobOnly requeue");
+    };
+    assert_eq!(requeued_dependents.len(), 0);
+
+    let after_job_only = read_run(pool, run.run.id).await?;
+    assert_eq!(after_job_only.jobs[0].lifecycle.state(), database::types::JobState::Queued);
+    assert_eq!(after_job_only.jobs[1].lifecycle.state(), database::types::JobState::Cancelled);
+    assert_eq!(after_job_only.jobs[2].lifecycle.state(), database::types::JobState::Succeeded);
+
+    let retry = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(retry.job.id, build.job.id);
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { .. } =
+        finish_step(pool, worker.id, &retry, failure).await?
+    else {
+        panic!("expected retry failure");
+    };
+
+    let with_downstream = pool
+        .write(async |connection| {
+            database::queries::ci_runs::rerun_job_with_options(
+                connection,
+                build.job.id,
+                database::queries::ci_runs::RerunJobScope::WithDownstream,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::RerunJobOutcome::Requeued { requeued_dependents, .. } =
+        with_downstream
+    else {
+        panic!("expected WithDownstream requeue");
+    };
+    assert_eq!(requeued_dependents.len(), 1);
+    assert_eq!(requeued_dependents[0].name.as_str(), "deploy");
+    let after_cascade = read_run(pool, run.run.id).await?;
+    assert_eq!(after_cascade.jobs[2].lifecycle.state(), database::types::JobState::Succeeded);
+    Ok(())
+}
+
 fn matrix_step(
     name: &str,
     group: &str,
