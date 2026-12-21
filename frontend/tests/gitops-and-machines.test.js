@@ -1380,6 +1380,7 @@ describe("machines page", () => {
       draining: 1,
       paused: 1,
       offline: 1,
+      deployWorkers: 0,
       totalSlots: 13,
       readySlots: 4,
     });
@@ -2099,6 +2100,130 @@ describe("machines page", () => {
       ),
     );
     assert.match(body, /Ready slots[\s\S]*?>\s*2\s*</);
+    assert.match(body, /Deploy workers[\s\S]*?>\s*0\s*</);
+  });
+
+  it("supports ?preset=deploy, deploy snippets, and macOS deploy warning", async (t) => {
+    const server = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    try {
+      const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
+      /**
+       * @param {Control.ListWorkersRequest} _req
+       * @param {unknown} _metadata
+       * @param {unknown} _options
+       * @param {import("@grpc/grpc-js").requestCallback<Control.ListWorkersResponse>} reply
+       */
+      function listWorkers(_req, _metadata, _options, reply) {
+        reply(null, { workers: [] });
+      }
+      t.mock.method(serverControl(), "listWorkers", listWorkers);
+      const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
+      const loaded = await load({
+        depends: () => {},
+        url: new URL("http://localhost/machines?pair=1&preset=deploy"),
+      });
+      assert.equal(loaded.controls.pair, true);
+      assert.equal(loaded.controls.preset, "deploy");
+    } finally {
+      await server.close();
+    }
+
+    const presetHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [],
+        },
+        form: null,
+      },
+    }).body;
+    assert.match(presetHtml, /Deploy worker \(secrets\)/);
+    assert.match(presetHtml, /name="labels"[^>]*value="deploy"/);
+    assert.match(presetHtml, /--label deploy/);
+    assert.match(presetHtml, /services\.garimpo-worker\.caches/);
+
+    const issuedDeployHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          workers: [],
+        },
+        form: {
+          action: "pair",
+          ok: true,
+          pairing: {
+            tokenId: "100",
+            token: "grp_pair_deploy_token",
+            expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
+            machineName: "deploy-linux-1",
+            labels: ["deploy"],
+          },
+        },
+      },
+    }).body;
+    assert.match(issuedDeployHtml, /--label deploy --state-dir/);
+    assert.match(issuedDeployHtml, /labels = \[ "deploy" \];/);
+    assert.match(issuedDeployHtml, /macOS workers fail secret-bearing steps/);
+    assert.match(issuedDeployHtml, /role="tab"[^>]*id="setup-tab-cli"[^>]*aria-selected="true"/);
+  });
+
+  it("links the /runs/[id] deployWait banner to /machines?pair=1&preset=deploy", () => {
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #105",
+          run: {
+            id: "105",
+            projectId: "1",
+            trigger: "push",
+            refName: "refs/heads/main",
+            headSha: "1111111111111111111111111111111111111111",
+            actor: "lorenzolfm",
+            state: "running",
+            cancelReason: null,
+            createdAt: "2026-12-15T00:00:00.000Z",
+            startedAt: "2026-12-15T00:00:01.000Z",
+            finishedAt: null,
+          },
+          jobs: [
+            {
+              id: "201",
+              name: "deploy",
+              kind: "step",
+              state: "queued",
+              attempt: 1,
+              maxAttempts: 1,
+              workerId: null,
+              exitCode: null,
+              summary: null,
+              leaseExpiresAt: null,
+              createdAt: "2026-12-15T00:00:02.000Z",
+              updatedAt: "2026-12-15T00:00:02.000Z",
+              startedAt: null,
+              finishedAt: null,
+              dependsOn: [],
+              waitsForDeployWorker: true,
+            },
+          ],
+          workerNames: {},
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /A step with secrets runs only on a deploy worker/);
+    assert.match(body, /href="\/machines\?pair=1&amp;preset=deploy"/);
+    assert.match(body, /Pair deploy worker/);
   });
 
   it("renders expired pairing token banner with error styling and Mint fresh token", () => {

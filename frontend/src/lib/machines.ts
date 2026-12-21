@@ -67,7 +67,11 @@ export type PairingTokenView = {
   token: string;
   expiresAt: string;
   machineName: string;
+  labels?: string[];
 };
+
+export const DEPLOY_WORKER_LABEL = "deploy";
+export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
@@ -88,6 +92,7 @@ export type FleetSummary = {
   draining: number;
   paused: number;
   offline: number;
+  deployWorkers: number;
   totalSlots: number;
   readySlots: number;
 };
@@ -668,29 +673,91 @@ function formatShellUrlArg(workerServerUrl: WorkerServerUrl): string {
   return workerServerUrl.includes("[") ? `'${workerServerUrl}'` : workerServerUrl;
 }
 
-export function buildWorkerCliSnippet(machineName: string, workerServerUrl: string): string {
+export function hasDeployLabel(labels: readonly string[]): boolean {
+  return labels.includes(DEPLOY_WORKER_LABEL);
+}
+
+export function rawLabelsHasDeploy(raw: string): boolean {
+  return raw
+    .split(",")
+    .map((part) => part.trim())
+    .includes(DEPLOY_WORKER_LABEL);
+}
+
+export function applyDeployLabel(raw: string, enabled: boolean): string {
+  const items = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (enabled) {
+    if (items.includes(DEPLOY_WORKER_LABEL)) {
+      return items.join(", ");
+    }
+    return [DEPLOY_WORKER_LABEL, ...items].join(", ");
+  }
+  return items.filter((item) => item !== DEPLOY_WORKER_LABEL).join(", ");
+}
+
+function assertValidLabels(labels: readonly string[]): readonly string[] {
+  assertInvariant(
+    labels.length <= LABELS_COUNT_MAX,
+    `labels count ${labels.length} exceeds bound ${LABELS_COUNT_MAX}`,
+  );
+  const seen = new Set<string>();
+  for (const label of labels) {
+    assertInvariant(
+      label.length > 0 && label.length <= LABEL_SIZE_MAX && LABEL_PATTERN.test(label),
+      `label must be a canonical worker label: ${JSON.stringify(label)}`,
+    );
+    assertInvariant(!seen.has(label), `duplicate worker label: ${JSON.stringify(label)}`);
+    seen.add(label);
+  }
+  return labels;
+}
+
+export function buildWorkerCliSnippet(
+  machineName: string,
+  workerServerUrl: string,
+  labels: readonly string[] = [],
+): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
-  const snippet =
-    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)} ` +
-    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`;
+  const validLabels = assertValidLabels(labels);
+  const labelFlags = validLabels.map((label) => `--label ${label}`).join(" ");
+  const parts = [
+    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)}`,
+    ...(labelFlags.length > 0 ? [labelFlags] : []),
+    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`,
+  ];
+  const snippet = parts.join(" ");
   assertInvariant(!snippet.includes("\n"), "CLI snippet must be a single line");
   return snippet;
+}
+
+function formatNixLabelsLine(labels: readonly string[]): string | null {
+  if (labels.length === 0) {
+    return null;
+  }
+  return `  labels = [ ${labels.map((label) => `"${label}"`).join(" ")} ];`;
 }
 
 export function buildWorkerNixosSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
     `  name = "${name}";`,
     `  preset = "${validPreset}";`,
+    ...(labelsLine !== null ? [labelsLine] : []),
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
     "};",
@@ -702,10 +769,13 @@ export function buildWorkerDarwinSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -714,6 +784,9 @@ export function buildWorkerDarwinSnippet(
   ];
   if (validPreset === "dedicated") {
     lines.push("  user = config.system.primaryUser;");
+  }
+  if (labelsLine !== null) {
+    lines.push(labelsLine);
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
@@ -725,14 +798,16 @@ export function buildWorkerSetupSnippets(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
   return {
-    cli: buildWorkerCliSnippet(name, url),
-    nixos: buildWorkerNixosSnippet(name, url, validPreset),
-    darwin: buildWorkerDarwinSnippet(name, url, validPreset),
+    cli: buildWorkerCliSnippet(name, url, validLabels),
+    nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels),
   };
 }
 
@@ -833,6 +908,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
   let draining = 0;
   let paused = 0;
   let offline = 0;
+  let deployWorkers = 0;
   let totalSlots = 0;
   let readySlots = 0;
 
@@ -846,6 +922,9 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         online += 1;
         if (worker.paused) {
           paused += 1;
+        }
+        if (worker.os.trim().toLowerCase() === "linux" && hasDeployLabel(worker.labels)) {
+          deployWorkers += 1;
         }
         totalSlots += worker.maxConcurrency;
         if (!worker.paused && worker.acceptingWork) {
@@ -881,10 +960,11 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     }
   }
 
+  assertInvariant(deployWorkers <= online, "deployWorkers must not exceed online");
   assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
   assertInvariant(
     online + gated + draining + offline <= workers.length,
     "active status counts must not exceed worker count",
   );
-  return { online, gated, draining, paused, offline, totalSlots, readySlots };
+  return { online, gated, draining, paused, offline, deployWorkers, totalSlots, readySlots };
 }

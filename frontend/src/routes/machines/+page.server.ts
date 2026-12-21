@@ -24,8 +24,11 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
+  const preset =
+    url.searchParams.get("preset") === "deploy" ? ("deploy" as const) : ("standard" as const);
   const controls = {
-    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss"),
+    pair: url.searchParams.has("pair") || url.searchParams.has("dismiss") || preset === "deploy",
+    preset,
     edit: url.searchParams.get("edit"),
     drain: url.searchParams.get("drain"),
     revoke: url.searchParams.get("revoke"),
