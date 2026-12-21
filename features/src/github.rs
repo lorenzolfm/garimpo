@@ -3836,11 +3836,21 @@ async fn handle_issue_comment_in_tx(
     Ok(IngestWebhookOutcome::Queued { delivery_id: delivery_id.to_owned() })
 }
 
+#[must_use]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequeueEligibleJobsOutcome {
+    Requeued(database::types::JobId),
+    NoneEligible,
+}
+
 pub async fn requeue_eligible_jobs_for_run(
     connection: &mut database::WriteConnection<'_>,
     run_id: database::types::RunId,
-) -> Result<Option<database::types::JobId>, database::Error> {
-    requeue_eligible_jobs(connection, run_id).await
+) -> Result<RequeueEligibleJobsOutcome, database::Error> {
+    match requeue_eligible_jobs(connection, run_id).await? {
+        Some(job_id) => Ok(RequeueEligibleJobsOutcome::Requeued(job_id)),
+        None => Ok(RequeueEligibleJobsOutcome::NoneEligible),
+    }
 }
 
 pub async fn enqueue_initial_run_check_reports(

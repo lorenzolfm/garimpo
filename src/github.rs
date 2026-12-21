@@ -1395,13 +1395,19 @@ impl crate::outbox::Prepared for features::github::ResolvePullRequestComment {
                 if !repo_matches_current(&current, github_owner, github_repo) {
                     return Ok(());
                 }
-                let _ = database::queries::ci_projects::update_project_installation_id(
+                let outcome = database::queries::ci_projects::update_project_installation_id(
                     connection,
                     *project_id,
                     Some(*expected_installation_id),
                     None,
                 )
                 .await?;
+                tracing::info!(
+                    project_id = **project_id,
+                    installation_id = **expected_installation_id,
+                    ?outcome,
+                    "cleared stale GitHub App installation ID during PR comment resolution"
+                );
                 Ok(())
             },
             ResolvePullRequestCommentAction::UpdateInstallationId {
@@ -1465,16 +1471,17 @@ impl crate::outbox::Prepared for features::github::ResolvePullRequestComment {
                     );
                     return Ok(());
                 }
-                if let Some(job_id) =
-                    features::github::requeue_eligible_jobs_for_run(connection, run_id).await?
-                {
-                    tracing::info!(
-                        project_id = **project_id,
-                        run_id = *run_id,
-                        job_id = *job_id,
-                        head_sha = head_sha.as_str(),
-                        "requeued failed jobs from PR retest comment"
-                    );
+                match features::github::requeue_eligible_jobs_for_run(connection, run_id).await? {
+                    features::github::RequeueEligibleJobsOutcome::Requeued(job_id) => {
+                        tracing::info!(
+                            project_id = **project_id,
+                            run_id = *run_id,
+                            job_id = *job_id,
+                            head_sha = head_sha.as_str(),
+                            "requeued failed jobs from PR retest comment"
+                        );
+                    },
+                    features::github::RequeueEligibleJobsOutcome::NoneEligible => {},
                 }
                 Ok(())
             },
