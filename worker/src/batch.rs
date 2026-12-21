@@ -382,7 +382,7 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
     schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
     schedule.assert_valid();
-    let _ = prepare_batch_dirs(spec, data_root)?;
+    drop(prepare_batch_dirs(spec, data_root)?);
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
     collect_after_submit(backend, spec, handle, data_root, schedule).await
