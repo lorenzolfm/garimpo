@@ -8,7 +8,7 @@
     FormField,
     HiddenInput,
     SectionHeading,
-    Select,
+    SelectInput,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
@@ -270,7 +270,7 @@
                         label="Second Factor"
                         density="sm"
                       >
-                        <Select
+                        <SelectInput
                           id={`rm-sf-kind-${passkey.credentialId}`}
                           name="secondFactorKind"
                           size="sm"
@@ -278,7 +278,7 @@
                         >
                           <option value="totp">Authenticator code (TOTP)</option>
                           <option value="recovery">One-time recovery code</option>
-                        </Select>
+                        </SelectInput>
                       </FormField>
 
                       <FormField
@@ -358,10 +358,10 @@
 
         {#if hasPasskeys && totpEnabled}
           <FormField for="stepUpKind" label="Confirm With">
-            <Select id="stepUpKind" bind:value={stepUpChoice}>
+            <SelectInput id="stepUpKind" bind:value={stepUpChoice}>
               <option value="password">Password and TOTP</option>
               <option value="passkey">Existing passkey</option>
-            </Select>
+            </SelectInput>
           </FormField>
         {/if}
 
@@ -379,10 +379,10 @@
           {#if totpEnabled}
             <div class="grid gap-4 sm:grid-cols-2">
               <FormField for="addSecondFactorKind" label="Second Factor">
-                <Select id="addSecondFactorKind" bind:value={addSecondFactorKind}>
+                <SelectInput id="addSecondFactorKind" bind:value={addSecondFactorKind}>
                   <option value="totp">Authenticator code (TOTP)</option>
                   <option value="recovery">One-time recovery code</option>
-                </Select>
+                </SelectInput>
               </FormField>
 
               <FormField

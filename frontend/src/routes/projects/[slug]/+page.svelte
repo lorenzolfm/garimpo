@@ -22,11 +22,6 @@
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
 
-  const copyButtonClass =
-    "inline-flex min-h-8 items-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-3 font-mono text-xs font-medium text-fg-primary transition-colors " +
-    "hover:border-border-strong hover:bg-surface-elevated";
-
   const runColumns: DataTableColumns = [
     { label: "Run" },
     { label: "State" },
@@ -211,7 +206,9 @@
             value={data.badge.markdown}
             label="Copy Markdown"
             statusMessage="Copied badge Markdown snippet"
-            class={copyButtonClass}
+            variant="secondary"
+            size="sm"
+            class="font-mono"
           />
         </div>
         <pre

@@ -214,7 +214,7 @@ describe("operational contrast and target sizes", () => {
     assertSingleControl(body, "button", "Copy logs", {
       attrs: { type: "button", "aria-label": "Copy logs for nix-flake-check" },
       booleanAttrs: ["disabled"],
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
     assert.match(body, /<div class="relative">\s*<pre[^>]*tabindex="0"/);
     assert.match(body, /role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
@@ -371,7 +371,7 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /text-fg-muted[^>]*>Never changed<\/span>/);
   });
 
-  it("renders /admin/totp with accessible placeholders and min-h-9 copy buttons", () => {
+  it("renders /admin/totp with accessible placeholders and shared CopyButton controls", () => {
     const { body } = render(adminTotpPage, {
       props: {
         form: {
@@ -387,11 +387,11 @@ describe("operational contrast and target sizes", () => {
     assert.match(body, /placeholder:text-fg-muted/);
     assertSingleControl(body, "button", "Copy secret", {
       attrs: { type: "button" },
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
     assertSingleControl(body, "button", "Copy URI", {
       attrs: { type: "button" },
-      classes: ["min-h-9"],
+      classes: ["rounded-control", "bg-surface-subtle"],
     });
   });
 });

@@ -38,6 +38,7 @@
   import {
     AlertBanner,
     Button,
+    CopyButton,
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
@@ -83,19 +84,12 @@
     type JobLog,
   } from "$lib/run-log";
   import {
-    COPY_FEEDBACK_DURATION_MS,
     buildRunEventsUrl,
     canFollowStream,
-    clearCopyFeedbackIfMatching,
-    copyButtonAriaLabel,
-    copyButtonText,
-    copyFeedbackCopied,
-    copyFeedbackFailed,
     createStreamRetryBudget,
     matchRunDetailShortcut,
     transitionCancelFlow,
     type CancelFlowState,
-    type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
   import {
@@ -170,9 +164,6 @@
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
   let showTimes = $state(false);
-  let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let copyRequestId = 0;
   let destroyed = false;
   let statusAnnouncement = $state("");
   let streamGeneration = $state(0);
@@ -292,22 +283,8 @@
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
-  function clearCopyTimer() {
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-  }
-
-  function resetCopyFeedback() {
-    copyRequestId += 1;
-    clearCopyTimer();
-    copyFeedback = { kind: "idle" };
-  }
-
   onDestroy(() => {
     destroyed = true;
-    clearCopyTimer();
     artifactRefreshThrottle.cancel();
   });
 
@@ -387,7 +364,6 @@
       rerunning = null;
       lineTarget = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
-      resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
       jobFilter = "all";
@@ -635,50 +611,6 @@
         }
       };
     };
-  }
-
-  function scheduleCopyFeedbackReset(jobId: string, announcement: string) {
-    clearCopyTimer();
-    copyTimer = setTimeout(() => {
-      copyFeedback = clearCopyFeedbackIfMatching(copyFeedback, jobId);
-      if (statusAnnouncement === announcement) {
-        statusAnnouncement = "";
-      }
-      copyTimer = null;
-    }, COPY_FEEDBACK_DURATION_MS);
-  }
-
-  async function copyLogs(job: JobView) {
-    const text = joinJobLogText(
-      logs[job.id],
-      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
-    );
-    if (text.length === 0) {
-      return;
-    }
-    const requestId = ++copyRequestId;
-    try {
-      if (typeof navigator === "undefined" || navigator.clipboard === undefined) {
-        throw new Error("Clipboard API is unavailable in this browser context.");
-      }
-      await navigator.clipboard.writeText(text);
-      if (destroyed || requestId !== copyRequestId) {
-        return;
-      }
-      const announcement = `Copied logs for ${job.name}.`;
-      copyFeedback = copyFeedbackCopied(job.id);
-      statusAnnouncement = announcement;
-      scheduleCopyFeedbackReset(job.id, announcement);
-    } catch (caught) {
-      console.error("Copying job logs failed:", caught);
-      if (destroyed || requestId !== copyRequestId) {
-        return;
-      }
-      const announcement = `Could not copy logs for ${job.name}.`;
-      copyFeedback = copyFeedbackFailed(job.id);
-      statusAnnouncement = announcement;
-      scheduleCopyFeedbackReset(job.id, announcement);
-    }
   }
 
   async function openCancelConfirmation() {
@@ -1941,31 +1873,26 @@
                   {artifactCountLabel} <span aria-hidden="true">↑</span>
                 </Button>
               {/if}
-              <Button
-                type="button"
+              <CopyButton
+                value={() =>
+                  joinJobLogText(
+                    logs[selectedJob.id],
+                    showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
+                  )}
+                resetKey={`${runId}:${selectedJob.id}`}
+                canCopy={() => joinJobLogText(logs[selectedJob.id]).length > 0}
+                disabled={!hasOutput}
+                label="Copy logs"
+                ariaLabels={{
+                  idle: `Copy logs for ${selectedJob.name}`,
+                  copied: `Copied logs for ${selectedJob.name}`,
+                  failed: `Copy failed for ${selectedJob.name} logs`,
+                }}
+                statusMessage={`Copied logs for ${selectedJob.name}.`}
+                errorMessage={`Could not copy logs for ${selectedJob.name}.`}
                 variant="secondary"
                 size="sm"
-                disabled={!hasOutput}
-                aria-label={copyButtonAriaLabel(copyFeedback, selectedJob.id, selectedJob.name)}
-                onclick={() => void copyLogs(selectedJob)}
-                class="min-h-9 gap-1.5"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  class="h-3.5 w-3.5 shrink-0"
-                >
-                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.25" />
-                  <path
-                    d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5
-                       A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"
-                  />
-                </svg>
-                <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
-              </Button>
+              />
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
                 <JobRerunActions
                   job={selectedJob}

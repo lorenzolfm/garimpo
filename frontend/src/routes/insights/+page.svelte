@@ -3,7 +3,7 @@
   import { enhance } from "$app/forms";
   import { afterNavigate, goto } from "$app/navigation";
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
-  import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
+  import { AlertBanner, Button, PageHeader, SelectInput, SurfaceCard } from "$lib/components/ui";
   import {
     armCard,
     cancelCardConfirmation,
@@ -342,7 +342,7 @@
         <div class="flex items-center gap-2">
           <label for="insights-stage" class="text-xs font-medium text-fg-secondary">Stage</label>
           <div class="min-w-36">
-            <SelectField
+            <SelectInput
               id="insights-stage"
               name="stage"
               aria-label="Insight stages"
@@ -356,7 +356,7 @@
               {#each STAGE_FILTER_PILLS as pill (pill.id)}
                 <option value={pill.id}>{pill.label} ({data.stageCounts[pill.id]})</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </div>
         </div>
 
@@ -366,7 +366,7 @@
               Project
             </label>
             <div class="min-w-36">
-              <SelectField
+              <SelectInput
                 id="insights-project"
                 name="project"
                 size="sm"
@@ -380,7 +380,7 @@
                 {#each data.projects as project (project.id)}
                   <option value={project.slug}>{project.slug}</option>
                 {/each}
-              </SelectField>
+              </SelectInput>
             </div>
           </div>
         {/if}

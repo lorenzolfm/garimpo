@@ -20,7 +20,7 @@
     PageHeader,
     SectionHeading,
     SegmentedToggle,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     type DataTableColumns,
@@ -1000,7 +1000,7 @@
           <div class="flex flex-wrap items-center gap-2">
             <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
               <span class="sr-only">Filter by machine</span>
-              <SelectField
+              <SelectInput
                 size="sm"
                 aria-label="Filter by machine"
                 value={activeFilters.machine ?? ""}
@@ -1014,7 +1014,7 @@
                 {#each machineChoices as choice (choice.name)}
                   <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
                 {/each}
-              </SelectField>
+              </SelectInput>
             </label>
             {#if selectedFilterBadges.length > 0}
               <div class="flex flex-wrap items-center gap-1.5" aria-label="Selected machine status">
@@ -1029,7 +1029,7 @@
         {#if projectChoices.length > 0 || activeFilters.project !== null}
           <label class="inline-flex items-center gap-2 text-xs text-fg-secondary">
             <span class="sr-only">Filter by project</span>
-            <SelectField
+            <SelectInput
               size="sm"
               aria-label="Filter by project"
               value={activeFilters.project ?? ""}
@@ -1043,7 +1043,7 @@
               {#each projectChoices as slug (slug)}
                 <option value={slug}>{slug}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </label>
         {/if}
 
