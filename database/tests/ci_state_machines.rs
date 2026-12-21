@@ -5563,12 +5563,14 @@ async fn infra_failure_requeues_within_max_attempts_and_terminates_as_worker_los
     assert_eq!(cascaded.len(), 1);
     assert_eq!(cascaded[0].job_name.as_str(), "after-build");
     assert_eq!(cascaded[0].state, database::types::TerminalJobState::Cancelled);
-    let database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } =
-        exhausted.lifecycle
+    let database::queries::ci_runs::JobLifecycle::WorkerLost {
+        reason: database::queries::ci_runs::WorkerLostReason::InfraFailed { summary_markdown },
+        ..
+    } = exhausted.lifecycle
     else {
-        panic!("expected WorkerLost lifecycle");
+        panic!("expected WorkerLost InfraFailed lifecycle");
     };
-    assert_eq!(summary_markdown, Some(infra_summary));
+    assert_eq!(summary_markdown, infra_summary);
 
     let real_fail_input = create_input(
         &"b".repeat(40),
@@ -9717,13 +9719,15 @@ async fn lost_lease_limit_ends_as_worker_lost_with_worker_names_even_when_max_at
     assert_eq!(final_run.run.lifecycle.state(), database::types::RunState::Failed);
     let lost = &final_run.jobs[0];
     assert!(lost.ended_by_lost_lease());
-    let database::queries::ci_runs::JobLifecycle::WorkerLost {
-        summary_markdown: Some(summary),
-        ..
-    } = &lost.lifecycle
+    let database::queries::ci_runs::JobLifecycle::WorkerLost { reason, .. } = &lost.lifecycle
     else {
-        panic!("expected WorkerLost with summary, got {:?}", lost.lifecycle);
+        panic!("expected WorkerLost LeaseLost with summary, got {:?}", lost.lifecycle);
     };
+    let database::queries::ci_runs::WorkerLostReason::LeaseLost { summary_markdown } = reason
+    else {
+        panic!("expected LeaseLost with summary, got {reason:?}");
+    };
+    let summary = summary_markdown.as_ref().expect("lost-lease summary must be present");
     assert!(summary.as_str().contains("alpha-box"), "{}", summary.as_str());
     assert!(summary.as_str().contains("beta-box"), "{}", summary.as_str());
     assert!(summary.as_str().contains("gamma-box"), "{}", summary.as_str());
@@ -9975,11 +9979,14 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
     let finished_batch = read_run(pool, batch_run.run.id).await?;
     for job in &finished_batch.jobs {
         assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
+        assert!(job.ended_by_lost_lease());
         assert!(job.lost_on_workers.is_none());
-        let database::queries::ci_runs::JobLifecycle::WorkerLost { summary_markdown, .. } =
-            &job.lifecycle
+        let database::queries::ci_runs::JobLifecycle::WorkerLost {
+            reason: database::queries::ci_runs::WorkerLostReason::LeaseLost { summary_markdown },
+            ..
+        } = &job.lifecycle
         else {
-            panic!("expected WorkerLost");
+            panic!("expected WorkerLost LeaseLost");
         };
         assert!(summary_markdown.is_none());
     }
@@ -10100,5 +10107,101 @@ async fn lost_lease_preserves_delayed_retry_budget_and_non_matching_fallback_doe
         .await
         .unwrap_err();
     assert_eq!(err.as_db_error().and_then(|e| e.constraint()), Some("jobs_lost_on_workers"));
+    let terminal_err = client
+        .execute("UPDATE jobs SET lost_on_workers = ARRAY['other-box'] WHERE id = $1", &[&*job_id])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        terminal_err.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_check_lost_leases"),
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn infra_failed_after_lost_lease_is_not_spoofed_and_revoke_requeues_for_fallback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (flaky, _) = pair_named_worker(pool, "flaky-worker", vec!["nix".into()], 2).await?;
+    let (fallback, _) = pair_named_worker(pool, "fallback-worker", vec!["nix".into()], 2).await?;
+    set_worker_fallback(pool, fallback.id, true).await?;
+    let ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "9".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![job_spec("check", database::types::JobKind::NixBuild, vec![], 1)?],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        panic!("expected Created");
+    };
+    let job_id = created.jobs[0].id;
+
+    let first = lease_ready_job(pool, flaky.id, ttl).await?;
+    assert_eq!(first.job.id, job_id);
+
+    let revoked = pool
+        .write(async |connection| {
+            database::queries::ci_workers::revoke_worker_detailed(connection, flaky.id).await
+        })
+        .await?;
+    let database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
+        requeued_jobs,
+        terminated_jobs,
+        terminated_runs,
+        ..
+    } = revoked
+    else {
+        panic!("expected Revoked, got {revoked:?}");
+    };
+    assert_eq!(requeued_jobs, vec![(created.run.id, created.jobs[0].name.clone())]);
+    assert_eq!(terminated_jobs, []);
+    assert_eq!(terminated_runs, []);
+
+    let second = lease_ready_job(pool, fallback.id, ttl).await?;
+    assert_eq!(second.job.id, job_id);
+    let lost = second.job.lost_on_workers.clone().expect("lost_on_workers recorded on revoke");
+    assert_eq!(lost.as_slice(), std::slice::from_ref(&flaky.name));
+
+    let spoofed = database::types::SummaryMarkdown::try_from(
+        database::queries::ci_runs::lost_lease_summary_text(&lost),
+    )?;
+    let completed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                fallback.id,
+                job_id,
+                second.lease_id,
+                &database::queries::ci_runs::JobCompletion::InfraFailed {
+                    summary_markdown: Some(spoofed.clone()),
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::CompleteJobOutcome::Completed { job, .. } = completed else {
+        panic!("expected Completed, got {completed:?}");
+    };
+    assert!(!job.ended_by_lost_lease());
+    assert!(matches!(
+        &job.lifecycle,
+        database::queries::ci_runs::JobLifecycle::WorkerLost {
+            reason: database::queries::ci_runs::WorkerLostReason::InfraFailed { summary_markdown },
+            ..
+        } if summary_markdown == &spoofed
+    ));
     Ok(())
 }

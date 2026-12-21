@@ -8,6 +8,10 @@ pub const WORKER_MAX_CONCURRENCY_MAX: i16 = 256;
 pub const JOB_MAX_ATTEMPTS_MAX: i16 = 100;
 pub const LOST_LEASE_REQUEUES_MAX: usize = 2;
 pub const LOST_WORKERS_MAX: usize = LOST_LEASE_REQUEUES_MAX + 1;
+
+const _: () = assert!(LOST_LEASE_REQUEUES_MAX > 0);
+const _: () = assert!(LOST_WORKERS_MAX == LOST_LEASE_REQUEUES_MAX + 1);
+const _: () = assert!(JOB_MAX_ATTEMPTS_MAX == 100 && LOST_WORKERS_MAX <= 100);
 pub const JOB_LOG_CHUNK_BYTES_MAX: usize = 65_536;
 pub const JOB_LOG_TOTAL_BYTES_MAX: i32 = 16_777_216;
 pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
@@ -946,6 +950,8 @@ impl LostWorkers {
                 .map_err(|_| InvalidValue("lost_on_workers contains an invalid worker name"))?;
             parsed.push(name);
         }
+        assert_ne!(parsed.len(), 0);
+        assert!(parsed.len() <= LOST_WORKERS_MAX);
         Ok(Self(parsed))
     }
 
@@ -958,6 +964,8 @@ impl LostWorkers {
             workers.len(),
         );
         workers.push(worker);
+        assert_ne!(workers.len(), 0);
+        assert!(workers.len() <= LOST_WORKERS_MAX);
         Self(workers)
     }
 
@@ -966,14 +974,13 @@ impl LostWorkers {
         &self.0
     }
 
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "LostWorkers always contains at least one worker name"
+    )]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.0.len()
-    }
-
-    #[must_use]
-    pub const fn is_empty(&self) -> bool {
-        self.0.is_empty()
     }
 }
 

@@ -1256,6 +1256,7 @@ diesel::table! {
         replaced_by_run_id -> Nullable<Int8>,
         retry_at -> Nullable<Timestamptz>,
         lost_on_workers -> Nullable<Array<Nullable<Text>>>,
+        lost_lease_terminal -> Nullable<Tautology>,
     }
 }
 

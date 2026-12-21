@@ -1092,7 +1092,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 lease_id,
                 started_at,
                 finished_at,
-                summary_markdown,
+                reason,
             } => (
                 crate::proto::JobState::WorkerLost,
                 Some(**worker_id),
@@ -1100,7 +1100,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 None,
                 started_at.map(crate::grpc::timestamp),
                 Some(crate::grpc::timestamp(*finished_at)),
-                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                reason.summary_markdown().map(|text| text.as_str().to_owned()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Crashed {

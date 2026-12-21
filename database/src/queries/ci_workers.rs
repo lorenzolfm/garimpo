@@ -245,7 +245,7 @@ impl Worker {
             _ => {
                 return Err(corrupt(format!(
                     "worker {} has inconsistent status={status:?} accepting={accepting_work} \
-                     revoked_at={revoked_at:?}",
+                     revoked_at={revoked_at:?} fallback={fallback:?}",
                     *id,
                 )));
             },
@@ -699,6 +699,7 @@ pub enum RevokeWorkerOutcome {
 pub enum RevokeWorkerDetailedOutcome {
     Revoked {
         worker: Box<Worker>,
+        requeued_jobs: Vec<(crate::types::RunId, crate::types::JobName)>,
         terminated_jobs: Vec<crate::queries::ci_runs::TerminatedJobRef>,
         terminated_runs: Vec<crate::queries::ci_runs::TerminatedRunRef>,
     },
@@ -759,12 +760,12 @@ pub async fn revoke_worker_detailed(
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
-    let (terminated_jobs, terminated_runs) =
-        crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
+    let released = crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
     Ok(RevokeWorkerDetailedOutcome::Revoked {
         worker: Box::new(Worker::from_row(row)?),
-        terminated_jobs,
-        terminated_runs,
+        requeued_jobs: released.requeued,
+        terminated_jobs: released.terminated,
+        terminated_runs: released.terminated_runs,
     })
 }
 
