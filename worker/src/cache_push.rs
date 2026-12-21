@@ -17,6 +17,8 @@ pub const UPLOAD_SINGLE_NAR_TIMEOUT: std::time::Duration = std::time::Duration::
 pub const CACHE_PUSH_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const CACHE_PUSH_CONCURRENCY_MAX: usize = 4;
 
+const MACHINE_PUSH_CONCURRENCY_MAX: usize = 1;
+
 const NIX_STORE_PREFIX: &str = "/nix/store/";
 const NIX_STORE_HASH_LEN: usize = 32;
 const NIX_STORE_PATH_SIZE_MAX: usize = 512;
@@ -60,6 +62,9 @@ const ALL_SYSTEMS_CHECKS_OUTPUTS_APPLY_EXPR: &str = "allChecks: if builtins.isAt
 
 const _: () = assert!(QUERY_MISSING_PATHS_BATCH_MAX > 0);
 const _: () = assert!(CACHE_PUSH_CONCURRENCY_MAX > 0);
+const _: () = assert!(CACHE_PUSH_CONCURRENCY_MAX <= CACHE_PUSH_CLOSURE_PATHS_MAX);
+const _: () = assert!(MACHINE_PUSH_CONCURRENCY_MAX > 0);
+const _: () = assert!(MACHINE_PUSH_CONCURRENCY_MAX <= CACHE_PUSH_CONCURRENCY_MAX);
 const _: () = assert!(CACHE_PUSH_ROOT_PATHS_MAX > 0);
 const _: () = assert!(CACHE_PUSH_CLOSURE_PATHS_MAX >= CACHE_PUSH_ROOT_PATHS_MAX);
 const _: () = assert!(CACHE_NAR_BYTES_MAX <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
@@ -1079,12 +1084,18 @@ pub async fn query_available(
     Ok(available)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NodeState {
+    Present,
+    Pending { remaining_deps: usize },
+    Dispatched,
+    Completed,
+}
+
 struct ClosureDag {
-    in_degree: Vec<usize>,
+    states: Vec<NodeState>,
     dependents: Vec<Vec<usize>>,
     ready: std::collections::BTreeSet<usize>,
-    dispatched: Vec<bool>,
-    completed: Vec<bool>,
     fallback_cursor: usize,
     remaining_to_dispatch: usize,
 }
@@ -1096,11 +1107,9 @@ impl ClosureDag {
         let count = closure.len();
         if count == 0 {
             return Self {
-                in_degree: Vec::new(),
+                states: Vec::new(),
                 dependents: Vec::new(),
                 ready: std::collections::BTreeSet::new(),
-                dispatched: Vec::new(),
-                completed: Vec::new(),
                 fallback_cursor: 0,
                 remaining_to_dispatch: 0,
             };
@@ -1112,7 +1121,8 @@ impl ClosureDag {
             let Some(basename) = entry.store_path.strip_prefix(NIX_STORE_PREFIX) else {
                 continue;
             };
-            basename_to_index.insert(basename, index);
+            let previous = basename_to_index.insert(basename, index);
+            assert!(previous.is_none());
         }
 
         let mut in_degree = vec![0_usize; count];
@@ -1134,30 +1144,25 @@ impl ClosureDag {
         }
 
         let mut ready = std::collections::BTreeSet::new();
-        let mut dispatched = vec![false; count];
-        let mut completed = vec![false; count];
+        let mut states = Vec::with_capacity(count);
         let mut remaining_to_dispatch = 0_usize;
-        for node in 0..count {
+        for (node, &degree) in in_degree.iter().enumerate() {
             if missing[node] {
                 remaining_to_dispatch += 1;
-                if in_degree[node] == 0 {
-                    ready.insert(node);
+                states.push(NodeState::Pending { remaining_deps: degree });
+                if degree == 0 {
+                    let inserted = ready.insert(node);
+                    assert!(inserted);
                 }
             } else {
-                dispatched[node] = true;
-                completed[node] = true;
+                states.push(NodeState::Present);
             }
         }
 
-        Self {
-            in_degree,
-            dependents,
-            ready,
-            dispatched,
-            completed,
-            fallback_cursor: 0,
-            remaining_to_dispatch,
-        }
+        assert_eq!(states.len(), count);
+        assert!(remaining_to_dispatch <= count);
+        assert!(ready.len() <= remaining_to_dispatch);
+        Self { states, dependents, ready, fallback_cursor: 0, remaining_to_dispatch }
     }
 
     fn all(closure: &[LocalPathInfo]) -> Self {
@@ -1169,43 +1174,52 @@ impl ClosureDag {
         closure: &[LocalPathInfo],
         missing_set: &std::collections::BTreeSet<String>,
     ) -> Self {
+        assert!(missing_set.len() <= closure.len());
         let missing: Vec<bool> =
             closure.iter().map(|entry| missing_set.contains(&entry.store_path)).collect();
-        Self::build(closure, &missing)
+        let dag = Self::build(closure, &missing);
+        assert_eq!(dag.remaining_to_dispatch, missing_set.len());
+        dag
     }
 
     fn next_ready(&mut self, in_flight: usize) -> Option<usize> {
+        assert!(in_flight <= self.states.len());
         let node = if let Some(ready_node) = self.ready.pop_first() {
+            assert_eq!(self.states[ready_node], NodeState::Pending { remaining_deps: 0 });
             ready_node
         } else if in_flight == 0 && self.remaining_to_dispatch > 0 {
-            while self.fallback_cursor < self.dispatched.len()
-                && self.dispatched[self.fallback_cursor]
+            while self.fallback_cursor < self.states.len()
+                && !matches!(self.states[self.fallback_cursor], NodeState::Pending { .. })
             {
                 self.fallback_cursor += 1;
             }
-            assert!(self.fallback_cursor < self.dispatched.len());
+            assert!(self.fallback_cursor < self.states.len());
+            assert!(matches!(
+                self.states[self.fallback_cursor],
+                NodeState::Pending { remaining_deps } if remaining_deps > 0
+            ));
             self.fallback_cursor
         } else {
             return None;
         };
-        assert!(!self.dispatched[node]);
-        self.dispatched[node] = true;
+        assert!(self.remaining_to_dispatch > 0);
+        self.states[node] = NodeState::Dispatched;
         self.remaining_to_dispatch -= 1;
         Some(node)
     }
 
     fn mark_completed(&mut self, node: usize) {
-        assert!(self.dispatched[node]);
-        assert!(!self.completed[node]);
-        self.completed[node] = true;
+        assert!(node < self.states.len());
+        assert_eq!(self.states[node], NodeState::Dispatched);
+        self.states[node] = NodeState::Completed;
         for &dependent in &self.dependents[node] {
-            if self.dispatched[dependent] {
-                continue;
-            }
-            assert!(self.in_degree[dependent] > 0);
-            self.in_degree[dependent] -= 1;
-            if self.in_degree[dependent] == 0 {
-                self.ready.insert(dependent);
+            if let NodeState::Pending { remaining_deps } = &mut self.states[dependent] {
+                assert!(*remaining_deps > 0);
+                *remaining_deps -= 1;
+                if *remaining_deps == 0 {
+                    let inserted = self.ready.insert(dependent);
+                    assert!(inserted);
+                }
             }
         }
     }
@@ -1215,10 +1229,14 @@ impl ClosureDag {
 pub fn order_closure_dependencies_first(closure: &[LocalPathInfo]) -> Vec<usize> {
     let mut dag = ClosureDag::all(closure);
     let mut ordered = Vec::with_capacity(closure.len());
-    while let Some(node) = dag.next_ready(0) {
+    for _ in 0..closure.len() {
+        let Some(node) = dag.next_ready(0) else {
+            break;
+        };
         ordered.push(node);
         dag.mark_completed(node);
     }
+    assert_eq!(dag.remaining_to_dispatch, 0);
     assert_eq!(ordered.len(), closure.len());
     ordered
 }
@@ -1269,6 +1287,7 @@ impl HashingFileWriter {
     }
 
     fn finish(mut self) -> Result<([u8; SHA256_BYTES], u64), std::io::Error> {
+        assert!(self.written <= self.max_bytes);
         self.flush()?;
         Ok((self.hasher.finalize().into(), self.written))
     }
@@ -1716,6 +1735,13 @@ impl Target<'_> {
         }
     }
 
+    const fn max_concurrency(&self) -> usize {
+        match self {
+            Self::Job { .. } => CACHE_PUSH_CONCURRENCY_MAX,
+            Self::Machine { .. } => MACHINE_PUSH_CONCURRENCY_MAX,
+        }
+    }
+
     async fn query_missing(
         &self,
         store_paths: Vec<String>,
@@ -1804,7 +1830,9 @@ impl Target<'_> {
                     },
                     None => return Err(without_outcome(info)),
                 };
-                Ok((uploaded, response.bytes_received))
+                let bytes_received =
+                    validate_bytes_received(info, response.bytes_received, compressed.file_size)?;
+                Ok((uploaded, bytes_received))
             },
             Self::Machine { client, cache, machine, key } => {
                 let Some(signature) = key.signature(info) else {
@@ -1850,10 +1878,28 @@ impl Target<'_> {
                     )) => UploadOutcome::AlreadyPresent,
                     None => return Err(without_outcome(info)),
                 };
-                Ok((uploaded, response.bytes_received))
+                let bytes_received =
+                    validate_bytes_received(info, response.bytes_received, compressed.file_size)?;
+                Ok((uploaded, bytes_received))
             },
         }
     }
+}
+
+fn validate_bytes_received(
+    info: &LocalPathInfo,
+    bytes_received: u64,
+    file_size: u64,
+) -> Result<u64, String> {
+    assert!(file_size > 0);
+    assert!(file_size <= CACHE_NAR_BYTES_MAX);
+    if bytes_received > file_size {
+        return Err(format!(
+            "{}: garimpo reported receiving {bytes_received} bytes for a {file_size}-byte NAR",
+            info.store_path
+        ));
+    }
+    Ok(bytes_received)
 }
 
 fn without_outcome(info: &LocalPathInfo) -> String {
@@ -1913,11 +1959,10 @@ struct ByteBudget {
     state: std::sync::Mutex<ByteBudgetState>,
 }
 
-#[derive(Debug)]
-struct BudgetExceeded {
-    committed_bytes: u64,
-    in_flight_bytes: u64,
-    first_hit: bool,
+enum ReserveOutcome {
+    Reserved(ByteReservation),
+    CapReached { accounted_bytes: u64 },
+    AlreadyCapped,
 }
 
 struct ByteReservation {
@@ -1928,6 +1973,7 @@ struct ByteReservation {
 
 impl ByteBudget {
     fn new(max_bytes: u64) -> Self {
+        assert!(max_bytes > 0);
         Self {
             max_bytes,
             state: std::sync::Mutex::new(ByteBudgetState {
@@ -1938,34 +1984,34 @@ impl ByteBudget {
         }
     }
 
+    const fn max_bytes(&self) -> u64 {
+        self.max_bytes
+    }
+
     fn is_cap_reached(&self) -> bool {
         self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).cap_reached
     }
 
-    fn try_reserve(
-        self: &std::sync::Arc<Self>,
-        file_size: u64,
-    ) -> Result<ByteReservation, BudgetExceeded> {
+    fn in_flight_bytes(&self) -> u64 {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).in_flight_bytes
+    }
+
+    fn try_reserve(self: &std::sync::Arc<Self>, file_size: u64) -> ReserveOutcome {
+        assert!(file_size > 0);
         let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let accounted = guard.committed_bytes.saturating_add(guard.in_flight_bytes);
+        assert!(accounted <= self.max_bytes);
         if guard.cap_reached {
-            return Err(BudgetExceeded {
-                committed_bytes: guard.committed_bytes,
-                in_flight_bytes: guard.in_flight_bytes,
-                first_hit: false,
-            });
+            return ReserveOutcome::AlreadyCapped;
         }
-        let projected =
-            guard.committed_bytes.saturating_add(guard.in_flight_bytes).saturating_add(file_size);
+        let projected = accounted.saturating_add(file_size);
         if projected > self.max_bytes {
             guard.cap_reached = true;
-            return Err(BudgetExceeded {
-                committed_bytes: guard.committed_bytes,
-                in_flight_bytes: guard.in_flight_bytes,
-                first_hit: true,
-            });
+            return ReserveOutcome::CapReached { accounted_bytes: accounted };
         }
-        guard.in_flight_bytes = guard.in_flight_bytes.saturating_add(file_size);
-        Ok(ByteReservation {
+        guard.in_flight_bytes += file_size;
+        assert!(guard.committed_bytes + guard.in_flight_bytes <= self.max_bytes);
+        ReserveOutcome::Reserved(ByteReservation {
             budget: std::sync::Arc::clone(self),
             reserved: file_size,
             settled: false,
@@ -1975,9 +2021,14 @@ impl ByteBudget {
 
 impl ByteReservation {
     fn commit(mut self, bytes_received: u64) {
+        assert!(!self.settled);
+        assert!(bytes_received <= self.reserved);
         let mut guard = self.budget.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(self.reserved);
-        guard.committed_bytes = guard.committed_bytes.saturating_add(bytes_received);
+        assert!(guard.in_flight_bytes >= self.reserved);
+        guard.in_flight_bytes -= self.reserved;
+        guard.committed_bytes += bytes_received;
+        assert!(guard.committed_bytes <= self.budget.max_bytes);
+        assert!(guard.committed_bytes + guard.in_flight_bytes <= self.budget.max_bytes);
         self.settled = true;
     }
 }
@@ -1987,7 +2038,8 @@ impl Drop for ByteReservation {
         if !self.settled {
             let mut guard =
                 self.budget.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.in_flight_bytes = guard.in_flight_bytes.saturating_sub(self.reserved);
+            assert!(guard.in_flight_bytes >= self.reserved);
+            guard.in_flight_bytes -= self.reserved;
             self.settled = true;
         }
     }
@@ -1996,6 +2048,29 @@ impl Drop for ByteReservation {
 enum PathPushResult {
     Completed { outcome: UploadOutcome, bytes_received: u64 },
     ByteCapReached,
+}
+
+enum SchedulerState {
+    Running,
+    ByteCapReached,
+    Aborting(String),
+}
+
+impl SchedulerState {
+    const fn is_running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    const fn is_aborting(&self) -> bool {
+        matches!(self, Self::Aborting(_))
+    }
+
+    fn abort(&mut self, error: String, cancel: &tokio_util::sync::CancellationToken) {
+        if !self.is_aborting() {
+            *self = Self::Aborting(error);
+        }
+        cancel.cancel();
+    }
 }
 
 async fn push_missing_closure<F, Fut>(
@@ -2019,6 +2094,8 @@ where
 {
     assert!(closure.len() <= CACHE_PUSH_CLOSURE_PATHS_MAX);
     assert!(max_concurrency > 0);
+    assert!(max_concurrency <= CACHE_PUSH_CLOSURE_PATHS_MAX);
+    assert!(max_bytes > 0);
     let mut summary = PushSummary {
         root_paths: 0,
         closure_paths: closure.len(),
@@ -2033,7 +2110,7 @@ where
     if shutdown.is_cancelled() {
         return Err("cancelled by worker shutdown".to_owned());
     }
-    if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
+    if tokio::time::Instant::now() >= deadline {
         return Err("cache push deadline exceeded".to_owned());
     }
 
@@ -2041,31 +2118,21 @@ where
     let budget = std::sync::Arc::new(ByteBudget::new(max_bytes));
     let cancel = shutdown.child_token();
     let mut tasks = tokio::task::JoinSet::new();
-    let mut first_error: Option<String> = None;
-    let mut stop_dispatching = false;
-    let mut aborting = false;
+    let mut state = SchedulerState::Running;
+    let iterations_max = missing_set.len() + 2;
 
-    loop {
-        while !stop_dispatching && !aborting && tasks.len() < max_concurrency {
-            if cancel.is_cancelled() {
-                aborting = true;
-                stop_dispatching = true;
-                if first_error.is_none() {
-                    first_error = Some("cancelled by worker shutdown".to_owned());
-                }
+    for _ in 0..iterations_max {
+        while state.is_running() && tasks.len() < max_concurrency {
+            if shutdown.is_cancelled() {
+                state.abort("cancelled by worker shutdown".to_owned(), &cancel);
                 break;
             }
             if budget.is_cap_reached() {
-                stop_dispatching = true;
+                state = SchedulerState::ByteCapReached;
                 break;
             }
-            if deadline.saturating_duration_since(tokio::time::Instant::now()).is_zero() {
-                aborting = true;
-                stop_dispatching = true;
-                if first_error.is_none() {
-                    first_error = Some("cache push deadline exceeded".to_owned());
-                }
-                cancel.cancel();
+            if tokio::time::Instant::now() >= deadline {
+                state.abort("cache push deadline exceeded".to_owned(), &cancel);
                 break;
             }
             let Some(node) = dag.next_ready(tasks.len()) else {
@@ -2087,21 +2154,12 @@ where
 
         let joined = tokio::select! {
             biased;
-            () = cancel.cancelled(), if !aborting => {
-                aborting = true;
-                stop_dispatching = true;
-                if first_error.is_none() {
-                    first_error = Some("cancelled by worker shutdown".to_owned());
-                }
+            () = shutdown.cancelled(), if !state.is_aborting() => {
+                state.abort("cancelled by worker shutdown".to_owned(), &cancel);
                 continue;
             },
-            () = tokio::time::sleep_until(deadline), if !aborting => {
-                aborting = true;
-                stop_dispatching = true;
-                if first_error.is_none() {
-                    first_error = Some("cache push deadline exceeded".to_owned());
-                }
-                cancel.cancel();
+            () = tokio::time::sleep_until(deadline), if !state.is_aborting() => {
+                state.abort("cache push deadline exceeded".to_owned(), &cancel);
                 continue;
             },
             joined = tasks.join_next() => joined,
@@ -2120,31 +2178,37 @@ where
                 dag.mark_completed(node);
             },
             Ok((_node, Ok(PathPushResult::ByteCapReached))) => {
-                stop_dispatching = true;
+                if state.is_running() {
+                    state = SchedulerState::ByteCapReached;
+                }
             },
             Ok((_node, Err(error))) => {
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-                aborting = true;
-                stop_dispatching = true;
-                cancel.cancel();
+                state.abort(error, &cancel);
             },
             Err(join_error) => {
-                if first_error.is_none() {
-                    first_error = Some(format!("cache push task failed: {join_error}"));
-                }
-                aborting = true;
-                stop_dispatching = true;
-                cancel.cancel();
+                state.abort(format!("cache push task failed: {join_error}"), &cancel);
             },
         }
     }
 
-    if let Some(error) = first_error {
-        return Err(error);
+    assert!(tasks.is_empty());
+    assert_eq!(budget.in_flight_bytes(), 0);
+    match state {
+        SchedulerState::Aborting(error) => Err(error),
+        SchedulerState::Running => {
+            assert_eq!(dag.remaining_to_dispatch, 0);
+            assert_eq!(summary.uploaded + summary.already_present, summary.missing_paths);
+            assert!(summary.missing_paths <= summary.closure_paths);
+            assert!(summary.bytes_uploaded <= max_bytes);
+            Ok(summary)
+        },
+        SchedulerState::ByteCapReached => {
+            assert!(summary.uploaded + summary.already_present <= summary.missing_paths);
+            assert!(summary.missing_paths <= summary.closure_paths);
+            assert!(summary.bytes_uploaded <= max_bytes);
+            Ok(summary)
+        },
     }
-    Ok(summary)
 }
 
 pub async fn push_closure(
@@ -2194,6 +2258,7 @@ pub async fn push_closure(
         return Ok(summary);
     }
 
+    let max_concurrency = target.max_concurrency();
     let owned_target = OwnedTarget::from_target(target);
     let nix_binary_shared: std::sync::Arc<str> =
         std::sync::Arc::from(invocation.nix_binary.as_str());
@@ -2205,7 +2270,7 @@ pub async fn push_closure(
     push_missing_closure(
         closure,
         &missing_set,
-        CACHE_PUSH_CONCURRENCY_MAX,
+        max_concurrency,
         CACHE_PUSH_BYTES_MAX,
         deadline,
         shutdown,
@@ -2216,6 +2281,9 @@ pub async fn push_closure(
             let env = std::sync::Arc::clone(&env_shared);
             let tmp_dir = std::sync::Arc::clone(&tmp_dir_shared);
             async move {
+                if budget.is_cap_reached() {
+                    return Ok(PathPushResult::ByteCapReached);
+                }
                 let compressed = dump_and_compress(
                     &nix_binary,
                     store_uri.as_deref(),
@@ -2228,19 +2296,19 @@ pub async fn push_closure(
                 .await?;
 
                 let reservation = match budget.try_reserve(compressed.file_size) {
-                    Ok(reservation) => reservation,
-                    Err(exceeded) => {
-                        if exceeded.first_hit {
-                            tracing::warn!(
-                                cache = target.as_target().cache(),
-                                bytes_uploaded = exceeded
-                                    .committed_bytes
-                                    .saturating_add(exceeded.in_flight_bytes),
-                                next_file_size = compressed.file_size,
-                                max_bytes = CACHE_PUSH_BYTES_MAX,
-                                "stopping cache push after reaching per-run byte cap"
-                            );
-                        }
+                    ReserveOutcome::Reserved(reservation) => reservation,
+                    ReserveOutcome::CapReached { accounted_bytes } => {
+                        tracing::warn!(
+                            cache = target.as_target().cache(),
+                            bytes_uploaded = accounted_bytes,
+                            next_file_size = compressed.file_size,
+                            max_bytes = budget.max_bytes(),
+                            "stopping cache push after reaching per-run byte cap"
+                        );
+                        drop(compressed);
+                        return Ok(PathPushResult::ByteCapReached);
+                    },
+                    ReserveOutcome::AlreadyCapped => {
                         drop(compressed);
                         return Ok(PathPushResult::ByteCapReached);
                     },
@@ -2891,7 +2959,11 @@ mod tests {
                         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                     }
 
-                    let reservation = budget.try_reserve(100).unwrap();
+                    let crate::cache_push::ReserveOutcome::Reserved(reservation) =
+                        budget.try_reserve(100)
+                    else {
+                        panic!("expected byte budget reservation");
+                    };
                     let outcome = if node == 3 {
                         crate::cache_push::UploadOutcome::AlreadyPresent
                     } else {
@@ -2949,7 +3021,11 @@ mod tests {
                 let barrier = std::sync::Arc::clone(&barrier);
                 async move {
                     barrier.wait().await;
-                    let reservation = budget.try_reserve(50).unwrap();
+                    let crate::cache_push::ReserveOutcome::Reserved(reservation) =
+                        budget.try_reserve(50)
+                    else {
+                        panic!("expected byte budget reservation");
+                    };
                     reservation.commit(50);
                     Ok(crate::cache_push::PathPushResult::Completed {
                         outcome: crate::cache_push::UploadOutcome::Created,
@@ -2995,7 +3071,11 @@ mod tests {
             |node, _info, budget, _deadline, _cancel| {
                 let order = std::sync::Arc::clone(&order);
                 async move {
-                    let reservation = budget.try_reserve(10).unwrap();
+                    let crate::cache_push::ReserveOutcome::Reserved(reservation) =
+                        budget.try_reserve(10)
+                    else {
+                        panic!("expected byte budget reservation");
+                    };
                     order.lock().unwrap().push(node);
                     reservation.commit(10);
                     Ok(crate::cache_push::PathPushResult::Completed {
@@ -3046,7 +3126,9 @@ mod tests {
                 async move {
                     let (guard, _file) = crate::cache_push::TempFileGuard::create(&tmp_dir)
                         .map_err(|error| error.to_string())?;
-                    let Ok(reservation) = budget.try_reserve(100) else {
+                    let crate::cache_push::ReserveOutcome::Reserved(reservation) =
+                        budget.try_reserve(100)
+                    else {
                         drop(guard);
                         return Ok(crate::cache_push::PathPushResult::ByteCapReached);
                     };
@@ -3096,8 +3178,9 @@ mod tests {
         let missing_set: std::collections::BTreeSet<String> =
             closure.iter().map(|entry| entry.store_path.clone()).collect();
 
+        let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let env: std::sync::Arc<[(String, String)]> =
-            std::sync::Arc::from(vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())]);
+            std::sync::Arc::from(vec![("PATH".to_owned(), runtime.path)]);
         let nix_binary: std::sync::Arc<str> =
             std::sync::Arc::from(fake_nix.to_string_lossy().as_ref());
         let tmp_dir_shared: std::sync::Arc<std::path::Path> =
@@ -3141,7 +3224,7 @@ mod tests {
             },
         )
         .await;
-        assert!(cancel_result.is_err());
+        assert_eq!(cancel_result.unwrap_err(), "cancelled by worker shutdown");
         assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
 
         let shutdown_ok = tokio_util::sync::CancellationToken::new();
@@ -3293,7 +3376,11 @@ mod tests {
                             .await
                             .unwrap()?;
                             let file_size = compressed.file_size;
-                            let reservation = budget.try_reserve(file_size).unwrap();
+                            let crate::cache_push::ReserveOutcome::Reserved(reservation) =
+                                budget.try_reserve(file_size)
+                            else {
+                                panic!("expected byte budget reservation");
+                            };
                             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                             drop(compressed);
                             reservation.commit(file_size);
@@ -3322,5 +3409,73 @@ mod tests {
         );
         assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
         drop(std::fs::remove_dir_all(&tmp_dir));
+    }
+
+    #[test]
+    fn byte_budget_releases_dropped_reservations_and_reports_cap_hit_once() {
+        let budget = std::sync::Arc::new(crate::cache_push::ByteBudget::new(200));
+
+        let crate::cache_push::ReserveOutcome::Reserved(first) = budget.try_reserve(120) else {
+            panic!("expected first reservation");
+        };
+        assert_eq!(budget.in_flight_bytes(), 120);
+        drop(first);
+        assert_eq!(budget.in_flight_bytes(), 0);
+
+        let crate::cache_push::ReserveOutcome::Reserved(second) = budget.try_reserve(150) else {
+            panic!("expected second reservation after drop released bytes");
+        };
+        assert_eq!(budget.in_flight_bytes(), 150);
+
+        match budget.try_reserve(100) {
+            crate::cache_push::ReserveOutcome::CapReached { accounted_bytes } => {
+                assert_eq!(accounted_bytes, 150);
+            },
+            _ => panic!("expected first cap hit"),
+        }
+        assert!(budget.is_cap_reached());
+        assert!(matches!(budget.try_reserve(1), crate::cache_push::ReserveOutcome::AlreadyCapped));
+
+        second.commit(150);
+        assert_eq!(budget.in_flight_bytes(), 0);
+    }
+
+    #[test]
+    fn validate_bytes_received_rejects_server_overcount() {
+        let info = make_test_path_info("11111111111111111111111111111111-item", &[], b"payload");
+        assert_eq!(crate::cache_push::validate_bytes_received(&info, 0, 128), Ok(0));
+        assert_eq!(crate::cache_push::validate_bytes_received(&info, 128, 128), Ok(128));
+        assert!(crate::cache_push::validate_bytes_received(&info, 129, 128).is_err());
+    }
+
+    #[tokio::test]
+    async fn target_max_concurrency_keeps_machine_uploads_serial() {
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let token = crate::agent::Token::parse("test-worker-token").unwrap();
+        let job_client = crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
+            channel.clone(),
+            crate::agent::bearer(&token),
+        );
+        let machine_client = crate::cache_push::MachineClient::new(channel);
+        let key = crate::cache_push::SigningKey::parse(
+            "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=",
+        )
+        .unwrap();
+
+        let job = crate::cache_push::Target::Job {
+            client: &job_client,
+            cache: "main",
+            job_id: 1,
+            lease_id: 1,
+        };
+        let machine = crate::cache_push::Target::Machine {
+            client: &machine_client,
+            cache: "main",
+            machine: "desktop",
+            key: &key,
+        };
+
+        assert_eq!(job.max_concurrency(), crate::cache_push::CACHE_PUSH_CONCURRENCY_MAX);
+        assert_eq!(machine.max_concurrency(), 1);
     }
 }
