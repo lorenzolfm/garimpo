@@ -97,13 +97,56 @@ higher-priority work, with these limits:
 - Aging never decides two leases in a row. After an aged job moves up, the next lease goes by the
   run's own priority. On a worker with one slot, aged and high-priority jobs therefore alternate.
 
-CI jobs and batch jobs are separate queues, and each queue applies these rules on its own.
+CI build slots, Nix evaluations, cached Nix builds, and batch jobs are separate queues (lanes), and
+each queue applies these rules on its own.
 
 This gives a bound. Suppose no job stays active for more than `H` later leases from its queue, with
 `H` at least 1. Once a job is aged and `n` older jobs wait ahead of it in the same queue, it is
 leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging did not decide the
 last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
 while gate work is ready.
+
+### Dedicated Lanes
+
+A worker runs four bounded lanes concurrently so evaluations and cached builds do not queue behind
+long builds:
+
+- **Build slots (`build`, concurrency `max_concurrency`, reduced by `blocked_ci_slots` during a
+  heavy batch job, minimum 1):** runs real `nix_build` jobs (those evaluated as `not_built` or
+  `unknown`, those with `rebuild = true`, and those demoted via `require_build_slot`) and all
+  `ci.toml` `step` jobs. On `homelab-2`, `max_concurrency` stays 4, with no change to real build
+  concurrency or memory/CPU requests.
+- **Evaluation lane (`nix_eval`, concurrency 1):** runs at most one `nix_eval` at a time per
+  capable non-deploy worker, independent of busy build slots or held CI slots. Evaluation memory is
+  bounded by the worker's `EvalLimits` (`--memory-ceiling-mib`, default 8,192 MiB ceiling with a
+  25% headroom reserve -> at most 6,144 MiB across 3 sub-workers of 2,048 MiB each, or smaller when
+  configured for the worker pod's limit, alongside `homelab-2`'s 16 GiB shared Nix daemon). Because
+  at most one evaluation runs at once (down from up to `max_concurrency` previously), peak
+  evaluation memory does not increase.
+- **Cached-build lane (`cached_build`, concurrency 2):** runs `nix_build` jobs evaluated as `local`
+  or `cached` with `rebuild = false` and `require_build_slot` unset, independent of busy build
+  slots. The worker decides "already exists" using its own Nix daemon and trusted caches—never from
+  PR-controlled `ci.toml`, flake outputs, or logs:
+  - When `nix-store --serve` (`QueryValidPaths`, locking enabled, substitution disabled) confirms
+    every output path is already valid in the local Nix store, the job succeeds immediately without
+    spawning `nix build`, while still running machine-origin checks and default-branch cache
+    uploads/pinning.
+  - When outputs must be fetched from a trusted cache, the worker first runs
+    `nix build --dry-run --no-link --max-jobs 0 --log-format raw` (30s timeout) and only fetches
+    when zero derivations would be built and the missing closure is within the fetch bounds (at
+    most 256 paths, 256 MiB download, and 1 GiB unpacked, 5m timeout), then realizes with
+    `--max-jobs 0` so the cached lane can never build.
+  - If any output is missing from trusted caches, exceeds the fetch bounds, or fails substitution,
+    the worker releases the lease with `refund_attempt = true` and `require_build_slot = true`.
+    Postgres enforces that `require_build_slot` is monotonic and excludes the job from
+    `cached_build`, so it runs once in a regular build slot and cannot loop.
+- **Batch lane (`batch`, concurrency 1):** runs `fuzz` and `mutation` jobs, yielding to ready build
+  slots when CI build capacity is free and holding CI build slots during heavy batch jobs as before.
+
+Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
+poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
+continue leasing all supported CI kinds into their `max_concurrency` build slots, and new workers
+only activate dedicated lanes once the server advertises `dedicated_lanes` in `HeartbeatResponse`.
 
 ### Nix Roots
 

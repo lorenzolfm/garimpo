@@ -278,6 +278,10 @@ pub mod sql_types {
     pub struct JobKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_lease_lane"))]
+    pub struct JobLeaseLane;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_log_chunk_data"))]
     pub struct JobLogChunkData;
 
@@ -1241,6 +1245,7 @@ diesel::table! {
     use super::sql_types::CiSummaryMarkdown;
     use super::sql_types::Tautology;
     use super::sql_types::RunPriority;
+    use super::sql_types::JobLeaseLane;
 
     jobs (id) {
         id -> Int8,
@@ -1275,6 +1280,8 @@ diesel::table! {
         retry_at -> Nullable<Timestamptz>,
         lost_on_workers -> Nullable<Array<Nullable<Text>>>,
         lost_lease_terminal -> Nullable<Tautology>,
+        lease_lane -> Nullable<JobLeaseLane>,
+        require_build_slot -> Nullable<Tautology>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,
@@ -2052,6 +2059,8 @@ diesel::table! {
         fallback -> Nullable<Tautology>,
         batch_max_cpu_millicores -> Nullable<PositiveInteger>,
         batch_max_memory_mib -> Nullable<PositiveInteger>,
+        last_eval_lease_promoted -> Nullable<Tautology>,
+        last_cached_lease_promoted -> Nullable<Tautology>,
     }
 }
 

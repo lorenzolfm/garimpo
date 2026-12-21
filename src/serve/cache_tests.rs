@@ -641,7 +641,10 @@ impl CacheGrpcHarness {
 
     async fn lease_job(&mut self, bearer: &str) -> crate::proto::LeasedJobAssignment {
         self.worker
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -2429,8 +2432,9 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
         .await;
     let run_id = triggered.run.unwrap().id;
     let job_id = triggered.jobs[0].id;
-    let lease =
-        |bearer: &str| bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, bearer);
+    let lease = |bearer: &str| {
+        bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None, lane: None }, bearer)
+    };
     let skipped = harness.worker.lease_job(lease(&ordinary)).await.unwrap().into_inner();
     assert!(skipped.assignment.is_none());
     let request = crate::proto::GetRunRequest { run_id };

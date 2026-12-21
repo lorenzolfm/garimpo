@@ -663,6 +663,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .lease_job(with_worker_bearer(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                lane: None,
             },
             &worker_token,
         ))
@@ -738,6 +739,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .lease_job(with_worker_bearer(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                lane: None,
             },
             &worker_token,
         ))

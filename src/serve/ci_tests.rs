@@ -237,7 +237,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let eval_job = &main_run.jobs[0];
 
     let assignment = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -374,7 +377,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .unwrap();
 
     let pr_assignment = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -508,7 +514,10 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
         .await
         .unwrap();
     let lint_assignment = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -778,6 +787,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                lane: None,
             },
             &paired.bearer_token,
         ))
@@ -814,6 +824,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
             .lease_job(bearer_request(
                 crate::proto::LeaseJobRequest {
                     lease_ttl: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                    lane: None,
                 },
                 &paired.bearer_token,
             ))
@@ -1128,6 +1139,7 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             },
             &bearer,
         ))
@@ -1335,7 +1347,10 @@ async fn control_grpc_returns_project_performance_and_insights() {
     assert_eq!(triggered.jobs.len(), 1);
 
     let leased = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -1684,6 +1699,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                lane: None,
             },
             &paired.bearer_token,
         ))
@@ -1700,6 +1716,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+                lane: None,
             },
             &paired.bearer_token,
         ))
@@ -1729,6 +1746,7 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
         .lease_job(bearer_request(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 30, nanos: 0 }),
+                lane: None,
             },
             &paired.bearer_token,
         ))
@@ -2426,7 +2444,10 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     assert_eq!(active.code(), tonic::Code::FailedPrecondition);
 
     let leased = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2510,7 +2531,10 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
 
     for _ in 0..2 {
         let leased = worker_client
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -2750,7 +2774,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     assert_eq!(batch_run.jobs.len(), 1);
 
     let batch_lease = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2804,14 +2831,20 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         .unwrap();
 
     let first_ci = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
         .assignment;
     assert!(first_ci.is_some(), "at least 1 CI slot must stay available");
     let second_ci = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2855,6 +2888,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 job_id: batch_lease.job.as_ref().unwrap().id,
                 lease_id: batch_lease.lease_id,
                 refund_attempt: false,
+                require_build_slot: false,
             },
             &bearer,
         ))
@@ -2873,7 +2907,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
 
     for _ in 0..3 {
         let next_ci = worker_client
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -2918,7 +2955,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
         ("mutation:retried", crate::proto::JobState::Queued),
     ] {
         let leased = worker_client
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -2973,6 +3013,14 @@ const _: () = assert!(
 const _: () = assert!(
     database::queries::ci_runs::NIX_ROOTED_RUNS_LOW_MAX
         == garimpo_worker::nix::roots::ROOTED_RUNS_LOW_MAX
+);
+const _: () = assert!(
+    database::queries::ci_runs::NIX_EVAL_CONCURRENCY_MAX == 1
+        && garimpo_worker::agent::NIX_EVAL_LANES == 1
+);
+const _: () = assert!(
+    database::queries::ci_runs::NIX_CACHED_BUILD_CONCURRENCY_MAX == 2
+        && garimpo_worker::agent::NIX_CACHED_BUILD_LANES == 2
 );
 
 #[tokio::test]
@@ -3100,7 +3148,10 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let run_id = created.run.unwrap().id;
 
     let first_lease = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3129,6 +3180,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                 job_id: eval_job.id,
                 lease_id: first_lease.lease_id,
                 refund_attempt: true,
+                require_build_slot: false,
             },
             &bearer,
         ))
@@ -3142,7 +3194,10 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Running));
 
     let step_lease = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -3153,7 +3208,10 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
         (eval_or_step, step_lease.lease_id)
     } else {
         let next = worker_client
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -3169,6 +3227,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                 job_id: step_assignment.0.id,
                 lease_id: step_assignment.1,
                 refund_attempt: true,
+                require_build_slot: false,
             },
             &bearer,
         ))
@@ -3179,4 +3238,385 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let fetched =
         control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
     assert_eq!(fetched.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+}
+
+#[tokio::test]
+async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let issued = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["homelab-2".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: None,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: issued.token,
+            name: "homelab-2".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 100_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                batch_lane: None,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 4,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "dedicated-lanes".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "dedicated-lanes".to_owned(),
+            github_repo_id: 9524,
+            installation_id: 9525,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Public(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["homelab-2".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            create_only: false,
+            mode: None,
+            cache_name: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+    let project_id = project.id;
+
+    let beat = worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 8,
+                    memory_mib: 16_384,
+                    disk_free_mib: 100_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert!(beat.dedicated_lanes, "server must advertise dedicated_lanes in HeartbeatResponse");
+
+    let build_job_input = |name: &str, cache_status: &str| crate::proto::NewJobInput {
+        name: name.to_owned(),
+        kind: Some(crate::proto::JobKindInput {
+            kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+        }),
+        depends_on: Vec::new(),
+        required_arch: Some(crate::proto::WorkerArchInput {
+            arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+        }),
+        required_labels: vec!["homelab-2".to_owned()],
+        spec_json: serde_json::json!({
+            "flake_ref": ".",
+            "flake_attr": format!("checks.x86_64-linux.{name}"),
+            "drv_path": format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{name}.drv"),
+            "derivation_name": name,
+            "system": "x86_64-linux",
+            "outputs": { "out": format!("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-{name}") },
+            "cache_status": cache_status,
+            "rebuild": false,
+            "required_system_features": []
+        })
+        .to_string(),
+        max_attempts: Some(1),
+    };
+
+    control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "1".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                build_job_input("slow-1", "not_built"),
+                build_job_input("slow-2", "not_built"),
+                build_job_input("slow-3", "not_built"),
+                build_job_input("slow-4", "not_built"),
+            ],
+        })
+        .await
+        .unwrap();
+
+    for _ in 0..4 {
+        let leased = worker_client
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
+                    lease_ttl: None,
+                    lane: Some(crate::proto::LeaseLaneInput {
+                        lane: Some(crate::proto::lease_lane_input::Lane::Build(())),
+                    }),
+                },
+                &bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment;
+        assert!(leased.is_some());
+    }
+
+    let cached_run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Push(
+                crate::proto::PushTriggerInput { base_sha: None },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "2".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "nix-eval".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::NixEval(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let cached_run_id = cached_run.run.unwrap().id;
+
+    let eval_lease = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: None,
+                lane: Some(crate::proto::LeaseLaneInput {
+                    lane: Some(crate::proto::lease_lane_input::Lane::NixEval(())),
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("nix_eval lane must lease while all 4 build slots are busy");
+    let eval_job = eval_lease.job.unwrap();
+
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: eval_job.id,
+                lease_id: eval_lease.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    worker_client
+        .report_eval_jobs(bearer_request(
+            crate::proto::ReportEvalJobsRequest {
+                eval_job_id: eval_job.id,
+                lease_id: eval_lease.lease_id,
+                jobs: vec![
+                    build_job_input("hit-local", "local"),
+                    build_job_input("demote-me", "cached"),
+                ],
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: eval_job.id,
+                lease_id: eval_lease.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let first_cached = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: None,
+                lane: Some(crate::proto::LeaseLaneInput {
+                    lane: Some(crate::proto::lease_lane_input::Lane::CachedBuild(())),
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("cached_build lane must lease hit-local");
+    let second_cached = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: None,
+                lane: Some(crate::proto::LeaseLaneInput {
+                    lane: Some(crate::proto::lease_lane_input::Lane::CachedBuild(())),
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("cached_build lane must lease demote-me");
+
+    let hit_job = first_cached.job.unwrap();
+    let demote_job = second_cached.job.unwrap();
+    assert_eq!(hit_job.name, "hit-local");
+    assert_eq!(demote_job.name, "demote-me");
+
+    let invalid = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: demote_job.id,
+                lease_id: second_cached.lease_id,
+                refund_attempt: false,
+                require_build_slot: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid.code(), tonic::Code::InvalidArgument);
+
+    let demoted = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: demote_job.id,
+                lease_id: second_cached.lease_id,
+                refund_attempt: true,
+                require_build_slot: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(demoted.job.as_ref().unwrap().state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(demoted.job.as_ref().unwrap().attempt, 0);
+
+    let no_loop = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: None,
+                lane: Some(crate::proto::LeaseLaneInput {
+                    lane: Some(crate::proto::lease_lane_input::Lane::CachedBuild(())),
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(no_loop.is_none(), "demoted job must not re-enter cached_build lane");
+
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: hit_job.id,
+                lease_id: first_cached.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: hit_job.id,
+                lease_id: first_cached.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput {
+                        summary_markdown: Some(
+                            "`nix build .#checks.x86_64-linux.hit-local` succeeded \
+                             (cached locally in 0.0s): \
+                             `/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hit-local`."
+                                .to_owned(),
+                        ),
+                    },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let fetched = control
+        .get_run(crate::proto::GetRunRequest { run_id: cached_run_id })
+        .await
+        .unwrap()
+        .into_inner();
+    let hit_state = fetched.jobs.iter().find(|job| job.name == "hit-local").unwrap().state;
+    let demote_state = fetched.jobs.iter().find(|job| job.name == "demote-me").unwrap().state;
+    assert_eq!(hit_state, i32::from(crate::proto::JobState::Succeeded));
+    assert_eq!(demote_state, i32::from(crate::proto::JobState::Queued));
 }

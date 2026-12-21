@@ -134,6 +134,22 @@ pub(crate) mod sql_functions {
 
     diesel::define_sql_function! {
         #[aggregate]
+        #[sql_name = "min"]
+        fn min_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "min"]
+        fn min_non_negative_integer(
+            value: crate::schema::sql_types::NonNegativeInteger,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeInteger>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
         #[sql_name = "sum"]
         fn sum_non_negative_bigint(
             value: crate::schema::sql_types::NonNegativeBigint,

@@ -1252,6 +1252,7 @@ async fn wait_for_lease(
         loop {
             let request = crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             };
             let response = worker.lease_job(bearer_request(request, bearer)).await?;
             if let Some(assignment) = response.into_inner().assignment {

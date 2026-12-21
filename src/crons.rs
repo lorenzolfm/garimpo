@@ -80,7 +80,7 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     "reflect-insights",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(60),
-    database::Budget::of(4),
+    database::Budget::of(3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
     |context, _stop| {
         Box::pin(async move {
             let fetcher: Option<&dyn features::insights::IssueStatusFetcher> =

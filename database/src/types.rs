@@ -56,6 +56,7 @@ pub use self::domain_text::SummaryMarkdown;
 pub use self::enums::AnnotationStyle;
 pub use self::enums::ArtifactKind;
 pub use self::enums::JobKind;
+pub use self::enums::JobLeaseLane;
 pub use self::enums::JobLogStream;
 pub use self::enums::JobState;
 pub use self::enums::ProjectMode;

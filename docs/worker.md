@@ -433,6 +433,30 @@ This doesn't protect files that steps share with the worker. A step with secrets
 Only code on a branch or tag that a secret's pattern matches can do this, so protect those branches
 and tags. Use a deploy worker for each project if the projects don't trust each other.
 
+## Dedicated evaluation and cached-build lanes
+
+When the server advertises `dedicated_lanes` in its heartbeat response, each non-deploy worker
+runs two small non-building lanes alongside its `--max-concurrency` CI build slots and optional
+batch lane:
+
+- **Evaluation lane (`nix_eval`, concurrency 1):** leases `nix_eval` jobs even while all CI build
+  slots are busy with long builds, bounded by `--memory-ceiling-mib` (default 8,192 MiB) and the
+  per-priority Nix root limits below.
+- **Cached-build lane (`cached_build`, concurrency 2):** leases `nix_build` jobs evaluated as
+  `local` or `cached` (with `rebuild = false`) even while all CI build slots are busy. The worker
+  verifies locally valid outputs via `nix-store --serve` (`QueryValidPaths`, locking enabled,
+  substitution disabled) without spawning `nix build`, and fetches remote cache hits only after a
+  `nix build --dry-run --no-link --max-jobs 0` pre-flight check confirms zero derivations to build
+  and a missing closure within 256 paths, 256 MiB download, and 1 GiB unpacked. If substitution is
+  unavailable, fails, or exceeds those bounds, the worker releases the lease with
+  `refund_attempt = true` and `require_build_slot = true` so the job runs once in a regular build
+  slot. Machine-origin checks and default-branch cache uploads still run on every cached hit.
+
+Deploy workers (`--label deploy`) never poll the evaluation or cached-build lanes. Older workers
+that omit the lane field in `LeaseJobRequest` keep leasing all supported CI kinds into their
+`--max-concurrency` slots during rolling upgrades, and newer workers fall back to the same
+behavior against an older server.
+
 ## Garbage collection during CI
 
 Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker
