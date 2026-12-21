@@ -2696,6 +2696,8 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
+        gate: None,
+        nix_gc: None,
     };
     let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,

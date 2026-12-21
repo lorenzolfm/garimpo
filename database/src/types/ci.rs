@@ -24,10 +24,79 @@ const _: () = assert!(RUN_INPUTS_JSON_BYTES_MAX > 0);
 const _: () = assert!(RUN_INPUT_NAME_LEN_MAX > 0);
 pub const PROJECT_SECRET_PLAINTEXT_BYTES_MAX: usize = 65_536;
 pub const CI_TOKEN_TEXT_BYTES_MAX: usize = 256;
+pub const WORKER_GATE_REASON_BYTES_MAX: usize = 256;
 pub const CI_TOKEN_BYTES: usize = 32;
 pub const CI_TOKEN_DIGEST_BYTES: usize = 32;
 
+const _: () = assert!(WORKER_GATE_REASON_BYTES_MAX > 0);
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == CI_TOKEN_DIGEST_BYTES);
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Text)]
+pub struct GateReason(String);
+
+impl GateReason {
+    pub fn parse(raw: &str) -> Result<Self, InvalidValue> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(InvalidValue::new("gate reason must not be empty"));
+        }
+        if trimmed.len() > WORKER_GATE_REASON_BYTES_MAX {
+            return Err(InvalidValue::new("gate reason must be at most 256 bytes"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(InvalidValue::new("gate reason must not contain control characters"));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GateReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for GateReason {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        <str as diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg>>::to_sql(
+            &self.0, out,
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for GateReason {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw = <String as diesel::deserialize::FromSql<
+            diesel::sql_types::Text,
+            diesel::pg::Pg,
+        >>::from_sql(bytes)?;
+        Self::parse(&raw).map_err(Into::into)
+    }
+}
 
 macro_rules! sql_enum {
     (

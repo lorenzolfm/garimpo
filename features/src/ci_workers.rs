@@ -70,7 +70,7 @@ pub async fn create_pairing_token(
 #[must_use]
 pub enum PairOutcome {
     Paired {
-        worker: database::queries::ci_workers::Worker,
+        worker: Box<database::queries::ci_workers::Worker>,
         bearer_token: zeroize::Zeroizing<String>,
     },
     InvalidToken,
@@ -113,7 +113,7 @@ pub async fn pair_worker(
         .await?;
     Ok(match paired {
         database::queries::ci_workers::PairWorkerOutcome::Paired(worker) => {
-            PairOutcome::Paired { worker, bearer_token }
+            PairOutcome::Paired { worker: Box::new(worker), bearer_token }
         },
         database::queries::ci_workers::PairWorkerOutcome::InvalidToken => PairOutcome::InvalidToken,
         database::queries::ci_workers::PairWorkerOutcome::TokenExpired => PairOutcome::TokenExpired,
@@ -163,18 +163,20 @@ pub async fn heartbeat(
     accepting_work: bool,
     blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
     rooted_runs: Vec<database::types::RunId>,
+    gate: Option<database::queries::ci_workers::WorkerGateReport>,
 ) -> Result<
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
     database::Error,
 > {
     pool.write(async move |connection| {
-        let outcome = database::queries::ci_workers::heartbeat(
+        let outcome = database::queries::ci_workers::heartbeat_with_gate(
             connection,
             worker_id,
             hardware,
             capabilities,
             accepting_work,
             blocked_ci_slots.as_ref(),
+            gate.as_ref(),
         )
         .await?;
         if rooted_runs.is_empty()

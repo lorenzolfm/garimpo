@@ -44,6 +44,18 @@ pub async fn run(database: database_runtime::Database, stop: stop::Stop) {
                 Ok(expired) => tracing::info!(expired, "ended the analysis leases past expiry"),
                 Err(error) => tracing::warn!(%error, "the leader's analysis reaper failed"),
             }
+            let disk_alerts = database::within(
+                database::Budget::of(1),
+                features::notifications::alert_long_disk_gated_workers(&pool),
+            )
+            .await;
+            match disk_alerts {
+                Ok(0) => {},
+                Ok(alerted) => {
+                    tracing::info!(alerted, "alerted on workers gated for disk past threshold");
+                },
+                Err(error) => tracing::warn!(%error, "the leader's disk-gate alerter failed"),
+            }
         }
         .instrument(span);
         tokio::select! {

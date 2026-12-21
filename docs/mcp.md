@@ -119,7 +119,7 @@ Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
 | --- | --- | --- | --- |
 | `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
 
-**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, exit_code, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, wait_reason, exit_code, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
 
 ### `job_log`
 
@@ -152,7 +152,7 @@ List CI workers, hardware capabilities, labels, online status, and active jobs.
 | `after_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_after_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum workers to return. |
 
-**Returns:** `{ workers: [{ id, name, online, status, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`.
+**Returns:** `{ workers: [{ id, name, online, status, gate: { kind, reason, since } | null, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`.
 
 The job lease supplies the [cache upload target](worker.md#binary-cache-uploads). Garimpo [checks access](security-policy.md#garimpo-cache-uploads) on each request.
 

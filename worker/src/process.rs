@@ -18,11 +18,13 @@ pub enum StopCause {
     Cancelled,
     LeaseLost,
     Shutdown,
+    GateVetoed,
     TimedOut,
 }
 
 pub struct Stopper {
     shutdown: tokio_util::sync::CancellationToken,
+    gate_cancel: Option<tokio_util::sync::CancellationToken>,
     deadline: tokio::time::Instant,
     keeper: Option<tokio::task::JoinHandle<StopCause>>,
     cause: Option<StopCause>,
@@ -34,7 +36,13 @@ impl Stopper {
         deadline: tokio::time::Instant,
         keeper: tokio::task::JoinHandle<StopCause>,
     ) -> Self {
-        Self { shutdown, deadline, keeper: Some(keeper), cause: None }
+        Self { shutdown, gate_cancel: None, deadline, keeper: Some(keeper), cause: None }
+    }
+
+    #[must_use]
+    pub fn with_gate_cancel(mut self, gate_cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.gate_cancel = Some(gate_cancel);
+        self
     }
 
     pub fn tighten_deadline(&mut self, deadline: tokio::time::Instant) {
@@ -53,6 +61,12 @@ impl Stopper {
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
+    }
+
+    #[must_use]
+    pub fn is_gate_vetoed(&self) -> bool {
+        self.gate_cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            || self.cause == Some(StopCause::GateVetoed)
     }
 
     pub async fn check_stopped(&mut self) -> Option<StopCause> {
@@ -86,9 +100,16 @@ impl Stopper {
             return cause;
         }
         let shutdown = &self.shutdown;
+        let gate_cancel = self.gate_cancel.as_ref();
         let keeper = &mut self.keeper;
         let cause = tokio::select! {
             () = shutdown.cancelled() => StopCause::Shutdown,
+            () = async {
+                match gate_cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => StopCause::GateVetoed,
             joined = async {
                 match keeper.as_mut() {
                     Some(handle) => handle.await,
@@ -446,6 +467,9 @@ async fn run_inner(
         waited = child.wait() => match waited {
             Ok(status) if !status.success() && stopper.is_shutdown() => {
                 RawEnd::Stopped(StopCause::Shutdown)
+            },
+            Ok(status) if !status.success() && stopper.is_gate_vetoed() => {
+                RawEnd::Stopped(StopCause::GateVetoed)
             },
             Ok(status) => RawEnd::Exited(status),
             Err(error) => RawEnd::WaitFailed(error),

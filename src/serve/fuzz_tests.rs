@@ -223,6 +223,8 @@ async fn start_worker(
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
+        gate: None,
+        nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
@@ -1016,6 +1018,8 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &probe_bearer,
         ))
@@ -2304,6 +2308,8 @@ esac
             max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
+        gate: None,
+        nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
@@ -3029,6 +3035,8 @@ ci_slot_weight = 3
             max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
+        gate: None,
+        nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

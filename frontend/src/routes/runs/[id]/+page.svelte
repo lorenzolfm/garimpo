@@ -47,6 +47,7 @@
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    queuedWaitJobs,
     runPriorityLabel,
     shortSha,
     stateTone,
@@ -207,6 +208,7 @@
 
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
+  const waitingJobs = $derived(queuedWaitJobs(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -1279,6 +1281,24 @@
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
     </AlertBanner>
   {/if}
+  {#if waitingJobs.length > 0}
+    <AlertBanner
+      tone="warning"
+      title={waitingJobs.length === 1
+        ? `Job ${waitingJobs[0].name} is waiting for a gated worker`
+        : `${waitingJobs.length} queued jobs are waiting for gated workers`}
+      class="wrap-anywhere"
+    >
+      <ul class="space-y-1 font-mono text-xs">
+        {#each waitingJobs as waitingJob (waitingJob.id)}
+          <li>
+            <span class="font-semibold text-fg-primary">{waitingJob.name}:</span>
+            {" "}{waitingJob.waitReason}
+          </li>
+        {/each}
+      </ul>
+    </AlertBanner>
+  {/if}
   {#if cargoCacheSummary}
     {@const firstCacheJob = cargoCacheSummary.jobs[0].job}
     {@const work = externalWork(cargoCacheSummary.totalExternal)}
@@ -1602,6 +1622,11 @@
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
       </div>
+      {#if job.state === "queued" && job.waitReason}
+        <p class="truncate font-mono text-[11px] text-status-warning-text" title={job.waitReason}>
+          {job.waitReason}
+        </p>
+      {/if}
     </Button>
   {/snippet}
 
@@ -1892,6 +1917,14 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.state === "queued" && selectedJob.waitReason}
+            <div
+              class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5
+                     font-mono text-xs text-status-warning-text"
+            >
+              {selectedJob.waitReason}
+            </div>
+          {/if}
           {#if selectedJob.replacedByRunId}
             <a
               class="block px-4 py-3 text-xs text-accent hover:underline"

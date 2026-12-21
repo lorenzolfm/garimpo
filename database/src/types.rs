@@ -70,6 +70,7 @@ pub use self::enums::UnknownEnumValue;
 pub use self::enums::WebhookDeliveryStatus;
 pub use self::enums::WebhookRole;
 pub use self::enums::WorkerArch;
+pub use self::enums::WorkerGateKind;
 pub use self::enums::WorkerOs;
 pub use self::enums::WorkerStatus;
 pub use self::ids::AdminAuthAttemptId;

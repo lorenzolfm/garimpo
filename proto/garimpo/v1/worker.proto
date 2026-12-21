@@ -48,6 +48,7 @@ message HeartbeatRequest {
   uint32 blocked_ci_slots = 5;
   optional string blocked_ci_slots_by = 6;
   repeated int64 rooted_run_ids = 7;
+  optional WorkerGateState gate = 8;
 }
 
 message HeartbeatResponse {
@@ -127,6 +128,8 @@ message ReleaseLeaseRequest {
   int64 lease_id = 2;
   bool refund_attempt = 3;
   bool require_build_slot = 4;
+  optional WorkerGateState gate_release = 5;
+  optional uint64 disk_free_mib = 6;
 }
 
 message ReleaseLeaseResponse {

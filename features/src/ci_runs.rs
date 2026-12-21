@@ -51,6 +51,7 @@ pub struct RunDetail {
     pub run: database::queries::ci_runs::RunRecord,
     pub jobs: Vec<database::queries::ci_runs::JobRecord>,
     pub deploy_waits: database::queries::ci_runs::DeployWaits,
+    pub wait_reasons: database::queries::ci_runs::JobWaitReasons,
     pub annotations: Vec<database::queries::ci_runs::RunAnnotationRecord>,
     pub mcp_actions: Vec<database::queries::mcp_actions::RunAction>,
 }
@@ -72,6 +73,7 @@ pub async fn get_run(
                 run: run.run,
                 jobs: run.jobs,
                 deploy_waits: run.deploy_waits,
+                wait_reasons: run.wait_reasons,
                 annotations: run.annotations,
                 mcp_actions,
             };
@@ -1095,11 +1097,17 @@ pub async fn release_lease(
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
     mode: database::queries::ci_runs::ReleaseLeaseMode,
+    gate_release: Option<database::queries::ci_runs::GateReleaseInput>,
 ) -> Result<database::queries::ci_runs::ReleaseLeaseOutcome, database::Error> {
     let (outcome, project_slug, events) = pool
         .write(async move |connection| {
-            let outcome = database::queries::ci_runs::release_lease_with_mode(
-                connection, worker_id, job_id, lease_id, mode,
+            let outcome = database::queries::ci_runs::release_lease_with_gate(
+                connection,
+                worker_id,
+                job_id,
+                lease_id,
+                mode,
+                gate_release.as_ref(),
             )
             .await?;
             let (project_slug, events) = match &outcome {

@@ -90,6 +90,7 @@ import {
   RunTriggerEvent,
   WebhookDeliveryStatus,
   WorkerArch,
+  WorkerGateKind,
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
@@ -230,6 +231,7 @@ export function jobView(job: Job): JobView {
     attempt: job.attempt,
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
+    waitReason: job.waitReason ?? null,
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
@@ -712,6 +714,8 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   switch (status) {
     case WorkerStatus.ONLINE:
       return "online";
+    case WorkerStatus.GATED:
+      return "gated";
     case WorkerStatus.OFFLINE:
       return "offline";
     case WorkerStatus.DRAINING:
@@ -728,6 +732,14 @@ export function workerView(worker: Worker): WorkerView {
     id: worker.id.toString(),
     name: worker.name,
     status: workerStatusName(worker.status),
+    gate:
+      worker.gate === undefined
+        ? null
+        : {
+            kind: enumName(WorkerGateKind, worker.gate.kind),
+            reason: worker.gate.reason,
+            since: iso(worker.gate.since),
+          },
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,

@@ -1246,7 +1246,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_gauge_always_emits_all_four_statuses() {
+    fn worker_gauge_always_emits_all_five_statuses() {
         let counts = [database::queries::metrics::WorkerStatusCount {
             status: database::types::WorkerStatus::Online,
             workers: 3,
@@ -1259,6 +1259,7 @@ mod tests {
                 (database::types::WorkerStatus::Offline, 0),
                 (database::types::WorkerStatus::Draining, 0),
                 (database::types::WorkerStatus::Revoked, 0),
+                (database::types::WorkerStatus::Gated, 0),
             ])
         );
     }

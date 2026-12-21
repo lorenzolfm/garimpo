@@ -74,6 +74,8 @@ pub(super) fn spawn_named_worker(
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
+        gate: None,
+        nix_gc: None,
     };
     let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
         nix_remote: Some("local".to_owned()),

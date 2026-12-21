@@ -93,6 +93,7 @@ export interface BriefingFindingsPayload {
 
 export interface CapacityBriefing {
   readonly online: number;
+  readonly gated: number;
   readonly offline: number;
   readonly draining: number;
   readonly totalWorkers: number;
@@ -381,6 +382,7 @@ function deriveCapacity(
   );
 
   let online = 0;
+  let gated = 0;
   let offline = 0;
   let draining = 0;
   let totalSlots = 0;
@@ -398,6 +400,10 @@ function deriveCapacity(
           onlineSlots += slots;
         }
         break;
+      case "gated":
+        gated += 1;
+        totalSlots += slots;
+        break;
       case "draining":
         draining += 1;
         totalSlots += slots;
@@ -412,7 +418,7 @@ function deriveCapacity(
     }
   }
 
-  const totalWorkers = online + offline + draining;
+  const totalWorkers = online + gated + offline + draining;
   assertInvariant(totalWorkers <= source.data.length, "totalWorkers cannot exceed input count");
   assertInvariant(onlineSlots <= totalSlots, "onlineSlots cannot exceed totalSlots");
 
@@ -420,6 +426,7 @@ function deriveCapacity(
     status: "ok",
     data: {
       online,
+      gated,
       offline,
       draining,
       totalWorkers,

@@ -966,6 +966,7 @@ describe("machines page", () => {
     assert.equal(formatMib(512), "512 MiB");
     assert.equal(formatMib("2048"), "2.0 GiB");
     assert.equal(workerStatusTone("online"), "ok");
+    assert.equal(workerStatusTone("gated"), "warning");
     assert.equal(workerStatusTone("draining"), "warning");
     assert.equal(workerStatusTone("revoked"), "error");
     assert.equal(workerStatusTone("offline"), "neutral");
@@ -1141,7 +1142,7 @@ describe("machines page", () => {
     assert.match(body, /nixosModules\.garimpo-worker/);
     assert.match(body, /darwinModules\.garimpo-worker/);
     assert.match(body, /sops --set/);
-    assert.match(body, /availabilityGate\.enable = false/);
+    assert.doesNotMatch(body, /availabilityGate\.enable = false/);
     assert.match(body, /Always-on MacBook checklist/);
     assert.match(body, /sudo pmset -c sleep 0/);
     assert.match(body, /sudo pmset -c autorestart 1/);
@@ -1177,7 +1178,7 @@ describe("machines page", () => {
       "workstation",
     );
     assert.match(nixWorkstation, /preset = "workstation";/);
-    assert.match(nixWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(nixWorkstation, /availabilityGate\.enable = false;/);
 
     const macDedicated = machinesLib.buildWorkerDarwinSnippet(
       "macbook-m3",
@@ -1193,7 +1194,7 @@ describe("machines page", () => {
       "workstation",
     );
     assert.match(macWorkstation, /preset = "workstation";/);
-    assert.match(macWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(macWorkstation, /availabilityGate\.enable = false;/);
     assert.doesNotMatch(macWorkstation, /user =/);
 
     assert.equal(
@@ -1284,13 +1285,27 @@ describe("machines page", () => {
         acceptingWork: false,
         maxConcurrency: 6,
       },
+      {
+        ...baseWorker,
+        id: "8",
+        status: "gated",
+        gate: {
+          kind: "disk",
+          reason: "root disk at 85%, limit 85%",
+          since: "2026-12-21T14:00:00.000Z",
+        },
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 1,
+      },
     ]);
     assert.deepEqual(summary, {
       online: 3,
+      gated: 1,
       draining: 1,
       paused: 1,
       offline: 1,
-      totalSlots: 12,
+      totalSlots: 13,
       readySlots: 4,
     });
     assert.throws(
@@ -1875,9 +1890,49 @@ describe("machines page", () => {
     assert.match(body, />Copy command</);
     assert.match(body, />Copy token</);
     assert.match(body, />Dismiss</);
-    assert.match(body, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(body, /availabilityGate\.enable = false;/);
     assert.match(body, /--gate-cmd/);
     assert.match(body, /omit[\s\S]*user[\s\S]*nix-darwin/);
+  });
+
+  it("renders gated status and gate reason on /machines", () => {
+    const gatedWorker = {
+      id: "9",
+      name: "macbook",
+      status: /** @type {const} */ ("gated"),
+      gate: {
+        kind: "disk",
+        reason: "root disk at 85%, limit 85%",
+        since: "2026-12-21T14:00:00.000Z",
+      },
+      os: "macos",
+      arch: "aarch64",
+      cpuCores: 12,
+      memoryMib: 32768,
+      diskFreeMib: "68000",
+      capabilities: ["nix"],
+      labels: ["macbook"],
+      maxConcurrency: 1,
+      paused: false,
+      acceptingWork: false,
+      lastHeartbeatAt: "2026-12-21T14:10:00.000Z",
+      revokedAt: null,
+    };
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          workers: [gatedWorker],
+          problem: null,
+          controls: null,
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+        },
+        form: null,
+      },
+    });
+    assert.match(body, />gated</);
+    assert.match(body, /root disk at 85%, limit 85%/);
+    assert.doesNotMatch(body, /not accepting work/);
   });
 
   it("reports held CI slots in summarizeFleet and on /machines", () => {
