@@ -1055,7 +1055,10 @@ mode = \"shadow\"
 
         let run_input = database::queries::ci_runs::CreateRunInput {
             project_id: elo.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),

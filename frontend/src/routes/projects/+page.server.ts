@@ -2,6 +2,7 @@ import {
   MANUAL_JOB_NAME,
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
+  getDispatchInputs,
   grpcProblem,
   iso,
   listProjects,
@@ -24,7 +25,7 @@ import {
   type DefaultBranchRunSummary,
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import type { RunView } from "$lib/runs";
+import { DISPATCH_INPUT_FIELD_PREFIX, type DispatchInputSpecView, type RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -151,6 +152,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     configSyncError: string | null;
     configSyncErrorAt: string | null;
     defaultBranchRun: DefaultBranchRunSummary | null;
+    dispatchInputs: DispatchInputSpecView[];
   }[] = [];
   let problem: string | null = null;
   try {
@@ -186,6 +188,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         configSyncError: project.configSyncError ?? null,
         configSyncErrorAt: iso(project.configSyncErrorAt),
         defaultBranchRun: null,
+        dispatchInputs: [],
       };
     });
   } catch (caught) {
@@ -193,13 +196,49 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     problem = grpcProblem(caught);
   }
 
-  const recentRuns = await recentRunsPromise;
+  const DISPATCH_INPUTS_CONCURRENCY_MAX = 8;
+  const loadDispatchInputsForProjects = async (): Promise<DispatchInputSpecView[][]> => {
+    const results: DispatchInputSpecView[][] = projects.map(() => []);
+    let nextIndex = 0;
+    const workerCount = Math.min(DISPATCH_INPUTS_CONCURRENCY_MAX, projects.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIndex < projects.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const project = projects[index];
+        if (!project.enabled || !project.appVisible) {
+          continue;
+        }
+        const parsedId = parseId(project.id);
+        if (parsedId === null) {
+          continue;
+        }
+        try {
+          results[index] = await getDispatchInputs(parsedId, project.defaultBranch);
+        } catch (caught) {
+          console.warn(`GetDispatchInputs failed for project #${project.id}:`, caught);
+        }
+      }
+    });
+    await Promise.all(workers);
+    return results;
+  };
+  const dispatchInputsPromise = loadDispatchInputsForProjects();
+
+  const [recentRuns, resolvedDispatchInputs] = await Promise.all([
+    recentRunsPromise,
+    dispatchInputsPromise,
+  ]);
   const runsProblem = recentRuns.ok ? null : recentRuns.problem;
-  if (projects.length > 0 && recentRuns.ok && recentRuns.runs.length > 0) {
-    const matchedRuns = matchDefaultBranchRuns(projects, recentRuns.runs);
-    projects = projects.map((project) => ({
+  const matchedRuns =
+    projects.length > 0 && recentRuns.ok && recentRuns.runs.length > 0
+      ? matchDefaultBranchRuns(projects, recentRuns.runs)
+      : {};
+  if (projects.length > 0) {
+    projects = projects.map((project, index) => ({
       ...project,
       defaultBranchRun: matchedRuns[project.id] ?? null,
+      dispatchInputs: resolvedDispatchInputs[index] ?? [],
     }));
   }
 
@@ -227,7 +266,22 @@ type UpsertValues = {
 type RunValues = {
   branch: string;
   sha: string;
+  inputs?: Record<string, string>;
 };
+
+function collectDispatchInputs(form: FormData): Record<string, string> {
+  const inputs: Record<string, string> = {};
+  for (const [key, value] of form.entries()) {
+    if (!key.startsWith(DISPATCH_INPUT_FIELD_PREFIX) || typeof value !== "string") {
+      continue;
+    }
+    const name = key.slice(DISPATCH_INPUT_FIELD_PREFIX.length);
+    if (name.length > 0) {
+      inputs[name] = value;
+    }
+  }
+  return inputs;
+}
 
 type RunSubmission = { projectId: string; values: RunValues };
 
@@ -262,9 +316,14 @@ export const actions: Actions = {
     if (projectId === null) {
       return runFail(400, null, "Choose a project before starting a run.");
     }
+    const inputs = collectDispatchInputs(form);
+    const values: RunValues =
+      Object.keys(inputs).length > 0
+        ? { branch: text(form, "branch"), sha: text(form, "sha"), inputs }
+        : { branch: text(form, "branch"), sha: text(form, "sha") };
     const submission: RunSubmission = {
       projectId: projectId.toString(),
-      values: { branch: text(form, "branch"), sha: text(form, "sha") },
+      values,
     };
     const branch = parseBranch(submission.values.branch);
     if (branch === null) {
@@ -319,7 +378,7 @@ export const actions: Actions = {
       const client = control();
       const response = await unary(client, client.triggerRun, {
         projectId,
-        trigger: { oneofKind: "manual", manual: {} },
+        trigger: { oneofKind: "manual", manual: { inputs } },
         refName: `refs/heads/${branch}`,
         headSha,
         actor: runActor(),
@@ -347,7 +406,8 @@ export const actions: Actions = {
       runId = response.run.id.toString();
     } catch (caught) {
       console.error("TriggerRun failed:", caught);
-      return runFail(502, submission, grpcProblem(caught));
+      const error = describeGrpcError(caught, { service: "control" });
+      return runFail(grpcStatusToHttp(error.code), submission, error.message);
     }
     redirect(303, `/runs/${runId}`);
   },

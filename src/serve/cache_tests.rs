@@ -449,6 +449,7 @@ impl CacheGrpcHarness {
             job_logs_watch,
             clone_token_minter: None,
             accessible_repo_lister: None,
+            repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: std::sync::Arc::new(
                 garimpo::data_sources::GrafanaConnector::new(
@@ -2685,7 +2686,10 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id: project.id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "a".repeat(40),

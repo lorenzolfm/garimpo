@@ -125,7 +125,10 @@ impl Server {
             .trigger_run(crate::proto::TriggerRunRequest {
                 project_id: self.project_id,
                 trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput { base_sha: None },
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
                 )),
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: "a".repeat(40),

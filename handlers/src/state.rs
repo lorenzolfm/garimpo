@@ -8,6 +8,7 @@ pub struct AppState {
     pub job_logs_watch: features::watch::Hub<features::ci_watch::JobLogsWatch>,
     pub clone_token_minter: Option<std::sync::Arc<dyn features::github::CloneTokenMinter>>,
     pub accessible_repo_lister: Option<std::sync::Arc<dyn features::github::AccessibleRepoLister>>,
+    pub repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>>,
     pub issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>>,
     pub data_source_connector: std::sync::Arc<dyn features::data_sources::Connector>,
     pub signal_reader: Option<std::sync::Arc<dyn features::signals::SignalReader>>,

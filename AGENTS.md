@@ -180,8 +180,8 @@ is broken.
   allowed failure as passed, and skips a step when it skips one that the step needs.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
   the one deploy worker, so on a push each deploy would wait for it.
-- Both steps build with `--cores 1`. With two, compiling the server ran out of memory under the
-  deploy worker's 6 GiB limit.
+- Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
+  parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
 

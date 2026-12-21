@@ -323,6 +323,9 @@ fn whole_package(
                     Some(field) if field.type_name() == EMPTY => {},
                     Some(field) if well_known(field.type_name()).is_some() => {},
                     Some(field)
+                        if field.r#type() == prost_types::field_descriptor_proto::Type::Message
+                            && map_entry_types(message, field.type_name()).is_some() => {},
+                    Some(field)
                         if field.r#type() == prost_types::field_descriptor_proto::Type::Message =>
                     {
                         enter(&messages, &paths, field.type_name(), &mut path, &reached)?;
@@ -370,7 +373,10 @@ fn whole_package(
                     Value::Empty
                 },
                 prost_types::field_descriptor_proto::Type::Message => {
-                    if let Some(rust) = well_known(field.type_name()) {
+                    if let Some((key_rust, val_rust)) = map_entry_types(message, field.type_name())
+                    {
+                        Value::Map(key_rust, val_rust)
+                    } else if let Some(rust) = well_known(field.type_name()) {
                         Value::WellKnown(rust)
                     } else {
                         let Some(name) = paths.local(field.type_name()) else {
@@ -474,14 +480,55 @@ fn enter<'set>(
             format!("{name}: a request holds messages of {package} or well-known ones").into()
         );
     };
-    if !message.nested_type.is_empty() || !message.enum_type.is_empty() {
+    let has_non_map_nested = message
+        .nested_type
+        .iter()
+        .any(|nested| nested.options.as_ref().and_then(|opts| opts.map_entry) != Some(true));
+    if has_non_map_nested || !message.enum_type.is_empty() {
         return Err(format!("{name}: a request's message declares no message or enum in it").into());
     }
     path.push(Entered { name, message, field_index: 0 });
     Ok(())
 }
+
+fn scalar_rust(field_type: prost_types::field_descriptor_proto::Type) -> Option<&'static str> {
+    match field_type {
+        prost_types::field_descriptor_proto::Type::Double => Some("f64"),
+        prost_types::field_descriptor_proto::Type::Float => Some("f32"),
+        prost_types::field_descriptor_proto::Type::Int64
+        | prost_types::field_descriptor_proto::Type::Sint64
+        | prost_types::field_descriptor_proto::Type::Sfixed64 => Some("i64"),
+        prost_types::field_descriptor_proto::Type::Uint64
+        | prost_types::field_descriptor_proto::Type::Fixed64 => Some("u64"),
+        prost_types::field_descriptor_proto::Type::Int32
+        | prost_types::field_descriptor_proto::Type::Sint32
+        | prost_types::field_descriptor_proto::Type::Sfixed32 => Some("i32"),
+        prost_types::field_descriptor_proto::Type::Uint32
+        | prost_types::field_descriptor_proto::Type::Fixed32 => Some("u32"),
+        prost_types::field_descriptor_proto::Type::Bool => Some("bool"),
+        prost_types::field_descriptor_proto::Type::String => Some("String"),
+        prost_types::field_descriptor_proto::Type::Bytes => Some("Vec<u8>"),
+        _ => None,
+    }
+}
+
+fn map_entry_types(
+    message: &prost_types::DescriptorProto,
+    type_name: &str,
+) -> Option<(&'static str, &'static str)> {
+    let suffix = type_name.rsplit('.').next()?;
+    let entry = message.nested_type.iter().find(|nested| {
+        nested.name() == suffix
+            && nested.options.as_ref().and_then(|opts| opts.map_entry) == Some(true)
+    })?;
+    let key = entry.field.iter().find(|field| field.name() == "key")?;
+    let val = entry.field.iter().find(|field| field.name() == "value")?;
+    Some((scalar_rust(key.r#type())?, scalar_rust(val.r#type())?))
+}
+
 enum Value {
     Scalar(&'static str),
+    Map(&'static str, &'static str),
     Empty,
     WellKnown(&'static str),
     Message(String),
@@ -492,6 +539,7 @@ impl Value {
     fn rust(&self, paths: &Paths<'_>) -> String {
         match self {
             Self::Scalar(rust) | Self::WellKnown(rust) => (*rust).to_owned(),
+            Self::Map(key, val) => format!("std::collections::HashMap<{key}, {val}>"),
             Self::Empty => "()".to_owned(),
             Self::Message(name) => format!("{}::{name}", paths.whole),
             Self::Enum(name) => format!("{}::{name}", paths.proto),
@@ -535,7 +583,9 @@ fn whole_struct(
     writeln!(out, "pub(crate) struct {name} {{")?;
     for (field, value) in fields {
         let rust = value.rust(paths);
-        let rust = if field.proto3_optional() {
+        let rust = if matches!(value, Value::Map(..)) {
+            rust
+        } else if field.proto3_optional() {
             format!("Option<{rust}>")
         } else if repeated(field) {
             format!("Vec<{rust}>")
@@ -592,7 +642,7 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
         let rust_name = field.name().to_snake_case();
         let proto_name = field.name();
         let made = match value {
-            Value::Scalar(_) => rust_name,
+            Value::Scalar(_) | Value::Map(..) => rust_name,
             Value::Empty | Value::WellKnown(_) if field.proto3_optional() || repeated(field) => {
                 rust_name
             },
@@ -646,7 +696,9 @@ fn whole_impl(out: &mut String, paths: &Paths<'_>, described: &Described<'_>) ->
             let arm = field.name().to_upper_camel_case();
             let (bound, made) = match value {
                 Value::Empty => ("()".to_owned(), "()".to_owned()),
-                Value::Scalar(_) | Value::WellKnown(_) => ("value".to_owned(), "value".to_owned()),
+                Value::Scalar(_) | Value::Map(..) | Value::WellKnown(_) => {
+                    ("value".to_owned(), "value".to_owned())
+                },
                 Value::Message(_) => {
                     ("value".to_owned(), format!("{}?", within("value", field.name())))
                 },

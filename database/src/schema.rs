@@ -1255,6 +1255,8 @@ diesel::table! {
         aged_lease_priority -> Nullable<RunPriority>,
         replaced_by_run_id -> Nullable<Int8>,
         retry_at -> Nullable<Timestamptz>,
+        lost_on_workers -> Nullable<Array<Nullable<Text>>>,
+        lost_lease_terminal -> Nullable<Tautology>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,
@@ -1771,6 +1773,7 @@ diesel::table! {
         webhook_role -> Nullable<WebhookRole>,
         superseded_by_run_id -> Nullable<Int8>,
         pr_sender_is_bot -> Nullable<Bool>,
+        inputs_json -> Nullable<Jsonb>,
     }
 }
 
@@ -2001,6 +2004,7 @@ diesel::table! {
         blocked_ci_slots_by -> Nullable<JobName>,
         last_ci_lease_promoted -> Nullable<Tautology>,
         last_batch_lease_promoted -> Nullable<Tautology>,
+        fallback -> Nullable<Tautology>,
     }
 }
 

@@ -392,8 +392,8 @@ doesn't start from nothing.
 
 ### What a deploy builds
 
-The deploy worker has its own Nix store and no shared cache, and builds with `--cores 1`. So a
-deploy takes as long as what the push changed takes to build:
+The deploy worker has its own Nix store and no shared cache, and its `/etc/nix/nix.conf` controls
+build parallelism. So a deploy takes as long as what the push changed takes to build:
 
 | The push changes | The deploy builds |
 | --- | --- |
