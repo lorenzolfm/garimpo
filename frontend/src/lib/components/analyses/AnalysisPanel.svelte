@@ -24,6 +24,7 @@
     type ProposedProbeView,
   } from "$lib/analyses";
   import { formatProbeThreshold, formatWindowSeconds, severityTone } from "$lib/observability";
+  import { untrack } from "svelte";
 
   type PendingAnalysisAction = "toggle" | "observe" | "investigate";
 
@@ -34,18 +35,38 @@
     error: string | null;
     message: string | null;
     mapped: boolean;
+    loadProbeDisabled?: boolean;
     onLoadProbe?: (probe: ProposedProbeView) => void;
     onTrackInsight?: (insight: AnalystInsightView) => void;
   }
 
-  let { slug, analysis, problem, error, message, mapped, onLoadProbe, onTrackInsight }: Props =
-    $props();
+  let {
+    slug,
+    analysis,
+    problem,
+    error,
+    message,
+    mapped,
+    loadProbeDisabled = false,
+    onLoadProbe,
+    onTrackInsight,
+  }: Props = $props();
 
   const spent = $derived(analysis === null ? null : spentBudgetText(analysis.budgets));
   const canAsk = $derived(analysis !== null && analysis.enabled && mapped && spent === null);
   const projectInsightsHref = $derived(`/insights?project=${encodeURIComponent(slug)}`);
 
   let pendingAction = $state<PendingAnalysisAction | null>(null);
+  let activeActionToken = 0;
+  let trackedSlug = untrack(() => slug);
+
+  $effect(() => {
+    if (slug !== trackedSlug) {
+      trackedSlug = slug;
+      activeActionToken += 1;
+      pendingAction = null;
+    }
+  });
 
   function submitInPlace(action: PendingAnalysisAction): SubmitFunction {
     return ({ cancel }) => {
@@ -53,12 +74,17 @@
         cancel();
         return;
       }
+      const token = ++activeActionToken;
+      const submittedSlug = slug;
       pendingAction = action;
       return async ({ update }) => {
         try {
+          if (token !== activeActionToken || slug !== submittedSlug) {
+            return;
+          }
           await update({ navigate: false });
         } finally {
-          if (pendingAction === action) {
+          if (token === activeActionToken && pendingAction === action) {
             pendingAction = null;
           }
         }
@@ -229,6 +255,7 @@
                       type="button"
                       size="sm"
                       variant="secondary"
+                      disabled={loadProbeDisabled}
                       onclick={() => onLoadProbe(probe)}
                     >
                       Load into probe editor

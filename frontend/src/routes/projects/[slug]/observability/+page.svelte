@@ -20,7 +20,12 @@
     TextareaInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import type { AnalystInsightView, ProposedProbeView } from "$lib/analyses";
+  import {
+    buildAnalysisInsightDraft,
+    type AnalysisInsightDraft,
+    type AnalystInsightView,
+    type ProposedProbeView,
+  } from "$lib/analyses";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_WINDOW_SECONDS_DEFAULT,
@@ -77,12 +82,21 @@
 
   let localCheckSelection = $state<string | null>(null);
   let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
-  let analysisInsightDraft = $state<{ title: string; action: string } | null>(null);
+  let analysisInsightDraft = $state<AnalysisInsightDraft | null>(null);
+  let confirmDeleteProbeId = $state<string | null>(null);
+
+  type PendingPageMutation =
+    "suggestScope" | "saveScope" | "saveProbe" | "toggleProbe" | "deleteProbe";
+  let pendingMutation = $state<PendingPageMutation | null>(null);
+  let activeMutationToken = 0;
 
   afterNavigate(() => {
     localCheckSelection = null;
     retryFailure = null;
     analysisInsightDraft = null;
+    confirmDeleteProbeId = null;
+    activeMutationToken += 1;
+    pendingMutation = null;
   });
 
   const serverSelectedCheck = $derived(perfState.selectedCheck);
@@ -143,22 +157,26 @@
     }
   }
 
-  type PendingFormAction = "suggestScope" | "saveScope" | "saveProbe";
-  let pendingForm = $state<PendingFormAction | null>(null);
+  type InPlaceFormMutation = "suggestScope" | "saveScope" | "saveProbe";
 
-  function submitInPlace(action: PendingFormAction): SubmitFunction {
+  function submitInPlace(action: InPlaceFormMutation): SubmitFunction {
     return ({ cancel }) => {
-      if (pendingForm !== null) {
+      if (pendingMutation !== null) {
         cancel();
         return;
       }
-      pendingForm = action;
+      const token = ++activeMutationToken;
+      const submittedSlug = slug;
+      pendingMutation = action;
       return async ({ update }) => {
         try {
+          if (token !== activeMutationToken || slug !== submittedSlug) {
+            return;
+          }
           await update({ navigate: false });
         } finally {
-          if (pendingForm === action) {
-            pendingForm = null;
+          if (token === activeMutationToken && pendingMutation === action) {
+            pendingMutation = null;
           }
         }
       };
@@ -335,9 +353,6 @@
     }
   }
 
-  let confirmDeleteProbeId = $state<string | null>(null);
-  let pendingAction = $state<"toggle" | "delete" | null>(null);
-
   const probeColumns: DataTableColumns = $derived(
     canManage
       ? [
@@ -362,7 +377,7 @@
   async function openDeleteProbe(probePublicId: string) {
     confirmDeleteProbeId = probePublicId;
     await tick();
-    if (typeof document === "undefined") {
+    if (confirmDeleteProbeId !== probePublicId || typeof document === "undefined") {
       return;
     }
     document.getElementById(`keep-probe-${probePublicId}`)?.focus();
@@ -374,7 +389,7 @@
     }
     confirmDeleteProbeId = null;
     await tick();
-    if (typeof document === "undefined") {
+    if (confirmDeleteProbeId !== null || typeof document === "undefined") {
       return;
     }
     document.getElementById(`delete-probe-trigger-${probePublicId}`)?.focus();
@@ -391,7 +406,7 @@
   function handleWindowKeydown(event: KeyboardEvent) {
     if (
       confirmDeleteProbeId === null ||
-      pendingAction !== null ||
+      pendingMutation !== null ||
       event.key !== "Escape" ||
       event.isComposing ||
       event.defaultPrevented
@@ -426,6 +441,9 @@
   }
 
   async function startEditProbe(probe: ProjectProbeView) {
+    if (pendingMutation !== null) {
+      return;
+    }
     confirmDeleteProbeId = null;
     editingProbeId = probe.publicId;
     probeName = probe.name;
@@ -441,15 +459,18 @@
   }
 
   async function loadProposedProbe(probe: ProposedProbeView) {
+    if (pendingMutation !== null) {
+      return;
+    }
+    const threshold = probe.kind === "logs" ? null : probe.threshold;
     confirmDeleteProbeId = null;
     editingProbeId = "";
     chosenFeedId = "";
     probeName = probe.name;
     probeKind = probe.kind;
     probeQuery = probe.query;
-    probeComparator = probe.kind === "logs" || !probe.threshold ? "" : probe.threshold.comparator;
-    probeThresholdValue =
-      probe.kind === "logs" || !probe.threshold ? "" : String(probe.threshold.value);
+    probeComparator = threshold ? threshold.comparator : "";
+    probeThresholdValue = threshold ? String(threshold.value) : "";
     probeWindowSeconds = String(probe.windowSeconds);
     probeSeverity = probe.severity;
     probeEnabled = true;
@@ -457,10 +478,7 @@
   }
 
   function trackAnalysisInsight(insight: AnalystInsightView) {
-    analysisInsightDraft = {
-      title: insight.title,
-      action: insight.action,
-    };
+    analysisInsightDraft = buildAnalysisInsightDraft(insight);
   }
 
   function resetProbeForm() {
@@ -640,8 +658,8 @@
               <option value="">None</option>
             </SelectField>
           </FormField>
-          <Button type="submit" variant="secondary" size="sm" disabled={pendingForm !== null}>
-            {pendingForm === "suggestScope" ? "Suggesting..." : "Suggest scope"}
+          <Button type="submit" variant="secondary" size="sm" disabled={pendingMutation !== null}>
+            {pendingMutation === "suggestScope" ? "Suggesting..." : "Suggest scope"}
           </Button>
         </form>
       {/if}
@@ -719,8 +737,8 @@
           />
 
           {#if canManage}
-            <Button type="submit" variant="primary" size="sm" disabled={pendingForm !== null}>
-              {pendingForm === "saveScope" ? "Saving..." : "Save scope"}
+            <Button type="submit" variant="primary" size="sm" disabled={pendingMutation !== null}>
+              {pendingMutation === "saveScope" ? "Saving..." : "Save scope"}
             </Button>
           {/if}
         </div>
@@ -749,6 +767,7 @@
         error={analysisError ?? null}
         message={analysisMessage ?? null}
         mapped={data.observability?.enabled ?? false}
+        loadProbeDisabled={pendingMutation !== null}
         onLoadProbe={(probe) => void loadProposedProbe(probe)}
         onTrackInsight={trackAnalysisInsight}
       />
@@ -842,7 +861,7 @@
                       variant="secondary"
                       size="sm"
                       aria-label={`Edit probe ${probe.name}`}
-                      disabled={pendingAction !== null}
+                      disabled={pendingMutation !== null}
                       onclick={() => void startEditProbe(probe)}
                     >
                       Edit
@@ -851,18 +870,37 @@
                       method="POST"
                       action="?/toggleProbe"
                       class="inline"
-                      use:enhance={() => {
-                        pendingAction = "toggle";
+                      use:enhance={({ cancel }) => {
+                        if (pendingMutation !== null) {
+                          cancel();
+                          return;
+                        }
+                        const token = ++activeMutationToken;
+                        const submittedSlug = slug;
+                        pendingMutation = "toggleProbe";
                         const toggledId = probe.publicId;
                         const nextEnabled = !probe.enabled;
                         return async ({ result, update }) => {
                           try {
+                            if (token !== activeMutationToken || slug !== submittedSlug) {
+                              return;
+                            }
                             await update({ reset: false, navigate: false });
-                            if (result.type === "success" && editingProbeId === toggledId) {
+                            if (
+                              token === activeMutationToken &&
+                              slug === submittedSlug &&
+                              result.type === "success" &&
+                              editingProbeId === toggledId
+                            ) {
                               probeEnabled = nextEnabled;
                             }
                           } finally {
-                            pendingAction = null;
+                            if (
+                              token === activeMutationToken &&
+                              pendingMutation === "toggleProbe"
+                            ) {
+                              pendingMutation = null;
+                            }
                           }
                         };
                       }}
@@ -876,7 +914,7 @@
                         aria-label={probe.enabled
                           ? `Pause probe ${probe.name}`
                           : `Enable probe ${probe.name}`}
-                        disabled={pendingAction !== null}
+                        disabled={pendingMutation !== null}
                       >
                         {probe.enabled ? "Pause" : "Enable"}
                       </Button>
@@ -891,7 +929,7 @@
                       aria-label={isConfirmingDelete
                         ? `Cancel deleting probe ${probe.name}`
                         : `Delete probe ${probe.name}`}
-                      disabled={pendingAction !== null}
+                      disabled={pendingMutation !== null}
                       onclick={() => toggleDeleteProbe(probe.publicId)}
                     >
                       {isConfirmingDelete ? "Cancel" : "Delete"}
@@ -907,20 +945,38 @@
                     method="POST"
                     action="?/deleteProbe"
                     class="flex flex-wrap items-center justify-between gap-3"
-                    use:enhance={() => {
-                      pendingAction = "delete";
+                    use:enhance={({ cancel }) => {
+                      if (pendingMutation !== null) {
+                        cancel();
+                        return;
+                      }
+                      const token = ++activeMutationToken;
+                      const submittedSlug = slug;
+                      pendingMutation = "deleteProbe";
                       const deletingId = probe.publicId;
                       return async ({ result, update }) => {
                         try {
+                          if (token !== activeMutationToken || slug !== submittedSlug) {
+                            return;
+                          }
                           await update({ reset: false, navigate: false });
-                          if (result.type === "success" && editingProbeId === deletingId) {
+                          if (
+                            token === activeMutationToken &&
+                            slug === submittedSlug &&
+                            result.type === "success" &&
+                            editingProbeId === deletingId
+                          ) {
                             resetProbeForm();
                           }
                         } finally {
-                          if (confirmDeleteProbeId === deletingId) {
-                            confirmDeleteProbeId = null;
+                          if (token === activeMutationToken) {
+                            if (confirmDeleteProbeId === deletingId) {
+                              confirmDeleteProbeId = null;
+                            }
+                            if (pendingMutation === "deleteProbe") {
+                              pendingMutation = null;
+                            }
                           }
-                          pendingAction = null;
                         }
                       };
                     }}
@@ -937,7 +993,7 @@
                         type="button"
                         variant="secondary"
                         size="sm"
-                        disabled={pendingAction !== null}
+                        disabled={pendingMutation !== null}
                         onclick={() => void closeDeleteProbe(probe.publicId)}
                       >
                         Keep probe
@@ -946,9 +1002,9 @@
                         type="submit"
                         variant="danger"
                         size="sm"
-                        disabled={pendingAction !== null}
+                        disabled={pendingMutation !== null}
                       >
-                        {pendingAction === "delete" ? "Deleting..." : "Confirm delete"}
+                        {pendingMutation === "deleteProbe" ? "Deleting..." : "Confirm delete"}
                       </Button>
                     </div>
                   </form>
@@ -978,7 +1034,13 @@
           </p>
         </div>
         {#if editingProbeId}
-          <Button type="button" variant="secondary" size="sm" onclick={resetProbeForm}>
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            disabled={pendingMutation !== null}
+            onclick={resetProbeForm}
+          >
             Cancel editing
           </Button>
         {/if}
@@ -1150,8 +1212,8 @@
           />
 
           {#if canManage}
-            <Button type="submit" variant="primary" size="sm" disabled={pendingForm !== null}>
-              {#if pendingForm === "saveProbe"}
+            <Button type="submit" variant="primary" size="sm" disabled={pendingMutation !== null}>
+              {#if pendingMutation === "saveProbe"}
                 {editingProbeId ? "Updating..." : "Saving..."}
               {:else}
                 {editingProbeId ? "Update probe" : "Save probe"}
@@ -1168,8 +1230,8 @@
       projectSlug={slug}
       checkNames={insightCheckNames}
       machineNames={insightMachineNames}
-      initialMetric="failure_rate"
-      initialScope="project"
+      initialMetric={analysisInsightDraft.metric}
+      initialScope={analysisInsightDraft.scope}
       initialTitle={analysisInsightDraft.title}
       initialAction={analysisInsightDraft.action}
       formAction="?/createInsight"
