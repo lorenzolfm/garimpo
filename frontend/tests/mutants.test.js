@@ -599,7 +599,8 @@ describe("MutationReport and project mutants page SSR", () => {
       props: {
         data: {
           project,
-          fuzzing: { unacknowledgedCrashes: [] },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
           reports: [],
           schedules: [

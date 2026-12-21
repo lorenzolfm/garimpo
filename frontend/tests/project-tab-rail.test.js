@@ -50,18 +50,8 @@ function makeProjectData(unackedCount = 0) {
   };
   return {
     project,
-    fuzzing: {
-      project,
-      targets: [
-        { name: "parse_config" },
-        { name: "parse_manifest" },
-        { name: "decode_frame" },
-        { name: "route_event" },
-      ],
-      unacknowledgedCrashes: Array.from({ length: unackedCount }, (_, index) => ({
-        artifactId: `crash-${index + 1}`,
-      })),
-    },
+    fuzzTargetCount: 4,
+    unacknowledgedCrashCount: unackedCount,
   };
 }
 

@@ -1469,7 +1469,7 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 fuzz_target_count,
                 unacknowledged_crash_group_count,
             } => Ok(tonic::Response::new(crate::proto::GetProjectFuzzSummaryResponse {
-                project: Some(proto_project(&project)),
+                project: Some(proto_project(&project, &self.state.indexes)),
                 fuzz_target_count,
                 unacknowledged_crash_group_count,
             })),
