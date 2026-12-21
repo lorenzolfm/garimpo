@@ -441,6 +441,7 @@ const DIAGNOSTIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(
 enum MatchGap {
     SnapshotUnavailable,
     StaleSnapshot,
+    StaleHandlers,
     NoHandler,
     NoBuildLog,
     NoBuildingLine,
@@ -588,7 +589,7 @@ impl NixBuildObserverSession {
         build_elapsed: std::time::Duration,
     ) -> Result<&ObservedHandler, MatchGap> {
         let progress = self.last_progress.ok_or(MatchGap::SnapshotUnavailable)?;
-        if progress.elapsed() > SNAPSHOT_STALE_AFTER {
+        if progress.elapsed() >= SNAPSHOT_STALE_AFTER {
             return Err(MatchGap::StaleSnapshot);
         }
         let elapsed_ms = u64::try_from(build_elapsed.as_millis()).unwrap_or(u64::MAX);
@@ -605,7 +606,7 @@ impl NixBuildObserverSession {
         });
         match match_handler_from_iter(candidates, primary_drv, observed_drvs) {
             Err(MatchGap::NoHandler) if !self.seen_handlers.is_empty() => {
-                Err(MatchGap::StaleSnapshot)
+                Err(MatchGap::StaleHandlers)
             },
             result => result,
         }
@@ -1494,6 +1495,7 @@ fn serialize_snapshot_bytes(snapshot: &ObserverSnapshot) -> std::sync::Arc<Vec<u
     }
 }
 
+#[derive(Clone)]
 struct PublishedSnapshot {
     bytes: std::sync::Arc<Vec<u8>>,
     sampled_ms: u64,
@@ -1513,13 +1515,9 @@ impl PublishedSnapshot {
         Self { bytes: serialize_snapshot_bytes(snapshot), sampled_ms: snapshot.now_ms, gap }
     }
 
-    fn gap(&self, elapsed: std::time::Duration) -> Option<MatchGap> {
-        if elapsed.saturating_sub(std::time::Duration::from_millis(self.sampled_ms))
-            > SNAPSHOT_STALE_AFTER
-        {
-            return Some(MatchGap::StaleSnapshot);
-        }
-        self.gap
+    fn fresh(&self, elapsed: std::time::Duration) -> Option<&Self> {
+        let age = elapsed.saturating_sub(std::time::Duration::from_millis(self.sampled_ms));
+        (age < SNAPSHOT_STALE_AFTER).then_some(self)
     }
 }
 
@@ -1599,23 +1597,29 @@ pub async fn serve_observer(
                             drop(stream);
                             continue;
                         };
-                        let (payload, gap) = {
-                            let guard = shared_payload
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            (std::sync::Arc::clone(&guard.bytes), guard.gap(started.elapsed()))
+                        let snapshot = shared_payload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .fresh(started.elapsed())
+                            .cloned();
+                        let gap = match &snapshot {
+                            Some(snapshot) => snapshot.gap,
+                            None => Some(MatchGap::StaleSnapshot),
                         };
                         if let Some(reason) = gap
                             && gap_log.due(reason, std::time::Instant::now())
                         {
                             tracing::info!(?reason, "nix-daemon observer snapshot gap");
                         }
+                        let Some(snapshot) = snapshot else {
+                            continue;
+                        };
                         tokio::spawn(async move {
                             let _permit = permit;
                             let write_res = tokio::time::timeout(
                                 CLIENT_WRITE_TIMEOUT,
                                 async {
-                                    stream.write_all(&payload).await?;
+                                    stream.write_all(&snapshot.bytes).await?;
                                     stream.shutdown().await
                                 },
                             )
@@ -2095,6 +2099,19 @@ mod tests {
     }
 
     #[test]
+    fn published_snapshot_expires_from_sample_time() {
+        let mut snapshot = super::ObserverState::new(None, None, None).snapshot();
+        snapshot.now_ms = 30_000;
+        let published = super::PublishedSnapshot::new(&snapshot);
+        let expires =
+            std::time::Duration::from_millis(snapshot.now_ms) + super::SNAPSHOT_STALE_AFTER;
+        let before = expires.checked_sub(std::time::Duration::from_millis(1)).unwrap();
+        let fresh = published.fresh(before).unwrap();
+        assert_eq!(super::parse_and_validate_snapshot(&fresh.bytes), Some(snapshot));
+        assert!(published.fresh(expires).is_none());
+    }
+
+    #[test]
     fn observer_and_worker_diagnose_gaps_and_limit_each_reason() {
         let mut log = super::GapLog::default();
         let now = std::time::Instant::now();
@@ -2115,7 +2132,7 @@ mod tests {
         session.record_poll(snapshot.clone());
         assert_eq!(session.match_build(&drv, &observed, elapsed), Err(super::MatchGap::NoHandler));
         assert_eq!(
-            super::PublishedSnapshot::new(&snapshot).gap(elapsed),
+            super::PublishedSnapshot::new(&snapshot).fresh(elapsed).unwrap().gap,
             Some(super::MatchGap::NoHandler)
         );
 
@@ -2125,9 +2142,9 @@ mod tests {
         session.record_poll(snapshot.clone());
         assert_eq!(session.match_build(&drv, &observed, elapsed), Err(super::MatchGap::NoBuildLog));
         let payload = super::PublishedSnapshot::new(&snapshot);
-        assert_eq!(payload.gap(elapsed), Some(super::MatchGap::NoBuildLog));
+        assert_eq!(payload.fresh(elapsed).unwrap().gap, Some(super::MatchGap::NoBuildLog));
         let stale = super::SNAPSHOT_STALE_AFTER + elapsed;
-        assert_eq!(payload.gap(stale), Some(super::MatchGap::StaleSnapshot));
+        assert!(payload.fresh(stale).is_none());
 
         snapshot.handlers[0].derivations.push(drv.clone());
         session.record_poll(snapshot.clone());
@@ -2205,6 +2222,10 @@ mod tests {
                 cpu_time_usec: 500_000,
             }],
         });
+        assert_eq!(
+            no_baseline.match_build(&drv, &observed, std::time::Duration::from_secs(1)),
+            Err(super::MatchGap::StaleHandlers)
+        );
         assert_eq!(
             no_baseline.match_totals(&drv, &observed, std::time::Duration::from_secs(1)),
             (None, None)

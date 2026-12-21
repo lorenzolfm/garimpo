@@ -246,7 +246,10 @@ strategy:
      handler and handlers without a build log. Only the worker knows which build it
      tried to match. It logs the reason when measurement fails. Both limit each reason
      to once per minute. After 10 seconds without snapshot progress (twice the maximum
-     sample interval), the worker discards the stale measurement.
+     sample interval), the observer closes the socket without sending stale build or
+     headroom data. The worker also discards measurements after 10 seconds without
+     progress. It reports expired handlers separately when a fresh snapshot contains
+     only handlers that finished before the build window.
    - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
      lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
      within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
