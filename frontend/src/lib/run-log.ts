@@ -318,6 +318,22 @@ export function logTimeLabel(receivedAt: string, startedAt: string | null, zone:
   return elapsed < 0 ? clock : `${clock} +${(elapsed / 1000).toFixed(3)}s`;
 }
 
+export function compactLogTimeLabel(
+  receivedAt: string,
+  startedAt: string | null,
+  zone: string,
+): string {
+  const clock = formatTimestamp(receivedAt, zone, "clock");
+  if (startedAt === null) {
+    return clock;
+  }
+  const elapsed = Date.parse(receivedAt) - Date.parse(startedAt);
+  if (!Number.isFinite(elapsed) || elapsed < 0) {
+    return clock;
+  }
+  return `${clock} +${(elapsed / 1000).toFixed(1)}s`;
+}
+
 export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {
   for (const line of lines) {
     if (line.isError) {

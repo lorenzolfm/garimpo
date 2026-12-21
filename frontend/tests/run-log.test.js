@@ -140,6 +140,9 @@ describe("log times", () => {
       "21:00:01.600 GMT-3 +2.500s",
     );
     assert.equal(runLog.logTimeLabel(next, null, "America/Sao_Paulo"), "21:00:01.600 GMT-3");
+    assert.equal(runLog.compactLogTimeLabel(next, first, "America/Sao_Paulo"), "21:00:01 +2.5s");
+    assert.equal(runLog.compactLogTimeLabel(next, null, "America/Sao_Paulo"), "21:00:01");
+    assert.equal(runLog.compactLogTimeLabel(first, next, "UTC"), "23:59:59");
     assert.ok(runLog.joinJobLogText(log).endsWith("ab\nc\n"));
   });
 });

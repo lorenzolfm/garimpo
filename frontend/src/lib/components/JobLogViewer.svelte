@@ -1,6 +1,6 @@
 <script lang="ts">
   import { viewerZone } from "$lib/viewer-zone";
-  import { utcTitle } from "$lib/format";
+  import { formatTimeZoneSuffix, utcFullTitle } from "$lib/format";
   import { tick, untrack } from "svelte";
   import { ansiStyleClass, ansiStyleToCss, DEFAULT_ANSI_STYLE, type StyledRun } from "$lib/ansi";
   import { Button, TextInput } from "$lib/components/ui";
@@ -21,6 +21,7 @@
     type StreamConnection,
   } from "$lib/run-detail-controls";
   import {
+    compactLogTimeLabel,
     formatLineFragment,
     hasJobLogOutput,
     joinJobLogText,
@@ -96,14 +97,21 @@
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
   let focusedNav = $state<{ jobId: string; key: string } | null>(null);
 
-  const hasTimes = $derived(log?.segments.some((segment) => segment.receivedAt) ?? false);
-  const showTimeColumn = $derived(showTimes && hasTimes);
+  const firstTimedAt = $derived(
+    log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
+  );
+  const hasTimes = $derived(firstTimedAt !== null);
+  const showTimesColumn = $derived(showTimes && hasTimes);
+  const timeZoneSuffix = $derived(
+    formatTimeZoneSuffix(firstTimedAt ?? job.startedAt ?? new Date().toISOString(), $viewerZone),
+  );
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
     const index = pages;
     void log?.bytes;
     return untrack(() => index.update());
   });
+  const lineColWidth = $derived(`${Math.max(3.5, String(summary.lineCount).length + 0.5)}ch`);
   const pageIndex = $derived(Math.min(pinnedPage ?? summary.lastPage, summary.lastPage));
   const lines = $derived.by(() => {
     void summary;
@@ -113,6 +121,33 @@
     void summary;
     return pages.hasGroups();
   });
+  const groupExpansionState = $derived.by(() => {
+    void summary;
+    void overrideJobId;
+    void groupOverrides;
+    void selectedLines;
+    let allExpanded = true;
+    let allCollapsed = true;
+    let count = 0;
+    for (const id of pages.groupIds()) {
+      const group = pages.group(id);
+      if (group === undefined) {
+        continue;
+      }
+      count += 1;
+      if (isGroupExpanded(group)) {
+        allCollapsed = false;
+      } else {
+        allExpanded = false;
+      }
+    }
+    return {
+      allExpanded: count > 0 && allExpanded,
+      allCollapsed: count > 0 && allCollapsed,
+    };
+  });
+  const allGroupsExpanded = $derived(groupExpansionState.allExpanded);
+  const allGroupsCollapsed = $derived(groupExpansionState.allCollapsed);
   const pageNodes = $derived.by<PageNode[]>(() => {
     void summary;
     const roots: PageNode[] = [];
@@ -609,8 +644,19 @@
     }
   }
 
+  function toggleShowTimes() {
+    showTimes = !showTimes;
+  }
+
+  function rowGridClass(): string {
+    return showTimesColumn
+      ? "grid grid-cols-[var(--log-line-col)_minmax(0,1fr)] " +
+          "sm:grid-cols-[17ch_var(--log-line-col)_minmax(0,1fr)]"
+      : "grid grid-cols-[var(--log-line-col)_minmax(0,1fr)]";
+  }
+
   function lineRowClass(line: LogLine, isActive: boolean): string {
-    const base = "grid grid-cols-[auto_1fr] items-baseline gap-x-3 border-l-2 pr-4 pl-3.5 py-px";
+    const base = `${rowGridClass()} items-baseline gap-x-3 border-l-2 pr-4 pl-3.5 py-px`;
     if (isActive) {
       return `${base} border-accent bg-status-warning-bg`;
     }
@@ -622,16 +668,36 @@
 
   function lineLabel(line: LogLine): string {
     const label = `Line ${line.number} of ${job.name}`;
-    return showTimeColumn && line.receivedAt
+    return showTimesColumn && line.receivedAt
       ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}`
       : label;
   }
 
-  function gutterClass(isActive: boolean): string {
+  function gutterPlacementClass(hasTime: boolean): string {
+    if (!showTimesColumn) {
+      return "";
+    }
+    return hasTime
+      ? "col-start-1 row-start-2 sm:col-start-2 sm:row-start-1"
+      : "col-start-1 row-start-1 sm:col-start-2 sm:row-start-1";
+  }
+
+  function contentPlacementClass(hasTime: boolean): string {
+    if (!showTimesColumn) {
+      return "min-w-0";
+    }
+    return hasTime
+      ? "col-start-2 row-start-2 min-w-0 sm:col-start-3 sm:row-start-1"
+      : "col-start-2 row-start-1 min-w-0 sm:col-start-3 sm:row-start-1";
+  }
+
+  function gutterClass(isActive: boolean, hasTime: boolean): string {
     const base =
-      "min-w-[3.5ch] select-none rounded-xs text-right tabular-nums transition-colors " +
+      "w-full select-none rounded-xs text-right tabular-nums transition-colors " +
       "hover:text-fg-primary";
-    return isActive ? `${base} font-semibold text-accent` : `${base} text-fg-muted`;
+    const placement = gutterPlacementClass(hasTime);
+    const tone = isActive ? "font-semibold text-accent" : "text-fg-muted";
+    return placement ? `${placement} ${base} ${tone}` : `${base} ${tone}`;
   }
 
   function matchClass(active: boolean): string {
@@ -641,8 +707,7 @@
   }
 
   function groupHeaderRowClass(group: LogGroup, isActive: boolean): string {
-    const base =
-      "grid grid-cols-[auto_1fr] items-center gap-x-3 border-y border-l-2 pr-4 pl-3.5 py-1";
+    const base = `${rowGridClass()} items-center gap-x-3 border-y border-l-2 pr-4 pl-3.5 py-0.5`;
     if (isActive) {
       return `${base} border-l-accent border-y-border-subtle bg-status-warning-bg`;
     }
@@ -729,11 +794,11 @@
         type="button"
         variant="secondary"
         size="sm"
-        class="min-h-9"
+        class={["min-h-9", showTimes && "border-accent/60 bg-surface-elevated text-accent"]}
         aria-pressed={showTimes}
-        onclick={() => (showTimes = !showTimes)}
+        onclick={toggleShowTimes}
       >
-        {showTimes ? "Hide times" : "Show times"}
+        {showTimes ? `Hide times (${timeZoneSuffix})` : "Show times"}
       </Button>
     {/if}
     {#if hasGroups}
@@ -742,6 +807,7 @@
         variant="secondary"
         size="sm"
         class="min-h-9"
+        disabled={allGroupsExpanded}
         onclick={() => setAllGroupsExpanded(true)}
         aria-label={`Expand all log groups in ${job.name}`}
       >
@@ -752,6 +818,7 @@
         variant="secondary"
         size="sm"
         class="min-h-9"
+        disabled={allGroupsCollapsed}
         onclick={() => setAllGroupsExpanded(false)}
         aria-label={`Collapse all log groups in ${job.name}`}
       >
@@ -784,20 +851,23 @@
   </div>
 </div>
 
-{#snippet lineTime(receivedAt: string | undefined)}
-  {#if showTimeColumn}
-    {#if receivedAt}
-      <time
+{#snippet lineTimeCell(
+  receivedAt: string | undefined,
+  isGroupHeader: boolean,
+)}{#if showTimesColumn}{#if receivedAt}{@const fullUtc = utcFullTitle(receivedAt)}<time
         datetime={receivedAt}
-        title={utcTitle(receivedAt)}
-        class="mr-3 inline-block min-w-[32ch] text-left text-fg-muted whitespace-nowrap"
-        >{logTimeLabel(receivedAt, job.startedAt, $viewerZone)}</time
-      >
-    {:else}
-      <span aria-hidden="true" class="mr-3 inline-block min-w-[32ch]"></span>
-    {/if}
-  {/if}
-{/snippet}
+        title={fullUtc}
+        aria-label={fullUtc}
+        class={isGroupHeader
+          ? "col-start-2 row-start-1 pt-1 text-[11px] leading-tight text-fg-muted " +
+            "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
+            "sm:pt-0 sm:text-left sm:text-xs sm:leading-relaxed"
+          : "col-start-2 row-start-1 mb-0.5 text-[11px] leading-tight text-fg-muted " +
+            "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
+            "sm:mb-0 sm:text-left sm:text-xs sm:leading-relaxed"}
+        >{compactLogTimeLabel(receivedAt, job.startedAt, $viewerZone)}</time
+      >{:else}<span aria-hidden="true" class="hidden sm:col-start-1 sm:row-start-1 sm:block"
+      ></span>{/if}{/if}{/snippet}
 
 {#snippet lineRuns(runs: readonly StyledRun[], matches: readonly LineMatch[] | undefined)}
   {#if matches === undefined || matches.length === 0}
@@ -838,7 +908,7 @@
         data-error-line={line.isError ? "true" : undefined}
         data-active-line={isActive ? "true" : undefined}
         class={lineRowClass(line, isActive)}
-        ><a
+        >{@render lineTimeCell(line.receivedAt, false)}<a
           href={formatLineFragment(job.id, line.number)}
           onclick={(event) => onLineAnchorClick(event, line.number)}
           aria-label={lineLabel(line)}
@@ -847,12 +917,13 @@
           data-log-nav="true"
           onfocus={() => setFocusedNavKey(key)}
           onkeydown={onLineKeydown}
-          class={gutterClass(isActive)}>{@render lineTime(line.receivedAt)}{line.number}</a
+          class={gutterClass(isActive, Boolean(line.receivedAt))}>{line.number}</a
         ><span
           style={groupDepthStyle(node.depth > 1 ? node.depth - 1 : 0)}
           class={node.depth > 0
-            ? `${streamClass(line.stream)} border-l border-border-default pl-3`
-            : streamClass(line.stream)}
+            ? `${contentPlacementClass(Boolean(line.receivedAt))} ${streamClass(line.stream)} ` +
+              "border-l border-border-default pl-3"
+            : `${contentPlacementClass(Boolean(line.receivedAt))} ${streamClass(line.stream)}`}
           >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
             >{" "}{/if}{#if runs.length === 0}&nbsp;{:else}{@render lineRuns(
               runs,
@@ -860,7 +931,9 @@
             )}{/if}</span
         ></span
       >{:else}{@const group = node.group}{@const key = nodeKey(node)}{@const expanded =
-        isGroupExpanded(group)}{@const contentId = groupContentId(group)}{@const isActive =
+        isGroupExpanded(group)}{@const contentId = groupContentId(group)}{@const headerLine =
+        node.headerIndex === null ? undefined : lines[node.headerIndex]}{@const hasHeaderTime =
+        headerLine?.receivedAt !== undefined}{@const isActive =
         node.headerIndex !== null &&
         isLineSelected(selectedLines, job.id, group.startLine)}{@const titleMatches =
         node.headerIndex === null
@@ -871,20 +944,21 @@
         data-active-line={isActive ? "true" : undefined}
         data-group-row={group.id}
         class={groupHeaderRowClass(group, isActive)}
-        >{#if node.headerIndex !== null}<a
+        >{@render lineTimeCell(headerLine?.receivedAt, true)}{#if headerLine !== undefined}<a
             href={formatLineFragment(job.id, group.startLine)}
             onclick={(event) => onLineAnchorClick(event, group.startLine)}
-            aria-label={lineLabel(lines[node.headerIndex])}
+            aria-label={lineLabel(headerLine)}
             aria-current={isActive ? "location" : undefined}
             tabindex={-1}
             onfocus={() => setFocusedNavKey(key)}
             onkeydown={onLineKeydown}
-            class={gutterClass(isActive)}
-            >{@render lineTime(lines[node.headerIndex].receivedAt)}{group.startLine}</a
+            class={gutterClass(isActive, hasHeaderTime)}>{group.startLine}</a
           >{:else}<span
             aria-hidden="true"
-            class="min-w-[3.5ch] select-none text-right text-fg-muted tabular-nums"
-            >{@render lineTime(undefined)}…</span
+            class={[
+              gutterPlacementClass(false),
+              "w-full select-none text-right text-fg-muted tabular-nums",
+            ]}>…</span
           >{/if}<Button
           variant="plain"
           type="button"
@@ -902,8 +976,11 @@
           onclick={() => toggleGroup(group)}
           onfocus={() => setFocusedNavKey(key)}
           onkeydown={onLineKeydown}
-          class="flex w-full min-w-0 cursor-pointer items-center justify-between gap-3 rounded-xs
-                 text-left select-none focus-visible:-outline-offset-2"
+          class={[
+            contentPlacementClass(hasHeaderTime),
+            "flex min-h-9 w-full cursor-pointer items-center justify-between gap-3 rounded-xs",
+            "text-left select-none focus-visible:-outline-offset-2",
+          ]}
           ><span class="flex min-w-0 items-center gap-1.5"
             ><svg
               aria-hidden="true"
@@ -957,6 +1034,7 @@
   <pre
     bind:this={pane}
     onscroll={(event) => syncFollowing(event.currentTarget)}
+    style={`--log-line-col:${lineColWidth}`}
     class={LOG_CLASS}
     role="region"
     aria-label={`log of ${job.name}`}
