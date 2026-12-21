@@ -877,6 +877,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
 
     assert.match(body, /garimpo\.toml sync failed for 1 project/);
+    assert.match(body, /CI schedules, fuzzing, mutation, and observability settings may be stale/);
     assert.match(body, /Inspect garimpo/);
     assert.match(body, />Config sync failed</);
     assert.doesNotMatch(body, />Ready</);
@@ -892,6 +893,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           runsProblem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           recentRuns: [
             {
               id: "42",
@@ -910,5 +913,63 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, />Succeeded</);
     assert.match(body, /Pull request · lorenzolfm/);
     assert.doesNotMatch(body, /pull_request/);
+    assert.match(body, /Scheduled CI/);
+    assert.match(body, /No declarative CI schedules synced from/);
+  });
+
+  it("renders synced CI schedules and readiness badges on the project overview page", () => {
+    const { body } = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "elo" },
+          fuzzing: { targets: [], unacknowledgedCrashes: [] },
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: null,
+          ciSchedules: [
+            {
+              publicId: "01950000-0000-7000-8000-000000000901",
+              projectPublicId: "01950000-0000-7000-8000-000000000001",
+              projectSlug: "elo",
+              name: "nightly-check",
+              cronExpression: "0 3 * * *",
+              refName: "refs/heads/main",
+              branch: "main",
+              timeZone: "UTC",
+              nextRunAt: "2026-12-21T03:00:00.000Z",
+              lastFiredAt: null,
+              readiness: "project_disabled",
+              createdAt: "2026-12-10T00:00:00.000Z",
+              updatedAt: "2026-12-10T00:00:00.000Z",
+            },
+            {
+              publicId: "01950000-0000-7000-8000-000000000902",
+              projectPublicId: "01950000-0000-7000-8000-000000000001",
+              projectSlug: "elo",
+              name: "staging-smoke",
+              cronExpression: "30 4 * * 1-5",
+              refName: "refs/heads/staging",
+              branch: "staging",
+              timeZone: "UTC",
+              nextRunAt: "2026-12-21T04:30:00.000Z",
+              lastFiredAt: "2026-12-18T04:30:00.000Z",
+              readiness: "missing_branch_head",
+              createdAt: "2026-12-10T00:00:00.000Z",
+              updatedAt: "2026-12-18T04:30:00.000Z",
+            },
+          ],
+        },
+      },
+    });
+
+    assert.match(body, /Scheduled CI/);
+    assert.match(body, /2 declarative CI/);
+    assert.match(body, /nightly-check/);
+    assert.match(body, /0 3 \* \* \*/);
+    assert.match(body, />Project disabled</);
+    assert.match(body, /staging-smoke/);
+    assert.match(body, />Missing branch head</);
+    assert.match(body, /href="\/runs\?project=elo&amp;trigger=schedule"/);
+    assert.match(body, /href="\/schedule\?project=elo"/);
   });
 });

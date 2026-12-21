@@ -19,6 +19,37 @@ fn proto_slot_status(status: database::types::SlotStatus) -> i32 {
     }
 }
 
+fn proto_ci_schedule_readiness(readiness: features::ci_schedules::CiScheduleReadiness) -> i32 {
+    match readiness {
+        features::ci_schedules::CiScheduleReadiness::Ready => {
+            crate::proto::CiScheduleReadiness::Ready.into()
+        },
+        features::ci_schedules::CiScheduleReadiness::ProjectDisabled => {
+            crate::proto::CiScheduleReadiness::ProjectDisabled.into()
+        },
+        features::ci_schedules::CiScheduleReadiness::MissingBranchHead => {
+            crate::proto::CiScheduleReadiness::MissingBranchHead.into()
+        },
+    }
+}
+
+fn proto_ci_schedule(view: &features::ci_schedules::CiScheduleView) -> crate::proto::CiSchedule {
+    crate::proto::CiSchedule {
+        public_id: view.schedule.public_id.to_string(),
+        project_public_id: view.project_public_id.to_string(),
+        project_slug: view.project_slug.clone().into_string(),
+        name: view.schedule.name.as_deref().map(str::to_owned),
+        cron_expression: (*view.schedule.cron_expression).to_owned(),
+        ref_name: view.schedule.ref_name.as_str().to_owned(),
+        time_zone: view.schedule.time_zone.as_str().to_owned(),
+        next_run_at: view.next_run_at.map(crate::grpc::timestamp),
+        last_fired_at: view.schedule.last_fired_minute.map(crate::grpc::timestamp),
+        readiness: proto_ci_schedule_readiness(view.readiness),
+        created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
+        updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
+    }
+}
+
 const fn proto_days_of_week(mask: database::types::DaysOfWeekMask) -> crate::proto::DaysOfWeek {
     crate::proto::DaysOfWeek {
         monday: mask.contains(time::Weekday::Monday),
@@ -350,6 +381,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
     const UPDATE_SLOT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CANCEL_SLOT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const START_SLOT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_CI_SCHEDULES_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     async fn list_schedules(
         &self,
@@ -380,6 +412,32 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 }))
             },
             features::schedules::ListSchedulesOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
+    async fn list_ci_schedules(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListCiSchedulesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListCiSchedulesResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let project_public_id = req
+            .project_public_id
+            .as_deref()
+            .map(|raw| crate::grpc::domain::parse_uuid("project_public_id", raw))
+            .transpose()?;
+        let outcome =
+            features::ci_schedules::list_ci_schedules(&self.state.database, project_public_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::ci_schedules::ListCiSchedulesOutcome::Listed(views) => {
+                Ok(tonic::Response::new(crate::proto::ListCiSchedulesResponse {
+                    schedules: views.iter().map(proto_ci_schedule).collect(),
+                }))
+            },
+            features::ci_schedules::ListCiSchedulesOutcome::ProjectNotFound => {
                 Err(tonic::Status::not_found("project not found"))
             },
         }

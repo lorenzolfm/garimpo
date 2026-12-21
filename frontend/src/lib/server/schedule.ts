@@ -7,8 +7,10 @@ import type {
 import type { DomainJob, DomainRun } from "$lib/proto/garimpo/v1/runs";
 import {
   BatchKind,
+  CiScheduleReadiness,
   SlotStatus,
   type BatchKindChoice,
+  type CiSchedule,
   type DaysOfWeek,
   type Schedule,
   type ScheduleLastRun,
@@ -38,6 +40,8 @@ import {
   parseJobShard,
   stripJobKindPrefix,
   type BatchKindName,
+  type CiScheduleReadiness as CiScheduleReadinessName,
+  type CiScheduleView,
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
@@ -123,6 +127,58 @@ function slotStatusName(status: SlotStatus): SlotStatusName {
     default:
       throw new InvalidResponseError(`Unexpected SlotStatus enum value: ${String(status)}`);
   }
+}
+
+function ciScheduleReadinessName(readiness: CiScheduleReadiness): CiScheduleReadinessName {
+  switch (readiness) {
+    case CiScheduleReadiness.READY:
+      return "ready";
+    case CiScheduleReadiness.PROJECT_DISABLED:
+      return "project_disabled";
+    case CiScheduleReadiness.MISSING_BRANCH_HEAD:
+      return "missing_branch_head";
+    default:
+      throw new InvalidResponseError(
+        `Unexpected CiScheduleReadiness enum value: ${String(readiness)}`,
+      );
+  }
+}
+
+function ciScheduleView(schedule: CiSchedule): CiScheduleView {
+  if (!isValidUuid(schedule.publicId)) {
+    throw new InvalidResponseError("CiSchedule response has invalid public_id");
+  }
+  if (!isValidUuid(schedule.projectPublicId)) {
+    throw new InvalidResponseError("CiSchedule response has invalid project_public_id");
+  }
+  if (schedule.projectSlug.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty project_slug");
+  }
+  if (schedule.cronExpression.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty cron_expression");
+  }
+  if (!isValidIanaTimeZone(schedule.timeZone)) {
+    throw new InvalidResponseError(
+      `CiSchedule ${schedule.publicId} has invalid time_zone '${schedule.timeZone}'`,
+    );
+  }
+  const refName = schedule.refName;
+  const branch = refName.replace(/^refs\/heads\//, "");
+  return {
+    publicId: schedule.publicId,
+    projectPublicId: schedule.projectPublicId,
+    projectSlug: schedule.projectSlug,
+    name: schedule.name !== undefined && schedule.name.length > 0 ? schedule.name : null,
+    cronExpression: schedule.cronExpression,
+    refName,
+    branch,
+    timeZone: schedule.timeZone,
+    nextRunAt: iso(schedule.nextRunAt),
+    lastFiredAt: iso(schedule.lastFiredAt),
+    readiness: ciScheduleReadinessName(schedule.readiness),
+    createdAt: iso(schedule.createdAt),
+    updatedAt: iso(schedule.updatedAt),
+  };
 }
 
 function toBatchKindChoice(kind: BatchKindName): BatchKindChoice {
@@ -580,6 +636,22 @@ export async function listSchedules(): Promise<ScheduleView[]> {
     );
   }
   return response.schedules.map(scheduleView);
+}
+
+export async function listCiSchedules(projectPublicId?: string): Promise<CiScheduleView[]> {
+  if (projectPublicId !== undefined) {
+    invariant(
+      isValidUuid(projectPublicId),
+      "listCiSchedules requires a valid project UUID when provided",
+    );
+  }
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.listCiSchedules,
+    projectPublicId !== undefined ? { projectPublicId } : {},
+  );
+  return response.schedules.map(ciScheduleView);
 }
 
 export async function listProjectMutationSchedules(

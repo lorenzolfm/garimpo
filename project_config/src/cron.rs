@@ -5,6 +5,82 @@ const _: () = assert!(CRON_EXPRESSION_MAX_LEN > 0);
 const _: () = assert!(CRON_MIN_INTERVAL_MINUTES >= 1 && CRON_MIN_INTERVAL_MINUTES <= 60);
 
 const DAYS_IN_MONTH_LEAP: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const NEXT_AFTER_YEARS_MAX: i32 = 8;
+
+const _: () = assert!(NEXT_AFTER_YEARS_MAX >= 8);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct CronDateTime {
+    pub year: i32,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+}
+
+const fn is_leap_year(year: i32) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+const fn days_in_month(year: i32, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if is_leap_year(year) => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn weekday_sun0(year: i32, month: u8, day: u8) -> u8 {
+    const OFFSETS: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let adjusted_year = if month < 3 { year - 1 } else { year };
+    let index = usize::from(month - 1);
+    let raw = (adjusted_year + adjusted_year / 4 - adjusted_year / 100
+        + adjusted_year / 400
+        + OFFSETS[index]
+        + i32::from(day))
+    .rem_euclid(7);
+    u8::try_from(raw).unwrap_or_else(|_| unreachable!("rem_euclid(7) is in 0..=6"))
+}
+
+fn next_set_bit_u64(mask: u64, from: u8, max: u8) -> Option<u8> {
+    (from..=max).find(|&value| (mask & (1_u64 << value)) != 0)
+}
+
+fn next_set_bit_u32(mask: u32, from: u8, max: u8) -> Option<u8> {
+    (from..=max).find(|&value| (mask & (1_u32 << value)) != 0)
+}
+
+fn next_set_bit_u16(mask: u16, from: u8, max: u8) -> Option<u8> {
+    (from..=max).find(|&value| (mask & (1_u16 << value)) != 0)
+}
+
+fn advance_one_minute(dt: CronDateTime) -> Option<CronDateTime> {
+    let mut year = dt.year;
+    let mut month = dt.month;
+    let mut day = dt.day;
+    let mut hour = dt.hour;
+    let mut minute = dt.minute + 1;
+    if minute >= 60 {
+        minute = 0;
+        hour += 1;
+        if hour >= 24 {
+            hour = 0;
+            day += 1;
+            let max_day = days_in_month(year, month);
+            if day > max_day {
+                day = 1;
+                month += 1;
+                if month > 12 {
+                    month = 1;
+                    year = year.checked_add(1)?;
+                }
+            }
+        }
+    }
+    Some(CronDateTime { year, month, day, hour, minute })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CronParseError {
@@ -147,6 +223,86 @@ impl CronExpression {
             return false;
         }
         let day_of_month_match = (self.days_of_month & (1_u32 << day)) != 0;
+        let weekday_match = (self.days_of_week & (1_u8 << weekday)) != 0;
+        if self.dom_restricted && self.dow_restricted {
+            day_of_month_match || weekday_match
+        } else {
+            day_of_month_match && weekday_match
+        }
+    }
+
+    #[must_use]
+    pub fn next_after(&self, after: CronDateTime) -> Option<CronDateTime> {
+        if after.month < 1
+            || after.month > 12
+            || after.day < 1
+            || after.day > days_in_month(after.year, after.month)
+            || after.hour > 23
+            || after.minute > 59
+        {
+            return None;
+        }
+        let max_year = after.year.checked_add(NEXT_AFTER_YEARS_MAX)?;
+        let mut cur = advance_one_minute(after)?;
+        while cur.year <= max_year {
+            if (self.months & (1_u16 << cur.month)) == 0 {
+                if let Some(next_month) = next_set_bit_u16(self.months, cur.month + 1, 12) {
+                    cur.month = next_month;
+                } else {
+                    cur.year = cur.year.checked_add(1)?;
+                    cur.month = next_set_bit_u16(self.months, 1, 12)?;
+                }
+                cur.day = 1;
+                cur.hour = 0;
+                cur.minute = 0;
+                continue;
+            }
+            let max_day = days_in_month(cur.year, cur.month);
+            if cur.day > max_day {
+                cur.day = 1;
+                cur.hour = 0;
+                cur.minute = 0;
+                cur.month += 1;
+                if cur.month > 12 {
+                    cur.month = 1;
+                    cur.year = cur.year.checked_add(1)?;
+                }
+                continue;
+            }
+            if !self.matches_date(cur.year, cur.month, cur.day) {
+                cur.day += 1;
+                cur.hour = 0;
+                cur.minute = 0;
+                continue;
+            }
+            if let Some(next_hour) = next_set_bit_u32(self.hours, cur.hour, 23) {
+                if next_hour != cur.hour {
+                    cur.hour = next_hour;
+                    cur.minute = 0;
+                }
+            } else {
+                cur.day += 1;
+                cur.hour = 0;
+                cur.minute = 0;
+                continue;
+            }
+            if let Some(next_minute) = next_set_bit_u64(self.minutes, cur.minute, 59) {
+                cur.minute = next_minute;
+                return Some(cur);
+            }
+            cur.hour += 1;
+            cur.minute = 0;
+            if cur.hour >= 24 {
+                cur.hour = 0;
+                cur.day += 1;
+            }
+        }
+        None
+    }
+
+    fn matches_date(&self, year: i32, month: u8, day: u8) -> bool {
+        let day_of_month_match = (self.days_of_month & (1_u32 << day)) != 0;
+        let weekday = weekday_sun0(year, month, day);
         let weekday_match = (self.days_of_week & (1_u8 << weekday)) != 0;
         if self.dom_restricted && self.dow_restricted {
             day_of_month_match || weekday_match
@@ -465,5 +621,54 @@ mod tests {
         assert!(crate::cron::CronExpression::parse("0 0 31 2 *").is_err());
         assert!(crate::cron::CronExpression::parse(" 0 6 * * 1").is_err());
         assert!(crate::cron::CronExpression::parse("0\t6 * * 1").is_err());
+    }
+
+    #[test]
+    fn computes_next_after_for_weekly_daily_leap_day_and_posix_or_rules() {
+        let weekly = crate::cron::CronExpression::parse("0 6 * * 1").unwrap();
+        let sunday =
+            crate::cron::CronDateTime { year: 2026, month: 12, day: 20, hour: 16, minute: 0 };
+        assert_eq!(
+            weekly.next_after(sunday),
+            Some(crate::cron::CronDateTime { year: 2026, month: 12, day: 21, hour: 6, minute: 0 })
+        );
+        let exact_monday =
+            crate::cron::CronDateTime { year: 2026, month: 12, day: 21, hour: 6, minute: 0 };
+        assert_eq!(
+            weekly.next_after(exact_monday),
+            Some(crate::cron::CronDateTime { year: 2026, month: 12, day: 28, hour: 6, minute: 0 })
+        );
+
+        let year_rollover = crate::cron::CronExpression::parse("15 0 1 1 *").unwrap();
+        let nye =
+            crate::cron::CronDateTime { year: 2026, month: 12, day: 31, hour: 23, minute: 59 };
+        assert_eq!(
+            year_rollover.next_after(nye),
+            Some(crate::cron::CronDateTime { year: 2027, month: 1, day: 1, hour: 0, minute: 15 })
+        );
+
+        let leap_day = crate::cron::CronExpression::parse("30 4 29 2 *").unwrap();
+        assert_eq!(
+            leap_day.next_after(sunday),
+            Some(crate::cron::CronDateTime { year: 2028, month: 2, day: 29, hour: 4, minute: 30 })
+        );
+
+        let dom_or_dow = crate::cron::CronExpression::parse("0 0 15 * 1").unwrap();
+        let dec13 =
+            crate::cron::CronDateTime { year: 2026, month: 12, day: 13, hour: 12, minute: 0 };
+        assert_eq!(
+            dom_or_dow.next_after(dec13),
+            Some(crate::cron::CronDateTime { year: 2026, month: 12, day: 14, hour: 0, minute: 0 })
+        );
+        assert_eq!(
+            dom_or_dow.next_after(crate::cron::CronDateTime {
+                year: 2026,
+                month: 12,
+                day: 14,
+                hour: 0,
+                minute: 0
+            }),
+            Some(crate::cron::CronDateTime { year: 2026, month: 12, day: 15, hour: 0, minute: 0 })
+        );
     }
 }

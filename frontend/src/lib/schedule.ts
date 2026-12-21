@@ -4,6 +4,7 @@ import { workerArchLabel } from "$lib/labels";
 import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
 
 export type BatchKindName = "fuzz" | "mutation";
+export type CiScheduleReadiness = "ready" | "project_disabled" | "missing_branch_head";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
 export type SlotDisplayState = "booked" | "running" | "done" | "crashed" | "missed" | "cancelled";
 export type RepeatMode = "once" | "every_night" | "chosen_days";
@@ -174,6 +175,58 @@ export interface ScheduleView {
   nextShard: number | null;
   shardCoverage: ShardCycleCoverageView | null;
   lastRun: ScheduleLastRunView | null;
+}
+
+export interface CiScheduleView {
+  publicId: string;
+  projectPublicId: string;
+  projectSlug: string;
+  name: string | null;
+  cronExpression: string;
+  refName: string;
+  branch: string;
+  timeZone: string;
+  nextRunAt: string | null;
+  lastFiredAt: string | null;
+  readiness: CiScheduleReadiness;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export function ciScheduleReadinessLabel(readiness: CiScheduleReadiness): string {
+  switch (readiness) {
+    case "ready":
+      return "Ready";
+    case "project_disabled":
+      return "Project disabled";
+    case "missing_branch_head":
+      return "Missing branch head";
+    default:
+      return assertNever(readiness);
+  }
+}
+
+export function ciScheduleReadinessTone(readiness: CiScheduleReadiness): StatusTone {
+  switch (readiness) {
+    case "ready":
+      return "ok";
+    case "project_disabled":
+      return "warning";
+    case "missing_branch_head":
+      return "error";
+    default:
+      return assertNever(readiness);
+  }
+}
+
+export function filterCiSchedulesByProject(
+  schedules: readonly CiScheduleView[],
+  projectSlug: string | null,
+): CiScheduleView[] {
+  if (!projectSlug) {
+    return [...schedules];
+  }
+  return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
 }
 
 export interface SlotView {

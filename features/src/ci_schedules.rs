@@ -1,3 +1,214 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiScheduleReadiness {
+    Ready,
+    ProjectDisabled,
+    MissingBranchHead,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CiScheduleView {
+    pub schedule: database::queries::ci_schedules::CiScheduleRow,
+    pub project_public_id: database::types::Uuidv7,
+    pub project_slug: database::types::ProjectSlug,
+    pub next_run_at: Option<time::OffsetDateTime>,
+    pub readiness: CiScheduleReadiness,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListCiSchedulesOutcome {
+    Listed(Vec<CiScheduleView>),
+    ProjectNotFound,
+}
+
+pub async fn list_ci_schedules(
+    pool: &database::Pool,
+    project_public_id: Option<database::types::Uuidv7>,
+) -> Result<ListCiSchedulesOutcome, database::Error> {
+    pool.read(async move |connection| {
+        let now = connection.now().get();
+        list_ci_schedules_at_in_tx(connection, project_public_id, now).await
+    })
+    .await
+}
+
+async fn resolve_next_run_at(
+    connection: &mut database::ReadConnection<'_>,
+    cron_expression: &str,
+    time_zone: &database::types::IanaTimeZone,
+    current_minute: time::OffsetDateTime,
+    local_by_tz: &mut std::collections::BTreeMap<String, time::PrimitiveDateTime>,
+) -> Result<Option<time::OffsetDateTime>, database::Error> {
+    const DST_FALLBACK_ATTEMPTS_MAX: usize = 3;
+    let Ok(parsed) = project_config::CronExpression::parse(cron_expression) else {
+        return Ok(None);
+    };
+    let local_now = if time_zone.as_str() == "UTC" {
+        time::PrimitiveDateTime::new(current_minute.date(), current_minute.time())
+    } else if let Some(&cached) = local_by_tz.get(time_zone.as_str()) {
+        cached
+    } else {
+        let resolved = database::queries::ci_schedules::local_timestamp_in_time_zone(
+            connection,
+            current_minute,
+            time_zone,
+        )
+        .await?;
+        local_by_tz.insert(time_zone.as_str().to_owned(), resolved);
+        resolved
+    };
+
+    let mut cursor = project_config::CronDateTime {
+        year: local_now.year(),
+        month: u8::from(local_now.month()),
+        day: local_now.day(),
+        hour: local_now.hour(),
+        minute: local_now.minute(),
+    };
+
+    for _ in 0..DST_FALLBACK_ATTEMPTS_MAX {
+        let Some(next_local) = parsed.next_after(cursor) else {
+            return Ok(None);
+        };
+        let Ok(month) = time::Month::try_from(next_local.month) else {
+            return Ok(None);
+        };
+        let Ok(date) = time::Date::from_calendar_date(next_local.year, month, next_local.day)
+        else {
+            return Ok(None);
+        };
+        if time_zone.as_str() == "UTC" {
+            let Ok(clock) = time::Time::from_hms(next_local.hour, next_local.minute, 0) else {
+                return Ok(None);
+            };
+            return Ok(Some(time::PrimitiveDateTime::new(date, clock).assume_utc()));
+        }
+        let minute_of_day = i16::from(next_local.hour) * 60 + i16::from(next_local.minute);
+        let start_minute = database::types::MinuteOfDay::new(minute_of_day)
+            .unwrap_or_else(|_| unreachable!("hour 0..=23 and minute 0..=59 fit in MinuteOfDay"));
+        let mut resolved = database::queries::schedules::schedule_starts_for_dates(
+            connection,
+            &[date],
+            start_minute,
+            time_zone,
+        )
+        .await?;
+        let Some(candidate) = resolved.pop() else {
+            return Ok(None);
+        };
+        if candidate > current_minute {
+            return Ok(Some(candidate));
+        }
+        cursor = next_local;
+    }
+
+    Ok(None)
+}
+
+pub(crate) async fn list_ci_schedules_at_in_tx(
+    connection: &mut database::ReadConnection<'_>,
+    project_public_id: Option<database::types::Uuidv7>,
+    at: time::OffsetDateTime,
+) -> Result<ListCiSchedulesOutcome, database::Error> {
+    let mut projects_by_id: std::collections::BTreeMap<
+        database::types::ProjectId,
+        database::queries::ci_schedules::CiScheduleProjectRow,
+    > = std::collections::BTreeMap::new();
+
+    let rows = if let Some(public_id) = project_public_id {
+        let Some(project) =
+            database::queries::projects::get_by_public_id(connection, public_id).await?
+        else {
+            return Ok(ListCiSchedulesOutcome::ProjectNotFound);
+        };
+        let project_id = project.id;
+        projects_by_id.insert(
+            project_id,
+            database::queries::ci_schedules::CiScheduleProjectRow {
+                id: project.id,
+                public_id: project.public_id,
+                slug: project.slug,
+                enabled: project.enabled,
+            },
+        );
+        database::queries::ci_schedules::list_for_project(connection, project_id).await?
+    } else {
+        let rows = database::queries::ci_schedules::list_all(connection).await?;
+        let project_ids: Vec<database::types::ProjectId> = rows
+            .iter()
+            .map(|row| row.project_id)
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        for project in
+            database::queries::ci_schedules::list_projects_by_ids(connection, &project_ids).await?
+        {
+            projects_by_id.insert(project.id, project);
+        }
+        rows
+    };
+
+    let current_minute = truncate_to_utc_minute(at);
+    let mut local_by_tz: std::collections::BTreeMap<String, time::PrimitiveDateTime> =
+        std::collections::BTreeMap::new();
+    let mut head_cache: std::collections::BTreeMap<(database::types::ProjectId, String), bool> =
+        std::collections::BTreeMap::new();
+
+    let mut views = Vec::with_capacity(rows.len());
+    for schedule in rows {
+        let Some(project) = projects_by_id.get(&schedule.project_id) else {
+            unreachable!("ci_schedules.project_id references an existing project");
+        };
+        let readiness = if project.enabled {
+            let key = (project.id, schedule.ref_name.as_str().to_owned());
+            let has_head = if let Some(&cached) = head_cache.get(&key) {
+                cached
+            } else {
+                let found = database::queries::ci_schedules::find_branch_head(
+                    connection,
+                    project.id,
+                    &schedule.ref_name,
+                )
+                .await?
+                .is_some();
+                head_cache.insert(key, found);
+                found
+            };
+            if has_head {
+                CiScheduleReadiness::Ready
+            } else {
+                CiScheduleReadiness::MissingBranchHead
+            }
+        } else {
+            CiScheduleReadiness::ProjectDisabled
+        };
+        let next_run_at = resolve_next_run_at(
+            connection,
+            &schedule.cron_expression,
+            &schedule.time_zone,
+            current_minute,
+            &mut local_by_tz,
+        )
+        .await?;
+        views.push(CiScheduleView {
+            schedule,
+            project_public_id: project.public_id,
+            project_slug: project.slug.clone(),
+            next_run_at,
+            readiness,
+        });
+    }
+
+    views.sort_by(|left, right| {
+        left.project_slug
+            .as_str()
+            .cmp(right.project_slug.as_str())
+            .then_with(|| left.schedule.id.cmp(&right.schedule.id))
+    });
+
+    Ok(ListCiSchedulesOutcome::Listed(views))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CiScheduleTickSummary {
     pub checked: usize,
@@ -540,6 +751,151 @@ cron = "0 6 * * 1"
                 assert_eq!(detail.jobs.len(), 1);
                 assert_eq!(detail.jobs[0].kind, database::types::JobKind::NixEval);
             }
+        }))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn list_ci_schedules_derives_readiness_next_run_and_filters_by_project() {
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        Box::pin(database::within(database::Budget::of(32), async {
+            let active = insert_project(&pool, "cron-list-active", 9201, true).await;
+            let disabled = insert_project(&pool, "cron-list-disabled", 9202, true).await;
+            let headless = insert_project(&pool, "cron-list-headless", 9203, true).await;
+
+            let main_sha = "3333333333333333333333333333333333333333";
+            let (client, connection) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(connection);
+            seed_branch_head(&pool, &client, active.id, "refs/heads/main", main_sha).await;
+            seed_branch_head(&pool, &client, disabled.id, "refs/heads/main", main_sha).await;
+            let disabled = insert_project(&pool, "cron-list-disabled", 9202, false).await;
+
+            let active_cfg = sample_config(
+                "cron-list-active",
+                r#"
+[[triggers.schedules]]
+name = "weekly-utc"
+cron = "0 6 * * 1"
+
+[[triggers.schedules]]
+name = "ny-nightly"
+cron = "0 2 * * *"
+time_zone = "America/New_York"
+"#,
+            );
+            let disabled_cfg = sample_config(
+                "cron-list-disabled",
+                r#"
+[[triggers.schedules]]
+name = "paused-nightly"
+cron = "0 3 * * *"
+"#,
+            );
+            let headless_cfg = sample_config(
+                "cron-list-headless",
+                r#"
+[[triggers.schedules]]
+name = "missing-head"
+cron = "30 4 * * 1-5"
+branch = "staging"
+"#,
+            );
+
+            for (slug, cfg) in [
+                (&active.slug, &active_cfg),
+                (&disabled.slug, &disabled_cfg),
+                (&headless.slug, &headless_cfg),
+            ] {
+                assert!(matches!(
+                    crate::projects::sync_config(&pool, slug.clone(), cfg).await.unwrap(),
+                    crate::projects::SyncProjectConfigOutcome::Synced { .. }
+                ));
+            }
+
+            let sunday_utc = time::OffsetDateTime::new_utc(
+                time::Date::from_calendar_date(2026, time::Month::December, 20).unwrap(),
+                time::Time::from_hms(16, 0, 0).unwrap(),
+            );
+            let all = pool
+                .read(async move |connection| {
+                    crate::ci_schedules::list_ci_schedules_at_in_tx(connection, None, sunday_utc)
+                        .await
+                })
+                .await
+                .unwrap();
+            let crate::ci_schedules::ListCiSchedulesOutcome::Listed(views) = all else {
+                panic!("expected listed schedules");
+            };
+            assert_eq!(views.len(), 4);
+
+            assert_eq!(views[0].project_slug.as_str(), "cron-list-active");
+            assert_eq!(views[0].schedule.name.as_deref(), Some("weekly-utc"));
+            assert_eq!(views[0].readiness, crate::ci_schedules::CiScheduleReadiness::Ready);
+            assert_eq!(
+                views[0].next_run_at,
+                Some(time::OffsetDateTime::new_utc(
+                    time::Date::from_calendar_date(2026, time::Month::December, 21).unwrap(),
+                    time::Time::from_hms(6, 0, 0).unwrap(),
+                ))
+            );
+
+            assert_eq!(views[1].project_slug.as_str(), "cron-list-active");
+            assert_eq!(views[1].schedule.name.as_deref(), Some("ny-nightly"));
+            assert_eq!(views[1].readiness, crate::ci_schedules::CiScheduleReadiness::Ready);
+            assert_eq!(
+                views[1].next_run_at,
+                Some(time::OffsetDateTime::new_utc(
+                    time::Date::from_calendar_date(2026, time::Month::December, 21).unwrap(),
+                    time::Time::from_hms(7, 0, 0).unwrap(),
+                ))
+            );
+
+            assert_eq!(views[2].project_slug.as_str(), "cron-list-disabled");
+            assert_eq!(
+                views[2].readiness,
+                crate::ci_schedules::CiScheduleReadiness::ProjectDisabled
+            );
+
+            assert_eq!(views[3].project_slug.as_str(), "cron-list-headless");
+            assert_eq!(
+                views[3].readiness,
+                crate::ci_schedules::CiScheduleReadiness::MissingBranchHead
+            );
+
+            let active_public_id = active.public_id;
+            let filtered = pool
+                .read(async move |connection| {
+                    crate::ci_schedules::list_ci_schedules_at_in_tx(
+                        connection,
+                        Some(active_public_id),
+                        sunday_utc,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            let crate::ci_schedules::ListCiSchedulesOutcome::Listed(filtered_views) = filtered
+            else {
+                panic!("expected filtered schedules");
+            };
+            assert_eq!(filtered_views.len(), 2);
+
+            let unknown_id =
+                "01950000-0000-7000-8000-000000000999".parse::<database::types::Uuidv7>().unwrap();
+            let missing = pool
+                .read(async move |connection| {
+                    crate::ci_schedules::list_ci_schedules_at_in_tx(
+                        connection,
+                        Some(unknown_id),
+                        sunday_utc,
+                    )
+                    .await
+                })
+                .await
+                .unwrap();
+            assert_eq!(missing, crate::ci_schedules::ListCiSchedulesOutcome::ProjectNotFound);
         }))
         .await;
     }

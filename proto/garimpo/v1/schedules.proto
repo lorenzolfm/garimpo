@@ -18,6 +18,7 @@ service SchedulesService {
   rpc UpdateSlot(UpdateSlotRequest) returns (UpdateSlotResponse);
   rpc CancelSlot(CancelSlotRequest) returns (CancelSlotResponse);
   rpc StartSlotNow(StartSlotNowRequest) returns (StartSlotNowResponse);
+  rpc ListCiSchedules(ListCiSchedulesRequest) returns (ListCiSchedulesResponse);
 }
 
 enum BatchKind {
@@ -33,6 +34,13 @@ enum SlotStatus {
   SLOT_STATUS_COMPLETED = 3;
   SLOT_STATUS_CANCELLED = 4;
   SLOT_STATUS_MISSED = 5;
+}
+
+enum CiScheduleReadiness {
+  CI_SCHEDULE_READINESS_UNSPECIFIED = 0;
+  CI_SCHEDULE_READINESS_READY = 1;
+  CI_SCHEDULE_READINESS_PROJECT_DISABLED = 2;
+  CI_SCHEDULE_READINESS_MISSING_BRANCH_HEAD = 3;
 }
 
 message BatchKindChoice {
@@ -180,6 +188,29 @@ message StartSlotNowResponse {
   Slot slot = 1;
   DomainRun run = 2;
   repeated DomainJob jobs = 3;
+}
+
+message ListCiSchedulesRequest {
+  optional string project_public_id = 1;
+}
+
+message ListCiSchedulesResponse {
+  repeated CiSchedule schedules = 1;
+}
+
+message CiSchedule {
+  string public_id = 1;
+  string project_public_id = 2;
+  string project_slug = 3;
+  optional string name = 4;
+  string cron_expression = 5;
+  string ref_name = 6;
+  string time_zone = 7;
+  optional google.protobuf.Timestamp next_run_at = 8;
+  optional google.protobuf.Timestamp last_fired_at = 9;
+  CiScheduleReadiness readiness = 10;
+  google.protobuf.Timestamp created_at = 11;
+  google.protobuf.Timestamp updated_at = 12;
 }
 
 message ShardCycleCoverage {

@@ -33,6 +33,9 @@
     buildGridBookingPrefill,
     buildMachineChoices,
     buildProjectChoices,
+    ciScheduleReadinessLabel,
+    ciScheduleReadinessTone,
+    filterCiSchedulesByProject,
     filterScheduleItems,
     filtersForBooking,
     findWorkerByName,
@@ -84,6 +87,18 @@
     { label: "Last run" },
     { label: "Status" },
     { label: "Actions", align: "right" },
+  ];
+
+  const ciScheduleColumns: DataTableColumns = [
+    { label: "Project" },
+    { label: "Name" },
+    { label: "Cron" },
+    { label: "Branch" },
+    { label: "Time zone" },
+    { label: "Next run" },
+    { label: "Last fired" },
+    { label: "Readiness" },
+    { label: "Runs", align: "right" },
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
@@ -399,10 +414,14 @@
     ),
   );
 
+  const ciSchedules = $derived(data.ciSchedules ?? []);
+  const ciSchedulesProblem = $derived(data.ciSchedulesProblem ?? null);
+
   const projectChoices = $derived.by(() =>
     buildProjectChoices(data.projects, [
       ...data.slots.map((slot) => slot.projectSlug),
       ...data.schedules.map((schedule) => schedule.projectSlug),
+      ...ciSchedules.map((schedule) => schedule.projectSlug),
       ...(activeFilters.project ? [activeFilters.project] : []),
     ]),
   );
@@ -414,6 +433,9 @@
 
   const filteredSlots = $derived(filterScheduleItems(data.slots, activeFilters));
   const filteredSchedules = $derived(filterScheduleItems(data.schedules, activeFilters));
+  const filteredCiSchedules = $derived(
+    filterCiSchedulesByProject(ciSchedules, activeFilters.project),
+  );
 
   const nextUp = $derived(resolveNextUp(filteredSlots, now.getTime()));
   const todayWeekStart = $derived(startOfWeekDateKey(localDateKey(now, browserTimeZone)));
@@ -1258,6 +1280,111 @@
                   </Button>
                 </form>
               </div>
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
+  </section>
+
+  <section aria-labelledby="declarative-ci-schedules-heading" class="space-y-3">
+    <div class="flex flex-wrap items-end justify-between gap-2">
+      <div class="space-y-1">
+        <div class="flex flex-wrap items-baseline gap-3">
+          <SectionHeading id="declarative-ci-schedules-heading" title="Declarative CI schedules" />
+          {#if activeFilters.project}
+            <span class="font-mono text-xs text-fg-secondary">
+              Filtered: {activeFilters.project}
+            </span>
+          {/if}
+        </div>
+        <p class="text-xs text-fg-secondary">
+          Synced read-only from <code class="font-mono text-fg-primary">garimpo.toml</code>
+        </p>
+      </div>
+      {#if ciSchedules.length > 0}
+        <span class="font-mono text-xs tabular-nums text-fg-muted">
+          {filteredCiSchedules.length} of {ciSchedules.length}
+        </span>
+      {/if}
+    </div>
+
+    {#if ciSchedulesProblem}
+      <AlertBanner tone="error">
+        Could not load declarative CI schedules: {ciSchedulesProblem}
+      </AlertBanner>
+    {:else if ciSchedules.length === 0}
+      <SurfaceCard as="div">
+        <p class="text-sm text-fg-secondary">
+          No declarative CI schedules synced yet. Add
+          <code class="font-mono text-fg-primary">[[triggers.schedules]]</code> entries to
+          <code class="font-mono text-fg-primary">garimpo.toml</code> to schedule CI runs.
+        </p>
+      </SurfaceCard>
+    {:else if filteredCiSchedules.length === 0}
+      <SurfaceCard as="div" class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-fg-secondary">
+          No declarative CI schedules match project {activeFilters.project}.
+        </p>
+        <Button variant="secondary" size="sm" onclick={clearFilters}>Clear filters</Button>
+      </SurfaceCard>
+    {:else}
+      <DataTable caption="Declarative CI schedules from garimpo.toml" columns={ciScheduleColumns}>
+        {#each filteredCiSchedules as schedule (schedule.publicId)}
+          <tr class="hover:bg-surface-subtle">
+            <td class="whitespace-nowrap px-3 py-3 font-medium text-fg-primary">
+              <a
+                href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
+                class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+              >
+                {schedule.projectSlug}
+              </a>
+            </td>
+            <td class="px-3 py-3 text-sm text-fg-primary">
+              {schedule.name ?? "—"}
+            </td>
+            <td class="whitespace-nowrap px-3 py-3 font-mono text-xs tabular-nums text-fg-primary">
+              {schedule.cronExpression}
+            </td>
+            <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
+              {schedule.branch}
+            </td>
+            <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
+              {schedule.timeZone}
+            </td>
+            <td class="px-3 py-3 font-mono text-xs tabular-nums text-fg-primary">
+              {#if schedule.nextRunAt}
+                <time datetime={schedule.nextRunAt} title={schedule.nextRunAt}>
+                  {formatDateTimeInZone(schedule.nextRunAt, browserTimeZone)}
+                </time>
+              {:else}
+                <span class="text-fg-muted">—</span>
+              {/if}
+            </td>
+            <td class="px-3 py-3 font-mono text-xs tabular-nums text-fg-secondary">
+              {#if schedule.lastFiredAt}
+                <time datetime={schedule.lastFiredAt} title={schedule.lastFiredAt}>
+                  {formatDateTimeInZone(schedule.lastFiredAt, browserTimeZone)}
+                </time>
+              {:else}
+                <span class="text-fg-muted">Never</span>
+              {/if}
+            </td>
+            <td class="whitespace-nowrap px-3 py-3">
+              <StatusBadge
+                tone={ciScheduleReadinessTone(schedule.readiness)}
+                label={ciScheduleReadinessLabel(schedule.readiness)}
+                live={false}
+                size="sm"
+              />
+            </td>
+            <td class="whitespace-nowrap px-3 py-3 text-right font-mono text-xs">
+              <a
+                href={`/runs?project=${encodeURIComponent(schedule.projectSlug)}&trigger=schedule`}
+                class="font-medium text-accent hover:text-accent-hover hover:underline"
+              >
+                View runs
+              </a>
             </td>
           </tr>
         {/each}
