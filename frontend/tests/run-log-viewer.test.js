@@ -241,6 +241,11 @@ cargo check -p worker -pshared
     assert.match(body, /suite &lt;slow/);
     assert.doesNotMatch(body, /<slow>/);
     assert.match(body, /No main baseline/);
+    assert.match(body, /<caption[^>]*>\s*Slowest tests\s*<\/caption>/);
+    assert.match(body, /\boverflow-x-auto\b/);
+    assert.match(body, /title="Median of up to three earlier main runs"/);
+    assert.match(body, /text-status-warning-text/);
+    assert.doesNotMatch(body, /\bsurface-card\b/);
     assert.doesNotMatch(render(component, { props: { suites: [] } }).body, /Slowest tests/);
   });
 

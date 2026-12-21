@@ -250,6 +250,12 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /4 external crate builds or checks/);
     assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);
+    assert.match(body, /<caption[^>]*>\s*Cargo command timings\s*<\/caption>/);
+    assert.match(body, /bg-status-error-bg/);
+    assert.match(body, /bg-status-ok-bg/);
+    assert.match(body, /bg-status-info-bg/);
+    assert.doesNotMatch(body, /<span[^>]*role="status"/);
+    assert.doesNotMatch(body, /\bsurface-card\b/);
     assert.doesNotMatch(body, /border-zinc-800/);
     assert.doesNotMatch(body, /text-amber-300/);
   });
