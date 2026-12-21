@@ -1090,6 +1090,99 @@ describe("machines page", () => {
     assert.match(body, /aria-label="Cancel drain homelab-2"/);
   });
 
+  it("renders Drain and Revoke confirmations in full-width rows with stable actions", () => {
+    const worker = {
+      id: "1",
+      name: "homelab-2",
+      status: "online",
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 16,
+      memoryMib: 65536,
+      diskFreeMib: "422400",
+      capabilities: ["nix"],
+      labels: ["homelab"],
+      maxConcurrency: 4,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-13T15:00:00.000Z",
+      revokedAt: null,
+    };
+
+    const drainHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: "1", revoke: null },
+          workers: [worker],
+        },
+        form: null,
+      },
+    }).body;
+    assert.match(drainHtml, /id="drain-row-1"[^>]*class="[^"]*bg-status-warning-bg/);
+    assert.match(drainHtml, /id="drain-row-1"[\s\S]*?<td colspan="8"/);
+    assert.match(drainHtml, /id="cancel-drain-1"/);
+    assert.match(
+      drainHtml,
+      /id="drain-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"[^>]*aria-controls="drain-row-1"/,
+    );
+    assert.match(drainHtml, /id="edit-btn-1"/);
+    assert.match(drainHtml, /id="revoke-btn-1"/);
+    assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-border/);
+
+    const revokeHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: null, revoke: "1" },
+          workers: [worker],
+        },
+        form: null,
+      },
+    }).body;
+    assert.match(revokeHtml, /id="revoke-row-1"[^>]*class="[^"]*bg-status-error-bg/);
+    assert.match(revokeHtml, /id="revoke-row-1"[\s\S]*?<td colspan="8"/);
+    assert.match(revokeHtml, /id="cancel-revoke-1"/);
+    assert.match(revokeHtml, /id="revoke-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"/);
+    assert.match(revokeHtml, /id="revoke-btn-1"[^>]*aria-controls="revoke-row-1"/);
+    assert.match(revokeHtml, /id="drain-btn-1"/);
+    assert.match(revokeHtml, /id="edit-btn-1"/);
+    assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-border/);
+  });
+
+  it("renders an inline Pair machine button in the empty state when closed", () => {
+    const closedHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, edit: null, drain: null, revoke: null },
+          workers: [],
+        },
+        form: null,
+      },
+    }).body;
+    assert.match(
+      closedHtml,
+      /id="empty-pair-machine-btn"[^>]*form="machine-controls"[^>]*name="pair"/,
+    );
+
+    const openHtml = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: true, edit: null, drain: null, revoke: null },
+          workers: [],
+        },
+        form: null,
+      },
+    }).body;
+    assert.doesNotMatch(openHtml, /id="empty-pair-machine-btn"/);
+  });
+
   it("displays guided NixOS, macOS, and Linux CLI onboarding when pair action succeeds", () => {
     const { body } = render(machinesPage, {
       props: {
