@@ -49,6 +49,7 @@ message HeartbeatRequest {
   optional string blocked_ci_slots_by = 6;
   repeated int64 rooted_run_ids = 7;
   optional WorkerGateState gate = 8;
+  optional WorkerHeadroomReport headroom = 9;
 }
 
 message HeartbeatResponse {
@@ -219,6 +220,7 @@ message JobExecutionStats {
   optional google.protobuf.Duration upload_duration = 6;
   optional uint64 log_bytes_lost = 7;
   optional bool root_flake_has_x86_64_linux_checks = 8;
+  optional JobResourceUsage resources = 9;
 }
 
 message CompleteJobRequest {

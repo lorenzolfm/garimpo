@@ -3,6 +3,7 @@ pub mod batch;
 pub mod changed_files;
 pub mod config;
 pub mod gate;
+pub mod headroom;
 pub mod init;
 pub mod junit;
 pub mod local_work;
@@ -36,6 +37,7 @@ pub mod nix_daemon;
 pub mod options;
 mod process;
 pub mod publish;
+pub mod resources;
 pub mod slots;
 pub mod upload;
 
@@ -110,6 +112,8 @@ options (run):
                               disk usage percent that triggers Nix store GC (2..=99)
   --nix-gc-target-disk-percent <n>
                               disk usage percent targeted by Nix store GC (1..<trigger>)
+  --nix-daemon-cgroup <path>  cgroup v2 directory of nix-daemon for headroom and build sizing
+  --owner-active-cmd <path>   executable owner-activity probe (0 = active, 1 = away)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

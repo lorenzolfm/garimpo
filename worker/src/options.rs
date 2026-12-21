@@ -72,6 +72,8 @@ pub struct RunOptions {
     pub batch: Option<BatchConfig>,
     pub gate: Option<crate::gate::GateConfig>,
     pub nix_gc: Option<crate::nix_gc::NixGcConfig>,
+    pub nix_daemon_cgroup: Option<std::path::PathBuf>,
+    pub owner_active_cmd: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,8 @@ struct Given {
     hysteresis_secs: Option<String>,
     nix_gc_trigger_disk_percent: Option<String>,
     nix_gc_target_disk_percent: Option<String>,
+    nix_daemon_cgroup: Option<String>,
+    owner_active_cmd: Option<String>,
 }
 
 fn set_once(
@@ -205,6 +209,8 @@ impl RunOptions {
                 "--hysteresis-secs" => "--hysteresis-secs",
                 "--nix-gc-trigger-disk-percent" => "--nix-gc-trigger-disk-percent",
                 "--nix-gc-target-disk-percent" => "--nix-gc-target-disk-percent",
+                "--nix-daemon-cgroup" => "--nix-daemon-cgroup",
+                "--owner-active-cmd" => "--owner-active-cmd",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -246,6 +252,8 @@ impl RunOptions {
                 "--nix-gc-target-disk-percent" => {
                     set_once(&mut given.nix_gc_target_disk_percent, name, value)?;
                 },
+                "--nix-daemon-cgroup" => set_once(&mut given.nix_daemon_cgroup, name, value)?,
+                "--owner-active-cmd" => set_once(&mut given.owner_active_cmd, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -404,6 +412,14 @@ impl RunOptions {
             given.nix_gc_trigger_disk_percent.as_deref(),
             given.nix_gc_target_disk_percent.as_deref(),
         )?;
+        let nix_daemon_cgroup = given
+            .nix_daemon_cgroup
+            .map(|raw| absolute_path("--nix-daemon-cgroup", raw))
+            .transpose()?;
+        let owner_active_cmd = given
+            .owner_active_cmd
+            .map(|raw| absolute_path("--owner-active-cmd", raw))
+            .transpose()?;
         Ok(Self {
             server,
             name,
@@ -423,6 +439,8 @@ impl RunOptions {
             batch,
             gate,
             nix_gc,
+            nix_daemon_cgroup,
+            owner_active_cmd,
         })
     }
 }

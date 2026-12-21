@@ -109,6 +109,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             blocked_ci_slots_by: None,
             rooted_run_ids: Vec::new(),
             gate: None,
+            headroom: None,
         })
         .await
         .unwrap_err();
@@ -136,6 +137,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &bearer,
         ))
@@ -609,6 +611,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &bearer,
         ))
@@ -1374,6 +1377,7 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
             blocked_ci_slots_by: None,
             rooted_run_ids: Vec::new(),
             gate: None,
+            headroom: None,
         })
         .await
         .unwrap_err();
@@ -3306,6 +3310,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 blocked_ci_slots_by: blocked_ci_slots_by.map(str::to_owned),
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &bearer,
         )
@@ -3976,6 +3981,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &bearer,
         ))
@@ -4354,6 +4360,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                     reason: "root disk at 85%, limit 85%".to_owned(),
                     since: None,
                 }),
+                headroom: None,
             },
             &bearer,
         ))
@@ -4387,6 +4394,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                     reason: "root disk at 85%, limit 85%".to_owned(),
                     since: None,
                 }),
+                headroom: None,
             },
             &bearer,
         ))
@@ -4502,6 +4510,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &bearer,
         ))
@@ -4815,6 +4824,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                         blocked_ci_slots_by: None,
                         rooted_run_ids: Vec::new(),
                         gate: None,
+                        headroom: None,
                     },
                     &bearer,
                 ))
@@ -5182,6 +5192,8 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
             hysteresis: std::time::Duration::from_millis(100),
         }),
         nix_gc: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
@@ -5395,4 +5407,515 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
 
     pg_task.abort();
     drop(std::fs::remove_dir_all(&temp_root));
+}
+
+#[tokio::test]
+async fn worker_headroom_and_job_resource_sizing_end_to_end() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let admin_channel = tonic::transport::Endpoint::from_shared(served.admin_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let token = crate::testing::control_admin_token(
+        served.test_database.database_url(),
+        &served.admin_url,
+        &features::admin_permissions::Permission::CONTROL_PLANE,
+    )
+    .await;
+    let mut control =
+        ControlClient::with_interceptor(admin_channel, move |mut request: tonic::Request<()>| {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+            Ok(request)
+        });
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut worker_client = WorkerClient::new(channel);
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "sizing-proj".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "sizing-proj".to_owned(),
+            github_repo_id: 90_001,
+            installation_id: 90_002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: Some("main".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let mut pair_box = async |name: &str| {
+        let issued = control
+            .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                labels: Vec::new(),
+                ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                machine_name: Some(name.to_owned()),
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        let paired = worker_client
+            .pair(crate::proto::PairRequest {
+                pairing_token: issued.token,
+                name: name.to_owned(),
+                target: Some(crate::proto::WorkerTargetInput {
+                    target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+                }),
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 8,
+                    memory_mib: 16_384,
+                    disk_free_mib: 100_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                labels: Vec::new(),
+                max_concurrency: 2,
+                accepting_work: true,
+            })
+            .await
+            .unwrap()
+            .into_inner();
+        (paired.worker.unwrap().id, paired.bearer_token)
+    };
+
+    let (old_worker_id, old_bearer) = pair_box("old-box").await;
+    let (new_worker_id, new_bearer) = pair_box("new-box").await;
+
+    worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 8,
+                    memory_mib: 16_384,
+                    disk_free_mib: 100_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: None,
+                headroom: None,
+            },
+            &old_bearer,
+        ))
+        .await
+        .unwrap();
+
+    worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 16,
+                    memory_mib: 65_536,
+                    disk_free_mib: 200_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 1,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: None,
+                headroom: Some(crate::proto::WorkerHeadroomReport {
+                    cores_free_millicores: Some(6_500),
+                    memory_available_mib: Some(12_288),
+                    root_disk_free_mib: Some(200_000),
+                    nix_store_disk_free_mib: Some(180_000),
+                    owner_active: Some(false),
+                }),
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap();
+
+    let listed = control
+        .list_workers(crate::proto::ListWorkersRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let old_view = listed.workers.iter().find(|w| w.id == old_worker_id).unwrap();
+    assert_eq!(old_view.headroom, None, "older worker without headroom must read as unknown");
+    let new_view = listed.workers.iter().find(|w| w.id == new_worker_id).unwrap();
+    let fresh = new_view.headroom.as_ref().expect("newer worker must expose fresh headroom");
+    assert!(!fresh.stale);
+    assert_eq!(fresh.cores_free_millicores, Some(6_500));
+    assert_eq!(fresh.memory_available_mib, Some(12_288));
+    assert_eq!(fresh.root_disk_free_mib, Some(200_000));
+    assert_eq!(fresh.nix_store_disk_free_mib, Some(180_000));
+    assert_eq!(fresh.owner_active, Some(false));
+    assert!(fresh.reported_at.is_some());
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(async move {
+        drop(pg_conn.await);
+    });
+    pg.execute("ALTER TABLE workers DISABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+    pg.execute(
+        "UPDATE workers \
+         SET created_at = created_at - INTERVAL '2 minutes', \
+             headroom_reported_at = headroom_reported_at - INTERVAL '45 seconds' \
+         WHERE id = $1",
+        &[&new_worker_id],
+    )
+    .await
+    .unwrap();
+    pg.execute("ALTER TABLE workers ENABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+
+    let after_stale = control
+        .list_workers(crate::proto::ListWorkersRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    let stale_view = after_stale.workers.iter().find(|w| w.id == new_worker_id).unwrap();
+    let stale =
+        stale_view.headroom.as_ref().expect("stale worker keeps reported_at and stale flag");
+    assert!(stale.stale);
+    assert_eq!(stale.cores_free_millicores, None);
+    assert_eq!(stale.memory_available_mib, None);
+    assert_eq!(stale.root_disk_free_mib, None);
+    assert_eq!(stale.nix_store_disk_free_mib, None);
+    assert_eq!(stale.owner_active, None);
+    assert!(stale.reported_at.is_some());
+
+    let unseen = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "build-app".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let unseen_run_id = unseen.run.as_ref().unwrap().id;
+    let fetched_unseen = control
+        .get_run(crate::proto::GetRunRequest { run_id: unseen_run_id })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(fetched_unseen.jobs[0].measured_size, None);
+    let default_expected = fetched_unseen.jobs[0].expected_size.as_ref().unwrap();
+    assert_eq!(default_expected.memory_mib, 2_048);
+    assert_eq!(default_expected.cores_millicores, 2_000);
+    assert_eq!(default_expected.memory_sample_count, 0);
+    assert_eq!(
+        default_expected.memory_source,
+        i32::from(crate::proto::JobExpectedSizeSource::Default)
+    );
+
+    let leased_first = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &new_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let first_job_id = leased_first.job.as_ref().unwrap().id;
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: first_job_id,
+                lease_id: leased_first.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap();
+
+    let zero_err = worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: first_job_id,
+                lease_id: leased_first.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: Some(crate::proto::JobExecutionStats {
+                    resources: Some(crate::proto::JobResourceUsage {
+                        peak_memory_mib: Some(0),
+                        cpu_time_ms: None,
+                        cpu_cores_millicores: None,
+                        wall_time_ms: None,
+                    }),
+                    ..Default::default()
+                }),
+                summary_json: None,
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(zero_err.code(), tonic::Code::InvalidArgument);
+
+    let default_branch_samples = [
+        ("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", 1_024_u32, 1_500_u32, 3_000_u64, 2_000_u64),
+        ("cccccccccccccccccccccccccccccccccccccccc", 3_072_u32, 2_500_u32, 7_500_u64, 3_000_u64),
+        ("dddddddddddddddddddddddddddddddddddddddd", 4_096_u32, 4_000_u32, 16_000_u64, 4_000_u64),
+    ];
+
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: first_job_id,
+                lease_id: leased_first.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: Some(crate::proto::JobExecutionStats {
+                    nix_builds: Some(crate::proto::NixBuildCounts { built: 1, cached: 0 }),
+                    resources: Some(crate::proto::JobResourceUsage {
+                        peak_memory_mib: Some(default_branch_samples[0].1),
+                        cpu_time_ms: Some(default_branch_samples[0].3),
+                        cpu_cores_millicores: Some(default_branch_samples[0].2),
+                        wall_time_ms: Some(default_branch_samples[0].4),
+                    }),
+                    ..Default::default()
+                }),
+                summary_json: None,
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap();
+
+    for (sha, mem, cores, cpu_ms, wall_ms) in &default_branch_samples[1..] {
+        control
+            .trigger_run(crate::proto::TriggerRunRequest {
+                project_id: project.id,
+                trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
+                )),
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: (*sha).to_owned(),
+                actor: "lorenzolfm".to_owned(),
+                jobs: vec![crate::proto::NewJobInput {
+                    name: "build-app".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: Vec::new(),
+                    spec_json: "{}".to_owned(),
+                    max_attempts: Some(1),
+                }],
+            })
+            .await
+            .unwrap();
+        let leased = worker_client
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &new_bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        let jid = leased.job.as_ref().unwrap().id;
+        worker_client
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: jid,
+                    lease_id: leased.lease_id,
+                    lease_ttl: None,
+                    mark_running: true,
+                },
+                &new_bearer,
+            ))
+            .await
+            .unwrap();
+        worker_client
+            .complete_job(bearer_request(
+                crate::proto::CompleteJobRequest {
+                    job_id: jid,
+                    lease_id: leased.lease_id,
+                    outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                        crate::proto::JobSucceededInput { summary_markdown: None },
+                    )),
+                    stats: Some(crate::proto::JobExecutionStats {
+                        nix_builds: Some(crate::proto::NixBuildCounts { built: 1, cached: 0 }),
+                        resources: Some(crate::proto::JobResourceUsage {
+                            peak_memory_mib: Some(*mem),
+                            cpu_time_ms: Some(*cpu_ms),
+                            cpu_cores_millicores: Some(*cores),
+                            wall_time_ms: Some(*wall_ms),
+                        }),
+                        ..Default::default()
+                    }),
+                    summary_json: None,
+                },
+                &new_bearer,
+            ))
+            .await
+            .unwrap();
+    }
+
+    let pr_run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::PullRequest(
+                crate::proto::PullRequestTriggerInput {
+                    base_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
+                    pr_number: 7,
+                },
+            )),
+            ref_name: "refs/pull/7/head".to_owned(),
+            head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".to_owned(),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "build-app".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::NixBuild(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: "{}".to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let pr_run_id = pr_run.run.as_ref().unwrap().id;
+    let leased_pr = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &new_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let pr_job_id = leased_pr.job.as_ref().unwrap().id;
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: pr_job_id,
+                lease_id: leased_pr.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: pr_job_id,
+                lease_id: leased_pr.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: Some(crate::proto::JobExecutionStats {
+                    nix_builds: Some(crate::proto::NixBuildCounts { built: 1, cached: 0 }),
+                    resources: Some(crate::proto::JobResourceUsage {
+                        peak_memory_mib: Some(16),
+                        cpu_time_ms: Some(100),
+                        cpu_cores_millicores: Some(100),
+                        wall_time_ms: Some(1_000),
+                    }),
+                    ..Default::default()
+                }),
+                summary_json: None,
+            },
+            &new_bearer,
+        ))
+        .await
+        .unwrap();
+
+    let fetched_pr = control
+        .get_run(crate::proto::GetRunRequest { run_id: pr_run_id })
+        .await
+        .unwrap()
+        .into_inner();
+    let pr_measured = fetched_pr.jobs[0].measured_size.as_ref().unwrap();
+    assert_eq!(pr_measured.peak_memory_mib, Some(16));
+    assert_eq!(pr_measured.cpu_time_ms, Some(100));
+    assert_eq!(pr_measured.cpu_cores_millicores, Some(100));
+    assert_eq!(pr_measured.wall_time_ms, Some(1_000));
+    let pr_expected = fetched_pr.jobs[0].expected_size.as_ref().unwrap();
+    assert_eq!(pr_expected.memory_mib, 4_096, "PR attempt must never lower expected memory");
+    assert_eq!(pr_expected.cores_millicores, 4_000, "PR attempt must never lower expected cores");
+    assert_eq!(pr_expected.memory_sample_count, 3);
+    assert_eq!(pr_expected.memory_source, i32::from(crate::proto::JobExpectedSizeSource::Measured));
+
+    pg_task.abort();
 }

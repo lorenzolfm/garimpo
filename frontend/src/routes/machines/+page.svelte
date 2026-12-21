@@ -37,6 +37,7 @@
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
+    formatWorkerHeadroom,
     isHttpsServerUrl,
     isPairingTokenExpired,
     nextRevokeFocusTargetId,
@@ -56,6 +57,7 @@
   const machineColumns: DataTableColumns = [
     { label: "Machine", class: "whitespace-nowrap" },
     { label: "Status", class: "whitespace-nowrap" },
+    { label: "Headroom", class: "whitespace-nowrap" },
     { label: "Hardware", class: "whitespace-nowrap" },
     { label: "Slots", class: "whitespace-nowrap" },
     { label: "Labels", class: "whitespace-nowrap" },
@@ -1044,6 +1046,7 @@
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
         {@const heldSlots = formatBlockedCiSlots(worker)}
+        {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1093,6 +1096,24 @@
                     · since <Timestamp iso={worker.gate.since} />
                   </span>
                 {/if}
+              </div>
+            {/if}
+          </td>
+          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs">
+            <div
+              class={[
+                headroomSummary.stale
+                  ? "text-status-warning-text"
+                  : headroomSummary.known
+                    ? "text-fg-primary"
+                    : "text-fg-muted",
+              ]}
+            >
+              {headroomSummary.primary}
+            </div>
+            {#if headroomSummary.secondary}
+              <div class="text-[11px] text-fg-muted">
+                {headroomSummary.secondary}
               </div>
             {/if}
           </td>
@@ -1327,7 +1348,7 @@
 
         {#if row?.kind === "edit" && isEditing}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
-            <td colspan="7" class="px-4 py-3">
+            <td colspan="8" class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"

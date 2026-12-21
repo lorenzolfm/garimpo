@@ -6,12 +6,216 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAIRING_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const PAIRING_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const WORKER_OFFLINE_AFTER_DEFAULT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const WORKER_HEADROOM_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const WORKER_HEADROOM_CORES_MILLICORES_MAX: i32 = 256_000;
+pub const WORKER_HEADROOM_MEMORY_MIB_MAX: i32 = 16_777_216;
 pub const DISK_CLEAR_HEADROOM_MIB: i64 = 5 * 1024;
 pub const WORKER_DISK_GATE_ALERT_AFTER_DEFAULT: std::time::Duration =
     std::time::Duration::from_mins(15);
 
+const _: () = assert!(!WORKER_HEADROOM_MAX_AGE.is_zero());
+const _: () = assert!(WORKER_HEADROOM_MAX_AGE.as_secs() <= WORKER_OFFLINE_AFTER_DEFAULT.as_secs());
+const _: () = assert!(WORKER_HEADROOM_CORES_MILLICORES_MAX > 0);
+const _: () = assert!(WORKER_HEADROOM_MEMORY_MIB_MAX > 0);
 const _: () = assert!(DISK_CLEAR_HEADROOM_MIB > 0);
 const _: () = assert!(!WORKER_DISK_GATE_ALERT_AFTER_DEFAULT.is_zero());
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerHeadroom {
+    cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    owner_active: Option<bool>,
+}
+
+impl WorkerHeadroom {
+    #[must_use]
+    pub const fn cores_free_millicores(self) -> Option<crate::types::NonNegativeInteger> {
+        self.cores_free_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_available_mib(self) -> Option<crate::types::NonNegativeInteger> {
+        self.memory_available_mib
+    }
+
+    #[must_use]
+    pub const fn root_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.root_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn nix_store_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.nix_store_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn owner_active(self) -> Option<bool> {
+        self.owner_active
+    }
+
+    pub fn try_from_raw(
+        cores_free_millicores: Option<u32>,
+        memory_available_mib: Option<u32>,
+        root_disk_free_mib: Option<u64>,
+        nix_store_disk_free_mib: Option<u64>,
+        owner_active: Option<bool>,
+    ) -> Result<Option<Self>, crate::types::ci::InvalidValue> {
+        let cores_free_millicores = cores_free_millicores
+            .map(|raw| {
+                let value = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= WORKER_HEADROOM_CORES_MILLICORES_MAX)
+                    .ok_or_else(|| {
+                        crate::types::ci::InvalidValue::new(
+                            "cores_free_millicores must be in 0..=256000",
+                        )
+                    })?;
+                crate::types::NonNegativeInteger::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("cores_free_millicores invalid")
+                })
+            })
+            .transpose()?;
+        let memory_available_mib = memory_available_mib
+            .map(|raw| {
+                let value = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= WORKER_HEADROOM_MEMORY_MIB_MAX)
+                    .ok_or_else(|| {
+                        crate::types::ci::InvalidValue::new(
+                            "memory_available_mib must be in 0..=16777216",
+                        )
+                    })?;
+                crate::types::NonNegativeInteger::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("memory_available_mib invalid")
+                })
+            })
+            .transpose()?;
+        let root_disk_free_mib = root_disk_free_mib
+            .map(|raw| {
+                let value = i64::try_from(raw).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("root_disk_free_mib out of range")
+                })?;
+                crate::types::NonNegativeBigint::try_from(value)
+                    .map_err(|_| crate::types::ci::InvalidValue::new("root_disk_free_mib invalid"))
+            })
+            .transpose()?;
+        let nix_store_disk_free_mib = nix_store_disk_free_mib
+            .map(|raw| {
+                let value = i64::try_from(raw).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("nix_store_disk_free_mib out of range")
+                })?;
+                crate::types::NonNegativeBigint::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("nix_store_disk_free_mib invalid")
+                })
+            })
+            .transpose()?;
+        if cores_free_millicores.is_none()
+            && memory_available_mib.is_none()
+            && root_disk_free_mib.is_none()
+            && nix_store_disk_free_mib.is_none()
+            && owner_active.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            cores_free_millicores,
+            memory_available_mib,
+            root_disk_free_mib,
+            nix_store_disk_free_mib,
+            owner_active,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredWorkerHeadroom {
+    pub headroom: WorkerHeadroom,
+    pub reported_at: time::OffsetDateTime,
+}
+
+impl StoredWorkerHeadroom {
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+        memory_available_mib: Option<crate::types::NonNegativeInteger>,
+        root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+        nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+        owner_active: Option<bool>,
+        reported_at: Option<time::OffsetDateTime>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let any_field = cores_free_millicores.is_some()
+            || memory_available_mib.is_some()
+            || root_disk_free_mib.is_some()
+            || nix_store_disk_free_mib.is_some()
+            || owner_active.is_some();
+        if cores_free_millicores.is_some_and(|v| *v > WORKER_HEADROOM_CORES_MILLICORES_MAX)
+            || memory_available_mib.is_some_and(|v| *v > WORKER_HEADROOM_MEMORY_MIB_MAX)
+        {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has out-of-range headroom columns", *worker_id).into(),
+            )));
+        }
+        match (reported_at, any_field) {
+            (None, false) => Ok(None),
+            (Some(reported_at), true) => Ok(Some(Self {
+                headroom: WorkerHeadroom {
+                    cores_free_millicores,
+                    memory_available_mib,
+                    root_disk_free_mib,
+                    nix_store_disk_free_mib,
+                    owner_active,
+                },
+                reported_at,
+            })),
+            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has inconsistent headroom columns", *worker_id).into(),
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveWorkerHeadroom {
+    Unknown,
+    Stale { reported_at: time::OffsetDateTime, age_seconds: u64 },
+    Fresh { headroom: WorkerHeadroom, reported_at: time::OffsetDateTime, age_seconds: u64 },
+}
+
+impl LiveWorkerHeadroom {
+    #[must_use]
+    pub fn resolve(
+        status: crate::types::WorkerStatus,
+        stored: Option<StoredWorkerHeadroom>,
+        now: time::OffsetDateTime,
+    ) -> Self {
+        let Some(stored) = stored else {
+            return Self::Unknown;
+        };
+        let delta = (now - stored.reported_at).max(time::Duration::ZERO);
+        let age_seconds = u64::try_from(delta.whole_seconds()).unwrap_or(u64::MAX);
+        let max_age = time::Duration::try_from(WORKER_HEADROOM_MAX_AGE)
+            .unwrap_or_else(|_| unreachable!("WORKER_HEADROOM_MAX_AGE fits in time::Duration"));
+        if matches!(
+            status,
+            crate::types::WorkerStatus::Offline | crate::types::WorkerStatus::Revoked
+        ) || delta > max_age
+        {
+            Self::Stale { reported_at: stored.reported_at, age_seconds }
+        } else {
+            Self::Fresh { headroom: stored.headroom, reported_at: stored.reported_at, age_seconds }
+        }
+    }
+
+    #[must_use]
+    pub const fn fresh(self) -> Option<WorkerHeadroom> {
+        match self {
+            Self::Fresh { headroom, .. } => Some(headroom),
+            Self::Unknown | Self::Stale { .. } => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerGateReport {
@@ -187,6 +391,7 @@ pub struct Worker {
     pub lifecycle: WorkerLifecycle,
     pub target: crate::types::ci::WorkerTarget,
     pub hardware: WorkerHardware,
+    pub headroom: Option<Box<StoredWorkerHeadroom>>,
     pub capabilities: crate::types::ci::WorkerCapabilities,
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
@@ -232,6 +437,12 @@ struct WorkerRow {
     gate_reason: Option<crate::types::ci::GateReason>,
     gated_since: Option<time::OffsetDateTime>,
     disk_gate_alerted_at: Option<time::OffsetDateTime>,
+    headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_owner_active: Option<bool>,
+    headroom_reported_at: Option<time::OffsetDateTime>,
 }
 
 impl Worker {
@@ -266,6 +477,12 @@ impl Worker {
             gate_reason,
             gated_since,
             disk_gate_alerted_at,
+            headroom_cores_free_millicores,
+            headroom_memory_available_mib,
+            headroom_root_disk_free_mib,
+            headroom_nix_store_disk_free_mib,
+            headroom_owner_active,
+            headroom_reported_at,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -359,12 +576,23 @@ impl Worker {
                 )));
             },
         };
+        let headroom = StoredWorkerHeadroom::from_columns(
+            id,
+            headroom_cores_free_millicores,
+            headroom_memory_available_mib,
+            headroom_root_disk_free_mib,
+            headroom_nix_store_disk_free_mib,
+            headroom_owner_active,
+            headroom_reported_at,
+        )?
+        .map(Box::new);
         Ok(Self {
             id,
             name,
             lifecycle,
             target,
             hardware: WorkerHardware { cpu_cores, memory_mib, disk_free_mib },
+            headroom,
             capabilities,
             labels,
             max_concurrency,
@@ -373,6 +601,11 @@ impl Worker {
             created_at,
             last_heartbeat_at,
         })
+    }
+
+    #[must_use]
+    pub fn live_headroom(&self, now: time::OffsetDateTime) -> LiveWorkerHeadroom {
+        LiveWorkerHeadroom::resolve(self.lifecycle.status(), self.headroom.as_deref().copied(), now)
     }
 }
 
@@ -597,10 +830,15 @@ pub async fn heartbeat(
         accepting_work,
         blocked_ci_slots,
         None,
+        None,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat updates worker state, gate, and headroom atomically"
+)]
 pub async fn heartbeat_with_gate(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
@@ -609,6 +847,7 @@ pub async fn heartbeat_with_gate(
     accepting_work: bool,
     blocked_ci_slots: Option<&BlockedCiSlots>,
     gate: Option<&WorkerGateReport>,
+    headroom: Option<&WorkerHeadroom>,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
@@ -660,6 +899,24 @@ pub async fn heartbeat_with_gate(
     let clamped_blocked =
         blocked_ci_slots.and_then(|hold| hold.clamp_for_concurrency(current.max_concurrency));
     let (blocked_count, blocked_by) = blocked_ci_slots_columns(clamped_blocked.as_ref());
+    let (
+        next_headroom_cores,
+        next_headroom_mem,
+        next_headroom_root_disk,
+        next_headroom_nix_disk,
+        next_headroom_owner,
+        next_headroom_reported_at,
+    ) = match headroom {
+        Some(report) => (
+            report.cores_free_millicores(),
+            report.memory_available_mib(),
+            report.root_disk_free_mib(),
+            report.nix_store_disk_free_mib(),
+            report.owner_active(),
+            Some(now.get()),
+        ),
+        None => (None, None, None, None, None, None),
+    };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -687,6 +944,12 @@ pub async fn heartbeat_with_gate(
         crate::schema::workers::gate_reason.eq(next_reason),
         crate::schema::workers::gated_since.eq(next_since),
         crate::schema::workers::disk_gate_alerted_at.eq(next_alerted),
+        crate::schema::workers::headroom_cores_free_millicores.eq(next_headroom_cores),
+        crate::schema::workers::headroom_memory_available_mib.eq(next_headroom_mem),
+        crate::schema::workers::headroom_root_disk_free_mib.eq(next_headroom_root_disk),
+        crate::schema::workers::headroom_nix_store_disk_free_mib.eq(next_headroom_nix_disk),
+        crate::schema::workers::headroom_owner_active.eq(next_headroom_owner),
+        crate::schema::workers::headroom_reported_at.eq(next_headroom_reported_at),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -1040,6 +1303,16 @@ pub async fn revoke_worker_detailed(
         crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
         crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
         crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::headroom_cores_free_millicores
+            .eq(None::<crate::types::NonNegativeInteger>),
+        crate::schema::workers::headroom_memory_available_mib
+            .eq(None::<crate::types::NonNegativeInteger>),
+        crate::schema::workers::headroom_root_disk_free_mib
+            .eq(None::<crate::types::NonNegativeBigint>),
+        crate::schema::workers::headroom_nix_store_disk_free_mib
+            .eq(None::<crate::types::NonNegativeBigint>),
+        crate::schema::workers::headroom_owner_active.eq(None::<bool>),
+        crate::schema::workers::headroom_reported_at.eq(None::<time::OffsetDateTime>),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)

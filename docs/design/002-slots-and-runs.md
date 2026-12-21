@@ -7,7 +7,9 @@ fuzzing and mutation testing, specifies behavior at the edges (overrunning a slo
 and crashes), and records the contract of the pure `scheduler` crate (issues #1 and #9).
 
 The v1 model favors simplicity and predictable scheduling while keeping clean seams so planned
-extensions fit without redefining core terms.
+extensions fit without redefining core terms. For the resource-aware placement design across
+workers (live worker headroom, per-job sizing, and planned budget-based placement), see
+[008-placement.md](008-placement.md).
 
 ## Core Definitions
 

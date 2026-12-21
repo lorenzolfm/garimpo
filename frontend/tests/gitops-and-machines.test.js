@@ -2108,4 +2108,84 @@ describe("machines page", () => {
       "/schedule?machine=box%2F1%20%26%202",
     );
   });
+
+  it("renders fresh, stale, and unknown worker headroom cleanly", () => {
+    const now = new Date("2026-12-21T16:00:00.000Z");
+    const fresh = machinesLib.formatWorkerHeadroom(
+      {
+        coresFreeMillicores: 4200,
+        memoryAvailableMib: 12288,
+        rootDiskFreeMib: "102400",
+        nixStoreDiskFreeMib: "81920",
+        ownerActive: false,
+        reportedAt: "2026-12-21T15:59:52.000Z",
+        stale: false,
+      },
+      now,
+    );
+    assert.equal(fresh.primary, "4.2c free · 12.0 GiB avail");
+    assert.match(fresh.secondary ?? "", /root 100\.0 GiB · store 80\.0 GiB · owner away · 8s ago/);
+    assert.equal(fresh.stale, false);
+    assert.equal(fresh.known, true);
+
+    const stale = machinesLib.formatWorkerHeadroom(
+      {
+        coresFreeMillicores: null,
+        memoryAvailableMib: null,
+        rootDiskFreeMib: null,
+        nixStoreDiskFreeMib: null,
+        ownerActive: null,
+        reportedAt: "2026-12-21T15:59:00.000Z",
+        stale: true,
+      },
+      now,
+    );
+    assert.equal(stale.primary, "unknown (stale)");
+    assert.equal(stale.secondary, "last reported 1m ago");
+    assert.equal(stale.stale, true);
+    assert.equal(stale.known, false);
+
+    const unknown = machinesLib.formatWorkerHeadroom(null, now);
+    assert.equal(unknown.primary, "unknown");
+    assert.equal(unknown.secondary, null);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "11",
+              name: "desktop",
+              status: "online",
+              headroom: {
+                coresFreeMillicores: 24000,
+                memoryAvailableMib: 49152,
+                rootDiskFreeMib: "204800",
+                nixStoreDiskFreeMib: "204800",
+                ownerActive: true,
+                reportedAt: "2026-12-21T15:59:55.000Z",
+                stale: false,
+              },
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 32,
+              memoryMib: 61440,
+              diskFreeMib: "204800",
+              capabilities: ["nix"],
+              labels: ["desktop"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, /24\.0c free · 48\.0 GiB avail/);
+    assert.match(body, /owner active/);
+  });
 });

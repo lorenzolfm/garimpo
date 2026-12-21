@@ -1228,7 +1228,15 @@ pub struct RunWithJobs {
     pub jobs: Vec<JobRecord>,
     pub deploy_waits: DeployWaits,
     pub wait_reasons: JobWaitReasons,
+    pub measured_sizes: crate::queries::job_resources::JobMeasuredSizes,
+    pub expected_sizes: crate::queries::job_resources::JobExpectedSizes,
     pub annotations: Vec<RunAnnotationRecord>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct JobAttemptResourceReport {
+    pub usage: crate::queries::job_resources::JobResourceUsage,
+    pub from_cache: bool,
 }
 
 pub type DeployWaits = std::collections::BTreeSet<crate::types::JobId>;
@@ -1514,6 +1522,71 @@ async fn job_wait_reasons_for_records(
 ) -> Result<JobWaitReasons, crate::Error> {
     let targets = wait_targets_for_records(jobs);
     load_job_wait_reasons(connection, &targets).await
+}
+
+async fn load_job_sizes_for_records(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    jobs: &[JobRecord],
+) -> Result<
+    (
+        crate::queries::job_resources::JobMeasuredSizes,
+        crate::queries::job_resources::JobExpectedSizes,
+    ),
+    crate::Error,
+> {
+    let measured_targets: Vec<(crate::types::JobId, crate::types::NonNegativeSmallint)> =
+        jobs.iter().map(|job| (job.id, job.attempt)).collect();
+    let expected_keys: Vec<(crate::types::JobName, crate::types::WorkerArch)> =
+        jobs.iter().map(|job| (job.name.clone(), job.required_arch)).collect();
+    let measured =
+        crate::queries::job_resources::load_measured_sizes_for_jobs(connection, &measured_targets)
+            .await?;
+    let expected =
+        crate::queries::job_resources::load_expected_sizes(connection, project_id, &expected_keys)
+            .await?;
+    Ok((measured, expected))
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+struct ProjectDefaultBranchRow {
+    default_branch: crate::types::NonEmptyText,
+}
+
+async fn run_is_default_branch(
+    connection: &mut crate::ReadConnection<'_>,
+    run_row: &RunRow,
+) -> Result<bool, crate::Error> {
+    if run_row.trigger_event == crate::types::RunTriggerEvent::PullRequest {
+        return Ok(false);
+    }
+    let row: ProjectDefaultBranchRow = crate::schema::projects::table
+        .filter(crate::schema::projects::id.eq(run_row.project_id))
+        .select(ProjectDefaultBranchRow::as_select())
+        .load_one(connection)
+        .await?;
+    let expected_ref = format!("refs/heads/{}", &*row.default_branch);
+    Ok(run_row.ref_name.as_str() == expected_ref)
+}
+
+fn resolve_wall_time_ms(
+    reported: Option<crate::types::PositiveBigint>,
+    started_at: Option<time::OffsetDateTime>,
+    finished_at: time::OffsetDateTime,
+) -> Option<crate::types::PositiveBigint> {
+    if reported.is_some() {
+        return reported;
+    }
+    let started = started_at?;
+    let delta_ms = (finished_at - started).whole_milliseconds();
+    if delta_ms <= 0 {
+        return None;
+    }
+    let bounded = i64::try_from(delta_ms)
+        .unwrap_or(crate::queries::job_resources::JOB_WALL_TIME_MS_MAX)
+        .min(crate::queries::job_resources::JOB_WALL_TIME_MS_MAX);
+    crate::types::PositiveBigint::try_from(bounded).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2061,12 +2134,16 @@ async fn insert_run(
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
         run,
         jobs,
         deploy_waits,
         wait_reasons,
+        measured_sizes,
+        expected_sizes,
         annotations: Vec::new(),
     })))
 }
@@ -2174,8 +2251,18 @@ pub async fn get_run(
         job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     let annotations = list_run_annotations(connection, run_id).await?;
-    Ok(Some(RunWithJobs { run, jobs, deploy_waits, wait_reasons, annotations }))
+    Ok(Some(RunWithJobs {
+        run,
+        jobs,
+        deploy_waits,
+        wait_reasons,
+        measured_sizes,
+        expected_sizes,
+        annotations,
+    }))
 }
 
 const WATCH_RUNS_BATCH_MAX: usize = 64;
@@ -2249,19 +2336,76 @@ pub async fn read_runs_for_watch(
     let all_targets: Vec<JobWaitTarget> =
         jobs_by_run.values().flat_map(|jobs| wait_targets_for_records(jobs)).collect();
     let mut all_wait_reasons = load_job_wait_reasons(connection, &all_targets).await?;
+    let all_measured_targets: Vec<(crate::types::JobId, crate::types::NonNegativeSmallint)> =
+        jobs_by_run
+            .values()
+            .flat_map(|jobs| jobs.iter().map(|job| (job.id, job.attempt)))
+            .collect();
+    let mut all_measured_sizes = crate::queries::job_resources::load_measured_sizes_for_jobs(
+        connection,
+        &all_measured_targets,
+    )
+    .await?;
+    let mut expected_keys_by_project: std::collections::BTreeMap<
+        crate::types::ProjectId,
+        std::collections::BTreeSet<(crate::types::JobName, crate::types::WorkerArch)>,
+    > = std::collections::BTreeMap::new();
+    for run_row in &run_rows {
+        if let Some(jobs) = jobs_by_run.get(&run_row.id) {
+            let entry = expected_keys_by_project.entry(run_row.project_id).or_default();
+            for job in jobs {
+                entry.insert((job.name.clone(), job.required_arch));
+            }
+        }
+    }
+    let mut expected_sizes_by_project: std::collections::BTreeMap<
+        crate::types::ProjectId,
+        crate::queries::job_resources::JobExpectedSizes,
+    > = std::collections::BTreeMap::new();
+    for (project_id, keys) in expected_keys_by_project {
+        let key_vec: Vec<(crate::types::JobName, crate::types::WorkerArch)> =
+            keys.into_iter().collect();
+        let mut merged = crate::queries::job_resources::JobExpectedSizes::new();
+        for chunk in key_vec.chunks(crate::queries::job_resources::EXPECTED_SIZE_KEYS_BATCH_MAX) {
+            let loaded =
+                crate::queries::job_resources::load_expected_sizes(connection, project_id, chunk)
+                    .await?;
+            merged.extend(loaded);
+        }
+        expected_sizes_by_project.insert(project_id, merged);
+    }
     let mut results = Vec::with_capacity(run_rows.len());
     for run_row in run_rows {
         let run = RunRecord::from_row(run_row)?;
         let jobs = jobs_by_run.remove(&run.id).unwrap_or_default();
         let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
         let mut wait_reasons = JobWaitReasons::new();
+        let mut measured_sizes = crate::queries::job_resources::JobMeasuredSizes::new();
+        let mut expected_sizes = crate::queries::job_resources::JobExpectedSizes::new();
+        let project_expected = expected_sizes_by_project.get(&run.project_id);
         for job in &jobs {
             if let Some(reason) = all_wait_reasons.remove(&job.id) {
                 wait_reasons.insert(job.id, reason);
             }
+            if let Some(usage) = all_measured_sizes.remove(&job.id) {
+                measured_sizes.insert(job.id, usage);
+            }
+            if let Some(expected_map) = project_expected
+                && let Some(expected) = expected_map.get(&(job.name.clone(), job.required_arch))
+            {
+                expected_sizes.insert((job.name.clone(), job.required_arch), *expected);
+            }
         }
         let annotations = annotations_by_run.remove(&run.id).unwrap_or_default();
-        results.push(RunWithJobs { run, jobs, deploy_waits, wait_reasons, annotations });
+        results.push(RunWithJobs {
+            run,
+            jobs,
+            deploy_waits,
+            wait_reasons,
+            measured_sizes,
+            expected_sizes,
+            annotations,
+        });
     }
     Ok(results)
 }
@@ -2455,13 +2599,18 @@ async fn apply_cancellation(
     let jobs: Vec<JobRecord> =
         job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     let annotations = list_run_annotations_write(connection, run_id).await?;
+    let run = RunRecord::from_row(updated_run_row)?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     notify_run_changed(connection, run_id).await?;
     Ok(CancelRunDetailedOutcome::Cancelled {
         run: Box::new(RunWithJobs {
-            run: RunRecord::from_row(updated_run_row)?,
+            run,
             jobs,
             deploy_waits: DeployWaits::new(),
             wait_reasons: JobWaitReasons::new(),
+            measured_sizes,
+            expected_sizes,
             annotations,
         }),
         newly_cancelled,
@@ -4260,9 +4409,22 @@ async fn try_requeue_job(
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
     completion: &JobCompletion,
+    resources: Option<&JobAttemptResourceReport>,
 ) -> Result<Option<CompleteJobOutcome>, crate::Error> {
     let now = connection.now();
     let infrastructure = matches!(completion, JobCompletion::InfraFailed { .. });
+    let prior_started_at: Option<time::OffsetDateTime> = if !infrastructure
+        && resources.is_none_or(|report| report.usage.wall_time_ms().is_none())
+    {
+        crate::schema::jobs::table
+            .filter(crate::schema::jobs::id.eq(job_id))
+            .select(crate::schema::jobs::started_at)
+            .load_at_most_one(connection)
+            .await?
+            .flatten()
+    } else {
+        None
+    };
     let attempts = crate::schema::jobs::attempt.cast::<diesel::sql_types::SmallInt>();
     let limit = crate::schema::jobs::max_attempts.cast::<diesel::sql_types::SmallInt>();
     let lost_count = crate::queries::sql_functions::coalesce_integer(
@@ -4334,6 +4496,40 @@ async fn try_requeue_job(
         };
         keep_attempt_outcomes(connection, &[finished]).await?;
     }
+    if !infrastructure && let Ok(attempt) = crate::types::PositiveSmallint::try_from(*job.attempt) {
+        let outcome = match completion {
+            JobCompletion::Failed { .. } => {
+                crate::queries::job_resources::RecordableAttemptOutcome::Failed
+            },
+            JobCompletion::TimedOut { .. } => {
+                crate::queries::job_resources::RecordableAttemptOutcome::TimedOut
+            },
+            _ => unreachable!("non-infra try_requeue_job only handles Failed and TimedOut"),
+        };
+        let report = resources.copied().unwrap_or_default();
+        let wall_time_ms =
+            resolve_wall_time_ms(report.usage.wall_time_ms(), prior_started_at, now.get());
+        let usage = report.usage.with_wall_time_ms(wall_time_ms);
+        let is_default_branch = run_is_default_branch(connection, run_row).await?;
+        crate::queries::job_resources::record_job_attempt_resources(
+            connection,
+            &crate::queries::job_resources::RecordJobAttemptResourcesInput {
+                job_id,
+                attempt,
+                project_id: run_row.project_id,
+                job_name: &job.name,
+                required_arch: job.required_arch,
+                job_kind: job.kind,
+                worker_id,
+                outcome,
+                is_default_branch,
+                from_cache: report.from_cache,
+                usage,
+                recorded_at: now.get(),
+            },
+        )
+        .await?;
+    }
     let run = bump_run_version_locked(connection, run_row).await?;
     Ok(Some(CompleteJobOutcome::Requeued { job: Box::new(job), run: Box::new(run) }))
 }
@@ -4355,10 +4551,15 @@ pub async fn complete_job(
         completion,
         None,
         root_flake_has_x86_64_linux_checks,
+        None,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "atomic job completion records outcome, summary, flake checks, and measured resources"
+)]
 pub async fn complete_job_with_summary(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
@@ -4367,6 +4568,7 @@ pub async fn complete_job_with_summary(
     completion: &JobCompletion,
     summary_json: Option<&serde_json::Value>,
     root_flake_has_x86_64_linux_checks: Option<bool>,
+    resources: Option<&JobAttemptResourceReport>,
 ) -> Result<CompleteJobOutcome, crate::Error> {
     assert!(
         summary_json.is_none_or(serde_json::Value::is_object),
@@ -4383,7 +4585,8 @@ pub async fn complete_job_with_summary(
             | JobCompletion::TimedOut { .. }
             | JobCompletion::InfraFailed { .. }
     ) && let Some(requeued) =
-        try_requeue_job(connection, &run_row, worker_id, job_id, lease_id, completion).await?
+        try_requeue_job(connection, &run_row, worker_id, job_id, lease_id, completion, resources)
+            .await?
     {
         return Ok(requeued);
     }
@@ -4520,8 +4723,37 @@ pub async fn complete_job_with_summary(
         }
         return Ok(CompleteJobOutcome::StaleLease);
     };
+    let job_started_at = row.started_at;
     let job = JobRecord::from_row(row)?;
     assert_eq!(job.lifecycle.state(), target_state);
+    if let Some(outcome) =
+        crate::queries::job_resources::RecordableAttemptOutcome::try_from_job_state(target_state)
+        && let Ok(attempt) = crate::types::PositiveSmallint::try_from(*job.attempt)
+    {
+        let report = resources.copied().unwrap_or_default();
+        let wall_time_ms =
+            resolve_wall_time_ms(report.usage.wall_time_ms(), job_started_at, now.get());
+        let usage = report.usage.with_wall_time_ms(wall_time_ms);
+        let is_default_branch = run_is_default_branch(connection, &run_row).await?;
+        crate::queries::job_resources::record_job_attempt_resources(
+            connection,
+            &crate::queries::job_resources::RecordJobAttemptResourcesInput {
+                job_id,
+                attempt,
+                project_id: run_row.project_id,
+                job_name: &job.name,
+                required_arch: job.required_arch,
+                job_kind: job.kind,
+                worker_id,
+                outcome,
+                is_default_branch,
+                from_cache: report.from_cache,
+                usage,
+                recorded_at: now.get(),
+            },
+        )
+        .await?;
+    }
     if target_state == crate::types::JobState::Succeeded {
         crate::queries::nix_cache::publish_uploads(connection, job_id, lease_id).await?;
     }
@@ -5972,12 +6204,16 @@ pub async fn rerun_run(
     let run = resume_run_locked(connection, &locked.run).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
+    let (measured_sizes, expected_sizes) =
+        load_job_sizes_for_records(connection, run.project_id, &jobs).await?;
     let annotations = list_run_annotations_write(connection, run.id).await?;
     Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs {
         run,
         jobs,
         deploy_waits,
         wait_reasons,
+        measured_sizes,
+        expected_sizes,
         annotations,
     })))
 }

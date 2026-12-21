@@ -5401,6 +5401,8 @@ async fn spawn_test_worker(
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
         nix_gc: None,
     };
     let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
@@ -6125,6 +6127,8 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
         gate: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
         nix_gc: None,
     };
     let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();

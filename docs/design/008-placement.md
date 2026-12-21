@@ -1,0 +1,313 @@
+# Resource-Aware Placement and Live Headroom
+
+This document specifies the design for placing jobs across all able workers by live
+resources (issue #528) and tracks which parts exist after each step.
+
+For lease priority, aging, dedicated lanes, Nix roots, and slot booking, see
+[002-slots-and-runs.md](002-slots-and-runs.md).
+
+## Problem
+
+Garimpo originally placed jobs with fixed per-worker slot counts and first-come pull
+leasing:
+
+- **Fixed slots ignore job size and live load.** `homelab-2` runs four builds at once
+  whether they are 21-second lints or multi-gigabyte Rust builds. Four lints wait behind
+  four long builds; raising fixed slots to six stalled the node on memory on 2026-12-19.
+- **No worker headroom telemetry.** Workers reported static totals (`WorkerHardware`:
+  total cores, total RAM, state-dir free disk), never free cores or available memory now.
+- **First-come pull never compares workers.** A job went to whichever matching worker
+  asked first, and projects pinned `default_labels = ["homelab-2"]`, leaving faster
+  workstations (such as the 32-thread / 60 GiB desktop) idle.
+- **All-or-nothing workstation gates.** Workstations stopped every job on the first key
+  press and ran nothing while the owner worked, even when mostly idle, while host Nix
+  daemon builds ran outside the worker unit's `Nice` / memory limits.
+
+Measured on 2026-12-21 after dedicated eval and cached-build lanes (#524): real builds and
+steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for a
+`homelab-2` build slot.
+
+## Design Principles
+
+1. **Hard rules come first and are never traded for speed.** Architecture and OS,
+   capabilities, required labels, deploy-worker isolation (#464), and each worker's rule
+   for whose code it accepts are strict eligibility filters.
+2. **Every job has a measured size.** Garimpo learns each job's peak memory and cores from
+   its own past default-branch measurements on workers, with a safe default for unseen
+   jobs. Nothing a pull request controls can lower a job's expected size.
+3. **Every worker reports live headroom.** Heartbeats carry free cores, available memory,
+   root and Nix store free disk, owner presence, and gate refusal state. Stale reports
+   count as unknown, never as free.
+4. **Budget-based concurrency replaces fixed slots.** A worker accepts jobs that fit its
+   configured CPU/memory budget minus active expected sizes, bounded by live headroom.
+5. **Best able worker at start time.** Ready jobs go to the able worker with the most
+   headroom remaining after placing the job, plus a bounded store-warmth bonus and an
+   owner-present penalty, decided when the job starts.
+6. **Personal machines back off in steps.** Workstations carry separate away and present
+   budgets, stop taking new jobs before shedding the cheapest-to-redo job under pressure,
+   and run Nix builds at low CPU/IO priority inside memory bounds.
+7. **No work is lost.** Shed or lost jobs return to the queue and run on any able worker.
+8. **Everything is visible.** Per worker: live headroom, headroom age, owner activity,
+   and gate reason. Per job: measured attempt size, expected size, wait reason, and
+   placement decision.
+
+## Rollout Status
+
+| Step | Issue | Scope | Status |
+| --- | --- | --- | --- |
+| 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
+| 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | Planned |
+| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | Planned |
+| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
+| 5 | #533 | Mutation runs on the desktop batch lane | Planned |
+
+After Step 1 (#529), **lease order, lanes, fixed slot counts, and labels behave identically
+to before**. Only observation, persistence, visibility, and metrics are active.
+
+---
+
+## Step 1 (#529 — Implemented): Live Headroom and Job Sizing
+
+### 1. Worker Live Headroom
+
+Workers attach an optional `WorkerHeadroomReport` to every `HeartbeatRequest` (every 10s).
+An older worker that omits `headroom` continues to work; its headroom reads as unknown.
+
+#### Memory Available (`memory_available_mib`)
+
+- **Linux:** Takes the minimum (tightest bound) of:
+  1. Host `MemAvailable` from `/proc/meminfo` (kernel reclaimable-aware available memory).
+  2. The worker's own cgroup v2 effective available memory, walking ancestors from
+     `/proc/self/cgroup` (`0::...`) up to `/sys/fs/cgroup` (bounded depth 32). At each
+     ancestor with a finite `memory.max` or `memory.high`, effective limit is
+     `min(memory.max, memory.high)` and working set is
+     `memory.current - inactive_file` (from `memory.stat`, matching cAdvisor working set so
+     reclaimable page cache does not falsely trigger zero headroom). Available is
+     `limit - working_set`.
+  3. The Nix daemon cgroup's effective available memory (checked at `--nix-daemon-cgroup`
+     when set, or auto-probed at `/sys/fs/cgroup/system.slice/nix-daemon.service` when Nix
+     is enabled).
+  Reporting against the tightest limit ensures containerized workers such as `homelab-2`
+  (Kubernetes pod `resources.limits.memory`) and cgroup-limited Nix daemons never report
+  the host node's unreserved total as free.
+- **macOS:** Reads `vm_stat` and computes
+  `(Pages free + Pages inactive + Pages speculative) * page_size`, avoiding double-counting
+  purgeable pages that overlap inactive pages.
+
+#### CPU Cores Free (`cores_free_millicores`)
+
+Reported in millicores (`1000` = 1.0 core), matching `BatchLaneCapacity` and `garimpo.toml`.
+
+- **Linux:** Takes the minimum of host free millicores, worker cgroup free millicores, and
+  Nix daemon cgroup free millicores:
+  - *Host free cores:* Computed from the `/proc/stat` `(idle + iowait) / total` tick delta
+    between heartbeats (`host_cores * 1000 * delta_idle / delta_total`). On the very first
+    heartbeat before a delta exists, falls back to `/proc/loadavg` 1-minute load
+    (`max(0, host_cores - load1)`). Unlike load average alone—which includes uninterruptible
+    disk sleep (`D` state) and decays slowly—`/proc/stat` deltas reflect actual CPU
+    headroom over the 10-second heartbeat window.
+  - *Pressure Stall Information (PSI):* When `/proc/pressure/cpu` reports `some avg10 > 0`,
+    host free millicores are scaled by `(100 - avg10) / 100` so scheduler contention
+    conservatively discounts apparent idle gaps.
+  - *Cgroup accounting:* When the worker cgroup or Nix daemon cgroup has a finite `cpu.max`
+    (`quota / period`), free millicores equal
+    `limit_millicores - (delta_usage_usec * 1000 / elapsed_usec)` from `cpu.stat`.
+- **macOS:** Computes `max(0, host_cores - load1)` from `sysctl -n vm.loadavg`.
+
+#### Disk Free, Owner Presence, and Gate Refusal
+
+- **Disk free:** `statvfs("/")` (`root_disk_free_mib`) and `statvfs("/nix/store")`
+  (`nix_store_disk_free_mib`, omitted if `/nix/store` does not exist).
+- **Owner presence (`owner_active`):**
+  1. If `--owner-active-cmd <path>` is configured, uses its exit status (`0` = active,
+     `1` = away, other/timeout = unknown).
+  2. Else if the availability gate is currently vetoed with `WorkerGateKind::Idle`, reports
+     `true`.
+  3. Else on Linux, reads `/run/systemd/seats/seat0` and the active session file in
+     `/run/systemd/sessions/` (no subprocess): headless servers and containers without
+     `seat0` report `false`; an active local user session (`STATE=active`, `CLASS=user`,
+     `REMOTE=no`) reports `true`, otherwise `false`.
+  4. On macOS, parses `HIDIdleTime` from `ioreg -c IOHIDSystem`: idle `< 300s` reports
+     `true`, `>= 300s` reports `false`, unavailable reports unknown.
+- **Gate refusal:** Already reported once via `WorkerGateState { kind, reason, since }`
+  (#526 / #527) on `HeartbeatRequest`, `Worker`, MCP `list_workers`, and `/machines`.
+
+#### Server Storage and Staleness Rule
+
+The server stores `headroom_reported_at` using its own **database clock** (immune to worker
+clock skew) alongside the five headroom columns on `workers`, constrained by
+`workers_headroom_consistent` and `workers_timestamps_ordered`.
+
+- **Staleness age (`WORKER_HEADROOM_MAX_AGE`):** **`30 seconds`** (three 10-second
+  heartbeat intervals, below the 35-second `WORKER_OFFLINE_AFTER_DEFAULT` offline timeout).
+- Any report older than 30 seconds—or any worker in `offline` status—resolves to
+  `LiveWorkerHeadroom::Stale`: all resource values (`cores_free_millicores`,
+  `memory_available_mib`, disk, `owner_active`) read as **unknown (`null`)**, never as
+  free, while `reported_at`, `age_seconds`, and `stale: true` remain visible for diagnosis.
+- Workers that are `revoked` (which clears `headroom_reported_at`) or have never sent
+  headroom (such as older versions during a rolling upgrade) resolve to
+  `LiveWorkerHeadroom::Unknown`.
+
+### 2. Per-Job Attempt Resource Measurement
+
+Each finished or retried non-infrastructure job attempt inserts a row into
+`job_attempt_resources (job_id, attempt)` holding:
+
+- `peak_memory_mib` (`positive_integer`, nullable, `1..=1_048_576`)
+- `cpu_time_ms` (`positive_bigint`, nullable, `1..=5_529_600_000`)
+- `cpu_cores_millicores` (`positive_integer`, nullable, `1..=256_000`; computed as
+  `ceil(cpu_time_ms * 1000 / wall_time_ms)`)
+- `wall_time_ms` (`positive_bigint`, nullable, `1..=172_800_000`; falls back to server
+  `finished_at - started_at`)
+
+Every measured column uses a strictly positive SQL domain (`>= 1`) and `NULL` for unknown,
+making it impossible to record an unmeasured size as `0`.
+
+#### Measuring Nix Builds (`nix-daemon`) and Error Bounds
+
+Because `nix build` delegates compilation to `nix-daemon`, measuring only the `nix` CLI
+client process would grossly under-report build size. The worker uses a three-tier
+strategy:
+
+1. **Tier 1 — Per-build cgroup v2 (`nix.settings.use-cgroups = true`, Linux):**
+   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups = lib.mkDefault true`.
+   While `nix build` runs, the worker locates the forked `nix-daemon <client-pid>` handler
+   process (checking `nix-daemon`'s `cgroup.procs` first, then `/proc`), walks its
+   descendants via `/proc/<pid>/task/*/children`, and follows any `nix-build-*` path from
+   `/proc/<pid>/cgroup`. It reads kernel-maintained `memory.peak` (fallback
+   `memory.current`) and `cpu.stat` `usage_usec`.
+   - **Accuracy:** Exact to the kernel page (4 KiB) for peak memory and microsecond for CPU
+     time (**< 1% error**, including brief spikes and short-lived compiler processes).
+2. **Tier 2 — `nix-daemon` descendant tree sampling (Linux `use-cgroups = false` or
+   macOS):**
+   When no `nix-build-*` cgroup exists, the worker samples the descendant tree of the
+   matched `nix-daemon <client-pid>` handler every 150 ms on Linux (via
+   `/proc/<pid>/task/*/children`, reading `stat` and `status`) or every 500 ms on macOS
+   (via `ps`). Peak memory takes `max(sum(VmRSS), max(VmHWM))`; CPU time combines live
+   subtree `utime + stime + cutime + cstime` roll-up with tracked per-`(pid, starttime)`
+   peaks.
+   - **Accuracy:** Peak memory within **~5–10%** for workloads lasting >= 150 ms (500 ms on
+     macOS); single-process spikes are exact via `VmHWM` on Linux, while multi-process
+     spikes shorter than one sample tick can be under-counted. CPU time is within one
+     sample tick (**<= 150 ms** Linux, **<= 500 ms** macOS; **< 2%** on builds >= 10 s).
+3. **Tier 3 — Isolated daemon without visibility (e.g. containerized `homelab-2`):**
+   When the worker runs in a separate PID namespace from `nix-daemon` without a mounted
+   daemon cgroup, neither a handler process nor a `nix-build-*` cgroup is visible. Peak
+   memory, CPU time, and cores are recorded as **unknown (`NULL`)**, never as zero and
+   never as the tiny `nix` CLI client's RSS.
+
+Direct child jobs (`step` and `nix_eval`) run in the worker's own process group and are
+always measured via `/proc/<pid>/task/*/children` (Linux) or `ps` (macOS) with the Tier 2
+accuracy bounds above. Batch jobs (`fuzz` and `mutation`, executed via the batch runner)
+record `wall_time_ms` from the server fallback until batch runner instrumentation lands in
+Step 5.
+
+#### Privacy and Confinement
+
+No command lines, file paths, or environment variables ever leave the worker or are logged
+by the measurer. `/proc/<pid>/cmdline` (and macOS `ps` `args`) is only matched in-memory
+against the literal `"nix-daemon <client-pid>"` prefix to identify the handler PID and is
+immediately discarded.
+
+### 3. Expected Job Size Rule and Anti-Gaming
+
+Every job has a computed expected size for its `(project_id, job_name, required_arch)` key:
+
+- **Attempts included:** The most recent **`20`** (`EXPECTED_SIZE_WINDOW`) attempts in
+  `job_attempt_resources` matching `(project_id, job_name, required_arch)` that satisfy all
+  of:
+  1. `outcome = 'succeeded'` (failed/aborted attempts can exit early with tiny memory and
+     must never shrink expected size),
+  2. `is_default_branch = true` (default-branch non-PR runs only),
+  3. `from_cache = false` (cached `nix_build` hits never shrink real build estimates),
+  4. `recorded_at >= now - 30 days` (`EXPECTED_SIZE_LOOKBACK_DAYS`).
+- **Statistic:** Nearest-rank **p90** (`index = ceil(0.90 * n) - 1` on sorted ascending
+  non-null samples), computed independently for `peak_memory_mib` and
+  `cpu_cores_millicores`. For `n = 1`, p90 is that sample; for `n = 20`, it is the 18th
+  largest value—providing a conservative safety envelope while tolerating isolated outliers.
+- **Default for unseen jobs (or an unmeasured dimension):** **`2,048 MiB` memory** and
+  **`2,000 millicores` (2.0 cores)** (`DEFAULT_EXPECTED_MEMORY_MIB`,
+  `DEFAULT_EXPECTED_CORES_MILLICORES`), matching one current CI slot share
+  (`CI_SLOT_MEMORY_MIB_DEFAULT`).
+- **Anti-gaming:** Sizes come strictly from OS/kernel measurement on the worker—never from
+  `ci.toml`, flake outputs, or job logs—and pull-request runs (`is_default_branch = false`)
+  never enter the expected-size baseline. Nothing a pull request controls can lower a job's
+  expected size.
+
+### 4. Measurement Overhead
+
+- **Per heartbeat (every 10 s):**
+  - Linux: ~6–10 procfs/sysfs/`statvfs` reads, zero subprocesses — **< 0.5 ms per
+    heartbeat (< 0.005% CPU)**.
+  - macOS: `vm_stat`, `sysctl -n vm.loadavg`, `ioreg -c IOHIDSystem`, and two `statvfs`
+    calls — **~10 ms per heartbeat (~0.1% CPU)**.
+- **Per running job:**
+  - Linux: `O(job_processes)` via `/proc/<pid>/task/*/children` every 150 ms (~0.15 ms per
+    tick, **< 0.1% of one core**; ~0.03 ms per tick when reading cgroups).
+  - macOS: `ps` every 500 ms (~2–3 ms per tick, **~0.5% of one core**).
+
+### 5. Visibility and Bounded-Cardinality Metrics
+
+- **MCP `list_workers` & `/machines`:** Show each worker's live headroom (free cores,
+  available memory, root and Nix store free disk, owner activity), report age, stale/unknown
+  status, and active gate refusal reason.
+- **MCP `get_run` & `/runs/[id]`:** Show each job's measured attempt size (peak memory,
+  CPU time, cores, wall time; unknown when unmeasured) alongside its expected size (memory,
+  cores, sample count, and `measured` vs `default` source).
+- **Metrics (bounded labels only):**
+  - Worker headroom observable gauges (label `worker.name`, plus `disk.mount` in
+    `{"root", "nix_store"}`; stale or unknown workers omit free-resource points so stale
+    headroom never exports as free):
+    `garimpo.worker.headroom.cores_free`, `garimpo.worker.headroom.memory_available`,
+    `garimpo.worker.headroom.disk_free`, `garimpo.worker.headroom.owner_active`,
+    `garimpo.worker.headroom.age`.
+  - Job size histograms (labels `project.slug`, `job.kind`, `worker.arch`, `worker.name` —
+    `check.name` is intentionally omitted because job names are chosen in pull requests):
+    `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores`.
+
+---
+
+## Planned Steps (Steps 2–5)
+
+### Step 2 (#530 — Planned): Budget-Based Leasing on One Worker
+
+- Each worker carries an operator-configured CPU/memory budget. It leases a job when the
+  job's expected size fits in `budget - sum(active expected sizes)` and within fresh live
+  headroom (falling back to fixed slots if headroom is unknown or if the operator switches
+  a worker back to fixed-slot mode without a release).
+- Bounds: hard max concurrent jobs per worker; jobs larger than the whole budget still run
+  alone; reservation prevents small jobs from starving large jobs; leasing pauses below a
+  stated memory floor.
+- Per-job `--cores` scales from expected cores instead of a fixed value per build.
+- Dedicated `nix_eval`, `cached_build`, and `batch` lanes and deploy-worker rules stay
+  bounded as documented in [002-slots-and-runs.md](002-slots-and-runs.md).
+
+### Step 3 (#531 — Planned): Cross-Worker Placement and Code Acceptance Rules
+
+- Hard eligibility comes first: architecture/OS, capabilities, required labels, deploy
+  isolation, and each worker's code-acceptance policy (`any`, `human_pushed_only` judged on
+  the commit rather than run priority, or `named_projects`; new workers default to the most
+  restrictive setting).
+- Among able workers with room, placement prefers the worker with the highest remaining
+  headroom score after placing the job, plus a bounded store-warmth bonus and an
+  owner-present penalty, with ties going to the fallback worker (#462).
+- In the pull model, a suboptimal worker defers briefly for a better able worker up to a
+  bounded wait so jobs never starve when the better worker does not poll.
+- Projects gradually drop `default_labels = ["homelab-2"]` once placement is verified.
+
+### Step 4 (#532 — Planned): Stepped Workstation Host Behaviour
+
+- Workstations define two budgets (`owner_away` and `owner_present`, which may be zero) and
+  apply the active budget based on `owner_active`.
+- Under resource pressure (available memory, disk, and kernel CPU/memory/IO PSI with
+  hysteresis), the worker first stops leasing new jobs, then sheds the single cheapest-to-
+  redo job (returning it to the queue without consuming an attempt and holding it off that
+  worker briefly), stopping everything at once only on hard owner vetoes.
+- CI builds through the host Nix daemon run inside low CPU/IO priority and memory bounds
+  (via cgroups on NixOS; QoS/nice/`nixCores` on macOS), and the desktop joins as a worker.
+
+### Step 5 (#533 — Planned): Mutation Runs on the Desktop Batch Lane
+
+- The desktop NixOS worker offers a confined batch lane (rootless Podman) respecting
+  workstation budgets, low priority, and hard vetoes, preserving partial mutant counts when
+  stopped, and taking over the daily mutation schedules from `homelab-2`.
