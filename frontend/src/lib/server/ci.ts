@@ -602,6 +602,14 @@ export type UpdateWorkerInput = {
   maxConcurrency?: number;
   labels?: string[];
   drain?: boolean;
+  budgetLeasing?: boolean;
+  budget?: {
+    coresMillicores: number;
+    memoryMib: number;
+    maxJobs?: number;
+    memoryFloorMib?: number;
+  };
+  clearBudget?: boolean;
 };
 
 export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
@@ -612,6 +620,9 @@ export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
     maxConcurrency: input.maxConcurrency,
     labels: input.labels === undefined ? undefined : { labels: input.labels },
     drain: input.drain,
+    budgetLeasing: input.budgetLeasing,
+    budget: input.budget,
+    clearBudget: input.clearBudget ?? false,
   });
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
@@ -754,6 +765,17 @@ export function workerView(worker: Worker): WorkerView {
             reportedAt: iso(worker.headroom.reportedAt),
             stale: worker.headroom.stale,
           },
+    budgetLeasing: worker.budgetLeasing,
+    budget:
+      worker.budget === undefined
+        ? null
+        : {
+            coresMillicores: worker.budget.coresMillicores,
+            memoryMib: worker.budget.memoryMib,
+            maxJobs: worker.budget.maxJobs ?? 0,
+            memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
+          },
+    supportsBudgetLeasing: worker.supportsBudgetLeasing,
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,

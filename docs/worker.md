@@ -457,6 +457,35 @@ that omit the lane field in `LeaseJobRequest` keep leasing all supported CI kind
 `--max-concurrency` slots during rolling upgrades, and newer workers fall back to the same
 behavior against an older server.
 
+## Budget-based build leasing
+
+By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
+switch any non-deploy worker to budget-based leasing so small builds run alongside long builds
+within a CPU and memory budget bounded by fresh live headroom (see
+[008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
+
+```sh
+garimpo admin worker update --machine homelab-2 \
+  --budget-cores-millicores 12000 \
+  --budget-memory-mib 12288 \
+  --budget-max-jobs 8 \
+  --budget-memory-floor-mib 2048
+```
+
+To switch immediately back to fixed slots without a release or restart (keeping the saved budget so
+`--budget` can re-enable it, or `--clear-budget` to remove it):
+
+```sh
+garimpo admin worker update --machine homelab-2 --fixed-slots
+```
+
+The `/machines` page also shows each worker's configured budget and provides a one-click **Fixed
+slots** rollback control. For freshly paired workers, `garimpo-worker run` accepts
+`--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs` (default `8`, max `32`),
+and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
+active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
+deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+
 ## Garbage collection during CI
 
 Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker

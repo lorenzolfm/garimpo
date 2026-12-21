@@ -77,6 +77,8 @@ impl Server {
                 labels: Vec::new(),
                 max_concurrency: 1,
                 accepting_work: true,
+                budget: None,
+                supports_budget_leasing: false,
             })
             .await?
             .into_inner();

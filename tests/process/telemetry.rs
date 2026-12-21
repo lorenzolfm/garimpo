@@ -922,6 +922,8 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             labels: vec!["nix".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -1223,6 +1225,8 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
             labels: vec!["nix".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -1442,6 +1446,8 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
             labels: vec!["nix".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()

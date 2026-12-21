@@ -33,6 +33,8 @@ message PairRequest {
   repeated string labels = 6;
   uint32 max_concurrency = 7;
   bool accepting_work = 8;
+  optional WorkerBudget budget = 9;
+  bool supports_budget_leasing = 10;
 }
 
 message PairResponse {
@@ -50,6 +52,7 @@ message HeartbeatRequest {
   repeated int64 rooted_run_ids = 7;
   optional WorkerGateState gate = 8;
   optional WorkerHeadroomReport headroom = 9;
+  bool supports_budget_leasing = 10;
 }
 
 message HeartbeatResponse {
@@ -57,6 +60,7 @@ message HeartbeatResponse {
   bool drain_requested = 2;
   repeated int64 release_rooted_run_ids = 3;
   bool dedicated_lanes = 4;
+  optional uint32 build_concurrency_limit = 5;
 }
 
 message LeaseLaneInput {
@@ -106,6 +110,7 @@ message LeasedJobAssignment {
   bool log_positions = 11;
   repeated string cache_upstream_public_keys = 12;
   repeated CacheMachine cache_machines = 13;
+  optional uint32 assigned_cores = 14;
 }
 
 message LeaseJobResponse {

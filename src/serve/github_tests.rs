@@ -1237,6 +1237,8 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -1740,6 +1742,8 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -2007,6 +2011,8 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                     labels: vec!["homelab-2".to_owned()],
                     max_concurrency: 1,
                     accepting_work: true,
+                    budget: None,
+                    supports_budget_leasing: false,
                 })
                 .await
                 .unwrap()
@@ -2330,6 +2336,8 @@ installation_id = 777001
             labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -2547,6 +2555,8 @@ github_repo_id = 620001
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -2997,6 +3007,8 @@ repo = \"lorenzolfm/unseen\"
             labels: vec!["nix".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -3319,6 +3331,8 @@ github_repo_id = 810002
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -3717,6 +3731,8 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -5336,8 +5352,10 @@ async fn spawn_test_worker(
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     runtime_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
@@ -6087,8 +6105,10 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     worker2_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
@@ -6265,6 +6285,8 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
             labels: vec!["homelab-2".to_owned()],
             max_concurrency: 4,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()

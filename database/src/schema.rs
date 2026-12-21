@@ -1297,6 +1297,7 @@ diesel::table! {
     use super::sql_types::Tautology;
     use super::sql_types::RunPriority;
     use super::sql_types::JobLeaseLane;
+    use super::sql_types::PositiveInteger;
 
     jobs (id) {
         id -> Int8,
@@ -1333,6 +1334,8 @@ diesel::table! {
         lost_lease_terminal -> Nullable<Tautology>,
         lease_lane -> Nullable<JobLeaseLane>,
         require_build_slot -> Nullable<Tautology>,
+        leased_expected_memory_mib -> Nullable<PositiveInteger>,
+        leased_expected_cores_millicores -> Nullable<PositiveInteger>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,
@@ -2124,6 +2127,14 @@ diesel::table! {
         headroom_nix_store_disk_free_mib -> Nullable<NonNegativeBigint>,
         headroom_owner_active -> Nullable<Bool>,
         headroom_reported_at -> Nullable<Timestamptz>,
+        budget_leasing_enabled -> Nullable<Tautology>,
+        supports_budget_leasing -> Nullable<Tautology>,
+        budget_cores_millicores -> Nullable<PositiveInteger>,
+        budget_memory_mib -> Nullable<PositiveInteger>,
+        budget_max_jobs -> Nullable<PositiveSmallint>,
+        budget_memory_floor_mib -> Nullable<PositiveInteger>,
+        budget_reserved_job_id -> Nullable<Int8>,
+        budget_reserved_skips -> Nullable<PositiveSmallint>,
     }
 }
 
@@ -2164,7 +2175,6 @@ diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
 diesel::joinable!(jobs -> targets (target_id));
-diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_observability_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
