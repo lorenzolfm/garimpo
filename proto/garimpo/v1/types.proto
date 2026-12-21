@@ -293,6 +293,7 @@ message Run {
   optional string public_id = 19;
   optional bool pr_sender_is_bot = 20;
   map<string, string> inputs = 21;
+  optional bool pr_prior_human_push = 22;
 }
 
 message Job {

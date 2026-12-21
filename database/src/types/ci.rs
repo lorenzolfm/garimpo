@@ -110,6 +110,81 @@ sql_enum! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunPriorityReason {
+    Push,
+    HumanSender,
+    EarlierHumanPush,
+    BotSender,
+    SenderTypeUnavailable,
+    BotActor,
+    Default,
+}
+
+impl RunPriorityReason {
+    #[must_use]
+    pub const fn for_run(
+        trigger_event: crate::types::RunTriggerEvent,
+        priority: RunPriority,
+        pr_sender_is_bot: Option<bool>,
+        pr_prior_human_push: bool,
+    ) -> Self {
+        match trigger_event {
+            crate::types::RunTriggerEvent::Push => {
+                assert!(pr_sender_is_bot.is_none());
+                assert!(!pr_prior_human_push);
+                match priority {
+                    RunPriority::High => Self::Push,
+                    RunPriority::Low => Self::BotActor,
+                    RunPriority::Normal => Self::Default,
+                }
+            },
+            crate::types::RunTriggerEvent::PullRequest => {
+                if pr_prior_human_push {
+                    assert!(!matches!(pr_sender_is_bot, Some(false)));
+                    assert!(matches!(priority, RunPriority::Normal));
+                    Self::EarlierHumanPush
+                } else {
+                    match pr_sender_is_bot {
+                        Some(false) => {
+                            assert!(matches!(priority, RunPriority::Normal));
+                            Self::HumanSender
+                        },
+                        Some(true) => {
+                            assert!(matches!(priority, RunPriority::Low));
+                            Self::BotSender
+                        },
+                        None => Self::SenderTypeUnavailable,
+                    }
+                }
+            },
+            crate::types::RunTriggerEvent::Manual
+            | crate::types::RunTriggerEvent::Schedule
+            | crate::types::RunTriggerEvent::Idle => {
+                assert!(pr_sender_is_bot.is_none());
+                assert!(!pr_prior_human_push);
+                match priority {
+                    RunPriority::Low => Self::BotActor,
+                    RunPriority::Normal | RunPriority::High => Self::Default,
+                }
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::HumanSender => "human_sender",
+            Self::EarlierHumanPush => "earlier_human_push",
+            Self::BotSender => "bot_sender",
+            Self::SenderTypeUnavailable => "sender_type_unavailable",
+            Self::BotActor => "bot_actor",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
     X86_64Linux,
     Aarch64Linux,
@@ -1518,5 +1593,85 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(self_dep_error.to_string(), "a job cannot depend on itself");
+    }
+
+    #[test]
+    fn run_priority_reason_classifies_valid_combinations() {
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::Push,
+                crate::types::ci::RunPriority::High,
+                None,
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::Push,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                Some(false),
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::HumanSender,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                Some(true),
+                true,
+            ),
+            crate::types::ci::RunPriorityReason::EarlierHumanPush,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                None,
+                true,
+            ),
+            crate::types::ci::RunPriorityReason::EarlierHumanPush,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Low,
+                Some(true),
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::BotSender,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Low,
+                None,
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::SenderTypeUnavailable,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn run_priority_reason_rejects_human_pr_with_prior_human_push() {
+        let _ = crate::types::ci::RunPriorityReason::for_run(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::Normal,
+            Some(false),
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn run_priority_reason_rejects_push_with_prior_human_push() {
+        let _ = crate::types::ci::RunPriorityReason::for_run(
+            crate::types::RunTriggerEvent::Push,
+            crate::types::ci::RunPriority::High,
+            None,
+            true,
+        );
     }
 }

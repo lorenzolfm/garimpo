@@ -531,7 +531,7 @@ cron = "0 6 * * 1"
             for run in page.rows() {
                 assert_eq!(
                     run.trigger,
-                    database::queries::ci_runs::RunTrigger::Schedule { base_sha: None }
+                    database::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: None }
                 );
                 let crate::ci_runs::GetRunOutcome::Found(detail) =
                     crate::ci_runs::get_run(&pool, run.id).await.unwrap()

@@ -1077,6 +1077,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         }),
         actor: run.actor.as_str().to_owned(),
         pr_sender_is_bot: run.trigger.pr_sender_is_bot(),
+        pr_prior_human_push: run.trigger.pr_prior_human_push().then_some(true),
         priority: match run.priority {
             database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
             database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
@@ -5686,7 +5687,7 @@ mod tests {
                 .parse::<database::types::Uuidv7>()
                 .unwrap(),
             project_id: database::types::ProjectId::try_from(7).unwrap(),
-            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            trigger: database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
