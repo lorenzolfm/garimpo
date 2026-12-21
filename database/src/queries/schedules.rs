@@ -432,6 +432,256 @@ pub async fn list_enabled_schedules(
         .await
 }
 
+pub async fn list_enabled_schedules_for_project(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<ScheduleRow>, crate::Error> {
+    crate::schema::schedules::table
+        .filter(
+            crate::schema::schedules::project_id
+                .eq(project_id)
+                .and(crate::schema::schedules::enabled.eq(true)),
+        )
+        .order(crate::schema::schedules::id.asc())
+        .select(ScheduleRow::as_select())
+        .load_up_to(connection, SCHEDULES_LIMIT_MAX_NZ)
+        .await
+}
+
+pub const SCHEDULE_FAILURE_REASON_BYTES_MAX: usize = 1_024;
+
+const _: () = assert!(SCHEDULE_FAILURE_REASON_BYTES_MAX > 0);
+const _: () =
+    assert!(SCHEDULE_FAILURE_REASON_BYTES_MAX <= crate::types::SUMMARY_MARKDOWN_BYTES_MAX);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleLastRunLifecycle {
+    Pending,
+    Running {
+        started_at: time::OffsetDateTime,
+    },
+    Succeeded {
+        started_at: time::OffsetDateTime,
+        finished_at: time::OffsetDateTime,
+    },
+    Failed {
+        started_at: time::OffsetDateTime,
+        finished_at: time::OffsetDateTime,
+        failure_reason: Option<String>,
+    },
+    Cancelled {
+        started_at: Option<time::OffsetDateTime>,
+        finished_at: time::OffsetDateTime,
+    },
+}
+
+impl ScheduleLastRunLifecycle {
+    #[must_use]
+    pub const fn state(&self) -> crate::types::RunState {
+        match self {
+            Self::Pending => crate::types::RunState::Pending,
+            Self::Running { .. } => crate::types::RunState::Running,
+            Self::Succeeded { .. } => crate::types::RunState::Succeeded,
+            Self::Failed { .. } => crate::types::RunState::Failed,
+            Self::Cancelled { .. } => crate::types::RunState::Cancelled,
+        }
+    }
+
+    #[must_use]
+    pub const fn started_at(&self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Pending => None,
+            Self::Running { started_at }
+            | Self::Succeeded { started_at, .. }
+            | Self::Failed { started_at, .. } => Some(*started_at),
+            Self::Cancelled { started_at, .. } => *started_at,
+        }
+    }
+
+    #[must_use]
+    pub const fn finished_at(&self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Pending | Self::Running { .. } => None,
+            Self::Succeeded { finished_at, .. }
+            | Self::Failed { finished_at, .. }
+            | Self::Cancelled { finished_at, .. } => Some(*finished_at),
+        }
+    }
+
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed { failure_reason, .. } => failure_reason.as_deref(),
+            Self::Pending
+            | Self::Running { .. }
+            | Self::Succeeded { .. }
+            | Self::Cancelled { .. } => None,
+        }
+    }
+
+    fn from_run_row(
+        run: &crate::queries::runs::RunRow,
+        failure_reason: Option<String>,
+    ) -> Result<Self, crate::Error> {
+        match (run.state, run.started_at, run.finished_at) {
+            (crate::types::RunState::Pending, None, None) => Ok(Self::Pending),
+            (crate::types::RunState::Running, Some(started_at), None) => {
+                Ok(Self::Running { started_at })
+            },
+            (crate::types::RunState::Succeeded, Some(started_at), Some(finished_at)) => {
+                Ok(Self::Succeeded { started_at, finished_at })
+            },
+            (crate::types::RunState::Failed, Some(started_at), Some(finished_at)) => {
+                Ok(Self::Failed { started_at, finished_at, failure_reason })
+            },
+            (crate::types::RunState::Cancelled, started_at, Some(finished_at)) => {
+                Ok(Self::Cancelled { started_at, finished_at })
+            },
+            (state, started_at, finished_at) => {
+                Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "run {} violates runs_state: state={state:?} started_at={started_at:?} \
+                         finished_at={finished_at:?}",
+                        *run.id,
+                    )
+                    .into(),
+                )))
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleLastRun {
+    pub run_id: crate::types::RunId,
+    pub run_public_id: crate::types::Uuidv7,
+    pub lifecycle: ScheduleLastRunLifecycle,
+}
+
+fn extract_schedule_failure_reason(summary: &crate::types::SummaryMarkdown) -> Option<String> {
+    let first_line = summary.as_str().lines().map(str::trim).find(|line| !line.is_empty())?;
+    let bounded = &first_line[..first_line.floor_char_boundary(SCHEDULE_FAILURE_REASON_BYTES_MAX)];
+    let trimmed = bounded.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    assert!(trimmed.len() <= SCHEDULE_FAILURE_REASON_BYTES_MAX);
+    Some(trimmed.to_owned())
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+struct ScheduleLatestSlotRunRow {
+    schedule_id: Option<crate::types::ScheduleId>,
+    run_id: Option<crate::types::RunId>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct RunFailureJobRow {
+    run_id: crate::types::RunId,
+    name: crate::types::JobName,
+    state: crate::types::JobState,
+    summary_markdown: Option<crate::types::SummaryMarkdown>,
+}
+
+pub async fn list_last_runs_for_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[crate::types::ScheduleId],
+) -> Result<std::collections::BTreeMap<crate::types::ScheduleId, ScheduleLastRun>, crate::Error> {
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    assert!(ids.len() <= usize::from(SCHEDULES_LIMIT_MAX));
+    let count =
+        u16::try_from(ids.len()).unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+    let schedule_opts: Vec<Option<crate::types::ScheduleId>> =
+        ids.iter().copied().map(Some).collect();
+    let latest_slots: Vec<ScheduleLatestSlotRunRow> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::schedule_id
+                .eq_any(schedule_opts)
+                .and(crate::schema::slots::run_id.is_not_null()),
+        )
+        .distinct_on(crate::schema::slots::schedule_id)
+        .order((
+            crate::schema::slots::schedule_id.asc(),
+            crate::schema::slots::starts_at.desc(),
+            crate::schema::slots::id.desc(),
+        ))
+        .select(ScheduleLatestSlotRunRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    if latest_slots.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut schedule_to_run = Vec::with_capacity(latest_slots.len());
+    let mut unique_run_ids = std::collections::BTreeSet::new();
+    for row in latest_slots {
+        let (Some(schedule_id), Some(run_id)) = (row.schedule_id, row.run_id) else {
+            unreachable!("filtered schedule_id = ANY(non-null) AND run_id IS NOT NULL");
+        };
+        unique_run_ids.insert(run_id);
+        schedule_to_run.push((schedule_id, run_id));
+    }
+    let run_ids: Vec<crate::types::RunId> = unique_run_ids.into_iter().collect();
+    let runs = list_runs_by_ids(connection, &run_ids).await?;
+    let runs_by_id: std::collections::BTreeMap<crate::types::RunId, crate::queries::runs::RunRow> =
+        runs.into_iter().map(|run| (run.id, run)).collect();
+    let failed_run_ids: Vec<crate::types::RunId> = runs_by_id
+        .values()
+        .filter(|run| run.state == crate::types::RunState::Failed)
+        .map(|run| run.id)
+        .collect();
+    let mut failure_reasons = std::collections::BTreeMap::new();
+    if !failed_run_ids.is_empty() {
+        let failed_count = u16::try_from(failed_run_ids.len())
+            .unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+        let failing_states = [
+            crate::types::JobState::Failed,
+            crate::types::JobState::WorkerLost,
+            crate::types::JobState::TimedOut,
+            crate::types::JobState::Crashed,
+            crate::types::JobState::Preempted,
+        ];
+        let failing_jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
+            .filter(
+                crate::schema::jobs::run_id
+                    .eq_any(&failed_run_ids)
+                    .and(crate::schema::jobs::state.eq_any(failing_states)),
+            )
+            .distinct_on(crate::schema::jobs::run_id)
+            .order((crate::schema::jobs::run_id.asc(), crate::schema::jobs::id.asc()))
+            .select(RunFailureJobRow::as_select())
+            .load_at_most(connection, failed_count)
+            .await?;
+        for job in failing_jobs {
+            let reason = job
+                .summary_markdown
+                .as_ref()
+                .and_then(extract_schedule_failure_reason)
+                .unwrap_or_else(|| {
+                    format!("{} ended as {}", job.name.as_str(), job.state.as_str())
+                });
+            failure_reasons.insert(job.run_id, reason);
+        }
+    }
+    let mut result = std::collections::BTreeMap::new();
+    for (schedule_id, run_id) in schedule_to_run {
+        let Some(run) = runs_by_id.get(&run_id) else {
+            unreachable!("slots.run_id references an existing run");
+        };
+        let lifecycle =
+            ScheduleLastRunLifecycle::from_run_row(run, failure_reasons.get(&run_id).cloned())?;
+        result.insert(
+            schedule_id,
+            ScheduleLastRun { run_id: run.id, run_public_id: run.public_id, lifecycle },
+        );
+    }
+    assert!(result.len() <= ids.len());
+    Ok(result)
+}
+
 pub async fn list_schedules_by_ids(
     connection: &mut crate::ReadConnection<'_>,
     ids: &[crate::types::ScheduleId],
@@ -1379,5 +1629,28 @@ async fn reconcile_terminal_run(
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed
         | crate::types::RunState::Cancelled => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn extract_schedule_failure_reason_takes_bounded_first_non_empty_line() {
+        let multi = crate::types::SummaryMarkdown::try_from(
+            "\n  first failure line  \nsecond line\nthird line".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::extract_schedule_failure_reason(&multi).as_deref(),
+            Some("first failure line"),
+        );
+
+        let long = crate::types::SummaryMarkdown::try_from("é".repeat(2_000)).unwrap();
+        let extracted = super::extract_schedule_failure_reason(&long).unwrap();
+        assert!(extracted.len() <= super::SCHEDULE_FAILURE_REASON_BYTES_MAX);
+        assert_ne!(extracted, "");
+
+        let blank = crate::types::SummaryMarkdown::try_from("   \n  \t  ".to_owned()).unwrap();
+        assert_eq!(super::extract_schedule_failure_reason(&blank), None);
     }
 }

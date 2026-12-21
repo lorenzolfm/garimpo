@@ -184,11 +184,46 @@ pub enum NixCapability {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLaneCapacity {
+    pub max_cpu_millicores: crate::types::PositiveInteger,
+    pub max_memory_mib: crate::types::PositiveInteger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCapability {
+    Absent,
+    Available { lane: Option<BatchLaneCapacity> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLaneRequiresFuzz;
+
+impl std::fmt::Display for BatchLaneRequiresFuzz {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("batch_lane requires fuzz capability")
+    }
+}
+
+impl std::error::Error for BatchLaneRequiresFuzz {}
+
+impl BatchCapability {
+    pub const fn from_parts(
+        fuzz: bool,
+        lane: Option<BatchLaneCapacity>,
+    ) -> Result<Self, BatchLaneRequiresFuzz> {
+        if lane.is_some() && !fuzz {
+            return Err(BatchLaneRequiresFuzz);
+        }
+        if fuzz { Ok(Self::Available { lane }) } else { Ok(Self::Absent) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     nix: NixCapability,
     podman: bool,
     docker: bool,
-    fuzz: bool,
+    batch: BatchCapability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,12 +249,31 @@ impl NixCapability {
 impl WorkerCapabilities {
     #[must_use]
     pub const fn new(nix: NixCapability, podman: bool, docker: bool) -> Self {
-        Self { nix, podman, docker, fuzz: false }
+        Self { nix, podman, docker, batch: BatchCapability::Absent }
     }
 
     #[must_use]
     pub const fn with_fuzz(mut self, fuzz: bool) -> Self {
-        self.fuzz = fuzz;
+        self.batch = if fuzz {
+            match self.batch {
+                BatchCapability::Available { lane } => BatchCapability::Available { lane },
+                BatchCapability::Absent => BatchCapability::Available { lane: None },
+            }
+        } else {
+            BatchCapability::Absent
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_batch(mut self, batch: BatchCapability) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_batch_lane(mut self, lane: BatchLaneCapacity) -> Self {
+        self.batch = BatchCapability::Available { lane: Some(lane) };
         self
     }
 
@@ -245,7 +299,15 @@ impl WorkerCapabilities {
 
     #[must_use]
     pub const fn fuzz(self) -> bool {
-        self.fuzz
+        matches!(self.batch, BatchCapability::Available { .. })
+    }
+
+    #[must_use]
+    pub const fn batch_lane(self) -> Option<BatchLaneCapacity> {
+        match self.batch {
+            BatchCapability::Absent => None,
+            BatchCapability::Available { lane } => lane,
+        }
     }
 }
 

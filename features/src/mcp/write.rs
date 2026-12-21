@@ -582,6 +582,9 @@ async fn apply(
                 crate::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     WriteOutcome::Invalid(Some("time_zone: unknown IANA time zone".to_owned()))
                 },
+                crate::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                    WriteOutcome::Refused(reason)
+                },
                 crate::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     WriteOutcome::Conflict(conflict)
                 },
@@ -616,6 +619,9 @@ async fn apply(
                 },
                 crate::schedules::BookSlotOutcome::WindowInPast => {
                     WriteOutcome::Invalid(Some("ends_at: slot window is in the past".to_owned()))
+                },
+                crate::schedules::BookSlotOutcome::TargetExceedsBatchLane(reason) => {
+                    WriteOutcome::Refused(reason)
                 },
                 crate::schedules::BookSlotOutcome::Conflict(conflict) => {
                     WriteOutcome::Conflict(conflict)

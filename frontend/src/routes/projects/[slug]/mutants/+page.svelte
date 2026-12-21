@@ -82,6 +82,27 @@
             {#if schedule.shardCoverage}
               <ShardCoverageBar coverage={schedule.shardCoverage} />
             {/if}
+            {#if schedule.lastRun && schedule.lastRun.state === "failed"}
+              <div
+                class="rounded-control border border-status-error-border bg-status-error-bg px-3
+                       py-2 text-xs text-status-error-text"
+              >
+                <div class="flex flex-wrap items-center justify-between gap-2 font-mono">
+                  <span class="font-semibold">Last scheduled run failed</span>
+                  <a
+                    href={`/runs/${schedule.lastRun.runId}`}
+                    class="text-accent underline underline-offset-2 hover:text-accent-hover"
+                  >
+                    Run #{schedule.lastRun.runId} →
+                  </a>
+                </div>
+                {#if schedule.lastRun.failureReason}
+                  <p class="mt-1 wrap-anywhere text-fg-primary">
+                    {schedule.lastRun.failureReason}
+                  </p>
+                {/if}
+              </div>
+            {/if}
           </SurfaceCard>
         {/each}
       </div>

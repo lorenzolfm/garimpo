@@ -96,6 +96,10 @@ options (run):
   --batch-image-pull-secret <secret>
                               Kubernetes Secret job pods pull private images with
                               (--batch-backend k8s, repeatable)
+  --batch-max-cpu-millicores <m>
+                              batch lane CPU cap in millicores (default: 6000)
+  --batch-max-memory-mib <mib>
+                              batch lane memory cap in MiB (default: 8192)
   --podman-bin <path>         path to podman binary (--batch-backend podman)
 
 options (eval-nix / run-local):

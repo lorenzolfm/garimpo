@@ -12,6 +12,13 @@ pub const CI_SLOT_MEMORY_MIB_DEFAULT: u32 = 2_048;
 pub const CI_SLOT_MEMORY_MIB_MIN: u32 = 64;
 pub const CI_SLOT_MEMORY_MIB_MAX: u32 = 1_048_576;
 pub const BATCH_SLOT_BASELINE_MEMORY_MIB: u32 = 1_024;
+pub const BATCH_MAX_CPU_MILLICORES_MIN: u32 = project_config::CPU_MILLICORES_MIN;
+pub const BATCH_MAX_CPU_MILLICORES_DEFAULT: std::num::NonZeroU32 =
+    runner::spec::DEFAULT_MAX_CPU_MILLICORES;
+pub const BATCH_MAX_CPU_MILLICORES_MAX: u32 = 64_000;
+pub const BATCH_MAX_MEMORY_MIB_MIN: u32 = project_config::MEMORY_MIB_MIN;
+pub const BATCH_MAX_MEMORY_MIB_DEFAULT: std::num::NonZeroU32 = runner::spec::DEFAULT_MAX_MEMORY_MIB;
+pub const BATCH_MAX_MEMORY_MIB_MAX: u32 = CI_SLOT_MEMORY_MIB_MAX;
 pub const LABELS_MAX: usize = 32;
 pub const COMMAND_ARGS_MAX: usize = 64;
 pub const DEPLOY_LABEL: &str = "deploy";
@@ -23,6 +30,14 @@ const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN > 0);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN <= CI_SLOT_MEMORY_MIB_DEFAULT);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_DEFAULT <= CI_SLOT_MEMORY_MIB_MAX);
 const _: () = assert!(BATCH_SLOT_BASELINE_MEMORY_MIB > 0);
+const _: () = assert!(BATCH_MAX_CPU_MILLICORES_MIN > 0);
+const _: () =
+    assert!(BATCH_MAX_CPU_MILLICORES_MIN <= runner::spec::DEFAULT_MAX_CPU_MILLICORES.get());
+const _: () =
+    assert!(runner::spec::DEFAULT_MAX_CPU_MILLICORES.get() <= BATCH_MAX_CPU_MILLICORES_MAX);
+const _: () = assert!(BATCH_MAX_MEMORY_MIB_MIN > 0);
+const _: () = assert!(BATCH_MAX_MEMORY_MIB_MIN <= runner::spec::DEFAULT_MAX_MEMORY_MIB.get());
+const _: () = assert!(runner::spec::DEFAULT_MAX_MEMORY_MIB.get() <= BATCH_MAX_MEMORY_MIB_MAX);
 
 pub const CI_SLOT_MEMORY_DEFAULT: std::num::NonZeroU32 =
     std::num::NonZeroU32::MIN.saturating_add(CI_SLOT_MEMORY_MIB_DEFAULT - 1);
@@ -33,6 +48,8 @@ const _: () = assert!(CI_SLOT_MEMORY_DEFAULT.get() == CI_SLOT_MEMORY_MIB_DEFAULT
 pub struct BatchConfig {
     pub backend: crate::batch::BatchBackend,
     pub data_dir: std::path::PathBuf,
+    pub max_cpu_millicores: std::num::NonZeroU32,
+    pub max_memory_mib: std::num::NonZeroU32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,6 +118,8 @@ struct Given {
     batch_node_name: Option<String>,
     batch_pvc_name: Option<String>,
     batch_image_pull_secrets: Vec<String>,
+    batch_max_cpu_millicores: Option<String>,
+    batch_max_memory_mib: Option<String>,
     podman_bin: Option<String>,
 }
 
@@ -171,6 +190,8 @@ impl RunOptions {
                 "--batch-node-name" => "--batch-node-name",
                 "--batch-pvc-name" => "--batch-pvc-name",
                 "--batch-image-pull-secret" => "--batch-image-pull-secret",
+                "--batch-max-cpu-millicores" => "--batch-max-cpu-millicores",
+                "--batch-max-memory-mib" => "--batch-max-memory-mib",
                 "--podman-bin" => "--podman-bin",
                 _ => return Err(OptionError::Unknown(flag)),
             };
@@ -197,6 +218,12 @@ impl RunOptions {
                 "--batch-node-name" => set_once(&mut given.batch_node_name, name, value)?,
                 "--batch-pvc-name" => set_once(&mut given.batch_pvc_name, name, value)?,
                 "--batch-image-pull-secret" => given.batch_image_pull_secrets.push(value),
+                "--batch-max-cpu-millicores" => {
+                    set_once(&mut given.batch_max_cpu_millicores, name, value)?;
+                },
+                "--batch-max-memory-mib" => {
+                    set_once(&mut given.batch_max_memory_mib, name, value)?;
+                },
                 "--podman-bin" => set_once(&mut given.podman_bin, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
@@ -234,6 +261,8 @@ impl RunOptions {
             given.batch_node_name,
             given.batch_pvc_name,
             given.batch_image_pull_secrets,
+            given.batch_max_cpu_millicores.as_deref(),
+            given.batch_max_memory_mib.as_deref(),
             given.podman_bin.as_deref(),
             &name,
             &state_dir,
@@ -368,7 +397,7 @@ impl RunOptions {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "parses the seven CLI batch flags alongside worker name and state dir"
+    reason = "parses the CLI batch flags alongside worker name and state dir"
 )]
 fn parse_batch_config(
     batch_backend: Option<&str>,
@@ -377,6 +406,8 @@ fn parse_batch_config(
     batch_node_name: Option<String>,
     batch_pvc_name: Option<String>,
     batch_image_pull_secrets: Vec<String>,
+    batch_max_cpu_millicores: Option<&str>,
+    batch_max_memory_mib: Option<&str>,
     podman_bin: Option<&str>,
     worker_name: &str,
     state_dir: &std::path::Path,
@@ -388,6 +419,8 @@ fn parse_batch_config(
             ("--batch-node-name", batch_node_name.is_some()),
             ("--batch-pvc-name", batch_pvc_name.is_some()),
             ("--batch-image-pull-secret", !batch_image_pull_secrets.is_empty()),
+            ("--batch-max-cpu-millicores", batch_max_cpu_millicores.is_some()),
+            ("--batch-max-memory-mib", batch_max_memory_mib.is_some()),
             ("--podman-bin", podman_bin.is_some()),
         ] {
             if present {
@@ -395,6 +428,32 @@ fn parse_batch_config(
             }
         }
         return Ok(None);
+    };
+    let max_cpu_millicores = match batch_max_cpu_millicores {
+        None => runner::spec::DEFAULT_MAX_CPU_MILLICORES,
+        Some(raw) => raw
+            .parse::<std::num::NonZeroU32>()
+            .ok()
+            .filter(|cpu| {
+                (BATCH_MAX_CPU_MILLICORES_MIN..=BATCH_MAX_CPU_MILLICORES_MAX).contains(&cpu.get())
+            })
+            .ok_or(OptionError::Invalid {
+                flag: "--batch-max-cpu-millicores",
+                reason: "must be whole millicores in 100..=64000",
+            })?,
+    };
+    let max_memory_mib = match batch_max_memory_mib {
+        None => runner::spec::DEFAULT_MAX_MEMORY_MIB,
+        Some(raw) => raw
+            .parse::<std::num::NonZeroU32>()
+            .ok()
+            .filter(|mib| {
+                (BATCH_MAX_MEMORY_MIB_MIN..=BATCH_MAX_MEMORY_MIB_MAX).contains(&mib.get())
+            })
+            .ok_or(OptionError::Invalid {
+                flag: "--batch-max-memory-mib",
+                reason: "must be whole MiB in 64..=1048576",
+            })?,
     };
     let data_dir = match batch_data_dir {
         Some(raw) => absolute_path("--batch-data-dir", raw)?,
@@ -496,7 +555,7 @@ fn parse_batch_config(
             });
         },
     };
-    Ok(Some(BatchConfig { backend, data_dir }))
+    Ok(Some(BatchConfig { backend, data_dir, max_cpu_millicores, max_memory_mib }))
 }
 
 #[cfg(test)]
@@ -637,6 +696,8 @@ mod tests {
             Some(crate::options::BatchConfig {
                 backend: crate::batch::BatchBackend::Local,
                 data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
+                max_cpu_millicores: runner::spec::DEFAULT_MAX_CPU_MILLICORES,
+                max_memory_mib: runner::spec::DEFAULT_MAX_MEMORY_MIB,
             })
         );
 
@@ -646,6 +707,10 @@ mod tests {
             "podman",
             "--batch-data-dir",
             "/srv/garimpo-data",
+            "--batch-max-cpu-millicores",
+            "2000",
+            "--batch-max-memory-mib",
+            "2048",
             "--podman-bin",
             "/run/current-system/sw/bin/podman",
         ]);
@@ -657,6 +722,8 @@ mod tests {
                     binary: std::path::PathBuf::from("/run/current-system/sw/bin/podman"),
                 },
                 data_dir: std::path::PathBuf::from("/srv/garimpo-data"),
+                max_cpu_millicores: std::num::NonZeroU32::new(2_000).unwrap(),
+                max_memory_mib: std::num::NonZeroU32::new(2_048).unwrap(),
             })
         );
 
@@ -686,6 +753,8 @@ mod tests {
                     image_pull_secrets: vec!["ghcr-pull".to_owned(), "mirror-pull".to_owned()],
                 },
                 data_dir: std::path::PathBuf::from("/var/lib/w/batch-data"),
+                max_cpu_millicores: runner::spec::DEFAULT_MAX_CPU_MILLICORES,
+                max_memory_mib: runner::spec::DEFAULT_MAX_MEMORY_MIB,
             })
         );
 
@@ -698,8 +767,14 @@ mod tests {
             &["--batch-backend", "docker"][..],
             &["--batch-data-dir", "/srv/data"][..],
             &["--batch-namespace", "garimpo"][..],
+            &["--batch-max-cpu-millicores", "2000"][..],
+            &["--batch-max-memory-mib", "2048"][..],
             &["--podman-bin", "podman"][..],
             &["--batch-backend", "local", "--batch-data-dir", "relative/dir"][..],
+            &["--batch-backend", "local", "--batch-max-cpu-millicores", "99"][..],
+            &["--batch-backend", "local", "--batch-max-cpu-millicores", "64001"][..],
+            &["--batch-backend", "local", "--batch-max-memory-mib", "63"][..],
+            &["--batch-backend", "local", "--batch-max-memory-mib", "1048577"][..],
             &["--batch-backend", "local", "--podman-bin", "podman"][..],
             &["--batch-backend", "local", "--batch-namespace", "garimpo"][..],
             &["--batch-backend", "podman", "--batch-namespace", "garimpo"][..],

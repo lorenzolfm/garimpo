@@ -189,6 +189,15 @@ message ShardCycleCoverage {
   repeated uint32 covered_shards = 4;
 }
 
+message ScheduleLastRun {
+  int64 run_id = 1;
+  string run_public_id = 2;
+  RunState state = 3;
+  optional google.protobuf.Timestamp started_at = 4;
+  optional google.protobuf.Timestamp finished_at = 5;
+  optional string failure_reason = 6;
+}
+
 message Schedule {
   string public_id = 1;
   string project_public_id = 2;
@@ -205,6 +214,7 @@ message Schedule {
   optional uint32 shard_count = 13;
   optional uint32 next_shard = 14;
   optional ShardCycleCoverage shard_coverage = 15;
+  optional ScheduleLastRun last_run = 16;
 }
 
 message Slot {

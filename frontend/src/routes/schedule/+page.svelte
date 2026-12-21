@@ -24,6 +24,8 @@
     SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { runStateLabel } from "$lib/labels";
+  import { stateTone } from "$lib/runs";
   import {
     SLOT_STATE_VISUALS,
     addDaysToDateKey,
@@ -79,6 +81,7 @@
     { label: "Start" },
     { label: "Duration" },
     { label: "Machine" },
+    { label: "Last run" },
     { label: "Status" },
     { label: "Actions", align: "right" },
   ];
@@ -1171,6 +1174,35 @@
               >
                 {schedule.capacityUnit}
               </a>
+            </td>
+            <td class="px-4 py-3">
+              {#if schedule.lastRun}
+                {@const lastRun = schedule.lastRun}
+                <div class="space-y-1">
+                  <div class="flex flex-wrap items-center gap-1.5">
+                    <StatusBadge
+                      tone={stateTone(lastRun.state)}
+                      label={runStateLabel(lastRun.state)}
+                      live={false}
+                      size="sm"
+                    />
+                    <a
+                      href={`/runs/${lastRun.runId}`}
+                      class="font-mono text-xs text-accent underline underline-offset-4
+                             hover:text-accent-hover"
+                    >
+                      #{lastRun.runId}
+                    </a>
+                  </div>
+                  {#if lastRun.failureReason}
+                    <p class="max-w-md text-xs leading-snug wrap-anywhere text-status-error-text">
+                      {lastRun.failureReason}
+                    </p>
+                  {/if}
+                </div>
+              {:else}
+                <span class="font-mono text-xs text-fg-muted">—</span>
+              {/if}
             </td>
             <td class="px-4 py-3">
               <StatusBadge
