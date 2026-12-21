@@ -2194,8 +2194,6 @@ fn metadata_text(raw: &str) -> Option<String> {
     Some(raw.to_owned())
 }
 
-const WEBHOOK_PR_GHOST_AUTHOR: &str = "ghost";
-
 #[derive(serde::Deserialize)]
 struct WebhookPullRequestUser {
     login: String,
@@ -2235,61 +2233,71 @@ struct WebhookPullRequestBody {
 
 #[derive(serde::Deserialize)]
 struct WebhookPullRequestPayload {
-    action: Option<String>,
     number: Option<i64>,
     pull_request: Option<WebhookPullRequestBody>,
 }
 
 fn extract_pull_request_webhook_record(
     payload: &[u8],
-    fallback_updated_at: time::OffsetDateTime,
-) -> Option<database::queries::pull_requests::PullRequestRecord> {
-    let raw: WebhookPullRequestPayload = serde_json::from_slice(payload).ok()?;
-    let pr = raw.pull_request?;
+) -> Result<database::queries::pull_requests::PullRequestRecord, String> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: WebhookPullRequestPayload =
+        serde_json::from_slice(payload).map_err(|error| format!("invalid JSON: {error}"))?;
+    let pr = raw.pull_request.ok_or_else(|| "missing pull_request object".to_owned())?;
     let raw_number = match (raw.number, pr.number) {
-        (Some(top), Some(nested)) if top != nested => return None,
+        (Some(top), Some(nested)) if top != nested => {
+            return Err(format!(
+                "mismatched pull_request numbers: top-level {top}, nested {nested}"
+            ));
+        },
         (Some(value), _) | (_, Some(value)) => value,
-        (None, None) => return None,
+        (None, None) => return Err("missing pull_request.number".to_owned()),
     };
-    let number = database::types::PositiveBigint::try_from(raw_number).ok()?;
-    let merged =
-        pr.merged == Some(true) || pr.merged_at.as_deref().is_some_and(|value| !value.is_empty());
-    let action = raw.action.as_deref();
-    let state = if merged {
-        database::types::PullRequestState::Merged
-    } else if pr.state.as_deref() == Some("closed") || action == Some("closed") {
-        database::types::PullRequestState::Closed
-    } else if pr.state.as_deref() == Some("open")
-        || matches!(
-            action,
-            Some(
-                "opened"
-                    | "reopened"
-                    | "synchronize"
-                    | "ready_for_review"
-                    | "converted_to_draft"
-                    | "edited"
-            )
-        )
-    {
-        database::types::PullRequestState::Open
-    } else {
-        return None;
+    let number = database::types::PositiveBigint::try_from(raw_number)
+        .map_err(|_| format!("pull_request.number {raw_number} is not positive"))?;
+    let merged_by_timestamp = match pr.merged_at.as_deref() {
+        None => false,
+        Some(value) => {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|error| format!("invalid pull_request.merged_at '{value}': {error}"))?;
+            true
+        },
     };
-    let raw_author = match pr.user {
-        WebhookPullRequestUserField::User(ref user) => user.login.as_str(),
-        WebhookPullRequestUserField::Null => WEBHOOK_PR_GHOST_AUTHOR,
-        WebhookPullRequestUserField::Missing => return None,
+    if pr.merged == Some(false) && merged_by_timestamp {
+        return Err("pull_request.merged is false while merged_at is set".to_owned());
+    }
+    let merged = pr.merged == Some(true) || merged_by_timestamp;
+    let state = match (pr.state.as_deref(), merged) {
+        (Some("open"), false) => database::types::PullRequestState::Open,
+        (Some("closed"), true) => database::types::PullRequestState::Merged,
+        (Some("closed"), false) => database::types::PullRequestState::Closed,
+        (Some("open"), true) => {
+            return Err("pull_request.state is open while merged is true".to_owned());
+        },
+        (Some(other), _) => {
+            return Err(format!("unexpected pull_request.state '{other}'"));
+        },
+        (None, _) => return Err("missing pull_request.state".to_owned()),
     };
-    let author = database::types::PullRequestAuthor::try_from(raw_author).ok()?;
-    let github_updated_at = pr
-        .updated_at
-        .as_deref()
-        .and_then(|value| {
-            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339).ok()
-        })
-        .unwrap_or(fallback_updated_at);
-    Some(database::queries::pull_requests::PullRequestRecord {
+    let author = match pr.user {
+        WebhookPullRequestUserField::User(ref user) => {
+            database::types::PullRequestAuthor::try_from(user.login.as_str()).map_err(|error| {
+                format!("invalid pull_request.user.login '{}': {error}", user.login)
+            })?
+        },
+        WebhookPullRequestUserField::Null => database::types::PullRequestAuthor::ghost(),
+        WebhookPullRequestUserField::Missing => {
+            return Err("missing pull_request.user".to_owned());
+        },
+    };
+    let raw_updated_at =
+        pr.updated_at.as_deref().ok_or_else(|| "missing pull_request.updated_at".to_owned())?;
+    let github_updated_at =
+        time::OffsetDateTime::parse(raw_updated_at, &time::format_description::well_known::Rfc3339)
+            .map_err(|error| {
+                format!("invalid pull_request.updated_at '{raw_updated_at}': {error}")
+            })?;
+    Ok(database::queries::pull_requests::PullRequestRecord {
         number,
         author,
         state,
@@ -2309,8 +2317,16 @@ async fn observe_pull_request_webhook_in_tx(
     let Some(project_id) = project_id else {
         return Ok(());
     };
-    let Some(record) = extract_pull_request_webhook_record(payload, connection.now().get()) else {
-        return Ok(());
+    let record = match extract_pull_request_webhook_record(payload) {
+        Ok(record) => record,
+        Err(reason) => {
+            tracing::warn!(
+                project_id = *project_id,
+                reason,
+                "skipped pull request gauge update for webhook payload"
+            );
+            return Ok(());
+        },
     };
     database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await
 }

@@ -1470,10 +1470,11 @@ impl features::pull_request_sync::PullRequestLister for MockPullRequestPages {
         _owner: &'a database::types::GithubLogin,
         _repo: &'a database::types::GithubRepoName,
         _installation_id: Option<database::types::PositiveBigint>,
-        page: u16,
+        page: std::num::NonZeroU16,
     ) -> features::pull_request_sync::PullRequestPageFuture<'a> {
-        self.requested_pages.lock().unwrap().push(page);
-        let answer = self.pages.lock().unwrap().get(&page).cloned().unwrap_or_else(|| {
+        let page_number = page.get();
+        self.requested_pages.lock().unwrap().push(page_number);
+        let answer = self.pages.lock().unwrap().get(&page_number).cloned().unwrap_or_else(|| {
             Ok(features::pull_request_sync::PullRequestPage {
                 pull_requests: Vec::new(),
                 has_next: false,
@@ -2048,4 +2049,227 @@ async fn pull_request_gauge_bounds_authors_to_top_eight_plus_other() {
     assert_eq!(after_promotion.get(&key("other", "open")), Some(&1));
     assert_eq!(after_promotion.get(&key("other", "merged")), Some(&2));
     assert_eq!(after_promotion.get(&key("other", "closed")), Some(&2));
+}
+
+#[tokio::test]
+async fn pull_request_merged_state_is_terminal_and_reconcile_page_cap_advances_watermark() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+
+    let repo_id = 909_520;
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) =
+        features::ci_projects::upsert_project(
+            &pool,
+            &database::queries::ci_projects::UpsertProjectInput {
+                slug: database::types::ProjectSlug::try_from("garimpo").unwrap(),
+                github_owner: database::types::GithubLogin::try_from("lorenzolfm").unwrap(),
+                github_repo: database::types::GithubRepoName::try_from("garimpo").unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(repo_id).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(INSTALLATION_ID)
+                    .unwrap(),
+                create_only: false,
+                default_branch: None,
+                visibility: database::types::ProjectVisibility::Public,
+                mode: None,
+                trust_policy: database::types::ci::TrustPolicy::TrustedAuthorsOnly {
+                    authors: database::types::ci::TrustedAuthors::parse(vec![
+                        "lorenzolfm".to_owned(),
+                    ])
+                    .unwrap(),
+                    allow_forks: false,
+                },
+                default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+                config_override_toml: None,
+                cache_name: None,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("project upsert must succeed");
+    };
+
+    let base_time = pool.now().get() - time::Duration::hours(2);
+    let initial_github = MockPullRequestPages::from_pages([(
+        1,
+        Ok(features::pull_request_sync::PullRequestPage {
+            pull_requests: vec![pr_record(
+                1,
+                "lorenzolfm",
+                database::types::PullRequestState::Merged,
+                base_time,
+            )],
+            has_next: false,
+            refreshed_installation_id: None,
+        }),
+    )]);
+    let summary =
+        features::pull_request_sync::sync_due_projects(&pool, &initial_github).await.unwrap();
+    assert_eq!(summary.projects_synced, 1);
+
+    let secret: features::github::WebhookSecret = WEBHOOK_SECRET.parse().unwrap();
+    let trusted = features::github::TrustedSenders::default_owner();
+    let same_second_open = pr_webhook_bytes(
+        repo_id,
+        "garimpo",
+        "opened",
+        1,
+        "lorenzolfm",
+        "open",
+        false,
+        true,
+        base_time,
+    );
+    let _ = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some("pr-same-second-open"),
+        Some("pull_request"),
+        Some(&sign_webhook(WEBHOOK_SECRET, &same_second_open)),
+        &same_second_open,
+    )
+    .await
+    .unwrap();
+
+    let (warns, _warn_guard) = WarnCapture::install();
+    let missing_updated_at = serde_json::to_vec(&serde_json::json!({
+        "action": "closed",
+        "number": 2,
+        "sender": { "login": "lorenzolfm" },
+        "repository": {
+            "id": repo_id,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git"
+        },
+        "pull_request": {
+            "number": 2,
+            "state": "closed",
+            "merged": false,
+            "merged_at": null,
+            "draft": false,
+            "user": { "login": "lorenzolfm" }
+        }
+    }))
+    .unwrap();
+    let _ = features::github::ingest_github_webhook(
+        &pool,
+        &secret,
+        &trusted,
+        Some("pr-missing-updated-at"),
+        Some("pull_request"),
+        Some(&sign_webhook(WEBHOOK_SECRET, &missing_updated_at)),
+        &missing_updated_at,
+    )
+    .await
+    .unwrap();
+    assert!(
+        warns
+            .take()
+            .iter()
+            .any(|(message, _)| message == "skipped pull request gauge update for webhook payload")
+    );
+
+    let mut gauges = features::metrics::DomainGauges::new();
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+    let key =
+        |author: &str, state: &str| ("garimpo".to_owned(), author.to_owned(), state.to_owned());
+    let after_webhooks = pr_gauge_map(&latest_resource_metrics(&meters, &exporter));
+    assert_eq!(after_webhooks.get(&key("lorenzolfm", "merged")), Some(&1));
+    assert_eq!(after_webhooks.get(&key("lorenzolfm", "open")), Some(&0));
+    assert_eq!(after_webhooks.get(&key("lorenzolfm", "closed")), Some(&0));
+
+    let raw_client = {
+        let (client, connection) =
+            tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(async move {
+            drop(connection.await);
+        });
+        client
+    };
+    let revert_err = raw_client
+        .execute(
+            "UPDATE project_pull_requests SET state = 'open' WHERE project_id = $1 AND number = 1",
+            &[&*project.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        revert_err.as_db_error().and_then(|db| db.constraint()),
+        Some("project_pull_requests_transitions")
+    );
+    let backwards_watermark = raw_client
+        .execute(
+            "UPDATE project_pull_request_syncs SET watermark_at = watermark_at - INTERVAL '1 hour' \
+             WHERE project_id = $1",
+            &[&*project.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        backwards_watermark.as_db_error().and_then(|db| db.constraint()),
+        Some("project_pull_request_syncs_transitions")
+    );
+
+    let burst_time = base_time + time::Duration::hours(1);
+    let burst_pages = (1..=features::pull_request_sync::RECONCILE_PAGES_MAX).map(|page| {
+        (
+            page,
+            Ok(features::pull_request_sync::PullRequestPage {
+                pull_requests: vec![pr_record(
+                    100 + i64::from(page),
+                    "lorenzolfm",
+                    database::types::PullRequestState::Merged,
+                    burst_time - time::Duration::seconds(i64::from(page)),
+                )],
+                has_next: true,
+                refreshed_installation_id: None,
+            }),
+        )
+    });
+    let burst_github = MockPullRequestPages::from_pages(burst_pages);
+    let burst_summary =
+        features::pull_request_sync::sync_all_projects(&pool, &burst_github).await.unwrap();
+    assert_eq!(burst_summary.projects_synced, 1);
+    assert_eq!(
+        burst_summary.pages_fetched,
+        u32::from(features::pull_request_sync::RECONCILE_PAGES_MAX)
+    );
+
+    let steady_github = MockPullRequestPages::from_pages([
+        (
+            1,
+            Ok(features::pull_request_sync::PullRequestPage {
+                pull_requests: vec![pr_record(
+                    101,
+                    "lorenzolfm",
+                    database::types::PullRequestState::Merged,
+                    burst_time - time::Duration::minutes(10),
+                )],
+                has_next: true,
+                refreshed_installation_id: None,
+            }),
+        ),
+        (
+            2,
+            Err(features::pull_request_sync::PullRequestListError::Unavailable(
+                "page 2 should not be fetched once watermark advanced past burst".to_owned(),
+            )),
+        ),
+    ]);
+    let steady_summary =
+        features::pull_request_sync::sync_all_projects(&pool, &steady_github).await.unwrap();
+    assert_eq!(steady_summary.projects_synced, 1);
+    assert_eq!(steady_summary.pages_fetched, 1);
+    assert_eq!(steady_github.requested(), vec![1]);
 }

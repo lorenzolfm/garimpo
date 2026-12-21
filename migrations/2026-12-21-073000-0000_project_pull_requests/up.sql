@@ -24,6 +24,37 @@ CREATE TABLE project_pull_requests (
 CREATE INDEX project_pull_requests_project_author_state_idx
   ON project_pull_requests (project_id, author, state);
 
+CREATE FUNCTION project_pull_requests_transitions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.project_id <> OLD.project_id
+     OR NEW.number <> OLD.number THEN
+    RAISE EXCEPTION 'pull request identity fields are immutable'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_requests_transitions';
+  END IF;
+  IF OLD.state = 'merged' AND NEW.state <> 'merged' THEN
+    RAISE EXCEPTION 'a merged pull request cannot change state'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_requests_transitions';
+  END IF;
+  IF NEW.github_updated_at < OLD.github_updated_at THEN
+    RAISE EXCEPTION 'pull request github_updated_at never moves backwards'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_requests_transitions';
+  END IF;
+  IF NEW.synced_at < OLD.synced_at THEN
+    RAISE EXCEPTION 'pull request synced_at never moves backwards'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_requests_transitions';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER project_pull_requests_transitions
+  BEFORE UPDATE ON project_pull_requests
+  FOR EACH ROW EXECUTE FUNCTION project_pull_requests_transitions();
+
 CREATE TABLE project_pull_request_syncs (
   project_id BIGINT PRIMARY KEY REFERENCES projects (id) ON DELETE CASCADE,
   backfilled_at TIMESTAMPTZ NOT NULL CHECK (isfinite(backfilled_at)),
@@ -33,3 +64,29 @@ CREATE TABLE project_pull_request_syncs (
     last_synced_at >= backfilled_at
   )
 );
+
+CREATE FUNCTION project_pull_request_syncs_transitions() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.project_id <> OLD.project_id
+     OR NEW.backfilled_at <> OLD.backfilled_at THEN
+    RAISE EXCEPTION 'pull request sync identity fields are immutable'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_request_syncs_transitions';
+  END IF;
+  IF NEW.watermark_at < OLD.watermark_at THEN
+    RAISE EXCEPTION 'pull request sync watermark_at never moves backwards'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_request_syncs_transitions';
+  END IF;
+  IF NEW.last_synced_at < OLD.last_synced_at THEN
+    RAISE EXCEPTION 'pull request sync last_synced_at never moves backwards'
+      USING ERRCODE = 'check_violation',
+        CONSTRAINT = 'project_pull_request_syncs_transitions';
+  END IF;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER project_pull_request_syncs_transitions
+  BEFORE UPDATE ON project_pull_request_syncs
+  FOR EACH ROW EXECUTE FUNCTION project_pull_request_syncs_transitions();

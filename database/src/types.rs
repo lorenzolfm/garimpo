@@ -49,6 +49,7 @@ pub use self::domain_text::GithubLogin;
 pub use self::domain_text::GithubRepoName;
 pub use self::domain_text::JobName;
 pub use self::domain_text::PULL_REQUEST_AUTHOR_MAX_LEN;
+pub use self::domain_text::PULL_REQUEST_GHOST_AUTHOR;
 pub use self::domain_text::PullRequestAuthor;
 pub use self::domain_text::SUMMARY_MARKDOWN_BYTES_MAX;
 pub use self::domain_text::SummaryMarkdown;

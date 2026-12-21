@@ -9,6 +9,14 @@ const _: () = assert!(PULL_REQUESTS_PER_PAGE > 0 && PULL_REQUESTS_PER_PAGE <= 10
 const _: () = assert!(BACKFILL_PAGES_MAX > 0);
 const _: () = assert!(RECONCILE_PAGES_MAX > 0);
 const _: () = assert!(RECONCILE_PAGES_MAX <= BACKFILL_PAGES_MAX);
+#[expect(
+    clippy::as_conversions,
+    reason = "widening u16 and u8 in const assert where From is not const"
+)]
+const _: () = assert!(
+    (BACKFILL_PAGES_MAX as usize) * (PULL_REQUESTS_PER_PAGE as usize)
+        <= database::queries::pull_requests::UPSERT_RECORDS_MAX
+);
 const _: () = assert!(RECONCILE_INTERVAL.whole_seconds() > 0);
 const _: () = assert!(RECONCILE_OVERLAP.whole_seconds() >= RECONCILE_INTERVAL.whole_seconds());
 
@@ -48,7 +56,7 @@ pub trait PullRequestLister: Send + Sync + 'static {
         owner: &'a database::types::GithubLogin,
         repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
-        page: u16,
+        page: std::num::NonZeroU16,
     ) -> PullRequestPageFuture<'a>;
 }
 
@@ -122,6 +130,7 @@ async fn sync_projects(
             database::queries::pull_requests::list_enabled_projects_with_sync(connection).await
         })
         .await?;
+    assert!(targets.len() <= usize::from(database::queries::ci_projects::DECLARED_PROJECTS_MAX));
     let now = pool.now().get();
     let mut summary = SyncSummary::default();
     for target in targets {
@@ -145,6 +154,10 @@ async fn sync_projects(
             },
         }
     }
+    assert_eq!(
+        summary.projects_checked,
+        summary.projects_synced + summary.projects_skipped + summary.projects_failed
+    );
     Ok(summary)
 }
 
@@ -176,7 +189,9 @@ async fn sync_one_project(
     let mut reached_end = false;
     let mut reached_cutoff = false;
 
-    for page in 1..=max_pages {
+    for raw_page in 1..=max_pages {
+        let page =
+            std::num::NonZeroU16::new(raw_page).unwrap_or_else(|| unreachable!("loop starts at 1"));
         let fetched = match github
             .list_pull_requests_page(
                 &target.github_owner,
@@ -193,7 +208,7 @@ async fn sync_one_project(
                     owner = target.github_owner.as_str(),
                     repo = target.github_repo.as_str(),
                     mode = mode.as_str(),
-                    page,
+                    page = page.get(),
                     %error,
                     "failed to sync GitHub pull requests; keeping last counts"
                 );
@@ -207,7 +222,7 @@ async fn sync_one_project(
             refreshed_installation_id = Some(fresh);
         }
         for record in fetched.pull_requests {
-            if page == 1 {
+            if page.get() == 1 {
                 page_one_max_updated_at = Some(match page_one_max_updated_at {
                     Some(current) => current.max(record.github_updated_at),
                     None => record.github_updated_at,
@@ -221,7 +236,11 @@ async fn sync_one_project(
                     entry.insert(record);
                 },
                 std::collections::btree_map::Entry::Occupied(mut entry) => {
-                    if record.github_updated_at >= entry.get().github_updated_at {
+                    let preserves_merged = entry.get().state
+                        != database::types::PullRequestState::Merged
+                        || record.state == database::types::PullRequestState::Merged;
+                    if preserves_merged && record.github_updated_at >= entry.get().github_updated_at
+                    {
                         entry.insert(record);
                     }
                 },
@@ -235,6 +254,7 @@ async fn sync_one_project(
             break;
         }
     }
+    assert!(pages_fetched <= u32::from(max_pages));
 
     if !reached_end && !reached_cutoff {
         tracing::warn!(
@@ -249,18 +269,13 @@ async fn sync_one_project(
 
     let watermark_at = match mode {
         ProjectSyncMode::Backfill => page_one_max_updated_at.unwrap_or(now),
-        ProjectSyncMode::Reconcile { previous_watermark } => {
-            if reached_end || reached_cutoff {
-                page_one_max_updated_at
-                    .map_or(previous_watermark, |fresh| fresh.max(previous_watermark))
-            } else {
-                previous_watermark
-            }
-        },
+        ProjectSyncMode::Reconcile { previous_watermark } => page_one_max_updated_at
+            .map_or(previous_watermark, |fresh| fresh.max(previous_watermark)),
     };
 
     let deduped: Vec<database::queries::pull_requests::PullRequestRecord> =
         records.into_values().collect();
+    assert!(deduped.len() <= database::queries::pull_requests::UPSERT_RECORDS_MAX);
     let upserted = u32::try_from(deduped.len())
         .unwrap_or_else(|_| unreachable!("bounded pull request batch fits in u32"));
     let project_id = target.project_id;

@@ -48,14 +48,8 @@ pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::
 pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
 
 pub const SHOWN_JOBS_MAX: usize = 2048;
-#[expect(
-    clippy::as_conversions,
-    reason = "widening u16 in const arithmetic where From is not const"
-)]
-pub const SHOWN_PULL_REQUESTS_MAX: usize = (database::queries::ci_projects::DECLARED_PROJECTS_MAX
-    as usize)
-    * (database::queries::pull_requests::PULL_REQUEST_TOP_AUTHORS_MAX.get() as usize + 1)
-    * database::types::PullRequestState::ALL.len();
+pub const SHOWN_PULL_REQUESTS_MAX: usize =
+    database::queries::pull_requests::COUNTED_PULL_REQUEST_ROWS_MAX;
 pub const OVERDUE_LEASE_AFTER: database::queries::metrics::OverdueAfter =
     database::queries::metrics::OverdueAfter::new(std::time::Duration::from_secs(60));
 
@@ -980,8 +974,11 @@ pub fn worker_blocked_ci_slots_points(
     points
 }
 
-pub type PullRequestGaugePoint =
-    (database::types::ProjectSlug, String, database::types::PullRequestState);
+pub type PullRequestGaugePoint = (
+    database::types::ProjectSlug,
+    database::queries::pull_requests::PullRequestAuthorLabel,
+    database::types::PullRequestState,
+);
 
 #[must_use]
 pub fn pull_request_gauge_points(
@@ -998,6 +995,7 @@ pub fn pull_request_gauge_points(
             entry.pull_requests,
         );
     }
+    assert!(points.len() <= shown.len() + counts.len());
     points
 }
 
@@ -1132,7 +1130,7 @@ impl DomainGauges {
         for ((project_slug, author, state), count) in &pr_points {
             let attributes = [
                 opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**project_slug).to_owned()),
-                opentelemetry::KeyValue::new(ATTR_PULL_REQUEST_AUTHOR, author.clone()),
+                opentelemetry::KeyValue::new(ATTR_PULL_REQUEST_AUTHOR, author.as_str().to_owned()),
                 opentelemetry::KeyValue::new(ATTR_PULL_REQUEST_STATE, state.as_str()),
             ];
             self.pull_requests.record(*count, &attributes);
@@ -1278,30 +1276,36 @@ mod tests {
         assert_eq!(points, std::collections::BTreeMap::from([(w1, 2), (w2, 0)]));
     }
 
+    fn author_label(raw: &str) -> database::queries::pull_requests::PullRequestAuthorLabel {
+        database::queries::pull_requests::PullRequestAuthorLabel::from_author(
+            database::types::PullRequestAuthor::try_from(raw).unwrap(),
+        )
+    }
+
     #[test]
     fn pull_request_gauge_zeros_dropped_author_series() {
         let shown = std::collections::BTreeSet::from([
             (
                 slug("palheiro"),
-                "dropped-author".to_owned(),
+                author_label("dropped-author"),
                 database::types::PullRequestState::Open,
             ),
             (
                 slug("palheiro"),
-                "google-labs-stitch[bot]".to_owned(),
+                author_label("google-labs-stitch[bot]"),
                 database::types::PullRequestState::Open,
             ),
         ]);
         let current = [
             database::queries::pull_requests::PullRequestAuthorCount {
                 project_slug: slug("palheiro"),
-                author: "google-labs-stitch[bot]".to_owned(),
+                author: author_label("google-labs-stitch[bot]"),
                 state: database::types::PullRequestState::Open,
                 pull_requests: 53,
             },
             database::queries::pull_requests::PullRequestAuthorCount {
                 project_slug: slug("palheiro"),
-                author: "other".to_owned(),
+                author: database::queries::pull_requests::PullRequestAuthorLabel::other(),
                 state: database::types::PullRequestState::Merged,
                 pull_requests: 4,
             },
@@ -1313,7 +1317,7 @@ mod tests {
                 (
                     (
                         slug("palheiro"),
-                        "dropped-author".to_owned(),
+                        author_label("dropped-author"),
                         database::types::PullRequestState::Open,
                     ),
                     0,
@@ -1321,7 +1325,7 @@ mod tests {
                 (
                     (
                         slug("palheiro"),
-                        "google-labs-stitch[bot]".to_owned(),
+                        author_label("google-labs-stitch[bot]"),
                         database::types::PullRequestState::Open,
                     ),
                     53,
@@ -1329,7 +1333,7 @@ mod tests {
                 (
                     (
                         slug("palheiro"),
-                        "other".to_owned(),
+                        database::queries::pull_requests::PullRequestAuthorLabel::other(),
                         database::types::PullRequestState::Merged,
                     ),
                     4,

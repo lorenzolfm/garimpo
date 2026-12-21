@@ -40,7 +40,6 @@ const HOOK_CURSOR_MAX_LEN: usize = 512;
 const PULL_REQUESTS_PAGE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
 const PULL_REQUESTS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const PULL_REQUESTS_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
-const PULL_REQUEST_GHOST_AUTHOR: &str = "ghost";
 
 const _: () = assert!(OPERATION_TIMEOUT.as_millis() >= REQUEST_TIMEOUT.as_millis() * 3);
 const _: () =
@@ -52,6 +51,14 @@ const _: () = assert!(HOOK_CURSOR_MAX_LEN > 0 && HOOK_CURSOR_MAX_LEN < URL_MAX_L
 const _: () = assert!(PULL_REQUESTS_PAGE_BODY_MAX_BYTES >= RESPONSE_BODY_MAX_BYTES);
 const _: () = assert!(
     PULL_REQUESTS_OPERATION_TIMEOUT.as_millis() >= PULL_REQUESTS_REQUEST_TIMEOUT.as_millis()
+);
+const _: () = assert!(
+    "/repos/".len()
+        + database::types::GITHUB_LOGIN_MAX_LEN
+        + 1
+        + database::types::GITHUB_REPO_NAME_MAX_LEN
+        + "/pulls?state=all&sort=updated&direction=desc&per_page=100&page=65535".len()
+        <= URL_MAX_LEN
 );
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
@@ -855,6 +862,25 @@ struct PullRequestUserResponse {
     login: String,
 }
 
+#[derive(Default)]
+enum PullRequestUserField {
+    #[default]
+    Missing,
+    Null,
+    User(PullRequestUserResponse),
+}
+
+fn deserialize_pull_request_user<'de, D>(deserializer: D) -> Result<PullRequestUserField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let parsed: Option<PullRequestUserResponse> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(match parsed {
+        Some(user) => PullRequestUserField::User(user),
+        None => PullRequestUserField::Null,
+    })
+}
+
 #[derive(serde::Deserialize)]
 struct PullRequestSummaryResponse {
     number: i64,
@@ -862,8 +888,8 @@ struct PullRequestSummaryResponse {
     #[serde(default)]
     merged_at: Option<String>,
     updated_at: String,
-    #[serde(default)]
-    user: Option<PullRequestUserResponse>,
+    #[serde(default, deserialize_with = "deserialize_pull_request_user")]
+    user: PullRequestUserField,
 }
 
 #[derive(serde::Deserialize)]
@@ -2371,9 +2397,8 @@ impl Client {
         owner: &database::types::GithubLogin,
         repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
-        page: u16,
+        page: std::num::NonZeroU16,
     ) -> Result<features::pull_request_sync::PullRequestPage, GithubError> {
-        assert!(page >= 1);
         tokio::time::timeout(
             PULL_REQUESTS_OPERATION_TIMEOUT,
             self.list_pull_requests_page_inner(owner, repo, hint_installation_id, page),
@@ -2387,15 +2412,18 @@ impl Client {
         owner: &database::types::GithubLogin,
         repo: &database::types::GithubRepoName,
         hint_installation_id: Option<database::types::PositiveBigint>,
-        page: u16,
+        page: std::num::NonZeroU16,
     ) -> Result<features::pull_request_sync::PullRequestPage, GithubError> {
         let per_page = features::pull_request_sync::PULL_REQUESTS_PER_PAGE;
         let path = format!(
             "/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page={per_page}&\
-             page={page}",
+             page={}",
             owner.as_str(),
             repo.as_str(),
+            page.get(),
         );
+        assert!(path.starts_with('/'));
+        assert!(path.len() <= URL_MAX_LEN);
         let ((pull_requests, has_next), refreshed_installation_id) = self
             .with_installation_refresh(
                 owner,
@@ -2421,6 +2449,8 @@ impl Client {
         path: &str,
         per_page: u8,
     ) -> Result<(Vec<database::queries::pull_requests::PullRequestRecord>, bool), GithubError> {
+        assert!(path.starts_with('/'));
+        assert!(per_page > 0);
         let transport = self
             .transport
             .clone()
@@ -2463,6 +2493,7 @@ impl Client {
         }
         let pull_requests =
             found.iter().map(parse_pull_request_summary).collect::<Result<Vec<_>, _>>()?;
+        assert!(pull_requests.len() <= usize::from(per_page));
         let has_next = match has_next_link(&headers)? {
             Some(has_next) => has_next,
             None => pull_requests.len() == usize::from(per_page),
@@ -2477,29 +2508,53 @@ fn parse_pull_request_summary(
     let number = database::types::PositiveBigint::try_from(raw.number).map_err(|_| {
         GithubError::InvalidResponse(format!("pull request number {} is not positive", raw.number))
     })?;
-    let merged = raw.merged_at.as_deref().is_some_and(|value| !value.is_empty());
-    let state = if merged {
-        database::types::PullRequestState::Merged
-    } else {
-        match raw.state.as_str() {
-            "open" => database::types::PullRequestState::Open,
-            "closed" => database::types::PullRequestState::Closed,
-            other => {
-                return Err(GithubError::InvalidResponse(format!(
-                    "pull request {} has unexpected state '{other}'",
-                    *number
-                )));
-            },
-        }
+    let merged = match raw.merged_at.as_deref() {
+        None => false,
+        Some(value) => {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|error| {
+                    GithubError::InvalidResponse(format!(
+                        "pull request {} has invalid merged_at '{value}': {error}",
+                        *number
+                    ))
+                })?;
+            true
+        },
     };
-    let raw_author =
-        raw.user.as_ref().map_or(PULL_REQUEST_GHOST_AUTHOR, |user| user.login.as_str());
-    let author = database::types::PullRequestAuthor::try_from(raw_author).map_err(|error| {
-        GithubError::InvalidResponse(format!(
-            "pull request {} has invalid author '{raw_author}': {error}",
-            *number
-        ))
-    })?;
+    let state = match (raw.state.as_str(), merged) {
+        ("open", false) => database::types::PullRequestState::Open,
+        ("closed", true) => database::types::PullRequestState::Merged,
+        ("closed", false) => database::types::PullRequestState::Closed,
+        ("open", true) => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} is open with merged_at set",
+                *number
+            )));
+        },
+        (other, _) => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} has unexpected state '{other}'",
+                *number
+            )));
+        },
+    };
+    let author = match &raw.user {
+        PullRequestUserField::User(user) => {
+            database::types::PullRequestAuthor::try_from(user.login.as_str()).map_err(|error| {
+                GithubError::InvalidResponse(format!(
+                    "pull request {} has invalid author '{}': {error}",
+                    *number, user.login
+                ))
+            })?
+        },
+        PullRequestUserField::Null => database::types::PullRequestAuthor::ghost(),
+        PullRequestUserField::Missing => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} is missing user field",
+                *number
+            )));
+        },
+    };
     let github_updated_at = time::OffsetDateTime::parse(
         &raw.updated_at,
         &time::format_description::well_known::Rfc3339,
@@ -2839,7 +2894,7 @@ impl features::pull_request_sync::PullRequestLister for Client {
         owner: &'a database::types::GithubLogin,
         repo: &'a database::types::GithubRepoName,
         installation_id: Option<database::types::PositiveBigint>,
-        page: u16,
+        page: std::num::NonZeroU16,
     ) -> features::pull_request_sync::PullRequestPageFuture<'a> {
         Box::pin(async move {
             self.list_pull_requests_page(owner, repo, installation_id, page).await.map_err(
@@ -4222,8 +4277,15 @@ fkNCo6xzgu++DC8bJw==
         let repo = database::types::GithubRepoName::try_from("palheiro").unwrap();
         let installation_id = Some(database::types::PositiveBigint::try_from(777).unwrap());
 
-        let page1 =
-            client.list_pull_requests_page(&owner, &repo, installation_id, 1).await.unwrap();
+        let page1 = client
+            .list_pull_requests_page(
+                &owner,
+                &repo,
+                installation_id,
+                std::num::NonZeroU16::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
         assert!(page1.has_next);
         assert_eq!(page1.pull_requests.len(), 2);
         assert_eq!(*page1.pull_requests[0].number, 10);
@@ -4233,8 +4295,15 @@ fkNCo6xzgu++DC8bJw==
         assert_eq!(page1.pull_requests[1].author.as_str(), "lorenzolfm");
         assert_eq!(page1.pull_requests[1].state, database::types::PullRequestState::Merged);
 
-        let page2 =
-            client.list_pull_requests_page(&owner, &repo, installation_id, 2).await.unwrap();
+        let page2 = client
+            .list_pull_requests_page(
+                &owner,
+                &repo,
+                installation_id,
+                std::num::NonZeroU16::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
         assert!(!page2.has_next);
         assert_eq!(page2.pull_requests.len(), 1);
         assert_eq!(*page2.pull_requests[0].number, 8);
@@ -4263,5 +4332,44 @@ fkNCo6xzgu++DC8bJw==
         drop(minted);
         drop(seen_paths);
         server.abort();
+    }
+
+    #[test]
+    fn parse_pull_request_summary_rejects_missing_user_and_contradictory_merge_state() {
+        let missing_user: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 1,
+                "state": "open",
+                "merged_at": null,
+                "updated_at": "2026-12-21T07:18:00Z"
+            }))
+            .unwrap();
+        let error = crate::github::client::parse_pull_request_summary(&missing_user).unwrap_err();
+        assert!(error.to_string().contains("missing user field"), "{error}");
+
+        let open_with_merged_at: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 2,
+                "state": "open",
+                "merged_at": "2026-12-21T07:18:00Z",
+                "updated_at": "2026-12-21T07:18:00Z",
+                "user": { "login": "lorenzolfm" }
+            }))
+            .unwrap();
+        let error =
+            crate::github::client::parse_pull_request_summary(&open_with_merged_at).unwrap_err();
+        assert!(error.to_string().contains("open with merged_at set"), "{error}");
+
+        let bad_merged_at: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 3,
+                "state": "closed",
+                "merged_at": "not-a-timestamp",
+                "updated_at": "2026-12-21T07:18:00Z",
+                "user": { "login": "lorenzolfm" }
+            }))
+            .unwrap();
+        let error = crate::github::client::parse_pull_request_summary(&bad_merged_at).unwrap_err();
+        assert!(error.to_string().contains("invalid merged_at"), "{error}");
     }
 }

@@ -7,6 +7,7 @@ pub const GITHUB_REPO_NAME_MAX_LEN: usize = 100;
 pub const GIT_REF_NAME_MAX_LEN: usize = 255;
 pub const JOB_NAME_MAX_LEN: usize = 128;
 pub const PULL_REQUEST_AUTHOR_MAX_LEN: usize = 128;
+pub const PULL_REQUEST_GHOST_AUTHOR: &str = "ghost";
 
 const _: () = assert!(CONFIG_TOML_BYTES_MAX == 262_144);
 
@@ -255,6 +256,14 @@ validated_text_domain!(
     PullRequestAuthor as "pull_request_author" over PullRequestAuthor,
     check: check_pull_request_author
 );
+
+impl PullRequestAuthor {
+    #[must_use]
+    pub fn ghost() -> Self {
+        Self::try_from(PULL_REQUEST_GHOST_AUTHOR)
+            .unwrap_or_else(|_| unreachable!("PULL_REQUEST_GHOST_AUTHOR is valid"))
+    }
+}
 validated_text_domain!(
     GithubRepoName as "github_repo_name" over GithubRepoName,
     check: check_github_repo_name
