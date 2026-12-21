@@ -1,4 +1,5 @@
 import type { FuzzJobSummaryView } from "$lib/fuzz";
+import type { CreateInsightFieldErrors } from "$lib/performance";
 import type { StepArtifactView } from "$lib/runs";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
 import {
@@ -15,6 +16,7 @@ import {
   runJobViews,
   runView,
 } from "$lib/server/ci";
+import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { control, invariant, unary } from "$lib/server/grpc";
@@ -177,6 +179,15 @@ export const actions: Actions = {
     if (jobId === null) {
       return fail(400, { problem: "Invalid job ID." });
     }
+    const rawIncludeDownstreams = formData.getAll("includeDownstream");
+    const rawIncludeDownstream = rawIncludeDownstreams[0];
+    if (
+      rawIncludeDownstreams.length !== 1 ||
+      (rawIncludeDownstream !== "true" && rawIncludeDownstream !== "false")
+    ) {
+      return fail(400, { problem: "Invalid rerun scope." });
+    }
+    const includeDownstream = rawIncludeDownstream === "true";
     try {
       const client = control();
       const current = await unary(client, client.getRun, { runId });
@@ -195,7 +206,7 @@ export const actions: Actions = {
           rerunJobId: jobId.toString(),
         });
       }
-      const response = await unary(client, client.rerunJob, { jobId });
+      const response = await unary(client, client.rerunJob, { jobId, includeDownstream });
       if (response.run !== undefined) {
         invariant(
           response.run.id === runId,
@@ -211,8 +222,10 @@ export const actions: Actions = {
       return {
         rerun: true,
         rerunJobId: jobId.toString(),
+        includeDownstream,
         run: response.run === undefined ? null : runView(response.run),
         job: response.job === undefined ? null : jobView(response.job),
+        requeuedDependents: response.requeuedDependents.map(jobView),
       };
     } catch (caught) {
       const code = grpcCode(caught);
@@ -225,5 +238,70 @@ export const actions: Actions = {
       console.error("RerunJob failed:", caught);
       return fail(502, { problem: grpcProblem(caught), rerunJobId: jobId.toString() });
     }
+  },
+  createInsight: async ({ params, request }) => {
+    const runId = parseId(params.id);
+    if (runId === null) {
+      return fail(404, {
+        action: "createInsight" as const,
+        fieldErrors: {} as CreateInsightFieldErrors,
+        problem: "No such run.",
+      });
+    }
+    let pinnedProjectSlug: string;
+    try {
+      const client = control();
+      const [response, projects] = await Promise.all([
+        unary(client, client.getRun, { runId }),
+        listProjects(),
+      ]);
+      const run = response.run;
+      if (run === undefined) {
+        console.error("GetRun returned no run in response");
+        return fail(502, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem:
+            "Could not load this run because the control plane returned " +
+            "an incomplete response. Please try again.",
+        });
+      }
+      invariant(run.id === runId, `GetRun returned run #${run.id}, expected #${runId}`);
+      const project = projects.find((candidate) => candidate.id === run.projectId);
+      if (project === undefined) {
+        return fail(404, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem: "Project not found for this run.",
+        });
+      }
+      pinnedProjectSlug = project.slug.trim();
+      if (pinnedProjectSlug.length === 0) {
+        console.error(`ListProjects returned empty slug for project #${project.id}`);
+        return fail(502, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem:
+            "Could not load this run's project because the control plane returned " +
+            "an incomplete response. Please try again.",
+        });
+      }
+    } catch (caught) {
+      const code = grpcCode(caught);
+      if (code === GrpcStatus.NOT_FOUND) {
+        return fail(404, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem: "No such run.",
+        });
+      }
+      console.error("Loading run project failed during createInsight:", caught);
+      return fail(502, {
+        action: "createInsight" as const,
+        fieldErrors: {} as CreateInsightFieldErrors,
+        problem: grpcProblem(caught),
+      });
+    }
+    return handleCreateInsightAction(request, { pinnedProjectSlug });
   },
 };

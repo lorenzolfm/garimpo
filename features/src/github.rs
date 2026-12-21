@@ -3445,6 +3445,7 @@ async fn handle_check_rerun_in_tx(
                     | database::queries::ci_runs::RerunJobOutcome::Disabled
                     | database::queries::ci_runs::RerunJobOutcome::NotRerunnable
                     | database::queries::ci_runs::RerunJobOutcome::BlockedByDependency
+                    | database::queries::ci_runs::RerunJobOutcome::ActiveDependent
                     | database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
                         tracing::info!(
                             delivery_id,

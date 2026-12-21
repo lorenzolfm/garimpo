@@ -6,8 +6,10 @@
   import {
     Button,
     DataTable,
+    SectionHeading,
     SelectField,
     StatusBadge,
+    SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
   import { workerStatusTone } from "$lib/machines";
@@ -231,7 +233,7 @@
 
 <div class={`space-y-8 transition-opacity ${isPending ? "opacity-60" : ""}`}>
   <div class="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
-    <div class="surface-card rounded-card border border-border-default p-4">
+    <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Run duration</div>
       <div class="mt-2 font-mono text-lg font-semibold text-fg-primary">
         {formatSeconds(perf.summary.runP50Seconds)}
@@ -240,9 +242,9 @@
       <div class="mt-0.5 font-mono text-xs text-fg-secondary">
         p95 {formatSeconds(perf.summary.runP95Seconds)} · {perf.summary.totalRuns} runs
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="surface-card rounded-card border border-border-default p-4">
+    <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Queue wait</div>
       <div class="mt-2 font-mono text-lg font-semibold text-fg-primary">
         {formatSeconds(perf.summary.queueWaitP50Seconds)}
@@ -251,9 +253,9 @@
       <div class="mt-0.5 font-mono text-xs text-fg-secondary">
         p95 {formatSeconds(perf.summary.queueWaitP95Seconds)}
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="surface-card rounded-card border border-border-default p-4">
+    <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
         Infra vs code fails
       </div>
@@ -265,9 +267,9 @@
         {formatPercent(perf.summary.codeFailureRate)} code ({perf.summary.infraFailures}/
         {perf.summary.codeFailures} of {perf.summary.totalTerminalJobs})
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="surface-card rounded-card border border-border-default p-4">
+    <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">Flaky checks</div>
       <div class="mt-2 font-mono text-lg font-semibold text-category-text">
         {formatPercent(perf.summary.flakyRate)}
@@ -275,9 +277,9 @@
       <div class="mt-0.5 font-mono text-xs text-fg-secondary">
         {perf.summary.flakyPairs} / {perf.summary.evaluatedPairs} check commits
       </div>
-    </div>
+    </SurfaceCard>
 
-    <div class="surface-card rounded-card border border-border-default p-4">
+    <SurfaceCard as="div" padding="sm">
       <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
         Tracked insights
       </div>
@@ -288,7 +290,7 @@
         {insights.filter((i) => i.state === "improved").length} improved ·
         {insights.filter((i) => i.state === "worse").length} worse
       </div>
-    </div>
+    </SurfaceCard>
   </div>
 
   <div class="grid gap-4 lg:grid-cols-2">
@@ -333,8 +335,8 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-lg font-semibold text-fg-primary">Checks</h2>
-        <p class="text-xs text-fg-secondary">
+        <SectionHeading title="Checks" />
+        <p class="mt-1 text-xs text-fg-secondary">
           Job duration p50/p95, failure breakdown, and flaky commits per check (slowest first).
           Select any check to inspect its daily trend.
         </p>
@@ -373,7 +375,9 @@
     {/if}
 
     {#if perf.checkDurationSeries.length === 0}
-      <p class="text-sm text-fg-secondary">No completed checks in this window.</p>
+      <SurfaceCard as="div" padding="sm">
+        <p class="text-sm text-fg-secondary">No completed checks in this window.</p>
+      </SurfaceCard>
     {:else}
       <DataTable caption="Check performance summary" density="compact" columns={CHECK_COLUMNS}>
         {#each perf.checkDurationSeries as check, idx (check.checkName)}
@@ -381,8 +385,7 @@
           <tr
             data-check-row={check.checkName}
             data-selected={isActive ? "true" : undefined}
-            onclick={() => onSelectCheck(check.checkName)}
-            class={`cursor-pointer transition-colors ${
+            class={`transition-colors ${
               isActive ? "bg-accent/10" : "hover:bg-surface-elevated/60"
             }`}
           >
@@ -397,10 +400,7 @@
                   variant="secondary"
                   size="sm"
                   aria-pressed={isActive}
-                  onclick={(event: MouseEvent) => {
-                    event.stopPropagation();
-                    onSelectCheck(check.checkName);
-                  }}
+                  onclick={() => onSelectCheck(check.checkName)}
                   class="text-left font-mono aria-pressed:font-semibold aria-pressed:text-accent"
                 >
                   {check.checkName}
@@ -440,18 +440,30 @@
               {/if}
             </td>
             <td class="px-4 py-2.5 text-right">
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                onclick={(event: MouseEvent) => {
-                  event.stopPropagation();
-                  onSelectCheck(check.checkName);
-                  openDrawer("job_duration_p95", `check:${check.checkName}`);
-                }}
-              >
-                <span class={isActive ? "text-accent" : undefined}>Track</span>
-              </Button>
+              <div class="inline-flex items-center justify-end gap-1.5">
+                <Button
+                  type="button"
+                  variant={isActive ? "primary" : "secondary"}
+                  size="sm"
+                  aria-pressed={isActive}
+                  aria-label={`Inspect ${check.checkName}`}
+                  onclick={() => onSelectCheck(check.checkName)}
+                >
+                  Inspect
+                </Button>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`Track ${check.checkName}`}
+                  onclick={() => {
+                    onSelectCheck(check.checkName);
+                    openDrawer("job_duration_p95", `check:${check.checkName}`);
+                  }}
+                >
+                  Track
+                </Button>
+              </div>
             </td>
           </tr>
         {/each}
@@ -462,24 +474,21 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div>
-        <h2 class="text-lg font-semibold text-fg-primary">Worker utilisation</h2>
-        <p class="text-xs text-fg-secondary">
+        <SectionHeading title="Worker utilisation" />
+        <p class="mt-1 text-xs text-fg-secondary">
           Fraction of available worker slot-time spent executing jobs per machine.
         </p>
       </div>
-      <a
-        href="/machines"
-        class="inline-flex items-center gap-1 rounded-control border border-border-default
-               bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
-               hover:border-border-strong hover:text-fg-primary"
-      >
+      <Button href="/machines" variant="secondary" size="sm" class="gap-1">
         <span>View machines</span>
         <span aria-hidden="true">→</span>
-      </a>
+      </Button>
     </div>
 
     {#if perf.workerUtilisation.length === 0}
-      <p class="text-sm text-fg-secondary">No enrolled machines found.</p>
+      <SurfaceCard as="div" padding="sm">
+        <p class="text-sm text-fg-secondary">No enrolled machines found.</p>
+      </SurfaceCard>
     {:else}
       <TrendChart
         title="Worker utilisation per machine"
@@ -544,21 +553,16 @@
   <div class="space-y-4">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div>
-        <h2 class="text-lg font-semibold text-fg-primary">Tracked insights</h2>
-        <p class="text-xs text-fg-secondary">
+        <SectionHeading title="Tracked insights" />
+        <p class="mt-1 text-xs text-fg-secondary">
           Changes tracked against their baseline metric and evaluated after deployment.
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <a
-          href={insightsUrl(perf.project.slug)}
-          class="inline-flex items-center gap-1 rounded-control border border-border-default
-                 bg-surface px-3 py-1.5 text-xs font-medium text-fg-secondary transition-colors
-                 hover:border-border-strong hover:text-fg-primary"
-        >
+        <Button href={insightsUrl(perf.project.slug)} variant="secondary" size="sm" class="gap-1">
           <span>View all in Insights</span>
           <span aria-hidden="true">→</span>
-        </a>
+        </Button>
         <Button
           type="button"
           size="sm"
@@ -576,14 +580,16 @@
     </div>
 
     {#if insights.length === 0}
-      <p class="text-sm text-fg-secondary">
-        No tracked insights for {perf.project.slug} yet.
-      </p>
+      <SurfaceCard as="div" padding="sm">
+        <p class="text-sm text-fg-secondary">
+          No tracked insights for {perf.project.slug} yet.
+        </p>
+      </SurfaceCard>
     {:else}
       <div class="grid gap-4 md:grid-cols-2">
         {#each insights as insight (insight.id)}
           {@const evaluation = evaluationOf(insight)}
-          <article class="surface-card rounded-card border border-border-default p-4 space-y-3">
+          <SurfaceCard as="article" padding="sm" class="space-y-3">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div class="space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
@@ -680,7 +686,7 @@
                 <span aria-hidden="true">→</span>
               </a>
             </div>
-          </article>
+          </SurfaceCard>
         {/each}
       </div>
     {/if}

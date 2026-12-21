@@ -165,6 +165,13 @@ describe("TestReport component SSR", () => {
     assert.match(body, /auth::session::rejects_expired_token/);
     assert.match(body, /tests\.test_billing::test_invoice_rounding/);
     assert.match(body, /Suites \(2\)/);
+    assert.match(body, /<caption[^>]*>\s*Test suite breakdown\s*<\/caption>/);
+    assert.match(body, /\boverflow-x-auto\b/);
+    assert.match(body, /18 passed/);
+    assert.match(body, /2 failed/);
+    assert.match(body, /1 errored/);
+    assert.match(body, /3 skipped/);
+    assert.doesNotMatch(body, /<span[^>]*role="status"/);
     assert.match(body, /Failing tests \(2 of 6\)/);
     assert.match(body, /\+4 more failing/);
     assert.match(body, /Skipped malformed JUnit XML/);

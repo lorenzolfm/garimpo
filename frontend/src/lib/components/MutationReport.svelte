@@ -1,5 +1,12 @@
 <script lang="ts">
-  import { AlertBanner, Button, CopyButton, StatusBadge } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    SegmentedToggle,
+    StatusBadge,
+    type SegmentedToggleOption,
+  } from "$lib/components/ui";
   import {
     DEFAULT_MUTANT_CLUSTER_FILTER,
     PRIORITY_TIER_FILTERS,
@@ -28,6 +35,11 @@
   } = $props();
 
   const metrics = ["caught", "missed", "timeout", "unviable"] as const;
+  const priorityTierOptions: readonly SegmentedToggleOption<PriorityTierFilter>[] =
+    PRIORITY_TIER_FILTERS.map((tier) => ({
+      value: tier,
+      label: priorityTierFilterLabel(tier),
+    }));
   const details = $derived(report.details);
   const shardLabel = $derived(formatShardLabel(report.shardIndex, report.shardCount));
   const clustered = $derived(details ? resolveMutationClusters(details) : null);
@@ -263,8 +275,8 @@
     <h2 class="font-mono font-semibold text-fg-primary">{report.target}</h2>
     {#if shardLabel}
       <span
-        class="rounded-full border border-violet-400/40 bg-violet-500/15 px-2.5 py-0.5 font-mono
-               text-xs text-violet-200"
+        class="rounded-full border border-category-border bg-category-bg px-2.5 py-0.5 font-mono
+               text-xs text-category-text"
       >
         {shardLabel}
       </span>
@@ -320,42 +332,22 @@
                  sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
         >
           <div class="flex flex-wrap items-center gap-2">
-            <div
-              role="group"
-              aria-label="Filter clusters by priority tier"
-              class="flex flex-wrap items-center gap-1.5"
-            >
-              {#each PRIORITY_TIER_FILTERS as tier (tier)}
-                {@const active = priorityTierFilter === tier}
-                <button
-                  type="button"
-                  aria-pressed={active}
-                  onclick={() => (priorityTierFilter = tier)}
-                  class={active
-                    ? "rounded-control border border-accent bg-accent/15 px-2.5 py-1 font-mono " +
-                      "text-xs font-semibold text-accent transition-colors"
-                    : "rounded-control border border-border-default bg-surface-elevated px-2.5 " +
-                      "py-1 font-mono text-xs text-fg-secondary transition-colors " +
-                      "hover:border-border-strong hover:text-fg-primary"}
-                >
-                  {priorityTierFilterLabel(tier)}
-                </button>
-              {/each}
-            </div>
-            <button
-              type="button"
+            <SegmentedToggle
+              label="Filter clusters by priority tier"
+              hideLabel
+              tone="accent"
+              layout="wrap"
+              options={priorityTierOptions}
+              bind:value={priorityTierFilter}
+            />
+            <Button
+              variant={newlyMissedOnly ? "warning" : "secondary"}
+              size="sm"
               aria-pressed={newlyMissedOnly}
               onclick={() => (newlyMissedOnly = !newlyMissedOnly)}
-              class={newlyMissedOnly
-                ? "rounded-control border border-status-warning-border bg-status-warning-bg " +
-                  "px-2.5 py-1 font-mono text-xs font-semibold text-status-warning-text " +
-                  "transition-colors"
-                : "rounded-control border border-border-default bg-surface-elevated px-2.5 py-1 " +
-                  "font-mono text-xs text-fg-secondary transition-colors " +
-                  "hover:border-border-strong hover:text-fg-primary"}
             >
               Newly missed only
-            </button>
+            </Button>
           </div>
           <div class="flex flex-wrap items-center gap-2.5">
             <span class="font-mono text-xs text-fg-secondary" aria-live="polite">

@@ -18,6 +18,8 @@ let mutationReportComponent;
 let createInsightDrawerComponent;
 /** @type {import("svelte").Component<any>} */
 let projectMutantsPage;
+/** @type {import("svelte").Component<any>} */
+let runDetailPage;
 
 before(async () => {
   vite = await createServer({
@@ -41,6 +43,7 @@ before(async () => {
   projectMutantsPage = (
     await vite.ssrLoadModule("/src/routes/projects/[slug]/mutants/+page.svelte")
   ).default;
+  runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
 
 after(async () => {
@@ -467,9 +470,16 @@ describe("MutationReport and project mutants page SSR", () => {
 
     assert.match(body, /Sample diff preview/);
     assert.match(body, /if sig\.is_valid\(\)/);
+    assert.match(body, /border-category-border/);
+    assert.match(body, /bg-category-bg/);
+    assert.match(body, /text-category-text/);
     assert.match(body, /All priorities/);
     assert.match(body, /Configured priority/);
-    assert.match(body, /Newly missed only/);
+    assert.match(body, /role="group"[^>]*aria-labelledby="[^"]+-label"/);
+    assert.match(body, /role="group"[^>]*class="[^"]*\bflex-wrap\b[^"]*"/);
+    assert.doesNotMatch(body, /\bgrid-cols-5\b/);
+    assert.match(body, /Filter clusters by priority tier/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>[\s\S]*?Newly missed only/);
     assert.match(body, /Showing 2 of 2\s+clusters/);
 
     const detailsOpenCount = (body.match(/<details\b/g) ?? []).length;
@@ -571,5 +581,313 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /Insight added to Stitch-Loop/);
     assert.match(body, /Open mutation insights →/);
     assert.match(body, /Create insight/);
+  });
+
+  it("pre-fills /schedule links with project and kind=mutation on project mutants page", () => {
+    const project = {
+      id: "1",
+      publicId: "proj_1",
+      slug: "garimpo",
+      repository: "lorenzolfm/garimpo",
+      visibility: "public",
+      defaultBranch: "main",
+      enabled: true,
+      mode: "active",
+    };
+    const { body } = render(projectMutantsPage, {
+      props: {
+        data: {
+          project,
+          fuzzing: { unacknowledgedCrashes: [] },
+          pageTitle: "garimpo · Mutants",
+          reports: [],
+          schedules: [
+            {
+              publicId: "sched_1",
+              capacityUnit: "homelab-1",
+              daysOfWeek: [1, 3, 5],
+              startMinuteOfDay: 120,
+              timeZone: "UTC",
+              durationSeconds: 3600,
+              enabled: true,
+              shardCoverage: null,
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+
+    assert.match(
+      body,
+      new RegExp(
+        'href="/schedule\\?project=garimpo&amp;kind=mutation&amp;book=0"[^>]*>' +
+          "\\s*Manage schedule →\\s*</a>",
+      ),
+    );
+    assert.match(
+      body,
+      /href="\/schedule\?project=garimpo&amp;kind=mutation"[^>]*>Book a mutation slot<\/a>/,
+    );
+  });
+
+  it("wires Create insight and confirmation banner on /runs/[id] only when project exists", () => {
+    const report = sampleReportView();
+    const baseData = {
+      pageTitle: "Run #99",
+      initialJobId: "42",
+      mutations: [report],
+      stepArtifacts: [],
+      mcpActions: [],
+      workerNames: {},
+      fuzzSummaries: {},
+      run: {
+        id: "99",
+        projectId: "1",
+        state: "succeeded",
+        refName: "refs/heads/main",
+        headSha: "a1b2c3d4e5f60000000000000000000000000000",
+        trigger: "push",
+        actor: "lorenzo",
+        createdAt: "2026-12-17T00:00:00.000Z",
+        startedAt: "2026-12-17T00:00:02.000Z",
+        finishedAt: "2026-12-17T00:05:00.000Z",
+        cancelReason: null,
+      },
+      jobs: [
+        {
+          id: "42",
+          name: "mutants-workspace",
+          kind: "mutation",
+          state: "succeeded",
+          attempt: 1,
+          maxAttempts: 1,
+          workerId: null,
+          createdAt: "2026-12-17T00:00:00.000Z",
+          startedAt: "2026-12-17T00:00:02.000Z",
+          finishedAt: "2026-12-17T00:05:00.000Z",
+          summary: null,
+        },
+      ],
+    };
+
+    const withProject = render(runDetailPage, {
+      props: {
+        data: {
+          ...baseData,
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+        },
+        form: {
+          action: "createInsight",
+          created: {
+            id: "502",
+            projectId: "1",
+            metric: "mutation_cluster_survivors",
+            scope: { kind: "project" },
+            title: "Kill 2 survivors in auth/src/verify.rs::verify_token",
+            action: "Add regression tests.",
+            baselineValue: 2,
+            baselineWindowStart: null,
+            baselineWindowEnd: null,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            state: "open",
+            githubIssueNumber: null,
+          },
+        },
+      },
+    }).body;
+    assert.match(withProject, /Create insight/);
+    assert.match(withProject, /Insight added to Stitch-Loop/);
+    assert.match(withProject, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
+
+    const withoutProject = render(runDetailPage, {
+      props: {
+        data: { ...baseData, project: null },
+        form: null,
+      },
+    }).body;
+    assert.doesNotMatch(withoutProject, /Create insight/);
+
+    const createdWithoutProject = render(runDetailPage, {
+      props: {
+        data: { ...baseData, project: null },
+        form: {
+          action: "createInsight",
+          created: {
+            id: "504",
+            projectId: "1",
+            metric: "mutation_cluster_survivors",
+            scope: { kind: "project" },
+            title: "Kill 2 survivors in auth/src/verify.rs::verify_token",
+            action: "Add regression tests.",
+            baselineValue: 2,
+            baselineWindowStart: null,
+            baselineWindowEnd: null,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            state: "open",
+            githubIssueNumber: null,
+          },
+        },
+      },
+    }).body;
+    assert.match(createdWithoutProject, /Insight added to Stitch-Loop/);
+    assert.doesNotMatch(createdWithoutProject, /Open mutation insights →/);
+    assert.doesNotMatch(createdWithoutProject, /shrink-0 self-start sm:self-auto/);
+  });
+
+  it("pins /runs/[id] createInsight to run project and rejects invalid responses", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control, GrpcStatus } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Insight, InsightMetric } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    /** @type {"ok" | "missing_run" | "wrong_run" | "not_found"} */
+    let runMode = "ok";
+    /** @type {"ok" | "missing" | "blank_slug"} */
+    let projectMode = "ok";
+    t.mock.method(
+      control(),
+      "getRun",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        if (runMode === "not_found") {
+          const err = Object.assign(new Error("run not found"), {
+            code: GrpcStatus.NOT_FOUND,
+            details: "run not found",
+          });
+          reply(err);
+          return;
+        }
+        if (runMode === "missing_run") {
+          reply(null, { jobs: [], mcpActions: [] });
+          return;
+        }
+        const id = runMode === "wrong_run" ? 100n : 99n;
+        reply(null, { run: { id, projectId: 7n }, jobs: [], mcpActions: [] });
+      },
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        const projects =
+          projectMode === "ok"
+            ? [{ id: 7n, slug: "garimpo" }]
+            : projectMode === "blank_slug"
+              ? [{ id: 7n, slug: "   " }]
+              : [];
+        reply(null, { projects });
+      },
+    );
+    const createRpc = t.mock.method(
+      control(),
+      "createInsight",
+      /** @param {unknown[]} args */ (...args) => {
+        const request = /** @type {any} */ (args[0]);
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          insight: Insight.create({
+            id: 503n,
+            projectId: 7n,
+            metric: InsightMetric.MUTATION_CLUSTER_SURVIVORS,
+            scope: request.scope,
+            title: request.title,
+            action: request.action,
+            lifecycle: { oneofKind: "open", open: {} },
+          }),
+        });
+      },
+    );
+
+    const buildRequest = (projectSlug = "garimpo") => {
+      const form = new URLSearchParams();
+      form.set("projectSlug", projectSlug);
+      form.set("metric", "mutation_cluster_survivors");
+      form.set("scope", "project");
+      form.set("title", "Kill survivors");
+      form.set("action", "Add unit tests.");
+      return new Request("http://localhost/runs/99?/createInsight", {
+        method: "POST",
+        body: form,
+      });
+    };
+
+    const badId = await actions.createInsight({
+      params: { id: "not-a-number" },
+      request: buildRequest(),
+    });
+    assert.equal(badId.status, 404);
+
+    const tampered = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("other-project"),
+    });
+    assert.equal(tampered.status, 400);
+    assert.equal(createRpc.mock.callCount(), 0);
+
+    const ok = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(ok.action, "createInsight");
+    assert.equal(ok.created.id, "503");
+    assert.equal(createRpc.mock.callCount(), 1);
+    assert.equal(createRpc.mock.calls[0].arguments[0].projectSlug, "garimpo");
+
+    projectMode = "missing";
+    const deletedProject = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(deletedProject.status, 404);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    projectMode = "blank_slug";
+    const blankSlug = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("attacker-project"),
+    });
+    assert.equal(blankSlug.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    projectMode = "ok";
+    runMode = "wrong_run";
+    const wrongRun = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(wrongRun.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    runMode = "missing_run";
+    const missingRun = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(missingRun.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    runMode = "not_found";
+    const notFound = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(notFound.status, 404);
+    assert.equal(createRpc.mock.callCount(), 1);
   });
 });

@@ -262,7 +262,24 @@ pub(crate) async fn rerun_job_in_tx(
     (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
     database::Error,
 > {
-    let outcome = database::queries::ci_runs::rerun_job(connection, job_id).await?;
+    rerun_job_with_options_in_tx(
+        connection,
+        job_id,
+        database::queries::ci_runs::RerunJobScope::WithDownstream,
+    )
+    .await
+}
+
+pub(crate) async fn rerun_job_with_options_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    job_id: database::types::JobId,
+    scope: database::queries::ci_runs::RerunJobScope,
+) -> Result<
+    (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
+    database::Error,
+> {
+    let outcome =
+        database::queries::ci_runs::rerun_job_with_options(connection, job_id, scope).await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, requeued_dependents, run } =
         &outcome
     {
@@ -279,8 +296,20 @@ pub async fn rerun_job(
     pool: &database::Pool,
     job_id: database::types::JobId,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
-    let (outcome, project_slug) =
-        pool.write(async move |connection| rerun_job_in_tx(connection, job_id).await).await?;
+    rerun_job_with_options(pool, job_id, database::queries::ci_runs::RerunJobScope::WithDownstream)
+        .await
+}
+
+pub async fn rerun_job_with_options(
+    pool: &database::Pool,
+    job_id: database::types::JobId,
+    scope: database::queries::ci_runs::RerunJobScope,
+) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
+    let (outcome, project_slug) = pool
+        .write(async move |connection| {
+            rerun_job_with_options_in_tx(connection, job_id, scope).await
+        })
+        .await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run, .. } = outcome
     {
         let span = tracing::Span::current();
@@ -1040,12 +1069,14 @@ pub async fn release_lease(
     worker_id: database::types::WorkerId,
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
+    mode: database::queries::ci_runs::ReleaseLeaseMode,
 ) -> Result<database::queries::ci_runs::ReleaseLeaseOutcome, database::Error> {
     let (outcome, project_slug, events) = pool
         .write(async move |connection| {
-            let outcome =
-                database::queries::ci_runs::release_lease(connection, worker_id, job_id, lease_id)
-                    .await?;
+            let outcome = database::queries::ci_runs::release_lease_with_mode(
+                connection, worker_id, job_id, lease_id, mode,
+            )
+            .await?;
             let (project_slug, events) = match &outcome {
                 database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, run } => {
                     report_deploy_waits(connection, [(run.id, job.name.clone())]).await?;
@@ -1122,7 +1153,8 @@ pub async fn release_lease(
                     let slug = events.first().map(|event| event.project_slug.clone());
                     (slug, events)
                 },
-                database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => (None, Vec::new()),
+                database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported
+                | database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => (None, Vec::new()),
             };
             Ok((outcome, project_slug, events))
         })

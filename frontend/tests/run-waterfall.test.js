@@ -184,10 +184,88 @@ describe("run waterfall helpers", () => {
     assert.equal(waterfall.nextWaterfallIndex(1, "End", 5), 4);
     assert.equal(waterfall.nextWaterfallIndex(1, "Tab", 5), null);
   });
+
+  it("keeps the queue bar visible after a sibling finishes executing", () => {
+    const run = { ...sampleRun, state: "running", finishedAt: null };
+    const jobs = [
+      makeJob({ name: "test/linux" }),
+      makeJob({
+        id: "2",
+        name: "test/darwin",
+        state: "queued",
+        attempt: 0,
+        workerId: null,
+        startedAt: null,
+        finishedAt: null,
+      }),
+    ];
+    const [group] = waterfall.buildWaterfallTimeline(
+      run,
+      jobs,
+      new Date("2026-12-15T10:01:40.000Z"),
+    ).entries;
+    assert.equal(group.kind, "group");
+    assert.equal(group.wait?.widthPct, 100);
+    assert.equal(group.exec?.widthPct, 20);
+    assert.equal(group.spanLabel, "1m 40s");
+  });
+
+  it("aggregates matrix family wait, execution, and rollup spans in timeline entries", () => {
+    const jobs = [
+      makeJob({
+        id: "1",
+        name: "test/x86_64-linux/dev",
+        state: "failed",
+        exitCode: 101,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:10.000Z",
+        finishedAt: "2026-12-15T10:01:00.000Z",
+      }),
+      makeJob({
+        id: "2",
+        name: "test/aarch64-darwin/dev",
+        state: "succeeded",
+        exitCode: 0,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:20.000Z",
+        finishedAt: "2026-12-15T10:01:40.000Z",
+      }),
+      makeJob({
+        id: "3",
+        name: "lint",
+        state: "succeeded",
+        exitCode: 0,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:10.000Z",
+        finishedAt: "2026-12-15T10:00:30.000Z",
+      }),
+    ];
+
+    const timeline = waterfall.buildWaterfallTimeline(
+      sampleRun,
+      jobs,
+      new Date("2026-12-15T10:02:00.000Z"),
+    );
+
+    assert.equal(timeline.rows.length, 3);
+    assert.equal(timeline.entries.length, 2);
+    assert.equal(timeline.entries[0].kind, "group");
+    if (timeline.entries[0].kind === "group") {
+      assert.equal(timeline.entries[0].family, "test");
+      assert.equal(timeline.entries[0].children.length, 2);
+      assert.equal(timeline.entries[0].children[0].displayName, "x86_64-linux/dev");
+      assert.equal(timeline.entries[0].isError, true);
+      assert.equal(timeline.entries[0].rollup.shortLabel, "1 failed");
+      assert.deepEqual(timeline.entries[0].wait, { leftPct: 0, widthPct: 20, label: "20s" });
+      assert.deepEqual(timeline.entries[0].exec, { leftPct: 10, widthPct: 90, label: "1m 30s" });
+      assert.equal(timeline.entries[0].spanLabel, "1m 40s");
+    }
+    assert.equal(timeline.entries[1].kind, "single");
+  });
 });
 
 describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
-  it("renders RunWaterfall with keyboard-navigable rows", () => {
+  it("renders RunWaterfall with Jump to first failure and keyboard-navigable rows", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
       makeJob({ id: "2", name: "clippy", state: "failed", exitCode: 1 }),
@@ -195,13 +273,45 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     const { body } = render(runWaterfallComponent, {
       props: {
         timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        failedJob: jobs[1],
         selectedJobId: jobs[1].id,
         onJumpToJob: () => {},
       },
     });
+    assert.match(body, /Job timeline \(2\)/);
+    assert.match(body, /Jump to first failure/);
     assert.match(body, /aria-current="true"/);
+    assert.match(body, /Queue wait/);
+    assert.match(body, /Execution/);
     assert.match(body, /tabindex="0"/);
     assert.match(body, /tabindex="-1"/);
+    assert.doesNotMatch(body, /data-waterfall-group=/);
+  });
+
+  it("renders grouped matrix families in RunWaterfall with failing family expanded", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/x86_64-linux/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "2", name: "test/aarch64-darwin/dev", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "3", name: "build/x86_64-linux", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "4", name: "build/aarch64-darwin", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "5", name: "lint", state: "succeeded", exitCode: 0 }),
+    ];
+    const { body } = render(runWaterfallComponent, {
+      props: {
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        selectedJobId: jobs[0].id,
+        onJumpToJob: () => {},
+      },
+    });
+    assert.match(body, /data-waterfall-group="test"/);
+    assert.match(body, /data-waterfall-group="build"/);
+    assert.match(body, /test \(2\)/);
+    assert.match(body, /1 failed/);
+    assert.match(body, /build \(2\)/);
+    assert.match(body, /2 passed/);
+    assert.match(body, /aria-label="test matrix jobs"/);
+    assert.doesNotMatch(body, /aria-label="build matrix jobs"/);
+    assert.match(body, /x86_64-linux\/dev/);
   });
 
   it("renders CargoTimings with status, rebuilt crate names, and semantic tokens", () => {
@@ -245,6 +355,12 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /4 external crate builds or checks/);
     assert.doesNotMatch(body, /in total/);
     assert.match(body, /text-status-warning-text/);
+    assert.match(body, /<caption[^>]*>\s*Cargo command timings\s*<\/caption>/);
+    assert.match(body, /bg-status-error-bg/);
+    assert.match(body, /bg-status-ok-bg/);
+    assert.match(body, /bg-status-info-bg/);
+    assert.doesNotMatch(body, /<span[^>]*role="status"/);
+    assert.doesNotMatch(body, /\bsurface-card\b/);
     assert.doesNotMatch(body, /border-zinc-800/);
     assert.doesNotMatch(body, /text-amber-300/);
   });
@@ -273,12 +389,7 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /wait 10s/);
     assert.match(body, /exec 1m 30s/);
     assert.match(body, /wall 1m 40s/);
-    assert.match(body, /Job timeline \(5\)/);
-    assert.match(body, /Queue wait/);
-    assert.match(body, /Execution/);
-    assert.match(body, /Pipeline view/);
-    assert.match(body, /Graph/);
-    assert.match(body, /Timeline/);
+    assert.match(body, /Pipeline and timeline \(5\)/);
     assert.match(body, /Jump to first failure/);
     assert.match(body, /id="job-5"/);
     assert.match(body, /id="job-heading-5"/);

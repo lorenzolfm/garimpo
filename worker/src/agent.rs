@@ -310,7 +310,8 @@ pub struct Context {
     pub options: crate::options::RunOptions,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub nix_daemon: Option<crate::nix_daemon::DaemonSocket>,
-    pub(crate) nix_roots: tokio::sync::Mutex<crate::nix::roots::RootedRuns>,
+    pub nix_roots: tokio::sync::Mutex<crate::nix::roots::RootedRuns>,
+    pub heartbeat_wake: tokio::sync::Notify,
     pub nix_daemon_health: crate::nix_daemon::DaemonHealth,
     pub batch: Option<BatchRuntime>,
     pub poll_every: std::time::Duration,
@@ -330,6 +331,10 @@ pub struct Context {
 }
 
 impl Context {
+    pub fn request_heartbeat(&self) {
+        self.heartbeat_wake.notify_one();
+    }
+
     async fn nix_daemon_ready(&self, slot: u16) -> bool {
         let Some(daemon) = self.nix_daemon.as_ref() else {
             return true;
@@ -682,10 +687,11 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
     let mut capabilities = probe.capabilities();
-    let rooted = {
+    let (advertised_eval_capacity, rooted) = {
         let roots = context.nix_roots.lock().await;
-        capabilities.nix_eval_jobs &= roots.has_capacity();
-        roots.snapshot()
+        let has_capacity = roots.has_capacity();
+        capabilities.nix_eval_jobs &= has_capacity;
+        (has_capacity, roots.snapshot())
     };
     let blocked = context.slots.blocked_snapshot();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
@@ -699,7 +705,14 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
-    context.nix_roots.lock().await.release(&rooted, &response.release_rooted_run_ids);
+    let capacity_restored = {
+        let mut roots = context.nix_roots.lock().await;
+        roots.release(&rooted, &response.release_rooted_run_ids);
+        !advertised_eval_capacity && roots.has_capacity()
+    };
+    if capacity_restored {
+        context.request_heartbeat();
+    }
     Ok(response.drain_requested)
 }
 
@@ -709,6 +722,7 @@ async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<()
             () = context.shutdown.cancelled() => return Ok(()),
             () = tokio::time::sleep(HEARTBEAT_EVERY) => {},
             () = context.slots.wait_heartbeat_requested() => {},
+            () = context.heartbeat_wake.notified() => {},
         }
         match heartbeat_once(&context, probe).await {
             Ok(drain_requested) => {
@@ -794,11 +808,20 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                 } else {
                     permit.into_ci();
                 }
+                let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
                 context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                crate::job::run(&context, assignment, turn).await;
+                let outcome = crate::job::run(&context, assignment, turn).await;
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 drop(permit);
+                if job_kind == Some(crate::proto::JobKind::NixBuild)
+                    && !context.nix_roots.lock().await.is_empty()
+                {
+                    context.request_heartbeat();
+                }
+                if outcome == crate::job::RunOutcome::RequeuedNoNixRoots {
+                    pause(&context, context.poll_every).await;
+                }
             },
             Ok(None) => {
                 drop(turn);
@@ -914,6 +937,7 @@ pub async fn serve_with_runtime(
         runtime_env,
         nix_daemon,
         nix_roots: tokio::sync::Mutex::default(),
+        heartbeat_wake: tokio::sync::Notify::new(),
         nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
         batch,
         poll_every,

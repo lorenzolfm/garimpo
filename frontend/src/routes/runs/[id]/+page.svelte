@@ -3,7 +3,7 @@
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import {
     CargoLog,
     externalWork,
@@ -13,28 +13,32 @@
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
-  import RunPipelineGraph from "$lib/components/RunPipelineGraph.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
-  import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
+  import type { RerunSubmit, RerunTarget } from "$lib/components/RunDag.svelte";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
   import { reportHasContent } from "$lib/junit-report";
   import MutationReport from "$lib/components/MutationReport.svelte";
+  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import FuzzJobSummaryCard from "$lib/components/FuzzJobSummaryCard.svelte";
   import JobLogViewer from "$lib/components/JobLogViewer.svelte";
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
+  import {
+    buildClusterInsightDraft,
+    type MutantClusterView,
+    type MutationClusterInsightDraft,
+  } from "$lib/mutants";
   import {
     AlertBanner,
     Button,
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
-    SectionHeading,
-    SegmentedToggle,
-    type SegmentedToggleOption,
     StatusBadge,
     SurfaceCard,
+    TextInput,
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
@@ -80,12 +84,18 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
-  import { buildPipelineDag, defaultPipelineViewMode, type PipelineViewMode } from "$lib/run-dag";
+  import {
+    ARTIFACT_REFRESH_THROTTLE_MS,
+    countStepArtifactsForJob,
+    createStepJobTerminalTracker,
+    createTrailingThrottle,
+  } from "$lib/run-artifacts";
   import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
     isFailingJobState,
+    matchesJobQuery,
     nextJobListIndex,
     reconcileSelectedJobId,
     resolvePopStateJobId,
@@ -94,7 +104,14 @@
     stepVisibleJob,
     type JobListFilter,
   } from "$lib/run-job-selection";
-  import type { ActionData, PageData, SubmitFunction } from "./$types";
+  import {
+    flattenGroupedJobs,
+    getJobMatrixFamily,
+    groupJobsByMatrixPrefix,
+    inferMatrixFamilies,
+    type GroupedJobEntry,
+  } from "$lib/run-matrix-groups";
+  import type { ActionData, PageData } from "./$types";
 
   const PENDING_CHUNKS_MAX = 256;
   const DESKTOP_LAYOUT_MEDIA_QUERY = "(min-width: 64rem)";
@@ -127,6 +144,9 @@
     prevMatch(): void;
     jumpToFirstError(): void;
   };
+  type ArtifactsSectionHandle = {
+    revealJobGroup(jobId: string): Promise<boolean>;
+  };
   let logs = $state<Record<string, LiveLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
@@ -140,22 +160,62 @@
   let destroyed = false;
   let statusAnnouncement = $state("");
   let streamGeneration = $state(0);
-  type Rerun = { kind: "job"; id: string; name: string } | { kind: "failed_only" | "all" };
+  type Rerun = RerunTarget;
   let rerunning = $state.raw<Rerun | null>(null);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
   let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
+  let artifactsSection = $state<ArtifactsSectionHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
-  let userPipelineView = $state<PipelineViewMode | null>(null);
   let jobFilter = $state<JobListFilter>("all");
+  let jobSearchQuery = $state("");
+  let sidebarGroupOverrides = $state<Record<string, boolean>>({});
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
+  let insightDraft = $state<MutationClusterInsightDraft | null>(null);
 
+  const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
+  const createdInsightHref = $derived.by(() => {
+    if (!data.project) {
+      return null;
+    }
+    const encoded = encodeURIComponent(data.project.slug);
+    return createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? `/insights?project=${encoded}`
+      : `/insights?project=${encoded}&signal=mutation`;
+  });
+  const createdInsightLinkLabel = $derived(
+    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
+      ? "Open project insights →"
+      : "Open mutation insights →",
+  );
+
+  function openInsightDrawer(cluster: MutantClusterView, target: string): void {
+    if (!data.project) {
+      return;
+    }
+    insightDraft = buildClusterInsightDraft(cluster, target);
+  }
+
+  $effect(() => {
+    if (!data.project) {
+      insightDraft = null;
+    }
+  });
+
+  const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
-  const visibleJobs = $derived(filterJobs(jobs, jobFilter));
+  const hasActiveJobSearch = $derived(jobSearchQuery.trim().length > 0);
+  const visibleJobs = $derived(filterJobs(jobs, jobFilter, jobSearchQuery));
+  const groupedVisibleJobs = $derived(groupJobsByMatrixPrefix(visibleJobs, matrixFamilies));
+  const orderedVisibleJobs = $derived(flattenGroupedJobs(groupedVisibleJobs));
+  const groupedFailingJobs = $derived(groupJobsByMatrixPrefix(failingJobs, matrixFamilies));
+  const hasGroupedFailingBanner = $derived(
+    failingJobs.length > 6 && groupedFailingJobs.some((entry) => entry.kind === "group"),
+  );
   const selectedJobId = $derived(
     userSelectedJobId !== null && jobs.some((job) => job.id === userSelectedJobId)
       ? userSelectedJobId
@@ -165,14 +225,6 @@
 
   const failedJob = $derived(failingJobs[0] ?? null);
   const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
-  const viewOptions: readonly SegmentedToggleOption<PipelineViewMode>[] = [
-    { value: "graph", label: "Graph" },
-    { value: "timeline", label: "Timeline" },
-  ];
-  const pipelineDag = $derived(buildPipelineDag(jobs));
-  const pipelineView = $derived<PipelineViewMode>(
-    userPipelineView ?? defaultPipelineViewMode(jobs),
-  );
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -193,6 +245,14 @@
 
   const decoder = new LogChunkDecoder();
   const lastSeq = new Map<string, bigint>();
+  const stepJobTerminalTracker = createStepJobTerminalTracker();
+  const artifactRefreshThrottle = createTrailingThrottle(() => {
+    if (!destroyed) {
+      void invalidateAll().catch((caught) => {
+        console.error("Refreshing run artifacts failed:", caught);
+      });
+    }
+  }, ARTIFACT_REFRESH_THROTTLE_MS);
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
@@ -212,6 +272,7 @@
   onDestroy(() => {
     destroyed = true;
     clearCopyTimer();
+    artifactRefreshThrottle.cancel();
   });
 
   $effect(() => {
@@ -273,7 +334,9 @@
 
   $effect(() => {
     void runId;
+    stepJobTerminalTracker.reset(untrack(() => data.jobs));
     return () => {
+      artifactRefreshThrottle.reset();
       live = null;
       liveVersion += 1;
       logs = {};
@@ -291,9 +354,11 @@
       resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
-      userPipelineView = null;
       jobFilter = "all";
+      jobSearchQuery = "";
+      sidebarGroupOverrides = {};
       mobileJobsOpen = false;
+      insightDraft = null;
     };
   });
 
@@ -383,6 +448,10 @@
       streamProblem = null;
       live = snapshot;
       liveVersion += 1;
+      const newlyTerminalStepJobs = stepJobTerminalTracker.observe(snapshot.jobs);
+      if (newlyTerminalStepJobs.length > 0 && !isTerminalRun(snapshot.run.state)) {
+        artifactRefreshThrottle.trigger();
+      }
     });
     source.addEventListener("log", (event) => {
       if (!active) {
@@ -418,6 +487,7 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
+      artifactRefreshThrottle.cancel();
       if (
         jobs.some((job) => job.kind === "step" || job.kind === "fuzz" || job.kind === "mutation")
       ) {
@@ -443,6 +513,7 @@
       active = false;
       source.close();
       clearInterval(timer);
+      artifactRefreshThrottle.cancel();
       if (pending.length > 0) {
         flush();
       } else {
@@ -494,7 +565,7 @@
         : `Following live logs for ${job.name}.`;
   }
 
-  function submitRerun(getTarget: () => Rerun): SubmitFunction {
+  function submitRerun(getTarget: () => Rerun): RerunSubmit {
     return ({ cancel }) => {
       if (rerunning !== null) {
         cancel();
@@ -517,7 +588,9 @@
           streamGeneration += 1;
           statusAnnouncement =
             target.kind === "job"
-              ? `Rerunning ${target.name}.`
+              ? target.includeDownstream
+                ? `Rerunning ${target.name} and downstream jobs.`
+                : `Rerunning ${target.name}.`
               : `Rerunning ${target.kind === "all" ? "all" : "failed"} jobs for run #${runId}.`;
         } finally {
           if (rerunning === target) rerunning = null;
@@ -588,16 +661,34 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "pipeline" | "cache" | "summary") {
-    selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
-    statusAnnouncement =
-      reason === "failure"
-        ? `Jumped to first failed job ${job.name}.`
-        : reason === "cache"
-          ? `Jumped to job ${job.name} with Cargo cache rebuilds.`
-          : reason === "summary"
-            ? `Jumped to job ${job.name} from Run Summary.`
-            : `Jumped to job ${job.name}.`;
+  function jumpAnnouncement(
+    jobName: string,
+    reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
+  ): string {
+    switch (reason) {
+      case "failure":
+        return `Jumped to first failed job ${jobName}.`;
+      case "cache":
+        return `Jumped to job ${jobName} with Cargo cache rebuilds.`;
+      case "summary":
+        return `Jumped to job ${jobName} from Run Summary.`;
+      case "artifact":
+        return `Jumped to job ${jobName} from Artifacts.`;
+      case "waterfall":
+        return `Jumped to job ${jobName}.`;
+    }
+  }
+
+  async function jumpToJob(
+    job: JobView,
+    reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
+  ) {
+    selectJob(job, {
+      syncUrl: true,
+      closeMobile: true,
+      announce: false,
+    });
+    statusAnnouncement = jumpAnnouncement(job.name, reason);
     await tick();
     if (destroyed || typeof document === "undefined") {
       return;
@@ -610,6 +701,14 @@
     card?.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "start" });
     const heading = document.getElementById(`job-heading-${job.id}`);
     heading?.focus({ preventScroll: true });
+  }
+
+  async function jumpToJobArtifacts(job: JobView) {
+    const startedRunId = runId;
+    const revealed = await artifactsSection?.revealJobGroup(job.id);
+    if (!destroyed && runId === startedRunId && revealed) {
+      statusAnnouncement = `Jumped to artifacts for ${job.name}.`;
+    }
   }
 
   function selectLines(selection: JobLineSelection) {
@@ -642,17 +741,56 @@
     );
   }
 
+  type SidebarGroupEntry = Extract<GroupedJobEntry, { kind: "group" }>;
+
+  function groupedEntryKey(entry: GroupedJobEntry, prefix: string): string {
+    return entry.kind === "group" ? `${prefix}-group:${entry.family}` : `${prefix}:${entry.job.id}`;
+  }
+
+  function isSidebarGroupExpanded(entry: SidebarGroupEntry): boolean {
+    if (hasActiveJobSearch) {
+      return true;
+    }
+    if (Object.hasOwn(sidebarGroupOverrides, entry.family)) {
+      return sidebarGroupOverrides[entry.family];
+    }
+    return (
+      entry.rollup.failedCount > 0 || entry.items.some((item) => item.job.id === selectedJobId)
+    );
+  }
+
+  function toggleSidebarGroup(entry: SidebarGroupEntry) {
+    const next = !isSidebarGroupExpanded(entry);
+    sidebarGroupOverrides = { ...sidebarGroupOverrides, [entry.family]: next };
+    statusAnnouncement = `${entry.family} group ${next ? "expanded" : "collapsed"}.`;
+  }
+
+  function ensureJobGroupExpanded(jobName: string) {
+    const family = getJobMatrixFamily(jobName, matrixFamilies);
+    if (family !== null && sidebarGroupOverrides[family] === false) {
+      sidebarGroupOverrides = { ...sidebarGroupOverrides, [family]: true };
+    }
+  }
+
   function selectJob(
     job: JobView,
-    options: { syncUrl?: boolean; closeMobile?: boolean; announce?: boolean } = {},
+    options: {
+      syncUrl?: boolean;
+      closeMobile?: boolean;
+      announce?: boolean;
+    } = {},
   ) {
     const { syncUrl = true, closeMobile = true, announce = true } = options;
     userSelectedJobId = job.id;
+    ensureJobGroupExpanded(job.name);
     if (syncUrl || lineTarget?.jobId !== job.id) {
       lineTarget = null;
     }
     if (jobFilter === "failed" && !isFailingJobState(job.state)) {
       jobFilter = "all";
+    }
+    if (hasActiveJobSearch && !matchesJobQuery(job, jobSearchQuery)) {
+      jobSearchQuery = "";
     }
     if (closeMobile && mobileJobsOpen) {
       mobileJobsOpen = false;
@@ -671,18 +809,32 @@
       return;
     }
     jobFilter = nextFilter;
-    const nextId = reconcileSelectedJobId(jobs, selectedJobId, nextFilter);
+    const nextId = reconcileSelectedJobId(jobs, selectedJobId, nextFilter, jobSearchQuery);
     if (nextId !== null && nextId !== selectedJobId) {
       const nextJob = jobs.find((job) => job.id === nextId);
       if (nextJob !== undefined) {
         selectJob(nextJob, { syncUrl: true, closeMobile: false, announce: false });
       }
     }
-    const count = filterJobs(jobs, nextFilter).length;
+    const count = filterJobs(jobs, nextFilter, jobSearchQuery).length;
     statusAnnouncement =
       nextFilter === "failed"
         ? `Showing ${count} failing ${count === 1 ? "job" : "jobs"}.`
-        : `Showing all ${count} ${count === 1 ? "job" : "jobs"}.`;
+        : `Showing ${count} ${count === 1 ? "job" : "jobs"}.`;
+  }
+
+  function clearJobSearch() {
+    jobSearchQuery = "";
+    statusAnnouncement = "Cleared job search filter.";
+  }
+
+  function resetJobFilters() {
+    jobSearchQuery = "";
+    if (jobFilter !== "all") {
+      setJobFilter("all");
+    } else {
+      statusAnnouncement = `Showing all ${jobs.length} ${jobs.length === 1 ? "job" : "jobs"}.`;
+    }
   }
 
   function applyJobSelectionFromUrl(
@@ -715,14 +867,22 @@
     if (matched.id === selectedJobEntry?.job.id && !filterConflict) {
       return;
     }
-    selectJob(matched, { syncUrl: false, closeMobile: true, announce: options.announce });
+    selectJob(matched, {
+      syncUrl: false,
+      closeMobile: true,
+      announce: options.announce,
+    });
   }
 
   afterNavigate(({ from, to, type, shallow }) => {
-    if (type === "enter" || (type === "goto" && shallow) || to === null) {
+    if (type === "enter" || (type === "goto" && shallow)) {
+      if (from?.params?.id !== to?.params?.id) {
+        insightDraft = null;
+      }
       return;
     }
-    if (from?.params?.id !== to.params?.id) {
+    insightDraft = null;
+    if (to === null || from?.params?.id !== to?.params?.id) {
       return;
     }
     applyJobSelectionFromUrl(to.url.search, to.url.hash, { announce: false });
@@ -742,7 +902,7 @@
     });
   }
 
-  function handleJobListKeydown(event: KeyboardEvent, index: number) {
+  function handleJobListKeydown(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -752,12 +912,12 @@
       return;
     }
     const items = Array.from(
-      container.querySelectorAll<HTMLButtonElement>("button[data-job-item]"),
+      container.querySelectorAll<HTMLButtonElement>("button[data-job-item]:enabled"),
     );
     if (items.length === 0) {
       return;
     }
-    const currentIndex = button !== null ? items.indexOf(button) : index;
+    const currentIndex = button !== null ? items.indexOf(button) : -1;
     if (currentIndex < 0 || currentIndex >= items.length) {
       return;
     }
@@ -769,7 +929,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) {
+    if (event.defaultPrevented || insightDraft !== null) {
       return;
     }
     if (event.key === "Escape") {
@@ -798,7 +958,7 @@
       return;
     }
     if (shortcut === "next_job" || shortcut === "prev_job") {
-      const next = stepVisibleJob(visibleJobs, selectedJobId, shortcut);
+      const next = stepVisibleJob(orderedVisibleJobs, selectedJobId, shortcut);
       if (next !== null) {
         event.preventDefault();
         selectJob(next);
@@ -1088,6 +1248,26 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
+  {#snippet createdInsightAction()}
+    {#if createdInsightHref}
+      <Button href={createdInsightHref} variant="secondary" size="sm">
+        {createdInsightLinkLabel}
+      </Button>
+    {/if}
+  {/snippet}
+  {#if createdInsight}
+    <AlertBanner
+      tone="ok"
+      title="Insight added to Stitch-Loop"
+      action={createdInsightHref ? createdInsightAction : undefined}
+    >
+      <p class="text-xs text-fg-secondary">
+        Created <span class="font-mono text-fg-primary">{createdInsight.title}</span
+        >{#if data.project}
+          {" "}for <span class="font-mono text-fg-primary">{data.project.slug}</span>{/if}.
+      </p>
+    </AlertBanner>
+  {/if}
   {#if streamProblem}
     <AlertBanner tone="error">{streamProblem}</AlertBanner>
   {/if}
@@ -1129,75 +1309,21 @@
   {/if}
 
   {#if jobs.length > 0}
-    <SurfaceCard as="section" padding="sm" ariaLabelledby="run-pipeline-heading">
-      <div class="flex flex-wrap items-center justify-between gap-3">
-        <div class="flex flex-wrap items-center gap-3">
-          <SectionHeading
-            id="run-pipeline-heading"
-            title={`${pipelineView === "graph" ? "Pipeline" : "Job timeline"} (${jobs.length})`}
-          />
-          <SegmentedToggle
-            label="Pipeline view"
-            hideLabel
-            options={viewOptions}
-            value={pipelineView}
-            onchange={(mode) => {
-              userPipelineView = mode;
-            }}
-          />
-          <span class="font-mono text-xs text-fg-muted">span {timeline.totalLabel}</span>
-          {#if pipelineView === "timeline"}
-            <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
-              <span class="inline-flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  class="inline-block h-2.5 w-4 rounded-xs bg-status-neutral-border"
-                ></span>
-                Queue wait
-              </span>
-              <span class="inline-flex items-center gap-1.5">
-                <span
-                  aria-hidden="true"
-                  class="inline-block h-2.5 w-4 rounded-xs bg-status-info-dot"
-                ></span>
-                Execution
-              </span>
-            </div>
-          {/if}
-        </div>
-        {#if failedJob !== null}
-          <Button
-            type="button"
-            variant="danger"
-            size="sm"
-            class="min-h-9"
-            onclick={() => void jumpToJob(failedJob, "failure")}
-          >
-            Jump to first failure
-          </Button>
-        {/if}
-      </div>
-      {#if pipelineView === "graph"}
-        <RunPipelineGraph
-          dag={pipelineDag}
-          selectedJobId={selectedJobEntry?.job.id ?? null}
-          {now}
-          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
-          onAnnounce={(message) => {
-            statusAnnouncement = message;
-          }}
-        />
-      {:else}
-        <RunWaterfall
-          {timeline}
-          selectedJobId={selectedJobEntry?.job.id ?? null}
-          onJumpToJob={(job) => void jumpToJob(job, "pipeline")}
-          onAnnounce={(message) => {
-            statusAnnouncement = message;
-          }}
-        />
-      {/if}
-    </SurfaceCard>
+    <RunPipelineSplitView
+      {run}
+      {jobs}
+      {now}
+      {timeline}
+      {failedJob}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      {rerunning}
+      {submitRerun}
+      onSelectJob={(job) => selectJob(job)}
+      onJumpToJob={(job, reason) => void jumpToJob(job, reason)}
+      onAnnounce={(message) => {
+        statusAnnouncement = message;
+      }}
+    />
   {/if}
 
   {#if runSummaryItems.length > 0}
@@ -1209,7 +1335,16 @@
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}
-    <RunArtifactsSection runId={run.id} artifacts={data.stepArtifacts ?? []} />
+    <RunArtifactsSection
+      bind:this={artifactsSection}
+      {runId}
+      artifacts={data.stepArtifacts ?? []}
+      {jobs}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      hasFailingJobs={failingJobs.length > 0}
+      isLive={!isTerminalRun(run.state) && canFollowStream(connection)}
+      onSelectJob={(job) => void jumpToJob(job, "artifact")}
+    />
   {/if}
 
   {#if failingJobs.length > 0}
@@ -1226,133 +1361,328 @@
         </div>
         <span class="font-mono text-xs text-fg-secondary">Select a job to inspect its logs</span>
       </div>
-      <div class="mt-2.5 flex flex-wrap gap-2">
-        {#each failingJobs as job (job.id)}
-          {@const active = selectedJobEntry?.job.id === job.id}
-          <Button
-            type="button"
-            variant="plain"
-            aria-current={active ? "true" : undefined}
-            onclick={() => selectJob(job)}
-            class={[
-              "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
-                "font-mono text-xs font-medium",
-              active
-                ? "border-accent bg-surface-elevated text-fg-primary"
-                : "border-status-error-border bg-surface/80 text-status-error-text " +
-                  "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
-            ]}
-          >
-            <span class="truncate">{job.name}</span>
-            <span class="shrink-0 text-[11px] text-fg-secondary">{jobStateLabel(job.state)}</span>
-            {#if job.exitCode !== null}
-              <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
+      {#if hasGroupedFailingBanner}
+        <div class="mt-2.5 space-y-2.5" data-failing-groups>
+          {#each groupedFailingJobs as entry (groupedEntryKey(entry, "fail"))}
+            {#if entry.kind === "group"}
+              <div
+                class="rounded-control border border-status-error-border/70 bg-surface/50 px-3 py-2"
+              >
+                <div class="flex flex-wrap items-center gap-2">
+                  <span class="font-mono text-xs font-semibold text-fg-primary">
+                    {entry.family}
+                  </span>
+                  <StatusBadge
+                    tone="error"
+                    label={entry.rollup.shortLabel}
+                    size="sm"
+                    live={false}
+                  />
+                </div>
+                <div class="mt-2 flex flex-wrap gap-1.5">
+                  {#each entry.items as item (item.job.id)}
+                    {@const active = selectedJobEntry?.job.id === item.job.id}
+                    <Button
+                      type="button"
+                      variant="plain"
+                      aria-current={active ? "true" : undefined}
+                      title={item.job.name}
+                      onclick={() => selectJob(item.job)}
+                      class={[
+                        "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control " +
+                          "border px-2.5 font-mono text-xs font-medium",
+                        active
+                          ? "border-accent bg-surface-elevated text-fg-primary"
+                          : "border-status-error-border bg-surface/80 text-status-error-text " +
+                            "hover:border-accent/60 hover:bg-surface-elevated " +
+                            "hover:text-fg-primary",
+                      ]}
+                    >
+                      <span class="truncate">{item.displayName}</span>
+                      <span class="shrink-0 text-[11px] text-fg-secondary">
+                        {jobStateLabel(item.job.state)}
+                      </span>
+                      {#if item.job.exitCode !== null}
+                        <span class="shrink-0 text-[11px] text-fg-muted">
+                          exit {item.job.exitCode}
+                        </span>
+                      {/if}
+                    </Button>
+                  {/each}
+                </div>
+              </div>
+            {:else}
+              {@const active = selectedJobEntry?.job.id === entry.job.id}
+              <Button
+                type="button"
+                variant="plain"
+                aria-current={active ? "true" : undefined}
+                onclick={() => selectJob(entry.job)}
+                class={[
+                  "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
+                    "font-mono text-xs font-medium",
+                  active
+                    ? "border-accent bg-surface-elevated text-fg-primary"
+                    : "border-status-error-border bg-surface/80 text-status-error-text " +
+                      "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+                ]}
+              >
+                <span class="truncate">{entry.job.name}</span>
+                <span class="shrink-0 text-[11px] text-fg-secondary">
+                  {jobStateLabel(entry.job.state)}
+                </span>
+                {#if entry.job.exitCode !== null}
+                  <span class="shrink-0 text-[11px] text-fg-muted">exit {entry.job.exitCode}</span>
+                {/if}
+              </Button>
             {/if}
-          </Button>
-        {/each}
-      </div>
+          {/each}
+        </div>
+      {:else}
+        <div class="mt-2.5 flex flex-wrap gap-2">
+          {#each failingJobs as job (job.id)}
+            {@const active = selectedJobEntry?.job.id === job.id}
+            <Button
+              type="button"
+              variant="plain"
+              aria-current={active ? "true" : undefined}
+              onclick={() => selectJob(job)}
+              class={[
+                "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
+                  "font-mono text-xs font-medium",
+                active
+                  ? "border-accent bg-surface-elevated text-fg-primary"
+                  : "border-status-error-border bg-surface/80 text-status-error-text " +
+                    "hover:border-accent/60 hover:bg-surface-elevated hover:text-fg-primary",
+              ]}
+            >
+              <span class="truncate">{job.name}</span>
+              <span class="shrink-0 text-[11px] text-fg-secondary">{jobStateLabel(job.state)}</span>
+              {#if job.exitCode !== null}
+                <span class="shrink-0 text-[11px] text-fg-muted">exit {job.exitCode}</span>
+              {/if}
+            </Button>
+          {/each}
+        </div>
+      {/if}
     </section>
   {/if}
 
   {#snippet jobFilterToggle()}
-    <div
-      role="group"
-      aria-label="Filter jobs"
-      class="inline-flex rounded-control border border-border-default bg-surface p-0.5"
-    >
-      <Button
-        type="button"
-        variant="plain"
-        aria-pressed={jobFilter === "all"}
-        onclick={() => setJobFilter("all")}
-        class={[
-          "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium",
-          jobFilter === "all"
-            ? "border-accent/60 bg-surface-elevated text-fg-primary"
-            : "border-transparent text-fg-secondary hover:text-fg-primary",
-        ]}
+    <div class="space-y-2">
+      <div class="flex items-center gap-1.5">
+        <TextInput
+          type="search"
+          size="sm"
+          mono
+          bind:value={jobSearchQuery}
+          maxlength={256}
+          placeholder="Filter jobs…"
+          aria-label="Search jobs by name or matrix axis"
+          class="min-h-9 flex-1"
+          onkeydown={(event: KeyboardEvent) => {
+            if (event.key === "Escape" && jobSearchQuery.length > 0) {
+              event.preventDefault();
+              event.stopPropagation();
+              clearJobSearch();
+            }
+          }}
+        />
+        {#if jobSearchQuery.length > 0}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            aria-label="Clear job search"
+            onclick={clearJobSearch}
+            class="min-h-9 shrink-0 px-2.5 font-mono"
+          >
+            Clear
+          </Button>
+        {/if}
+      </div>
+      <div
+        role="group"
+        aria-label="Filter jobs"
+        class="grid w-full grid-cols-2 rounded-control border border-border-default bg-surface
+               p-0.5"
       >
-        All ({jobs.length})
-      </Button>
-      <Button
-        type="button"
-        variant="plain"
-        aria-pressed={jobFilter === "failed"}
-        onclick={() => setJobFilter("failed")}
-        class={[
-          "inline-flex min-h-9 items-center rounded-sm border px-2.5 font-mono text-xs " +
-            "font-medium",
-          jobFilter === "failed"
-            ? "border-accent/60 bg-surface-elevated text-fg-primary"
-            : "border-transparent text-fg-secondary hover:text-fg-primary",
-        ]}
-      >
-        Failed ({failingJobs.length})
-      </Button>
+        <Button
+          type="button"
+          variant="plain"
+          aria-pressed={jobFilter === "all"}
+          onclick={() => setJobFilter("all")}
+          class={[
+            "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
+              "text-xs font-medium",
+            jobFilter === "all"
+              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              : "border-transparent text-fg-secondary hover:text-fg-primary",
+          ]}
+        >
+          All ({jobs.length})
+        </Button>
+        <Button
+          type="button"
+          variant="plain"
+          aria-pressed={jobFilter === "failed"}
+          onclick={() => setJobFilter("failed")}
+          class={[
+            "inline-flex min-h-9 items-center justify-center rounded-sm border px-2 font-mono " +
+              "text-xs font-medium",
+            jobFilter === "failed"
+              ? "border-accent/60 bg-surface-elevated text-fg-primary"
+              : "border-transparent text-fg-secondary hover:text-fg-primary",
+          ]}
+        >
+          Failed ({failingJobs.length})
+        </Button>
+      </div>
     </div>
   {/snippet}
 
-  {#snippet jobListItems(closeOnSelect: boolean)}
+  {#snippet jobRowButton(
+    job: JobView,
+    displayName: string,
+    closeOnSelect: boolean,
+    indented: boolean,
+  )}
+    {@const active = selectedJobEntry?.job.id === job.id}
+    {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    <Button
+      type="button"
+      variant="plain"
+      fullWidth
+      data-job-item
+      title={job.name}
+      aria-current={active ? "true" : undefined}
+      onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
+      onkeydown={handleJobListKeydown}
+      class={[
+        "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left",
+        indented ? "pl-7" : "pl-3.5",
+        active
+          ? "border-l-accent bg-surface-elevated text-fg-primary"
+          : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
+            "hover:text-fg-primary",
+      ]}
+    >
+      <div class="flex min-w-0 items-center justify-between gap-2">
+        <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
+          {displayName}
+        </span>
+        <StatusBadge
+          tone={stateTone(job.state)}
+          label={job.waitsForDeployWorker
+            ? "Waiting for a deploy worker"
+            : jobStateLabel(job.state)}
+          size="sm"
+          live={false}
+        />
+      </div>
+      <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
+        <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+        {#if job.exitCode !== null}
+          <span>· exit {job.exitCode}</span>
+        {/if}
+        {#if sidebarWorker !== null}
+          <span class="truncate">· {sidebarWorker}</span>
+        {/if}
+      </div>
+    </Button>
+  {/snippet}
+
+  {#snippet jobListItems(closeOnSelect: boolean, idPrefix: string)}
     {#if visibleJobs.length === 0}
       <div class="px-3.5 py-6 text-center">
-        <p class="font-mono text-xs text-fg-muted">No failing jobs in this run.</p>
+        <p class="font-mono text-xs text-fg-muted">
+          {#if hasActiveJobSearch && jobFilter === "failed"}
+            No failing jobs match "{jobSearchQuery.trim()}".
+          {:else if hasActiveJobSearch}
+            No jobs match "{jobSearchQuery.trim()}".
+          {:else}
+            No failing jobs in this run.
+          {/if}
+        </p>
         <Button
           type="button"
           variant="secondary"
           size="sm"
-          onclick={() => setJobFilter("all")}
+          onclick={resetJobFilters}
           class="mt-2.5 min-h-9 font-mono"
         >
-          Show all jobs
+          {#if hasActiveJobSearch && jobFilter === "failed"}
+            Clear filters
+          {:else if hasActiveJobSearch}
+            Clear search
+          {:else}
+            Show all jobs
+          {/if}
         </Button>
       </div>
     {:else}
       <div data-job-list class="divide-y divide-border-subtle">
-        {#each visibleJobs as job, index (job.id)}
-          {@const active = selectedJobEntry?.job.id === job.id}
-          {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
-          <Button
-            type="button"
-            variant="plain"
-            fullWidth
-            data-job-item
-            aria-current={active ? "true" : undefined}
-            onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
-            onkeydown={(event: KeyboardEvent) => handleJobListKeydown(event, index)}
-            class={[
-              "flex min-h-11 flex-col gap-1.5 border-l-2 px-3.5 py-2.5 text-left",
-              active
-                ? "border-l-accent bg-surface-elevated text-fg-primary"
-                : "border-l-transparent text-fg-secondary hover:bg-surface-subtle " +
-                  "hover:text-fg-primary",
-            ]}
-          >
-            <div class="flex min-w-0 items-center justify-between gap-2">
-              <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
-                {job.name}
-              </span>
-              <StatusBadge
-                tone={stateTone(job.state)}
-                label={job.waitsForDeployWorker
-                  ? "Waiting for a deploy worker"
-                  : jobStateLabel(job.state)}
-                size="sm"
-                live={false}
-              />
-            </div>
-            <div
-              class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted"
-            >
-              <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
-              {#if job.exitCode !== null}
-                <span>· exit {job.exitCode}</span>
+        {#each groupedVisibleJobs as entry (groupedEntryKey(entry, "job"))}
+          {#if entry.kind === "single"}
+            {@render jobRowButton(entry.job, entry.job.name, closeOnSelect, false)}
+          {:else}
+            {@const expanded = isSidebarGroupExpanded(entry)}
+            {@const panelId = `${idPrefix}-group-${entry.family}`}
+            <div data-matrix-group={entry.family}>
+              <Button
+                type="button"
+                variant="plain"
+                fullWidth
+                aria-expanded={expanded}
+                aria-controls={expanded ? panelId : undefined}
+                data-job-item
+                onkeydown={handleJobListKeydown}
+                disabled={hasActiveJobSearch}
+                onclick={() => toggleSidebarGroup(entry)}
+                class="flex min-h-10 items-center justify-between gap-2 bg-surface-header/40
+                       px-3.5 py-2 text-left hover:bg-surface-elevated"
+              >
+                <span class="flex min-w-0 items-center gap-1.5">
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    class={[
+                      "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
+                      expanded && "rotate-90",
+                    ]}
+                  >
+                    <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span class="truncate font-mono text-xs font-semibold text-fg-primary">
+                    {entry.family}
+                  </span>
+                  <span class="shrink-0 font-mono text-xs text-fg-muted">
+                    ({entry.items.length})
+                  </span>
+                </span>
+                <StatusBadge
+                  tone={entry.rollup.tone}
+                  label={entry.rollup.label}
+                  size="sm"
+                  live={false}
+                />
+              </Button>
+              {#if expanded}
+                <div
+                  id={panelId}
+                  class="divide-y divide-border-subtle border-t border-border-subtle
+                         bg-surface-subtle"
+                >
+                  {#each entry.items as item (item.job.id)}
+                    {@render jobRowButton(item.job, item.displayName, closeOnSelect, true)}
+                  {/each}
+                </div>
               {/if}
-              {#if sidebarWorker !== null}
-                <span class="truncate">· {sidebarWorker}</span>
-              {/if}
             </div>
-          </Button>
+          {/if}
         {/each}
       </div>
     {/if}
@@ -1367,6 +1697,10 @@
     {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
+    {@const selectedJobArtifactCount = countStepArtifactsForJob(
+      data.stepArtifacts ?? [],
+      selectedJob.id,
+    )}
     {@const row = timeline.rows[selectedJobEntry.index]}
 
     <div class="lg:hidden">
@@ -1408,7 +1742,7 @@
               {@render jobFilterToggle()}
             </div>
             <nav aria-label="Mobile job list" class="max-h-72 overflow-y-auto">
-              {@render jobListItems(true)}
+              {@render jobListItems(true, "mobile")}
             </nav>
           </div>
         {/if}
@@ -1431,7 +1765,7 @@
             {@render jobFilterToggle()}
           </div>
           <nav aria-label="Job list" class="min-h-0 flex-1 overflow-y-auto">
-            {@render jobListItems(false)}
+            {@render jobListItems(false, "desktop")}
           </nav>
         </SurfaceCard>
       </aside>
@@ -1475,6 +1809,22 @@
                 · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
+              {#if selectedJobArtifactCount > 0}
+                {@const artifactCountLabel =
+                  selectedJobArtifactCount === 1
+                    ? "1 artifact"
+                    : `${selectedJobArtifactCount} artifacts`}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`Jump to ${artifactCountLabel} for ${selectedJob.name}`}
+                  onclick={() => void jumpToJobArtifacts(selectedJob)}
+                  class="min-h-9 font-mono"
+                >
+                  {artifactCountLabel} <span aria-hidden="true">↑</span>
+                </Button>
+              {/if}
               <Button
                 type="button"
                 variant="secondary"
@@ -1508,9 +1858,11 @@
                     kind: "job",
                     id: selectedJob.id,
                     name: selectedJob.name,
+                    includeDownstream: true,
                   }))}
                 >
                   <HiddenInput name="jobId" value={selectedJob.id} />
+                  <HiddenInput name="includeDownstream" value="true" />
                   <Button
                     type="submit"
                     variant="warning"
@@ -1538,7 +1890,10 @@
             <MarkdownSummary content={selectedJob.summary} />
           {/if}
           {#if mutation}
-            <MutationReport report={mutation} />
+            <MutationReport
+              report={mutation}
+              onCreateInsight={data.project ? openInsightDrawer : undefined}
+            />
           {/if}
           {#if fuzzSummary}
             <FuzzJobSummaryCard summary={fuzzSummary} projectSlug={data.project?.slug ?? null} />
@@ -1582,5 +1937,20 @@
         </SurfaceCard>
       </div>
     </div>
+  {/if}
+
+  {#if insightDraft && data.project}
+    <CreateInsightDrawer
+      projectSlug={data.project.slug}
+      checkNames={[]}
+      machineNames={[]}
+      allowedMetrics={["mutation_cluster_survivors"]}
+      initialMetric={insightDraft.metric}
+      initialScope={insightDraft.scope}
+      initialTitle={insightDraft.title}
+      initialAction={insightDraft.action}
+      formAction="?/createInsight"
+      onclose={() => (insightDraft = null)}
+    />
   {/if}
 </div>

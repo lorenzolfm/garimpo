@@ -39,10 +39,6 @@ const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
  * @type {Readonly<Record<string, number>>}
  */
 const PALETTE_CLASS_BASELINE = Object.freeze({
-  "lib/components/MarkdownSummary.svelte": 15,
-  "lib/components/MutationReport.svelte": 3,
-  "lib/components/TestTimings.svelte": 3,
-  "lib/live-refresh.ts": 2,
   "routes/admin/totp/+page.svelte": 1,
 });
 
@@ -52,7 +48,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "lib/components/MutationReport.svelte": 2,
   "lib/components/insights/InsightCard.svelte": 4,
   "routes/+error.svelte": 1,
   "routes/+layout.svelte": 2,
@@ -63,9 +58,7 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/admin/password/+page.svelte": 1,
   "routes/insights/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
-  "routes/machines/+page.svelte": 9,
   "routes/projects/+page.svelte": 5,
-  "routes/projects/[slug]/observability/+page.svelte": 2,
 });
 
 /**

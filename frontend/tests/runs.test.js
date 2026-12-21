@@ -555,6 +555,69 @@ describe("run detail page", () => {
     assert.equal((await submit("mode=all")).status, 502);
   });
 
+  it("validates includeDownstream on job rerun and forwards exact scope to RerunJob", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobKind, JobState, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const protoRun = {
+      id: 142n,
+      projectId: 7n,
+      triggerEvent: RunTriggerEvent.PUSH,
+      priority: RunPriority.NORMAL,
+      refName: "refs/heads/main",
+      headSha: "a".repeat(40),
+      actor: "lorenzolfm",
+      state: RunState.RUNNING,
+    };
+    const protoJob = {
+      id: 10n,
+      runId: 142n,
+      name: "build-worker",
+      kind: JobKind.STEP,
+      state: JobState.QUEUED,
+      attempt: 1,
+      maxAttempts: 2,
+      dependsOn: [],
+    };
+    /** @param {unknown[]} args */
+    function respondGetRun(...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(null, { run: protoRun, jobs: [protoJob] });
+    }
+    /** @param {unknown[]} args */
+    function respondRerunJob(...args) {
+      const reply = args.at(-1);
+      assert.ok(typeof reply === "function");
+      reply(null, { run: protoRun, job: protoJob, requeuedDependents: [] });
+    }
+    t.mock.method(control(), "getRun", respondGetRun);
+    const rpc = t.mock.method(control(), "rerunJob", respondRerunJob);
+    /** @param {string} body */
+    const submit = (body) =>
+      actions.rerun({
+        params: { id: "142" },
+        request: new Request("http://localhost/runs/142?/rerun", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+    for (const body of [
+      "jobId=10",
+      "jobId=10&includeDownstream=yes",
+      "jobId=10&includeDownstream=true&includeDownstream=false",
+    ]) {
+      assert.equal((await submit(body)).status, 400);
+    }
+    assert.equal(rpc.mock.callCount(), 0);
+    assert.equal((await submit("jobId=10&includeDownstream=false")).includeDownstream, false);
+    assert.equal((await submit("jobId=10&includeDownstream=true")).includeDownstream, true);
+    assert.deepEqual(rpc.mock.calls[0].arguments[0], { jobId: 10n, includeDownstream: false });
+    assert.deepEqual(rpc.mock.calls[1].arguments[0], { jobId: 10n, includeDownstream: true });
+  });
+
   it("renders Rerun failed jobs and Rerun all jobs for cancelled runs", () => {
     const { body } = render(runDetailPage, {
       props: {
