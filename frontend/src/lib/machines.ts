@@ -1,11 +1,18 @@
 import type { StatusTone } from "$lib/components/ui";
 
-export type WorkerStatusName = "online" | "offline" | "draining" | "revoked" | "unknown";
+export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
+
+export type WorkerGateView = {
+  kind: string;
+  reason: string;
+  since: string | null;
+};
 
 export type WorkerView = {
   id: string;
   name: string;
   status: WorkerStatusName;
+  gate?: WorkerGateView | null;
   os: string;
   arch: string;
   cpuCores: number;
@@ -44,6 +51,7 @@ export type OnboardingPreset = "dedicated" | "workstation";
 
 export type FleetSummary = {
   online: number;
+  gated: number;
   draining: number;
   paused: number;
   offline: number;
@@ -182,6 +190,7 @@ export function workerStatusTone(status: WorkerStatusName): StatusTone {
   switch (status) {
     case "online":
       return "ok";
+    case "gated":
     case "draining":
       return "warning";
     case "revoked":
@@ -511,11 +520,8 @@ export function buildWorkerNixosSnippet(
     `  preset = "${validPreset}";`,
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
+    "};",
   ];
-  if (validPreset === "workstation") {
-    lines.push("  availabilityGate.enable = false;");
-  }
-  lines.push("};");
   return lines.join("\n");
 }
 
@@ -538,9 +544,6 @@ export function buildWorkerDarwinSnippet(
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
-  if (validPreset === "workstation") {
-    lines.push("  availabilityGate.enable = false;");
-  }
   lines.push("};");
   return lines.join("\n");
 }
@@ -587,7 +590,12 @@ export function effectiveBlockedCiSlots(
 }
 
 export function canManageWorker(worker: Pick<WorkerView, "status">): boolean {
-  return worker.status === "online" || worker.status === "offline" || worker.status === "draining";
+  return (
+    worker.status === "online" ||
+    worker.status === "gated" ||
+    worker.status === "offline" ||
+    worker.status === "draining"
+  );
 }
 
 export function nextRevokeFocusTargetId(
@@ -648,6 +656,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     `workers count ${workers.length} exceeds bound ${FLEET_SUMMARY_WORKERS_MAX}`,
   );
   let online = 0;
+  let gated = 0;
   let draining = 0;
   let paused = 0;
   let offline = 0;
@@ -669,6 +678,13 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         if (!worker.paused && worker.acceptingWork) {
           readySlots += Math.max(0, worker.maxConcurrency - effectiveBlockedCiSlots(worker));
         }
+        break;
+      case "gated":
+        gated += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
+        totalSlots += worker.maxConcurrency;
         break;
       case "draining":
         draining += 1;
@@ -694,8 +710,8 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
 
   assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
   assertInvariant(
-    online + draining + offline <= workers.length,
+    online + gated + draining + offline <= workers.length,
     "active status counts must not exceed worker count",
   );
-  return { online, draining, paused, offline, totalSlots, readySlots };
+  return { online, gated, draining, paused, offline, totalSlots, readySlots };
 }

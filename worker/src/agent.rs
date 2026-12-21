@@ -334,6 +334,9 @@ pub struct Context {
     pub active_jobs: std::sync::atomic::AtomicU32,
     pub slots: std::sync::Arc<crate::slots::SlotPool>,
     pub local_work: crate::local_work::LocalWork,
+    pub gate: std::sync::Arc<crate::gate::GateController>,
+    pub nix_gc: crate::nix_gc::NixGc,
+    pub has_nix: bool,
 }
 
 impl Context {
@@ -468,7 +471,7 @@ async fn memory_mib() -> Result<u32, std::io::Error> {
         .ok_or_else(|| std::io::Error::other("memory size out of range"))
 }
 
-fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
+pub(crate) fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
     let stat = rustix::fs::statvfs(path)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
 }
@@ -710,14 +713,18 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         (has_capacity, roots.snapshot())
     };
     let blocked = context.slots.blocked_snapshot();
+    let veto = context.gate.current_veto();
+    let accepting_work =
+        !context.draining.load(std::sync::atomic::Ordering::Relaxed) && veto.is_none();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
         hardware: Some(hardware),
         capabilities: Some(capabilities),
-        accepting_work: !context.draining.load(std::sync::atomic::Ordering::Relaxed),
+        accepting_work,
         active_jobs: context.active_jobs.load(std::sync::atomic::Ordering::Relaxed),
         blocked_ci_slots: u32::from(blocked.blocked_ci_slots),
         blocked_ci_slots_by: blocked.held_by,
         rooted_run_ids: rooted.keys().copied().collect(),
+        gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
@@ -807,10 +814,58 @@ async fn pause(context: &Context, duration: std::time::Duration) {
     }
 }
 
+async fn gate_monitor(context: std::sync::Arc<Context>) {
+    let Some(interval) = context.gate.interval() else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => return,
+            () = tokio::time::sleep(interval) => {},
+        }
+        let has_active = context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let changed = context.gate.poll_once(has_active).await;
+        if changed {
+            context.request_heartbeat();
+        }
+        if context.has_nix
+            && context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && context
+                .gate
+                .current_veto()
+                .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
+        {
+            let collected = context
+                .nix_gc
+                .maybe_collect(
+                    &context.options.state_dir,
+                    &context.runtime_env,
+                    "nix-store",
+                    &context.shutdown,
+                )
+                .await;
+            if collected {
+                let rechecked = context.gate.poll_once(false).await;
+                if rechecked {
+                    context.request_heartbeat();
+                }
+            }
+        }
+    }
+}
+
 async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
             pause(&context, context.poll_every).await;
+            continue;
+        }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
             continue;
         }
         if !context.nix_daemon_ready(slot).await {
@@ -825,7 +880,9 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             () = context.shutdown.cancelled() => break,
             turn = context.local_work.share() => turn,
         };
-        if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
+        {
             drop(turn);
             drop(permit);
             pause(&context, context.poll_every).await;
@@ -867,6 +924,17 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 drop(permit);
+                if context.has_nix {
+                    context
+                        .nix_gc
+                        .maybe_collect(
+                            &context.options.state_dir,
+                            &context.runtime_env,
+                            "nix-store",
+                            &context.shutdown,
+                        )
+                        .await;
+                }
                 if job_kind == Some(crate::proto::JobKind::NixBuild)
                     && !context.nix_roots.lock().await.is_empty()
                 {
@@ -901,6 +969,13 @@ async fn eval_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(
             pause(&context, context.poll_every).await;
             continue;
         }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
+            continue;
+        }
         if !context.nix_daemon_ready(lane_slot).await {
             pause(&context, context.poll_every).await;
             continue;
@@ -916,6 +991,7 @@ async fn eval_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(
         };
         if context.draining.load(std::sync::atomic::Ordering::Relaxed)
             || !context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
         {
             drop(turn);
             pause(&context, context.poll_every).await;
@@ -973,6 +1049,13 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
             pause(&context, context.poll_every).await;
             continue;
         }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
+            continue;
+        }
         if !context.nix_daemon_ready(lane_slot).await {
             pause(&context, context.poll_every).await;
             continue;
@@ -984,6 +1067,7 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
         };
         if context.draining.load(std::sync::atomic::Ordering::Relaxed)
             || !context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
         {
             drop(turn);
             pause(&context, context.poll_every).await;
@@ -1015,6 +1099,17 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
                 .await;
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if context.has_nix && outcome == crate::job::RunOutcome::Finished {
+                    context
+                        .nix_gc
+                        .maybe_collect(
+                            &context.options.state_dir,
+                            &context.runtime_env,
+                            "nix-store",
+                            &context.shutdown,
+                        )
+                        .await;
+                }
                 if outcome == crate::job::RunOutcome::Finished
                     && !context.nix_roots.lock().await.is_empty()
                 {
@@ -1139,6 +1234,9 @@ pub async fn serve_with_runtime(
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, batch_lane.is_some());
+    let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
+    let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
+    gate.check_initial().await;
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
@@ -1165,6 +1263,9 @@ pub async fn serve_with_runtime(
         active_jobs: std::sync::atomic::AtomicU32::new(0),
         slots: slots_pool,
         local_work,
+        gate,
+        nix_gc,
+        has_nix: probe.nix,
         options,
     });
     loop {
@@ -1226,6 +1327,10 @@ pub async fn serve_with_runtime(
     }
     let mut beating = tokio::task::JoinSet::new();
     beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    let gate_task = context
+        .gate
+        .is_configured()
+        .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1234,6 +1339,9 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
+    if let Some(task) = gate_task {
+        task.await.map_err(Error::Task)?;
+    }
     context.flake_probes.drain().await;
     assert_eq!(beating.len(), 1, "beating JoinSet must hold the heartbeat task");
     let Some(joined) = beating.join_next().await else {

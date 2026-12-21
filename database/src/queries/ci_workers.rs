@@ -6,6 +6,26 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAIRING_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const PAIRING_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const WORKER_OFFLINE_AFTER_DEFAULT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const DISK_CLEAR_HEADROOM_MIB: i64 = 5 * 1024;
+pub const WORKER_DISK_GATE_ALERT_AFTER_DEFAULT: std::time::Duration =
+    std::time::Duration::from_mins(15);
+
+const _: () = assert!(DISK_CLEAR_HEADROOM_MIB > 0);
+const _: () = assert!(!WORKER_DISK_GATE_ALERT_AFTER_DEFAULT.is_zero());
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerGateReport {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerGateState {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+    pub since: time::OffsetDateTime,
+    pub disk_alerted_at: Option<time::OffsetDateTime>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingTokenTtl(std::time::Duration);
@@ -38,9 +58,10 @@ pub struct WorkerHardware {
     pub disk_free_mib: crate::types::NonNegativeBigint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerLifecycle {
     Online { paused: bool, accepting_work: bool },
+    Gated { paused: bool, gate: Box<WorkerGateState> },
     Offline { paused: bool },
     Draining { paused: bool },
     Revoked { paused: bool, revoked_at: time::OffsetDateTime },
@@ -48,9 +69,10 @@ pub enum WorkerLifecycle {
 
 impl WorkerLifecycle {
     #[must_use]
-    pub const fn status(self) -> crate::types::WorkerStatus {
+    pub const fn status(&self) -> crate::types::WorkerStatus {
         match self {
             Self::Online { .. } => crate::types::WorkerStatus::Online,
+            Self::Gated { .. } => crate::types::WorkerStatus::Gated,
             Self::Offline { .. } => crate::types::WorkerStatus::Offline,
             Self::Draining { .. } => crate::types::WorkerStatus::Draining,
             Self::Revoked { .. } => crate::types::WorkerStatus::Revoked,
@@ -58,25 +80,40 @@ impl WorkerLifecycle {
     }
 
     #[must_use]
-    pub const fn paused(self) -> bool {
+    pub const fn paused(&self) -> bool {
         match self {
             Self::Online { paused, .. }
+            | Self::Gated { paused, .. }
             | Self::Offline { paused }
             | Self::Draining { paused }
-            | Self::Revoked { paused, .. } => paused,
+            | Self::Revoked { paused, .. } => *paused,
         }
     }
 
     #[must_use]
-    pub const fn accepting_work(self) -> bool {
+    pub const fn accepting_work(&self) -> bool {
         match self {
-            Self::Online { accepting_work, .. } => accepting_work,
-            Self::Offline { .. } | Self::Draining { .. } | Self::Revoked { .. } => false,
+            Self::Online { accepting_work, .. } => *accepting_work,
+            Self::Gated { .. }
+            | Self::Offline { .. }
+            | Self::Draining { .. }
+            | Self::Revoked { .. } => false,
         }
     }
 
     #[must_use]
-    pub const fn is_schedulable(self) -> bool {
+    pub fn gate(&self) -> Option<&WorkerGateState> {
+        match self {
+            Self::Gated { gate, .. } => Some(gate.as_ref()),
+            Self::Online { .. }
+            | Self::Offline { .. }
+            | Self::Draining { .. }
+            | Self::Revoked { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_schedulable(&self) -> bool {
         matches!(self, Self::Online { paused: false, accepting_work: true })
     }
 }
@@ -191,6 +228,10 @@ struct WorkerRow {
     created_at: time::OffsetDateTime,
     last_heartbeat_at: time::OffsetDateTime,
     revoked_at: Option<time::OffsetDateTime>,
+    gate_kind: Option<crate::types::WorkerGateKind>,
+    gate_reason: Option<crate::types::ci::GateReason>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_gate_alerted_at: Option<time::OffsetDateTime>,
 }
 
 impl Worker {
@@ -221,6 +262,10 @@ impl Worker {
             created_at,
             last_heartbeat_at,
             revoked_at,
+            gate_kind,
+            gate_reason,
+            gated_since,
+            disk_gate_alerted_at,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -246,18 +291,46 @@ impl Worker {
                 .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
         let capabilities = crate::types::ci::WorkerCapabilities::new(nix, cap_podman, cap_docker)
             .with_batch(batch);
+        let gate_clear = gate_kind.is_none()
+            && gate_reason.is_none()
+            && gated_since.is_none()
+            && disk_gate_alerted_at.is_none();
         let lifecycle = match (status, accepting_work, revoked_at) {
-            (crate::types::WorkerStatus::Online, accepting_work, None) => {
+            (crate::types::WorkerStatus::Online, accepting_work, None) if gate_clear => {
                 WorkerLifecycle::Online { paused, accepting_work }
             },
-            (crate::types::WorkerStatus::Offline, false, None) => {
+            (crate::types::WorkerStatus::Gated, false, None) => {
+                match (gate_kind, gate_reason, gated_since) {
+                    (Some(kind), Some(reason), Some(since))
+                        if disk_gate_alerted_at.is_none()
+                            || kind == crate::types::WorkerGateKind::Disk =>
+                    {
+                        WorkerLifecycle::Gated {
+                            paused,
+                            gate: Box::new(WorkerGateState {
+                                kind,
+                                reason,
+                                since,
+                                disk_alerted_at: disk_gate_alerted_at,
+                            }),
+                        }
+                    },
+                    _ => {
+                        return Err(corrupt(format!(
+                            "worker {} has gated status with invalid gate columns",
+                            *id,
+                        )));
+                    },
+                }
+            },
+            (crate::types::WorkerStatus::Offline, false, None) if gate_clear => {
                 WorkerLifecycle::Offline { paused }
             },
-            (crate::types::WorkerStatus::Draining, false, None) => {
+            (crate::types::WorkerStatus::Draining, false, None) if gate_clear => {
                 WorkerLifecycle::Draining { paused }
             },
             (crate::types::WorkerStatus::Revoked, false, Some(revoked_at))
-                if fallback.is_none() =>
+                if fallback.is_none() && gate_clear =>
             {
                 WorkerLifecycle::Revoked { paused, revoked_at }
             },
@@ -464,6 +537,10 @@ pub async fn pair_worker(
             crate::schema::workers::created_at.eq(now),
             crate::schema::workers::last_heartbeat_at.eq(now),
             crate::schema::workers::revoked_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+            crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+            crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+            crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
         ))
         .returning(WorkerRow::as_select())
         .get_one(connection)
@@ -498,8 +575,12 @@ pub enum HeartbeatOutcome {
 struct WorkerHeartbeatRow {
     status: crate::types::WorkerStatus,
     max_concurrency: crate::types::ci::MaxConcurrency,
+    gate_kind: Option<crate::types::WorkerGateKind>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_gate_alerted_at: Option<time::OffsetDateTime>,
 }
 
+#[cfg(feature = "testing")]
 pub async fn heartbeat(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
@@ -507,6 +588,27 @@ pub async fn heartbeat(
     capabilities: crate::types::ci::WorkerCapabilities,
     accepting_work: bool,
     blocked_ci_slots: Option<&BlockedCiSlots>,
+) -> Result<HeartbeatOutcome, crate::Error> {
+    heartbeat_with_gate(
+        connection,
+        worker_id,
+        hardware,
+        capabilities,
+        accepting_work,
+        blocked_ci_slots,
+        None,
+    )
+    .await
+}
+
+pub async fn heartbeat_with_gate(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    hardware: WorkerHardware,
+    capabilities: crate::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+    blocked_ci_slots: Option<&BlockedCiSlots>,
+    gate: Option<&WorkerGateReport>,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
@@ -518,13 +620,43 @@ pub async fn heartbeat(
     let Some(current) = current else {
         return Ok(HeartbeatOutcome::NotFound);
     };
-    let (next_status, next_accepting) = match current.status {
-        crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Offline => {
-            (crate::types::WorkerStatus::Online, accepting_work)
-        },
-        crate::types::WorkerStatus::Draining => (crate::types::WorkerStatus::Draining, false),
-        crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
-    };
+    let (next_status, next_accepting, next_kind, next_reason, next_since, next_alerted) =
+        match current.status {
+            crate::types::WorkerStatus::Online
+            | crate::types::WorkerStatus::Offline
+            | crate::types::WorkerStatus::Gated => match gate {
+                Some(report) => {
+                    let same_kind = current.status == crate::types::WorkerStatus::Gated
+                        && current.gate_kind == Some(report.kind);
+                    let since = if same_kind {
+                        current.gated_since.unwrap_or_else(|| now.get())
+                    } else {
+                        now.get()
+                    };
+                    let alerted = if same_kind && report.kind == crate::types::WorkerGateKind::Disk
+                    {
+                        current.disk_gate_alerted_at
+                    } else {
+                        None
+                    };
+                    (
+                        crate::types::WorkerStatus::Gated,
+                        false,
+                        Some(report.kind),
+                        Some(&report.reason),
+                        Some(since),
+                        alerted,
+                    )
+                },
+                None => {
+                    (crate::types::WorkerStatus::Online, accepting_work, None, None, None, None)
+                },
+            },
+            crate::types::WorkerStatus::Draining => {
+                (crate::types::WorkerStatus::Draining, false, None, None, None, None)
+            },
+            crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
+        };
     let clamped_blocked =
         blocked_ci_slots.and_then(|hold| hold.clamp_for_concurrency(current.max_concurrency));
     let (blocked_count, blocked_by) = blocked_ci_slots_columns(clamped_blocked.as_ref());
@@ -551,10 +683,34 @@ pub async fn heartbeat(
         crate::schema::workers::blocked_ci_slots.eq(blocked_count),
         crate::schema::workers::blocked_ci_slots_by.eq(blocked_by),
         crate::schema::workers::last_heartbeat_at.eq(now),
+        crate::schema::workers::gate_kind.eq(next_kind),
+        crate::schema::workers::gate_reason.eq(next_reason),
+        crate::schema::workers::gated_since.eq(next_since),
+        crate::schema::workers::disk_gate_alerted_at.eq(next_alerted),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
+    if next_status == crate::types::WorkerStatus::Online
+        && let Some(threshold_raw) = (*hardware.disk_free_mib).checked_sub(DISK_CLEAR_HEADROOM_MIB)
+        && let Ok(threshold) = crate::types::NonNegativeBigint::try_from(threshold_raw)
+    {
+        diesel::delete(
+            crate::schema::job_worker_gate_releases::table
+                .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
+                .filter(
+                    crate::schema::job_worker_gate_releases::gate_kind
+                        .eq(crate::types::WorkerGateKind::Disk),
+                )
+                .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null())
+                .filter(
+                    crate::schema::job_worker_gate_releases::baseline_disk_free_mib
+                        .le(Some(threshold)),
+                ),
+        )
+        .execute_any(connection)
+        .await?;
+    }
     Ok(HeartbeatOutcome::Recorded(Worker::from_row(row)?))
 }
 
@@ -729,8 +885,8 @@ pub async fn update_worker(
     let next_fallback =
         patch.fallback.unwrap_or(current.fallback).then_some(crate::types::Tautology);
     let now = connection.now();
-    let (next_status, next_accepting) = match (current.lifecycle, patch.drain) {
-        (_, Some(true)) => (crate::types::WorkerStatus::Draining, false),
+    let (next_status, next_accepting, keep_gate) = match (&current.lifecycle, patch.drain) {
+        (_, Some(true)) => (crate::types::WorkerStatus::Draining, false, false),
         (WorkerLifecycle::Draining { .. }, Some(false)) => {
             let stale_cutoff = now.get() - WORKER_OFFLINE_AFTER_DEFAULT;
             let status = if current.last_heartbeat_at < stale_cutoff {
@@ -738,9 +894,20 @@ pub async fn update_worker(
             } else {
                 crate::types::WorkerStatus::Online
             };
-            (status, false)
+            (status, false, false)
         },
-        (lifecycle, _) => (lifecycle.status(), lifecycle.accepting_work()),
+        (WorkerLifecycle::Gated { .. }, _) => (crate::types::WorkerStatus::Gated, false, true),
+        (lifecycle, _) => (lifecycle.status(), lifecycle.accepting_work(), false),
+    };
+    let (next_gate_kind, next_gate_reason, next_gated_since, next_disk_alerted) = if keep_gate {
+        match current.lifecycle.gate() {
+            Some(gate) => {
+                (Some(gate.kind), Some(&gate.reason), Some(gate.since), gate.disk_alerted_at)
+            },
+            None => unreachable!("Gated lifecycle always carries WorkerGateState"),
+        }
+    } else {
+        (None, None, None, None)
     };
     let next_blocked = current
         .blocked_ci_slots
@@ -761,6 +928,10 @@ pub async fn update_worker(
         crate::schema::workers::blocked_ci_slots_by.eq(next_blocked_by),
         crate::schema::workers::labels.eq(next_labels),
         crate::schema::workers::fallback.eq(next_fallback),
+        crate::schema::workers::gate_kind.eq(next_gate_kind),
+        crate::schema::workers::gate_reason.eq(next_gate_reason),
+        crate::schema::workers::gated_since.eq(next_gated_since),
+        crate::schema::workers::disk_gate_alerted_at.eq(next_disk_alerted),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -847,6 +1018,7 @@ pub async fn revoke_worker_detailed(
         },
         Some(
             crate::types::WorkerStatus::Online
+            | crate::types::WorkerStatus::Gated
             | crate::types::WorkerStatus::Offline
             | crate::types::WorkerStatus::Draining,
         ) => {},
@@ -864,9 +1036,19 @@ pub async fn revoke_worker_detailed(
         crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
         crate::schema::workers::fallback.eq(None::<crate::types::Tautology>),
         crate::schema::workers::revoked_at.eq(Some(now.get())),
+        crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+        crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+        crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
+    .await?;
+    diesel::delete(
+        crate::schema::job_worker_gate_releases::table
+            .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id)),
+    )
+    .execute_any(connection)
     .await?;
     let released = crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
     Ok(RevokeWorkerDetailedOutcome::Revoked {
@@ -908,9 +1090,10 @@ pub async fn mark_stale_workers_offline(
     batch: std::num::NonZeroU16,
 ) -> Result<usize, crate::Error> {
     let cutoff = connection.now().get() - offline_after;
+    let active_statuses = [crate::types::WorkerStatus::Online, crate::types::WorkerStatus::Gated];
     let ids: Vec<crate::types::WorkerId> = crate::schema::workers::table
         .select(crate::schema::workers::id)
-        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .filter(crate::schema::workers::status.eq_any(active_statuses))
         .filter(crate::schema::workers::last_heartbeat_at.lt(cutoff))
         .order(crate::schema::workers::last_heartbeat_at.asc())
         .for_update()
@@ -924,15 +1107,105 @@ pub async fn mark_stale_workers_offline(
     diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq_any(&ids))
-            .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online)),
+            .filter(crate::schema::workers::status.eq_any(active_statuses)),
     )
     .set((
         crate::schema::workers::status.eq(crate::types::WorkerStatus::Offline),
         crate::schema::workers::accepting_work.eq(false),
         crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
         crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
+        crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+        crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+        crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
     ))
     .execute_exact(connection, ids.len())
     .await?;
     Ok(ids.len())
+}
+
+pub async fn list_non_revoked_workers(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<Worker>, crate::Error> {
+    let rows: Vec<WorkerRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
+        .select(WorkerRow::as_select())
+        .order(crate::schema::workers::name.asc())
+        .load_up_to(connection, ACTIVE_BATCH_WORKERS_MAX_NZ)
+        .await?;
+    rows.into_iter().map(Worker::from_row).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskGatedWorkerAlert {
+    pub worker_id: crate::types::WorkerId,
+    pub worker_name: crate::types::WorkerName,
+    pub reason: crate::types::ci::GateReason,
+    pub gated_since: time::OffsetDateTime,
+    pub disk_free_mib: crate::types::NonNegativeBigint,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct DiskGatedWorkerRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    gate_reason: Option<crate::types::ci::GateReason>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_free_mib: crate::types::NonNegativeBigint,
+}
+
+pub async fn claim_workers_for_disk_gate_alert(
+    connection: &mut crate::WriteConnection<'_>,
+    gated_for: std::time::Duration,
+    batch: std::num::NonZeroU16,
+) -> Result<Vec<DiskGatedWorkerAlert>, crate::Error> {
+    let now = connection.now();
+    let cutoff = now.get() - gated_for;
+    let ids: Vec<crate::types::WorkerId> = crate::schema::workers::table
+        .select(crate::schema::workers::id)
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Gated))
+        .filter(crate::schema::workers::gate_kind.eq(Some(crate::types::WorkerGateKind::Disk)))
+        .filter(crate::schema::workers::disk_gate_alerted_at.is_null())
+        .filter(crate::schema::workers::gated_since.le(Some(cutoff)))
+        .order((crate::schema::workers::gated_since.asc(), crate::schema::workers::id.asc()))
+        .for_update()
+        .skip_locked()
+        .load_page(connection, batch)
+        .await?
+        .into_rows();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count =
+        u16::try_from(ids.len()).unwrap_or_else(|_| unreachable!("batch page size fits in u16"));
+    let rows: Vec<DiskGatedWorkerRow> = diesel::update(
+        crate::schema::workers::table
+            .filter(crate::schema::workers::id.eq_any(&ids))
+            .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Gated))
+            .filter(crate::schema::workers::gate_kind.eq(Some(crate::types::WorkerGateKind::Disk)))
+            .filter(crate::schema::workers::disk_gate_alerted_at.is_null()),
+    )
+    .set(crate::schema::workers::disk_gate_alerted_at.eq(Some(now.get())))
+    .returning(DiskGatedWorkerRow::as_select())
+    .get_exact(connection, count)
+    .await?;
+    let mut alerts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(reason), Some(gated_since)) = (row.gate_reason, row.gated_since) else {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("disk-gated worker {} missing gate_reason or gated_since", *row.id).into(),
+            )));
+        };
+        assert!(gated_since <= now.get());
+        alerts.push(DiskGatedWorkerAlert {
+            worker_id: row.id,
+            worker_name: row.name,
+            reason,
+            gated_since,
+            disk_free_mib: row.disk_free_mib,
+        });
+    }
+    assert!(alerts.len() <= usize::from(batch.get()));
+    Ok(alerts)
 }

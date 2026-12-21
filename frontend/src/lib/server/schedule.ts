@@ -179,6 +179,8 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   switch (status) {
     case WorkerStatus.ONLINE:
       return "online";
+    case WorkerStatus.GATED:
+      return "gated";
     case WorkerStatus.OFFLINE:
       return "offline";
     case WorkerStatus.DRAINING:

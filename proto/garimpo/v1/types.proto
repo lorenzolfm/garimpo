@@ -10,6 +10,27 @@ enum WorkerStatus {
   WORKER_STATUS_OFFLINE = 2;
   WORKER_STATUS_DRAINING = 3;
   WORKER_STATUS_REVOKED = 4;
+  WORKER_STATUS_GATED = 5;
+}
+
+enum WorkerGateKind {
+  WORKER_GATE_KIND_UNSPECIFIED = 0;
+  WORKER_GATE_KIND_DISK = 1;
+  WORKER_GATE_KIND_INHIBIT = 2;
+  WORKER_GATE_KIND_POWER = 3;
+  WORKER_GATE_KIND_IDLE = 4;
+  WORKER_GATE_KIND_TIME_WINDOW = 5;
+  WORKER_GATE_KIND_PROCESS = 6;
+  WORKER_GATE_KIND_GPU = 7;
+  WORKER_GATE_KIND_MEMORY = 8;
+  WORKER_GATE_KIND_CONFLICT_UNIT = 9;
+  WORKER_GATE_KIND_CUSTOM = 10;
+}
+
+message WorkerGateState {
+  WorkerGateKind kind = 1;
+  string reason = 2;
+  optional google.protobuf.Timestamp since = 3;
 }
 
 enum WorkerOs {
@@ -228,6 +249,7 @@ message Worker {
   optional google.protobuf.Timestamp revoked_at = 14;
   uint32 blocked_ci_slots = 15;
   optional string blocked_ci_slots_by = 16;
+  optional WorkerGateState gate = 17;
 }
 
 message TrustPolicy {
@@ -317,6 +339,7 @@ message Job {
   google.protobuf.Timestamp updated_at = 21;
   optional string public_id = 22;
   optional int64 replaced_by_run_id = 23;
+  optional string wait_reason = 24;
 }
 
 message JobLogChunk {

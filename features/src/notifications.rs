@@ -44,6 +44,31 @@ impl crate::outbox::Message for DeliverNotification {
     const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::concurrent(2);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DeliverWorkerGateAlert {
+    pub channel_id: i64,
+    pub worker_id: i64,
+    pub worker_name: String,
+    pub gate_reason: String,
+    pub gated_since_rfc3339: String,
+    pub disk_free_mib: i64,
+}
+
+impl crate::outbox::Message for DeliverWorkerGateAlert {
+    const ADDRESS: crate::outbox::Address =
+        crate::outbox::Address::new("deliver-worker-gate-alert");
+    const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+}
+
+pub const WORKER_DISK_GATE_ALERT_AFTER: std::time::Duration =
+    database::queries::ci_workers::WORKER_DISK_GATE_ALERT_AFTER_DEFAULT;
+
+const WORKER_DISK_GATE_ALERT_BATCH: std::num::NonZeroU16 = match std::num::NonZeroU16::new(64) {
+    Some(value) => value,
+    None => unreachable!(),
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotificationValidationError {
     EmptyTarget,
@@ -1064,6 +1089,84 @@ pub(crate) async fn enqueue_runs_notifications(
         assert_eq!(ids.len(), outgoing.len());
     }
     Ok(())
+}
+
+pub async fn alert_long_disk_gated_workers(
+    pool: &database::Pool,
+) -> Result<usize, database::Error> {
+    alert_long_disk_gated_workers_after(pool, WORKER_DISK_GATE_ALERT_AFTER).await
+}
+
+pub async fn alert_long_disk_gated_workers_after(
+    pool: &database::Pool,
+    gated_for: std::time::Duration,
+) -> Result<usize, database::Error> {
+    let alerts = pool
+        .write(async move |connection| {
+            let claimed = database::queries::ci_workers::claim_workers_for_disk_gate_alert(
+                connection,
+                gated_for,
+                WORKER_DISK_GATE_ALERT_BATCH,
+            )
+            .await?;
+            assert!(claimed.len() <= usize::from(WORKER_DISK_GATE_ALERT_BATCH.get()));
+            if claimed.is_empty() {
+                return Ok(Vec::new());
+            }
+            let channels =
+                database::queries::notifications::list_enabled_fleet_alert_channels(connection)
+                    .await?;
+            assert!(
+                channels.len()
+                    <= usize::from(database::queries::notifications::FLEET_ALERT_CHANNELS_MAX)
+            );
+            let mut seen_targets = std::collections::BTreeSet::new();
+            let distinct_channels: Vec<database::types::NotificationChannelId> = channels
+                .into_iter()
+                .filter(|channel| {
+                    seen_targets.insert((channel.kind, channel.target_preview.as_str().to_owned()))
+                })
+                .map(|channel| channel.id)
+                .collect();
+            let mut outgoing = Vec::with_capacity(claimed.len() * distinct_channels.len());
+            for alert in &claimed {
+                let gated_since_rfc3339 = alert
+                    .gated_since
+                    .format(&time::format_description::well_known::Rfc3339)
+                    .unwrap_or_else(|_| alert.gated_since.to_string());
+                for &channel_id in &distinct_channels {
+                    let message = DeliverWorkerGateAlert {
+                        channel_id: *channel_id,
+                        worker_id: *alert.worker_id,
+                        worker_name: alert.worker_name.as_str().to_owned(),
+                        gate_reason: alert.reason.as_str().to_owned(),
+                        gated_since_rfc3339: gated_since_rfc3339.clone(),
+                        disk_free_mib: *alert.disk_free_mib,
+                    };
+                    let encoded = crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+                        unreachable!("DeliverWorkerGateAlert encodes to JSON: {error}")
+                    });
+                    outgoing.push(encoded);
+                }
+            }
+            if !outgoing.is_empty() {
+                let ids = crate::outbox::send_many(connection, &outgoing).await?;
+                assert_eq!(ids.len(), outgoing.len());
+            }
+            Ok(claimed)
+        })
+        .await?;
+    for alert in &alerts {
+        tracing::warn!(
+            worker_id = *alert.worker_id,
+            worker = alert.worker_name.as_str(),
+            reason = alert.reason.as_str(),
+            gated_since = %alert.gated_since,
+            disk_free_mib = *alert.disk_free_mib,
+            "worker has been gated for disk longer than threshold; sent alert"
+        );
+    }
+    Ok(alerts.len())
 }
 
 #[cfg(test)]

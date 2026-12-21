@@ -63,7 +63,7 @@ let
           default = "macbook-test";
         };
         nix.settings = lib.mkOption {
-          type = lib.types.attrs;
+          type = lib.types.attrsOf lib.types.anything;
           default = { };
         };
         nix.package = lib.mkOption {
@@ -334,6 +334,40 @@ let
         serverUrl = "https://garimpo.tail174781.ts.net";
       };
     }))
+    (assertSomeFailed "darwin-lease-disk-above-stop" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        availabilityGate = {
+          enable = true;
+          maxRootDiskPercent = 85;
+          leaseMaxRootDiskPercent = 85;
+        };
+      };
+    }))
+    (assertSomeFailed "darwin-nix-gc-min-above-max" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        nixGc = {
+          minFreeGiB = 48;
+          maxFreeGiB = 48;
+        };
+      };
+    }))
+    (assertSomeFailed "darwin-nix-gc-target-above-trigger" (evalDarwin {
+      services.garimpo-worker = {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "https://garimpo.tail174781.ts.net";
+        nixGc = {
+          triggerDiskPercent = 75;
+          targetDiskPercent = 75;
+        };
+      };
+    }))
   ];
 
   darwinDedicatedPresetEval = assertAllPassed "darwin-preset-dedicated" (evalDarwin {
@@ -396,6 +430,7 @@ let
       enable = true;
       package = fakeWorker;
       serverUrl = "https://garimpo.tail174781.ts.net";
+      nixGc.triggerDiskPercent = null;
       availabilityGate = {
         enable = true;
         inhibitFile = null;
@@ -552,7 +587,12 @@ let
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.requireAcPower == true
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.minIdleSeconds == 600
       && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
-    ) "darwin workstation preset must default to agent mode with AC, idle, and disk gates";
+      && darwinWorkstationCfg.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent == 80
+      && darwinWorkstationCfg.services.garimpo-worker.nixGc.triggerDiskPercent == 75
+      && darwinWorkstationCfg.services.garimpo-worker.nixGc.targetDiskPercent == 70
+      && darwinWorkstationCfg.nix.settings.min-free == 16 * 1024 * 1024 * 1024
+      && darwinWorkstationCfg.nix.settings.max-free == 48 * 1024 * 1024 * 1024
+    ) "darwin workstation preset must default to agent mode with AC, idle, disk, and GC gates";
     assert lib.assertMsg (
       darwinWorkstationCfg.launchd.daemons == { }
       && darwinWorkstationSvc.ProcessType == "Background"
@@ -572,6 +612,7 @@ let
       worker.alwaysOn == true
       && gate.minIdleSeconds == null
       && gate.maxRootDiskPercent == 75
+      && gate.leaseMaxRootDiskPercent == 70
       && darwinWorkstationOverrideSvc.ProcessType == "Background"
       && darwinWorkstationOverrideSvc.Nice == 10
     ) "darwin workstation preset values must remain overridable";
@@ -584,6 +625,10 @@ let
       in
       !badPreset.success && !badMode.success
     ) "preset helpers must reject unrecognized preset values";
+    assert lib.assertMsg (
+      darwinCustomOnlyGateEval.config.services.garimpo-worker.nixGc.triggerDiskPercent == null
+      && darwinCustomOnlyGateEval.config.services.garimpo-worker.nixGc.targetDiskPercent == null
+    ) "explicitly null nixGc.triggerDiskPercent must also clear targetDiskPercent";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 
@@ -776,59 +821,86 @@ let
         mkdir -p "$test_dir" "$fake_home"
         printf '0\n' > "$test_dir/custom.rc"
 
+        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
+        grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
+        grep -qF -- '--gate-cmd]' <<<"$result"
+        grep -qF -- '--nix-gc-trigger-disk-percent] [75]' <<<"$result"
+        grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
+        grep -qF -- 'GARIMPO_WORKER_NIX_CORES=4' <<<"$result"
+        grep -qF -- 'GARIMPO_WORKER_NIX_MAX_JOBS=1' <<<"$result"
+        test -d "$fake_home/Library/Application Support/garimpo-worker"
+
+        darwin_gate_cmd="$(awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$result")"
+        if [ -z "$darwin_gate_cmd" ] || [ ! -x "$darwin_gate_cmd" ]; then
+          echo "expected executable GARIMPO_WORKER_GATE_CMD, got: $darwin_gate_cmd" >&2
+          exit 1
+        fi
+
         printf "Now drawing from 'Battery Power'\nAC Power adapter: none\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        if [ -n "$result" ]; then
-          echo "expected battery veto despite an 'AC Power' pmset line, got: $result" >&2
+        if err="$(
+          GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$darwin_gate_cmd" 2>&1
+        )"; then
+          echo "expected battery veto despite an 'AC Power' pmset line" >&2
+          exit 1
+        fi
+        if [ "$err" != "$(printf 'power\ton battery power')" ]; then
+          echo "expected structured power veto, got: $err" >&2
           exit 1
         fi
 
         printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = garbage\n' > "$test_dir/ioreg.out"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        if [ -n "$result" ]; then
-          echo "expected corrupt HIDIdleTime to fail closed, not as 0, got: $result" >&2
+        if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
+          echo "expected corrupt HIDIdleTime to fail closed, not as 0" >&2
           exit 1
         fi
 
         printf "Now drawing from 'AC Power'\n" > "$test_dir/pmset.out"
         printf '    "HIDIdleTime" = 120000000000\n' > "$test_dir/ioreg.out"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        if [ -n "$result" ]; then
-          echo "expected active-user veto (120s idle < 600s) to skip the worker, got: $result" >&2
+        if err="$(
+          GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$darwin_gate_cmd" 2>&1
+        )"; then
+          echo "expected active-user veto (120s idle < 600s)" >&2
+          exit 1
+        fi
+        if [ "$err" != "$(printf 'idle\tuser active (idle 120s, minimum 600s)')" ]; then
+          echo "expected structured idle veto, got: $err" >&2
           exit 1
         fi
 
         printf '    "HIDIdleTime" = 900000000000\n' > "$test_dir/ioreg.out"
         touch "$test_dir/pmset.fail"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        if [ -n "$result" ]; then
-          echo "expected pmset failure to fail closed, got: $result" >&2
+        if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
+          echo "expected pmset failure to fail closed" >&2
           exit 1
         fi
         rm -f "$test_dir/pmset.fail"
 
         printf '1\n' > "$test_dir/custom.rc"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        if [ -n "$result" ]; then
-          echo "expected custom gate hook veto to skip worker launch, got: $result" >&2
+        if GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd" 2>/dev/null; then
+          echo "expected custom gate hook veto" >&2
           exit 1
         fi
         printf '0\n' > "$test_dir/custom.rc"
 
-        echo "expect: AC power and top-level HIDIdleTime >= 600s launch the worker,"
+        echo "expect: AC power and top-level HIDIdleTime >= 600s pass the gate,"
         echo "  ignoring HIDIdleTime=0 nested in IOHIDParameters"
         {
           printf '  |   "IOHIDParameters" = {"HIDIdleTime"=0, "HIDKeyRepeat"=33333333}\n'
           printf '  |   "HIDIdleTime" = 900000000000\n'
         } > "$test_dir/ioreg.out"
-        result="$(GARIMPO_TEST_DIR="$test_dir" HOME="$fake_home" ${darwinGateLauncher})"
-        grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
-        grep -qF -- '--gate-cmd]' <<<"$result"
-        grep -qF -- 'GARIMPO_WORKER_NIX_CORES=4' <<<"$result"
-        grep -qF -- 'GARIMPO_WORKER_NIX_MAX_JOBS=1' <<<"$result"
-        test -d "$fake_home/Library/Application Support/garimpo-worker"
+        GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd"
+
+        workstation_launcher=${builtins.head darwinWorkstationSvc.ProgramArguments}
+        workstation_gate_cmd="$(
+          awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$(
+            HOME="$fake_home" "$workstation_launcher" 2>/dev/null || true
+          )"
+        )"
+        if [ -z "$workstation_gate_cmd" ]; then
+          grep -qF -- 'GARIMPO_WORKER_GATE_CMD=' "$workstation_launcher"
+        fi
 
         touch "$out"
       '';
@@ -852,7 +924,7 @@ let
               default = null;
             };
             nix.settings = lib.mkOption {
-              type = lib.types.attrs;
+              type = lib.types.attrsOf lib.types.anything;
               default = { };
             };
             nix.package = lib.mkOption {
@@ -1220,6 +1292,40 @@ let
             };
           };
         }))
+        (assertSomeFailed "nixos-lease-disk-above-stop" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            availabilityGate = {
+              enable = true;
+              maxRootDiskPercent = 85;
+              leaseMaxRootDiskPercent = 85;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-nix-gc-min-above-max" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            nixGc = {
+              minFreeGiB = 48;
+              maxFreeGiB = 48;
+            };
+          };
+        }))
+        (assertSomeFailed "nixos-nix-gc-target-above-trigger" (evalNixosAssertion {
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            nixGc = {
+              triggerDiskPercent = 75;
+              targetDiskPercent = 75;
+            };
+          };
+        }))
       ];
 
       nixosPathGateEval = assertAllPassed "nixos-path-gate" (evalNixos {
@@ -1408,7 +1514,8 @@ let
         ) "scheduled desktop worker must set restartIfChanged = false";
         assert lib.assertMsg (
           nixosDesktopSvc.serviceConfig ? ExecCondition
-        ) "enabled availability gate must set ExecCondition";
+          && nixosDesktopCfg.services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent == 70
+        ) "scheduled availability gate must set ExecCondition and lease disk headroom";
         assert lib.assertMsg
           (builtins.elem "AF_NETLINK" nixosDesktopSvc.serviceConfig.RestrictAddressFamilies)
           "rootlessPodman must allow AF_NETLINK";
@@ -1429,10 +1536,12 @@ let
           let
             common = import ./common.nix { inherit lib; };
             svc = nixosPathGateEval.config.systemd.services.garimpo-worker;
-            cond = svc.serviceConfig.ExecCondition;
+            start = svc.serviceConfig.ExecStart;
           in
-          common.isUnderDir builtins.storeDir cond && builtins.getContext cond != { }
-        ) "custom-only path gate ExecCondition must reside in store with context";
+          !(svc.serviceConfig ? ExecCondition)
+          && common.isUnderDir builtins.storeDir start
+          && builtins.getContext start != { }
+        ) "unscheduled path gate must omit ExecCondition and keep launcher store context";
         assert lib.assertMsg (
           nixosAssertionBaselineEval.config.services.garimpo-worker.enable == true
         ) "nixos assertion baseline must pass";
@@ -1452,22 +1561,33 @@ let
         assert lib.assertMsg (
           nixosDedicatedOverrideCfg.services.garimpo-worker.maxConcurrency == 4
           && nixosDedicatedOverrideCfg.services.garimpo-worker.availabilityGate.enable == true
-          && nixosDedicatedOverrideSvc.serviceConfig ? ExecCondition
+          && !(nixosDedicatedOverrideSvc.serviceConfig ? ExecCondition)
           && nixosDedicatedOverrideSlice.CPUWeight == 50
           && nixosDedicatedOverrideSlice.IOWeight == 100
           && nixosDedicatedOverrideSvc.serviceConfig.Nice == 0
         ) "nixos dedicated preset values must remain overridable";
         assert lib.assertMsg (
-          nixosWorkstationCfg.services.garimpo-worker.maxConcurrency == 1
-          && nixosWorkstationCfg.services.garimpo-worker.availabilityGate.enable == true
-          && nixosWorkstationCfg.services.garimpo-worker.availabilityGate.maxRootDiskPercent == 85
-          && nixosWorkstationCfg.services.garimpo-worker.schedule.enable == false
+          let
+            worker = nixosWorkstationCfg.services.garimpo-worker;
+            gate = worker.availabilityGate;
+            gc = worker.nixGc;
+            nix = nixosWorkstationCfg.nix.settings;
+          in
+          worker.maxConcurrency == 1
+          && gate.enable == true
+          && gate.maxRootDiskPercent == 85
+          && gate.leaseMaxRootDiskPercent == 80
+          && gc.triggerDiskPercent == 75
+          && gc.targetDiskPercent == 70
+          && nix.min-free == 16 * 1024 * 1024 * 1024
+          && nix.max-free == 48 * 1024 * 1024 * 1024
+          && worker.schedule.enable == false
           && nixosWorkstationSlice.CPUWeight == 10
           && nixosWorkstationSlice.IOWeight == 10
           && nixosWorkstationSvc.serviceConfig.IOSchedulingClass == "idle"
           && nixosWorkstationSvc.serviceConfig.CPUSchedulingPolicy == "idle"
           && nixosWorkstationSvc.serviceConfig.Nice == 19
-          && nixosWorkstationSvc.serviceConfig ? ExecCondition
+          && !(nixosWorkstationSvc.serviceConfig ? ExecCondition)
           && nixosWorkstationCfg.systemd.timers ? garimpo-worker
           && nixosWorkstationCfg.systemd.timers.garimpo-worker.timerConfig.Persistent == false
         ) "nixos workstation preset must default to low priority behind gate and disk ceiling";
@@ -1476,6 +1596,7 @@ let
             gate = nixosWorkstationOverrideCfg.services.garimpo-worker.availabilityGate;
           in
           gate.maxRootDiskPercent == 75
+          && gate.leaseMaxRootDiskPercent == 70
           && nixosWorkstationOverrideSvc.serviceConfig.Nice == 10
           && nixosWorkstationOverrideSlice.CPUWeight == 10
         ) "nixos workstation preset values must remain overridable";
@@ -1565,17 +1686,12 @@ let
         };
       });
 
-      gateCond =
-        e:
-        let
-          svc = e.config.systemd.services.garimpo-worker;
-        in
-        svc.serviceConfig.ExecCondition;
-      nixosGate = gateCond gateHarnessEval;
-      inhibitedGate = gateCond inhibitedGateEval;
-      invalidTzGate = gateCond invalidTzGateEval;
-      missingNvidiaGate = gateCond missingNvidiaGateEval;
-      desktopGate = gateCond nixosDesktopEval;
+      gateLauncher = e: e.config.systemd.services.garimpo-worker.serviceConfig.ExecStart;
+      nixosGateLauncher = gateLauncher gateHarnessEval;
+      inhibitedGateLauncher = gateLauncher inhibitedGateEval;
+      invalidTzGateLauncher = gateLauncher invalidTzGateEval;
+      missingNvidiaGateLauncher = gateLauncher missingNvidiaGateEval;
+      desktopGate = nixosDesktopSvc.serviceConfig.ExecCondition;
     in
     {
       nixosModule =
@@ -1604,6 +1720,8 @@ let
             result="$(CREDENTIALS_DIRECTORY="$creds" ${nixosAlwaysOnSvc.serviceConfig.ExecStart})"
             grep -qF -- '--server] [https://garimpo.tail174781.ts.net]' <<<"$result"
             grep -qF -- "--token-file] [$creds/token]" <<<"$result"
+            grep -qF -- '--nix-gc-trigger-disk-percent] [75]' <<<"$result"
+            grep -qF -- '--nix-gc-target-disk-percent] [70]' <<<"$result"
             grep -qF -- 'GARIMPO_WORKER_LABELS=nix,x86_64-linux' <<<"$result"
             grep -qF -- "GARIMPO_WORKER_TOKEN_FILE=$creds/token" <<<"$result"
 
@@ -1621,16 +1739,32 @@ let
             )"
             grep -qF -- '--max-concurrency] [1]' <<<"$workstation_result"
             grep -qF -- '--gate-cmd]' <<<"$workstation_result"
+            workstation_gate="$(
+              awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$workstation_result"
+            )"
+            grep -qF -- 'GARIMPO_GATE_MODE' "$workstation_gate"
+            grep -qF -- '80%' "$workstation_gate"
+            grep -qF -- '(stop limit 85%)' "$workstation_gate"
 
-            if ${missingNvidiaGate}; then
+            extract_gate() {
+              awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$("$1")"
+            }
+            nixosGate="$(extract_gate ${nixosGateLauncher})"
+            inhibitedGate="$(extract_gate ${inhibitedGateLauncher})"
+            invalidTzGate="$(extract_gate ${invalidTzGateLauncher})"
+            missingNvidiaGate="$(extract_gate ${missingNvidiaGateLauncher})"
+
+            if "$missingNvidiaGate" 2>/dev/null; then
               echo "expected gate to fail closed when nvidia-smi is missing" >&2
               exit 1
             fi
-            if ${invalidTzGate}; then
+            if "$invalidTzGate" 2>/dev/null; then
               echo "expected gate to fail closed on invalid IANA timezone" >&2
               exit 1
             fi
             grep -qF -- 'systemctl show --property=ActiveState --value' ${desktopGate}
+            grep -qF -- '70%' ${desktopGate}
+            grep -qF -- '(stop limit 75%)' ${desktopGate}
 
             test_dir="$TMPDIR/nixos-gate"
             mkdir -p "$test_dir"
@@ -1642,60 +1776,69 @@ let
             printf '0 1235 G 1 2 - - - - foo.bar\n' >> "$test_dir/gpu.pmon"
             printf '0\n' > "$test_dir/custom.rc"
 
-            GARIMPO_TEST_DIR="$test_dir" ${nixosGate}
+            GARIMPO_TEST_DIR="$test_dir" "$nixosGate"
 
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1236 G 1 2 - - - - fooXbar\n' >> "$test_dir/gpu.pmon"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected fooXbar not to match literal ignoredClient foo.bar" >&2
               exit 1
             fi
 
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1237 G 1 2 - - - - Game Xorg\n' >> "$test_dir/gpu.pmon"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected spaced process name 'Game Xorg' to veto" >&2
               exit 1
             fi
 
             : > "$test_dir/gpu.pmon"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected empty nvidia-smi pmon output to fail closed" >&2
               exit 1
             fi
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 1234 G 1 2 - - - - Hyprland\n' >> "$test_dir/gpu.pmon"
 
-            GARIMPO_TEST_DIR="$test_dir" ${nixosGate}
-            if GARIMPO_TEST_DIR="$test_dir" ${inhibitedGate}; then
+            GARIMPO_TEST_DIR="$test_dir" "$nixosGate"
+            if err="$(
+              GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$inhibitedGate" 2>&1
+            )"; then
               echo "expected gate to veto when inhibit file exists" >&2
               exit 1
             fi
+            grep -qF -- "$(printf 'inhibit\tinhibit file present:')" <<<"$err"
 
             printf '42\n' > "$test_dir/gpu.util"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if err="$(
+              GARIMPO_TEST_DIR="$test_dir" GARIMPO_GATE_STRUCTURED=1 "$nixosGate" 2>&1
+            )"; then
               echo "expected gate to veto when GPU utilization > 15%" >&2
+              exit 1
+            fi
+            if [ "$err" != "$(printf 'gpu\tNVIDIA GPU busy (42%%, limit 15%%)')" ]; then
+              echo "expected structured gpu veto, got: $err" >&2
               exit 1
             fi
 
             printf '2\n' > "$test_dir/gpu.util"
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
             printf '0 9999 G 2 10 - - - - wine64-preloader\n' >> "$test_dir/gpu.pmon"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected a paused game (non-compositor 3D client) to veto at 2% GPU" >&2
               exit 1
             fi
 
             printf 'NVML version mismatch\n' > "$test_dir/gpu.util"
             printf '# gpu pid type sm mem enc dec jpg ofa command\n' > "$test_dir/gpu.pmon"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected gate to fail closed on unparseable nvidia-smi output" >&2
               exit 1
             fi
 
             printf '0\n' > "$test_dir/gpu.util"
             printf '1\n' > "$test_dir/custom.rc"
-            if GARIMPO_TEST_DIR="$test_dir" ${nixosGate}; then
+            if GARIMPO_TEST_DIR="$test_dir" "$nixosGate" 2>/dev/null; then
               echo "expected custom gate hook veto to fail gate" >&2
               exit 1
             fi

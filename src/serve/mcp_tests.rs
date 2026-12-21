@@ -2638,3 +2638,173 @@ memory_mib = 8192
 
     closer.close();
 }
+
+#[tokio::test]
+async fn mcp_surfaces_gated_worker_and_job_wait_reason() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, _client) = pool_of(&test_database).await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+    let reader = mint_read_token(&pool, "inspect", "7d").await;
+
+    let features::projects::UpsertProjectOutcome::Upserted(project) = database::within(
+        database::Budget::of(1),
+        features::projects::upsert(
+            &pool,
+            database::queries::projects::UpsertProject {
+                slug: "mobile".parse().unwrap(),
+                github_owner: "lorenzolfm".parse().unwrap(),
+                github_repo: "mobile".parse().unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(777).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(888).unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                visibility: database::types::ProjectVisibility::Private,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected project to upsert");
+    };
+
+    let pairing = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &database::types::ci::Labels::parse(vec!["macbook".to_owned()]).unwrap(),
+            Some(database::types::WorkerName::try_from("macbook").unwrap()),
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_mins(10),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } = database::within(
+        database::Budget::of(1),
+        features::ci_workers::pair_worker(
+            &pool,
+            pairing.token.as_str(),
+            database::types::WorkerName::try_from("macbook").unwrap(),
+            database::types::ci::WorkerTarget::Aarch64Darwin,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(12).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(68_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected paired worker");
+    };
+
+    let (hb, _) = database::within(
+        database::Budget::of(1),
+        features::ci_workers::heartbeat(
+            &pool,
+            worker.id,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(12).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(68_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            false,
+            None,
+            Vec::new(),
+            Some(database::queries::ci_workers::WorkerGateReport {
+                kind: database::types::WorkerGateKind::Disk,
+                reason: database::types::ci::GateReason::parse("root disk at 85%, limit 85%")
+                    .unwrap(),
+            }),
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+
+    let features::runs::TriggerRunOutcome::Created { run, .. } = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Manual,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "ios-check".parse().unwrap(),
+                    kind: database::types::JobKind::Step,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::Aarch64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected created run");
+    };
+
+    let all_workers =
+        tool_json(&call_tool(&router, &reader, "list_workers", serde_json::json!({})).await);
+    assert_eq!(all_workers["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(all_workers["workers"][0]["name"], serde_json::json!("macbook"));
+    assert_eq!(all_workers["workers"][0]["status"], serde_json::json!("gated"));
+    assert_eq!(all_workers["workers"][0]["online"], serde_json::json!(false));
+    assert_eq!(all_workers["workers"][0]["gate"]["kind"], serde_json::json!("disk"));
+    assert_eq!(
+        all_workers["workers"][0]["gate"]["reason"],
+        serde_json::json!("root disk at 85%, limit 85%")
+    );
+    assert!(all_workers["workers"][0]["gate"]["since"].is_string());
+
+    let online_only = tool_json(
+        &call_tool(&router, &reader, "list_workers", serde_json::json!({ "online_only": true }))
+            .await,
+    );
+    assert_eq!(online_only["workers"].as_array().unwrap().len(), 0);
+
+    let run_detail = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "get_run",
+            serde_json::json!({ "run_id": run.public_id.to_string() }),
+        )
+        .await,
+    );
+    assert_eq!(
+        run_detail["jobs"][0]["wait_reason"],
+        serde_json::json!("waiting for macbook: root disk at 85%, limit 85%")
+    );
+
+    closer.close();
+}

@@ -1,0 +1,640 @@
+use tokio::io::AsyncReadExt as _;
+
+pub const GATE_INTERVAL_DEFAULT: std::time::Duration = std::time::Duration::from_secs(15);
+pub const GATE_INTERVAL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
+pub const GATE_INTERVAL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
+pub const GATE_HYSTERESIS_DEFAULT: std::time::Duration = std::time::Duration::from_mins(10);
+pub const GATE_HYSTERESIS_MAX: std::time::Duration = std::time::Duration::from_hours(24);
+const GATE_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const GATE_OUTPUT_BYTES_MAX: usize = 4_096;
+const GATE_DRAIN_BYTES_MAX: usize = 1_048_576;
+const GATE_REASON_BYTES_MAX: usize = 256;
+
+const _: () = assert!(!GATE_INTERVAL_MIN.is_zero());
+const _: () = assert!(GATE_INTERVAL_MIN.as_secs() <= GATE_INTERVAL_DEFAULT.as_secs());
+const _: () = assert!(GATE_INTERVAL_DEFAULT.as_secs() <= GATE_INTERVAL_MAX.as_secs());
+const _: () = assert!(GATE_HYSTERESIS_DEFAULT.as_secs() <= GATE_HYSTERESIS_MAX.as_secs());
+const _: () = assert!(!GATE_CMD_TIMEOUT.is_zero());
+const _: () = assert!(GATE_DRAIN_BYTES_MAX >= GATE_OUTPUT_BYTES_MAX);
+const _: () = assert!(GATE_OUTPUT_BYTES_MAX >= GATE_REASON_BYTES_MAX);
+const _: () = assert!(GATE_REASON_BYTES_MAX > 0);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateConfig {
+    pub command: std::path::PathBuf,
+    pub interval: std::time::Duration,
+    pub hysteresis: std::time::Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateMode {
+    Lease,
+    Running,
+}
+
+impl GateMode {
+    #[must_use]
+    pub const fn as_env_value(self) -> &'static str {
+        match self {
+            Self::Lease => "lease",
+            Self::Running => "running",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateVeto {
+    pub kind: crate::proto::WorkerGateKind,
+    pub reason: String,
+}
+
+impl GateVeto {
+    #[must_use]
+    pub fn to_proto(&self) -> crate::proto::WorkerGateState {
+        crate::proto::WorkerGateState {
+            kind: i32::from(self.kind),
+            reason: self.reason.clone(),
+            since: None,
+        }
+    }
+}
+
+struct GateCancelSlot {
+    token: tokio_util::sync::CancellationToken,
+    veto: std::sync::OnceLock<GateVeto>,
+}
+
+#[derive(Clone)]
+pub struct GateCancelToken {
+    slot: std::sync::Arc<GateCancelSlot>,
+}
+
+impl GateCancelToken {
+    fn new() -> Self {
+        Self {
+            slot: std::sync::Arc::new(GateCancelSlot {
+                token: tokio_util::sync::CancellationToken::new(),
+                veto: std::sync::OnceLock::new(),
+            }),
+        }
+    }
+
+    fn cancel_with(&self, veto: GateVeto) {
+        if self.slot.veto.get().is_none() {
+            let set = self.slot.veto.set(veto);
+            assert!(set.is_ok(), "cancel_with is serialized under GateController mutex");
+        }
+        self.slot.token.cancel();
+        assert!(self.slot.token.is_cancelled());
+        assert!(self.slot.veto.get().is_some());
+    }
+
+    #[must_use]
+    pub fn token(&self) -> tokio_util::sync::CancellationToken {
+        self.slot.token.clone()
+    }
+
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.slot.token.is_cancelled()
+    }
+
+    #[must_use]
+    pub fn veto(&self) -> Option<GateVeto> {
+        self.slot.veto.get().cloned()
+    }
+}
+
+#[derive(Debug)]
+enum GateState {
+    Available,
+    LeaseBlocked { veto: GateVeto, clear_since: Option<tokio::time::Instant> },
+    Stopped { veto: GateVeto, clear_since: Option<tokio::time::Instant> },
+}
+
+struct GateInner {
+    state: GateState,
+    active_cancel: GateCancelToken,
+}
+
+impl GateInner {
+    fn assert_invariants(&self) {
+        let stopped = matches!(self.state, GateState::Stopped { .. });
+        assert_eq!(stopped, self.active_cancel.is_cancelled());
+        if stopped {
+            assert!(self.active_cancel.veto().is_some());
+        }
+    }
+}
+
+pub struct GateController {
+    config: Option<GateConfig>,
+    inner: std::sync::Mutex<GateInner>,
+    available_notify: tokio::sync::Notify,
+}
+
+impl GateController {
+    #[must_use]
+    pub fn new(config: Option<GateConfig>) -> Self {
+        let inner =
+            GateInner { state: GateState::Available, active_cancel: GateCancelToken::new() };
+        inner.assert_invariants();
+        Self {
+            config,
+            inner: std::sync::Mutex::new(inner),
+            available_notify: tokio::sync::Notify::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_configured(&self) -> bool {
+        self.config.is_some()
+    }
+
+    #[must_use]
+    pub fn current_veto(&self) -> Option<GateVeto> {
+        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        match &guard.state {
+            GateState::Available => None,
+            GateState::LeaseBlocked { veto, .. } | GateState::Stopped { veto, .. } => {
+                Some(veto.clone())
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn is_vetoed(&self) -> bool {
+        self.current_veto().is_some()
+    }
+
+    #[must_use]
+    pub fn job_cancel_token(&self) -> GateCancelToken {
+        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        guard.active_cancel.clone()
+    }
+
+    pub async fn wait_until_available_or_shutdown(
+        &self,
+        shutdown: &tokio_util::sync::CancellationToken,
+        fallback: std::time::Duration,
+    ) {
+        let notified = self.available_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if !self.is_vetoed() || shutdown.is_cancelled() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => {},
+            () = notified => {},
+            () = tokio::time::sleep(fallback) => {},
+        }
+    }
+
+    pub async fn check_initial(&self) {
+        let Some(config) = &self.config else {
+            return;
+        };
+        if let Err((kind, reason)) = run_gate_command(&config.command, GateMode::Lease).await {
+            self.record_lease_veto(kind, reason);
+        }
+    }
+
+    pub async fn check_before_lease(&self, heartbeat_wake: &tokio::sync::Notify) -> bool {
+        let Some(config) = &self.config else {
+            return true;
+        };
+        if self.is_vetoed() {
+            return false;
+        }
+        match run_gate_command(&config.command, GateMode::Lease).await {
+            Ok(()) => !self.is_vetoed(),
+            Err((kind, reason)) => {
+                if self.record_lease_veto(kind, reason) {
+                    heartbeat_wake.notify_one();
+                }
+                false
+            },
+        }
+    }
+
+    pub async fn poll_once(&self, has_active_jobs: bool) -> bool {
+        let Some(config) = &self.config else {
+            return false;
+        };
+        if has_active_jobs {
+            if let Err((kind, reason)) = run_gate_command(&config.command, GateMode::Running).await
+            {
+                self.record_stop_veto(kind, reason)
+            } else if !self.is_vetoed() {
+                false
+            } else {
+                match run_gate_command(&config.command, GateMode::Lease).await {
+                    Ok(()) => self.record_pass(config.hysteresis),
+                    Err((kind, reason)) => self.record_lease_veto(kind, reason),
+                }
+            }
+        } else {
+            match run_gate_command(&config.command, GateMode::Lease).await {
+                Ok(()) => self.record_pass(config.hysteresis),
+                Err((kind, reason)) => self.record_lease_veto(kind, reason),
+            }
+        }
+    }
+
+    fn record_lease_veto(&self, kind: crate::proto::WorkerGateKind, reason: String) -> bool {
+        let veto = GateVeto { kind, reason };
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        let changed = match &mut guard.state {
+            GateState::Available => {
+                tracing::warn!(
+                    kind = ?veto.kind,
+                    reason = %veto.reason,
+                    "availability gate vetoed; pausing job leases"
+                );
+                guard.state = GateState::LeaseBlocked { veto, clear_since: None };
+                true
+            },
+            GateState::LeaseBlocked { veto: current, clear_since }
+            | GateState::Stopped { veto: current, clear_since } => {
+                *clear_since = None;
+                let changed = *current != veto;
+                if changed {
+                    tracing::warn!(
+                        kind = ?veto.kind,
+                        reason = %veto.reason,
+                        "availability gate veto reason updated"
+                    );
+                    *current = veto;
+                }
+                changed
+            },
+        };
+        guard.assert_invariants();
+        changed
+    }
+
+    fn record_stop_veto(&self, kind: crate::proto::WorkerGateKind, reason: String) -> bool {
+        let veto = GateVeto { kind, reason };
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        let changed = match &mut guard.state {
+            GateState::Available => {
+                tracing::warn!(
+                    kind = ?veto.kind,
+                    reason = %veto.reason,
+                    "availability gate vetoed while running; stopping active jobs"
+                );
+                guard.state = GateState::Stopped { veto: veto.clone(), clear_since: None };
+                guard.active_cancel.cancel_with(veto);
+                true
+            },
+            GateState::LeaseBlocked { veto: current, .. } => {
+                let changed = *current != veto;
+                tracing::warn!(
+                    kind = ?veto.kind,
+                    reason = %veto.reason,
+                    "availability gate escalated to running stop; stopping active jobs"
+                );
+                guard.state = GateState::Stopped { veto: veto.clone(), clear_since: None };
+                guard.active_cancel.cancel_with(veto);
+                changed
+            },
+            GateState::Stopped { veto: current, clear_since } => {
+                *clear_since = None;
+                let changed = *current != veto;
+                if changed {
+                    tracing::warn!(
+                        kind = ?veto.kind,
+                        reason = %veto.reason,
+                        "availability gate veto reason updated"
+                    );
+                    *current = veto;
+                }
+                changed
+            },
+        };
+        guard.assert_invariants();
+        changed
+    }
+
+    fn record_pass(&self, hysteresis: std::time::Duration) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        let now = tokio::time::Instant::now();
+        match &mut guard.state {
+            GateState::Available => false,
+            GateState::LeaseBlocked { clear_since, .. }
+            | GateState::Stopped { clear_since, .. } => {
+                let started = *clear_since.get_or_insert(now);
+                if now.saturating_duration_since(started) < hysteresis {
+                    return false;
+                }
+                guard.state = GateState::Available;
+                guard.active_cancel = GateCancelToken::new();
+                guard.assert_invariants();
+                drop(guard);
+                tracing::info!("availability gate cleared; resuming job leases");
+                self.available_notify.notify_waiters();
+                true
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn interval(&self) -> Option<std::time::Duration> {
+        self.config.as_ref().map(|config| config.interval)
+    }
+}
+
+fn parse_gate_kind_tag(tag: &str) -> Option<crate::proto::WorkerGateKind> {
+    match tag {
+        "disk" => Some(crate::proto::WorkerGateKind::Disk),
+        "inhibit" => Some(crate::proto::WorkerGateKind::Inhibit),
+        "power" => Some(crate::proto::WorkerGateKind::Power),
+        "idle" => Some(crate::proto::WorkerGateKind::Idle),
+        "time_window" => Some(crate::proto::WorkerGateKind::TimeWindow),
+        "process" => Some(crate::proto::WorkerGateKind::Process),
+        "gpu" => Some(crate::proto::WorkerGateKind::Gpu),
+        "memory" => Some(crate::proto::WorkerGateKind::Memory),
+        "conflict_unit" => Some(crate::proto::WorkerGateKind::ConflictUnit),
+        "custom" => Some(crate::proto::WorkerGateKind::Custom),
+        _ => None,
+    }
+}
+
+fn infer_gate_kind(reason: &str) -> crate::proto::WorkerGateKind {
+    let lower = reason.to_ascii_lowercase();
+    if lower.contains("disk") || lower.contains("storage") {
+        crate::proto::WorkerGateKind::Disk
+    } else if lower.contains("inhibit") {
+        crate::proto::WorkerGateKind::Inhibit
+    } else if lower.contains("battery") || lower.contains("ac power") {
+        crate::proto::WorkerGateKind::Power
+    } else if lower.contains("idle") {
+        crate::proto::WorkerGateKind::Idle
+    } else if lower.contains("time window") {
+        crate::proto::WorkerGateKind::TimeWindow
+    } else if lower.contains("gpu") || lower.contains("nvidia") {
+        crate::proto::WorkerGateKind::Gpu
+    } else if lower.contains("memory") {
+        crate::proto::WorkerGateKind::Memory
+    } else {
+        crate::proto::WorkerGateKind::Custom
+    }
+}
+
+fn sanitize_reason(raw: &str) -> String {
+    let cleaned: String = raw.chars().map(|ch| if ch.is_control() { ' ' } else { ch }).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= GATE_REASON_BYTES_MAX {
+        return trimmed.to_owned();
+    }
+    let mut end = GATE_REASON_BYTES_MAX;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    trimmed[..end].trim_end().to_owned()
+}
+
+fn first_non_empty_line(bytes: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(bytes);
+    text.lines().map(str::trim).find(|line| !line.is_empty()).map(str::to_owned)
+}
+
+#[must_use]
+pub fn parse_gate_output(
+    exit_code: Option<i32>,
+    stderr: &[u8],
+    stdout: &[u8],
+) -> (crate::proto::WorkerGateKind, String) {
+    let line = first_non_empty_line(stderr).or_else(|| first_non_empty_line(stdout));
+    if let Some(line) = line {
+        if let Some((tag, rest)) = line.split_once('\t')
+            && let Some(kind) = parse_gate_kind_tag(tag.trim())
+        {
+            let reason = sanitize_reason(rest);
+            if !reason.is_empty() {
+                return (kind, reason);
+            }
+        }
+        let reason = sanitize_reason(&line);
+        if !reason.is_empty() {
+            let kind = infer_gate_kind(&reason);
+            return (kind, reason);
+        }
+    }
+    let fallback = match exit_code {
+        Some(code) => format!("availability gate vetoed (exit {code})"),
+        None => "availability gate vetoed".to_owned(),
+    };
+    (crate::proto::WorkerGateKind::Custom, fallback)
+}
+
+async fn read_bounded(mut reader: impl tokio::io::AsyncRead + Unpin) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut drained = 0_usize;
+    let mut buf = [0_u8; 512];
+    while drained < GATE_DRAIN_BYTES_MAX {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                drained = drained.saturating_add(n);
+                if out.len() < GATE_OUTPUT_BYTES_MAX {
+                    let take = n.min(GATE_OUTPUT_BYTES_MAX - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            },
+        }
+    }
+    assert!(out.len() <= GATE_OUTPUT_BYTES_MAX);
+    out
+}
+
+fn abort_reader(reader: Option<tokio::task::JoinHandle<Vec<u8>>>) {
+    if let Some(handle) = reader {
+        handle.abort();
+    }
+}
+
+pub async fn run_gate_command(
+    command: &std::path::Path,
+    mode: GateMode,
+) -> Result<(), (crate::proto::WorkerGateKind, String)> {
+    let mut child = match tokio::process::Command::new(command)
+        .env("GARIMPO_GATE_MODE", mode.as_env_value())
+        .env("GARIMPO_GATE_STRUCTURED", "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => {
+            return Err((
+                crate::proto::WorkerGateKind::Custom,
+                sanitize_reason(&format!("availability gate failed to run: {error}")),
+            ));
+        },
+    };
+    let stdout_reader = child.stdout.take().map(|stdout| tokio::spawn(read_bounded(stdout)));
+    let stderr_reader = child.stderr.take().map(|stderr| tokio::spawn(read_bounded(stderr)));
+    let waited = tokio::time::timeout(GATE_CMD_TIMEOUT, child.wait()).await;
+    let status = match waited {
+        Ok(Ok(status)) => status,
+        Ok(Err(error)) => {
+            abort_reader(stdout_reader);
+            abort_reader(stderr_reader);
+            return Err((
+                crate::proto::WorkerGateKind::Custom,
+                sanitize_reason(&format!("availability gate wait failed: {error}")),
+            ));
+        },
+        Err(_) => {
+            if let Err(error) = child.kill().await {
+                tracing::debug!(%error, "failed to kill timed-out availability gate command");
+            }
+            abort_reader(stdout_reader);
+            abort_reader(stderr_reader);
+            return Err((
+                crate::proto::WorkerGateKind::Custom,
+                "availability gate timed out".to_owned(),
+            ));
+        },
+    };
+    if status.success() {
+        abort_reader(stdout_reader);
+        abort_reader(stderr_reader);
+        return Ok(());
+    }
+    let stderr = match stderr_reader {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let stdout = match stdout_reader {
+        Some(handle) => handle.await.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    Err(parse_gate_output(status.code(), &stderr, &stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parses_structured_and_unstructured_gate_output() {
+        let (kind, reason) =
+            crate::gate::parse_gate_output(Some(1), b"disk\troot disk at 85%, limit 85%\n", b"");
+        assert_eq!(kind, crate::proto::WorkerGateKind::Disk);
+        assert_eq!(reason, "root disk at 85%, limit 85%");
+
+        let (kind, reason) = crate::gate::parse_gate_output(
+            Some(1),
+            b"inhibit\tinhibit file present: /tmp/garimpo-worker.inhibit\n",
+            b"",
+        );
+        assert_eq!(kind, crate::proto::WorkerGateKind::Inhibit);
+        assert_eq!(reason, "inhibit file present: /tmp/garimpo-worker.inhibit");
+
+        let (kind, reason) = crate::gate::parse_gate_output(Some(1), b"root disk at 90%\n", b"");
+        assert_eq!(kind, crate::proto::WorkerGateKind::Disk);
+        assert_eq!(reason, "root disk at 90%");
+
+        let (kind, reason) = crate::gate::parse_gate_output(Some(2), b"", b"");
+        assert_eq!(kind, crate::proto::WorkerGateKind::Custom);
+        assert_eq!(reason, "availability gate vetoed (exit 2)");
+    }
+
+    #[tokio::test]
+    async fn gate_controller_distinguishes_lease_and_running_modes_and_enforces_hysteresis() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("garimpo-gate-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("gate.sh");
+        let state_file = dir.join("mode");
+        std::fs::write(&state_file, "lease_fail").unwrap();
+        std::fs::write(
+            &script,
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "set -eu\n",
+                    "state=$(cat '{}')\n",
+                    "if [ \"$state\" = lease_fail ] && [ \"$GARIMPO_GATE_MODE\" = lease ]; then\n",
+                    "  printf 'disk\\troot disk at 84%%, lease limit 80%%\\n' >&2\n",
+                    "  exit 1\n",
+                    "fi\n",
+                    "if [ \"$state\" = running_fail ] && ",
+                    "[ \"$GARIMPO_GATE_MODE\" = running ]; then\n",
+                    "  printf 'disk\\troot disk at 85%%, limit 85%%\\n' >&2\n",
+                    "  exit 1\n",
+                    "fi\n",
+                    "exit 0\n",
+                ),
+                state_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let controller = crate::gate::GateController::new(Some(crate::gate::GateConfig {
+            command: script.clone(),
+            interval: std::time::Duration::from_millis(20),
+            hysteresis: std::time::Duration::from_millis(80),
+        }));
+        let wake = tokio::sync::Notify::new();
+        assert!(!controller.check_before_lease(&wake).await);
+        let veto = controller.current_veto().unwrap();
+        assert_eq!(veto.kind, crate::proto::WorkerGateKind::Disk);
+        assert_eq!(veto.reason, "root disk at 84%, lease limit 80%");
+
+        std::fs::write(&state_file, "pass").unwrap();
+        assert!(!controller.poll_once(false).await);
+        assert!(controller.is_vetoed());
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert!(controller.poll_once(false).await);
+        assert!(!controller.is_vetoed());
+
+        let token = controller.job_cancel_token();
+        assert!(!token.is_cancelled());
+        std::fs::write(&state_file, "lease_fail").unwrap();
+        assert!(!controller.check_before_lease(&wake).await);
+        assert!(controller.is_vetoed());
+        assert!(
+            !token.is_cancelled(),
+            "lease-mode veto must not cancel already-running jobs below stop limit"
+        );
+        assert!(
+            !controller.poll_once(true).await,
+            "running mode passes while lease mode remains blocked"
+        );
+        assert!(!token.is_cancelled());
+
+        std::fs::write(&state_file, "running_fail").unwrap();
+        assert!(controller.poll_once(true).await);
+        assert!(token.is_cancelled());
+        let captured = token.veto().expect("cancelled job token must preserve triggering veto");
+        assert_eq!(captured.kind, crate::proto::WorkerGateKind::Disk);
+        assert_eq!(captured.reason, "root disk at 85%, limit 85%");
+        assert_eq!(controller.current_veto().unwrap().reason, "root disk at 85%, limit 85%");
+
+        std::fs::write(&state_file, "pass").unwrap();
+        assert!(!controller.poll_once(false).await);
+        tokio::time::sleep(std::time::Duration::from_millis(90)).await;
+        assert!(controller.poll_once(false).await);
+        assert!(!controller.is_vetoed());
+        assert_eq!(
+            token.veto(),
+            Some(captured),
+            "captured veto must remain available after gate clears"
+        );
+        assert!(!controller.job_cancel_token().is_cancelled());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

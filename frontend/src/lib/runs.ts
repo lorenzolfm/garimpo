@@ -151,6 +151,7 @@ export type JobView = {
   attempt: number;
   maxAttempts: number;
   workerId: string | null;
+  waitReason?: string | null;
   exitCode: number | null;
   summary: string | null;
   replacedByRunId?: string;
@@ -171,6 +172,16 @@ export function deployWaitText(jobs: readonly JobView[]): string | null {
   return names.length === 1
     ? `Step ${names[0]} waits for a deploy worker.`
     : `Steps ${names.join(", ")} wait for a deploy worker.`;
+}
+
+export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
+  return jobs.filter(
+    (job) =>
+      job.state === "queued" &&
+      job.waitReason !== undefined &&
+      job.waitReason !== null &&
+      job.waitReason.trim().length > 0,
+  );
 }
 
 export type LogStreamName = "stdout" | "stderr" | "system";

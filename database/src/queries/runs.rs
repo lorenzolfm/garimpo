@@ -134,6 +134,29 @@ impl JobRow {
             self.replaced_by_run_id,
         ))
     }
+
+    pub fn to_wait_target(
+        &self,
+    ) -> Result<Option<crate::queries::ci_runs::JobWaitTarget>, crate::Error> {
+        if self.state != crate::types::JobState::Queued {
+            return Ok(None);
+        }
+        let raw_labels: Vec<String> = self.required_labels.iter().flatten().cloned().collect();
+        let required_labels = crate::types::ci::Labels::parse(raw_labels).map_err(|error| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("job {} has invalid required_labels: {error}", *self.id).into(),
+            ))
+        })?;
+        let is_deploy = crate::queries::ci_runs::is_ci_toml_deploy_step(self.kind, &self.spec_json);
+        Ok(Some(crate::queries::ci_runs::JobWaitTarget {
+            id: self.id,
+            kind: self.kind,
+            state: self.state,
+            required_arch: self.required_arch,
+            required_labels,
+            is_deploy,
+        }))
+    }
 }
 
 #[derive(

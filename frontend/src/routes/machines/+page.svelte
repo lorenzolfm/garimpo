@@ -794,12 +794,10 @@
                 </div>
 
                 <p class="text-xs text-fg-secondary">
-                  Note: <code class="font-mono text-fg-primary">preset = "workstation"</code>
-                  enables <code class="font-mono text-fg-primary">availabilityGate.enable</code>
-                  (<code class="font-mono text-fg-primary">--gate-cmd</code>). Keep
-                  <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
-                  until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
-                  <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                  <code class="font-mono text-fg-primary">preset = "workstation"</code> enables
+                  <code class="font-mono text-fg-primary">availabilityGate.enable</code>
+                  (passing <code class="font-mono text-fg-primary">--gate-cmd</code>) with 80% lease
+                  / 85% stop disk limits and automatic Nix store GC.
                 </p>
               </div>
 
@@ -855,16 +853,11 @@
                     <code class={inlineCodeClass}>alwaysOn = true</code>
                     (<code class={inlineCodeClass}>caffeinate -s -i</code>). For
                     <code class={inlineCodeClass}>preset = "workstation"</code>, omit
-                    <code class={inlineCodeClass}>user</code> on nix-darwin and set
-                    <code class={inlineCodeClass}>availabilityGate.enable = false;</code> until
-                    <code class={inlineCodeClass}>--gate-cmd</code> is supported.
+                    <code class={inlineCodeClass}>user</code> on nix-darwin.
                   {:else}
-                    <code class="font-mono text-fg-primary">preset = "workstation"</code> runs as a
-                    user agent (omit <code class={inlineCodeClass}>user</code> on nix-darwin) with
-                    AC power, idle, and disk gates. Keep
-                    <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
-                    until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
-                    <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                    <code class={inlineCodeClass}>preset = "workstation"</code> runs as a launchd
+                    agent with AC power, idle, and 80% / 85% disk gates plus Nix store GC (omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin).
                   {/if}
                 </p>
 
@@ -974,7 +967,7 @@
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
@@ -984,6 +977,17 @@
               ]}
             >
               {fleet.online}
+            </dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Gated</dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.gated > 0 ? "text-status-warning-text" : "text-fg-primary",
+              ]}
+            >
+              {fleet.gated}
             </dd>
           </div>
           <div class="space-y-0.5">
@@ -1072,7 +1076,7 @@
               {#if worker.paused}
                 <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
               {/if}
-              {#if canManage(worker) && !worker.acceptingWork}
+              {#if canManage(worker) && !worker.acceptingWork && worker.status !== "gated"}
                 <StatusBadge
                   tone={worker.status === "online" ? "warning" : "neutral"}
                   label="not accepting work"
@@ -1081,6 +1085,16 @@
                 />
               {/if}
             </div>
+            {#if worker.gate}
+              <div class="mt-1 font-mono text-[11px] text-status-warning-text">
+                {worker.gate.reason}
+                {#if worker.gate.since}
+                  <span class="text-fg-muted">
+                    · since <Timestamp iso={worker.gate.since} />
+                  </span>
+                {/if}
+              </div>
+            {/if}
           </td>
           <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
             <div>

@@ -88,6 +88,7 @@ pub enum GetRunOutcome {
         project_public_id: database::types::Uuidv7,
         run: Box<database::queries::runs::RunRow>,
         jobs: Vec<database::queries::runs::JobRow>,
+        wait_reasons: database::queries::ci_runs::JobWaitReasons,
         artifacts: Vec<database::queries::runs::JobArtifactRow>,
     },
     NotFound,
@@ -503,6 +504,16 @@ pub async fn get_run(
                 return Ok((GetRunOutcome::NotFound, None));
             };
             let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
+            let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> = jobs
+                .iter()
+                .map(database::queries::runs::JobRow::to_wait_target)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect();
+            let wait_reasons =
+                database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets)
+                    .await?;
             let artifacts =
                 database::queries::runs::list_artifacts_for_run(connection, run.id, None, false)
                     .await?;
@@ -512,7 +523,13 @@ pub async fn get_run(
             let project_slug =
                 database::queries::metrics::get_project_slug(connection, run.project_id).await?;
             Ok((
-                GetRunOutcome::Found { project_public_id, run: Box::new(run), jobs, artifacts },
+                GetRunOutcome::Found {
+                    project_public_id,
+                    run: Box::new(run),
+                    jobs,
+                    wait_reasons,
+                    artifacts,
+                },
                 Some(project_slug),
             ))
         })
