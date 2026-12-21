@@ -971,9 +971,9 @@ pub fn record_job_resource_usage(
     target: JobResourceMetricTarget<'_>,
     usage: &database::queries::job_resources::JobResourceUsage,
 ) {
-    if usage.peak_memory_mib.is_none()
-        && usage.cpu_time_ms.is_none()
-        && usage.cpu_cores_millicores.is_none()
+    if usage.peak_memory_mib().is_none()
+        && usage.cpu_time_ms().is_none()
+        && usage.cpu_cores_millicores().is_none()
     {
         return;
     }
@@ -984,12 +984,12 @@ pub fn record_job_resource_usage(
         opentelemetry::KeyValue::new(ATTR_WORKER_NAME, (**target.worker_name).to_owned()),
     ];
     let metrics = instruments();
-    if let Some(peak_mib) = usage.peak_memory_mib {
+    if let Some(peak_mib) = usage.peak_memory_mib() {
         let value = f64::from(*peak_mib);
         assert!(value.is_finite() && value > 0.0);
         metrics.job_peak_memory.record(value, &attributes);
     }
-    if let Some(cpu_ms) = usage.cpu_time_ms {
+    if let Some(cpu_ms) = usage.cpu_time_ms() {
         #[expect(
             clippy::as_conversions,
             clippy::cast_precision_loss,
@@ -999,7 +999,7 @@ pub fn record_job_resource_usage(
         assert!(seconds.is_finite() && seconds > 0.0);
         metrics.job_cpu_time.record(seconds, &attributes);
     }
-    if let Some(cores_mc) = usage.cpu_cores_millicores {
+    if let Some(cores_mc) = usage.cpu_cores_millicores() {
         let cores = f64::from(*cores_mc) / 1000.0;
         assert!(cores.is_finite() && cores > 0.0);
         metrics.job_cpu_cores.record(cores, &attributes);
@@ -1192,7 +1192,7 @@ impl DomainGauges {
                     if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
                         headroom, ..
                     } = entry.live
-                        && let Some(cores_mc) = headroom.cores_free_millicores
+                        && let Some(cores_mc) = headroom.cores_free_millicores()
                     {
                         observer.observe(
                             f64::from(*cores_mc) / 1000.0,
@@ -1218,7 +1218,7 @@ impl DomainGauges {
                     if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
                         headroom, ..
                     } = entry.live
-                        && let Some(mem_mib) = headroom.memory_available_mib
+                        && let Some(mem_mib) = headroom.memory_available_mib()
                         && let Ok(value) = u64::try_from(*mem_mib)
                     {
                         observer.observe(
@@ -1248,7 +1248,7 @@ impl DomainGauges {
                         ..
                     } = entry.live
                     {
-                        if let Some(root) = headroom.root_disk_free_mib
+                        if let Some(root) = headroom.root_disk_free_mib()
                             && let Ok(value) = u64::try_from(*root)
                         {
                             observer.observe(
@@ -1262,7 +1262,7 @@ impl DomainGauges {
                                 ],
                             );
                         }
-                        if let Some(nix_store) = headroom.nix_store_disk_free_mib
+                        if let Some(nix_store) = headroom.nix_store_disk_free_mib()
                             && let Ok(value) = u64::try_from(*nix_store)
                         {
                             observer.observe(
@@ -1293,7 +1293,7 @@ impl DomainGauges {
                     if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
                         headroom, ..
                     } = entry.live
-                        && let Some(owner_active) = headroom.owner_active
+                        && let Some(owner_active) = headroom.owner_active()
                     {
                         observer.observe(
                             u64::from(owner_active),

@@ -8,7 +8,9 @@ const FIRST_SAMPLE_DELAY: std::time::Duration = std::time::Duration::from_millis
 const LINUX_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 const MACOS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 const TRACKED_PIDS_MAX: usize = 4_096;
+const TRACKED_TASKS_PER_PID_MAX: usize = 4_096;
 const TRACKED_CGROUPS_MAX: usize = 256;
+const PROC_SCAN_ENTRIES_MAX: usize = 65_536;
 const MACOS_PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const _: () = assert!(PEAK_MEMORY_MIB_MAX > 0);
@@ -16,7 +18,9 @@ const _: () = assert!(CPU_TIME_MS_MAX > 0);
 const _: () = assert!(CPU_CORES_MILLICORES_MAX > 0);
 const _: () = assert!(WALL_TIME_MS_MAX > 0);
 const _: () = assert!(TRACKED_PIDS_MAX > 0);
+const _: () = assert!(TRACKED_TASKS_PER_PID_MAX > 0);
 const _: () = assert!(TRACKED_CGROUPS_MAX > 0);
+const _: () = assert!(PROC_SCAN_ENTRIES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MeasuredResources {
@@ -146,6 +150,7 @@ async fn run_sampler(
 struct LinuxAccumulator {
     handler_pid: Option<u32>,
     tracked_cgroups: std::collections::BTreeMap<std::path::PathBuf, CgroupAcc>,
+    peak_concurrent_cgroup_memory_bytes: u64,
     seen_pids_self_ticks: std::collections::BTreeMap<(u32, u64), u64>,
     peak_tree_inclusive_ticks: u64,
     peak_tree_rss_bytes: u64,
@@ -192,7 +197,7 @@ impl LinuxAccumulator {
 
         let mut snapshot_rss_bytes = 0_u64;
         let mut snapshot_inclusive_ticks = 0_u64;
-        let mut discovered_cgroups = Vec::new();
+        let mut discovered_cgroups = std::collections::BTreeSet::new();
 
         for &pid in &pids {
             if let Some(stat) = read_linux_proc_stat(proc_root, pid) {
@@ -217,7 +222,7 @@ impl LinuxAccumulator {
             if matches!(target, MeasureTarget::NixBuild { .. })
                 && let Some(cg_path) = find_nix_build_cgroup_for_pid(proc_root, cgroup_root, pid)
             {
-                discovered_cgroups.push(cg_path);
+                discovered_cgroups.insert(cg_path);
             }
         }
 
@@ -225,13 +230,19 @@ impl LinuxAccumulator {
         self.peak_tree_inclusive_ticks =
             self.peak_tree_inclusive_ticks.max(snapshot_inclusive_ticks);
 
+        let mut concurrent_cgroup_mem = 0_u64;
         for cg_path in discovered_cgroups {
+            if let Some(current_mem) = read_cgroup_current_memory(&cg_path) {
+                concurrent_cgroup_mem = concurrent_cgroup_mem.saturating_add(current_mem);
+            }
             if self.tracked_cgroups.len() < TRACKED_CGROUPS_MAX
                 || self.tracked_cgroups.contains_key(&cg_path)
             {
                 self.tracked_cgroups.entry(cg_path).or_default();
             }
         }
+        self.peak_concurrent_cgroup_memory_bytes =
+            self.peak_concurrent_cgroup_memory_bytes.max(concurrent_cgroup_mem);
 
         for (cg_path, acc) in &mut self.tracked_cgroups {
             if let Some(mem) = read_cgroup_peak_or_current_memory(cg_path) {
@@ -247,8 +258,11 @@ impl LinuxAccumulator {
         if !self.saw_target_process && self.tracked_cgroups.is_empty() {
             return SampleTotals::default();
         }
+        let max_single_cgroup_mem =
+            self.tracked_cgroups.values().map(|c| c.peak_memory_bytes).max().unwrap_or(0);
         let cgroup_peak_mem =
-            self.tracked_cgroups.values().map(|c| c.peak_memory_bytes).max().filter(|&v| v > 0);
+            Some(max_single_cgroup_mem.max(self.peak_concurrent_cgroup_memory_bytes))
+                .filter(|&v| v > 0);
         let cgroup_cpu_usec: Option<u64> = (!self.tracked_cgroups.is_empty())
             .then(|| {
                 self.tracked_cgroups
@@ -279,6 +293,32 @@ impl LinuxAccumulator {
     }
 }
 
+async fn sample_linux_blocking(
+    mut acc: LinuxAccumulator,
+    root_pid: u32,
+    target: MeasureTarget,
+    page_size: u64,
+) -> LinuxAccumulator {
+    match tokio::task::spawn_blocking(move || {
+        acc.sample_once(
+            root_pid,
+            &target,
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            page_size,
+        );
+        acc
+    })
+    .await
+    {
+        Ok(updated) => updated,
+        Err(error) => {
+            tracing::warn!(%error, "linux resource sample blocking task failed");
+            LinuxAccumulator::default()
+        },
+    }
+}
+
 async fn run_linux_sampler(
     root_pid: u32,
     target: MeasureTarget,
@@ -286,8 +326,6 @@ async fn run_linux_sampler(
 ) -> SampleTotals {
     let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
     let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
-    let proc_root = std::path::Path::new("/proc");
-    let cgroup_root = std::path::Path::new("/sys/fs/cgroup");
     let mut acc = LinuxAccumulator::default();
 
     let mut delay = FIRST_SAMPLE_DELAY;
@@ -295,11 +333,11 @@ async fn run_linux_sampler(
         tokio::select! {
             biased;
             () = stop.cancelled() => {
-                acc.sample_once(root_pid, &target, proc_root, cgroup_root, page_size);
+                acc = sample_linux_blocking(acc, root_pid, target.clone(), page_size).await;
                 break;
             },
             () = tokio::time::sleep(delay) => {
-                acc.sample_once(root_pid, &target, proc_root, cgroup_root, page_size);
+                acc = sample_linux_blocking(acc, root_pid, target.clone(), page_size).await;
                 delay = LINUX_SAMPLE_INTERVAL;
             },
         }
@@ -390,7 +428,7 @@ fn collect_linux_descendants(proc_root: &std::path::Path, roots: &[u32]) -> Vec<
         let Ok(entries) = std::fs::read_dir(&task_dir) else {
             continue;
         };
-        for entry in entries.flatten() {
+        for entry in entries.flatten().take(TRACKED_TASKS_PER_PID_MAX) {
             let children_path = entry.path().join("children");
             let Ok(text) = std::fs::read_to_string(children_path) else {
                 continue;
@@ -425,7 +463,7 @@ fn find_nix_daemon_handler_pid(
     if let Some(cg_dir) = nix_daemon_cgroup
         && let Ok(procs) = std::fs::read_to_string(cg_dir.join("cgroup.procs"))
     {
-        for line in procs.lines() {
+        for line in procs.lines().take(TRACKED_PIDS_MAX) {
             if let Ok(pid) = line.trim().parse::<u32>()
                 && let Ok(raw) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline"))
                 && cmdline_matches_nix_daemon_client(&raw, client_pid)
@@ -435,7 +473,7 @@ fn find_nix_daemon_handler_pid(
         }
     }
     let entries = std::fs::read_dir(proc_root).ok()?;
-    for entry in entries.flatten() {
+    for entry in entries.flatten().take(PROC_SCAN_ENTRIES_MAX) {
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -476,6 +514,10 @@ fn find_nix_build_cgroup_for_pid(
         }
     }
     path.is_dir().then_some(path)
+}
+
+fn read_cgroup_current_memory(cgroup_dir: &std::path::Path) -> Option<u64> {
+    std::fs::read_to_string(cgroup_dir.join("memory.current")).ok()?.trim().parse::<u64>().ok()
 }
 
 fn read_cgroup_peak_or_current_memory(cgroup_dir: &std::path::Path) -> Option<u64> {
@@ -643,7 +685,7 @@ impl MacosPsRow {
 
 fn parse_macos_ps(text: &str, with_args: bool) -> Vec<MacosPsRow> {
     let mut rows = Vec::new();
-    for line in text.lines() {
+    for line in text.lines().take(PROC_SCAN_ENTRIES_MAX) {
         let mut parts = line.split_ascii_whitespace();
         let (Some(pid_text), Some(parent_text), Some(rss_text), Some(time_text)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
@@ -660,7 +702,11 @@ fn parse_macos_ps(text: &str, with_args: bool) -> Vec<MacosPsRow> {
         };
         let nix_daemon_client_pid = if with_args {
             match (parts.next(), parts.next()) {
-                (Some("nix-daemon"), Some(client_s)) => client_s.parse::<u32>().ok(),
+                (Some(cmd), Some(client_s))
+                    if cmd == "nix-daemon" || cmd.ends_with("/nix-daemon") =>
+                {
+                    client_s.parse::<u32>().ok()
+                },
                 _ => None,
             }
         } else {
@@ -824,6 +870,76 @@ mod tests {
         assert!(!rows[0].is_nix_daemon_for_client(100));
         assert_eq!(rows[2].rss_kib, 65536);
         assert_eq!(rows[2].cpu_usec, 5_750_000);
+    }
+
+    #[test]
+    fn linux_accumulator_sums_concurrent_nix_build_cgroups_memory() {
+        let root = std::env::temp_dir()
+            .join(format!("garimpo-res-cg-concurrent-{}", uuid::Uuid::new_v4()));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        let nix_cg = cgroup_root.join("system.slice/nix-daemon.service");
+        let build_a = nix_cg.join("nix-build-uid-30001");
+        let build_b = nix_cg.join("nix-build-uid-30002");
+        std::fs::create_dir_all(&build_a).unwrap();
+        std::fs::create_dir_all(&build_b).unwrap();
+        std::fs::create_dir_all(proc_root.join("200/task/200")).unwrap();
+        std::fs::create_dir_all(proc_root.join("201/task/201")).unwrap();
+        std::fs::create_dir_all(proc_root.join("202/task/202")).unwrap();
+
+        std::fs::write(nix_cg.join("cgroup.procs"), "200\n").unwrap();
+        std::fs::write(proc_root.join("200/comm"), "nix-daemon\n").unwrap();
+        std::fs::write(proc_root.join("200/cmdline"), b"nix-daemon 100\0").unwrap();
+        std::fs::write(
+            proc_root.join("200/stat"),
+            "200 (nix-daemon) S 1 200 200 0 -1 0 0 0 0 0 1 1 0 0 20 0 1 0 1000 0 500 0\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("200/task/200/children"), "201 202\n").unwrap();
+        std::fs::write(proc_root.join("200/cgroup"), "0::/system.slice/nix-daemon.service\n")
+            .unwrap();
+
+        for (pid, cg_name) in [(201, "nix-build-uid-30001"), (202, "nix-build-uid-30002")] {
+            std::fs::write(
+                proc_root.join(format!("{pid}/stat")),
+                format!(
+                    "{pid} (cc) R 200 {pid} {pid} 0 -1 0 0 0 0 0 20 5 0 0 20 0 1 0 1010 0 100 0\n"
+                ),
+            )
+            .unwrap();
+            std::fs::write(proc_root.join(format!("{pid}/task/{pid}/children")), "").unwrap();
+            std::fs::write(
+                proc_root.join(format!("{pid}/cgroup")),
+                format!("0::/system.slice/nix-daemon.service/{cg_name}\n"),
+            )
+            .unwrap();
+        }
+        std::fs::write(build_a.join("memory.peak"), format!("{}\n", 200 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(build_a.join("memory.current"), format!("{}\n", 180 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(build_b.join("memory.peak"), format!("{}\n", 220 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(build_b.join("memory.current"), format!("{}\n", 210 * 1024 * 1024_u64))
+            .unwrap();
+
+        let mut acc = super::LinuxAccumulator::default();
+        acc.sample_once(
+            100,
+            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: Some(nix_cg) },
+            &proc_root,
+            &cgroup_root,
+            4096,
+        );
+        let totals = acc.totals(100);
+        let measured = super::MeasuredResources::from_raw(
+            totals.peak_memory_bytes,
+            totals.cpu_time_usec,
+            std::time::Duration::from_secs(1),
+        );
+        assert_eq!(measured.peak_memory_mib, Some(390));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

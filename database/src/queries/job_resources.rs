@@ -36,10 +36,10 @@ const _: () = assert!(crate::types::ci::JOB_MAX_ATTEMPTS_MAX <= 1_023);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobResourceUsage {
-    pub peak_memory_mib: Option<crate::types::PositiveInteger>,
-    pub cpu_time_ms: Option<crate::types::PositiveBigint>,
-    pub cpu_cores_millicores: Option<crate::types::PositiveInteger>,
-    pub wall_time_ms: Option<crate::types::PositiveBigint>,
+    peak_memory_mib: Option<crate::types::PositiveInteger>,
+    cpu_time_ms: Option<crate::types::PositiveBigint>,
+    cpu_cores_millicores: Option<crate::types::PositiveInteger>,
+    wall_time_ms: Option<crate::types::PositiveBigint>,
 }
 
 impl JobResourceUsage {
@@ -105,6 +105,61 @@ impl JobResourceUsage {
         Ok(Self { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms })
     }
 
+    fn from_columns(
+        job_id: crate::types::JobId,
+        peak_memory_mib: Option<crate::types::PositiveInteger>,
+        cpu_time_ms: Option<crate::types::PositiveBigint>,
+        cpu_cores_millicores: Option<crate::types::PositiveInteger>,
+        wall_time_ms: Option<crate::types::PositiveBigint>,
+    ) -> Result<Self, crate::Error> {
+        let corrupt = |field: &str| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("job {} has out-of-range {field}", *job_id).into(),
+            ))
+        };
+        if peak_memory_mib.is_some_and(|v| *v > JOB_PEAK_MEMORY_MIB_MAX) {
+            return Err(corrupt("peak_memory_mib"));
+        }
+        if cpu_time_ms.is_some_and(|v| *v > JOB_CPU_TIME_MS_MAX) {
+            return Err(corrupt("cpu_time_ms"));
+        }
+        if cpu_cores_millicores.is_some_and(|v| *v > JOB_CPU_CORES_MILLICORES_MAX) {
+            return Err(corrupt("cpu_cores_millicores"));
+        }
+        if wall_time_ms.is_some_and(|v| *v > JOB_WALL_TIME_MS_MAX) {
+            return Err(corrupt("wall_time_ms"));
+        }
+        Ok(Self { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms })
+    }
+
+    #[must_use]
+    pub const fn peak_memory_mib(self) -> Option<crate::types::PositiveInteger> {
+        self.peak_memory_mib
+    }
+
+    #[must_use]
+    pub const fn cpu_time_ms(self) -> Option<crate::types::PositiveBigint> {
+        self.cpu_time_ms
+    }
+
+    #[must_use]
+    pub const fn cpu_cores_millicores(self) -> Option<crate::types::PositiveInteger> {
+        self.cpu_cores_millicores
+    }
+
+    #[must_use]
+    pub const fn wall_time_ms(self) -> Option<crate::types::PositiveBigint> {
+        self.wall_time_ms
+    }
+
+    #[must_use]
+    pub fn with_wall_time_ms(self, wall_time_ms: Option<crate::types::PositiveBigint>) -> Self {
+        if let Some(wall) = wall_time_ms {
+            assert!(*wall <= JOB_WALL_TIME_MS_MAX, "wall_time_ms must be <= JOB_WALL_TIME_MS_MAX");
+        }
+        Self { wall_time_ms, ..self }
+    }
+
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.peak_memory_mib.is_none()
@@ -131,26 +186,77 @@ impl ExpectedSizeSource {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedDimension {
+    Default,
+    Measured { value: std::num::NonZeroU32, sample_count: std::num::NonZeroU32 },
+}
+
+impl ExpectedDimension {
+    #[must_use]
+    pub const fn value_or(self, default: u32) -> u32 {
+        match self {
+            Self::Default => default,
+            Self::Measured { value, .. } => value.get(),
+        }
+    }
+
+    #[must_use]
+    pub const fn sample_count(self) -> u32 {
+        match self {
+            Self::Default => 0,
+            Self::Measured { sample_count, .. } => sample_count.get(),
+        }
+    }
+
+    #[must_use]
+    pub const fn source(self) -> ExpectedSizeSource {
+        match self {
+            Self::Default => ExpectedSizeSource::Default,
+            Self::Measured { .. } => ExpectedSizeSource::Measured,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobExpectedSize {
-    pub memory_mib: u32,
-    pub cores_millicores: u32,
-    pub memory_sample_count: u32,
-    pub cores_sample_count: u32,
-    pub memory_source: ExpectedSizeSource,
-    pub cores_source: ExpectedSizeSource,
+    pub memory: ExpectedDimension,
+    pub cores: ExpectedDimension,
 }
 
 impl JobExpectedSize {
     #[must_use]
     pub const fn default_slot() -> Self {
-        Self {
-            memory_mib: DEFAULT_EXPECTED_MEMORY_MIB,
-            cores_millicores: DEFAULT_EXPECTED_CORES_MILLICORES,
-            memory_sample_count: 0,
-            cores_sample_count: 0,
-            memory_source: ExpectedSizeSource::Default,
-            cores_source: ExpectedSizeSource::Default,
-        }
+        Self { memory: ExpectedDimension::Default, cores: ExpectedDimension::Default }
+    }
+
+    #[must_use]
+    pub const fn memory_mib(self) -> u32 {
+        self.memory.value_or(DEFAULT_EXPECTED_MEMORY_MIB)
+    }
+
+    #[must_use]
+    pub const fn cores_millicores(self) -> u32 {
+        self.cores.value_or(DEFAULT_EXPECTED_CORES_MILLICORES)
+    }
+
+    #[must_use]
+    pub const fn memory_sample_count(self) -> u32 {
+        self.memory.sample_count()
+    }
+
+    #[must_use]
+    pub const fn cores_sample_count(self) -> u32 {
+        self.cores.sample_count()
+    }
+
+    #[must_use]
+    pub const fn memory_source(self) -> ExpectedSizeSource {
+        self.memory.source()
+    }
+
+    #[must_use]
+    pub const fn cores_source(self) -> ExpectedSizeSource {
+        self.cores.source()
     }
 }
 
@@ -166,42 +272,80 @@ pub fn p90_u32(samples: &mut [u32]) -> Option<u32> {
     Some(samples[index])
 }
 
+fn dimension_from_samples(samples: &mut [u32]) -> ExpectedDimension {
+    let Some(raw_value) = p90_u32(samples) else {
+        return ExpectedDimension::Default;
+    };
+    assert!(raw_value > 0, "expected size samples must be strictly positive");
+    let value = std::num::NonZeroU32::new(raw_value)
+        .unwrap_or_else(|| unreachable!("checked raw_value > 0"));
+    let count_u32 = u32::try_from(samples.len()).unwrap_or(u32::MAX);
+    let sample_count = std::num::NonZeroU32::new(count_u32)
+        .unwrap_or_else(|| unreachable!("p90_u32 returned Some so samples is non-empty"));
+    ExpectedDimension::Measured { value, sample_count }
+}
+
 #[must_use]
 pub fn compute_expected_size_from_samples(
     memory_samples: &mut [u32],
     cores_samples: &mut [u32],
 ) -> JobExpectedSize {
-    let (memory_mib, memory_sample_count, memory_source) = match p90_u32(memory_samples) {
-        Some(value) => (
-            value,
-            u32::try_from(memory_samples.len()).unwrap_or(u32::MAX),
-            ExpectedSizeSource::Measured,
-        ),
-        None => (DEFAULT_EXPECTED_MEMORY_MIB, 0, ExpectedSizeSource::Default),
+    let expected = JobExpectedSize {
+        memory: dimension_from_samples(memory_samples),
+        cores: dimension_from_samples(cores_samples),
     };
-    let (cores_millicores, cores_sample_count, cores_source) = match p90_u32(cores_samples) {
-        Some(value) => (
-            value,
-            u32::try_from(cores_samples.len()).unwrap_or(u32::MAX),
-            ExpectedSizeSource::Measured,
-        ),
-        None => (DEFAULT_EXPECTED_CORES_MILLICORES, 0, ExpectedSizeSource::Default),
-    };
-    assert!(memory_mib > 0);
-    assert!(cores_millicores > 0);
-    JobExpectedSize {
-        memory_mib,
-        cores_millicores,
-        memory_sample_count,
-        cores_sample_count,
-        memory_source,
-        cores_source,
-    }
+    assert!(expected.memory_mib() > 0);
+    assert!(expected.cores_millicores() > 0);
+    expected
 }
 
 pub type JobMeasuredSizes = std::collections::BTreeMap<crate::types::JobId, JobResourceUsage>;
 pub type JobExpectedSizes =
     std::collections::BTreeMap<(crate::types::JobName, crate::types::WorkerArch), JobExpectedSize>;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordableAttemptOutcome {
+    Succeeded,
+    Failed,
+    Cancelled,
+    TimedOut,
+    Crashed,
+    Incomplete,
+    Preempted,
+}
+
+impl RecordableAttemptOutcome {
+    #[must_use]
+    pub const fn try_from_job_state(state: crate::types::JobState) -> Option<Self> {
+        match state {
+            crate::types::JobState::Succeeded => Some(Self::Succeeded),
+            crate::types::JobState::Failed => Some(Self::Failed),
+            crate::types::JobState::Cancelled => Some(Self::Cancelled),
+            crate::types::JobState::TimedOut => Some(Self::TimedOut),
+            crate::types::JobState::Crashed => Some(Self::Crashed),
+            crate::types::JobState::Incomplete => Some(Self::Incomplete),
+            crate::types::JobState::Preempted => Some(Self::Preempted),
+            crate::types::JobState::Queued
+            | crate::types::JobState::Leased
+            | crate::types::JobState::Running
+            | crate::types::JobState::Stopping
+            | crate::types::JobState::WorkerLost => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn into_job_state(self) -> crate::types::JobState {
+        match self {
+            Self::Succeeded => crate::types::JobState::Succeeded,
+            Self::Failed => crate::types::JobState::Failed,
+            Self::Cancelled => crate::types::JobState::Cancelled,
+            Self::TimedOut => crate::types::JobState::TimedOut,
+            Self::Crashed => crate::types::JobState::Crashed,
+            Self::Incomplete => crate::types::JobState::Incomplete,
+            Self::Preempted => crate::types::JobState::Preempted,
+        }
+    }
+}
 
 pub struct RecordJobAttemptResourcesInput<'a> {
     pub job_id: crate::types::JobId,
@@ -211,7 +355,7 @@ pub struct RecordJobAttemptResourcesInput<'a> {
     pub required_arch: crate::types::WorkerArch,
     pub job_kind: crate::types::JobKind,
     pub worker_id: crate::types::WorkerId,
-    pub outcome: crate::types::JobState,
+    pub outcome: RecordableAttemptOutcome,
     pub is_default_branch: bool,
     pub from_cache: bool,
     pub usage: JobResourceUsage,
@@ -222,19 +366,6 @@ pub async fn record_job_attempt_resources(
     connection: &mut crate::WriteConnection<'_>,
     input: &RecordJobAttemptResourcesInput<'_>,
 ) -> Result<(), crate::Error> {
-    assert!(
-        matches!(
-            input.outcome,
-            crate::types::JobState::Succeeded
-                | crate::types::JobState::Failed
-                | crate::types::JobState::Cancelled
-                | crate::types::JobState::TimedOut
-                | crate::types::JobState::Crashed
-                | crate::types::JobState::Incomplete
-                | crate::types::JobState::Preempted
-        ),
-        "job_attempt_resources outcome must be a recordable terminal state"
-    );
     diesel::insert_into(crate::schema::job_attempt_resources::table)
         .values((
             crate::schema::job_attempt_resources::job_id.eq(input.job_id),
@@ -244,14 +375,14 @@ pub async fn record_job_attempt_resources(
             crate::schema::job_attempt_resources::required_arch.eq(input.required_arch),
             crate::schema::job_attempt_resources::job_kind.eq(input.job_kind),
             crate::schema::job_attempt_resources::worker_id.eq(input.worker_id),
-            crate::schema::job_attempt_resources::outcome.eq(input.outcome),
+            crate::schema::job_attempt_resources::outcome.eq(input.outcome.into_job_state()),
             crate::schema::job_attempt_resources::is_default_branch.eq(input.is_default_branch),
             crate::schema::job_attempt_resources::from_cache.eq(input.from_cache),
-            crate::schema::job_attempt_resources::peak_memory_mib.eq(input.usage.peak_memory_mib),
-            crate::schema::job_attempt_resources::cpu_time_ms.eq(input.usage.cpu_time_ms),
+            crate::schema::job_attempt_resources::peak_memory_mib.eq(input.usage.peak_memory_mib()),
+            crate::schema::job_attempt_resources::cpu_time_ms.eq(input.usage.cpu_time_ms()),
             crate::schema::job_attempt_resources::cpu_cores_millicores
-                .eq(input.usage.cpu_cores_millicores),
-            crate::schema::job_attempt_resources::wall_time_ms.eq(input.usage.wall_time_ms),
+                .eq(input.usage.cpu_cores_millicores()),
+            crate::schema::job_attempt_resources::wall_time_ms.eq(input.usage.wall_time_ms()),
             crate::schema::job_attempt_resources::recorded_at.eq(input.recorded_at),
         ))
         .on_conflict((
@@ -306,12 +437,13 @@ pub async fn load_measured_sizes_for_jobs(
             .await?;
         for row in rows {
             if expected_attempt.get(&row.job_id).copied() == Some(*row.attempt) {
-                let usage = JobResourceUsage {
-                    peak_memory_mib: row.peak_memory_mib,
-                    cpu_time_ms: row.cpu_time_ms,
-                    cpu_cores_millicores: row.cpu_cores_millicores,
-                    wall_time_ms: row.wall_time_ms,
-                };
+                let usage = JobResourceUsage::from_columns(
+                    row.job_id,
+                    row.peak_memory_mib,
+                    row.cpu_time_ms,
+                    row.cpu_cores_millicores,
+                    row.wall_time_ms,
+                )?;
                 if !usage.is_empty() {
                     results.insert(row.job_id, usage);
                 }
@@ -407,19 +539,19 @@ mod tests {
             &mut [4096, 2048],
             &mut [],
         );
-        assert_eq!(mem_only.memory_mib, 4096);
-        assert_eq!(mem_only.memory_sample_count, 2);
+        assert_eq!(mem_only.memory_mib(), 4096);
+        assert_eq!(mem_only.memory_sample_count(), 2);
         assert_eq!(
-            mem_only.memory_source,
+            mem_only.memory_source(),
             crate::queries::job_resources::ExpectedSizeSource::Measured
         );
         assert_eq!(
-            mem_only.cores_millicores,
+            mem_only.cores_millicores(),
             crate::queries::job_resources::DEFAULT_EXPECTED_CORES_MILLICORES
         );
-        assert_eq!(mem_only.cores_sample_count, 0);
+        assert_eq!(mem_only.cores_sample_count(), 0);
         assert_eq!(
-            mem_only.cores_source,
+            mem_only.cores_source(),
             crate::queries::job_resources::ExpectedSizeSource::Default
         );
     }
@@ -478,9 +610,9 @@ mod tests {
             Some(1_800),
         )
         .unwrap();
-        assert_eq!(ok.peak_memory_mib.map(|v| *v), Some(512));
-        assert_eq!(ok.cpu_time_ms.map(|v| *v), Some(2_500));
-        assert_eq!(ok.cpu_cores_millicores.map(|v| *v), Some(1_500));
-        assert_eq!(ok.wall_time_ms.map(|v| *v), Some(1_800));
+        assert_eq!(ok.peak_memory_mib().map(|v| *v), Some(512));
+        assert_eq!(ok.cpu_time_ms().map(|v| *v), Some(2_500));
+        assert_eq!(ok.cpu_cores_millicores().map(|v| *v), Some(1_500));
+        assert_eq!(ok.wall_time_ms().map(|v| *v), Some(1_800));
     }
 }

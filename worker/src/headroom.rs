@@ -1,5 +1,6 @@
 const MIB: u64 = 1024 * 1024;
 const CGROUP_ANCESTOR_DEPTH_MAX: usize = 32;
+const CGROUP_CPU_STATE_ENTRIES_MAX: usize = (CGROUP_ANCESTOR_DEPTH_MAX * 2) + 2;
 const CORES_MILLICORES_MAX: u32 = 256_000;
 const MEMORY_MIB_MAX: u32 = 16_777_216;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
@@ -7,6 +8,7 @@ const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
 
 const _: () = assert!(CGROUP_ANCESTOR_DEPTH_MAX > 0);
+const _: () = assert!(CGROUP_CPU_STATE_ENTRIES_MAX >= CGROUP_ANCESTOR_DEPTH_MAX * 2);
 const _: () = assert!(CORES_MILLICORES_MAX > 0);
 const _: () = assert!(MEMORY_MIB_MAX > 0);
 const _: () = assert!(OWNER_IDLE_THRESHOLD_SECS > 0);
@@ -34,7 +36,7 @@ pub struct HeadroomSampler {
     host_cores: u32,
     nix_daemon_cgroup: Option<std::path::PathBuf>,
     owner_active_cmd: Option<std::path::PathBuf>,
-    state: std::sync::Mutex<SamplerState>,
+    state: std::sync::Arc<std::sync::Mutex<SamplerState>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,7 +66,7 @@ impl HeadroomSampler {
             host_cores,
             nix_daemon_cgroup: resolved_nix_cgroup,
             owner_active_cmd,
-            state: std::sync::Mutex::new(SamplerState::default()),
+            state: std::sync::Arc::new(std::sync::Mutex::new(SamplerState::default())),
         }
     }
 
@@ -87,18 +89,31 @@ impl HeadroomSampler {
         let report = if cfg!(target_os = "macos") {
             sample_macos(self.host_cores, owner_override, gate_idle).await
         } else {
-            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            sample_linux_with_roots(
-                self.host_cores,
-                std::path::Path::new("/proc"),
-                std::path::Path::new("/sys/fs/cgroup"),
-                std::path::Path::new("/run"),
-                self.nix_daemon_cgroup.as_deref(),
-                owner_override,
-                gate_idle,
-                &mut guard,
-                std::time::Instant::now(),
-            )
+            let host_cores = self.host_cores;
+            let nix_daemon_cgroup = self.nix_daemon_cgroup.clone();
+            let state = std::sync::Arc::clone(&self.state);
+            match tokio::task::spawn_blocking(move || {
+                let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                sample_linux_with_roots(
+                    host_cores,
+                    std::path::Path::new("/proc"),
+                    std::path::Path::new("/sys/fs/cgroup"),
+                    std::path::Path::new("/run"),
+                    nix_daemon_cgroup.as_deref(),
+                    owner_override,
+                    gate_idle,
+                    &mut guard,
+                    std::time::Instant::now(),
+                )
+            })
+            .await
+            {
+                Ok(report) => report,
+                Err(error) => {
+                    tracing::warn!(%error, "linux headroom sampler task failed");
+                    return None;
+                },
+            }
         };
 
         if report.cores_free_millicores.is_none()
@@ -155,6 +170,7 @@ fn sample_linux_with_roots(
     state: &mut SamplerState,
     now: std::time::Instant,
 ) -> crate::proto::WorkerHeadroomReport {
+    assert!(host_cores > 0, "host_cores must be positive");
     let self_cgroup_dir =
         read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
 
@@ -240,7 +256,7 @@ fn read_cpu_stat_ticks(proc_root: &std::path::Path) -> Option<CpuTicksSample> {
     let mut total = 0_u64;
     let mut idle = 0_u64;
     let mut count = 0_usize;
-    for part in parts.take(10) {
+    for part in parts.take(8) {
         let value = part.parse::<u64>().ok()?;
         if count == 3 || count == 4 {
             idle = idle.saturating_add(value);
@@ -375,27 +391,74 @@ fn read_cgroup_memory_available_bytes(
     min_avail
 }
 
-fn read_cgroup_cpu_limit_millicores(
+fn parse_cgroup_cpu_max_millicores(cgroup_dir: &std::path::Path) -> Option<u32> {
+    let text = std::fs::read_to_string(cgroup_dir.join("cpu.max")).ok()?;
+    let mut parts = text.split_ascii_whitespace();
+    let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) else {
+        return None;
+    };
+    if quota_str == "max" {
+        return None;
+    }
+    let quota = quota_str.parse::<u64>().ok()?;
+    let period = period_str.parse::<u64>().ok()?;
+    if period == 0 {
+        return None;
+    }
+    let limit_mc = u128::from(quota).saturating_mul(1000) / u128::from(period);
+    Some(u32::try_from(limit_mc).unwrap_or(CORES_MILLICORES_MAX).min(CORES_MILLICORES_MAX))
+}
+
+fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("usage_usec ")?;
+        rest.trim().parse::<u64>().ok()
+    })
+}
+
+fn compute_single_cgroup_cores_free(
+    cgroup_dir: &std::path::Path,
+    limit_mc: u32,
+    state: &mut SamplerState,
+    now: std::time::Instant,
+) -> u32 {
+    let Some(usage_usec) = read_cgroup_cpu_usage_usec(cgroup_dir) else {
+        return limit_mc;
+    };
+    let key = cgroup_dir.to_path_buf();
+    let prev = if state.prev_cgroup_cpu.len() < CGROUP_CPU_STATE_ENTRIES_MAX
+        || state.prev_cgroup_cpu.contains_key(&key)
+    {
+        state.prev_cgroup_cpu.insert(key, CgroupCpuSample { at: now, usage_usec })
+    } else {
+        None
+    };
+    let Some(prev) = prev else {
+        return limit_mc;
+    };
+    let elapsed_usec = now.saturating_duration_since(prev.at).as_micros();
+    if elapsed_usec == 0 {
+        return limit_mc;
+    }
+    let delta_usage = u128::from(usage_usec.saturating_sub(prev.usage_usec));
+    let used_mc = delta_usage.saturating_mul(1000) / elapsed_usec;
+    let used_bounded = u32::try_from(used_mc).unwrap_or(limit_mc);
+    limit_mc.saturating_sub(used_bounded)
+}
+
+fn compute_cgroup_cores_free(
     cgroup_root: &std::path::Path,
     cgroup_dir: &std::path::Path,
+    state: &mut SamplerState,
+    now: std::time::Instant,
 ) -> Option<u32> {
     let mut current = cgroup_dir;
-    let mut min_limit: Option<u32> = None;
+    let mut min_free: Option<u32> = None;
     for _ in 0..CGROUP_ANCESTOR_DEPTH_MAX {
-        if let Ok(text) = std::fs::read_to_string(current.join("cpu.max")) {
-            let mut parts = text.split_ascii_whitespace();
-            if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next())
-                && quota_str != "max"
-                && let (Ok(quota), Ok(period)) =
-                    (quota_str.parse::<u64>(), period_str.parse::<u64>())
-                && period > 0
-            {
-                let limit_mc = u128::from(quota).saturating_mul(1000) / u128::from(period);
-                let bounded = u32::try_from(limit_mc)
-                    .unwrap_or(CORES_MILLICORES_MAX)
-                    .min(CORES_MILLICORES_MAX);
-                min_limit = Some(min_limit.map_or(bounded, |prev| prev.min(bounded)));
-            }
+        if let Some(limit_mc) = parse_cgroup_cpu_max_millicores(current) {
+            let free_mc = compute_single_cgroup_cores_free(current, limit_mc, state, now);
+            min_free = Some(min_free.map_or(free_mc, |prev| prev.min(free_mc)));
         }
         if current == cgroup_root {
             break;
@@ -408,46 +471,24 @@ fn read_cgroup_cpu_limit_millicores(
         }
         current = parent;
     }
-    min_limit
+    min_free
 }
 
-fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
-    let text = std::fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
-    text.lines().find_map(|line| {
-        let rest = line.strip_prefix("usage_usec ")?;
-        rest.trim().parse::<u64>().ok()
-    })
-}
-
-fn compute_cgroup_cores_free(
-    cgroup_root: &std::path::Path,
-    cgroup_dir: &std::path::Path,
-    state: &mut SamplerState,
-    now: std::time::Instant,
-) -> Option<u32> {
-    let limit_mc = read_cgroup_cpu_limit_millicores(cgroup_root, cgroup_dir)?;
-    let Some(usage_usec) = read_cgroup_cpu_usage_usec(cgroup_dir) else {
-        return Some(limit_mc);
-    };
-    let key = cgroup_dir.to_path_buf();
-    let prev = state.prev_cgroup_cpu.insert(key, CgroupCpuSample { at: now, usage_usec });
-    let Some(prev) = prev else {
-        return Some(limit_mc);
-    };
-    let elapsed_usec = now.saturating_duration_since(prev.at).as_micros();
-    if elapsed_usec == 0 {
-        return Some(limit_mc);
+fn is_single_normal_path_component(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return false;
     }
-    let delta_usage = u128::from(usage_usec.saturating_sub(prev.usage_usec));
-    let used_mc = delta_usage.saturating_mul(1000) / elapsed_usec;
-    let used_bounded = u32::try_from(used_mc).unwrap_or(limit_mc);
-    Some(limit_mc.saturating_sub(used_bounded))
+    let mut components = std::path::Path::new(value).components();
+    matches!(components.next(), Some(std::path::Component::Normal(_)))
+        && components.next().is_none()
 }
 
 fn detect_linux_owner_active(run_root: &std::path::Path) -> Option<bool> {
     let seat_path = run_root.join("systemd").join("seats").join("seat0");
-    let Ok(seat_text) = std::fs::read_to_string(&seat_path) else {
-        return Some(false);
+    let seat_text = match std::fs::read_to_string(&seat_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
     let active_session = seat_text
         .lines()
@@ -457,12 +498,14 @@ fn detect_linux_owner_active(run_root: &std::path::Path) -> Option<bool> {
     let Some(session_id) = active_session else {
         return Some(false);
     };
-    if session_id.contains('/') || session_id.contains("..") {
+    if !is_single_normal_path_component(session_id) {
         return None;
     }
     let session_path = run_root.join("systemd").join("sessions").join(session_id);
-    let Ok(session_text) = std::fs::read_to_string(session_path) else {
-        return Some(false);
+    let session_text = match std::fs::read_to_string(session_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
     };
     let mut state_active = false;
     let mut class_user = false;
@@ -783,5 +826,70 @@ Pages speculative:                         2768.
             super::parse_macos_hid_owner_active("  \"HIDIdleTime\" = 400000000000\n"),
             Some(false)
         );
+    }
+
+    #[test]
+    fn linux_cpu_stat_excludes_guest_columns_and_ancestor_cpu_stat_limits_cores() {
+        let root = unique_temp_dir("ancestor-cpu-and-guest");
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        let run_root = root.join("run");
+        let pod_cg = cgroup_root.join("kubepods/pod1");
+        let worker_cg = pod_cg.join("worker");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(&worker_cg).unwrap();
+
+        std::fs::write(proc_root.join("stat"), "cpu  1000 0 0 1000 0 0 0 0 500 0\n").unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "0::/kubepods/pod1/worker\n").unwrap();
+        std::fs::write(pod_cg.join("cpu.max"), "400000 100000\n").unwrap();
+        std::fs::write(pod_cg.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+        std::fs::write(worker_cg.join("cpu.max"), "max 100000\n").unwrap();
+        std::fs::write(worker_cg.join("cpu.stat"), "usage_usec 100000\n").unwrap();
+
+        let mut state = super::SamplerState::default();
+        let t0 = std::time::Instant::now();
+        let _ = super::sample_linux_with_roots(
+            8,
+            &proc_root,
+            &cgroup_root,
+            &run_root,
+            None,
+            super::OwnerPresenceOverride::Auto,
+            false,
+            &mut state,
+            t0,
+        );
+
+        std::fs::write(proc_root.join("stat"), "cpu  1500 0 0 1500 0 0 0 0 1000 0\n").unwrap();
+        std::fs::write(pod_cg.join("cpu.stat"), "usage_usec 4000000\n").unwrap();
+        std::fs::write(worker_cg.join("cpu.stat"), "usage_usec 200000\n").unwrap();
+        let second = super::sample_linux_with_roots(
+            8,
+            &proc_root,
+            &cgroup_root,
+            &run_root,
+            None,
+            super::OwnerPresenceOverride::Auto,
+            false,
+            &mut state,
+            t0 + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(second.cores_free_millicores, Some(1000));
+
+        let mut host_only_state = super::SamplerState::default();
+        let _ = super::compute_linux_host_cores_free(8, &proc_root, &mut host_only_state);
+        std::fs::write(proc_root.join("stat"), "cpu  2000 0 0 2000 0 0 0 0 1500 0\n").unwrap();
+        let host_free = super::compute_linux_host_cores_free(8, &proc_root, &mut host_only_state);
+        assert_eq!(host_free, Some(4000));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_owner_active_returns_none_on_non_not_found_io_error() {
+        let root = unique_temp_dir("logind-io-error");
+        std::fs::create_dir_all(root.join("systemd/seats/seat0")).unwrap();
+        assert_eq!(super::detect_linux_owner_active(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

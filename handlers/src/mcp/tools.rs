@@ -2066,22 +2066,24 @@ pub(crate) async fn execute(
                                 wait_reason: item.wait_reason,
                                 measured_size: item.measured_size.map(|usage| {
                                     McpJobResourceUsageOutput {
-                                        peak_memory_mib: usage.peak_memory_mib.map(|v| {
+                                        peak_memory_mib: usage.peak_memory_mib().map(|v| {
                                             u32::try_from(*v).unwrap_or_else(|_| {
                                                 unreachable!("PositiveInteger fits in u32")
                                             })
                                         }),
-                                        cpu_time_ms: usage.cpu_time_ms.map(|v| {
+                                        cpu_time_ms: usage.cpu_time_ms().map(|v| {
                                             u64::try_from(*v).unwrap_or_else(|_| {
                                                 unreachable!("PositiveBigint fits in u64")
                                             })
                                         }),
-                                        cpu_cores_millicores: usage.cpu_cores_millicores.map(|v| {
-                                            u32::try_from(*v).unwrap_or_else(|_| {
-                                                unreachable!("PositiveInteger fits in u32")
-                                            })
-                                        }),
-                                        wall_time_ms: usage.wall_time_ms.map(|v| {
+                                        cpu_cores_millicores: usage.cpu_cores_millicores().map(
+                                            |v| {
+                                                u32::try_from(*v).unwrap_or_else(|_| {
+                                                    unreachable!("PositiveInteger fits in u32")
+                                                })
+                                            },
+                                        ),
+                                        wall_time_ms: usage.wall_time_ms().map(|v| {
                                             u64::try_from(*v).unwrap_or_else(|_| {
                                                 unreachable!("PositiveBigint fits in u64")
                                             })
@@ -2089,18 +2091,18 @@ pub(crate) async fn execute(
                                     }
                                 }),
                                 expected_size: McpJobExpectedSizeOutput {
-                                    memory_mib: item.expected_size.memory_mib,
-                                    cores_millicores: item.expected_size.cores_millicores,
-                                    memory_sample_count: item.expected_size.memory_sample_count,
-                                    cores_sample_count: item.expected_size.cores_sample_count,
+                                    memory_mib: item.expected_size.memory_mib(),
+                                    cores_millicores: item.expected_size.cores_millicores(),
+                                    memory_sample_count: item.expected_size.memory_sample_count(),
+                                    cores_sample_count: item.expected_size.cores_sample_count(),
                                     memory_source: item
                                         .expected_size
-                                        .memory_source
+                                        .memory_source()
                                         .as_str()
                                         .to_owned(),
                                     cores_source: item
                                         .expected_size
-                                        .cores_source
+                                        .cores_source()
                                         .as_str()
                                         .to_owned(),
                                 },
@@ -2217,27 +2219,27 @@ pub(crate) async fn execute(
                             reported_at,
                             age_seconds,
                         } => Some(McpWorkerHeadroomOutput {
-                            cores_free_millicores: headroom.cores_free_millicores.map(|v| {
+                            cores_free_millicores: headroom.cores_free_millicores().map(|v| {
                                 u32::try_from(*v).unwrap_or_else(|_| {
                                     unreachable!("NonNegativeInteger fits in u32")
                                 })
                             }),
-                            memory_available_mib: headroom.memory_available_mib.map(|v| {
+                            memory_available_mib: headroom.memory_available_mib().map(|v| {
                                 u32::try_from(*v).unwrap_or_else(|_| {
                                     unreachable!("NonNegativeInteger fits in u32")
                                 })
                             }),
-                            root_disk_free_mib: headroom.root_disk_free_mib.map(|v| {
+                            root_disk_free_mib: headroom.root_disk_free_mib().map(|v| {
                                 u64::try_from(*v).unwrap_or_else(|_| {
                                     unreachable!("NonNegativeBigint fits in u64")
                                 })
                             }),
-                            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib.map(|v| {
+                            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib().map(|v| {
                                 u64::try_from(*v).unwrap_or_else(|_| {
                                     unreachable!("NonNegativeBigint fits in u64")
                                 })
                             }),
-                            owner_active: headroom.owner_active,
+                            owner_active: headroom.owner_active(),
                             reported_at: format_timestamp(reported_at),
                             age_seconds,
                             stale: false,

@@ -1357,14 +1357,14 @@ async fn evaluate_once(
     let mut eval_errors = Vec::new();
     let mut seen_flake_attrs = std::collections::BTreeSet::new();
     let mut total_records: usize = 0;
-    let mut max_peak_memory_mib: Option<u32> = None;
+    let mut target_peak_memories_mib: Vec<u32> = Vec::with_capacity(completed_targets.len());
     let mut sum_cpu_time_ms: Option<u64> = None;
 
     for (expected_index, output) in completed_targets.into_iter().enumerate() {
         assert_eq!(output.index, expected_index, "sorted targets match 0..targets.len()");
         if let Some(res) = output.resources {
             if let Some(mem) = res.peak_memory_mib {
-                max_peak_memory_mib = Some(max_peak_memory_mib.map_or(mem, |prev| prev.max(mem)));
+                target_peak_memories_mib.push(mem);
             }
             if let Some(cpu) = res.cpu_time_ms {
                 sum_cpu_time_ms =
@@ -1399,8 +1399,16 @@ async fn evaluate_once(
     }
 
     let duration = started.elapsed();
+    target_peak_memories_mib.sort_unstable_by(|a, b| b.cmp(a));
+    let concurrent_peak_memory_bytes = (!target_peak_memories_mib.is_empty()).then(|| {
+        target_peak_memories_mib
+            .iter()
+            .take(max_parallel.get())
+            .fold(0_u64, |sum, &mib| sum.saturating_add(u64::from(mib)))
+            .saturating_mul(1024 * 1024)
+    });
     let resources = Some(crate::resources::MeasuredResources::from_raw(
-        max_peak_memory_mib.map(|mib| u64::from(mib).saturating_mul(1024 * 1024)),
+        concurrent_peak_memory_bytes,
         sum_cpu_time_ms.map(|ms| ms.saturating_mul(1_000)),
         duration,
     ));

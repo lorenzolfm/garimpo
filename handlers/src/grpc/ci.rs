@@ -813,19 +813,19 @@ fn proto_worker_headroom(
         database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
             headroom, reported_at, ..
         } => Some(crate::proto::WorkerHeadroom {
-            cores_free_millicores: headroom.cores_free_millicores.map(|v| {
+            cores_free_millicores: headroom.cores_free_millicores().map(|v| {
                 u32::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
             }),
-            memory_available_mib: headroom.memory_available_mib.map(|v| {
+            memory_available_mib: headroom.memory_available_mib().map(|v| {
                 u32::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
             }),
-            root_disk_free_mib: headroom.root_disk_free_mib.map(|v| {
+            root_disk_free_mib: headroom.root_disk_free_mib().map(|v| {
                 u64::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"))
             }),
-            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib.map(|v| {
+            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib().map(|v| {
                 u64::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"))
             }),
-            owner_active: headroom.owner_active,
+            owner_active: headroom.owner_active(),
             reported_at: Some(crate::grpc::timestamp(reported_at)),
             stale: false,
         }),
@@ -836,16 +836,16 @@ pub(super) fn proto_job_resource_usage(
     usage: database::queries::job_resources::JobResourceUsage,
 ) -> crate::proto::JobResourceUsage {
     crate::proto::JobResourceUsage {
-        peak_memory_mib: usage.peak_memory_mib.map(|v| {
+        peak_memory_mib: usage.peak_memory_mib().map(|v| {
             u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
         }),
-        cpu_time_ms: usage.cpu_time_ms.map(|v| {
+        cpu_time_ms: usage.cpu_time_ms().map(|v| {
             u64::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveBigint fits in u64"))
         }),
-        cpu_cores_millicores: usage.cpu_cores_millicores.map(|v| {
+        cpu_cores_millicores: usage.cpu_cores_millicores().map(|v| {
             u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
         }),
-        wall_time_ms: usage.wall_time_ms.map(|v| {
+        wall_time_ms: usage.wall_time_ms().map(|v| {
             u64::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveBigint fits in u64"))
         }),
     }
@@ -863,12 +863,12 @@ pub(super) fn proto_job_expected_size(
         },
     };
     crate::proto::JobExpectedSize {
-        memory_mib: expected.memory_mib,
-        cores_millicores: expected.cores_millicores,
-        memory_sample_count: expected.memory_sample_count,
-        cores_sample_count: expected.cores_sample_count,
-        memory_source: map_source(expected.memory_source),
-        cores_source: map_source(expected.cores_source),
+        memory_mib: expected.memory_mib(),
+        cores_millicores: expected.cores_millicores(),
+        memory_sample_count: expected.memory_sample_count(),
+        cores_sample_count: expected.cores_sample_count(),
+        memory_source: map_source(expected.memory_source()),
+        cores_source: map_source(expected.cores_source()),
     }
 }
 

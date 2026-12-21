@@ -229,12 +229,12 @@ function formatSizeMillis(rawMs: string | null): string {
   if (ms < 1000) {
     return `${Math.round(ms)}ms`;
   }
-  const seconds = ms / 1000;
-  if (seconds < 60) {
-    return `${seconds.toFixed(1)}s`;
+  if (ms < 59_950) {
+    return `${(ms / 1000).toFixed(1)}s`;
   }
-  const minutes = Math.floor(seconds / 60);
-  const remSeconds = Math.round(seconds % 60);
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remSeconds = totalSeconds % 60;
   return `${minutes}m ${remSeconds}s`;
 }
 

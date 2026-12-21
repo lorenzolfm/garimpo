@@ -22,14 +22,39 @@ const _: () = assert!(!WORKER_DISK_GATE_ALERT_AFTER_DEFAULT.is_zero());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerHeadroom {
-    pub cores_free_millicores: Option<crate::types::NonNegativeInteger>,
-    pub memory_available_mib: Option<crate::types::NonNegativeInteger>,
-    pub root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
-    pub nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
-    pub owner_active: Option<bool>,
+    cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    owner_active: Option<bool>,
 }
 
 impl WorkerHeadroom {
+    #[must_use]
+    pub const fn cores_free_millicores(self) -> Option<crate::types::NonNegativeInteger> {
+        self.cores_free_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_available_mib(self) -> Option<crate::types::NonNegativeInteger> {
+        self.memory_available_mib
+    }
+
+    #[must_use]
+    pub const fn root_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.root_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn nix_store_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.nix_store_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn owner_active(self) -> Option<bool> {
+        self.owner_active
+    }
+
     pub fn try_from_raw(
         cores_free_millicores: Option<u32>,
         memory_available_mib: Option<u32>,
@@ -125,6 +150,13 @@ impl StoredWorkerHeadroom {
             || root_disk_free_mib.is_some()
             || nix_store_disk_free_mib.is_some()
             || owner_active.is_some();
+        if cores_free_millicores.is_some_and(|v| *v > WORKER_HEADROOM_CORES_MILLICORES_MAX)
+            || memory_available_mib.is_some_and(|v| *v > WORKER_HEADROOM_MEMORY_MIB_MAX)
+        {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has out-of-range headroom columns", *worker_id).into(),
+            )));
+        }
         match (reported_at, any_field) {
             (None, false) => Ok(None),
             (Some(reported_at), true) => Ok(Some(Self {
@@ -876,11 +908,11 @@ pub async fn heartbeat_with_gate(
         next_headroom_reported_at,
     ) = match headroom {
         Some(report) => (
-            report.cores_free_millicores,
-            report.memory_available_mib,
-            report.root_disk_free_mib,
-            report.nix_store_disk_free_mib,
-            report.owner_active,
+            report.cores_free_millicores(),
+            report.memory_available_mib(),
+            report.root_disk_free_mib(),
+            report.nix_store_disk_free_mib(),
+            report.owner_active(),
             Some(now.get()),
         ),
         None => (None, None, None, None, None, None),

@@ -8,6 +8,8 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/run-job-selection")} */
 let jobSelection;
+/** @type {typeof import("../src/lib/runs")} */
+let runsLib;
 /** @type {import("svelte").Component<any>} */
 let runDetailPage;
 
@@ -20,6 +22,9 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   jobSelection = /** @type {typeof import("../src/lib/run-job-selection")} */ (
     await vite.ssrLoadModule("/src/lib/run-job-selection.ts")
+  );
+  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
   );
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
@@ -691,5 +696,13 @@ describe("run detail master-detail SSR layout", () => {
     });
     assert.match(body, /1\.5 GiB peak · cpu 1m 10s · 2\.0c · wall 35\.0s/);
     assert.match(body, /2\.0 GiB · 2\.5c \(p90 of 12\)/);
+
+    const rounded = runsLib.formatJobMeasuredSize({
+      peakMemoryMib: 512,
+      cpuTimeMs: "119600",
+      cpuCoresMillicores: 1000,
+      wallTimeMs: "59960",
+    });
+    assert.equal(rounded, "512 MiB peak · cpu 2m 0s · 1.0c · wall 1m 0s");
   });
 });

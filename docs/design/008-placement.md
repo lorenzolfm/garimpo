@@ -140,12 +140,13 @@ clock skew) alongside the five headroom columns on `workers`, constrained by
 
 - **Staleness age (`WORKER_HEADROOM_MAX_AGE`):** **`30 seconds`** (three 10-second
   heartbeat intervals, below the 35-second `WORKER_OFFLINE_AFTER_DEFAULT` offline timeout).
-- Any report older than 30 seconds—or any worker in `offline` or `revoked` status—resolves
-  to `LiveWorkerHeadroom::Stale`: all resource values (`cores_free_millicores`,
+- Any report older than 30 seconds—or any worker in `offline` status—resolves to
+  `LiveWorkerHeadroom::Stale`: all resource values (`cores_free_millicores`,
   `memory_available_mib`, disk, `owner_active`) read as **unknown (`null`)**, never as
   free, while `reported_at`, `age_seconds`, and `stale: true` remain visible for diagnosis.
-- Workers that never sent headroom (such as older versions during a rolling upgrade)
-  resolve to `LiveWorkerHeadroom::Unknown`.
+- Workers that are `revoked` (which clears `headroom_reported_at`) or have never sent
+  headroom (such as older versions during a rolling upgrade) resolve to
+  `LiveWorkerHeadroom::Unknown`.
 
 ### 2. Per-Job Attempt Resource Measurement
 
@@ -195,9 +196,11 @@ strategy:
    memory, CPU time, and cores are recorded as **unknown (`NULL`)**, never as zero and
    never as the tiny `nix` CLI client's RSS.
 
-Direct child jobs (`step`, `nix_eval`, and local `batch` jobs) run in the worker's own
-process group and are always measured via `/proc/<pid>/task/*/children` (Linux) or `ps`
-(macOS) with the Tier 2 accuracy bounds above.
+Direct child jobs (`step` and `nix_eval`) run in the worker's own process group and are
+always measured via `/proc/<pid>/task/*/children` (Linux) or `ps` (macOS) with the Tier 2
+accuracy bounds above. Batch jobs (`fuzz` and `mutation`, executed via the batch runner)
+record `wall_time_ms` from the server fallback until batch runner instrumentation lands in
+Step 5.
 
 #### Privacy and Confinement
 
