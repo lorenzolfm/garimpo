@@ -590,6 +590,10 @@ pub mod sql_types {
     pub struct WorkerArch;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_gate_kind"))]
+    pub struct WorkerGateKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_os"))]
     pub struct WorkerOs;
 
@@ -1227,6 +1231,24 @@ diesel::table! {
         job_id -> Int8,
         attempt -> NonNegativeSmallint,
         report_json -> Jsonb,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::WorkerGateKind;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::NonNegativeBigint;
+
+    job_worker_gate_releases (job_id, worker_id, gate_kind) {
+        job_id -> Int8,
+        worker_id -> Int8,
+        gate_kind -> WorkerGateKind,
+        reason -> Text,
+        release_count -> PositiveSmallint,
+        held_at -> Nullable<Timestamptz>,
+        baseline_disk_free_mib -> Nullable<NonNegativeBigint>,
         updated_at -> Timestamptz,
     }
 }
@@ -2027,6 +2049,7 @@ diesel::table! {
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::PositiveSmallint;
     use super::sql_types::JobName;
+    use super::sql_types::WorkerGateKind;
 
     workers (id) {
         id -> Int8,
@@ -2061,6 +2084,10 @@ diesel::table! {
         batch_max_memory_mib -> Nullable<PositiveInteger>,
         last_eval_lease_promoted -> Nullable<Tautology>,
         last_cached_lease_promoted -> Nullable<Tautology>,
+        gate_kind -> Nullable<WorkerGateKind>,
+        gate_reason -> Nullable<Text>,
+        gated_since -> Nullable<Timestamptz>,
+        disk_gate_alerted_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -2095,6 +2122,8 @@ diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
+diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
+diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
 diesel::joinable!(jobs -> targets (target_id));
 diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));

@@ -1741,6 +1741,7 @@ export function workerBookingWarning(
   switch (worker.status) {
     case "online":
       break;
+    case "gated":
     case "offline":
     case "draining":
     case "revoked":

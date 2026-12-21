@@ -981,6 +981,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) summary_markdown: Option<String>,
+    pub(crate) wait_reason: Option<String>,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) stopping_at: Option<String>,
@@ -1063,11 +1064,19 @@ pub(crate) struct McpWorkerCapabilitiesOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerGateOutput {
+    pub(crate) kind: String,
+    pub(crate) reason: String,
+    pub(crate) since: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpWorkerOutput {
     pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) online: bool,
     pub(crate) status: String,
+    pub(crate) gate: Option<McpWorkerGateOutput>,
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) cpu_cores: i32,
@@ -2021,6 +2030,7 @@ pub(crate) async fn execute(
                                             .summary_markdown
                                             .map(database::types::SummaryMarkdown::into_string)
                                     }),
+                                wait_reason: item.wait_reason,
                                 created_at: format_timestamp(item.job.created_at),
                                 started_at: item.job.started_at.map(format_timestamp),
                                 stopping_at: item.job.stopping_at.map(format_timestamp),
@@ -2103,15 +2113,23 @@ pub(crate) async fn execute(
             let page = features::mcp::list_workers(pool, visibility, after_id, limit)
                 .await
                 .map_err(ToolCallError::Database)?;
-            let output = ListWorkersOutput {
-                workers: page
-                    .workers
-                    .into_iter()
-                    .map(|item| McpWorkerOutput {
+            let workers = page
+                .workers
+                .into_iter()
+                .map(|item| {
+                    let gate = item.worker.gate().map_err(ToolCallError::Database)?.map(|gate| {
+                        McpWorkerGateOutput {
+                            kind: gate.kind.as_str().to_owned(),
+                            reason: gate.reason.into_string(),
+                            since: format_timestamp(gate.since),
+                        }
+                    });
+                    Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
                         online: item.worker.status == database::types::WorkerStatus::Online,
                         status: item.worker.status.as_str().to_owned(),
+                        gate,
                         os: item.worker.os.as_str().to_owned(),
                         arch: item.worker.arch.as_str().to_owned(),
                         cpu_cores: *item.worker.cpu_cores,
@@ -2143,9 +2161,10 @@ pub(crate) async fn execute(
                         created_at: format_timestamp(item.worker.created_at),
                         last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
                     })
-                    .collect(),
-                next_after_id: page.next_after_id.map(|id| *id),
-            };
+                })
+                .collect::<Result<Vec<_>, ToolCallError>>()?;
+            let output =
+                ListWorkersOutput { workers, next_after_id: page.next_after_id.map(|id| *id) };
             Ok(serde_json::to_value(output)
                 .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
         },

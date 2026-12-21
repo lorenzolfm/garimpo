@@ -2,6 +2,7 @@ pub mod annotations;
 pub mod batch;
 pub mod changed_files;
 pub mod config;
+pub mod gate;
 pub mod init;
 pub mod junit;
 pub mod local_work;
@@ -9,6 +10,7 @@ pub mod logging;
 pub mod logs;
 pub mod mutation_diff;
 pub mod nix;
+pub mod nix_gc;
 pub mod path_glob;
 pub mod pipeline;
 pub mod secrets;
@@ -101,6 +103,13 @@ options (run):
   --batch-max-memory-mib <mib>
                               batch lane memory cap in MiB (default: 8192)
   --podman-bin <path>         path to podman binary (--batch-backend podman)
+  --gate-cmd <path>           executable availability gate hook (exit 0 = available)
+  --gate-interval-secs <n>    availability gate poll interval in seconds (default: 15)
+  --hysteresis-secs <n>       cooldown seconds after a gate veto clears (default: 600)
+  --nix-gc-trigger-disk-percent <n>
+                              disk usage percent that triggers Nix store GC (2..=99)
+  --nix-gc-target-disk-percent <n>
+                              disk usage percent targeted by Nix store GC (1..<trigger>)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

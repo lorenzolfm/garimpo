@@ -276,6 +276,56 @@ let
         default = { };
         description = "Additional environment variables passed to garimpo-worker.";
       };
+
+      nixGc = {
+        enable = lib.mkOption {
+          type = lib.types.bool;
+          default = true;
+          description = ''
+            Configure bounded Nix store garbage collection (nix.settings min-free
+            and max-free, plus worker-triggered nix-store --gc before the disk
+            limit is near). Only unreachable store paths are collected; profiles
+            and garbage-collector roots are never deleted.
+          '';
+        };
+
+        minFreeGiB = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = 16;
+          description = ''
+            Minimum free space in GiB before nix-daemon runs automatic garbage
+            collection during builds (nix.settings.min-free).
+          '';
+        };
+
+        maxFreeGiB = lib.mkOption {
+          type = lib.types.nullOr lib.types.ints.positive;
+          default = 48;
+          description = ''
+            Target free space in GiB for nix-daemon automatic garbage collection
+            (nix.settings.max-free).
+          '';
+        };
+
+        triggerDiskPercent = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 2 99);
+          default = null;
+          description = ''
+            Root/store disk usage percent at which garimpo-worker runs
+            nix-store --gc --max-freed between jobs. Defaults to 5 points below
+            availabilityGate.leaseMaxRootDiskPercent when the disk gate is enabled.
+          '';
+        };
+
+        targetDiskPercent = lib.mkOption {
+          type = lib.types.nullOr (lib.types.ints.between 1 99);
+          default = null;
+          description = ''
+            Target disk usage percent for worker-triggered nix-store --gc.
+            Defaults to 5 points below nixGc.triggerDiskPercent.
+          '';
+        };
+      };
     };
 
   cacheSettings =
@@ -283,6 +333,64 @@ let
     lib.mkIf (cfg.caches != [ ]) {
       extra-substituters = map (cache: cache.url) cfg.caches;
       extra-trusted-public-keys = map (cache: cache.publicKey) cfg.caches;
+    };
+
+  nixGcSettings =
+    cfg:
+    lib.mkIf (cfg.enableNix && cfg.nixGc.enable) (
+      lib.optionalAttrs (cfg.nixGc.minFreeGiB != null) {
+        min-free = lib.mkDefault (cfg.nixGc.minFreeGiB * 1024 * 1024 * 1024);
+      }
+      // lib.optionalAttrs (cfg.nixGc.maxFreeGiB != null) {
+        max-free = lib.mkDefault (cfg.nixGc.maxFreeGiB * 1024 * 1024 * 1024);
+      }
+    );
+
+  defaultLeaseDiskPercent =
+    maxRootDiskPercent:
+    if maxRootDiskPercent == null then
+      null
+    else if maxRootDiskPercent > 5 then
+      maxRootDiskPercent - 5
+    else if maxRootDiskPercent > 1 then
+      maxRootDiskPercent - 1
+    else
+      null;
+
+  defaultNixGcTriggerPercent =
+    gate:
+    if gate.enable && gate.leaseMaxRootDiskPercent != null then
+      if gate.leaseMaxRootDiskPercent > 5 then
+        gate.leaseMaxRootDiskPercent - 5
+      else if gate.leaseMaxRootDiskPercent > 2 then
+        gate.leaseMaxRootDiskPercent - 1
+      else
+        null
+    else
+      75;
+
+  defaultNixGcTargetPercent =
+    triggerDiskPercent:
+    if triggerDiskPercent == null then
+      null
+    else if triggerDiskPercent > 5 then
+      triggerDiskPercent - 5
+    else if triggerDiskPercent > 1 then
+      triggerDiskPercent - 1
+    else
+      null;
+
+  sharedNixGcDefaults =
+    cfg:
+    let
+      trigger = defaultNixGcTriggerPercent cfg.availabilityGate;
+      target = defaultNixGcTargetPercent cfg.nixGc.triggerDiskPercent;
+    in
+    {
+      nixGc = {
+        triggerDiskPercent = lib.mkIf (trigger != null) (lib.mkDefault trigger);
+        targetDiskPercent = lib.mkIf (target != null) (lib.mkDefault target);
+      };
     };
 
   sharedPresetConfig =
@@ -385,6 +493,29 @@ let
           /nix/store so secrets are never copied into the world-readable store.
         '';
       }
+      {
+        assertion =
+          !cfg.nixGc.enable
+          || cfg.nixGc.minFreeGiB == null
+          || cfg.nixGc.maxFreeGiB == null
+          || cfg.nixGc.minFreeGiB < cfg.nixGc.maxFreeGiB;
+        message = ''
+          services.garimpo-worker.nixGc.minFreeGiB must be strictly less than
+          nixGc.maxFreeGiB.
+        '';
+      }
+      {
+        assertion =
+          let
+            gc = cfg.nixGc;
+            ok = gc.triggerDiskPercent != null && gc.targetDiskPercent < gc.triggerDiskPercent;
+          in
+          !gc.enable || gc.targetDiskPercent == null || ok;
+        message = ''
+          services.garimpo-worker.nixGc.targetDiskPercent requires a larger
+          nixGc.triggerDiskPercent.
+        '';
+      }
     ];
 
   sharedGateOptions =
@@ -438,6 +569,17 @@ let
           example = maxRootDiskPercentExample;
         }
       );
+
+      leaseMaxRootDiskPercent = lib.mkOption {
+        type = lib.types.nullOr (lib.types.ints.between 1 99);
+        default = null;
+        description = ''
+          Maximum root filesystem usage percent allowed when leasing a new job.
+          Defaults to 5 percentage points below maxRootDiskPercent (e.g. 80% for
+          an 85% stop limit) so builds have headroom to finish without tripping
+          the running stop limit.
+        '';
+      };
 
       intervalSeconds = lib.mkOption (
         {
@@ -493,6 +635,19 @@ let
           non-root absolute path.
         '';
       }
+      {
+        assertion =
+          let
+            stop = gate.maxRootDiskPercent;
+            lease = gate.leaseMaxRootDiskPercent;
+            ok = stop != null && lease < stop;
+          in
+          !gate.enable || lease == null || ok;
+        message = ''
+          services.garimpo-worker.availabilityGate.leaseMaxRootDiskPercent must
+          be strictly less than availabilityGate.maxRootDiskPercent.
+        '';
+      }
     ];
 
   resolveCustomGateExecutable =
@@ -544,6 +699,7 @@ let
       name,
       inhibitFile ? null,
       maxRootDiskPercent ? null,
+      leaseMaxRootDiskPercent ? null,
       customGateExecutable ? null,
       extraRuntimeInputs ? [ ],
       checksBeforeDisk ? "",
@@ -557,6 +713,14 @@ let
     assert lib.assertMsg (
       maxRootDiskPercent == null || isDiskPercent maxRootDiskPercent
     ) "mkBuiltinGateScript: maxRootDiskPercent must be null or in 1..99";
+    assert lib.assertMsg (
+      leaseMaxRootDiskPercent == null
+      || (
+        isDiskPercent leaseMaxRootDiskPercent
+        && maxRootDiskPercent != null
+        && leaseMaxRootDiskPercent < maxRootDiskPercent
+      )
+    ) "mkBuiltinGateScript: leaseMaxRootDiskPercent must be null or < maxRootDiskPercent";
     assert lib.assertMsg (
       customGateExecutable == null || isNonRootHostPath customGateExecutable
     ) "mkBuiltinGateScript: customGateExecutable must be null or a non-root absolute path";
@@ -582,20 +746,40 @@ let
       ]
       ++ extraRuntimeInputs;
       text = ''
+        veto() {
+          if [ "''${GARIMPO_GATE_STRUCTURED:-}" = "1" ]; then
+            printf '%s\t%s\n' "$1" "$2" >&2
+          else
+            printf '%s\n' "$2" >&2
+          fi
+          exit 1
+        }
+
         ${lib.optionalString (inhibitFile != null) ''
           if [ -e ${lib.escapeShellArg inhibitFile} ]; then
-            exit 1
+            veto inhibit ${lib.escapeShellArg "inhibit file present: ${inhibitFile}"}
           fi
         ''}
 
         ${checksBeforeDisk}
 
         ${lib.optionalString (maxRootDiskPercent != null) ''
-          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
-          if [[ ! "$disk_pct" =~ ^[0-9]+$ ]] \
-            || [ "$disk_pct" -ge ${toString maxRootDiskPercent} ]; then
-            exit 1
+          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')" || disk_pct=""
+          if [[ ! "$disk_pct" =~ ^[0-9]+$ ]]; then
+            veto disk "root disk usage unavailable"
           fi
+          if [ "$disk_pct" -ge ${toString maxRootDiskPercent} ]; then
+            veto disk "root disk at ''${disk_pct}%, limit ${toString maxRootDiskPercent}%"
+          fi
+          ${lib.optionalString (leaseMaxRootDiskPercent != null) ''
+            if [ "''${GARIMPO_GATE_MODE:-lease}" != "running" ] \
+              && [ "$disk_pct" -ge ${toString leaseMaxRootDiskPercent} ]; then
+              disk_msg="root disk at ''${disk_pct}%, lease limit"
+              disk_msg="$disk_msg ${toString leaseMaxRootDiskPercent}%"
+              disk_msg="$disk_msg (stop limit ${toString maxRootDiskPercent}%)"
+              veto disk "$disk_msg"
+            fi
+          ''}
         ''}
 
         ${checksAfterDisk}
@@ -631,8 +815,12 @@ let
       stateDirKeys = if builtins.isAttrs stateDir then builtins.attrNames stateDir else [ ];
       hasValidStateDirShape = stateDirKeys == [ "literal" ] || stateDirKeys == [ "shellVar" ];
       gate = cfg.availabilityGate;
+      gc = cfg.nixGc;
       gateIntervalArg = lib.escapeShellArg (toString gate.intervalSeconds);
       gateHysteresisArg = lib.escapeShellArg (toString gate.hysteresisSeconds);
+      gcTriggerEnabled = cfg.enableNix && gc.enable && gc.triggerDiskPercent != null;
+      gcTriggerArg = lib.escapeShellArg (toString gc.triggerDiskPercent);
+      gcTargetArg = lib.escapeShellArg (toString gc.targetDiskPercent);
 
       stateDirShellExpr =
         if stateDir ? literal then
@@ -739,6 +927,17 @@ let
           )
         ''}
 
+        ${lib.optionalString gcTriggerEnabled ''
+          args+=(
+            --nix-gc-trigger-disk-percent ${gcTriggerArg}
+          )
+          ${lib.optionalString (gc.targetDiskPercent != null) ''
+            args+=(
+              --nix-gc-target-disk-percent ${gcTargetArg}
+            )
+          ''}
+        ''}
+
         ${lib.concatMapStringsSep "\n" (arg: ''
           args+=(${lib.escapeShellArg arg})
         '') cfg.extraArgs}
@@ -774,6 +973,9 @@ in
     sharedOptions
     sharedPresetConfig
     cacheSettings
+    nixGcSettings
+    defaultLeaseDiskPercent
+    sharedNixGcDefaults
     resolveWorkstationMode
     sharedAssertions
     sharedGateOptions

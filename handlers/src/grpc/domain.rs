@@ -232,6 +232,7 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         finished_at: row.finished_at.map(crate::grpc::timestamp),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
+        wait_reason: None,
     }
 }
 
@@ -1053,12 +1054,25 @@ impl crate::grpc::whole::public::RunsService for Runs {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match outcome {
-            features::runs::GetRunOutcome::Found { project_public_id, run, jobs, artifacts } => {
+            features::runs::GetRunOutcome::Found {
+                project_public_id,
+                run,
+                jobs,
+                wait_reasons,
+                artifacts,
+            } => {
                 let job_public_ids: std::collections::BTreeMap<_, _> =
                     jobs.iter().map(|job| (job.id, job.public_id.to_string())).collect();
                 Ok(tonic::Response::new(crate::proto::RunsServiceGetRunResponse {
                     run: Some(proto_run(project_public_id, &run)),
-                    jobs: jobs.iter().map(proto_job).collect(),
+                    jobs: jobs
+                        .iter()
+                        .map(|job| {
+                            let mut mapped = proto_job(job);
+                            mapped.wait_reason = wait_reasons.get(&job.id).cloned();
+                            mapped
+                        })
+                        .collect(),
                     artifacts: artifacts
                         .iter()
                         .map(|artifact| {

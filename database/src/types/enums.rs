@@ -75,10 +75,12 @@ pub enum WorkerStatus {
     Offline,
     Draining,
     Revoked,
+    Gated,
 }
 
 impl WorkerStatus {
-    pub const ALL: &[Self] = &[Self::Online, Self::Offline, Self::Draining, Self::Revoked];
+    pub const ALL: &[Self] =
+        &[Self::Online, Self::Offline, Self::Draining, Self::Revoked, Self::Gated];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
@@ -87,11 +89,71 @@ impl WorkerStatus {
             Self::Offline => "offline",
             Self::Draining => "draining",
             Self::Revoked => "revoked",
+            Self::Gated => "gated",
         }
     }
 }
 
 impl_pg_enum!(WorkerStatus as "worker_status" over WorkerStatus);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerGateKind)]
+pub enum WorkerGateKind {
+    Disk,
+    Inhibit,
+    Power,
+    Idle,
+    TimeWindow,
+    Process,
+    Gpu,
+    Memory,
+    ConflictUnit,
+    Custom,
+}
+
+impl WorkerGateKind {
+    pub const ALL: &[Self] = &[
+        Self::Disk,
+        Self::Inhibit,
+        Self::Power,
+        Self::Idle,
+        Self::TimeWindow,
+        Self::Process,
+        Self::Gpu,
+        Self::Memory,
+        Self::ConflictUnit,
+        Self::Custom,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Disk => "disk",
+            Self::Inhibit => "inhibit",
+            Self::Power => "power",
+            Self::Idle => "idle",
+            Self::TimeWindow => "time_window",
+            Self::Process => "process",
+            Self::Gpu => "gpu",
+            Self::Memory => "memory",
+            Self::ConflictUnit => "conflict_unit",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerGateKind as "worker_gate_kind" over WorkerGateKind);
 
 #[derive(
     Debug,

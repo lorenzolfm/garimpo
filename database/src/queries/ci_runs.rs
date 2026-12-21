@@ -25,6 +25,9 @@ pair_not_equal!(crate::schema::slots::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::slots::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::workers::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::workers::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::runs::table);
+pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::jobs::table);
+pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::workers::table);
 
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
@@ -725,16 +728,12 @@ impl JobRecord {
 
     #[must_use]
     pub fn is_deploy(&self) -> bool {
-        !self.declared_secrets().is_empty()
+        is_ci_toml_deploy_step(self.kind, self.spec_json.as_value())
     }
 
     #[must_use]
     pub fn declared_secrets(&self) -> Vec<&str> {
-        if !is_ci_toml_step(self.kind, self.spec_json.as_value()) {
-            return Vec::new();
-        }
-        let names = self.spec_json.as_value().get("secrets").and_then(serde_json::Value::as_array);
-        names.into_iter().flatten().filter_map(serde_json::Value::as_str).collect()
+        declared_ci_toml_secrets(self.kind, self.spec_json.as_value())
     }
 
     #[must_use]
@@ -1252,10 +1251,294 @@ pub struct RunWithJobs {
     pub run: RunRecord,
     pub jobs: Vec<JobRecord>,
     pub deploy_waits: DeployWaits,
+    pub wait_reasons: JobWaitReasons,
     pub annotations: Vec<RunAnnotationRecord>,
 }
 
 pub type DeployWaits = std::collections::BTreeSet<crate::types::JobId>;
+pub type JobWaitReasons = std::collections::BTreeMap<crate::types::JobId, String>;
+
+pub const GATE_RELEASE_HOLD_AFTER: i16 = 2;
+
+const _: () = assert!(GATE_RELEASE_HOLD_AFTER >= 2);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GateReleaseInput {
+    kind: crate::types::WorkerGateKind,
+    reason: crate::types::ci::GateReason,
+    disk_free_mib: Option<crate::types::NonNegativeBigint>,
+}
+
+impl GateReleaseInput {
+    pub fn try_new(
+        kind: crate::types::WorkerGateKind,
+        reason: crate::types::ci::GateReason,
+        disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    ) -> Result<Self, crate::types::ci::InvalidValue> {
+        if kind != crate::types::WorkerGateKind::Disk && disk_free_mib.is_some() {
+            return Err(crate::types::ci::InvalidValue::new(
+                "disk_free_mib is only valid for disk gate releases",
+            ));
+        }
+        Ok(Self { kind, reason, disk_free_mib })
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> crate::types::WorkerGateKind {
+        self.kind
+    }
+
+    #[must_use]
+    pub const fn reason(&self) -> &crate::types::ci::GateReason {
+        &self.reason
+    }
+
+    #[must_use]
+    pub const fn disk_free_mib(&self) -> Option<crate::types::NonNegativeBigint> {
+        self.disk_free_mib
+    }
+}
+
+pub(crate) fn declared_ci_toml_secrets(
+    kind: crate::types::JobKind,
+    spec_json: &serde_json::Value,
+) -> Vec<&str> {
+    if !is_ci_toml_step(kind, spec_json) {
+        return Vec::new();
+    }
+    let names = spec_json.get("secrets").and_then(serde_json::Value::as_array);
+    names.into_iter().flatten().filter_map(serde_json::Value::as_str).collect()
+}
+
+#[must_use]
+pub(crate) fn is_ci_toml_deploy_step(
+    kind: crate::types::JobKind,
+    spec_json: &serde_json::Value,
+) -> bool {
+    !declared_ci_toml_secrets(kind, spec_json).is_empty()
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::job_worker_gate_releases, check_for_backend(diesel::pg::Pg))]
+pub struct JobWorkerGateRelease {
+    pub job_id: crate::types::JobId,
+    pub worker_id: crate::types::WorkerId,
+    pub gate_kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+    pub release_count: crate::types::PositiveSmallint,
+    pub held_at: Option<time::OffsetDateTime>,
+    pub baseline_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    pub updated_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone)]
+pub struct JobWaitTarget {
+    pub id: crate::types::JobId,
+    pub kind: crate::types::JobKind,
+    pub state: crate::types::JobState,
+    pub required_arch: crate::types::WorkerArch,
+    pub required_labels: crate::types::ci::Labels,
+    pub is_deploy: bool,
+}
+
+fn worker_matches_job_target(
+    worker: &crate::queries::ci_workers::Worker,
+    job: &JobWaitTarget,
+) -> bool {
+    if worker.target.arch() != job.required_arch {
+        return false;
+    }
+    if !worker.labels.contains_all(&job.required_labels) {
+        return false;
+    }
+    if worker.labels.reserve_for_deploys() != job.is_deploy {
+        return false;
+    }
+    match job.kind {
+        crate::types::JobKind::NixEval => worker.capabilities.nix_eval_jobs(),
+        crate::types::JobKind::NixBuild => worker.capabilities.nix(),
+        crate::types::JobKind::Step => true,
+        crate::types::JobKind::Fuzz | crate::types::JobKind::Mutation => worker.capabilities.fuzz(),
+    }
+}
+
+#[must_use]
+pub fn compute_job_wait_reasons(
+    jobs: &[JobWaitTarget],
+    releases: &[JobWorkerGateRelease],
+    workers: &[crate::queries::ci_workers::Worker],
+) -> JobWaitReasons {
+    assert!(workers.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
+    let mut result = JobWaitReasons::new();
+    let workers_by_id: std::collections::BTreeMap<
+        crate::types::WorkerId,
+        &crate::queries::ci_workers::Worker,
+    > = workers.iter().map(|worker| (worker.id, worker)).collect();
+    let mut releases_by_job: std::collections::BTreeMap<
+        crate::types::JobId,
+        Vec<&JobWorkerGateRelease>,
+    > = std::collections::BTreeMap::new();
+    for release in releases {
+        releases_by_job.entry(release.job_id).or_default().push(release);
+    }
+    for job in jobs {
+        if job.state != crate::types::JobState::Queued {
+            continue;
+        }
+        let job_releases = releases_by_job.get(&job.id).map_or(&[][..], Vec::as_slice);
+        let mut held_by_worker: std::collections::BTreeMap<
+            crate::types::WorkerId,
+            &JobWorkerGateRelease,
+        > = std::collections::BTreeMap::new();
+        for &release in job_releases {
+            if release.held_at.is_none() {
+                continue;
+            }
+            held_by_worker
+                .entry(release.worker_id)
+                .and_modify(|current| {
+                    if (release.updated_at, release.gate_kind)
+                        > (current.updated_at, current.gate_kind)
+                    {
+                        *current = release;
+                    }
+                })
+                .or_insert(release);
+        }
+        let matching: Vec<&crate::queries::ci_workers::Worker> =
+            workers.iter().filter(|worker| worker_matches_job_target(worker, job)).collect();
+        let has_available = matching.iter().any(|worker| {
+            worker.lifecycle.is_schedulable() && !held_by_worker.contains_key(&worker.id)
+        });
+        if !has_available {
+            let gated_parts: Vec<String> = matching
+                .iter()
+                .filter_map(|worker| {
+                    let gate = worker.lifecycle.gate()?;
+                    let mut entry = format!("{}: {}", worker.name.as_str(), gate.reason.as_str());
+                    if let Some(hold) = held_by_worker.get(&worker.id) {
+                        entry.push_str(" (held after ");
+                        entry.push_str(&(*hold.release_count).to_string());
+                        entry.push_str(" gate releases)");
+                    }
+                    Some(entry)
+                })
+                .collect();
+            if !gated_parts.is_empty() {
+                result.insert(job.id, format!("waiting for {}", gated_parts.join("; ")));
+                continue;
+            }
+            let held_parts: Vec<String> = matching
+                .iter()
+                .filter_map(|worker| {
+                    let hold = held_by_worker.get(&worker.id)?;
+                    Some(format!(
+                        "{} after {} gate releases ({})",
+                        worker.name.as_str(),
+                        *hold.release_count,
+                        hold.reason.as_str()
+                    ))
+                })
+                .collect();
+            if !held_parts.is_empty() {
+                result.insert(job.id, format!("held from {}", held_parts.join("; ")));
+                continue;
+            }
+        }
+        if let Some(latest_hold) = job_releases
+            .iter()
+            .copied()
+            .filter(|release| release.held_at.is_some())
+            .max_by_key(|release| (release.updated_at, *release.worker_id))
+        {
+            let worker_name = workers_by_id
+                .get(&latest_hold.worker_id)
+                .map_or("worker", |worker| worker.name.as_str());
+            result.insert(
+                job.id,
+                format!(
+                    "held from {worker_name} after {} gate releases ({})",
+                    *latest_hold.release_count,
+                    latest_hold.reason.as_str()
+                ),
+            );
+        } else if let Some(latest_release) = job_releases
+            .iter()
+            .copied()
+            .max_by_key(|release| (release.updated_at, *release.worker_id))
+        {
+            let worker_name = workers_by_id
+                .get(&latest_release.worker_id)
+                .map_or("worker", |worker| worker.name.as_str());
+            result.insert(
+                job.id,
+                format!("released by {worker_name}: {}", latest_release.reason.as_str()),
+            );
+        }
+    }
+    result
+}
+
+const JOB_GATE_RELEASES_LOAD_MAX: u16 = 4_096;
+
+const JOB_GATE_RELEASES_LOAD_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(JOB_GATE_RELEASES_LOAD_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
+pub async fn load_job_wait_reasons(
+    connection: &mut crate::ReadConnection<'_>,
+    targets: &[JobWaitTarget],
+) -> Result<JobWaitReasons, crate::Error> {
+    let queued_ids: Vec<crate::types::JobId> = targets
+        .iter()
+        .filter(|job| job.state == crate::types::JobState::Queued)
+        .map(|job| job.id)
+        .collect();
+    if queued_ids.is_empty() {
+        return Ok(JobWaitReasons::new());
+    }
+    let mut releases = Vec::new();
+    for chunk in queued_ids.chunks(usize::from(RUN_JOBS_MAX)) {
+        let batch: Vec<JobWorkerGateRelease> = crate::schema::job_worker_gate_releases::table
+            .filter(crate::schema::job_worker_gate_releases::job_id.eq_any(chunk))
+            .select(JobWorkerGateRelease::as_select())
+            .order((
+                crate::schema::job_worker_gate_releases::job_id.asc(),
+                crate::schema::job_worker_gate_releases::updated_at.desc(),
+            ))
+            .load_up_to(connection, JOB_GATE_RELEASES_LOAD_MAX_NZ)
+            .await?;
+        releases.extend(batch);
+    }
+    let workers = crate::queries::ci_workers::list_non_revoked_workers(connection).await?;
+    Ok(compute_job_wait_reasons(targets, &releases, &workers))
+}
+
+fn wait_targets_for_records(jobs: &[JobRecord]) -> Vec<JobWaitTarget> {
+    jobs.iter()
+        .filter(|job| job.lifecycle.state() == crate::types::JobState::Queued)
+        .map(|job| JobWaitTarget {
+            id: job.id,
+            kind: job.kind,
+            state: job.lifecycle.state(),
+            required_arch: job.required_arch,
+            required_labels: job.required_labels.clone(),
+            is_deploy: job.is_deploy(),
+        })
+        .collect()
+}
+
+async fn job_wait_reasons_for_records(
+    connection: &mut crate::ReadConnection<'_>,
+    jobs: &[JobRecord],
+) -> Result<JobWaitReasons, crate::Error> {
+    let targets = wait_targets_for_records(jobs);
+    load_job_wait_reasons(connection, &targets).await
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewJobSpec {
@@ -1809,11 +2092,13 @@ async fn insert_run(
     }
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
     Ok(CreateRunOutcome::Created(Box::new(RunWithJobs {
         run,
         jobs,
         deploy_waits,
+        wait_reasons,
         annotations: Vec::new(),
     })))
 }
@@ -1920,8 +2205,9 @@ pub async fn get_run(
     let jobs: Vec<JobRecord> =
         job_rows.into_iter().map(JobRecord::from_row).collect::<Result<_, _>>()?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
     let annotations = list_run_annotations(connection, run_id).await?;
-    Ok(Some(RunWithJobs { run, jobs, deploy_waits, annotations }))
+    Ok(Some(RunWithJobs { run, jobs, deploy_waits, wait_reasons, annotations }))
 }
 
 const WATCH_RUNS_BATCH_MAX: usize = 64;
@@ -1992,13 +2278,22 @@ pub async fn read_runs_for_watch(
             annotations_by_run.entry(row.run_id).or_default().push(annotation);
         }
     }
+    let all_targets: Vec<JobWaitTarget> =
+        jobs_by_run.values().flat_map(|jobs| wait_targets_for_records(jobs)).collect();
+    let mut all_wait_reasons = load_job_wait_reasons(connection, &all_targets).await?;
     let mut results = Vec::with_capacity(run_rows.len());
     for run_row in run_rows {
         let run = RunRecord::from_row(run_row)?;
         let jobs = jobs_by_run.remove(&run.id).unwrap_or_default();
         let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+        let mut wait_reasons = JobWaitReasons::new();
+        for job in &jobs {
+            if let Some(reason) = all_wait_reasons.remove(&job.id) {
+                wait_reasons.insert(job.id, reason);
+            }
+        }
         let annotations = annotations_by_run.remove(&run.id).unwrap_or_default();
-        results.push(RunWithJobs { run, jobs, deploy_waits, annotations });
+        results.push(RunWithJobs { run, jobs, deploy_waits, wait_reasons, annotations });
     }
     Ok(results)
 }
@@ -2198,6 +2493,7 @@ async fn apply_cancellation(
             run: RunRecord::from_row(updated_run_row)?,
             jobs,
             deploy_waits: DeployWaits::new(),
+            wait_reasons: JobWaitReasons::new(),
             annotations,
         }),
         newly_cancelled,
@@ -2882,6 +3178,10 @@ async fn find_eligible_job(
         crate::schema::jobs::id.asc(),
     );
     let deploys = worker.labels.reserve_for_deploys();
+    let held_for_worker = crate::schema::job_worker_gate_releases::table
+        .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
+        .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
+        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
     let eligible = || {
         crate::schema::runs::table
             .inner_join(
@@ -2898,6 +3198,7 @@ async fn find_eligible_job(
                 crate::schema::jobs::matrix_max_parallel,
             ))
             .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+            .filter(diesel::dsl::not(diesel::dsl::exists(held_for_worker)))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
                     (!deploys).into_sql::<diesel::sql_types::Bool>().and(declares_no_secrets()),
@@ -2905,6 +3206,10 @@ async fn find_eligible_job(
             )
     };
     let deploy_labels = vec![Some(crate::types::ci::DEPLOY_LABEL)];
+    let held_for_fallback = crate::schema::job_worker_gate_releases::table
+        .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
+        .filter(crate::schema::job_worker_gate_releases::worker_id.eq(crate::schema::workers::id))
+        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
     let matching_fallback = crate::schema::workers::table
         .filter(crate::schema::workers::fallback.is_not_null())
         .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
@@ -2924,7 +3229,8 @@ async fn find_eligible_job(
                 .ne(crate::types::JobKind::NixBuild)
                 .or(crate::schema::workers::cap_nix.eq(true)),
         )
-        .filter(crate::schema::workers::labels.contains(deploy_labels).eq(deploys));
+        .filter(crate::schema::workers::labels.contains(deploy_labels).eq(deploys))
+        .filter(diesel::dsl::not(diesel::dsl::exists(held_for_fallback)));
     let eval_limit = diesel::dsl::case_when(
         crate::schema::runs::priority.eq(crate::types::ci::RunPriority::High),
         nix_rooted_runs_limit_sql(crate::types::ci::RunPriority::High)
@@ -4430,12 +4736,108 @@ pub async fn release_lease(
     .await
 }
 
+#[cfg(feature = "testing")]
 pub async fn release_lease_with_mode(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     job_id: crate::types::JobId,
     lease_id: crate::types::LeaseId,
     mode: ReleaseLeaseMode,
+) -> Result<ReleaseLeaseOutcome, crate::Error> {
+    release_lease_with_gate(connection, worker_id, job_id, lease_id, mode, None).await
+}
+
+async fn record_job_gate_release(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    gate: &GateReleaseInput,
+    now: time::OffsetDateTime,
+) -> Result<(), crate::Error> {
+    let existing: Option<JobWorkerGateRelease> = crate::schema::job_worker_gate_releases::table
+        .filter(crate::schema::job_worker_gate_releases::job_id.eq(job_id))
+        .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
+        .filter(crate::schema::job_worker_gate_releases::gate_kind.eq(gate.kind()))
+        .select(JobWorkerGateRelease::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let baseline_disk_free_mib = if gate.kind() == crate::types::WorkerGateKind::Disk {
+        let measured = match gate.disk_free_mib() {
+            Some(reported) => reported,
+            None => {
+                crate::schema::workers::table
+                    .find(worker_id)
+                    .select(crate::schema::workers::disk_free_mib)
+                    .load_one(connection)
+                    .await?
+            },
+        };
+        let prev =
+            existing.as_ref().and_then(|row| row.baseline_disk_free_mib).map_or(0, |value| *value);
+        let max_free = prev.max(*measured);
+        Some(
+            crate::types::NonNegativeBigint::try_from(max_free)
+                .unwrap_or_else(|_| unreachable!("max of non-negative values is non-negative")),
+        )
+    } else {
+        assert!(gate.disk_free_mib().is_none());
+        None
+    };
+    if let Some(row) = existing {
+        let next_raw = (*row.release_count).saturating_add(1);
+        let next_count = crate::types::PositiveSmallint::try_from(next_raw)
+            .unwrap_or_else(|_| unreachable!("incremented positive smallint stays positive"));
+        let next_held_at =
+            if next_raw >= GATE_RELEASE_HOLD_AFTER { row.held_at.or(Some(now)) } else { None };
+        assert_eq!(next_raw >= GATE_RELEASE_HOLD_AFTER, next_held_at.is_some());
+        if let Some(held_at) = next_held_at {
+            assert!(held_at <= now);
+        }
+        diesel::update(
+            crate::schema::job_worker_gate_releases::table
+                .filter(crate::schema::job_worker_gate_releases::job_id.eq(job_id))
+                .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
+                .filter(crate::schema::job_worker_gate_releases::gate_kind.eq(gate.kind())),
+        )
+        .set((
+            crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
+            crate::schema::job_worker_gate_releases::release_count.eq(next_count),
+            crate::schema::job_worker_gate_releases::held_at.eq(next_held_at),
+            crate::schema::job_worker_gate_releases::baseline_disk_free_mib
+                .eq(baseline_disk_free_mib),
+            crate::schema::job_worker_gate_releases::updated_at.eq(now),
+        ))
+        .execute_exact(connection, 1)
+        .await?;
+    } else {
+        let first = crate::types::PositiveSmallint::try_from(1_i16)
+            .unwrap_or_else(|_| unreachable!("1 is positive"));
+        diesel::insert_into(crate::schema::job_worker_gate_releases::table)
+            .values((
+                crate::schema::job_worker_gate_releases::job_id.eq(job_id),
+                crate::schema::job_worker_gate_releases::worker_id.eq(worker_id),
+                crate::schema::job_worker_gate_releases::gate_kind.eq(gate.kind()),
+                crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
+                crate::schema::job_worker_gate_releases::release_count.eq(first),
+                crate::schema::job_worker_gate_releases::held_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::job_worker_gate_releases::baseline_disk_free_mib
+                    .eq(baseline_disk_free_mib),
+                crate::schema::job_worker_gate_releases::updated_at.eq(now),
+            ))
+            .execute_exact(connection, 1)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn release_lease_with_gate(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    mode: ReleaseLeaseMode,
+    gate_release: Option<&GateReleaseInput>,
 ) -> Result<ReleaseLeaseOutcome, crate::Error> {
     let now = connection.now();
     let Some(run_row) = lock_run_for_worker_lease(connection, worker_id, job_id, lease_id).await?
@@ -4534,6 +4936,9 @@ pub async fn release_lease_with_mode(
             .get_one(connection)
             .await?;
         clear_job_annotations(connection, &[requeued.id]).await?;
+        if let Some(gate) = gate_release {
+            record_job_gate_release(connection, worker_id, job_id, gate, now.get()).await?;
+        }
         let job = JobRecord::from_row(requeued)?;
         assert_eq!(job.id, job_id);
         assert_eq!(job.lifecycle.state(), crate::types::JobState::Queued);
@@ -5448,6 +5853,12 @@ impl<'a> RerunPlan<'a> {
         for ((state, next_max), batch) in self.batches {
             let count = u16::try_from(batch.len()).unwrap_or_else(|_| unreachable!("bounded run"));
             clear_job_annotations(connection, &batch).await?;
+            diesel::delete(
+                crate::schema::job_worker_gate_releases::table
+                    .filter(crate::schema::job_worker_gate_releases::job_id.eq_any(&batch)),
+            )
+            .execute_any(connection)
+            .await?;
             let requeued: Vec<JobRow> = diesel::update(
                 crate::schema::jobs::table
                     .filter(crate::schema::jobs::run_id.eq(run_id))
@@ -5622,8 +6033,15 @@ pub async fn rerun_run(
     assert!(requeued.is_empty());
     let run = resume_run_locked(connection, &locked.run).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
+    let wait_reasons = job_wait_reasons_for_records(connection, &jobs).await?;
     let annotations = list_run_annotations_write(connection, run.id).await?;
-    Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs { run, jobs, deploy_waits, annotations })))
+    Ok(RerunRunOutcome::Requeued(Box::new(RunWithJobs {
+        run,
+        jobs,
+        deploy_waits,
+        wait_reasons,
+        annotations,
+    })))
 }
 
 #[must_use]

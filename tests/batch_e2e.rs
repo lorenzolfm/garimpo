@@ -308,7 +308,7 @@ async fn pair_nix_worker(
     else {
         panic!("worker pairing must succeed");
     };
-    worker
+    *worker
 }
 
 fn nix_step_job(name: &str) -> database::queries::ci_runs::NewJobSpec {

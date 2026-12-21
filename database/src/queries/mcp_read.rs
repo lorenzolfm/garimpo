@@ -149,6 +149,42 @@ pub struct WorkerSummaryRow {
     pub accepting_work: bool,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
+    pub gate_kind: Option<crate::types::WorkerGateKind>,
+    pub gate_reason: Option<crate::types::ci::GateReason>,
+    pub gated_since: Option<time::OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSummaryGate {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+    pub since: time::OffsetDateTime,
+}
+
+impl WorkerSummaryRow {
+    pub fn gate(&self) -> Result<Option<WorkerSummaryGate>, crate::Error> {
+        match (self.status, self.gate_kind, &self.gate_reason, self.gated_since) {
+            (crate::types::WorkerStatus::Gated, Some(kind), Some(reason), Some(since)) => {
+                Ok(Some(WorkerSummaryGate { kind, reason: reason.clone(), since }))
+            },
+            (
+                crate::types::WorkerStatus::Online
+                | crate::types::WorkerStatus::Offline
+                | crate::types::WorkerStatus::Draining
+                | crate::types::WorkerStatus::Revoked,
+                None,
+                None,
+                None,
+            ) => Ok(None),
+            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "worker {} has inconsistent status={:?} and gate columns",
+                    *self.id, self.status
+                )
+                .into(),
+            ))),
+        }
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

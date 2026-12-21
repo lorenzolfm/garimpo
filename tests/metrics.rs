@@ -572,6 +572,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         workers_gauge,
         std::collections::BTreeMap::from([
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "online")]), 1),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "gated")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "offline")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "draining")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "revoked")]), 0),
@@ -1016,6 +1017,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         workers_gauge,
         std::collections::BTreeMap::from([
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "online")]), 0),
+            (bt(&[(features::metrics::ATTR_WORKER_STATUS, "gated")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "offline")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "draining")]), 0),
             (bt(&[(features::metrics::ATTR_WORKER_STATUS, "revoked")]), 1),

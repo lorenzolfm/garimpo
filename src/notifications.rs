@@ -161,16 +161,16 @@ impl Client {
         })
     }
 
-    async fn send_telegram(
+    async fn send_telegram_text(
         &self,
         bot_token: &str,
         chat_id: &database::types::notifications::TelegramChatId,
-        payload: &features::notifications::DeliveryPayload,
+        text: String,
         deadline: tokio::time::Instant,
     ) -> features::notifications::DeliveryResult {
         let body = serde_json::json!({
             "chat_id": chat_id.as_str(),
-            "text": format_telegram_html(payload, self.details_base_url.as_deref()),
+            "text": text,
             "parse_mode": "HTML",
             "disable_web_page_preview": true,
         });
@@ -197,15 +197,26 @@ impl Client {
         features::notifications::DeliveryResult::Succeeded { http_status }
     }
 
-    async fn send_webhook(
+    async fn send_telegram(
         &self,
-        url: &str,
-        signing_secret: Option<&[u8]>,
+        bot_token: &str,
+        chat_id: &database::types::notifications::TelegramChatId,
         payload: &features::notifications::DeliveryPayload,
         deadline: tokio::time::Instant,
     ) -> features::notifications::DeliveryResult {
-        let body = encode_webhook_json(payload, self.details_base_url.as_deref());
-        let mut extra_headers = vec![("x-garimpo-event", payload.event.as_str().to_owned())];
+        let text = format_telegram_html(payload, self.details_base_url.as_deref());
+        self.send_telegram_text(bot_token, chat_id, text, deadline).await
+    }
+
+    async fn send_webhook_payload(
+        &self,
+        url: &str,
+        signing_secret: Option<&[u8]>,
+        event_name: &str,
+        body: Vec<u8>,
+        deadline: tokio::time::Instant,
+    ) -> features::notifications::DeliveryResult {
+        let mut extra_headers = vec![("x-garimpo-event", event_name.to_owned())];
         if let Some(secret) = signing_secret {
             let signature = sign_hmac_sha256_hex(secret, &body);
             extra_headers.push(("x-garimpo-signature-256", format!("sha256={signature}")));
@@ -217,6 +228,38 @@ impl Client {
             },
             Ok((http_status, response)) => classify_http_failure(http_status, &response),
             Err(failed) => failed,
+        }
+    }
+
+    async fn send_webhook(
+        &self,
+        url: &str,
+        signing_secret: Option<&[u8]>,
+        payload: &features::notifications::DeliveryPayload,
+        deadline: tokio::time::Instant,
+    ) -> features::notifications::DeliveryResult {
+        let body = encode_webhook_json(payload, self.details_base_url.as_deref());
+        self.send_webhook_payload(url, signing_secret, payload.event.as_str(), body, deadline).await
+    }
+
+    pub async fn deliver_worker_gate_alert(
+        &self,
+        target: &features::notifications::DeliveryTarget,
+        alert: &features::notifications::DeliverWorkerGateAlert,
+    ) -> features::notifications::DeliveryResult {
+        let deadline = tokio::time::Instant::now() + DELIVERY_TIMEOUT;
+        match target {
+            features::notifications::DeliveryTarget::Telegram { bot_token, chat_id } => {
+                let text =
+                    format_worker_gate_telegram_html(alert, self.details_base_url.as_deref());
+                self.send_telegram_text(bot_token, chat_id, text, deadline).await
+            },
+            features::notifications::DeliveryTarget::Webhook { url, signing_secret } => {
+                let body = encode_worker_gate_webhook_json(alert, self.details_base_url.as_deref());
+                let signing_secret = signing_secret.as_deref().map(Vec::as_slice);
+                self.send_webhook_payload(url, signing_secret, "worker_disk_gated", body, deadline)
+                    .await
+            },
         }
     }
 
@@ -352,6 +395,11 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         };
         let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
         else {
+            tracing::warn!(
+                outbox_id = *id,
+                channel_id = message.channel_id,
+                "dropping worker gate alert with invalid channel_id"
+            );
             return Ok(());
         };
         let Ok(run_id) = database::types::RunId::try_from(message.run_id) else {
@@ -432,6 +480,85 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
                 tracing::debug!(
                     channel_id = *channel_id,
                     "channel deleted before delivery status could be recorded"
+                );
+            },
+        }
+        if let Some(error) = retry_error {
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
+impl crate::outbox::Outside for features::notifications::DeliverWorkerGateAlert {
+    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+
+    async fn handle(
+        context: crate::outbox::Context,
+        id: database::queries::outbox::MessageId,
+        message: Self,
+    ) -> Result<(), crate::outbox::Error> {
+        let Some(Delivery { client, cipher }) = context.notifications else {
+            tracing::warn!(
+                outbox_id = *id,
+                channel_id = message.channel_id,
+                worker_id = message.worker_id,
+                "skipping worker gate alert delivery because notifications client is not configured"
+            );
+            return Ok(());
+        };
+        let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
+        else {
+            tracing::warn!(
+                outbox_id = *id,
+                channel_id = message.channel_id,
+                "dropping worker gate alert with invalid channel_id"
+            );
+            return Ok(());
+        };
+        let pool = context.database.pool();
+        let channel = pool
+            .read(async move |connection| {
+                let found =
+                    database::queries::notifications::get_stored_notification_channel_by_id(
+                        connection, channel_id,
+                    )
+                    .await?;
+                match found {
+                    database::queries::notifications::GetStoredNotificationChannelOutcome::Found(
+                        channel,
+                    ) if channel.enabled => Ok(Some(channel)),
+                    _ => Ok(None),
+                }
+            })
+            .await?;
+        let Some(channel) = channel else {
+            return Ok(());
+        };
+        let target = features::notifications::decrypt_delivery_target(&cipher, &channel.target)?;
+        let result = client.deliver_worker_gate_alert(&target, &message).await;
+        let retry_error = match &result {
+            features::notifications::DeliveryResult::TransientFailure { message, .. } => {
+                Some(message.clone())
+            },
+            features::notifications::DeliveryResult::Succeeded { .. }
+            | features::notifications::DeliveryResult::PermanentFailure { .. } => None,
+        };
+        let outcome = result.into_outcome();
+        let recorded = pool
+            .write(async move |connection| {
+                database::queries::notifications::record_notification_delivery(
+                    connection, channel_id, &outcome,
+                )
+                .await
+            })
+            .await?;
+        match recorded {
+            database::queries::notifications::RecordNotificationDeliveryOutcome::Recorded => {},
+            database::queries::notifications::RecordNotificationDeliveryOutcome::NotFound => {
+                tracing::debug!(
+                    channel_id = *channel_id,
+                    "channel deleted before worker gate alert delivery status could be recorded"
                 );
             },
         }
@@ -607,6 +734,61 @@ pub fn encode_webhook_json(
         "actor": payload.actor,
         "failed_jobs": payload.failed_jobs,
         "crashed_jobs": payload.crashed_jobs,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn machines_url_for(details_base_url: Option<&str>) -> Option<String> {
+    let base = details_base_url?.trim_end_matches('/');
+    Some(format!("{base}/machines"))
+}
+
+fn format_free_disk_mib(mib: i64) -> String {
+    assert!(mib >= 0, "disk_free_mib must be non-negative");
+    if mib >= 1024 {
+        let whole_gib = mib / 1024;
+        let tenths = ((mib % 1024) * 10) / 1024;
+        format!("{whole_gib}.{tenths} GiB")
+    } else {
+        format!("{mib} MiB")
+    }
+}
+
+#[must_use]
+pub fn format_worker_gate_telegram_html(
+    alert: &features::notifications::DeliverWorkerGateAlert,
+    details_base_url: Option<&str>,
+) -> String {
+    let mut lines = vec![
+        format!("<b>Worker Gated (Disk) · {}</b>", escape_html(&alert.worker_name)),
+        format!("Reason: <code>{}</code>", escape_html(&alert.gate_reason)),
+        format!(
+            "Gated since: <code>{}</code> · Free disk: <code>{}</code>",
+            escape_html(&alert.gated_since_rfc3339),
+            escape_html(&format_free_disk_mib(alert.disk_free_mib)),
+        ),
+    ];
+    if let Some(url) = machines_url_for(details_base_url) {
+        lines.push(format!("<a href=\"{}\">View machines</a>", escape_html(&url)));
+    }
+    lines.join("\n")
+}
+
+#[must_use]
+pub fn encode_worker_gate_webhook_json(
+    alert: &features::notifications::DeliverWorkerGateAlert,
+    details_base_url: Option<&str>,
+) -> Vec<u8> {
+    serde_json::json!({
+        "event": "worker_disk_gated",
+        "worker_id": alert.worker_id,
+        "worker_name": alert.worker_name,
+        "gate_kind": "disk",
+        "gate_reason": alert.gate_reason,
+        "gated_since": alert.gated_since_rfc3339,
+        "disk_free_mib": alert.disk_free_mib,
+        "machines_url": machines_url_for(details_base_url),
     })
     .to_string()
     .into_bytes()
@@ -925,5 +1107,37 @@ mod tests {
         assert!(text.chars().count() <= crate::notifications::TELEGRAM_TEXT_CHARS_MAX);
         assert_eq!(text.matches(" and 505 more").count(), 2, "{text}");
         assert!(text.ends_with("View run #42</a>"), "{text}");
+    }
+
+    #[test]
+    fn worker_gate_alert_formats_telegram_html_and_webhook_json() {
+        let message = features::notifications::DeliverWorkerGateAlert {
+            channel_id: 7,
+            worker_id: 11,
+            worker_name: "macbook-<pro>".to_owned(),
+            gate_reason: "root disk at 85%, limit 85%".to_owned(),
+            gated_since_rfc3339: "2026-12-21T14:00:00Z".to_owned(),
+            disk_free_mib: 68_000,
+        };
+        let html = crate::notifications::format_worker_gate_telegram_html(
+            &message,
+            Some("https://ci.example.com"),
+        );
+        assert!(html.contains("macbook-&lt;pro&gt;"), "{html}");
+        assert!(html.contains("root disk at 85%, limit 85%"), "{html}");
+        assert!(html.contains("66.4 GiB"), "{html}");
+        assert!(html.contains("https://ci.example.com/machines"), "{html}");
+
+        let body = crate::notifications::encode_worker_gate_webhook_json(
+            &message,
+            Some("https://ci.example.com"),
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["event"], serde_json::json!("worker_disk_gated"));
+        assert_eq!(parsed["worker_name"], serde_json::json!("macbook-<pro>"));
+        assert_eq!(parsed["gate_kind"], serde_json::json!("disk"));
+        assert_eq!(parsed["gate_reason"], serde_json::json!("root disk at 85%, limit 85%"));
+        assert_eq!(parsed["disk_free_mib"], serde_json::json!(68_000));
+        assert_eq!(parsed["machines_url"], serde_json::json!("https://ci.example.com/machines"));
     }
 }

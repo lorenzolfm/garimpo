@@ -142,13 +142,21 @@
               />
             </div>
 
-            <dl class="grid grid-cols-3 gap-2">
+            <dl class="grid grid-cols-2 gap-2 sm:grid-cols-4">
               <div
                 class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
               >
                 <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Online</dt>
                 <dd class="mt-0.5 font-mono text-base font-semibold text-status-ok-text">
                   {cap.online}
+                </dd>
+              </div>
+              <div
+                class="rounded-control border border-border-subtle bg-surface-subtle px-2.5 py-2"
+              >
+                <dt class="font-mono text-[11px] tracking-wider text-fg-muted uppercase">Gated</dt>
+                <dd class="mt-0.5 font-mono text-base font-semibold text-status-warning-text">
+                  {cap.gated}
                 </dd>
               </div>
               <div

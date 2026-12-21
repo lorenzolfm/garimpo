@@ -4,6 +4,11 @@ use diesel::ExpressionMethods as _;
 use diesel::QueryDsl as _;
 use diesel::SelectableHelper as _;
 
+pair_not_equal!(
+    crate::schema::project_notification_channels::table,
+    crate::schema::projects::table
+);
+
 pub const CHANNELS_PER_PROJECT_MAX: u16 = 20;
 pub const NOTIFICATION_BATCH_RUNS_MAX: u16 = 512;
 pub const NOTIFICATION_BATCH_PROJECTS_MAX: u16 = NOTIFICATION_BATCH_RUNS_MAX;
@@ -790,6 +795,41 @@ struct ProjectContextRow {
 struct JobNameStateRow {
     name: crate::types::JobName,
     state: crate::types::JobState,
+}
+
+pub const FLEET_ALERT_CHANNELS_MAX: u16 = 500;
+
+const FLEET_ALERT_CHANNELS_MAX_NZ: std::num::NonZeroU16 =
+    match std::num::NonZeroU16::new(FLEET_ALERT_CHANNELS_MAX) {
+        Some(value) => value,
+        None => unreachable!(),
+    };
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(
+    table_name = crate::schema::project_notification_channels,
+    check_for_backend(diesel::pg::Pg)
+)]
+pub struct FleetAlertChannel {
+    pub id: crate::types::NotificationChannelId,
+    pub kind: crate::types::notifications::NotificationChannelKind,
+    pub target_preview: crate::types::notifications::TargetPreview,
+}
+
+pub async fn list_enabled_fleet_alert_channels(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<FleetAlertChannel>, crate::Error> {
+    crate::schema::project_notification_channels::table
+        .inner_join(crate::schema::projects::table)
+        .filter(crate::schema::projects::enabled.eq(true))
+        .filter(crate::schema::project_notification_channels::enabled.eq(true))
+        .filter(crate::schema::project_notification_channels::notify_on_failure.eq(true))
+        .order(crate::schema::project_notification_channels::id.asc())
+        .select(FleetAlertChannel::as_select())
+        .load_up_to(connection, FLEET_ALERT_CHANNELS_MAX_NZ)
+        .await
 }
 
 pub async fn load_run_notification_context(
