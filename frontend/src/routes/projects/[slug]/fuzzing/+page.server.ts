@@ -1,19 +1,32 @@
 import { isValidProjectSlug, isValidUuid, parseCrashFilterTab } from "$lib/fuzz";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
-import { acknowledgeCrashGroup, getCrashReport } from "$lib/server/fuzz";
+import { acknowledgeCrashGroup, getCrashReport, getProjectFuzzingBySlug } from "$lib/server/fuzz";
 import { status as GrpcStatus } from "@grpc/grpc-js";
-import { fail } from "@sveltejs/kit";
+import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ parent, url }) => {
-  const { project, fuzzing } = await parent();
+export const load: PageServerLoad = async ({ locals, parent, url }) => {
+  const session = requireAuthenticatedSession(locals);
+  const { project } = await parent();
   const crashesTab = parseCrashFilterTab(url.searchParams.get("crashes"));
-  return {
-    pageTitle: `${project.slug} · Fuzzing`,
-    fuzzing,
-    crashesTab,
-  };
+  try {
+    const fuzzing = await getProjectFuzzingBySlug(project.slug, session.token);
+    return {
+      pageTitle: `${project.slug} · Fuzzing`,
+      fuzzing,
+      crashesTab,
+    };
+  } catch (caught) {
+    if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
+      error(404, "No such project.");
+    }
+    if (grpcCode(caught) === null) {
+      throw caught;
+    }
+    console.error("GetProjectFuzzing failed:", caught);
+    error(502, grpcProblem(caught));
+  }
 };
 
 export const actions: Actions = {

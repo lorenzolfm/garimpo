@@ -311,6 +311,10 @@ impl Permission {
     pub const RUNS_GET_PROJECT_FUZZING: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetProjectFuzzing);
 
+    pub const RUNS_GET_PROJECT_FUZZ_SUMMARY: Self = Self(
+        database::queries::admin_user_permissions::PermissionMethod::RunsGetProjectFuzzSummary,
+    );
+
     pub const RUNS_GET_CRASH_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetCrashReport);
 
@@ -320,7 +324,7 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 53] = [
+    pub const CONTROL_PLANE: [Self; 54] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
         Self::CONTROL_UPDATE_WORKER,
@@ -371,6 +375,7 @@ impl Permission {
         Self::RUNS_GET_ARTIFACT_PAYLOAD,
         Self::RUNS_GET_RUN_FUZZ_SUMMARY,
         Self::RUNS_GET_PROJECT_FUZZING,
+        Self::RUNS_GET_PROJECT_FUZZ_SUMMARY,
         Self::RUNS_GET_CRASH_REPORT,
         Self::RUNS_LIST_MUTATION_JOBS,
         Self::RUNS_GET_MUTATION_REPORT,

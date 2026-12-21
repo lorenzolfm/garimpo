@@ -913,7 +913,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       props: {
         data: {
           project: { slug: "garimpo" },
-          fuzzing: { targets: [], unacknowledgedCrashes: [] },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
           runsProblem: null,
           recentRuns: [
             {

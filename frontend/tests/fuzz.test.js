@@ -35,6 +35,9 @@ let mutationJobs = 1;
 /** @type {bigint[]} */
 let reportRequests = [];
 let acknowledged = false;
+let mockTotalOccurrenceCount = 2;
+let getProjectFuzzingCalls = 0;
+let getProjectFuzzSummaryCalls = 0;
 /** @type {string | undefined} */
 let mockConfigSyncError = undefined;
 /** @type {{ seconds: bigint; nanos: number } | undefined} */
@@ -441,6 +444,7 @@ before(async () => {
     },
 
     GetProjectFuzzing: ({ request }) => {
+      getProjectFuzzingCalls += 1;
       if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
         throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
       }
@@ -502,6 +506,18 @@ before(async () => {
         ],
         unacknowledgedCrashes: acknowledged ? [] : [group],
         acknowledgedCrashes: acknowledged ? [group] : [],
+      };
+    },
+
+    GetProjectFuzzSummary: ({ request }) => {
+      getProjectFuzzSummaryCalls += 1;
+      if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+        throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+      }
+      return {
+        project: sampleProject(),
+        fuzzTargetCount: 1,
+        unacknowledgedCrashGroupCount: acknowledged ? 0 : 1,
       };
     },
 
@@ -570,6 +586,7 @@ before(async () => {
             createdAt: { seconds: 1_700_000_000n, nanos: 0 },
           },
         ],
+        totalOccurrenceCount: mockTotalOccurrenceCount,
       };
     },
 
@@ -642,6 +659,9 @@ beforeEach(() => {
   mutationJobs = 1;
   reportRequests = [];
   acknowledged = false;
+  mockTotalOccurrenceCount = 2;
+  getProjectFuzzingCalls = 0;
+  getProjectFuzzSummaryCalls = 0;
   acknowledgeCalls = [];
 });
 
@@ -731,9 +751,6 @@ describe("fuzzing pure helpers", () => {
       { signature: "s2", targetName: "parse_manifest", kind: "oom" },
       { signature: "s3", targetName: "eval_nix_expr", kind: "timeout" },
     ];
-    const largeGroup = [{ signature: "s1", occurrenceCount: 120 }];
-    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "s1", 64), 120);
-    assert.equal(fuzzLib.crashGroupOccurrenceCount(largeGroup, "missing", 3), 3);
     assert.deepEqual(fuzzLib.collectCrashTargets(sampleCrashes, [{ name: "decode_wire_frame" }]), [
       "decode_wire_frame",
       "eval_nix_expr",
@@ -958,6 +975,98 @@ describe("fuzzing results UI", () => {
     });
     assert.equal(unauth.status, 303);
     assert.match(unauth.headers.get("location") ?? "", /^\/login/);
+  });
+
+  it("skips GetProjectFuzzing on non-fuzzing routes and omits full fuzzing", async () => {
+    for (const path of [
+      `/projects/${slug}`,
+      `/projects/${slug}/mutants`,
+      `/projects/${slug}/crashes/${artifactId}`,
+    ]) {
+      getProjectFuzzingCalls = 0;
+      getProjectFuzzSummaryCalls = 0;
+      const res = await visit(path);
+      assert.equal(res.status, 200, `${path} should return 200`);
+      assert.equal(getProjectFuzzingCalls, 0, `${path} must not call GetProjectFuzzing`);
+      assert.equal(getProjectFuzzSummaryCalls, 1, `${path} should call GetProjectFuzzSummary once`);
+
+      const dataRes = await fetch(`${origin}${path}/__data.json`, {
+        headers: { origin, cookie: `garimpo_session=${token}` },
+      });
+      assert.equal(dataRes.status, 200);
+      const dataText = await dataRes.text();
+      assert.doesNotMatch(dataText, /"unacknowledgedCrashes"/);
+      assert.doesNotMatch(dataText, /"acknowledgedCrashes"/);
+      assert.match(dataText, /"fuzzTargetCount"/);
+      assert.match(dataText, /"unacknowledgedCrashCount"/);
+    }
+
+    getProjectFuzzingCalls = 0;
+    getProjectFuzzSummaryCalls = 0;
+    const fuzzingRes = await visit(`/projects/${slug}/fuzzing`);
+    assert.equal(fuzzingRes.status, 200);
+    assert.equal(getProjectFuzzSummaryCalls, 1);
+    assert.equal(getProjectFuzzingCalls, 1);
+  });
+
+  it("maps totalOccurrenceCount above CRASH_OCCURRENCES_MAX in crashReportView", async () => {
+    const serverFuzz = await vite.ssrLoadModule("/src/lib/server/fuzz.ts");
+    const baseReport = {
+      project: sampleProject(),
+      artifact: {
+        publicId: artifactId,
+        jobPublicId,
+        kind: 1,
+        relativePath: `projects/fuzzdemo/crashes/r2/${crashFilename}`,
+        sizeBytes: BigInt(crashBytes.byteLength),
+        sha256: new Uint8Array(32).fill(0xaa),
+        metadataJson: "{}",
+        createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+      },
+      runId: 42n,
+      runPublicId,
+      jobId: 102n,
+      jobPublicId,
+      targetName: "cbor_reader",
+      commitSha,
+      commitUrl: `https://github.com/lorenzolfm/fuzzdemo/commit/${commitSha}`,
+      kind: 1,
+      filename: crashFilename,
+      sha256Hex: "deadbeef".repeat(8),
+      signature: crashSignature,
+      stackLines: [],
+      reproducerCommand: "cargo fuzz run cbor_reader crash",
+      regressionTest: "#[test] fn t() {}",
+      occurrences: [
+        {
+          artifactPublicId: artifactId,
+          runId: 42n,
+          jobId: 102n,
+          commitSha,
+          createdAt: { seconds: 1_700_086_400n, nanos: 0 },
+        },
+        {
+          artifactPublicId: "01900000-0000-7000-8000-000000000099",
+          runId: 41n,
+          jobId: 101n,
+          commitSha,
+          createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+        },
+      ],
+      totalOccurrenceCount: 120,
+    };
+    const mapped = serverFuzz.crashReportView(baseReport);
+    assert.equal(mapped.totalOccurrenceCount, 120);
+    assert.equal(
+      fuzzLib.acknowledgeConfirmPrompt(mapped.totalOccurrenceCount),
+      "Acknowledge all 120 occurrences?",
+    );
+    const omitted = serverFuzz.crashReportView({ ...baseReport, totalOccurrenceCount: 0 });
+    assert.equal(omitted.totalOccurrenceCount, 2);
+    assert.throws(
+      () => serverFuzz.crashReportView({ ...baseReport, totalOccurrenceCount: 1 }),
+      /total_occurrence_count \(1\) is less than occurrences length \(2\)/,
+    );
   });
 
   it("renders garimpo.toml sync error banner across project tabs when present", async () => {
