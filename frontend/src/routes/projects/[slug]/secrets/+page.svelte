@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import {
@@ -14,7 +15,6 @@
     TextareaInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import {
     PROJECT_SECRET_PLAINTEXT_BYTES_MAX,
     defaultBranchPatternFor,
@@ -421,7 +421,7 @@
             {secret.branchPattern}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-muted">
-            {formatTimestamp(secret.updatedAt)}
+            <Timestamp iso={secret.updatedAt} />
           </td>
           <td class="px-4 py-3 text-right">
             <div class="inline-flex flex-wrap items-center justify-end gap-2">

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { navigating } from "$app/state";
   import {
@@ -19,7 +20,6 @@
     RUN_TRIGGERS,
     buildRunsUrl,
     formatDuration,
-    formatTime,
     isTerminalRun,
     isValidActorFilter,
     isValidBranchFilter,
@@ -546,7 +546,7 @@
             {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-            {formatTime(run.createdAt)}
+            <Timestamp iso={run.createdAt} />
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
             {formatDuration(run.startedAt, run.finishedAt, now)}

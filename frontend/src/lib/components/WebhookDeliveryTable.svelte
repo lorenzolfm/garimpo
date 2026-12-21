@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick, untrack } from "svelte";
   import {
@@ -122,20 +123,6 @@
       event.preventDefault();
       void cancelReplayConfirm(replayState.deliveryId);
     }
-  }
-
-  function formatTimestamp(iso: string | null): string {
-    if (!iso) {
-      return "—";
-    }
-    const parsed = new Date(iso);
-    if (Number.isNaN(parsed.getTime())) {
-      return iso;
-    }
-    return parsed
-      .toISOString()
-      .replace("T", " ")
-      .replace(/\.\d{3}Z$/, " UTC");
   }
 
   function linkedRunId(delivery: WebhookDeliveryView): string | null {
@@ -285,7 +272,7 @@
                     <span>{delivery.deliveryId}</span>
                     <CopyButton value={delivery.deliveryId} label="Copy ID" />
                   </span>
-                  <span>{formatTimestamp(delivery.receivedAt)}</span>
+                  <span><Timestamp iso={delivery.receivedAt} /></span>
                   {#if mode === "unmatched" && delivery.githubRepoId}
                     <span class="font-mono">repo #{delivery.githubRepoId}</span>
                   {/if}
@@ -402,7 +389,7 @@
               <div class="flex flex-wrap items-center gap-3">
                 <span>Payload: {formatPayloadBytes(delivery.payloadBytes)}</span>
                 {#if delivery.payloadAvailable && delivery.payloadExpiresAt}
-                  <span>Retained until {formatTimestamp(delivery.payloadExpiresAt)}</span>
+                  <span>Retained until <Timestamp iso={delivery.payloadExpiresAt} /></span>
                 {:else if disabledReason}
                   <span>{disabledReason}</span>
                 {/if}

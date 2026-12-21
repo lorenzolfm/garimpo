@@ -21,6 +21,7 @@ service WorkerService {
   rpc UploadJobArtifact(stream UploadJobArtifactRequest) returns (UploadJobArtifactResponse);
   rpc ListUpstreamArtifacts(ListUpstreamArtifactsRequest) returns (ListUpstreamArtifactsResponse);
   rpc GetUpstreamArtifact(GetUpstreamArtifactRequest) returns (stream GetUpstreamArtifactResponse);
+  rpc UpsertRunAnnotations(UpsertRunAnnotationsRequest) returns (UpsertRunAnnotationsResponse);
 }
 
 message PairRequest {
@@ -352,4 +353,20 @@ message GetUpstreamArtifactResponse {
     UpstreamJobArtifact artifact = 1;
     bytes chunk = 2;
   }
+}
+
+message RunAnnotationInput {
+  string context = 1;
+  AnnotationStyle style = 2;
+  string markdown = 3;
+}
+
+message UpsertRunAnnotationsRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  repeated RunAnnotationInput annotations = 3;
+}
+
+message UpsertRunAnnotationsResponse {
+  repeated RunAnnotation annotations = 1;
 }

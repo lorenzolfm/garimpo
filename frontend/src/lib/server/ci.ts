@@ -28,9 +28,11 @@ import type {
 import {
   RUNS_SHOW_MAX,
   parseStepArtifactPath,
+  type AnnotationStyle as AnnotationStyleName,
   type JobView,
   type LogChunkView,
   type LogStreamName,
+  type RunAnnotationView,
   type RunView,
   type StepArtifactView,
 } from "$lib/runs";
@@ -62,10 +64,12 @@ import type {
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  RunAnnotation,
   WebhookDelivery,
   Worker,
 } from "$lib/proto/garimpo/v1/types";
 import {
+  AnnotationStyle,
   InsightMetric,
   InsightOptionEffort,
   InsightSignalKind,
@@ -190,6 +194,49 @@ export function runJobViews(
     ...jobView(job),
     waitsForDeployWorker: waiting.has(job.id),
   }));
+}
+
+function annotationStyleName(style: AnnotationStyle): AnnotationStyleName {
+  switch (style) {
+    case AnnotationStyle.INFO:
+      return "info";
+    case AnnotationStyle.SUCCESS:
+      return "success";
+    case AnnotationStyle.WARNING:
+      return "warning";
+    case AnnotationStyle.ERROR:
+      return "error";
+    default:
+      throw new InvalidResponseError(`Unknown AnnotationStyle: ${String(style)}`);
+  }
+}
+
+export function runAnnotationView(annotation: RunAnnotation): RunAnnotationView {
+  if (annotation.id <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.id must be positive: ${annotation.id}`);
+  }
+  if (annotation.runId <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.run_id must be positive: ${annotation.runId}`);
+  }
+  if (annotation.jobId <= 0n) {
+    throw new InvalidResponseError(`RunAnnotation.job_id must be positive: ${annotation.jobId}`);
+  }
+  if (annotation.context.length === 0) {
+    throw new InvalidResponseError("RunAnnotation.context must be non-empty");
+  }
+  if (annotation.markdown.length === 0) {
+    throw new InvalidResponseError("RunAnnotation.markdown must be non-empty");
+  }
+  return {
+    id: annotation.id.toString(),
+    runId: annotation.runId.toString(),
+    jobId: annotation.jobId.toString(),
+    context: annotation.context,
+    style: annotationStyleName(annotation.style),
+    markdown: annotation.markdown,
+    createdAt: iso(annotation.createdAt),
+    updatedAt: iso(annotation.updatedAt),
+  };
 }
 
 function streamName(stream: JobLogStream): LogStreamName {

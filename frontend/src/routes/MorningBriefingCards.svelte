@@ -1,6 +1,6 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
   import {
@@ -338,7 +338,7 @@
                       </p>
                     </div>
                     <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                      {formatTimestamp(item.finishedAt ?? item.createdAt)}
+                      <Timestamp iso={item.finishedAt ?? item.createdAt} />
                     </span>
                   </a>
                 </li>
@@ -355,7 +355,7 @@
                       <p class={rowTitleClass}>{item.projectSlug}</p>
                       {#if item.errorAt}
                         <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                          {formatTimestamp(item.errorAt)}
+                          <Timestamp iso={item.errorAt} />
                         </span>
                       {/if}
                     </div>
@@ -568,7 +568,7 @@
                         </span>
                       </p>
                       <p class="truncate font-mono text-xs text-fg-secondary">
-                        {formatTimestamp(slot.startsAt)}
+                        <Timestamp iso={slot.startsAt} />
                       </p>
                     </div>
                     <StatusBadge

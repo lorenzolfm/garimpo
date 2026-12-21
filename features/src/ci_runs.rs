@@ -51,6 +51,7 @@ pub struct RunDetail {
     pub run: database::queries::ci_runs::RunRecord,
     pub jobs: Vec<database::queries::ci_runs::JobRecord>,
     pub deploy_waits: database::queries::ci_runs::DeployWaits,
+    pub annotations: Vec<database::queries::ci_runs::RunAnnotationRecord>,
     pub mcp_actions: Vec<database::queries::mcp_actions::RunAction>,
 }
 
@@ -71,6 +72,7 @@ pub async fn get_run(
                 run: run.run,
                 jobs: run.jobs,
                 deploy_waits: run.deploy_waits,
+                annotations: run.annotations,
                 mcp_actions,
             };
             Ok((Some(detail), Some(project_slug)))
@@ -1243,6 +1245,22 @@ pub async fn read_log_chunks(
 ) -> Result<Vec<database::queries::ci_runs::JobLogChunk>, database::Error> {
     pool.read(async move |connection| {
         database::queries::ci_runs::read_log_chunks(connection, job_id, after_seq, limit).await
+    })
+    .await
+}
+
+pub async fn upsert_run_annotations(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    inputs: Vec<database::queries::ci_runs::UpsertRunAnnotationInput>,
+) -> Result<database::queries::ci_runs::UpsertRunAnnotationsOutcome, database::Error> {
+    pool.write(async move |connection| {
+        database::queries::ci_runs::upsert_run_annotations(
+            connection, worker_id, job_id, lease_id, &inputs,
+        )
+        .await
     })
     .await
 }

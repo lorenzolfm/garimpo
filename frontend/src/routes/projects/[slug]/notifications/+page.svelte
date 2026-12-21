@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import {
@@ -15,7 +16,6 @@
     TextInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import { formatTimestamp } from "$lib/format";
   import {
     CHANNEL_NAME_MAX_LENGTH,
     TRIGGER_EVENT_OPTIONS,
@@ -675,7 +675,7 @@
                 />
                 {#if channel.lastDeliveryAt}
                   <p class="font-mono text-xs text-fg-muted">
-                    {formatTimestamp(channel.lastDeliveryAt)}
+                    <Timestamp iso={channel.lastDeliveryAt} />
                   </p>
                 {/if}
               </div>
@@ -698,7 +698,7 @@
                 {/if}
                 {#if channel.lastDeliveryAt}
                   <p class="font-mono text-xs text-fg-muted">
-                    {formatTimestamp(channel.lastDeliveryAt)}
+                    <Timestamp iso={channel.lastDeliveryAt} />
                   </p>
                 {/if}
               </div>

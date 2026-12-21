@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
   import { tick, untrack } from "svelte";
@@ -33,7 +34,7 @@
     type CopyFeedback,
     type StarterCiTemplateId,
   } from "$lib/projects";
-  import { formatTime, shortSha, stateTone } from "$lib/runs";
+  import { shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -392,7 +393,7 @@
                       {#if defaultBranchRun.createdAt}
                         <span aria-hidden="true" class="text-fg-muted">·</span>
                         <span class="font-mono text-fg-muted">
-                          {formatTime(defaultBranchRun.createdAt)}
+                          <Timestamp iso={defaultBranchRun.createdAt} />
                         </span>
                       {/if}
                     </a>

@@ -106,7 +106,7 @@ describe("classifyBackendError", () => {
   }
 });
 
-describe("overview state derivation and timestamp formatting", () => {
+describe("overview state derivation", () => {
   it("models checking, connected, error, and retrying states cleanly", () => {
     const checking = backendStatus.deriveOverviewState(undefined, true);
     assert.equal(checking.kind, "checking");
@@ -132,12 +132,6 @@ describe("overview state derivation and timestamp formatting", () => {
     assert.equal(retrying.checking, true);
     assert.equal(retrying.status, errorStatus);
     assert.deepEqual(retrying.badge, { tone: "neutral", label: "Checking control plane…" });
-  });
-
-  it("formats midnight in 00..23 hour cycle and replaces invalid timestamps", () => {
-    const localMidnight = new Date(2026, 11, 13, 0, 5, 12).toISOString();
-    assert.equal(backendStatus.formatCheckedAt(localMidnight), "00:05:12");
-    assert.equal(backendStatus.formatCheckedAt("not-a-timestamp"), "—");
   });
 });
 

@@ -28,10 +28,13 @@ import {
 
 export { grpcStatus as GrpcStatus };
 
+const GRPC_MAX_RECEIVE_MESSAGE_BYTES = 8 * 1024 * 1024;
+
 const CHANNEL_OPTIONS = {
   "grpc.keepalive_time_ms": 60_000,
   "grpc.keepalive_timeout_ms": 20_000,
   "grpc.keepalive_permit_without_calls": 1,
+  "grpc.max_receive_message_length": GRPC_MAX_RECEIVE_MESSAGE_BYTES,
 };
 
 const TIMEOUT_MS_DEFAULT = 5_000;

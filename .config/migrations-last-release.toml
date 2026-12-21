@@ -42,5 +42,6 @@ migrations = [
   "2026-12-20-193000-0000_skip_waiting_deploy",
   "2026-12-20-194500-0000_log_receipt_time",
   "2026-12-20-213000-0000_step_retries",
-  "2026-12-20-220000-0000_control_plane_admin_permissions",
+  "2026-12-20-233000-0000_lost_lease_retries",
+  "2026-12-20-234500-0000_control_plane_admin_permissions",
 ]

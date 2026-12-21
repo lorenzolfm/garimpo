@@ -12,6 +12,7 @@ import {
   listWorkers,
   parseId,
   projectMode,
+  runAnnotationView,
   runJobViews,
   runView,
 } from "$lib/server/ci";
@@ -91,6 +92,7 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       pageTitle: `Run #${response.run.id}`,
       run: runView(response.run),
       jobs,
+      annotations: (response.annotations ?? []).map(runAnnotationView),
       workerNames,
       fuzzSummaries,
       project:

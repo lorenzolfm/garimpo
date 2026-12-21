@@ -206,6 +206,7 @@ before(async () => {
         mcpActions: [
           { tool: "rerun_job", tokenName: "repair", at: { seconds: 1_700_086_405n, nanos: 0 } },
         ],
+        annotations: [],
         jobs: [
           {
             id: request.runId === 43n ? 103n : 102n,
@@ -973,7 +974,7 @@ describe("fuzzing results UI", () => {
         assert.equal(res.status, 200);
         assert.match(html, /garimpo\.toml sync failed/);
         assert.match(html, /unknown field `bogus_key`/);
-        assert.match(html, /Last failed 2023-11-15 22:13:20 UTC/);
+        assert.match(html, /Last failed .*2023-11-15 22:13:20 UTC/);
       }
     } finally {
       mockConfigSyncError = undefined;

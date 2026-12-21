@@ -1,3 +1,4 @@
+import { formatTimestamp } from "$lib/format";
 import {
   AnsiStreamParser,
   sanitizeAnsiStream,
@@ -278,11 +279,11 @@ export function indexLogLines(segments: readonly LogSegment[], lineOffset = 0): 
   return lines;
 }
 
-export function logTimeLabel(receivedAt: string, startedAt: string | null): string {
-  const utc = receivedAt.slice(11, 23) + "Z";
-  if (startedAt === null) return utc;
+export function logTimeLabel(receivedAt: string, startedAt: string | null, zone: string): string {
+  const clock = formatTimestamp(receivedAt, zone, "log");
+  if (startedAt === null) return clock;
   const elapsed = Date.parse(receivedAt) - Date.parse(startedAt);
-  return elapsed < 0 ? utc : `${utc} +${(elapsed / 1000).toFixed(3)}s`;
+  return elapsed < 0 ? clock : `${clock} +${(elapsed / 1000).toFixed(3)}s`;
 }
 
 export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {

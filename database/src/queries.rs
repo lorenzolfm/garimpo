@@ -97,6 +97,13 @@ pub(crate) mod sql_functions {
 
     diesel::define_sql_function! {
         #[sql_name = "octet_length"]
+        fn annotation_octet_length(
+            data: crate::schema::sql_types::AnnotationMarkdown,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "octet_length"]
         fn chunk_octet_length(
             data: crate::schema::sql_types::JobLogChunkData,
         ) -> diesel::sql_types::Integer;
@@ -141,6 +148,30 @@ pub(crate) mod sql_functions {
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Nullable<diesel::sql_types::Timestamptz>,
         ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "cardinality"]
+        fn text_array_cardinality(
+            array: diesel::sql_types::Nullable<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            >,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "coalesce"]
+        fn coalesce_integer(
+            value: diesel::sql_types::Nullable<diesel::sql_types::Integer>,
+            fallback: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "int4"]
+        fn smallint_to_integer(
+            value: diesel::sql_types::SmallInt,
+        ) -> diesel::sql_types::Integer;
     }
 
     diesel::define_sql_function! {

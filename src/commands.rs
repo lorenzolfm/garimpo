@@ -21,8 +21,9 @@ commands:
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
   admin worker update --machine <name> [--pause | --resume] [--drain]
-                          [--max-concurrency <n>] [--label <label>...]
-                          update worker pause, drain, concurrency, or labels
+                          [--fallback | --no-fallback] [--max-concurrency <n>]
+                          [--label <label>...]
+                          update worker pause, drain, fallback, concurrency, or labels
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
@@ -633,6 +634,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     let mut machine: Option<&str> = None;
     let mut paused: Option<bool> = None;
     let mut drain: Option<bool> = None;
+    let mut fallback: Option<bool> = None;
     let mut max_concurrency: Option<database::types::ci::MaxConcurrency> = None;
     let mut labels_raw: Vec<String> = Vec::new();
     let mut index = 0;
@@ -670,6 +672,26 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
                 return Err(UsageError::InvalidWorkerArgs("--drain specified twice"));
             }
             drain = Some(true);
+        } else if arg == "--fallback" {
+            if fallback == Some(true) {
+                return Err(UsageError::InvalidWorkerArgs("--fallback specified twice"));
+            }
+            if fallback == Some(false) {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--fallback and --no-fallback cannot be combined",
+                ));
+            }
+            fallback = Some(true);
+        } else if arg == "--no-fallback" {
+            if fallback == Some(false) {
+                return Err(UsageError::InvalidWorkerArgs("--no-fallback specified twice"));
+            }
+            if fallback == Some(true) {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--fallback and --no-fallback cannot be combined",
+                ));
+            }
+            fallback = Some(false);
         } else if arg == "--max-concurrency" || arg.starts_with("--max-concurrency=") {
             if max_concurrency.is_some() {
                 return Err(UsageError::InvalidWorkerArgs("--max-concurrency specified twice"));
@@ -712,9 +734,15 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
         })?)
     };
-    if paused.is_none() && drain.is_none() && max_concurrency.is_none() && labels.is_none() {
+    if paused.is_none()
+        && drain.is_none()
+        && fallback.is_none()
+        && max_concurrency.is_none()
+        && labels.is_none()
+    {
         return Err(UsageError::InvalidWorkerArgs(
-            "at least one of --pause, --resume, --drain, --max-concurrency, or --label is required",
+            "at least one of --pause, --resume, --drain, --fallback, --no-fallback, \
+             --max-concurrency, or --label is required",
         ));
     }
     Ok(WorkerUpdateArgs {
@@ -724,6 +752,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             max_concurrency,
             labels,
             drain,
+            fallback,
         },
     })
 }
@@ -1635,9 +1664,10 @@ async fn worker_list(
             .await
             .map_err(|error| format!("admin worker list: {error}"))?;
     for worker in workers {
+        let role = if worker.fallback { "\tfallback" } else { "" };
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}",
+            "{}\t{}\t{}\t{}/{}\t{}{role}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),
@@ -1721,11 +1751,13 @@ async fn worker_update(
                 worker.labels.as_slice().iter().map(database::types::ci::Label::as_str).collect();
             writeln!(
                 out,
-                "updated worker {} (id {}, status={}, paused={}, max_concurrency={}, labels={})",
+                "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
+                 labels={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
                 worker.lifecycle.paused(),
+                worker.fallback,
                 worker.max_concurrency.get(),
                 labels.join(","),
             )
@@ -3123,6 +3155,7 @@ mod tests {
                             .unwrap(),
                         ),
                         drain: Some(true),
+                        fallback: None,
                     },
                 }),
             )))
@@ -3137,6 +3170,37 @@ mod tests {
                         max_concurrency: None,
                         labels: None,
                         drain: None,
+                        fallback: None,
+                    },
+                }),
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "worker", "update", "--machine", "homelab-2", "--fallback"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: None,
+                        max_concurrency: None,
+                        labels: None,
+                        drain: None,
+                        fallback: Some(true),
+                    },
+                }),
+            )))
+        );
+        assert_eq!(
+            parse(&["admin", "worker", "update", "--machine=homelab-2", "--no-fallback"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: None,
+                        max_concurrency: None,
+                        labels: None,
+                        drain: None,
+                        fallback: Some(false),
                     },
                 }),
             )))
@@ -3169,6 +3233,10 @@ mod tests {
             &["admin", "worker", "update", "--machine", "nixos", "--pause", "--resume"][..],
             &["admin", "worker", "update", "--machine", "nixos", "--pause", "--pause"][..],
             &["admin", "worker", "update", "--machine", "nixos", "--drain", "--drain"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--fallback", "--fallback"][..],
+            &["admin", "worker", "update", "--machine", "nixos", "--no-fallback", "--no-fallback"]
+                [..],
+            &["admin", "worker", "update", "--machine", "nixos", "--fallback", "--no-fallback"][..],
             &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "0"][..],
             &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "257"][..],
             &["admin", "worker", "update", "--machine", "nixos", "--max-concurrency", "abc"][..],
@@ -3336,6 +3404,7 @@ mod tests {
                     max_concurrency: None,
                     labels: None,
                     drain: None,
+                    fallback: None,
                 },
             },
             &mut Vec::new(),
@@ -3410,6 +3479,7 @@ mod tests {
                         .unwrap(),
                     ),
                     drain: Some(true),
+                    fallback: Some(true),
                 },
             },
             &mut update_out,
@@ -3419,10 +3489,38 @@ mod tests {
         let updated_text = String::from_utf8(update_out).unwrap();
         assert!(
             updated_text.contains(
-                "status=draining, paused=true, max_concurrency=4, labels=workstation,nix"
+                "status=draining, paused=true, fallback=true, max_concurrency=4, \
+                 labels=workstation,nix"
             ),
             "{updated_text}"
         );
+
+        let mut list_out = Vec::new();
+        crate::commands::worker_list(&database, &sessions, &mut list_out).await.unwrap();
+        let listed = String::from_utf8(list_out).unwrap();
+        assert!(listed.contains("\tnixos\tdraining\tlinux/x86_64\t"), "{listed}");
+        assert!(listed.contains("\tfallback\n"), "{listed}");
+
+        let mut cleared_out = Vec::new();
+        crate::commands::worker_update(
+            &database,
+            &sessions,
+            &crate::commands::WorkerUpdateArgs {
+                machine: machine.clone(),
+                patch: database::queries::ci_workers::WorkerUpdate {
+                    paused: None,
+                    max_concurrency: None,
+                    labels: None,
+                    drain: None,
+                    fallback: Some(false),
+                },
+            },
+            &mut cleared_out,
+        )
+        .await
+        .unwrap();
+        let cleared_text = String::from_utf8(cleared_out).unwrap();
+        assert!(cleared_text.contains("fallback=false"), "{cleared_text}");
 
         crate::commands::worker_revoke(&database, &sessions, &machine, &mut Vec::new())
             .await
@@ -3437,6 +3535,7 @@ mod tests {
                     max_concurrency: None,
                     labels: None,
                     drain: None,
+                    fallback: None,
                 },
             },
             &mut Vec::new(),

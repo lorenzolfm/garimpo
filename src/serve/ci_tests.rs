@@ -855,6 +855,35 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
     let early = features::ci_runs::reap_stale(&pool).await.unwrap();
     assert_eq!(early.expired_leases, 0);
 
+    let mut active_lease_id = assignment.lease_id;
+    for retry in 1..=2 {
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
+        assert_eq!(reaped.expired_leases, 1);
+        let got = control
+            .get_run(bearer_request(crate::proto::GetRunRequest { run_id }, &admin_token))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+        assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+
+        let next = worker_client
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest {
+                    lease_ttl: Some(prost_types::Duration { seconds: 1, nanos: 0 }),
+                },
+                &paired.bearer_token,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .unwrap();
+        assert_eq!(next.lease_id, retry + 1);
+        active_lease_id = next.lease_id;
+    }
+
     tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
     let reaped = features::ci_runs::reap_stale(&pool).await.unwrap();
     assert_eq!(reaped.expired_leases, 1);
@@ -868,12 +897,20 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         .into_inner();
     assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Failed));
     assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::WorkerLost));
+    assert!(
+        got.jobs[0]
+            .summary_markdown
+            .as_deref()
+            .is_some_and(|summary| summary.contains("homelab-2")),
+        "{:?}",
+        got.jobs[0].summary_markdown,
+    );
 
     let late = worker_client
         .complete_job(bearer_request(
             crate::proto::CompleteJobRequest {
                 job_id: got.jobs[0].id,
-                lease_id: assignment.lease_id,
+                lease_id: active_lease_id,
                 outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
                     crate::proto::JobSucceededInput { summary_markdown: None },
                 )),

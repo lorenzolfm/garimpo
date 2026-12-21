@@ -1,13 +1,29 @@
 <script lang="ts">
-  import { parseMarkdown, type MarkdownInline, type MarkdownStrongChild } from "$lib/markdown";
+  import {
+    parseMarkdown,
+    type MarkdownInline,
+    type MarkdownStrongChild,
+    type TableAlignment,
+  } from "$lib/markdown";
 
   interface Props {
     content: string;
+    embedded?: boolean;
   }
 
-  let { content }: Props = $props();
+  let { content, embedded = false }: Props = $props();
 
   const blocks = $derived(parseMarkdown(content));
+
+  function alignClass(alignment: TableAlignment | undefined): string {
+    if (alignment === "right") {
+      return "text-right tabular-nums";
+    }
+    if (alignment === "center") {
+      return "text-center";
+    }
+    return "text-left";
+  }
 </script>
 
 {#snippet renderLeaf(node: MarkdownStrongChild)}
@@ -23,11 +39,22 @@
         >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(
             child,
           )}{/each}</strong
+      >{:else if node.type === "link"}<a
+        href={node.href}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="text-accent underline decoration-accent/40 underline-offset-2
+               hover:decoration-accent"
+        >{#each node.children as child, childIdx (childIdx)}{@render renderLeaf(child)}{/each}</a
       >{:else}{@render renderLeaf(node)}{/if}
   {/each}
 {/snippet}
 
-<div class="space-y-3 border-b border-zinc-800 bg-zinc-900/25 px-4 py-3.5 text-xs text-zinc-300">
+<div
+  class={embedded
+    ? "space-y-2.5 text-xs text-fg-secondary"
+    : "space-y-3 border-b border-zinc-800 bg-zinc-900/25 px-4 py-3.5 text-xs text-zinc-300"}
+>
   {#each blocks as block, idx (idx)}
     {#if block.type === "heading"}
       {#if block.level <= 2}
@@ -53,6 +80,34 @@
           </li>
         {/each}
       </ul>
+    {:else if block.type === "table"}
+      <div class="overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
+        <table class="w-full border-collapse text-xs">
+          <thead>
+            <tr class="border-b border-border-subtle bg-surface-header/70">
+              {#each block.headers as header, colIdx (colIdx)}
+                <th
+                  class={`px-3 py-2 font-mono text-[11px] font-medium text-fg-muted
+                          ${alignClass(block.alignments[colIdx])}`}
+                >
+                  {@render renderInline(header)}
+                </th>
+              {/each}
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-border-subtle">
+            {#each block.rows as row, rowIdx (rowIdx)}
+              <tr class="hover:bg-surface-elevated/50">
+                {#each row as cell, colIdx (colIdx)}
+                  <td class={`px-3 py-2 text-fg-primary ${alignClass(block.alignments[colIdx])}`}>
+                    {@render renderInline(cell)}
+                  </td>
+                {/each}
+              </tr>
+            {/each}
+          </tbody>
+        </table>
+      </div>
     {:else if block.type === "code_block"}
       <pre
         class="overflow-x-auto rounded-md border border-zinc-800 bg-zinc-950 px-3 py-2.5 font-mono

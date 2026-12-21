@@ -18,11 +18,9 @@
         assertion: PasskeyAssertionPayload;
       };
 
-  export interface StepUpSummaryItem {
-    label: string;
-    value: string;
-    mono?: boolean;
-  }
+  export type StepUpSummaryItem = { label: string; mono?: boolean } & (
+    { value: string; timestamp?: never } | { value?: string; timestamp: string }
+  );
 
   export class StepUpActionError extends Error {
     requiredPermission?: string;
@@ -36,6 +34,7 @@
 </script>
 
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import StepUpMethodToggle from "$lib/components/StepUpMethodToggle.svelte";
   import { AlertBanner, Button, SelectInput, TextInput } from "$lib/components/ui";
   import { trapDialogTabKey } from "$lib/focus-trap";
@@ -290,7 +289,11 @@
                   ? "break-all font-mono text-fg-primary"
                   : "font-medium text-fg-primary"}
               >
-                {item.value}
+                {#if item.timestamp !== undefined}
+                  {#if item.value}{item.value}{" · "}{/if}<Timestamp iso={item.timestamp} />
+                {:else}
+                  {item.value}
+                {/if}
               </dd>
             </div>
           {/each}

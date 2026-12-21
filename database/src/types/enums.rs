@@ -738,6 +738,42 @@ impl_pg_enum!(
     WebhookDeliveryStatus as "webhook_delivery_status" over WebhookDeliveryStatus
 );
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::AnnotationStyle)]
+pub enum AnnotationStyle {
+    Info,
+    Success,
+    Warning,
+    Error,
+}
+
+impl AnnotationStyle {
+    pub const ALL: &[Self] = &[Self::Info, Self::Success, Self::Warning, Self::Error];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+impl_pg_enum!(AnnotationStyle as "annotation_style" over AnnotationStyle);
+
 #[cfg(test)]
 mod tests {
     #[test]

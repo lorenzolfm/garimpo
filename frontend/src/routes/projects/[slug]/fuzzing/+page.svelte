@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { tick } from "svelte";
   import {
@@ -25,7 +26,7 @@
     shortCommit,
     shortSignature,
   } from "$lib/fuzz";
-  import { formatTime, stateTone } from "$lib/runs";
+  import { stateTone } from "$lib/runs";
   import type { ActionData, PageData } from "./$types";
 
   let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -274,7 +275,7 @@
 
             <td class="px-4 py-3 text-right align-top font-mono text-xs text-fg-muted">
               {#if last}
-                {formatTime(last.finishedAt ?? last.startedAt ?? last.createdAt)}
+                <Timestamp iso={last.finishedAt ?? last.startedAt ?? last.createdAt} />
               {:else}
                 —
               {/if}
@@ -471,15 +472,15 @@
                 <span aria-hidden="true">·</span>
                 <span>{formatBytes(crash.sizeBytes)}</span>
                 <span aria-hidden="true">·</span>
-                <span>last seen {formatTime(crash.lastSeenAt)}</span>
+                <span>last seen <Timestamp iso={crash.lastSeenAt} /></span>
                 {#if crash.occurrenceCount > 1 && crash.firstSeenAt}
                   <span aria-hidden="true">·</span>
-                  <span>first seen {formatTime(crash.firstSeenAt)}</span>
+                  <span>first seen <Timestamp iso={crash.firstSeenAt} /></span>
                 {/if}
                 {#if crash.acknowledgedAt}
                   <span aria-hidden="true">·</span>
                   <span class="text-status-ok-text">
-                    acknowledged {formatTime(crash.acknowledgedAt)}
+                    acknowledged <Timestamp iso={crash.acknowledgedAt} />
                   </span>
                 {/if}
               </div>

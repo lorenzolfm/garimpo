@@ -300,6 +300,24 @@ before the lease expires. A job that ends meanwhile keeps reporting its outcome 
 120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
 lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
 
+For CI jobs (`nix_eval`, `nix_build`, and `step`), lost leases are counted apart from
+failed attempts. Garimpo requeues a CI job up to two times after a lost lease even when
+`max_attempts` is `1`, without retrying if the job's own command later fails. On a third
+lost lease, the job ends as `worker_lost` and its summary names the workers it was lost
+on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and
+`mutation`) keep their previous behaviour and requeue only while `attempt < max_attempts`.
+
+To send lost-lease retries to a reliable machine, mark that worker as a fallback:
+
+```sh
+garimpo admin worker update --machine homelab-2 --fallback
+```
+
+Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
+fallback worker that matches its architecture, labels, and capabilities while such a
+worker is online, not paused, and accepting work. If no matching fallback worker is
+online and accepting work, any matching worker can lease it so the job never gets stuck.
+
 [Log uploads](#log-uploads) are retried for a shorter time than outcomes, so a long
 restart can leave a gap in a job's log.
 
@@ -308,6 +326,23 @@ the worker keeps trying to release its leases. A shorter stop grace period
 (`timeoutStopSec` in the Nix modules, 45 seconds by default, or
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
+
+## Step summaries and annotations
+
+A step can append Markdown to `$GARIMPO_STEP_SUMMARY` or its alias `$GITHUB_STEP_SUMMARY`.
+For separate reports, write files such as `warning.coverage.md` or `success.deploy.md` under
+`$GARIMPO_ANNOTATIONS_DIR`. A JSON file can also supply `context`, `style` and `markdown`.
+Use `info`, `success`, `warning` or `error` for the style. Keep credentials out of reports.
+
+The worker reads regular files up to 1 MiB each, ignores linked files and skips the annotation
+directory if it contains more than 128 entries. It processes filenames in sorted order and keeps
+up to 64 contexts and 2 MiB of Markdown per job. A nonempty step summary reserves the
+`step-summary` context and counts toward both limits. Requeuing a job clears its annotations.
+
+The server serializes uploads under the run lock and rejects a batch that would exceed
+512 contexts or 2 MiB of Markdown across the run. Replacing a context counts only its new size.
+These aggregate limits rely on the worker RPC as the only writer. The worker logs an upload
+failure and keeps the step result. The condensed check summary has a separate 65,535-byte limit.
 
 ## Log uploads
 

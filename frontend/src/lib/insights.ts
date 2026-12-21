@@ -372,13 +372,6 @@ export function insightStatus(insight: StitchInsightView): { label: string; tone
   return { label: stitchStageLabel(stage), tone: stitchStageTone(stage) };
 }
 
-export function formatResolution(insight: StitchInsightView): string | null {
-  if (insight.resolvedReason === undefined) return null;
-  const at = new Date(insight.resolvedAt ?? "");
-  if (Number.isNaN(at.getTime())) return insight.resolvedReason;
-  return `Resolved on ${PERIOD_DAY.format(at)}. ${insight.resolvedReason}`;
-}
-
 export function stitchStageTone(stage: StitchStage): StatusTone {
   switch (stage) {
     case "open":
@@ -425,7 +418,7 @@ export function formatBaselinePeriod(insight: StitchInsightView): string | null 
   if (baselineWindowStart === null || baselineWindowEnd === null) return null;
   const [start, end] = [baselineWindowStart, baselineWindowEnd].map((raw) => new Date(raw));
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime())) return null;
-  return `${PERIOD_DAY.format(start)} to ${PERIOD_DAY.format(end)}`;
+  return `${PERIOD_DAY.format(start)} to ${PERIOD_DAY.format(end)} UTC`;
 }
 
 export function formatConfidence(confidence: number): string {

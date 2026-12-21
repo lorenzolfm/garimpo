@@ -1,5 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
-import { formatDuration as formatDurationSeconds, formatTimestamp } from "$lib/format";
+import { formatDuration as formatDurationSeconds } from "$lib/format";
 
 export type RunView = {
   id: string;
@@ -116,9 +116,23 @@ export type LogChunkView = {
   data: string;
 };
 
+export type AnnotationStyle = "info" | "success" | "warning" | "error";
+
+export type RunAnnotationView = {
+  id: string;
+  runId: string;
+  jobId: string;
+  context: string;
+  style: AnnotationStyle;
+  markdown: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+};
+
 export type RunSnapshot = {
   run: RunView;
   jobs: JobView[];
+  annotations?: RunAnnotationView[];
 };
 
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
@@ -327,10 +341,6 @@ export function stateTone(state: string): StatusTone {
 
 export function shortSha(sha: string): string {
   return sha.slice(0, 12);
-}
-
-export function formatTime(iso: string | null): string {
-  return formatTimestamp(iso);
 }
 
 export function formatDuration(startIso: string | null, endIso: string | null, now: Date): string {

@@ -116,16 +116,3 @@ export function deriveOverviewState(
       : { tone: "error", label: status.label },
   };
 }
-
-export function formatCheckedAt(iso: string): string {
-  const parsed = new Date(iso);
-  if (Number.isNaN(parsed.getTime())) {
-    return "—";
-  }
-  return parsed.toLocaleTimeString([], {
-    hour: "2-digit",
-    minute: "2-digit",
-    second: "2-digit",
-    hourCycle: "h23",
-  });
-}
