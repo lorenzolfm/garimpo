@@ -284,6 +284,12 @@ impl PollSchedule {
     pub fn next_interval(self, current: std::time::Duration) -> std::time::Duration {
         current.saturating_mul(self.multiplier).min(self.max)
     }
+
+    fn assert_valid(self) {
+        assert!(!self.initial.is_zero());
+        assert!(self.max >= self.initial);
+        assert!(self.multiplier >= 1);
+    }
 }
 
 pub async fn run_batch_command(
@@ -339,6 +345,26 @@ fn validate_spec_layout(
     Ok((corpus_rel, crashes_rel, reports_rel))
 }
 
+fn prepare_batch_dirs(
+    spec: &runner::RunSpec,
+    data_root: &std::path::Path,
+) -> Result<
+    (
+        artifacts::layout::RelativePath,
+        artifacts::layout::RelativePath,
+        artifacts::layout::RelativePath,
+    ),
+    BatchError,
+> {
+    let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
+    for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
+        verify_no_symlink_components(data_root, rel.as_str())?;
+        std::fs::create_dir_all(data_root.join(rel.as_str()))
+            .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
+    }
+    Ok((corpus_rel, crashes_rel, reports_rel))
+}
+
 pub async fn execute_batch_job<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
@@ -355,16 +381,8 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
     data_root: &std::path::Path,
     schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
-    assert!(!schedule.initial.is_zero());
-    assert!(schedule.max >= schedule.initial);
-    assert!(schedule.multiplier >= 1);
-    let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
-
-    for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
-        verify_no_symlink_components(data_root, rel.as_str())?;
-        std::fs::create_dir_all(data_root.join(rel.as_str()))
-            .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
-    }
+    schedule.assert_valid();
+    let _ = prepare_batch_dirs(spec, data_root)?;
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
     collect_after_submit(backend, spec, handle, data_root, schedule).await
@@ -552,53 +570,52 @@ async fn abandon_unstarted<R: runner::Runner>(
     BatchError::NeverStarted(block)
 }
 
-pub async fn execute_leased_batch_job<R: runner::Runner>(
+struct LeasedPollContext<'a> {
+    logs: &'a crate::upload::Sender,
+    stopper: &'a mut crate::process::Stopper,
+    log_failures: &'a mut LogReadFailures,
+    log_bytes: &'a mut Vec<u8>,
+    log_offset: &'a mut u64,
+}
+
+async fn poll_until_terminal<R: runner::Runner>(
     backend: &R,
     spec: &runner::RunSpec,
-    data_root: &std::path::Path,
+    handle: &runner::JobHandle,
     schedule: PollSchedule,
-    logs: &crate::upload::Sender,
-    stopper: &mut crate::process::Stopper,
-) -> Result<StreamedBatchReport, BatchError> {
-    assert!(!schedule.initial.is_zero());
-    assert!(schedule.max >= schedule.initial);
-    assert!(schedule.multiplier >= 1);
-    let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
-
-    for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
-        verify_no_symlink_components(data_root, rel.as_str())?;
-        std::fs::create_dir_all(data_root.join(rel.as_str()))
-            .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
-    }
-
-    let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
-    let mut log_failures = LogReadFailures::new(handle.clone());
+    mut leased: Option<LeasedPollContext<'_>>,
+) -> Result<(runner::JobState, Option<crate::process::StopCause>), BatchError> {
+    schedule.assert_valid();
     let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
     let mut final_state = None;
     let mut start = StartWatch::Unseen;
     let mut stopped_by = None;
-    let mut log_bytes = Vec::new();
-    let mut log_offset = 0_u64;
 
     for _ in 0..POLL_ITERATIONS_MAX {
-        if let Err(error) =
-            pump_available_logs(backend, &handle, &mut log_offset, &mut log_bytes, logs, 8).await
+        if let Some(ctx) = leased.as_mut()
+            && let Err(error) =
+                pump_available_logs(backend, handle, ctx.log_offset, ctx.log_bytes, ctx.logs, 8)
+                    .await
         {
-            log_failures.record(error);
+            ctx.log_failures.record(error);
         }
-        let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
+        let state = backend.poll(handle).await.map_err(BatchError::Runner)?;
         let now = tokio::time::Instant::now();
         if let Some(block) = start.observe(&state, now) {
-            logs.system(&format!("waiting for the batch job to start: {block}")).await;
+            if let Some(ctx) = leased.as_ref() {
+                ctx.logs.system(&format!("waiting for the batch job to start: {block}")).await;
+            } else {
+                tracing::warn!(%handle, %block, "batch job has not started");
+            }
         }
         if state.is_terminal() {
             final_state = Some(state);
             break;
         }
         if let Some(block) = start.grace_expired(now) {
-            return Err(abandon_unstarted(backend, &handle, block).await);
+            return Err(abandon_unstarted(backend, handle, block).await);
         }
         let Some(remaining) = poll_deadline.checked_duration_since(now) else {
             break;
@@ -607,39 +624,75 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
             break;
         }
         let sleep_for = current_interval.min(remaining);
-        tokio::select! {
-            biased;
-            cause = stopper.wait() => {
-                stopped_by = Some(cause);
-                if let Err(cancel_error) = backend.cancel(&handle).await {
-                    if spec.kind == runner::RunKind::Mutation {
-                        return Err(BatchError::Runner(cancel_error));
+        if let Some(ctx) = leased.as_mut() {
+            tokio::select! {
+                biased;
+                cause = ctx.stopper.wait() => {
+                    stopped_by = Some(cause);
+                    if let Err(cancel_error) = backend.cancel(handle).await {
+                        if spec.kind == runner::RunKind::Mutation {
+                            return Err(BatchError::Runner(cancel_error));
+                        }
+                        tracing::warn!(%cancel_error, %handle, "graceful batch cancel failed");
                     }
-                    tracing::warn!(%cancel_error, handle = %handle, "graceful batch cancel failed");
-                }
-                final_state = Some(match cause {
-                    crate::process::StopCause::TimedOut => runner::JobState::TimedOut,
-                    crate::process::StopCause::Cancelled
-                    | crate::process::StopCause::Shutdown
-                    | crate::process::StopCause::GateVetoed
-                    | crate::process::StopCause::LeaseLost => runner::JobState::Cancelled,
-                });
-                break;
-            },
-            () = tokio::time::sleep_until(now + sleep_for) => {},
+                    final_state = Some(match cause {
+                        crate::process::StopCause::TimedOut => runner::JobState::TimedOut,
+                        crate::process::StopCause::Cancelled
+                        | crate::process::StopCause::Shutdown
+                        | crate::process::StopCause::GateVetoed
+                        | crate::process::StopCause::LeaseLost => runner::JobState::Cancelled,
+                    });
+                    break;
+                },
+                () = tokio::time::sleep_until(now + sleep_for) => {},
+            }
+        } else {
+            tokio::time::sleep_until(now + sleep_for).await;
         }
         current_interval = schedule.next_interval(current_interval);
     }
 
     let Some(state) = final_state else {
-        if let Err(cancel_error) = backend.cancel(&handle).await {
+        if let Err(cancel_error) = backend.cancel(handle).await {
             return Err(BatchError::Runner(cancel_error));
         }
         return Err(BatchError::PollLimitExceeded);
     };
     if let Some(block) = start.timed_out_before_start(&state) {
-        return Err(abandon_unstarted(backend, &handle, block).await);
+        return Err(abandon_unstarted(backend, handle, block).await);
     }
+    Ok((state, stopped_by))
+}
+
+pub async fn execute_leased_batch_job<R: runner::Runner>(
+    backend: &R,
+    spec: &runner::RunSpec,
+    data_root: &std::path::Path,
+    schedule: PollSchedule,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> Result<StreamedBatchReport, BatchError> {
+    schedule.assert_valid();
+    let (corpus_rel, crashes_rel, _reports_rel) = prepare_batch_dirs(spec, data_root)?;
+
+    let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
+    let mut log_failures = LogReadFailures::new(handle.clone());
+    let mut log_bytes = Vec::new();
+    let mut log_offset = 0_u64;
+    let (state, stopped_by) = poll_until_terminal(
+        backend,
+        spec,
+        &handle,
+        schedule,
+        Some(LeasedPollContext {
+            logs,
+            stopper,
+            log_failures: &mut log_failures,
+            log_bytes: &mut log_bytes,
+            log_offset: &mut log_offset,
+        }),
+    )
+    .await?;
 
     let abandoned = matches!(
         stopped_by,
@@ -721,46 +774,7 @@ async fn collect_after_submit<R: runner::Runner>(
     data_root: &std::path::Path,
     schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
-    assert!(!schedule.initial.is_zero());
-    assert!(schedule.max >= schedule.initial);
-    assert!(schedule.multiplier >= 1);
-    let budget = poll_budget(spec.deadline_seconds);
-    let poll_deadline = tokio::time::Instant::now() + budget;
-    let mut current_interval = schedule.initial;
-    let mut final_state = None;
-    let mut start = StartWatch::Unseen;
-    for _ in 0..POLL_ITERATIONS_MAX {
-        let state = backend.poll(&handle).await.map_err(BatchError::Runner)?;
-        let now = tokio::time::Instant::now();
-        if let Some(block) = start.observe(&state, now) {
-            tracing::warn!(%handle, %block, "batch job has not started");
-        }
-        if state.is_terminal() {
-            final_state = Some(state);
-            break;
-        }
-        if let Some(block) = start.grace_expired(now) {
-            return Err(abandon_unstarted(backend, &handle, block).await);
-        }
-        let Some(remaining) = poll_deadline.checked_duration_since(now) else {
-            break;
-        };
-        if remaining.is_zero() {
-            break;
-        }
-        let sleep_for = current_interval.min(remaining);
-        tokio::time::sleep_until(now + sleep_for).await;
-        current_interval = schedule.next_interval(current_interval);
-    }
-    let Some(state) = final_state else {
-        if let Err(cancel_error) = backend.cancel(&handle).await {
-            return Err(BatchError::Runner(cancel_error));
-        }
-        return Err(BatchError::PollLimitExceeded);
-    };
-    if let Some(block) = start.timed_out_before_start(&state) {
-        return Err(abandon_unstarted(backend, &handle, block).await);
-    }
+    let (state, _) = poll_until_terminal(backend, spec, &handle, schedule, None).await?;
 
     let mut log_bytes = Vec::new();
     let mut offset = 0_u64;
@@ -1102,11 +1116,22 @@ fn format_sha256_hex(digest: &[u8; 32]) -> String {
     out
 }
 
-fn collect_crashes(
+struct CrashEntry {
+    relative_path: String,
+    filename: String,
+    path: std::path::PathBuf,
+}
+
+struct HashedCrashPayload {
+    sha256: [u8; 32],
+    sha256_hex: String,
+    size_bytes: u64,
+}
+
+fn list_crash_entries(
     data_root: &std::path::Path,
     crashes_dir: &std::path::Path,
-    fallback_kind: artifacts::libfuzzer::CrashKind,
-) -> Result<Vec<CollectedCrash>, BatchError> {
+) -> Result<Vec<CrashEntry>, BatchError> {
     match std::fs::symlink_metadata(crashes_dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
@@ -1121,7 +1146,7 @@ fn collect_crashes(
             return Err(BatchError::Io { context: "stat crashes directory", source });
         },
     }
-    let mut paths: Vec<(String, String, std::path::PathBuf)> = Vec::new();
+    let mut listed = Vec::new();
     let mut entries = std::fs::read_dir(crashes_dir)
         .map_err(|source| BatchError::Io { context: "read crashes directory", source })?;
     for _ in 0..DIR_ENTRIES_MAX {
@@ -1148,16 +1173,35 @@ fn collect_crashes(
         };
         let relative_path =
             artifacts::layout::RelativePath::parse(rel).map_err(BatchError::Layout)?;
-        paths.push((relative_path.as_str().to_owned(), filename, path));
+        listed.push(CrashEntry {
+            relative_path: relative_path.as_str().to_owned(),
+            filename,
+            path,
+        });
     }
     if entries.next().is_some() {
         return Err(BatchError::LimitExceeded("crashes directory entry count exceeds maximum"));
     }
-    paths.sort_by(|left, right| left.0.cmp(&right.0));
+    listed.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
+    Ok(listed)
+}
 
+fn hash_crash_payload(payload: &[u8]) -> HashedCrashPayload {
+    let sha256: [u8; 32] = sha2::Sha256::digest(payload).into();
+    let sha256_hex = format_sha256_hex(&sha256);
+    let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+    HashedCrashPayload { sha256, sha256_hex, size_bytes }
+}
+
+fn collect_crashes(
+    data_root: &std::path::Path,
+    crashes_dir: &std::path::Path,
+    fallback_kind: artifacts::libfuzzer::CrashKind,
+) -> Result<Vec<CollectedCrash>, BatchError> {
+    let entries = list_crash_entries(data_root, crashes_dir)?;
     let mut crashes: Vec<CollectedCrash> = Vec::new();
     let mut total_payload_bytes = 0_usize;
-    for (relative_path, filename, path) in paths {
+    for entry in entries {
         if crashes.len() >= CRASH_ARTIFACTS_PER_JOB_MAX {
             tracing::warn!(
                 limit = CRASH_ARTIFACTS_PER_JOB_MAX,
@@ -1165,27 +1209,28 @@ fn collect_crashes(
             );
             break;
         }
-        let payload =
-            read_bounded_regular_file(&path, CRASH_ARTIFACT_BYTES_MAX, "read crash artifact")?;
+        let payload = read_bounded_regular_file(
+            &entry.path,
+            CRASH_ARTIFACT_BYTES_MAX,
+            "read crash artifact",
+        )?;
         if total_payload_bytes.saturating_add(payload.len()) > CRASH_TOTAL_PAYLOAD_BYTES_MAX {
             tracing::warn!(
                 limit = CRASH_TOTAL_PAYLOAD_BYTES_MAX,
-                relative_path,
+                relative_path = entry.relative_path,
                 "crash payload total reached per-job memory cap; skipping remaining files",
             );
             break;
         }
         total_payload_bytes = total_payload_bytes.saturating_add(payload.len());
-        let sha256: [u8; 32] = sha2::Sha256::digest(&payload).into();
-        let sha256_hex = format_sha256_hex(&sha256);
-        let size_bytes = u64::try_from(payload.len()).unwrap_or(u64::MAX);
-        let kind = infer_crash_kind(&filename, fallback_kind);
+        let hashed = hash_crash_payload(&payload);
+        let kind = infer_crash_kind(&entry.filename, fallback_kind);
         crashes.push(CollectedCrash {
-            relative_path,
-            filename,
-            size_bytes,
-            sha256,
-            sha256_hex,
+            relative_path: entry.relative_path,
+            filename: entry.filename,
+            size_bytes: hashed.size_bytes,
+            sha256: hashed.sha256,
+            sha256_hex: hashed.sha256_hex,
             kind,
             payload,
         });
@@ -1199,60 +1244,21 @@ fn scan_crashes(
     data_root: &std::path::Path,
     crashes_dir: &std::path::Path,
 ) -> Result<Vec<RecordedCrash>, BatchError> {
-    match std::fs::symlink_metadata(crashes_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(BatchError::UnsafePath(format!(
-                    "crashes path is not a regular directory: {}",
-                    crashes_dir.display()
-                )));
-            }
-        },
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(source) => {
-            return Err(BatchError::Io { context: "stat crashes directory", source });
-        },
-    }
-    let mut crashes: Vec<RecordedCrash> = Vec::new();
-    let mut entries = std::fs::read_dir(crashes_dir)
-        .map_err(|source| BatchError::Io { context: "read crashes directory", source })?;
-    for _ in 0..DIR_ENTRIES_MAX {
-        let Some(entry) = entries.next() else {
-            crashes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
-            return Ok(crashes);
-        };
-        let entry =
-            entry.map_err(|source| BatchError::Io { context: "read crash entry", source })?;
-        let file_type = entry
-            .file_type()
-            .map_err(|source| BatchError::Io { context: "stat crash entry", source })?;
-        if !file_type.is_file() {
-            continue;
-        }
-        let path = entry.path();
-        let rel_path = path.strip_prefix(data_root).map_err(|error| {
-            BatchError::UnsafePath(format!("crash path escaped data root: {error}"))
-        })?;
-        let Some(rel) = rel_path.to_str() else {
-            return Err(BatchError::UnsafePath("crash path is not valid UTF-8".to_owned()));
-        };
-        let relative_path =
-            artifacts::layout::RelativePath::parse(rel).map_err(BatchError::Layout)?;
-        let bytes =
-            read_bounded_regular_file(&path, CRASH_ARTIFACT_BYTES_MAX, "read crash artifact")?;
-        let sha256: [u8; 32] = sha2::Sha256::digest(&bytes).into();
-        let sha256_hex = format_sha256_hex(&sha256);
-        let size_bytes = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    let entries = list_crash_entries(data_root, crashes_dir)?;
+    let mut crashes = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let bytes = read_bounded_regular_file(
+            &entry.path,
+            CRASH_ARTIFACT_BYTES_MAX,
+            "read crash artifact",
+        )?;
+        let hashed = hash_crash_payload(&bytes);
         crashes.push(RecordedCrash {
-            relative_path: relative_path.as_str().to_owned(),
-            size_bytes,
-            sha256_hex,
+            relative_path: entry.relative_path,
+            size_bytes: hashed.size_bytes,
+            sha256_hex: hashed.sha256_hex,
         });
     }
-    if entries.next().is_some() {
-        return Err(BatchError::LimitExceeded("crashes directory entry count exceeds maximum"));
-    }
-    crashes.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
     Ok(crashes)
 }
 
@@ -2115,5 +2121,113 @@ mod tests {
         assert_eq!(stats.corpus_count, 6);
         assert_eq!(stats.execs_per_sec, 2048);
         assert_eq!(lines.json_lines(), Vec::<serde_json::Value>::new());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn collect_after_submit_handles_start_block_grace_and_deadline_timeouts() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-collect-start-block").unwrap();
+        let schedule = crate::batch::PollSchedule::fixed(std::time::Duration::from_secs(1));
+
+        let spec = sample_spec(400);
+        let handle = runner::JobHandle::for_run(spec.run_id);
+        let mut polls = vec![runner::JobState::Pending, pull_block("ErrImagePull")];
+        polls.extend(std::iter::repeat_n(pull_block("ImagePullBackOff"), 1_000));
+        let backend = ScriptedBatchRunner::new(
+            polls.into_iter().map(ScriptedPoll::State).collect(),
+            Vec::new(),
+        );
+        let lines = CapturedLines::default();
+        let subscriber = crate::logging::subscriber(
+            crate::logging::LogFormat::Json,
+            tracing_subscriber::EnvFilter::new("warn"),
+            lines.clone(),
+        );
+        let started = tokio::time::Instant::now();
+        let err = crate::batch::collect_after_submit(&backend, &spec, handle, dir.path(), schedule)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert_eq!(
+            err.to_string(),
+            "batch job never started: ImagePullBackOff: failed to authorize: 401 Unauthorized",
+        );
+        assert_eq!(elapsed, std::time::Duration::from_secs(1) + crate::batch::START_GRACE);
+        assert!(backend.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        let events = lines.json_lines();
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0]["message"], "batch job has not started");
+        assert_eq!(events[1]["message"], "batch job has not started");
+
+        let deadline_spec = sample_spec(30);
+        let deadline_handle = runner::JobHandle::for_run(deadline_spec.run_id);
+        let mut deadline_polls = vec![runner::JobState::Pending; 10];
+        deadline_polls.push(runner::JobState::TimedOut);
+        let deadline_backend = ScriptedBatchRunner::new(
+            deadline_polls.into_iter().map(ScriptedPoll::State).collect(),
+            Vec::new(),
+        );
+        let deadline_err = crate::batch::collect_after_submit(
+            &deadline_backend,
+            &deadline_spec,
+            deadline_handle,
+            dir.path(),
+            schedule,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            deadline_err,
+            crate::batch::BatchError::NeverStarted(block) if block.reason() == "DeadlineExceeded"
+        ));
+        assert!(deadline_backend.cancelled.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn scan_crashes_handles_missing_dir_symlinks_and_sorted_sha256_output() {
+        let dir = crate::nix::TempDirGuard::create("garimpo-worker-scan-crashes").unwrap();
+        let missing = dir.path().join("projects/demo/crashes/missing");
+        assert_eq!(crate::batch::scan_crashes(dir.path(), &missing).unwrap(), Vec::new());
+
+        let target = dir.path().join("projects/demo/crashes/target");
+        std::fs::create_dir_all(&target).unwrap();
+        let symlink_dir = dir.path().join("projects/demo/crashes/symlinked");
+        std::os::unix::fs::symlink(&target, &symlink_dir).unwrap();
+        assert!(matches!(
+            crate::batch::scan_crashes(dir.path(), &symlink_dir),
+            Err(crate::batch::BatchError::UnsafePath(_))
+        ));
+
+        let regular_file = dir.path().join("projects/demo/crashes/not-a-dir");
+        std::fs::write(&regular_file, b"file").unwrap();
+        assert!(matches!(
+            crate::batch::scan_crashes(dir.path(), &regular_file),
+            Err(crate::batch::BatchError::UnsafePath(_))
+        ));
+
+        let crashes_dir = dir.path().join("projects/demo/crashes/run1");
+        std::fs::create_dir_all(crashes_dir.join("nested")).unwrap();
+        std::fs::write(crashes_dir.join("crash-z"), b"alpha").unwrap();
+        std::fs::write(crashes_dir.join("crash-a"), b"beta-payload").unwrap();
+
+        let recorded = crate::batch::scan_crashes(dir.path(), &crashes_dir).unwrap();
+        assert_eq!(
+            recorded,
+            vec![
+                crate::batch::RecordedCrash {
+                    relative_path: "projects/demo/crashes/run1/crash-a".to_owned(),
+                    size_bytes: 12,
+                    sha256_hex: crate::batch::hash_crash_payload(b"beta-payload").sha256_hex,
+                },
+                crate::batch::RecordedCrash {
+                    relative_path: "projects/demo/crashes/run1/crash-z".to_owned(),
+                    size_bytes: 5,
+                    sha256_hex: "8ed3f6ad685b959ead7022518e1af76cd816f8e8ec7ccdda1ed4018e8f2223f8"
+                        .to_owned(),
+                },
+            ],
+        );
     }
 }
