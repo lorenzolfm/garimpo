@@ -1770,6 +1770,7 @@ diesel::table! {
         webhook_role -> Nullable<WebhookRole>,
         superseded_by_run_id -> Nullable<Int8>,
         pr_sender_is_bot -> Nullable<Bool>,
+        inputs_json -> Nullable<Jsonb>,
     }
 }
 

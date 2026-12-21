@@ -37,37 +37,9 @@ const _: () = assert!(MAX_ARTIFACT_PATHS > 0);
 const _: () = assert!(MAX_STEP_ARTIFACT_DOWNLOADS > 0);
 const _: () = assert!(MAX_ARTIFACT_PATH_LEN > 0);
 
-const RESERVED_ENV_KEYS: [&str; 25] = [
-    "GARIMPO_WORKER_TOKEN",
-    "GARIMPO_PAIRING_TOKEN",
-    "GARIMPO_SANDBOX",
-    "GARIMPO_BASE_SHA",
-    "ACTIONS_RUNNER_INPUT_JITCONFIG",
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "NIX_REMOTE",
-    "NIX_CONFIG",
-    "NIX_USER_CONF_FILES",
-    "NIX_CONF_DIR",
-    "NIX_SSL_CERT_FILE",
-    "SSL_CERT_FILE",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DYNAMIC_WEAK",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "CONTAINERS_CONF",
-    "CONTAINERS_STORAGE_CONF",
-];
-
 #[must_use]
 pub(crate) fn is_reserved_env_key(key: &str) -> bool {
-    RESERVED_ENV_KEYS.contains(&key)
+    project_config::is_reserved_env_key(key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +80,7 @@ pub enum ConfigError {
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
     DependencyCycle(Vec<String>),
+    InvalidDispatchInput(project_config::DispatchInputError),
 }
 
 impl std::fmt::Display for ConfigError {
@@ -214,6 +187,7 @@ impl std::fmt::Display for ConfigError {
             Self::DependencyCycle(nodes) => {
                 write!(f, "dependency cycle detected among steps: {}", nodes.join(" -> "))
             },
+            Self::InvalidDispatchInput(error) => write!(f, "{error}"),
         }
     }
 }
@@ -302,7 +276,7 @@ impl EnvKey {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         validate_posix_env_name(raw)
             .map_err(|reason| ConfigError::InvalidEnvKey { key: raw.to_owned(), reason })?;
-        if RESERVED_ENV_KEYS.contains(&raw) {
+        if is_reserved_env_key(raw) {
             return Err(ConfigError::InvalidEnvKey {
                 key: raw.to_owned(),
                 reason: "reserved worker environment variable cannot be overridden",
@@ -330,7 +304,7 @@ impl SecretName {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         validate_posix_env_name(raw)
             .map_err(|reason| ConfigError::InvalidSecretName { name: raw.to_owned(), reason })?;
-        if RESERVED_ENV_KEYS.contains(&raw) {
+        if is_reserved_env_key(raw) {
             return Err(ConfigError::InvalidSecretName {
                 name: raw.to_owned(),
                 reason: "reserved worker environment variable cannot be used as a secret name",
@@ -639,6 +613,7 @@ impl std::fmt::Display for TriggerEvent {
 pub struct RunContext {
     pub event: TriggerEvent,
     pub ref_name: String,
+    pub inputs: std::collections::BTreeMap<String, String>,
 }
 
 impl RunContext {
@@ -647,12 +622,24 @@ impl RunContext {
         let ref_name = ref_name.into();
         let event =
             if ref_name.starts_with("refs/tags/") { TriggerEvent::Tag } else { TriggerEvent::Push };
-        Self { event, ref_name }
+        Self { event, ref_name, inputs: std::collections::BTreeMap::new() }
     }
 
     #[must_use]
     pub fn pull_request(ref_name: impl Into<String>) -> Self {
-        Self { event: TriggerEvent::PullRequest, ref_name: ref_name.into() }
+        Self {
+            event: TriggerEvent::PullRequest,
+            ref_name: ref_name.into(),
+            inputs: std::collections::BTreeMap::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn workflow_dispatch(
+        ref_name: impl Into<String>,
+        inputs: std::collections::BTreeMap<String, String>,
+    ) -> Self {
+        Self { event: TriggerEvent::WorkflowDispatch, ref_name: ref_name.into(), inputs }
     }
 
     #[must_use]
@@ -1084,6 +1071,7 @@ impl StepConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiConfig {
     pub nix: NixConfig,
+    pub inputs: project_config::DispatchInputSpecs,
     pub steps: Vec<StepConfig>,
 }
 
@@ -1099,6 +1087,7 @@ impl CiConfig {
     pub fn zero_config_flake(host_system: crate::NixSystem) -> Self {
         Self {
             nix: NixConfig { enabled: true, systems: vec![host_system], ..NixConfig::default() },
+            inputs: project_config::DispatchInputSpecs::default(),
             steps: Vec::new(),
         }
     }
@@ -1325,6 +1314,8 @@ impl CiConfig {
             Some(raw_nix) => parse_nix_config(raw_nix)?,
             None => NixConfig::default(),
         };
+        let inputs = project_config::validate_dispatch_inputs(raw.inputs)
+            .map_err(ConfigError::InvalidDispatchInput)?;
 
         let mut seen_steps = std::collections::BTreeSet::new();
         let mut group_members: std::collections::BTreeMap<StepName, Vec<StepName>> =
@@ -1389,7 +1380,7 @@ impl CiConfig {
             step.needs = resolved_needs;
         }
 
-        let config = Self { nix, steps };
+        let config = Self { nix, inputs, steps };
         config.validate_artifact_downloads()?;
         if config.nix.enabled {
             drop(config.topological_order()?);
@@ -2102,6 +2093,8 @@ const fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 struct RawCiConfig {
     nix: Option<RawNixConfig>,
+    #[serde(default)]
+    inputs: std::collections::BTreeMap<String, project_config::RawDispatchInput>,
     #[serde(default)]
     steps: Vec<RawStepConfig>,
 }
@@ -2847,6 +2840,52 @@ command = "echo cleanup"
         assert!(matches!(
             crate::config::CiConfig::parse_toml(unknown_when),
             Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+    }
+
+    #[test]
+    fn parses_typed_dispatch_inputs_and_rejects_invalid_definitions() {
+        let valid = r#"
+[nix]
+enabled = false
+
+[inputs.environment]
+type = "choice"
+description = "Target deployment environment"
+options = ["staging", "production"]
+default = "staging"
+required = true
+
+[inputs.benchmark_filter]
+type = "string"
+default = "parser_bench"
+
+[inputs.concurrency]
+type = "number"
+default = 4
+
+[inputs.dry_run]
+type = "boolean"
+default = true
+
+[[steps]]
+name = "run"
+command = "echo ok"
+"#;
+        let parsed = crate::config::CiConfig::parse_toml(valid).unwrap();
+        assert_eq!(parsed.inputs.len(), 4);
+        assert_eq!(parsed.inputs.get("environment").unwrap().default_value(), Some("staging"));
+
+        let unknown_field = "[inputs.env]\ntype = 'string'\nunknown_key = 1\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_field),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let bad_default = "[inputs.env]\ntype = 'choice'\noptions = ['a', 'b']\ndefault = 'c'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_default),
+            Err(crate::config::ConfigError::InvalidDispatchInput(_))
         ));
     }
 

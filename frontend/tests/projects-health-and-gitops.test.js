@@ -506,6 +506,7 @@ describe("projects page server loader with ListRuns", () => {
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
             createdAt: { seconds: 1_765_880_000n, nanos: 0 },
+            inputs: {},
           },
           {
             id: 204n,
@@ -518,6 +519,7 @@ describe("projects page server loader with ListRuns", () => {
             actor: "lorenzolfm",
             state: RunState.FAILED,
             createdAt: { seconds: 1_765_879_000n, nanos: 0 },
+            inputs: {},
           },
           {
             id: 199n,
@@ -530,6 +532,7 @@ describe("projects page server loader with ListRuns", () => {
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
             createdAt: { seconds: 1_765_870_000n, nanos: 0 },
+            inputs: {},
           },
           {
             id: 198n,
@@ -542,6 +545,7 @@ describe("projects page server loader with ListRuns", () => {
             actor: "lorenzolfm",
             state: RunState.SUCCEEDED,
             createdAt: { seconds: 1_765_869_000n, nanos: 0 },
+            inputs: {},
           },
         ],
       });
@@ -611,6 +615,7 @@ describe("projects page server loader with ListRuns", () => {
             headSha: "deadbeef1234567890abcdef1234567890abcdef",
             actor: "lorenzolfm",
             state: RunState.FAILED,
+            inputs: {},
           },
         ],
       });

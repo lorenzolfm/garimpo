@@ -348,10 +348,24 @@ pub(crate) async fn execute_step_with_masker(
     }
 
     let is_container = matches!(step.sandbox, crate::config::SandboxMode::Container(_));
+    let secret_keys: std::collections::BTreeSet<String> =
+        resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
+    let dispatch_env_keys: Vec<String> = context
+        .inputs
+        .keys()
+        .filter(|name| project_config::is_valid_dispatch_input_name(name))
+        .map(|name| project_config::dispatch_input_env_key(name))
+        .filter(|key| {
+            !crate::config::is_reserved_env_key(key)
+                && !secret_keys.contains(key)
+                && !step.env.keys().any(|env_key| env_key.as_str() == key)
+        })
+        .collect();
     let forwarded_env_keys: Vec<String> = step
         .env
         .keys()
         .map(|k| k.as_str().to_owned())
+        .chain(dispatch_env_keys)
         .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
         .chain(crate::step_summary::StepSummaryWorkspace::forwarded_env_keys().map(str::to_owned))
         .collect();
@@ -404,6 +418,7 @@ pub(crate) async fn execute_step_with_masker(
             &resolved_secrets,
             invocation.include_nix_vars,
         );
+        scrubbed.insert_dispatch_inputs(&context.inputs, &secret_keys);
         if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
             scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
         }
@@ -1095,5 +1110,52 @@ image = "alpine:3.21"
         assert!(container_inv.args.contains(&"GARIMPO_STEP_SUMMARY".to_owned()));
         assert!(container_inv.args.contains(&"GITHUB_STEP_SUMMARY".to_owned()));
         assert!(container_inv.args.contains(&"GARIMPO_ANNOTATIONS_DIR".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn injects_dispatch_inputs_as_env_vars_and_keeps_secret_precedence() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-dispatch-inputs-test").unwrap();
+        let toml = concat!(
+            "[nix]\n",
+            "enabled = false\n\n",
+            "[[steps]]\n",
+            "name = \"check\"\n",
+            "secrets = [\"GARIMPO_INPUT_TOKEN\"]\n",
+            "command = \"printf '%s|%s|%s\\n' ",
+            "\\\"$GARIMPO_INPUT_ENVIRONMENT\\\" ",
+            "\\\"$GARIMPO_INPUT_DRY_RUN\\\" ",
+            "\\\"$GARIMPO_INPUT_TOKEN\\\"\"\n",
+        );
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let mut inputs = std::collections::BTreeMap::new();
+        inputs.insert("environment".to_owned(), "staging".to_owned());
+        inputs.insert("dry_run".to_owned(), "true".to_owned());
+        inputs.insert("token".to_owned(), "override_attempt".to_owned());
+        let ctx = crate::config::RunContext::workflow_dispatch("refs/heads/main", inputs);
+        let mut secrets = crate::secrets::SecretStore::new();
+        secrets.insert(
+            crate::config::SecretName::parse("GARIMPO_INPUT_TOKEN").unwrap(),
+            crate::secrets::SecretValue::new("super_secret_token_value"),
+        );
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[0],
+            &ctx,
+            &exec_cfg,
+            &secrets,
+            &sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, crate::step::StepStatus::Succeeded);
+        let combined = sink.combined_text();
+        assert!(combined.contains("staging|true|[REDACTED]"), "unexpected logs: {combined}");
+        assert!(!combined.contains("super_secret_token_value"));
+        assert!(!combined.contains("override_attempt"));
     }
 }

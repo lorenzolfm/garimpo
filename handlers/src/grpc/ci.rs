@@ -5,8 +5,21 @@ const WATCH_BUFFER: usize = 32;
 const JOB_LOG_PAGES_MAX: u32 = 65_537;
 const UPLOAD_ARTIFACT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const UPLOAD_ARTIFACT_CHUNKS_MAX: usize = 4_096;
+const DISPATCH_INPUTS_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+const DISPATCH_INPUTS_CACHE_ENTRIES_MAX: usize = 256;
 
 const _: () = assert!(!UPLOAD_ARTIFACT_TIMEOUT.is_zero());
+const _: () = assert!(!DISPATCH_INPUTS_CACHE_TTL.is_zero());
+const _: () = assert!(DISPATCH_INPUTS_CACHE_ENTRIES_MAX > 0);
+const _: () =
+    assert!(database::types::ci::RUN_INPUTS_COUNT_MAX == project_config::DISPATCH_INPUTS_MAX);
+const _: () = assert!(
+    database::types::ci::RUN_INPUTS_JSON_BYTES_MAX
+        == project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX
+);
+const _: () = assert!(
+    database::types::ci::RUN_INPUT_NAME_LEN_MAX == project_config::DISPATCH_INPUT_NAME_MAX_LEN
+);
 const _: () = assert!(
     UPLOAD_ARTIFACT_CHUNKS_MAX * features::runs::ARTIFACT_CHUNK_BYTES_MAX
         >= features::runs::ARTIFACT_PAYLOAD_BYTES_MAX
@@ -35,17 +48,97 @@ impl WorkerGrpc {
     }
 }
 
+struct CachedDispatchInputs {
+    specs: project_config::DispatchInputSpecs,
+    cached_at: tokio::time::Instant,
+}
+
+#[derive(Default)]
+struct DispatchInputsCache {
+    entries: std::collections::BTreeMap<(database::types::ProjectId, String), CachedDispatchInputs>,
+}
+
+impl DispatchInputsCache {
+    fn get(
+        &self,
+        key: &(database::types::ProjectId, String),
+        now: tokio::time::Instant,
+    ) -> Option<project_config::DispatchInputSpecs> {
+        let entry = self.entries.get(key)?;
+        if now.saturating_duration_since(entry.cached_at) < DISPATCH_INPUTS_CACHE_TTL {
+            Some(entry.specs.clone())
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        key: (database::types::ProjectId, String),
+        specs: project_config::DispatchInputSpecs,
+        now: tokio::time::Instant,
+    ) {
+        self.entries.retain(|_, entry| {
+            now.saturating_duration_since(entry.cached_at) < DISPATCH_INPUTS_CACHE_TTL
+        });
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= DISPATCH_INPUTS_CACHE_ENTRIES_MAX
+            && let Some(oldest_key) =
+                self.entries.iter().min_by_key(|(_, entry)| entry.cached_at).map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&oldest_key);
+        }
+        self.entries.insert(key, CachedDispatchInputs { specs, cached_at: now });
+        assert!(self.entries.len() <= DISPATCH_INPUTS_CACHE_ENTRIES_MAX);
+    }
+}
+
 pub(crate) struct ControlGrpc {
     state: crate::state::AppState,
     timings: features::nextest::Reports,
+    dispatch_inputs_cache: tokio::sync::Mutex<DispatchInputsCache>,
 }
 
 impl ControlGrpc {
-    pub(crate) const fn new(
-        state: crate::state::AppState,
-        timings: features::nextest::Reports,
-    ) -> Self {
-        Self { state, timings }
+    pub(crate) fn new(state: crate::state::AppState, timings: features::nextest::Reports) -> Self {
+        Self {
+            state,
+            timings,
+            dispatch_inputs_cache: tokio::sync::Mutex::new(DispatchInputsCache::default()),
+        }
+    }
+
+    async fn fetch_dispatch_input_specs(
+        &self,
+        project: &database::queries::ci_projects::Project,
+        git_ref: &str,
+    ) -> Result<project_config::DispatchInputSpecs, tonic::Status> {
+        let Some(fetcher) = &self.state.repo_file_fetcher else {
+            return Ok(project_config::DispatchInputSpecs::default());
+        };
+        let outcome = fetcher
+            .fetch_repo_file(
+                &project.github_owner,
+                &project.github_repo,
+                project.installation_id,
+                features::github::CI_CONFIG_PATH,
+                git_ref,
+                features::github::REPO_CONFIG_BYTES_MAX,
+            )
+            .await
+            .map_err(|error| {
+                tonic::Status::unavailable(format!("failed to fetch ci.toml: {error}"))
+            })?;
+        match outcome {
+            features::github::RepoFileOutcome::Found(content) => {
+                project_config::parse_ci_toml_dispatch_inputs(&content).map_err(|error| {
+                    tonic::Status::invalid_argument(format!("invalid ci.toml inputs: {error}"))
+                })
+            },
+            features::github::RepoFileOutcome::NotFound => {
+                Ok(project_config::DispatchInputSpecs::default())
+            },
+        }
     }
 
     async fn require_secret_admin(
@@ -929,6 +1022,28 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         updated_at: Some(crate::grpc::timestamp(run.updated_at)),
         root_flake_has_x86_64_linux_checks: run.root_flake_has_x86_64_linux_checks,
         public_id: Some(run.public_id.to_string()),
+        inputs: run.trigger.inputs().map_or_default(|inputs| {
+            inputs.as_map().iter().map(|(key, value)| (key.clone(), value.clone())).collect()
+        }),
+    }
+}
+
+fn proto_dispatch_input_spec(
+    spec: &project_config::DispatchInputSpec,
+) -> crate::proto::DispatchInputSpec {
+    let input_type = match spec.input_type() {
+        project_config::DispatchInputType::String => crate::proto::DispatchInputType::String,
+        project_config::DispatchInputType::Boolean => crate::proto::DispatchInputType::Boolean,
+        project_config::DispatchInputType::Choice => crate::proto::DispatchInputType::Choice,
+        project_config::DispatchInputType::Number => crate::proto::DispatchInputType::Number,
+    };
+    crate::proto::DispatchInputSpec {
+        name: spec.name().to_owned(),
+        input_type: input_type.into(),
+        description: spec.description().map(str::to_owned),
+        default_value: spec.default_value().map(str::to_owned),
+        required: spec.required(),
+        options: spec.options().to_vec(),
     }
 }
 
@@ -2818,7 +2933,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CANCEL_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const RERUN_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const RERUN_JOB_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3597,10 +3713,59 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     .transpose()
                     .map_err(|error| tonic::Status::invalid_argument(format!("base_sha: {error}")))
             };
+            let ref_name = database::types::GitRefName::try_from(request.ref_name)
+                .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
+            let head_sha = database::types::Commit::try_from(request.head_sha)
+                .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
+            let actor = database::types::GithubActor::try_from(request.actor)
+                .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
+            let jobs = parse_new_jobs(request.jobs)?;
             let trigger = match request.trigger {
                 crate::grpc::whole::public::trigger_run_request::Trigger::Manual(manual) => {
+                    if manual.inputs.len() > project_config::DISPATCH_INPUTS_MAX {
+                        return Err(tonic::Status::invalid_argument(format!(
+                            "{} dispatch inputs exceed maximum {}",
+                            manual.inputs.len(),
+                            project_config::DISPATCH_INPUTS_MAX
+                        )));
+                    }
+                    let raw_inputs: std::collections::BTreeMap<String, String> =
+                        manual.inputs.into_iter().collect();
+                    project_config::validate_raw_dispatch_input_values(&raw_inputs)
+                        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+                    let resolved = if self.state.repo_file_fetcher.is_some() {
+                        let project = self
+                            .state
+                            .database
+                            .read(async move |connection| {
+                                database::queries::ci_projects::find_project_by_id(
+                                    connection, project_id,
+                                )
+                                .await
+                            })
+                            .await
+                            .map_err(|error| crate::grpc::database_status(&error))?
+                            .ok_or_else(|| tonic::Status::not_found("project not found"))?;
+                        if !project.enabled {
+                            return Err(tonic::Status::failed_precondition("project is disabled"));
+                        }
+                        if project.installation_id.is_none() || project.github_repo_id.is_none() {
+                            return Err(tonic::Status::failed_precondition(
+                                "GitHub App is not installed on project",
+                            ));
+                        }
+                        let specs =
+                            self.fetch_dispatch_input_specs(&project, head_sha.as_str()).await?;
+                        project_config::resolve_dispatch_inputs(&specs, &raw_inputs)
+                            .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?
+                    } else {
+                        raw_inputs
+                    };
+                    let inputs = database::types::ci::RunInputs::try_new(resolved)
+                        .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
                     database::queries::ci_runs::RunTrigger::Manual {
                         base_sha: parse_opt_sha(manual.base_sha)?,
+                        inputs,
                     }
                 },
                 crate::grpc::whole::public::trigger_run_request::Trigger::Push(push) => {
@@ -3631,13 +3796,6 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                     }
                 },
             };
-            let ref_name = database::types::GitRefName::try_from(request.ref_name)
-                .map_err(|error| tonic::Status::invalid_argument(format!("ref_name: {error}")))?;
-            let head_sha = database::types::Commit::try_from(request.head_sha)
-                .map_err(|error| tonic::Status::invalid_argument(format!("head_sha: {error}")))?;
-            let actor = database::types::GithubActor::try_from(request.actor)
-                .map_err(|error| tonic::Status::invalid_argument(format!("actor: {error}")))?;
-            let jobs = parse_new_jobs(request.jobs)?;
             let input = database::queries::ci_runs::CreateRunInput {
                 project_id,
                 trigger,
@@ -3677,6 +3835,61 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         }
         .instrument(span)
         .await
+    }
+
+    async fn get_dispatch_inputs(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetDispatchInputsRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetDispatchInputsResponse>, tonic::Status> {
+        let request = request.into_inner();
+        let project_id = database::types::ProjectId::try_from(request.project_id)
+            .map_err(|_| tonic::Status::invalid_argument("project_id must be positive"))?;
+        let project = self
+            .state
+            .database
+            .read(async move |connection| {
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await
+            })
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?
+            .ok_or_else(|| tonic::Status::not_found("project not found"))?;
+        if self.state.repo_file_fetcher.is_some()
+            && (project.installation_id.is_none() || project.github_repo_id.is_none())
+        {
+            return Err(tonic::Status::failed_precondition(
+                "GitHub App is not installed on project",
+            ));
+        }
+        let git_ref = if request.branch.trim().is_empty() {
+            project.default_branch.to_string()
+        } else {
+            let trimmed = request.branch.trim();
+            let normalized = if trimmed.starts_with("refs/") {
+                trimmed.to_owned()
+            } else {
+                format!("refs/heads/{trimmed}")
+            };
+            let parsed = database::types::GitRefName::try_from(normalized)
+                .map_err(|error| tonic::Status::invalid_argument(format!("branch: {error}")))?;
+            parsed.as_str().strip_prefix("refs/heads/").unwrap_or(parsed.as_str()).to_owned()
+        };
+        let cache_key = (project.id, git_ref.clone());
+        let now = tokio::time::Instant::now();
+        let cached = self.dispatch_inputs_cache.lock().await.get(&cache_key, now);
+        let specs = if let Some(specs) = cached {
+            specs
+        } else {
+            let specs = self.fetch_dispatch_input_specs(&project, &git_ref).await?;
+            self.dispatch_inputs_cache.lock().await.insert(
+                cache_key,
+                specs.clone(),
+                tokio::time::Instant::now(),
+            );
+            specs
+        };
+        Ok(tonic::Response::new(crate::proto::GetDispatchInputsResponse {
+            inputs: specs.iter().map(proto_dispatch_input_spec).collect(),
+        }))
     }
 
     async fn cancel_run(
@@ -5520,5 +5733,31 @@ mod tests {
         let mapped = super::proto_job(&replaced);
         assert_eq!(mapped.replaced_by_run_id, Some(42));
         assert_eq!(mapped.summary_markdown.as_deref(), Some("Replaced by run #42."));
+    }
+
+    #[test]
+    fn dispatch_inputs_cache_expires_entries_and_enforces_capacity_bound() {
+        let mut cache = super::DispatchInputsCache::default();
+        let project = database::types::ProjectId::try_from(1).unwrap();
+        let t0 = tokio::time::Instant::now();
+        let specs = project_config::parse_ci_toml_dispatch_inputs(
+            "[inputs.env]\ntype = \"string\"\ndefault = \"staging\"\n",
+        )
+        .unwrap();
+
+        let first_key = (project, "main".to_owned());
+        cache.insert(first_key.clone(), specs.clone(), t0);
+        assert_eq!(cache.get(&first_key, t0), Some(specs.clone()));
+        assert_eq!(cache.get(&first_key, t0 + super::DISPATCH_INPUTS_CACHE_TTL), None);
+
+        for index in 0..=super::DISPATCH_INPUTS_CACHE_ENTRIES_MAX {
+            let key = (project, format!("branch-{index}"));
+            let stamp = t0 + std::time::Duration::from_millis(u64::try_from(index).unwrap());
+            cache.insert(key, specs.clone(), stamp);
+        }
+        assert_eq!(cache.entries.len(), super::DISPATCH_INPUTS_CACHE_ENTRIES_MAX);
+        assert_eq!(cache.get(&(project, "branch-0".to_owned()), t0), None);
+        let newest = (project, format!("branch-{}", super::DISPATCH_INPUTS_CACHE_ENTRIES_MAX));
+        assert_eq!(cache.get(&newest, t0), Some(specs));
     }
 }

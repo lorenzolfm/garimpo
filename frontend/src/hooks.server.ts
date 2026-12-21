@@ -38,6 +38,7 @@ function isAdminApiRoute(routeId: RouteId): boolean {
     routeId === "/admin/passkeys/step-up" ||
     routeId === "/admin/permissions/grant" ||
     routeId === "/admin/permissions/revoke" ||
+    routeId === "/api/projects/[id]/dispatch-inputs" ||
     routeId === "/runs/[id]/events"
   );
 }

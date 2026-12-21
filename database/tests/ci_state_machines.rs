@@ -1047,7 +1047,10 @@ async fn concurrent_serializable_lease_attempts_grant_only_one_active_lease() {
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -1527,7 +1530,10 @@ async fn rerun_job_refuses_dead_dependency_then_cascades_from_parent() {
         pair_named_worker(&setup.database, "dag-worker", vec!["nix".to_owned()], 2).await.unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("d".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -1888,7 +1894,10 @@ async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstal
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -1978,7 +1987,10 @@ async fn append_log_chunks_and_batched_cursors_match_offsets() {
             .unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: "c".repeat(40).parse().unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -2165,7 +2177,10 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
 
     let run1_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: "1".repeat(40).parse().unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -2191,7 +2206,10 @@ async fn expire_stale_leases_detailed_batches_mixed_transitions_per_run() {
 
     let run2_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: "2".repeat(40).parse().unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -2450,7 +2468,10 @@ async fn create_run_with_jobs(
     let head_sha = format!("{sha_seed:040x}").parse()?;
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -2953,7 +2974,10 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     let bot = create_triggered_run_as(
         &setup.database,
         project.id,
-        database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         "refs/heads/topic",
         100,
         "google-labs-stitch[bot]",
@@ -3078,7 +3102,10 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -3693,7 +3720,10 @@ async fn webhook_run_lookup_matches_non_cancelled_github_runs_by_project_and_hea
         push.clone(),
         pr.clone(),
         database::queries::ci_runs::CreateRunInput {
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             ..push.clone()
         },
         database::queries::ci_runs::CreateRunInput {
@@ -4382,7 +4412,10 @@ async fn queue_job(
     label: &str,
     sha_seed: usize,
 ) -> Result<database::types::JobId, Box<dyn std::error::Error>> {
-    let manual = database::queries::ci_runs::RunTrigger::Manual { base_sha: None };
+    let manual = database::queries::ci_runs::RunTrigger::Manual {
+        base_sha: None,
+        inputs: database::types::ci::RunInputs::empty(),
+    };
     let (trigger, actor) = match priority {
         database::types::ci::RunPriority::High => (push_trigger(), "lorenzolfm"),
         database::types::ci::RunPriority::Normal => (manual, "lorenzolfm"),
@@ -4882,7 +4915,10 @@ async fn supersede_cancels_only_older_webhook_runs_on_the_given_refs() {
     };
     let queued_pull_request =
         create_triggered_run(pool, project.id, pull_request, pull_request_ref, 3).await.unwrap();
-    let manual = database::queries::ci_runs::RunTrigger::Manual { base_sha: None };
+    let manual = database::queries::ci_runs::RunTrigger::Manual {
+        base_sha: None,
+        inputs: database::types::ci::RunInputs::empty(),
+    };
     let manual_run = create_triggered_run(pool, project.id, manual, branch, 4).await.unwrap();
     let other_ref = create_triggered_run(pool, project.id, push_trigger(), "refs/heads/other", 5)
         .await
@@ -5058,7 +5094,10 @@ async fn report_run_flake_checks_requires_completed_lease_and_survives_later_com
             .unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("c".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -5340,7 +5379,10 @@ async fn list_runs_filters_by_state_ref_trigger_actor_and_sha_prefix_with_cursor
             "refs/heads/main",
             "dead000000000000000000000000000000000005",
             "alice",
-            database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             false,
         ),
     ];
@@ -6298,7 +6340,10 @@ async fn release_lease_requeues_final_attempt_leased_and_running_jobs_and_bounds
                 connection,
                 &database::queries::ci_runs::CreateRunInput {
                     project_id: project.id,
-                    trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+                    trigger: database::queries::ci_runs::RunTrigger::Manual {
+                        base_sha: None,
+                        inputs: database::types::ci::RunInputs::empty(),
+                    },
                     ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
                     head_sha: database::types::Commit::try_from(
                         "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
@@ -6515,7 +6560,10 @@ async fn release_lease_requeues_final_attempt_leased_and_running_jobs_and_bounds
                 connection,
                 &database::queries::ci_runs::CreateRunInput {
                     project_id: project.id,
-                    trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+                    trigger: database::queries::ci_runs::RunTrigger::Manual {
+                        base_sha: None,
+                        inputs: database::types::ci::RunInputs::empty(),
+                    },
                     ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
                     head_sha: database::types::Commit::try_from(
                         "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -6602,7 +6650,10 @@ async fn rerun_job_requeues_transitive_dependents_and_waits_for_diamond_parents(
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("e".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -6722,7 +6773,10 @@ async fn rerun_run_failed_only_and_all_reopen_runs_and_enforce_guards() {
         database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("f".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -6983,7 +7037,10 @@ async fn rerun_run_failed_only_and_all_reopen_runs_and_enforce_guards() {
 
     let capped_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("1".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -8642,7 +8699,10 @@ async fn two_leases_renewed_at_once_do_not_conflict() {
         pair_named_worker(&setup.database, "renewer", vec!["nix".to_owned()], 2).await.unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -8720,7 +8780,10 @@ async fn positioned_log_chunks_are_stored_once_and_each_lease_counts_from_zero()
         pair_named_worker(pool, "positions", vec!["nix".to_owned()], 2).await.unwrap();
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
         head_sha: database::types::Commit::try_from("c".repeat(40)).unwrap(),
         actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -9521,7 +9584,10 @@ async fn lost_lease_requeues_check_to_pass_and_step_failure_is_not_retried()
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "a".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -9626,7 +9692,10 @@ async fn lost_lease_requeues_check_to_pass_and_step_failure_is_not_retried()
 
     let direct_fail_run = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "b".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -9680,7 +9749,10 @@ async fn lost_lease_limit_ends_as_worker_lost_with_worker_names_even_when_max_at
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "c".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -9754,7 +9826,10 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
     let make_run = |hex: &str| {
         let input = database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: hex.repeat(40).parse().unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -9904,7 +9979,10 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
 
     let ci_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "d".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -9946,7 +10024,10 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
 
     let batch_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "e".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -10020,7 +10101,10 @@ async fn lost_lease_preserves_delayed_retry_budget_and_non_matching_fallback_doe
     step.required_labels = database::types::ci::Labels::parse(vec!["nix".into(), "gpu".into()])?;
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "f".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
@@ -10132,7 +10216,10 @@ async fn infra_failed_after_lost_lease_is_not_spoofed_and_revoke_requeues_for_fa
 
     let run_input = database::queries::ci_runs::CreateRunInput {
         project_id: project.id,
-        trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
         ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
         head_sha: "9".repeat(40).parse()?,
         actor: database::types::GithubActor::try_from("lorenzolfm")?,
