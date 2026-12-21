@@ -3,9 +3,11 @@
   import {
     COPY_FEEDBACK_DURATION_MS,
     createCopyButtonController,
+    resolveCopyButtonVariant,
     resolveCopyButtonView,
     type CopyButtonState,
   } from "$lib/copy-button";
+  import Button, { type ButtonVariant } from "./Button.svelte";
 
   interface Props {
     id?: string;
@@ -15,6 +17,11 @@
     failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
+    variant?: ButtonVariant;
+    size?: "sm" | "md";
+    ariaLabel?: string;
+    copiedAriaLabel?: string;
+    failedAriaLabel?: string;
     disabled?: boolean;
     canCopy?: () => boolean;
     class?: string;
@@ -33,9 +40,14 @@
     failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
+    variant,
+    size,
+    ariaLabel,
+    copiedAriaLabel,
+    failedAriaLabel,
     disabled = false,
     canCopy,
-    class: className = DEFAULT_BUTTON_CLASS,
+    class: className,
   }: Props = $props();
 
   let copyState = $state<CopyButtonState>("idle");
@@ -47,6 +59,9 @@
       failedLabel,
       statusMessage,
       errorMessage,
+      ariaLabel,
+      copiedAriaLabel,
+      failedAriaLabel,
     }),
   );
 
@@ -84,22 +99,43 @@
       controller.reset();
     };
   });
+
+  function handleClick(): void {
+    if (!disabled && (canCopy?.() ?? true)) {
+      void controller.copy(value);
+    }
+  }
 </script>
 
 <span class="inline-flex">
-  <button
-    {id}
-    type="button"
-    {disabled}
-    onclick={() => {
-      if (!disabled && (canCopy?.() ?? true)) {
-        void controller.copy(value);
-      }
-    }}
-    class={[className, disabled && "disabled:cursor-not-allowed disabled:opacity-50"]}
-  >
-    {view.buttonText}
-  </button>
+  {#if variant !== undefined}
+    <Button
+      {id}
+      type="button"
+      {disabled}
+      variant={resolveCopyButtonVariant(copyState, variant)}
+      {size}
+      class={className}
+      aria-label={view.ariaLabel}
+      onclick={handleClick}
+    >
+      {view.buttonText}
+    </Button>
+  {:else}
+    <button
+      {id}
+      type="button"
+      {disabled}
+      aria-label={view.ariaLabel}
+      onclick={handleClick}
+      class={[
+        className ?? DEFAULT_BUTTON_CLASS,
+        disabled && "disabled:cursor-not-allowed disabled:opacity-50",
+      ]}
+    >
+      {view.buttonText}
+    </button>
+  {/if}
   <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
     {view.statusText}
   </span>

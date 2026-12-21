@@ -1,3 +1,5 @@
+import type { ButtonVariant } from "$lib/components/ui/Button.svelte";
+
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type CopyButtonState = "idle" | "copied" | "failed";
@@ -8,11 +10,15 @@ export interface CopyButtonLabels {
   readonly failedLabel: string;
   readonly statusMessage: string;
   readonly errorMessage: string;
+  readonly ariaLabel?: string;
+  readonly copiedAriaLabel?: string;
+  readonly failedAriaLabel?: string;
 }
 
 export interface CopyButtonView {
   readonly buttonText: string;
   readonly statusText: string;
+  readonly ariaLabel?: string;
 }
 
 type ClipboardWriteOutcome =
@@ -51,6 +57,15 @@ export function validateCopyButtonLabels(labels: CopyButtonLabels): CopyButtonLa
   assertNonEmptyLabel(labels.failedLabel, "failedLabel");
   assertNonEmptyLabel(labels.statusMessage, "statusMessage");
   assertNonEmptyLabel(labels.errorMessage, "errorMessage");
+  if (labels.ariaLabel !== undefined) {
+    assertNonEmptyLabel(labels.ariaLabel, "ariaLabel");
+  }
+  if (labels.copiedAriaLabel !== undefined) {
+    assertNonEmptyLabel(labels.copiedAriaLabel, "copiedAriaLabel");
+  }
+  if (labels.failedAriaLabel !== undefined) {
+    assertNonEmptyLabel(labels.failedAriaLabel, "failedAriaLabel");
+  }
   return labels;
 }
 
@@ -59,13 +74,48 @@ export function resolveCopyButtonView(
   labels: CopyButtonLabels,
 ): CopyButtonView {
   validateCopyButtonLabels(labels);
+  let buttonText: string;
+  let statusText: string;
+  let ariaLabel: string | undefined;
+
   switch (state) {
     case "idle":
-      return { buttonText: labels.label, statusText: "" };
+      buttonText = labels.label;
+      statusText = "";
+      ariaLabel = labels.ariaLabel;
+      break;
     case "copied":
-      return { buttonText: labels.copiedLabel, statusText: labels.statusMessage };
+      buttonText = labels.copiedLabel;
+      statusText = labels.statusMessage;
+      ariaLabel =
+        labels.ariaLabel === undefined ? undefined : (labels.copiedAriaLabel ?? labels.ariaLabel);
+      break;
     case "failed":
-      return { buttonText: labels.failedLabel, statusText: labels.errorMessage };
+      buttonText = labels.failedLabel;
+      statusText = labels.errorMessage;
+      ariaLabel =
+        labels.ariaLabel === undefined ? undefined : (labels.failedAriaLabel ?? labels.ariaLabel);
+      break;
+    default:
+      return assertNever(state);
+  }
+
+  return ariaLabel === undefined
+    ? { buttonText, statusText }
+    : { buttonText, statusText, ariaLabel };
+}
+
+export function resolveCopyButtonVariant(
+  state: CopyButtonState,
+  idleVariant: ButtonVariant,
+): ButtonVariant {
+  switch (state) {
+    case "idle":
+      return idleVariant;
+    case "copied":
+      return "success";
+    case "failed":
+      return "destructive";
     default:
       return assertNever(state);
   }

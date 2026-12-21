@@ -105,7 +105,8 @@ function assertCopyButtonMarkup(html, expectedLabel) {
   const escaped = expectedLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const wrapperPattern = new RegExp(
     `<span[^>]*class="inline-flex"[^>]*>[\\s\\S]*?` +
-      `<button type="button"[^>]*>\\s*${escaped}\\s*</button>[\\s\\S]*?` +
+      `<button type="button"[^>]*>(?:<!--.*?-->|\\s)*${escaped}(?:<!--.*?-->|\\s)*</button>` +
+      `[\\s\\S]*?` +
       `<span[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"` +
       `[^>]*class="sr-only"[^>]*>` +
       `[\\s\\S]*?</span>[\\s\\S]*?</span>`,
@@ -290,12 +291,61 @@ describe("CopyButton", () => {
       errorMessage: "Could not copy secret key",
     };
 
-    for (const field of ["label", "copiedLabel", "failedLabel", "statusMessage", "errorMessage"]) {
+    for (const field of [
+      "label",
+      "copiedLabel",
+      "failedLabel",
+      "statusMessage",
+      "errorMessage",
+      "ariaLabel",
+      "copiedAriaLabel",
+      "failedAriaLabel",
+    ]) {
       assert.throws(
         () => render(CopyButton, { props: { ...baseProps, [field]: "   " } }).body,
         new RegExp(`CopyButton ${field} must be non-empty`),
       );
     }
+  });
+
+  it("renders Button styles, size, and aria-label when variant is set", () => {
+    const { body } = render(CopyButton, {
+      props: {
+        value: 'slug = "garimpo"',
+        label: "Copy TOML",
+        variant: "primary",
+        size: "sm",
+        ariaLabel: "Copy TOML snippet for lorenzolfm/garimpo",
+        copiedAriaLabel: "Copied TOML snippet for lorenzolfm/garimpo",
+        failedAriaLabel: "Copy failed for lorenzolfm/garimpo",
+      },
+    });
+    assertCopyButtonMarkup(body, "Copy TOML");
+    assert.match(body, /aria-label="Copy TOML snippet for lorenzolfm\/garimpo"/);
+    assert.match(body, /bg-accent/);
+    assert.match(body, /px-3\.5 py-1\.5 text-xs/);
+    assert.doesNotMatch(body, /bg-surface-subtle/);
+  });
+
+  it("passes aria-label to the plain button only when ariaLabel is provided", () => {
+    const withAria = render(CopyButton, {
+      props: {
+        value: "SECRET",
+        label: "Copy",
+        ariaLabel: "Copy secret token",
+      },
+    }).body;
+    assertCopyButtonMarkup(withAria, "Copy");
+    assert.match(withAria, /aria-label="Copy secret token"/);
+    assert.match(withAria, /bg-surface-subtle/);
+
+    const withoutAria = render(CopyButton, {
+      props: {
+        value: "SECRET",
+        label: "Copy",
+      },
+    }).body;
+    assert.doesNotMatch(withoutAria, /aria-label=/);
   });
 });
 
@@ -361,6 +411,56 @@ describe("CopyButton state machine and async controller", () => {
     });
     assert.throws(
       () => copyButton.resolveCopyButtonView(/** @type {any} */ ("pending"), sampleLabels),
+      /unexpected CopyButtonState/,
+    );
+  });
+
+  it("resolves per-state aria-label overrides and falls back to idle ariaLabel", () => {
+    const withPerStateAria = {
+      ...sampleLabels,
+      ariaLabel: "Copy TOML snippet for org/alpha",
+      copiedAriaLabel: "Copied TOML snippet for org/alpha",
+      failedAriaLabel: "Copy failed for org/alpha",
+    };
+    assert.deepEqual(copyButton.resolveCopyButtonView("idle", withPerStateAria), {
+      buttonText: "Copy secret",
+      statusText: "",
+      ariaLabel: "Copy TOML snippet for org/alpha",
+    });
+    assert.deepEqual(copyButton.resolveCopyButtonView("copied", withPerStateAria), {
+      buttonText: "Copied",
+      statusText: "Secret key copied",
+      ariaLabel: "Copied TOML snippet for org/alpha",
+    });
+    assert.deepEqual(copyButton.resolveCopyButtonView("failed", withPerStateAria), {
+      buttonText: "Copy failed",
+      statusText: "Could not copy secret key",
+      ariaLabel: "Copy failed for org/alpha",
+    });
+
+    const withSharedAria = {
+      ...sampleLabels,
+      ariaLabel: "Copy secret token",
+    };
+    assert.equal(
+      copyButton.resolveCopyButtonView("copied", withSharedAria).ariaLabel,
+      "Copy secret token",
+    );
+    assert.equal(
+      copyButton.resolveCopyButtonView("failed", withSharedAria).ariaLabel,
+      "Copy secret token",
+    );
+  });
+
+  it("maps CopyButtonState and idle ButtonVariant to success and destructive feedback", () => {
+    assert.equal(copyButton.resolveCopyButtonVariant("idle", "primary"), "primary");
+    assert.equal(copyButton.resolveCopyButtonVariant("idle", "secondary"), "secondary");
+    assert.equal(copyButton.resolveCopyButtonVariant("copied", "primary"), "success");
+    assert.equal(copyButton.resolveCopyButtonVariant("copied", "secondary"), "success");
+    assert.equal(copyButton.resolveCopyButtonVariant("failed", "primary"), "destructive");
+    assert.equal(copyButton.resolveCopyButtonVariant("failed", "secondary"), "destructive");
+    assert.throws(
+      () => copyButton.resolveCopyButtonVariant(/** @type {any} */ ("pending"), "primary"),
       /unexpected CopyButtonState/,
     );
   });
