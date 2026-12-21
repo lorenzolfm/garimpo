@@ -8,6 +8,8 @@ const DISABLED = /\sdisabled(?:=""|\s|>)/;
 let vite;
 /** @type {typeof import("svelte/server").render} */
 let render;
+/** @type {typeof import("../src/lib/analyses")} */
+let analysesLib;
 /** @type {typeof import("../src/lib/server/analyses")} */
 let server;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
@@ -24,6 +26,9 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  analysesLib = /** @type {typeof analysesLib} */ (
+    await vite.ssrLoadModule("/src/lib/analyses.ts")
+  );
   server = /** @type {typeof server} */ (await vite.ssrLoadModule("/src/lib/server/analyses.ts"));
   proto = /** @type {typeof proto} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
@@ -225,5 +230,107 @@ describe("analysis panel", () => {
     const body = panel(null, { problem: "garimpo didn't answer." });
     assert.match(body, /The analyses didn't load/);
     assert.match(body, /garimpo didn't answer\./);
+  });
+
+  it("renders probe prefill, query copy, Stitch-Loop hand-off, and project insights links", () => {
+    const body = panel(
+      {
+        analyses: [
+          analysis({
+            kind: proto.AnalysisKind.OBSERVE,
+            trigger: proto.AnalysisTrigger.MANUAL,
+            proposedProbes: [
+              proto.ProposedProbe.create({
+                publicId: "01900000-0000-7000-8000-0000000000d2",
+                name: "http-5xx-rate",
+                kind: observabilityProto.ProjectProbeKind.METRICS,
+                query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+                windowSeconds: 300,
+                severity: observabilityProto.ProjectProbeSeverity.WARNING,
+                rationale: "Catches sustained 5xx spikes.",
+                pointsEvaluated: 168,
+                pointsFired: 3,
+              }),
+            ],
+            insights: [
+              proto.AnalystInsight.create({
+                publicId: "01900000-0000-7000-8000-0000000000c2",
+                severity: observabilityProto.ProjectProbeSeverity.HIGH,
+                title: "Elevated 5xx on ingest worker",
+                summary: "Three 5-minute windows exceeded 6%.",
+                action: "Raise DB_POOL_MAX_CONNS from 16 to 32.",
+                evidence: [],
+              }),
+            ],
+          }),
+        ],
+      },
+      {
+        onLoadProbe: () => {},
+        onTrackInsight: () => {},
+      },
+    );
+    assert.match(body, /href="\/insights\?project=elo"/);
+    assert.match(body, /Project insights →/);
+    assert.match(body, /Load into probe editor/);
+    assert.match(body, /Copy query/);
+    assert.match(body, /Track in Stitch-Loop/);
+    assert.match(body, /View project insights →/);
+
+    const busyBody = panel(
+      {
+        analyses: [
+          analysis({
+            kind: proto.AnalysisKind.OBSERVE,
+            trigger: proto.AnalysisTrigger.MANUAL,
+            proposedProbes: [
+              proto.ProposedProbe.create({
+                publicId: "01900000-0000-7000-8000-0000000000d3",
+                name: "http-5xx-rate",
+                kind: observabilityProto.ProjectProbeKind.METRICS,
+                query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+                windowSeconds: 300,
+                severity: observabilityProto.ProjectProbeSeverity.WARNING,
+                rationale: "Catches sustained 5xx spikes.",
+                pointsEvaluated: 168,
+                pointsFired: 3,
+              }),
+            ],
+          }),
+        ],
+      },
+      {
+        loadProbeDisabled: true,
+        onLoadProbe: () => {},
+      },
+    );
+    assert.match(button(busyBody, "Load into probe editor"), DISABLED);
+  });
+
+  it("sanitizes and truncates long UTF-8 analyst insight drafts to Stitch-Loop limits", () => {
+    const encoder = new TextEncoder();
+    const longTitle = `${"é".repeat(120)}\n\twith\u0007control`;
+    const longAction = `${"€".repeat(450)}\r\nnext\u0007line\tkept`;
+    const draft = analysesLib.buildAnalysisInsightDraft({
+      title: longTitle,
+      action: longAction,
+    });
+
+    assert.equal(draft.metric, "failure_rate");
+    assert.equal(draft.scope, "project");
+    assert.ok(encoder.encode(draft.title).length <= 200);
+    assert.ok(draft.title.endsWith("…"));
+    assert.doesNotMatch(draft.title, /[\u0000-\u001f\u007f]/);
+
+    assert.ok(encoder.encode(draft.action).length <= 1024);
+    assert.ok(draft.action.endsWith("…"));
+    assert.doesNotMatch(draft.action, /[\u0000-\u0008\u000b-\u001f\u007f]/);
+
+    const short = analysesLib.buildAnalysisInsightDraft({
+      title: "  Pool\nexhaustion\u0007 ",
+      action: "  Line 1\r\n\tLine 2\u0007  ",
+    });
+    assert.equal(short.title, "Pool exhaustion");
+    assert.equal(short.action, "Line 1\n\tLine 2");
   });
 });

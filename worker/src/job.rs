@@ -121,7 +121,14 @@ const _: () = assert!(
 #[derive(Debug, Clone, PartialEq)]
 pub enum Ending {
     Complete(crate::proto::complete_job_request::Outcome),
+    RequeueNoNixRoots,
     Abandon(crate::process::StopCause),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Finished,
+    RequeuedNoNixRoots,
 }
 
 #[must_use]
@@ -3459,6 +3466,15 @@ async fn execute_nix_eval(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
+    let root_priority = match crate::nix::roots::RootPriority::try_from_proto(run.priority) {
+        Ok(priority) => priority,
+        Err(raw) => {
+            return (
+                failed(None, format!("run carries unspecified or unknown priority {raw}")),
+                stats,
+            );
+        },
+    };
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
@@ -3533,6 +3549,14 @@ async fn execute_nix_eval(
         stats.flake = FlakeObservation::Known(false);
     }
     if has_flake == Some(true) && config.nix.should_evaluate_system(host_system) {
+        if !context.nix_roots.lock().await.can_reserve(root_priority) {
+            logs.system(
+                "no Nix root slot free for this run's priority; returning evaluation to queue",
+            )
+            .await;
+            context.request_heartbeat();
+            return (Ending::RequeueNoNixRoots, stats);
+        }
         let eval_limits = match crate::nix::EvalLimits::for_memory_ceiling(
             context.options.memory_ceiling_mib,
             context.host.cpu_cores(),
@@ -3730,12 +3754,17 @@ async fn execute_nix_eval(
             let Some(roots) = gc_roots else {
                 return (infra_failed("missing evaluation roots".to_owned()), stats);
             };
-            match context.nix_roots.lock().await.reserve(lease_id, roots) {
-                Ok(run) => Some(run),
-                Err(_) => {
-                    return (infra_failed("Nix root session limit reached".to_owned()), stats);
-                },
-            }
+            let Ok(run) = context.nix_roots.lock().await.reserve(lease_id, root_priority, roots)
+            else {
+                logs.system(
+                    "no Nix root slot free for this run's priority; returning evaluation \
+                     to queue",
+                )
+                .await;
+                context.request_heartbeat();
+                return (Ending::RequeueNoNixRoots, stats);
+            };
+            Some(run)
         } else {
             None
         };
@@ -3747,7 +3776,14 @@ async fn execute_nix_eval(
                 Err(ending) => return (ending, stats),
             };
         if let Some(roots) = retained {
-            context.nix_roots.lock().await.retain(run.id, roots);
+            let full = {
+                let mut rooted = context.nix_roots.lock().await;
+                rooted.retain(run.id, roots);
+                !rooted.has_capacity()
+            };
+            if full {
+                context.request_heartbeat();
+            }
         }
         let queued_count = reported_count.saturating_sub(planned.path_skipped_steps.len());
         let mutation_suffix = if mutation_diff_planned { " and 1 mutation-diff job" } else { "" };
@@ -4915,6 +4951,7 @@ fn apply_step_summary_to_ending(
             | crate::proto::complete_job_request::Outcome::Crashed(_)
             | crate::proto::complete_job_request::Outcome::Incomplete(_),
         )
+        | Ending::RequeueNoNixRoots
         | Ending::Abandon(_) => return,
     };
     let base = summary_slot.as_deref().unwrap_or("");
@@ -5331,6 +5368,9 @@ fn ending_line(ending: &Ending) -> String {
         Ending::Complete(crate::proto::complete_job_request::Outcome::Crashed(input)) => {
             format!("crashed: {}", input.summary_markdown.as_deref().unwrap_or_default())
         },
+        Ending::RequeueNoNixRoots => {
+            "no Nix root slot free; releasing lease back to queue".to_owned()
+        },
         Ending::Abandon(crate::process::StopCause::Shutdown) => {
             "stopped (Shutdown); releasing lease back to queue".to_owned()
         },
@@ -5389,6 +5429,7 @@ fn complete_retry_action(
 
 type CompleteResult = Result<crate::proto::CompleteJobResponse, tonic::Status>;
 type FlakeReportResult = Result<crate::proto::ReportRunFlakeChecksResponse, tonic::Status>;
+type ReleaseResult = Result<crate::proto::ReleaseLeaseResponse, tonic::Status>;
 
 trait JobBackend: Clone + Send + Sync + 'static {
     fn start_lease(
@@ -5422,6 +5463,11 @@ trait JobBackend: Clone + Send + Sync + 'static {
         &self,
         request: crate::proto::ReportRunFlakeChecksRequest,
     ) -> impl std::future::Future<Output = FlakeReportResult> + Send;
+
+    fn send_release_lease(
+        &self,
+        request: crate::proto::ReleaseLeaseRequest,
+    ) -> impl std::future::Future<Output = ReleaseResult> + Send;
 }
 
 impl JobBackend for crate::agent::Client {
@@ -5486,6 +5532,15 @@ impl JobBackend for crate::agent::Client {
         let mut request = tonic::Request::new(request);
         request.set_timeout(crate::agent::RPC_TIMEOUT);
         self.clone().report_run_flake_checks(request).await.map(tonic::Response::into_inner)
+    }
+
+    async fn send_release_lease(
+        &self,
+        request: crate::proto::ReleaseLeaseRequest,
+    ) -> Result<crate::proto::ReleaseLeaseResponse, tonic::Status> {
+        let mut request = tonic::Request::new(request);
+        request.set_timeout(crate::agent::RPC_TIMEOUT);
+        self.clone().release_lease(request).await.map(tonic::Response::into_inner)
     }
 }
 
@@ -5795,26 +5850,44 @@ pub fn forget_caches(assignment: &mut crate::proto::LeasedJobAssignment) {
     assignment.cache_machines.clear();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseLeaseMode {
+    ConsumeAttempt,
+    RefundAttempt,
+}
+
 pub async fn refuse(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
 ) {
     if let Some(job) = &assignment.job {
-        release_lease(context, job.id, assignment.lease_id).await;
+        release_lease(
+            &context.client,
+            job.id,
+            assignment.lease_id,
+            ReleaseLeaseMode::ConsumeAttempt,
+        )
+        .await;
     }
 }
 
-async fn release_lease(context: &crate::agent::Context, job_id: i64, lease_id: i64) {
+async fn release_lease<B: JobBackend>(
+    backend: &B,
+    job_id: i64,
+    lease_id: i64,
+    mode: ReleaseLeaseMode,
+) {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id };
+    let refund_attempt = match mode {
+        ReleaseLeaseMode::ConsumeAttempt => false,
+        ReleaseLeaseMode::RefundAttempt => true,
+    };
+    let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id, refund_attempt };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
-        let mut request = tonic::Request::new(message);
-        request.set_timeout(crate::agent::RPC_TIMEOUT);
-        match context.client.clone().release_lease(request).await {
+        match backend.send_release_lease(message).await {
             Ok(response) => {
-                let response = response.into_inner();
                 let job_state = response.job.map(|job| job.state);
                 let run_state = response.run.map(|run| run.state);
                 if job_state == Some(i32::from(crate::proto::JobState::Queued)) {
@@ -5965,12 +6038,12 @@ async fn run_with_backend<B: JobBackend>(
     mut assignment: crate::proto::LeasedJobAssignment,
     mut turn: crate::local_work::Turn,
     backend: B,
-) {
+) -> RunOutcome {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
     let lease_id = assignment.lease_id;
     let Some(job) = assignment.job.clone() else {
         tracing::error!(lease_id, "garimpo leased a job without the job; leaving it to expire");
-        return;
+        return RunOutcome::Finished;
     };
     let project = assignment.project.as_ref().map(|project| project.slug.as_str());
     let span = tracing::info_span!("job", job_id = job.id, lease_id, run_id = job.run_id, project,);
@@ -5982,11 +6055,11 @@ async fn run_with_backend<B: JobBackend>(
         {
             if cause == crate::process::StopCause::Shutdown {
                 tracing::info!("job stopped before starting; releasing lease back to queue");
-                release_lease(context, job.id, lease_id).await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
             } else {
                 tracing::info!(?cause, "job stopped before starting");
             }
-            return;
+            return RunOutcome::Finished;
         }
         let scratch = context.jobs_dir.join(format!("job-{}-lease-{lease_id}", job.id));
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
@@ -6130,7 +6203,7 @@ async fn run_with_backend<B: JobBackend>(
             flake = FlakeObservation::Known(value);
         }
         drop(exec_stats.build_roots);
-        let reported = match ending {
+        let (reported, run_outcome) = match ending {
             Ending::Complete(outcome) => {
                 let stats = crate::proto::JobExecutionStats {
                     nix_builds: exec_stats.nix_builds,
@@ -6153,7 +6226,7 @@ async fn run_with_backend<B: JobBackend>(
                     || stats.upload_duration.is_some()
                     || stats.log_bytes_lost.is_some()
                     || stats.root_flake_has_x86_64_linux_checks.is_some();
-                complete(
+                let reported = complete(
                     &backend,
                     job.id,
                     lease_id,
@@ -6161,13 +6234,18 @@ async fn run_with_backend<B: JobBackend>(
                     has_any_stat.then_some(stats),
                     exec_stats.summary_json,
                 )
-                .await
+                .await;
+                (reported, RunOutcome::Finished)
+            },
+            Ending::RequeueNoNixRoots => {
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::RefundAttempt).await;
+                (false, RunOutcome::RequeuedNoNixRoots)
             },
             Ending::Abandon(crate::process::StopCause::Shutdown) => {
-                release_lease(context, job.id, lease_id).await;
-                false
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
+                (false, RunOutcome::Finished)
             },
-            Ending::Abandon(_) => false,
+            Ending::Abandon(_) => (false, RunOutcome::Finished),
         };
         drop(stopper);
         if let FlakeObservation::Probe(key) = flake
@@ -6193,22 +6271,23 @@ async fn run_with_backend<B: JobBackend>(
                 }
                 .in_current_span(),
             ) {
-                return;
+                return run_outcome;
             }
             tracing::debug!("skipped flake probe because all background slots are occupied");
         }
         remove_scratch(scratch).await;
+        run_outcome
     }
     .instrument(span)
-    .await;
+    .await
 }
 
 pub async fn run(
     context: &std::sync::Arc<crate::agent::Context>,
     assignment: crate::proto::LeasedJobAssignment,
     turn: crate::local_work::Turn,
-) {
-    run_with_backend(context, assignment, turn, context.client.clone()).await;
+) -> RunOutcome {
+    run_with_backend(context, assignment, turn, context.client.clone()).await
 }
 
 #[cfg(test)]
@@ -7240,6 +7319,7 @@ mod tests {
         completed: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::CompleteJobRequest>>>,
         flake_reports:
             std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReportRunFlakeChecksRequest>>>,
+        released: std::sync::Arc<std::sync::Mutex<Vec<crate::proto::ReleaseLeaseRequest>>>,
         down_until: Option<tokio::time::Instant>,
     }
 
@@ -7250,6 +7330,10 @@ mod tests {
 
         fn flake_report_requests(&self) -> Vec<crate::proto::ReportRunFlakeChecksRequest> {
             self.flake_reports.lock().unwrap().clone()
+        }
+
+        fn released_requests(&self) -> Vec<crate::proto::ReleaseLeaseRequest> {
+            self.released.lock().unwrap().clone()
         }
     }
 
@@ -7313,6 +7397,14 @@ mod tests {
             self.flake_reports.lock().unwrap().push(request);
             std::future::ready(Ok(crate::proto::ReportRunFlakeChecksResponse { updated: true }))
         }
+
+        fn send_release_lease(
+            &self,
+            request: crate::proto::ReleaseLeaseRequest,
+        ) -> impl std::future::Future<Output = crate::job::ReleaseResult> + Send {
+            self.released.lock().unwrap().push(request);
+            std::future::ready(Ok(crate::proto::ReleaseLeaseResponse { job: None, run: None }))
+        }
     }
 
     fn test_step_context(
@@ -7358,6 +7450,7 @@ mod tests {
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
             nix_roots: tokio::sync::Mutex::default(),
+            heartbeat_wake: tokio::sync::Notify::new(),
             nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
             batch: None,
             poll_every: std::time::Duration::from_millis(50),
@@ -7420,6 +7513,7 @@ mod tests {
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
             nix_roots: tokio::sync::Mutex::default(),
+            heartbeat_wake: tokio::sync::Notify::new(),
             nix_daemon_health: crate::nix_daemon::DaemonHealth::default(),
             batch: None,
             poll_every: std::time::Duration::from_millis(50),
@@ -11146,6 +11240,237 @@ command = "echo publish"
         let log_text = String::from_utf8(log_bytes).unwrap();
         assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
         assert!(log_text.contains(&format!("RUN={host}:release")), "{log_text}");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn nix_eval_releases_lease_with_refund_attempt_when_no_nix_root_is_free() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-eval-no-roots-{}", uuid::Uuid::new_v4()));
+        let root = scratch.join("origin");
+        let author = scratch.join("author");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        git(&author, &["config", "user.email", "test@example.com"]);
+        git(&author, &["config", "user.name", "Test"]);
+        std::fs::write(author.join("flake.nix"), "{ outputs = _: {}; }\n").unwrap();
+        git(&author, &["add", "flake.nix"]);
+        git(&author, &["commit", "--quiet", "-m", "add flake"]);
+        let head_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_eval = bin_dir.join("nix-eval-jobs");
+        let host = crate::HostInfo::detect().unwrap().nix_system();
+        let drv_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-check.drv";
+        let out_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-check";
+        let started_marker = scratch.join("eval-started");
+        let release_gate = scratch.join("eval-continue");
+        std::fs::write(
+            &fake_eval,
+            format!(
+                "#!/bin/sh\nset -eu\ntouch \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.02; done\n\
+                 printf '{{\"attr\":\"checks.{host}.unit\",\"attrPath\":[\"checks\",\"{host}\",\
+                 \"unit\"],\"drvPath\":\"{drv_path}\",\"outputs\":{{\"out\":\"{out_path}\"}},\
+                 \"system\":\"{host}\",\"cacheStatus\":\"notBuilt\"}}\\n'\n",
+                started_marker.display(),
+                release_gate.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &fake_eval,
+            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
+        )
+        .unwrap();
+
+        let mut context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            fake_eval.display().to_string(),
+        );
+        crate::nix::roots::install_fake_store(&bin_dir, &mut context.runtime_env).unwrap();
+        let context = std::sync::Arc::new(context);
+
+        let low_max = i64::try_from(crate::nix::roots::ROOTED_RUNS_LOW_MAX).unwrap();
+        {
+            let mut roots = context.nix_roots.lock().await;
+            for id in 1..=low_max {
+                let held = roots
+                    .reserve(
+                        1,
+                        crate::nix::roots::RootPriority::Low,
+                        crate::nix::roots::GcRoots::default(),
+                    )
+                    .unwrap();
+                roots.retain(id, held);
+            }
+        }
+
+        let make_assignment = |job_id: i64, lease_id: i64, run_id: i64| {
+            let project = crate::proto::Project {
+                id: 1,
+                slug: "garimpo".to_owned(),
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                github_repo_id: Some(100),
+                installation_id: Some(200),
+                visibility: i32::from(crate::proto::ProjectVisibility::Private),
+                mode: i32::from(crate::proto::ProjectMode::Gate),
+                trust_policy: None,
+                default_labels: vec!["homelab-2".to_owned()],
+                config_override_toml: None,
+                enabled: true,
+                created_at: None,
+                updated_at: None,
+                managed_in_git: true,
+                last_run_has_x86_64_linux_checks: None,
+                cache_name: None,
+                default_branch: "main".to_owned(),
+                config_sync_error: None,
+                config_sync_error_at: None,
+            };
+            let run = crate::proto::Run {
+                id: run_id,
+                project_id: 1,
+                trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
+                ref_name: "refs/pull/42/head".to_owned(),
+                head_sha: head_sha.clone(),
+                base_sha: None,
+                pr_number: Some(42),
+                actor: "google-labs-stitch[bot]".to_owned(),
+                state: i32::from(crate::proto::RunState::Running),
+                cancel_reason: None,
+                superseded_by_run_id: None,
+                version: 1,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                pr_sender_is_bot: Some(true),
+                priority: i32::from(crate::proto::RunPriority::Low),
+                root_flake_has_x86_64_linux_checks: None,
+                public_id: None,
+                inputs: std::collections::HashMap::new(),
+            };
+            let job = crate::proto::Job {
+                id: job_id,
+                run_id,
+                name: "nix-eval".to_owned(),
+                kind: i32::from(crate::proto::JobKind::NixEval),
+                depends_on: Vec::new(),
+                required_arch: i32::from(crate::proto::WorkerArch::X8664),
+                required_labels: vec!["homelab-2".to_owned()],
+                spec_json: "{}".to_owned(),
+                state: i32::from(crate::proto::JobState::Running),
+                attempt: 1,
+                max_attempts: 3,
+                worker_id: Some(1),
+                lease_id,
+                lease_expires_at: None,
+                github_check_run_id: None,
+                replaced_by_run_id: None,
+                summary_markdown: None,
+                exit_code: None,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                public_id: None,
+            };
+            crate::proto::LeasedJobAssignment {
+                job: Some(job),
+                run: Some(run),
+                project: Some(project),
+                lease_id,
+                lease_expires_at: None,
+                secrets: Vec::new(),
+                clone_token: None,
+                cache_push_name: None,
+                cache_substituter: None,
+                cache_machines: Vec::new(),
+                cache_upstream_public_keys: Vec::new(),
+                cache_push_branches: Vec::new(),
+                log_positions: true,
+            }
+        };
+
+        let backend = MockJobBackend::default();
+        let outcome = crate::job::run_with_backend(
+            &context,
+            make_assignment(501, 7, 100),
+            context.local_work.share().await,
+            backend.clone(),
+        )
+        .await;
+        assert_eq!(outcome, crate::job::RunOutcome::RequeuedNoNixRoots);
+        assert_eq!(backend.completed_requests(), []);
+        assert_eq!(
+            backend.released_requests(),
+            vec![crate::proto::ReleaseLeaseRequest {
+                job_id: 501,
+                lease_id: 7,
+                refund_attempt: true,
+            }]
+        );
+        assert!(!started_marker.exists());
+
+        {
+            let mut roots = context.nix_roots.lock().await;
+            let snapshot = roots.snapshot();
+            roots.release(&snapshot, &[low_max]);
+        }
+
+        let race_backend = MockJobBackend::default();
+        let race_context = std::sync::Arc::clone(&context);
+        let race_task = tokio::spawn({
+            let assignment = make_assignment(502, 8, 101);
+            let backend = race_backend.clone();
+            async move {
+                let turn = race_context.local_work.share().await;
+                crate::job::run_with_backend(&race_context, assignment, turn, backend).await
+            }
+        });
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started_marker.exists() {
+            assert!(tokio::time::Instant::now() < deadline, "fake nix-eval-jobs did not start");
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        {
+            let mut roots = context.nix_roots.lock().await;
+            let held = roots
+                .reserve(
+                    1,
+                    crate::nix::roots::RootPriority::Low,
+                    crate::nix::roots::GcRoots::default(),
+                )
+                .unwrap();
+            roots.retain(low_max, held);
+        }
+        std::fs::write(&release_gate, "go\n").unwrap();
+
+        let race_outcome = race_task.await.unwrap();
+        assert_eq!(race_outcome, crate::job::RunOutcome::RequeuedNoNixRoots);
+        assert_eq!(race_backend.completed_requests(), []);
+        assert_eq!(
+            race_backend.released_requests(),
+            vec![crate::proto::ReleaseLeaseRequest {
+                job_id: 502,
+                lease_id: 8,
+                refund_attempt: true,
+            }]
+        );
+
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 }

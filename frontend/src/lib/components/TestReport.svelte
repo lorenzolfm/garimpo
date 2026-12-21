@@ -1,5 +1,11 @@
 <script lang="ts">
-  import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import {
+    AlertBanner,
+    Button,
+    DataTable,
+    StatusBadge,
+    type DataTableColumns,
+  } from "$lib/components/ui";
   import type { JunitTestReport } from "$lib/proto/garimpo/v1/control";
   import {
     failureKindLabel,
@@ -23,6 +29,15 @@
     report.failures.length > 0 && expandedIndices.size >= report.failures.length,
   );
   const truncatedLabel = $derived(report.truncatedFailures === 1 ? "test" : "tests");
+
+  const suiteColumns: DataTableColumns = [
+    { label: "Suite" },
+    { label: "Pass", align: "right" },
+    { label: "Fail", align: "right" },
+    { label: "Err", align: "right" },
+    { label: "Skip", align: "right" },
+    { label: "Duration", align: "right" },
+  ];
 
   function toggleFailure(index: number) {
     const next = new Set(expandedIndices);
@@ -61,41 +76,19 @@
       {/if}
     </div>
 
-    <div class="flex flex-wrap items-center gap-2 font-mono text-xs">
-      <span
-        class="inline-flex items-center gap-1.5 rounded-full border border-status-ok-border
-               bg-status-ok-bg px-2.5 py-0.5 text-status-ok-text"
-      >
-        <span class="font-semibold">{report.passed}</span>
-        <span>passed</span>
-      </span>
-      <span
-        class={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 ${
-          report.failed > 0
-            ? "border-status-error-border bg-status-error-bg text-status-error-text"
-            : "border-status-neutral-border bg-status-neutral-bg text-fg-muted"
-        }`}
-      >
-        <span class="font-semibold">{report.failed}</span>
-        <span>failed</span>
-      </span>
+    <div class="flex flex-wrap items-center gap-2">
+      <StatusBadge tone="ok" label={`${report.passed} passed`} size="sm" live={false} />
+      <StatusBadge
+        tone={report.failed > 0 ? "error" : "neutral"}
+        label={`${report.failed} failed`}
+        size="sm"
+        live={false}
+      />
       {#if report.errored > 0}
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border border-status-warning-border
-                 bg-status-warning-bg px-2.5 py-0.5 text-status-warning-text"
-        >
-          <span class="font-semibold">{report.errored}</span>
-          <span>errored</span>
-        </span>
+        <StatusBadge tone="warning" label={`${report.errored} errored`} size="sm" live={false} />
       {/if}
       {#if report.skipped > 0}
-        <span
-          class="inline-flex items-center gap-1.5 rounded-full border border-status-neutral-border
-                 bg-status-neutral-bg px-2.5 py-0.5 text-status-neutral-text"
-        >
-          <span class="font-semibold">{report.skipped}</span>
-          <span>skipped</span>
-        </span>
+        <StatusBadge tone="neutral" label={`${report.skipped} skipped`} size="sm" live={false} />
       {/if}
     </div>
   </div>
@@ -111,52 +104,54 @@
   {/if}
 
   {#if report.suites.length > 1}
-    <details class="rounded-control border border-border-subtle bg-surface-elevated/30">
+    <details
+      class="overflow-hidden rounded-control border border-border-subtle bg-surface-elevated/30"
+    >
       <summary
         class="cursor-pointer px-3 py-2 font-mono text-xs font-medium text-fg-secondary
                select-none hover:text-fg-primary"
       >
         Suites ({report.suites.length})
       </summary>
-      <div class="overflow-x-auto border-t border-border-subtle px-3 py-2">
-        <table class="w-full text-left font-mono text-xs">
-          <thead class="text-fg-muted">
-            <tr>
-              <th scope="col" class="py-1 pr-3 font-medium">Suite</th>
-              <th scope="col" class="px-2 py-1 text-right font-medium">Pass</th>
-              <th scope="col" class="px-2 py-1 text-right font-medium">Fail</th>
-              <th scope="col" class="px-2 py-1 text-right font-medium">Err</th>
-              <th scope="col" class="px-2 py-1 text-right font-medium">Skip</th>
-              <th scope="col" class="py-1 pl-2 text-right font-medium">Duration</th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each report.suites as suite}
-              {@const suiteDur = formatTestDuration(suite.durationMs)}
-              <tr class="border-t border-border-subtle/60">
-                <td class="py-1.5 pr-3 wrap-anywhere text-fg-primary">{suite.name}</td>
-                <td class="px-2 py-1.5 text-right text-status-ok-text">{suite.passed}</td>
-                <td
-                  class={`px-2 py-1.5 text-right ${
-                    suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted"
-                  }`}
-                >
-                  {suite.failed}
-                </td>
-                <td
-                  class={`px-2 py-1.5 text-right ${
-                    suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted"
-                  }`}
-                >
-                  {suite.errored}
-                </td>
-                <td class="px-2 py-1.5 text-right text-fg-secondary">{suite.skipped}</td>
-                <td class="py-1.5 pl-2 text-right text-fg-muted">{suiteDur ?? "—"}</td>
-              </tr>
-            {/each}
-          </tbody>
-        </table>
-      </div>
+      <DataTable
+        variant="embedded"
+        density="compact"
+        caption="Test suite breakdown"
+        columns={suiteColumns}
+        class="border-t border-border-subtle"
+      >
+        {#each report.suites as suite}
+          {@const suiteDur = formatTestDuration(suite.durationMs)}
+          <tr class="transition-colors hover:bg-surface-subtle">
+            <td class="px-4 py-2 font-mono text-xs wrap-anywhere text-fg-primary">{suite.name}</td>
+            <td class="px-4 py-2 text-right font-mono text-xs text-status-ok-text">
+              {suite.passed}
+            </td>
+            <td
+              class={[
+                "px-4 py-2 text-right font-mono text-xs",
+                suite.failed > 0 ? "font-semibold text-status-error-text" : "text-fg-muted",
+              ]}
+            >
+              {suite.failed}
+            </td>
+            <td
+              class={[
+                "px-4 py-2 text-right font-mono text-xs",
+                suite.errored > 0 ? "font-semibold text-status-warning-text" : "text-fg-muted",
+              ]}
+            >
+              {suite.errored}
+            </td>
+            <td class="px-4 py-2 text-right font-mono text-xs text-fg-secondary">
+              {suite.skipped}
+            </td>
+            <td class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-muted">
+              {suiteDur ?? "—"}
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
     </details>
   {/if}
 

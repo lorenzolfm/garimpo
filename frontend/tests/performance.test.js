@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
@@ -1145,9 +1146,21 @@ describe("project observability route and layout", () => {
       },
     });
 
-    assert.match(body, /href="\/runs\?project=garimpo"[^>]*>\s*Runs\s*<\/a>/);
-    assert.match(body, /href="\/schedule"[^>]*>\s*Schedule\s*<\/a>/);
-    assert.match(body, /href="\/insights\?project=garimpo"[^>]*>\s*Insights\s*<\/a>/);
+    assert.match(
+      body,
+      /href="\/runs\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Runs(?:<!--.*?-->|\s)*<\/a>/,
+    );
+    assert.match(
+      body,
+      new RegExp(
+        'href="/schedule\\?project=garimpo&amp;book=0"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Schedule(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
+    assert.match(
+      body,
+      /href="\/insights\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Insights(?:<!--.*?-->|\s)*<\/a>/,
+    );
     assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*Overview\s*<\/a>/);
     assert.match(body, /href="\/projects\/garimpo\/fuzzing"[^>]*>[\s\S]*?Fuzzing/);
     assert.match(body, /href="\/projects\/garimpo\/mutants"[^>]*>\s*Mutants\s*<\/a>/);
@@ -1553,5 +1566,223 @@ describe("project observability route and layout", () => {
     assert.match(errBody, /role="alert"/);
     assert.match(errBody, /Could not load performance data: timeout/);
     assert.match(errBody, /Retry/);
+  });
+
+  it("adopts shared UI primitives, keyboard row actions, and 36px TrendChart controls", () => {
+    const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
+    const { body: emptyProjectsBody } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: { kind: "empty" },
+        },
+      },
+    });
+    const emptyProjectsHtml = stripComments(emptyProjectsBody);
+    assert.match(emptyProjectsHtml, /<h1[^>]*id="page-title"[^>]*>\s*Performance\s*<\/h1>/);
+    assert.match(emptyProjectsHtml, /aria-labelledby="page-title"/);
+    assert.match(
+      emptyProjectsHtml,
+      /<section[^>]*surface-card[^>]*>\s*<div[^>]*>\s*<p[^>]*>No projects registered yet/,
+    );
+    assert.match(
+      emptyProjectsHtml,
+      /<a[^>]*href="\/projects"[^>]*rounded-control[^>]*>\s*Manage projects\s*<\/a>/,
+    );
+
+    const { body: emptySectionsBody } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "ready",
+            selectedSlug: "garimpo",
+            selectedCheck: null,
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            performance: {
+              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              windowStart: "2026-11-14T00:00:00.000Z",
+              windowEnd: "2026-12-14T00:00:00.000Z",
+              summary: {
+                totalRuns: 0,
+                runP50Seconds: null,
+                runP95Seconds: null,
+                queueWaitP50Seconds: null,
+                queueWaitP95Seconds: null,
+                totalTerminalJobs: 0,
+                infraFailures: 0,
+                codeFailures: 0,
+                infraFailureRate: 0,
+                codeFailureRate: 0,
+                flakyPairs: 0,
+                evaluatedPairs: 0,
+                flakyRate: 0,
+              },
+              runDurationDaily: [],
+              checkDurationSeries: [],
+              queueWaitDaily: [],
+              workerUtilisation: [],
+              failureRateDaily: [],
+              flakyRateDaily: [],
+              flakyChecks: [],
+              insights: [],
+            },
+          },
+        },
+      },
+    });
+    const emptySectionsHtml = stripComments(emptySectionsBody);
+    assert.doesNotMatch(emptySectionsHtml, /surface-card[^"]*border-border-default/);
+    assert.match(emptySectionsHtml, /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No completed checks/);
+    assert.match(
+      emptySectionsHtml,
+      /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No enrolled machines found\./,
+    );
+    assert.match(emptySectionsHtml, /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No tracked insights/);
+
+    const { body: readyBody } = render(performancePage, {
+      props: {
+        data: {
+          pageTitle: "Performance",
+          windowDays: 30,
+          state: {
+            kind: "ready",
+            selectedSlug: "garimpo",
+            selectedCheck: "clippy",
+            projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+            performance: {
+              project: { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" },
+              windowStart: "2026-11-14T00:00:00.000Z",
+              windowEnd: "2026-12-14T00:00:00.000Z",
+              summary: {
+                totalRuns: 10,
+                runP50Seconds: 90,
+                runP95Seconds: 180,
+                queueWaitP50Seconds: 5,
+                queueWaitP95Seconds: 15,
+                totalTerminalJobs: 20,
+                infraFailures: 0,
+                codeFailures: 1,
+                infraFailureRate: 0,
+                codeFailureRate: 0.05,
+                flakyPairs: 0,
+                evaluatedPairs: 10,
+                flakyRate: 0,
+              },
+              runDurationDaily: [
+                { date: "2026-12-12", sampleCount: 5, p50Seconds: 90, p95Seconds: 180 },
+                { date: "2026-12-13", sampleCount: 5, p50Seconds: 85, p95Seconds: 170 },
+              ],
+              checkDurationSeries: [
+                {
+                  checkName: "clippy",
+                  sampleCount: 10,
+                  p50Seconds: 40,
+                  p95Seconds: 80,
+                  infraFailures: 0,
+                  codeFailures: 1,
+                  evaluatedCommits: 10,
+                  flakyCommits: 0,
+                  daily: [
+                    { date: "2026-12-12", sampleCount: 5, p50Seconds: 40, p95Seconds: 80 },
+                    { date: "2026-12-13", sampleCount: 5, p50Seconds: 38, p95Seconds: 76 },
+                  ],
+                },
+                {
+                  checkName: "nextest",
+                  sampleCount: 10,
+                  p50Seconds: 50,
+                  p95Seconds: 100,
+                  infraFailures: 0,
+                  codeFailures: 0,
+                  evaluatedCommits: 10,
+                  flakyCommits: 0,
+                  daily: [
+                    { date: "2026-12-12", sampleCount: 5, p50Seconds: 50, p95Seconds: 100 },
+                    { date: "2026-12-13", sampleCount: 5, p50Seconds: 48, p95Seconds: 95 },
+                  ],
+                },
+              ],
+              queueWaitDaily: [],
+              workerUtilisation: [],
+              failureRateDaily: [],
+              flakyRateDaily: [],
+              flakyChecks: [],
+              insights: [],
+            },
+          },
+        },
+      },
+    });
+    const markup = stripComments(readyBody);
+    const checkRowTags = markup.match(/<tr[^>]*data-check-row="[^"]+"[^>]*>/g) ?? [];
+    assert.equal(checkRowTags.length, 2);
+    for (const tag of checkRowTags) {
+      assert.doesNotMatch(tag, /cursor-pointer/);
+    }
+    const dashboard = new URL(
+      "../src/lib/components/performance/PerformanceDashboard.svelte",
+      import.meta.url,
+    );
+    assert.doesNotMatch(readFileSync(dashboard, "utf8"), /<tr\b[^>]*\bonclick\s*=/);
+    assert.match(
+      markup,
+      new RegExp(
+        '<button[^>]*aria-pressed="true"[^>]*' +
+          'aria-label="Inspect clippy"[^>]*>\\s*Inspect\\s*</button>',
+      ),
+    );
+    assert.match(
+      markup,
+      new RegExp(
+        '<button[^>]*aria-pressed="false"[^>]*' +
+          'aria-label="Inspect nextest"[^>]*>\\s*Inspect\\s*</button>',
+      ),
+    );
+    assert.match(markup, /<button[^>]*aria-label="Track clippy"[^>]*>\s*Track\s*<\/button>/);
+
+    const { body: chartBody } = render(trendChart, {
+      props: {
+        title: "Run duration (p50 / p95)",
+        subtitle: "Daily runs",
+        dates: ["2026-12-12", "2026-12-13"],
+        unit: "seconds",
+        series: [{ label: "p50", color: "#38bdf8", values: [90, 80] }],
+        annotations: [
+          {
+            insightId: "1",
+            date: "2026-12-12",
+            xRatio: 0.48,
+            label: "#10",
+            title: "First change",
+            before: "90s",
+            state: "improved",
+            evaluation: { after: "80s", delta: "-11.1%" },
+          },
+          {
+            insightId: "2",
+            date: "2026-12-13",
+            xRatio: 0.52,
+            label: "#11",
+            title: "Second change",
+            before: "90s",
+            state: "tracking",
+            evaluation: null,
+          },
+        ],
+        onTrack: () => {},
+      },
+    });
+    const chartHtml = stripComments(chartBody);
+    assert.match(chartHtml, /surface-card rounded-card border border-border-subtle/);
+    assert.doesNotMatch(chartHtml, /min-h-6/);
+    assert.match(chartHtml, /min-h-9[^>]*>\s*Table\s*<\/button>/);
+    assert.match(chartHtml, /min-h-9[^>]*>\s*Track\s*<\/button>/);
+    assert.match(chartHtml, /data-annotation="1"[^>]*min-h-9/);
+    assert.match(chartHtml, /grid-cols-1 gap-y-1[^>]*data-annotation-rail/);
+    assert.match(chartHtml, /grid-row:\s*1[^>]*>\s*<button[^>]*data-annotation="1"/);
+    assert.match(chartHtml, /grid-row:\s*2[^>]*>\s*<button[^>]*data-annotation="2"/);
   });
 });

@@ -52,7 +52,10 @@ describe("live-refresh state model", () => {
     assert.equal(resolveLiveRefreshIndicator("paused").pulse, false);
     assert.equal(resolveLiveRefreshIndicator("live").label, "Live");
     assert.equal(resolveLiveRefreshIndicator("connecting").label, "Connecting");
-    assert.equal(resolveLiveRefreshIndicator("retrying").label, "Reconnecting");
+    const retrying = resolveLiveRefreshIndicator("retrying");
+    assert.equal(retrying.label, "Reconnecting");
+    assert.equal(retrying.dot, "bg-status-warning-dot");
+    assert.equal(retrying.text, "text-status-warning-text");
 
     assert.throws(
       () => resolveLiveRefreshState(false, /** @type {any} */ ("unknown")),

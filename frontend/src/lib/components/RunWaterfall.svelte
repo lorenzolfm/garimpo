@@ -1,12 +1,24 @@
 <script lang="ts">
-  import { Button, SectionHeading, SurfaceCard, type StatusTone } from "$lib/components/ui";
+  import {
+    Button,
+    SectionHeading,
+    StatusBadge,
+    SurfaceCard,
+    type StatusTone,
+  } from "$lib/components/ui";
   import { jobStateLabel } from "$lib/labels";
-  import { nextWaterfallIndex, type WaterfallTimeline } from "$lib/run-waterfall";
+  import {
+    nextWaterfallIndex,
+    type WaterfallEntry,
+    type WaterfallRow,
+    type WaterfallSegment,
+    type WaterfallTimeline,
+  } from "$lib/run-waterfall";
   import type { JobView } from "$lib/runs";
 
   interface Props {
     timeline: WaterfallTimeline;
-    failedJob: JobView | null;
+    failedJob?: JobView | null;
     selectedJobId?: string | null;
     embedded?: boolean;
     relatedJobIds?: ReadonlySet<string> | null;
@@ -17,9 +29,26 @@
     onAnnounce?: (message: string) => void;
   }
 
+  type GroupEntry = Extract<WaterfallEntry, { kind: "group" }>;
+  type VisibleWaterfallItem =
+    | { readonly kind: "single"; readonly key: string; readonly row: WaterfallRow }
+    | {
+        readonly kind: "group";
+        readonly key: string;
+        readonly entry: GroupEntry;
+        readonly expanded: boolean;
+      }
+    | {
+        readonly kind: "child";
+        readonly key: string;
+        readonly row: WaterfallRow;
+        readonly displayName: string;
+        readonly family: string;
+      };
+
   let {
     timeline,
-    failedJob,
+    failedJob = null,
     selectedJobId = null,
     embedded = false,
     relatedJobIds = null,
@@ -32,12 +61,64 @@
 
   let activeIndex = $state(0);
   let listEl = $state<HTMLDivElement | undefined>(undefined);
+  let groupOverrides = $state<Record<string, boolean>>({});
+  const instanceId = $props.id();
+
+  function isGroupExpanded(entry: GroupEntry): boolean {
+    if (Object.hasOwn(groupOverrides, entry.family)) {
+      return groupOverrides[entry.family];
+    }
+    return (
+      entry.rollup.failedCount > 0 ||
+      entry.children.some((child) => child.row.job.id === selectedJobId)
+    );
+  }
+
+  function toggleGroup(entry: GroupEntry) {
+    const next = !isGroupExpanded(entry);
+    groupOverrides = { ...groupOverrides, [entry.family]: next };
+    onAnnounce?.(
+      `${entry.family} group ${next ? "expanded" : "collapsed"}, ${entry.children.length} jobs.`,
+    );
+  }
+
+  const visibleItems = $derived.by((): VisibleWaterfallItem[] => {
+    const items: VisibleWaterfallItem[] = [];
+    for (const entry of timeline.entries) {
+      if (entry.kind === "single") {
+        items.push({ kind: "single", key: `job:${entry.row.job.id}`, row: entry.row });
+      } else {
+        const expanded = isGroupExpanded(entry);
+        items.push({ kind: "group", key: `group:${entry.family}`, entry, expanded });
+        if (expanded) {
+          for (const child of entry.children) {
+            items.push({
+              kind: "child",
+              key: `job:${child.row.job.id}`,
+              row: child.row,
+              displayName: child.displayName,
+              family: entry.family,
+            });
+          }
+        }
+      }
+    }
+    return items;
+  });
+
+  const rowIndexByKey = $derived.by(() => {
+    const map = new Map<string, number>();
+    visibleItems.forEach((item, index) => {
+      map.set(item.key, index);
+    });
+    return map;
+  });
 
   $effect(() => {
-    if (timeline.rows.length === 0) {
+    if (visibleItems.length === 0) {
       activeIndex = 0;
-    } else if (activeIndex >= timeline.rows.length) {
-      activeIndex = timeline.rows.length - 1;
+    } else if (activeIndex >= visibleItems.length) {
+      activeIndex = visibleItems.length - 1;
     }
   });
 
@@ -49,25 +130,190 @@
     neutral: "bg-status-neutral-dot",
   };
 
+  function entryKey(entry: WaterfallEntry): string {
+    return entry.kind === "group" ? `group:${entry.family}` : `job:${entry.row.job.id}`;
+  }
+
+  function announceItem(item: VisibleWaterfallItem) {
+    if (item.kind === "group") {
+      onAnnounce?.(
+        `${item.entry.family} group, ${item.entry.children.length} jobs, ` +
+          `${item.entry.rollup.label}, span ${item.entry.spanLabel}.`,
+      );
+      return;
+    }
+    onAnnounce?.(
+      `${item.row.job.name}, ${jobStateLabel(item.row.job.state)}, ` +
+        `wait ${item.row.wait?.label ?? "—"}, execution ${item.row.exec?.label ?? "—"}.`,
+    );
+  }
+
   function handleRowKeydown(event: KeyboardEvent, index: number) {
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) return;
-    const nextIndex = nextWaterfallIndex(index, event.key, timeline.rows.length);
+    const current = visibleItems[index];
+    if (current?.kind === "group") {
+      if (event.key === "ArrowRight" && !current.expanded) {
+        event.preventDefault();
+        toggleGroup(current.entry);
+        return;
+      }
+      if (event.key === "ArrowLeft" && current.expanded) {
+        event.preventDefault();
+        toggleGroup(current.entry);
+        return;
+      }
+    }
+    const nextIndex = nextWaterfallIndex(index, event.key, visibleItems.length);
     if (nextIndex === null) return;
     event.preventDefault();
     if (nextIndex === index) return;
     activeIndex = nextIndex;
     const rows = listEl?.querySelectorAll<HTMLButtonElement>("button[data-waterfall-row]");
     rows?.[nextIndex]?.focus();
-    const row = timeline.rows[nextIndex];
-    if (row) {
-      onHoverJob?.(row.job.id);
-      onAnnounce?.(
-        `${row.job.name}, ${jobStateLabel(row.job.state)}, wait ${row.wait?.label ?? "—"}, ` +
-          `execution ${row.exec?.label ?? "—"}.`,
-      );
+    const item = visibleItems[nextIndex];
+    if (item) {
+      onHoverJob?.(item.kind === "group" ? null : item.row.job.id);
+      announceItem(item);
     }
   }
 </script>
+
+{#snippet spanBar(
+  wait: WaterfallSegment | null,
+  exec: WaterfallSegment | null,
+  tone: StatusTone,
+  isCritical: boolean,
+  isSkipped: boolean,
+)}
+  <span
+    aria-hidden="true"
+    class={[
+      "relative block h-3.5 w-full overflow-hidden rounded-xs border " +
+        "border-border-subtle bg-surface-elevated",
+      embedded && "col-span-6",
+      isCritical && "border-accent/50",
+    ]}
+  >
+    {#if isSkipped}
+      <span
+        class="absolute inset-y-0.5 right-3 left-1/2 rounded-xs border border-dashed
+               border-border-strong bg-surface-subtle"
+      ></span>
+    {:else}
+      {#if wait && wait.widthPct > 0}
+        <span
+          class="absolute inset-y-0 min-w-[2px] bg-status-neutral-border"
+          style={`left: ${wait.leftPct}%; width: ${wait.widthPct}%;`}
+        ></span>
+      {/if}
+      {#if exec && exec.widthPct > 0}
+        <span
+          class={[
+            "absolute inset-y-0 min-w-[3px] rounded-xs",
+            barToneClasses[tone],
+            isCritical && "ring-1 ring-accent",
+          ]}
+          style={`left: ${exec.leftPct}%; width: ${exec.widthPct}%;`}
+        ></span>
+      {/if}
+    {/if}
+  </span>
+{/snippet}
+
+{#snippet jobRowButton(row: WaterfallRow, rowIndex: number, displayName: string)}
+  {@const stateLabel = jobStateLabel(row.job.state)}
+  {@const selected = selectedJobId === row.job.id}
+  {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
+  {@const isCritical = criticalPathActive && (criticalPathJobIds?.has(row.job.id) ?? false)}
+  {@const isSkipped = row.job.state === "skipped"}
+  <div
+    role="listitem"
+    class={["transition-opacity duration-150", isDimmed ? "opacity-45" : "opacity-100"]}
+    data-waterfall-dimmed={isDimmed ? "true" : undefined}
+  >
+    <Button
+      type="button"
+      variant={embedded ? "plain" : row.isError ? "danger" : "secondary"}
+      size="sm"
+      fullWidth
+      data-waterfall-row
+      data-waterfall-job={row.job.id}
+      data-critical-row={isCritical ? "true" : undefined}
+      aria-current={selected ? "true" : undefined}
+      tabindex={activeIndex === rowIndex ? 0 : -1}
+      aria-label={`${row.job.name}, ${stateLabel}, wait ${row.wait?.label ?? "—"}, ` +
+        `execution ${row.exec?.label ?? "—"}`}
+      onmouseenter={() => onHoverJob?.(row.job.id)}
+      onmouseleave={() => onHoverJob?.(null)}
+      onfocus={() => {
+        activeIndex = rowIndex;
+        onHoverJob?.(row.job.id);
+      }}
+      onblur={() => onHoverJob?.(null)}
+      onkeydown={(event: KeyboardEvent) => handleRowKeydown(event, rowIndex)}
+      onclick={() => onJumpToJob(row.job, "waterfall")}
+      class={embedded
+        ? [
+            "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
+            selected
+              ? "border-accent bg-surface-elevated ring-1 ring-accent/40"
+              : isCritical
+                ? "border-accent/55 bg-surface hover:bg-surface-elevated"
+                : "border-border-subtle bg-surface/60 hover:border-border-default " +
+                  "hover:bg-surface-elevated",
+          ]
+        : [selected && "ring-1 ring-accent/60", isCritical && "border-accent/60"]}
+    >
+      <span
+        class={embedded
+          ? "grid min-h-6 w-full min-w-0 grid-cols-12 items-center gap-2 text-left"
+          : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
+            "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
+      >
+        <span
+          class={embedded
+            ? "col-span-4 flex min-w-0 items-center gap-1.5"
+            : "flex min-w-0 items-center gap-2"}
+        >
+          <span
+            aria-hidden="true"
+            class={["h-2 w-2 shrink-0 rounded-full", barToneClasses[row.tone]]}
+          ></span>
+          <span
+            title={row.job.name}
+            class={[
+              "truncate font-mono text-xs text-fg-primary",
+              displayName !== row.job.name && "pl-3",
+              selected ? "font-semibold" : "font-medium",
+            ]}
+          >
+            {displayName}
+          </span>
+          {#if !embedded}
+            <span class="shrink-0 font-mono text-[11px] text-fg-muted">{stateLabel}</span>
+          {/if}
+        </span>
+
+        {@render spanBar(row.wait, row.exec, row.tone, isCritical, isSkipped)}
+
+        {#if embedded}
+          <span
+            class={[
+              "col-span-2 truncate text-right font-mono text-[11px]",
+              row.isError ? "text-status-error-text" : "text-fg-muted",
+            ]}
+          >
+            {isSkipped ? stateLabel : (row.exec?.label ?? row.wait?.label ?? "—")}
+          </span>
+        {:else}
+          <span class="font-mono text-xs text-fg-muted md:text-right">
+            wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
+          </span>
+        {/if}
+      </span>
+    </Button>
+  </div>
+{/snippet}
 
 {#snippet waterfallRows()}
   <div
@@ -78,129 +324,118 @@
       ? "max-h-[50vh] space-y-1.5 overflow-y-auto pr-0.5"
       : "mt-3 max-h-[50vh] space-y-1.5 overflow-y-auto p-1"}
   >
-    {#each timeline.rows as row, index (row.job.id)}
-      {@const stateLabel = jobStateLabel(row.job.state)}
-      {@const selected = selectedJobId === row.job.id}
-      {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
-      {@const isCritical = criticalPathActive && (criticalPathJobIds?.has(row.job.id) ?? false)}
-      {@const isSkipped = row.job.state === "skipped"}
-      <div
-        role="listitem"
-        class={["transition-opacity duration-150", isDimmed ? "opacity-45" : "opacity-100"]}
-        data-waterfall-dimmed={isDimmed ? "true" : undefined}
-      >
-        <Button
-          type="button"
-          variant={embedded ? "plain" : row.isError ? "danger" : "secondary"}
-          size="sm"
-          fullWidth
-          data-waterfall-row
-          data-waterfall-job={row.job.id}
-          data-critical-row={isCritical ? "true" : undefined}
-          aria-current={selected ? "true" : undefined}
-          tabindex={activeIndex === index ? 0 : -1}
-          aria-label={`${row.job.name}, ${stateLabel}, wait ${row.wait?.label ?? "—"}, ` +
-            `execution ${row.exec?.label ?? "—"}`}
-          onmouseenter={() => onHoverJob?.(row.job.id)}
-          onmouseleave={() => onHoverJob?.(null)}
-          onfocus={() => {
-            activeIndex = index;
-            onHoverJob?.(row.job.id);
-          }}
-          onblur={() => onHoverJob?.(null)}
-          onkeydown={(event: KeyboardEvent) => handleRowKeydown(event, index)}
-          onclick={() => onJumpToJob(row.job, "waterfall")}
-          class={embedded
-            ? [
-                "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
-                selected
-                  ? "border-accent bg-surface-elevated ring-1 ring-accent/40"
-                  : isCritical
+    {#each timeline.entries as entry (entryKey(entry))}
+      {#if entry.kind === "group"}
+        {@const expanded = isGroupExpanded(entry)}
+        {@const groupIndex = rowIndexByKey.get(`group:${entry.family}`) ?? 0}
+        {@const groupId = `${instanceId}-wf-${entry.family}`}
+        {@const groupDimmed =
+          relatedJobIds !== null && !entry.children.some((c) => relatedJobIds.has(c.row.job.id))}
+        {@const groupCritical =
+          criticalPathActive &&
+          entry.children.some((c) => criticalPathJobIds?.has(c.row.job.id) ?? false)}
+        <div
+          role="listitem"
+          data-waterfall-group={entry.family}
+          class={["transition-opacity duration-150", groupDimmed ? "opacity-45" : "opacity-100"]}
+          data-waterfall-dimmed={groupDimmed ? "true" : undefined}
+        >
+          <Button
+            type="button"
+            variant={embedded ? "plain" : entry.isError ? "danger" : "secondary"}
+            size="sm"
+            fullWidth
+            data-waterfall-row
+            data-critical-row={groupCritical ? "true" : undefined}
+            aria-expanded={expanded}
+            aria-controls={expanded ? groupId : undefined}
+            tabindex={activeIndex === groupIndex ? 0 : -1}
+            aria-label={`${entry.family} matrix group, ${entry.children.length} jobs, ` +
+              `${entry.rollup.label}, span ${entry.spanLabel}`}
+            onmouseenter={() => onHoverJob?.(null)}
+            onfocus={() => {
+              activeIndex = groupIndex;
+              onHoverJob?.(null);
+            }}
+            onkeydown={(event: KeyboardEvent) => handleRowKeydown(event, groupIndex)}
+            onclick={() => toggleGroup(entry)}
+            class={embedded
+              ? [
+                  "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
+                  groupCritical
                     ? "border-accent/55 bg-surface hover:bg-surface-elevated"
                     : "border-border-subtle bg-surface/60 hover:border-border-default " +
                       "hover:bg-surface-elevated",
-              ]
-            : [selected && "ring-1 ring-accent/60", isCritical && "border-accent/60"]}
-        >
-          <span
-            class={embedded
-              ? "grid min-h-6 w-full min-w-0 grid-cols-12 items-center gap-2 text-left"
-              : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
-                "md:grid-cols-[minmax(0,14rem)_minmax(0,1fr)_14rem]"}
+                ]
+              : [groupCritical && "border-accent/60"]}
           >
             <span
               class={embedded
-                ? "col-span-4 flex min-w-0 items-center gap-1.5"
-                : "flex min-w-0 items-center gap-2"}
+                ? "grid min-h-6 w-full min-w-0 grid-cols-12 items-center gap-2 text-left"
+                : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
+                  "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
             >
               <span
-                aria-hidden="true"
-                class={["h-2 w-2 shrink-0 rounded-full", barToneClasses[row.tone]]}
-              ></span>
-              <span
-                class={[
-                  "truncate font-mono text-xs text-fg-primary",
-                  selected ? "font-semibold" : "font-medium",
-                ]}
+                class={embedded
+                  ? "col-span-4 flex min-w-0 items-center gap-1.5"
+                  : "flex min-w-0 items-center gap-2"}
               >
-                {row.job.name}
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.75"
+                  class={[
+                    "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
+                    expanded && "rotate-90",
+                  ]}
+                >
+                  <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
+                </svg>
+                <span class="truncate font-mono text-xs font-semibold text-fg-primary">
+                  {entry.family} ({entry.children.length})
+                </span>
+                <StatusBadge
+                  tone={entry.tone}
+                  label={entry.rollup.shortLabel}
+                  size="sm"
+                  live={false}
+                />
               </span>
-              {#if !embedded}
-                <span class="shrink-0 font-mono text-[11px] text-fg-muted">{stateLabel}</span>
-              {/if}
-            </span>
 
-            <span
-              aria-hidden="true"
-              class={[
-                "relative block h-3.5 w-full overflow-hidden rounded-xs border " +
-                  "border-border-subtle bg-surface-elevated",
-                embedded && "col-span-6",
-                isCritical && "border-accent/50",
-              ]}
+              {@render spanBar(entry.wait, entry.exec, entry.tone, groupCritical, false)}
+
+              <span
+                class={embedded
+                  ? [
+                      "col-span-2 truncate text-right font-mono text-[11px]",
+                      entry.isError ? "text-status-error-text" : "text-fg-muted",
+                    ]
+                  : "font-mono text-xs text-fg-muted md:text-right"}
+              >
+                {entry.spanLabel}
+              </span>
+            </span>
+          </Button>
+          {#if expanded}
+            <div
+              id={groupId}
+              role="list"
+              aria-label={`${entry.family} matrix jobs`}
+              class="mt-1.5 space-y-1.5"
             >
-              {#if isSkipped}
-                <span
-                  class="absolute inset-y-0.5 right-3 left-1/2 rounded-xs border border-dashed
-                         border-border-strong bg-surface-subtle"
-                ></span>
-              {:else}
-                {#if row.wait && row.wait.widthPct > 0}
-                  <span
-                    class="absolute inset-y-0 min-w-[2px] bg-status-neutral-border"
-                    style={`left: ${row.wait.leftPct}%; width: ${row.wait.widthPct}%;`}
-                  ></span>
-                {/if}
-                {#if row.exec && row.exec.widthPct > 0}
-                  <span
-                    class={[
-                      "absolute inset-y-0 min-w-[3px] rounded-xs",
-                      barToneClasses[row.tone],
-                      isCritical && "ring-1 ring-accent",
-                    ]}
-                    style={`left: ${row.exec.leftPct}%; width: ${row.exec.widthPct}%;`}
-                  ></span>
-                {/if}
-              {/if}
-            </span>
-
-            {#if embedded}
-              <span
-                class={[
-                  "col-span-2 truncate text-right font-mono text-[11px]",
-                  row.isError ? "text-status-error-text" : "text-fg-muted",
-                ]}
-              >
-                {isSkipped ? stateLabel : (row.exec?.label ?? row.wait?.label ?? "—")}
-              </span>
-            {:else}
-              <span class="font-mono text-xs text-fg-muted md:text-right">
-                wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
-              </span>
-            {/if}
-          </span>
-        </Button>
-      </div>
+              {#each entry.children as child (child.row.job.id)}
+                {@const childIndex = rowIndexByKey.get(`job:${child.row.job.id}`) ?? 0}
+                {@render jobRowButton(child.row, childIndex, child.displayName)}
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {:else}
+        {@const rowIndex = rowIndexByKey.get(`job:${entry.row.job.id}`) ?? 0}
+        {@render jobRowButton(entry.row, rowIndex, entry.row.job.name)}
+      {/if}
     {/each}
   </div>
 {/snippet}
