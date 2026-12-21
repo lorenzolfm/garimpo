@@ -1102,10 +1102,15 @@ fn formats_webhook_enums_and_errors_for_display() {
         project_config::IgnoreReason::UnsupportedRef,
         project_config::IgnoreReason::BranchDeleted,
         project_config::IgnoreReason::TagDeleted,
+        project_config::IgnoreReason::SkipCiDirective,
         project_config::IgnoreReason::PullRequestActionIgnored,
     ] {
         assert_ne!(reason.to_string(), "");
     }
+    assert_eq!(
+        project_config::IgnoreReason::SkipCiDirective.to_string(),
+        "commit message skip-ci directive",
+    );
 
     for skip in [
         project_config::SkipReason::RepositoryMismatch,
@@ -2003,4 +2008,109 @@ fn parses_a_run_comment_only_from_a_person_with_write_access_on_an_open_pull_req
     assert!(project_config::github_event_may_start_ci("issue_comment", Some("created")));
     assert!(!project_config::github_event_may_start_ci("issue_comment", Some("deleted")));
     assert!(!project_config::github_event_may_start_ci("issue_comment", None));
+}
+
+#[test]
+fn ignores_push_webhooks_with_skip_ci_directives() {
+    let payload_with_head_commit = |git_ref: &str, head_commit: serde_json::Value| {
+        serde_json::json!({
+            "ref": git_ref,
+            "after": SAMPLE_SHA,
+            "deleted": false,
+            "repository": {
+                "html_url": "https://github.com/lorenzolfm/garimpo",
+                "clone_url": "https://github.com/lorenzolfm/garimpo.git",
+            },
+            "head_commit": head_commit,
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    for message in [
+        "docs: update readme [skip ci]",
+        "chore: release notes [ci skip]",
+        "chore: formatting [no ci]",
+        "docs: tweak workflow [skip actions]",
+        "docs: tweak workflow [actions skip]",
+        "docs: mixed case [Skip CI]",
+        "docs: upper case [CI SKIP]",
+        "docs: mixed case [No Ci]",
+        "docs: upper case [SKIP ACTIONS]",
+        "docs: mixed case [Actions Skip]",
+        "docs: update\n\n[skip ci] in body",
+        "docs: update\n\nskip-checks: true",
+        "docs: update\r\n\r\n  Skip-Checks : TRUE  \r\n",
+        "docs: update\nskip-checks:true",
+    ] {
+        let payload =
+            payload_with_head_commit("refs/heads/main", serde_json::json!({ "message": message }));
+        assert_eq!(
+            project_config::parse_github_webhook("push", &payload),
+            Ok(project_config::ParsedWebhookEvent::Ignored(
+                project_config::IgnoreReason::SkipCiDirective,
+            )),
+            "expected skip-ci ignore for message {message:?}",
+        );
+    }
+
+    let tag_skip = payload_with_head_commit(
+        "refs/tags/v1.0.0",
+        serde_json::json!({ "message": "release v1.0.0 [skip ci]" }),
+    );
+    assert_eq!(
+        project_config::parse_github_webhook("push", &tag_skip),
+        Ok(project_config::ParsedWebhookEvent::Ignored(
+            project_config::IgnoreReason::SkipCiDirective,
+        )),
+    );
+
+    for head_commit in [
+        serde_json::Value::Null,
+        serde_json::json!({}),
+        serde_json::json!({ "message": serde_json::Value::Null }),
+        serde_json::json!({ "message": "" }),
+        serde_json::json!({ "message": "feat: regular commit" }),
+        serde_json::json!({ "message": "docs: update\n\nskip-checks: false" }),
+        serde_json::json!({ "message": "docs: update\n\nskip-checks: true story" }),
+        serde_json::json!({ "message": "docs: update\n\nnot-skip-checks: true" }),
+    ] {
+        let payload = payload_with_head_commit("refs/heads/main", head_commit.clone());
+        let parsed = project_config::parse_github_webhook("push", &payload).unwrap();
+        assert!(
+            matches!(
+                parsed,
+                project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(_)),
+            ),
+            "expected push event for head_commit {head_commit:?}, got {parsed:?}",
+        );
+    }
+
+    let absent_head_commit = push_json(
+        "refs/heads/main",
+        SAMPLE_SHA,
+        false,
+        "https://github.com/lorenzolfm/garimpo",
+        "https://github.com/lorenzolfm/garimpo.git",
+    );
+    assert!(matches!(
+        project_config::parse_github_webhook("push", &absent_head_commit),
+        Ok(project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::Push(_))),
+    ));
+
+    let malformed_with_skip = serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "not-a-sha",
+        "deleted": false,
+        "repository": {
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+        },
+        "head_commit": { "message": "docs: [skip ci]" },
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        project_config::parse_github_webhook("push", &malformed_with_skip),
+        Err(project_config::WebhookParseError::InvalidCommitSha { value: "not-a-sha".to_owned() }),
+    );
 }

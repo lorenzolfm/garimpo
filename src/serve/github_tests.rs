@@ -9076,3 +9076,75 @@ async fn a_held_run_of_a_shadow_project_reports_no_conclusion() {
         assert_eq!(request.body["conclusion"], serde_json::Value::Null, "{request:?}");
     }
 }
+
+#[tokio::test]
+async fn push_webhook_with_skip_ci_directive_is_ignored_and_logged() {
+    let harness = WalkingHarness::start(false).await;
+    let channel = tonic::transport::Endpoint::from_shared(harness.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+    let project_id = harness.register_garimpo_project(&mut control).await;
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "ref": "refs/heads/main",
+        "after": "a".repeat(40),
+        "deleted": false,
+        "repository": {
+            "id": REPO_ID,
+            "html_url": "https://github.com/lorenzolfm/garimpo",
+            "clone_url": "https://github.com/lorenzolfm/garimpo.git",
+        },
+        "sender": {
+            "login": "lorenzolfm",
+            "type": "User",
+        },
+        "head_commit": {
+            "message": "docs: update readme [skip ci]",
+        },
+    }))
+    .unwrap();
+    let delivery_id = "del-push-skip-ci";
+    let signature = sign_webhook(WEBHOOK_SECRET, &body);
+    let (status, resp) = send_http(
+        harness.webhook_addr,
+        http::Method::POST,
+        "/webhooks/github",
+        &[
+            ("x-github-delivery", delivery_id),
+            ("x-github-event", "push"),
+            ("x-hub-signature-256", &signature),
+        ],
+        body,
+    )
+    .await;
+    assert_eq!(status, http::StatusCode::OK);
+    let resp_json: serde_json::Value = serde_json::from_slice(&resp).unwrap();
+    assert_eq!(resp_json["status"], "ignored");
+    assert_eq!(resp_json["delivery_id"], delivery_id);
+    assert_eq!(resp_json["reason"], "commit message skip-ci directive");
+    assert_eq!(harness.count_runs(&mut control, project_id).await, 0);
+
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let recorded = client
+        .query_one(
+            "SELECT status::text, http_status, project_id, reason, run_id \
+             FROM github_webhook_deliveries \
+             WHERE delivery_id = $1",
+            &[&delivery_id],
+        )
+        .await
+        .unwrap();
+    assert_eq!(recorded.get::<_, String>(0), "ignored");
+    assert_eq!(recorded.get::<_, i16>(1), 200);
+    assert_eq!(recorded.get::<_, Option<i64>>(2), Some(project_id));
+    assert_eq!(
+        recorded.get::<_, Option<String>>(3).as_deref(),
+        Some("commit message skip-ci directive"),
+    );
+    assert_eq!(recorded.get::<_, Option<i64>>(4), None);
+}

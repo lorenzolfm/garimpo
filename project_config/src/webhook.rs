@@ -648,6 +648,7 @@ pub enum IgnoreReason {
     UnsupportedRef,
     BranchDeleted,
     TagDeleted,
+    SkipCiDirective,
     PullRequestActionIgnored,
     CheckActionIgnored,
 }
@@ -660,6 +661,7 @@ impl std::fmt::Display for IgnoreReason {
             Self::UnsupportedRef => formatter.write_str("unsupported git ref"),
             Self::BranchDeleted => formatter.write_str("branch deletion push"),
             Self::TagDeleted => formatter.write_str("tag deletion push"),
+            Self::SkipCiDirective => formatter.write_str("commit message skip-ci directive"),
             Self::PullRequestActionIgnored => formatter.write_str("ignored pull request action"),
             Self::CheckActionIgnored => formatter.write_str("ignored check action"),
         }
@@ -967,6 +969,11 @@ struct RawHeadRepo {
 }
 
 #[derive(serde::Deserialize)]
+struct RawHeadCommit {
+    message: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
 struct RawPushPayload {
     #[serde(rename = "ref")]
     git_ref: String,
@@ -976,6 +983,7 @@ struct RawPushPayload {
     deleted: bool,
     repository: Option<RawRepository>,
     sender: Option<RawSender>,
+    head_commit: Option<RawHeadCommit>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1041,6 +1049,22 @@ struct RawCheckSuite {
     head_sha: Option<String>,
 }
 
+fn has_skip_ci_directive(message: &str) -> bool {
+    const MARKERS: [&str; 5] =
+        ["[skip ci]", "[ci skip]", "[no ci]", "[skip actions]", "[actions skip]"];
+    let lower = message.to_ascii_lowercase();
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    message.lines().any(|line| {
+        let Some((key, value)) = line.trim().split_once(':') else {
+            return false;
+        };
+        key.trim_end().eq_ignore_ascii_case("skip-checks")
+            && value.trim_start().eq_ignore_ascii_case("true")
+    })
+}
+
 fn parse_before_sha(before: Option<String>) -> Result<Option<String>, WebhookParseError> {
     match before {
         None => Ok(None),
@@ -1085,6 +1109,14 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         return Err(WebhookParseError::InvalidCommitSha { value: commit_sha });
     }
     let before_sha = parse_before_sha(raw.before)?;
+    if raw
+        .head_commit
+        .as_ref()
+        .and_then(|commit| commit.message.as_deref())
+        .is_some_and(has_skip_ci_directive)
+    {
+        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::SkipCiDirective));
+    }
     assert!(repo_url.starts_with(HTTPS_SCHEME));
     assert_ne!(short_name, "");
     assert!(short_name.len() <= crate::validate::BRANCH_MAX_LEN);
