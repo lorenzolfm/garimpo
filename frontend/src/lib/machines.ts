@@ -18,12 +18,22 @@ export type WorkerHeadroomView = {
   stale: boolean;
 };
 
+export type WorkerBudgetView = {
+  coresMillicores: number;
+  memoryMib: number;
+  maxJobs: number;
+  memoryFloorMib: number;
+};
+
 export type WorkerView = {
   id: string;
   name: string;
   status: WorkerStatusName;
   gate?: WorkerGateView | null;
   headroom?: WorkerHeadroomView | null;
+  budgetLeasing?: boolean;
+  budget?: WorkerBudgetView | null;
+  supportsBudgetLeasing?: boolean;
   os: string;
   arch: string;
   cpuCores: number;
@@ -288,6 +298,25 @@ export function formatWorkerHeadroom(
     stale: false,
     known: true,
   };
+}
+
+export function formatWorkerBudget(
+  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing">,
+): string | null {
+  if (worker.budget === null || worker.budget === undefined) {
+    return null;
+  }
+  const summary =
+    `${formatMillicores(worker.budget.coresMillicores)} · ` +
+    `${formatMib(worker.budget.memoryMib)} · max ${worker.budget.maxJobs} · ` +
+    `floor ${formatMib(worker.budget.memoryFloorMib)}`;
+  if (!worker.budgetLeasing) {
+    return `fixed slots (saved ${summary})`;
+  }
+  if (worker.supportsBudgetLeasing === false) {
+    return `budget waiting on worker upgrade (${summary})`;
+  }
+  return `budget ${summary}`;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

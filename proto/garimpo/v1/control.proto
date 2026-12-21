@@ -74,6 +74,9 @@ message UpdateWorkerRequest {
   optional uint32 max_concurrency = 3;
   optional LabelList labels = 4;
   optional bool drain = 5;
+  optional bool budget_leasing = 6;
+  optional WorkerBudget budget = 7;
+  bool clear_budget = 8;
 }
 
 message UpdateWorkerResponse {

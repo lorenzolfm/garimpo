@@ -158,6 +158,12 @@ pub struct WorkerSummaryRow {
     pub headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
     pub headroom_owner_active: Option<bool>,
     pub headroom_reported_at: Option<time::OffsetDateTime>,
+    pub budget_leasing_enabled: Option<crate::types::Tautology>,
+    pub supports_budget_leasing: Option<crate::types::Tautology>,
+    pub budget_cores_millicores: Option<crate::types::PositiveInteger>,
+    pub budget_memory_mib: Option<crate::types::PositiveInteger>,
+    pub budget_max_jobs: Option<crate::types::PositiveSmallint>,
+    pub budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -206,6 +212,16 @@ impl WorkerSummaryRow {
             self.headroom_reported_at,
         )?;
         Ok(crate::queries::ci_workers::LiveWorkerHeadroom::resolve(self.status, stored, now))
+    }
+
+    pub fn budget(&self) -> Result<Option<crate::queries::ci_workers::WorkerBudget>, crate::Error> {
+        crate::queries::ci_workers::WorkerBudget::from_columns(
+            self.id,
+            self.budget_cores_millicores,
+            self.budget_memory_mib,
+            self.budget_max_jobs,
+            self.budget_memory_floor_mib,
+        )
     }
 }
 

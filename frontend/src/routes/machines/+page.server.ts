@@ -292,6 +292,36 @@ export const actions = {
     }
   },
 
+  fixedSlots: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "fixedSlots" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, budgetLeasing: false });
+      return {
+        action: "fixedSlots" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (fixedSlots) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "fixedSlots" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
+      });
+    }
+  },
+
   revoke: async ({ request }) => {
     const form = await request.formData();
     const rawWorkerId = text(form, "workerId");

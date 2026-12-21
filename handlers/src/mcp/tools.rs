@@ -1103,6 +1103,18 @@ pub(crate) struct McpWorkerHeadroomOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+    pub(crate) max_jobs: u16,
+    pub(crate) memory_floor_mib: u32,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
+)]
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpWorkerOutput {
     pub(crate) id: i64,
     pub(crate) name: String,
@@ -1110,6 +1122,9 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) status: String,
     pub(crate) gate: Option<McpWorkerGateOutput>,
     pub(crate) headroom: Option<McpWorkerHeadroomOutput>,
+    pub(crate) budget_leasing: bool,
+    pub(crate) budget: Option<McpWorkerBudgetOutput>,
+    pub(crate) supports_budget_leasing: bool,
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) cpu_cores: i32,
@@ -2245,6 +2260,15 @@ pub(crate) async fn execute(
                             stale: false,
                         }),
                     };
+                    let budget =
+                        item.worker.budget().map_err(ToolCallError::Database)?.map(|budget| {
+                            McpWorkerBudgetOutput {
+                                cores_millicores: budget.cores_millicores_u32(),
+                                memory_mib: budget.memory_mib_u32(),
+                                max_jobs: budget.max_jobs_u16(),
+                                memory_floor_mib: budget.memory_floor_mib_u32(),
+                            }
+                        });
                     Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
@@ -2252,6 +2276,9 @@ pub(crate) async fn execute(
                         status: item.worker.status.as_str().to_owned(),
                         gate,
                         headroom,
+                        budget_leasing: item.worker.budget_leasing_enabled.is_some(),
+                        budget,
+                        supports_budget_leasing: item.worker.supports_budget_leasing.is_some(),
                         os: item.worker.os.as_str().to_owned(),
                         arch: item.worker.arch.as_str().to_owned(),
                         cpu_cores: *item.worker.cpu_cores,

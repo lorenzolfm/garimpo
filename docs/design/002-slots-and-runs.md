@@ -108,16 +108,58 @@ leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging
 last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
 while gate work is ready.
 
+### Budget-Based Build Leasing and Skipping
+
+When a non-deploy worker uses budget-based leasing on the `build` lane (see
+[008-placement.md](008-placement.md)), the same lease order (gate before shadow, priority with
+bounded aging, then `created_at` and `id`) governs which jobs are tried first, scanning at most
+`64` eligible queued build jobs (`BUDGET_CANDIDATE_SCAN_MAX`):
+
+- **Head-of-line first:** The highest-order eligible job `J0` is always leased if its expected
+  size fits in both free budget and fresh live headroom, or if `J0` exceeds the worker's whole
+  budget and no other build job is active (provided live available memory is at or above the
+  worker's memory floor).
+- **Bounded backfilling (`K = 4` skips):** If `J0` does not fit right now, smaller jobs behind `J0`
+  are tried in exact lease order so small jobs can run while long builds occupy most of the budget.
+  The worker tracks `(budget_reserved_job_id, budget_reserved_skips)` for the blocked head-of-line
+  job. At most `K = 4` (`WORKER_BUDGET_RESERVATION_AFTER_SKIPS`) smaller jobs may bypass `J0`. Once
+  `4` jobs have skipped `J0`, a **hard reservation** holds for `J0`: the worker leases zero further
+  build jobs until active build jobs finish and `J0` fits (or all active builds drain to zero for
+  an oversized `J0`). At that point at most `budget_max_jobs` (hard cap `32`, default `8`) active
+  builds are running, so once `J0` reaches the head of the queue (with available memory above the
+  floor) it starts within at most `4` additional leases and one drain wave of the currently running
+  builds.
+- **Interaction with priority and aging:** A job behind `J0` that is aged and has priority lower
+  than `high` (so leasing it would use aging or lower the worker's aging ceiling) never backfills
+  past a blocked head-of-line job; it runs when it reaches head-of-line. Consequently, backfilling
+  never consumes the single active aging slot or flips `last_ci_lease_promoted` away from a blocked
+  aged head-of-line job. Because an aged head-of-line job already has effective priority `high` and
+  an older `created_at` than any newly arriving job, at most `K = 4` non-aged jobs can bypass it
+  before the hard reservation drains active jobs and leases it.
+- **Updated aging bound:** Under budget-based leasing (with live available memory at or above the
+  memory floor), each head-of-line aged turn adds at most `K = 4` backfilled leases before the aged
+  job itself is leased. With `H >= 1` as above and `n` older jobs waiting ahead of an aged job in
+  the `build` queue, it is leased within `(n + 1) * (2 * H + K + 1)` leases (for `K = 4`,
+  `(n + 1) * (2 * H + 5)`), or `(K + 1) + n * (2 * H + K + 1)` (`5 + n * (2 * H + 5)`) if no aged
+  job is active and aging did not decide the last lease. In fixed-slot mode (`K = 0`), this reduces
+  identically to `(n + 1) * (2 * H + 1)` and `1 + n * (2 * H + 1)`.
+
 ### Dedicated Lanes
 
 A worker runs four bounded lanes concurrently so evaluations and cached builds do not queue behind
 long builds:
 
-- **Build slots (`build`, concurrency `max_concurrency`, reduced by `blocked_ci_slots` during a
-  heavy batch job, minimum 1):** runs real `nix_build` jobs (those evaluated as `not_built` or
+- **Build lane (`build`):** runs real `nix_build` jobs (those evaluated as `not_built` or
   `unknown`, those with `rebuild = true`, and those demoted via `require_build_slot`) and all
-  `ci.toml` `step` jobs. On `homelab-2`, `max_concurrency` stays 4, with no change to real build
-  concurrency or memory/CPU requests.
+  `ci.toml` `step` jobs.
+  - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
+    workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
+    `blocked_ci_slots` during a heavy batch job (minimum `1`).
+  - In **budget mode**, concurrency is governed by the worker's operator-configured CPU/memory
+    budget and fresh live headroom up to `budget_max_jobs` (default `8`, maximum `32`), pausing
+    below `budget_memory_floor_mib` (default `2,048 MiB`). While a heavy batch job holds
+    `blocked_ci_slots > 0`, active build jobs are additionally capped at
+    `max(1, max_concurrency - blocked_ci_slots)`, preserving the exact held-slot bound.
 - **Evaluation lane (`nix_eval`, concurrency 1):** runs at most one `nix_eval` at a time per
   capable non-deploy worker, independent of busy build slots or held CI slots. Evaluation memory is
   bounded by the worker's `EvalLimits` (`--memory-ceiling-mib`, default 8,192 MiB ceiling with a
