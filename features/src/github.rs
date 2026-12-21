@@ -24,6 +24,7 @@ const _: () = assert!(
         < database::queries::github_webhook_deliveries::UNVERIFIED_PRUNE_BATCH_MAX
 );
 pub const REPO_CONFIG_PATH: &str = "garimpo.toml";
+pub const CI_CONFIG_PATH: &str = "ci.toml";
 pub const REPO_CONFIG_BYTES_MAX: usize = project_config::CONFIG_BYTES_MAX;
 
 const TRUNCATION_NOTICE: &str = "… (showing tail of output)\n\n";
@@ -35,6 +36,7 @@ const _: () = assert!(TRUNCATION_NOTICE.len() < CHECK_RUN_OUTPUT_BYTES_MAX);
 const _: () = assert!(WEBHOOK_SECRET_BYTES_MAX > 0);
 const _: () = assert!(TRUSTED_SENDERS_MAX <= database::types::ci::TRUSTED_AUTHORS_COUNT_MAX);
 const _: () = assert!(matches!(REPO_CONFIG_PATH.as_bytes().first(), Some(&b) if b != b'/'));
+const _: () = assert!(matches!(CI_CONFIG_PATH.as_bytes().first(), Some(&b) if b != b'/'));
 const _: () = assert!(REPO_CONFIG_BYTES_MAX > 0);
 const _: () = assert!(REPO_CONFIG_BYTES_MAX <= database::types::CONFIG_TOML_BYTES_MAX);
 
@@ -272,6 +274,46 @@ pub trait AccessibleRepoLister: Send + Sync + 'static {
     ) -> std::pin::Pin<
         Box<dyn Future<Output = Result<Vec<AccessibleRepo>, AccessibleReposError>> + Send + 'a>,
     >;
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RepoFileOutcome {
+    Found(String),
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepoFileError(String);
+
+impl RepoFileError {
+    #[must_use]
+    pub fn new(message: impl Into<String>) -> Self {
+        Self(message.into())
+    }
+}
+
+impl std::fmt::Display for RepoFileError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RepoFileError {}
+
+pub type RepoFileFuture<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<RepoFileOutcome, RepoFileError>> + Send + 'a>>;
+
+pub trait RepoFileFetcher: Send + Sync + 'static {
+    fn fetch_repo_file<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        file_path: &'a str,
+        git_ref: &'a str,
+        max_bytes: usize,
+    ) -> RepoFileFuture<'a>;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -4930,7 +4972,10 @@ memory_mib = 512
         };
         let manual_suite_input = database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from(SUITE_SHA).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),

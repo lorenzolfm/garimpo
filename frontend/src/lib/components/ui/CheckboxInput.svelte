@@ -3,7 +3,7 @@
 
   interface Props extends Omit<HTMLInputAttributes, "type" | "class" | "checked"> {
     label: string;
-    description?: string;
+    description?: string | null;
     checked?: boolean;
     class?: string;
   }

@@ -38,6 +38,7 @@ function protoRun(id) {
     actor: "lorenzolfm",
     state: 3,
     version: 1n,
+    inputs: {},
   };
 }
 

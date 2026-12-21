@@ -155,7 +155,9 @@ fn parse_write_tool(
     let object = raw_arguments.as_object()?;
     let field = |key: &str| object.get(key)?.as_str();
     match tool_name {
-        "trigger_run" if object.len() == 2 => {
+        "trigger_run"
+            if object.len() == 2 || (object.len() == 3 && object.contains_key("inputs")) =>
+        {
             let project = parse_project_filter(field("project")?)?;
             let raw_ref = field("ref")?;
             let requested = if let Ok(sha) = raw_ref.parse::<database::types::Commit>() {
@@ -168,7 +170,24 @@ fn parse_write_tool(
                 assert!(branch.as_str().starts_with("refs/heads/"));
                 features::mcp::RequestedRef::Branch(branch)
             };
-            Some(features::mcp::WriteRequest::Trigger(project, requested))
+            let mut inputs = std::collections::BTreeMap::new();
+            if let Some(raw_inputs) = object.get("inputs") {
+                let map = raw_inputs.as_object()?;
+                if map.len() > project_config::DISPATCH_INPUTS_MAX {
+                    return None;
+                }
+                let mut raw_bytes: usize = 0;
+                for (key, value) in map {
+                    let text = value.as_str()?;
+                    raw_bytes = raw_bytes.saturating_add(key.len()).saturating_add(text.len());
+                    if raw_bytes > project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
+                        return None;
+                    }
+                    inputs.insert(key.clone(), text.to_owned());
+                }
+                project_config::validate_raw_dispatch_input_values(&inputs).ok()?;
+            }
+            Some(features::mcp::WriteRequest::Trigger(project, requested, inputs))
         },
         "rerun_job" if object.len() == 1 => {
             Some(features::mcp::WriteRequest::Rerun(parse_job_lookup(field("job_id")?)?))

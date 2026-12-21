@@ -56,6 +56,7 @@ pub enum PermissionMethod {
     ControlTestNotifyChannel,
     ControlListRuns,
     ControlGetRun,
+    ControlGetDispatchInputs,
     ControlTriggerRun,
     ControlCancelRun,
     ControlRerunRun,
@@ -93,7 +94,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 57] = [
+    pub const ALL: [Self; 58] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -117,6 +118,7 @@ impl PermissionMethod {
         Self::ControlTestNotifyChannel,
         Self::ControlListRuns,
         Self::ControlGetRun,
+        Self::ControlGetDispatchInputs,
         Self::ControlTriggerRun,
         Self::ControlCancelRun,
         Self::ControlRerunRun,
@@ -179,6 +181,7 @@ impl PermissionMethod {
             Self::ControlTestNotifyChannel => "ControlService/TestNotifyChannel",
             Self::ControlListRuns => "ControlService/ListRuns",
             Self::ControlGetRun => "ControlService/GetRun",
+            Self::ControlGetDispatchInputs => "ControlService/GetDispatchInputs",
             Self::ControlTriggerRun => "ControlService/TriggerRun",
             Self::ControlCancelRun => "ControlService/CancelRun",
             Self::ControlRerunRun => "ControlService/RerunRun",
@@ -242,6 +245,7 @@ impl PermissionMethod {
             Self::ControlTestNotifyChannel => "/garimpo.v1.ControlService/TestNotifyChannel",
             Self::ControlListRuns => "/garimpo.v1.ControlService/ListRuns",
             Self::ControlGetRun => "/garimpo.v1.ControlService/GetRun",
+            Self::ControlGetDispatchInputs => "/garimpo.v1.ControlService/GetDispatchInputs",
             Self::ControlTriggerRun => "/garimpo.v1.ControlService/TriggerRun",
             Self::ControlCancelRun => "/garimpo.v1.ControlService/CancelRun",
             Self::ControlRerunRun => "/garimpo.v1.ControlService/RerunRun",

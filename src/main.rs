@@ -98,8 +98,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
             crate::commands::WorkerCommand::Revoke { machine },
         )) => {
-            crate::commands::admin_worker_revoke(crate::environment::Settings::read()?, machine)
-                .await?;
+            Box::pin(crate::commands::admin_worker_revoke(
+                crate::environment::Settings::read()?,
+                machine,
+            ))
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
@@ -239,6 +242,12 @@ async fn serve(
             let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned;
             lister
         });
+    let repo_file_fetcher: Option<std::sync::Arc<dyn features::github::RepoFileFetcher>> =
+        github_client.as_ref().map(|client| {
+            let cloned = std::sync::Arc::clone(client);
+            let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned;
+            fetcher
+        });
     let issue_opener: Option<std::sync::Arc<dyn features::insights::IssueOpener>> =
         github_client.as_ref().map(|client| {
             let cloned = std::sync::Arc::clone(client);
@@ -251,6 +260,7 @@ async fn serve(
             trigger: github_client.clone().zip(webhook.as_ref()).map(|(github, config)| {
                 features::mcp::TriggerSettings {
                     github,
+                    repo_file_fetcher: repo_file_fetcher.clone(),
                     trusted_senders: config.trusted_senders.clone(),
                 }
             }),
@@ -310,6 +320,7 @@ async fn serve(
         test_timings: features::nextest::Reports::new(databases.public.pool()),
         clone_token_minter,
         accessible_repo_lister,
+        repo_file_fetcher,
         issue_opener,
         nar_writer,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),

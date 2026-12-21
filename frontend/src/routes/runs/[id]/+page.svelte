@@ -104,6 +104,9 @@
   let live = $state<RunSnapshot | null>(null);
   let liveVersion = 0;
   const run = $derived<RunView>(live?.run ?? data.run);
+  const runInputs = $derived(
+    Object.entries(run.inputs ?? {}).sort(([a], [b]) => a.localeCompare(b)),
+  );
   const jobs = $derived<JobView[]>(live?.jobs ?? data.jobs);
   const annotations = $derived<RunAnnotationView[]>(live?.annotations ?? data.annotations ?? []);
   const runSummaryItems = $derived(buildRunSummaryItems(jobs, annotations));
@@ -864,6 +867,21 @@
       · {runTriggerLabel(run.trigger)} by {run.actor}{#if run.priority}
         · {runPriorityLabel(run)}{/if}
     </span>
+    {#if runInputs.length > 0}
+      <span class="mt-2 flex flex-wrap items-center gap-1.5" aria-label="Dispatch inputs">
+        <span class="font-mono text-[11px] font-semibold uppercase tracking-wider text-fg-muted">
+          Inputs
+        </span>
+        {#each runInputs as [key, value] (key)}
+          <span
+            class="inline-flex items-center gap-1 rounded-control border border-border-default
+                   bg-surface-subtle px-2 py-0.5 font-mono text-[11px] text-fg-secondary"
+          >
+            <span class="text-fg-muted">{key}=</span><span class="text-fg-primary">{value}</span>
+          </span>
+        {/each}
+      </span>
+    {/if}
     <span class="mt-1 block font-mono text-xs text-fg-muted">
       created <Timestamp iso={run.createdAt} /> · wait {formatDuration(
         run.createdAt,

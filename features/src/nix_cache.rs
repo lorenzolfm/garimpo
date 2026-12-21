@@ -1627,7 +1627,10 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&any_author_project, &trusted_pr));
 
         let manual = test_run(
-            database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
             "refs/heads/main",
             "lorenzolfm",
         );

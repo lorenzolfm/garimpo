@@ -351,6 +351,7 @@ impl SentinelHarness {
             test_timings: features::nextest::Reports::new(public_db.pool()),
             clone_token_minter: None,
             accessible_repo_lister: None,
+            repo_file_fetcher: None,
             issue_opener: None,
             data_source_connector: connector,
             signal_reader: None,

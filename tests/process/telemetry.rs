@@ -1026,7 +1026,10 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             crate::proto::TriggerRunRequest {
                 project_id: project.id,
                 trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput { base_sha: None },
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
                 )),
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_owned(),
@@ -1353,7 +1356,10 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
             crate::proto::TriggerRunRequest {
                 project_id: project.id,
                 trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput { base_sha: None },
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
                 )),
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: "dddddddddddddddddddddddddddddddddddddddd".to_owned(),
@@ -1629,7 +1635,10 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
             crate::proto::TriggerRunRequest {
                 project_id: project.id,
                 trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                    crate::proto::ManualTriggerInput { base_sha: None },
+                    crate::proto::ManualTriggerInput {
+                        base_sha: None,
+                        inputs: std::collections::HashMap::new(),
+                    },
                 )),
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: "cccccccccccccccccccccccccccccccccccccccc".to_owned(),

@@ -194,7 +194,27 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
-            features::mcp::WriteTool::TriggerRun => simple_write_schema(&["project", "ref"]),
+            features::mcp::WriteTool::TriggerRun => serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["project", "ref"],
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Project slug or public_id (UUIDv7)."
+                    },
+                    "ref": {
+                        "type": "string",
+                        "description": "Branch name or full 40-character commit SHA."
+                    },
+                    "inputs": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "Optional dispatch input values matching [inputs.<name>] \
+                                        declarations in ci.toml."
+                    }
+                }
+            }),
             features::mcp::WriteTool::RerunJob => simple_write_schema(&["job_id"]),
             features::mcp::WriteTool::CancelRun => simple_write_schema(&["run_id"]),
             features::mcp::WriteTool::AcknowledgeCrash => simple_write_schema(&["artifact_id"]),
@@ -2757,7 +2777,10 @@ fn parse_write(
             let object = arguments.as_object().ok_or(None)?;
             let field = |key: &str| object.get(key).and_then(serde_json::Value::as_str).ok_or(None);
             match tool {
-                features::mcp::WriteTool::TriggerRun if object.len() == 2 => {
+                features::mcp::WriteTool::TriggerRun
+                    if object.len() == 2
+                        || (object.len() == 3 && object.contains_key("inputs")) =>
+                {
                     let project = parse_project_filter(field("project")?).map_err(|_| None)?;
                     let raw = field("ref")?;
                     let requested = if let Ok(sha) = raw.parse::<database::types::Commit>() {
@@ -2769,7 +2792,40 @@ fn parse_write(
                         }
                         features::mcp::RequestedRef::Branch(branch)
                     };
-                    Ok(features::mcp::WriteRequest::Trigger(project, requested))
+                    let mut inputs = std::collections::BTreeMap::new();
+                    if let Some(raw_inputs) = object.get("inputs") {
+                        let map = raw_inputs.as_object().ok_or_else(|| {
+                            Some("inputs must be an object mapping strings to strings".to_owned())
+                        })?;
+                        if map.len() > project_config::DISPATCH_INPUTS_MAX {
+                            return Err(Some(format!(
+                                "{} dispatch inputs exceed maximum {}",
+                                map.len(),
+                                project_config::DISPATCH_INPUTS_MAX
+                            )));
+                        }
+                        let mut raw_bytes: usize = 0;
+                        for (key, value) in map {
+                            let Some(text) = value.as_str() else {
+                                return Err(Some(format!("input '{key}' value must be a string")));
+                            };
+                            raw_bytes =
+                                raw_bytes.saturating_add(key.len()).saturating_add(text.len());
+                            if raw_bytes > project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
+                                return Err(Some(format!(
+                                    "dispatch inputs payload exceeds maximum {} bytes",
+                                    project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX
+                                )));
+                            }
+                            inputs.insert(key.clone(), text.to_owned());
+                        }
+                        if let Err(error) =
+                            project_config::validate_raw_dispatch_input_values(&inputs)
+                        {
+                            return Err(Some(error.to_string()));
+                        }
+                    }
+                    Ok(features::mcp::WriteRequest::Trigger(project, requested, inputs))
                 },
                 features::mcp::WriteTool::RerunJob if object.len() == 1 => {
                     Ok(features::mcp::WriteRequest::Rerun(
@@ -2954,5 +3010,75 @@ async fn execute_write(
         ))),
         Err(features::admin_logs::Error::Database(error)) => Err(ToolCallError::Database(error)),
         Err(features::admin_logs::Error::Seal(_)) => Err(ToolCallError::Audit),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn trigger_run_parses_optional_dispatch_inputs_and_rejects_invalid_shapes() {
+        let with_inputs = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": {
+                "environment": "staging",
+                "dry_run": "true"
+            }
+        });
+        let parsed = super::parse_write(features::mcp::WriteTool::TriggerRun, &with_inputs)
+            .expect("valid inputs should parse");
+        match parsed {
+            features::mcp::WriteRequest::Trigger(_, _, inputs) => {
+                assert_eq!(inputs.get("environment").map(String::as_str), Some("staging"));
+                assert_eq!(inputs.get("dry_run").map(String::as_str), Some("true"));
+            },
+            _ => panic!("expected WriteRequest::Trigger"),
+        }
+
+        let without_inputs = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main"
+        });
+        let parsed = super::parse_write(features::mcp::WriteTool::TriggerRun, &without_inputs)
+            .expect("missing inputs should default to empty map");
+        match parsed {
+            features::mcp::WriteRequest::Trigger(_, _, inputs) => assert!(inputs.is_empty()),
+            _ => panic!("expected WriteRequest::Trigger"),
+        }
+
+        let non_string_value = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": { "concurrency": 4 }
+        });
+        assert!(
+            super::parse_write(features::mcp::WriteTool::TriggerRun, &non_string_value).is_err()
+        );
+
+        let unknown_key = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "extra": "nope"
+        });
+        assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &unknown_key).is_err());
+
+        let reserved_name = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": { "path": "/tmp" }
+        });
+        assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &reserved_name).is_err());
+
+        let mut too_many_map = serde_json::Map::new();
+        for index in 0..=project_config::DISPATCH_INPUTS_MAX {
+            too_many_map
+                .insert(format!("input_{index}"), serde_json::Value::String("x".to_owned()));
+        }
+        let too_many = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": too_many_map
+        });
+        assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &too_many).is_err());
     }
 }
