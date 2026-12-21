@@ -133,10 +133,10 @@ export function tokenizeJobQuery(query: string): string[] {
 }
 
 export function matchesJobQuery(job: JobView, query: string): boolean {
-  const tokens = tokenizeJobQuery(query);
-  if (tokens.length === 0) {
-    return true;
-  }
+  return matchesJobTokens(job, tokenizeJobQuery(query));
+}
+
+function matchesJobTokens(job: JobView, tokens: readonly string[]): boolean {
   const haystack = job.name.toLowerCase();
   return tokens.every((token) => haystack.includes(token));
 }
@@ -157,10 +157,7 @@ export function filterJobs(jobs: readonly JobView[], filter: JobListFilter, quer
   if (tokens.length === 0) {
     return stateFiltered;
   }
-  return stateFiltered.filter((job) => {
-    const haystack = job.name.toLowerCase();
-    return tokens.every((token) => haystack.includes(token));
-  });
+  return stateFiltered.filter((job) => matchesJobTokens(job, tokens));
 }
 
 export function reconcileSelectedJobId(

@@ -148,6 +148,13 @@ describe("run-matrix-groups helpers", () => {
     assert.equal(queuedRollup.tone, "warning");
     assert.equal(queuedRollup.label, "2 queued");
 
+    const mixedQueue = matrixGroups.summarizeMatrixGroup([
+      makeJob({ id: "1", name: "test/a", state: "queued" }),
+      makeJob({ id: "2", name: "test/b", state: "skipped" }),
+    ]);
+    assert.equal(mixedQueue.label, "1/2 queued");
+    assert.equal(mixedQueue.shortLabel, "1/2 queued");
+
     const partialPassed = matrixGroups.summarizeMatrixGroup([
       makeJob({ id: "1", name: "test/a", state: "succeeded" }),
       makeJob({ id: "2", name: "test/b", state: "queued" }),

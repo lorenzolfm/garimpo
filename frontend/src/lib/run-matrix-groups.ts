@@ -28,7 +28,7 @@ export type GroupedJobEntry =
   | {
       readonly kind: "group";
       readonly family: string;
-      readonly items: readonly MatrixJobItem[];
+      readonly items: readonly [MatrixJobItem, ...MatrixJobItem[]];
       readonly rollup: MatrixGroupRollup;
     };
 
@@ -79,6 +79,7 @@ export function summarizeMatrixGroup(jobs: readonly JobView[]): MatrixGroupRollu
   let failedCount = 0;
   let runningCount = 0;
   let succeededCount = 0;
+  let queuedCount = 0;
   let neutralCount = 0;
 
   for (const job of jobs) {
@@ -88,6 +89,8 @@ export function summarizeMatrixGroup(jobs: readonly JobView[]): MatrixGroupRollu
       runningCount += 1;
     } else if (job.state === "succeeded") {
       succeededCount += 1;
+    } else if (job.state === "queued") {
+      queuedCount += 1;
     } else if (stateTone(job.state) === "neutral") {
       neutralCount += 1;
     }
@@ -151,14 +154,20 @@ export function summarizeMatrixGroup(jobs: readonly JobView[]): MatrixGroupRollu
       shortLabel: `${succeededCount}/${totalCount} passed`,
     };
   }
+  const label =
+    queuedCount === 0
+      ? "Unknown"
+      : queuedCount === totalCount
+        ? `${queuedCount} queued`
+        : `${queuedCount}/${totalCount} queued`;
   return {
     totalCount,
     failedCount,
     runningCount,
     succeededCount,
     tone: "warning",
-    label: `${totalCount} queued`,
-    shortLabel: `${totalCount} queued`,
+    label,
+    shortLabel: label,
   };
 }
 
@@ -171,19 +180,22 @@ export function groupJobsByMatrixPrefix(
     return jobs.map((job) => ({ kind: "single", job }));
   }
 
-  const buckets = new Map<string, MatrixJobItem[]>();
-  const order: Array<{ kind: "single"; job: JobView } | { kind: "group"; family: string }> = [];
+  type Bucket = { kind: "group"; family: string; items: [MatrixJobItem, ...MatrixJobItem[]] };
+  const buckets = new Map<string, Bucket>();
+  const order: Array<{ kind: "single"; job: JobView } | Bucket> = [];
 
   for (const job of jobs) {
     const split = splitMatrixJobName(job.name);
     if (split !== null && families.has(split.family)) {
-      let items = buckets.get(split.family);
-      if (items === undefined) {
-        items = [];
-        buckets.set(split.family, items);
-        order.push({ kind: "group", family: split.family });
+      const item = { job, displayName: split.label };
+      const bucket = buckets.get(split.family);
+      if (bucket === undefined) {
+        const group: Bucket = { kind: "group", family: split.family, items: [item] };
+        buckets.set(split.family, group);
+        order.push(group);
+      } else {
+        bucket.items.push(item);
       }
-      items.push({ job, displayName: split.label });
     } else {
       order.push({ kind: "single", job });
     }
@@ -193,7 +205,7 @@ export function groupJobsByMatrixPrefix(
     if (entry.kind === "single") {
       return entry;
     }
-    const items = buckets.get(entry.family) ?? [];
+    const { items } = entry;
     return {
       kind: "group",
       family: entry.family,

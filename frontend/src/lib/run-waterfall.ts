@@ -269,14 +269,8 @@ export function buildWaterfallTimeline(
       return { row: bounds.row, displayName: item.displayName };
     });
 
-    const groupWaitEnd =
-      minWaitStart === null
-        ? null
-        : minExecStart !== null
-          ? Math.max(minWaitStart, minExecStart)
-          : maxWaitEnd;
     const wait =
-      minWaitStart !== null && groupWaitEnd !== null ? segment(minWaitStart, groupWaitEnd) : null;
+      minWaitStart !== null && maxWaitEnd !== null ? segment(minWaitStart, maxWaitEnd) : null;
     const exec =
       minExecStart !== null && maxExecEnd !== null ? segment(minExecStart, maxExecEnd) : null;
 

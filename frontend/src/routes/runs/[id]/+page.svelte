@@ -687,7 +687,6 @@
       syncUrl: true,
       closeMobile: true,
       announce: false,
-      clearHiddenSearch: true,
     });
     statusAnnouncement = jumpAnnouncement(job.name, reason);
     await tick();
@@ -779,15 +778,9 @@
       syncUrl?: boolean;
       closeMobile?: boolean;
       announce?: boolean;
-      clearHiddenSearch?: boolean;
     } = {},
   ) {
-    const {
-      syncUrl = true,
-      closeMobile = true,
-      announce = true,
-      clearHiddenSearch = false,
-    } = options;
+    const { syncUrl = true, closeMobile = true, announce = true } = options;
     userSelectedJobId = job.id;
     ensureJobGroupExpanded(job.name);
     if (syncUrl || lineTarget?.jobId !== job.id) {
@@ -796,7 +789,7 @@
     if (jobFilter === "failed" && !isFailingJobState(job.state)) {
       jobFilter = "all";
     }
-    if (clearHiddenSearch && hasActiveJobSearch && !matchesJobQuery(job, jobSearchQuery)) {
+    if (hasActiveJobSearch && !matchesJobQuery(job, jobSearchQuery)) {
       jobSearchQuery = "";
     }
     if (closeMobile && mobileJobsOpen) {
@@ -878,7 +871,6 @@
       syncUrl: false,
       closeMobile: true,
       announce: options.announce,
-      clearHiddenSearch: true,
     });
   }
 
@@ -910,7 +902,7 @@
     });
   }
 
-  function handleJobListKeydown(event: KeyboardEvent, index: number) {
+  function handleJobListKeydown(event: KeyboardEvent) {
     if (event.altKey || event.ctrlKey || event.metaKey) {
       return;
     }
@@ -920,12 +912,12 @@
       return;
     }
     const items = Array.from(
-      container.querySelectorAll<HTMLButtonElement>("button[data-job-item]"),
+      container.querySelectorAll<HTMLButtonElement>("button[data-job-item]:enabled"),
     );
     if (items.length === 0) {
       return;
     }
-    const currentIndex = button !== null ? items.indexOf(button) : index;
+    const currentIndex = button !== null ? items.indexOf(button) : -1;
     if (currentIndex < 0 || currentIndex >= items.length) {
       return;
     }
@@ -1395,7 +1387,7 @@
                       variant="plain"
                       aria-current={active ? "true" : undefined}
                       title={item.job.name}
-                      onclick={() => selectJob(item.job, { clearHiddenSearch: true })}
+                      onclick={() => selectJob(item.job)}
                       class={[
                         "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control " +
                           "border px-2.5 font-mono text-xs font-medium",
@@ -1425,7 +1417,7 @@
                 type="button"
                 variant="plain"
                 aria-current={active ? "true" : undefined}
-                onclick={() => selectJob(entry.job, { clearHiddenSearch: true })}
+                onclick={() => selectJob(entry.job)}
                 class={[
                   "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                     "font-mono text-xs font-medium",
@@ -1454,7 +1446,7 @@
               type="button"
               variant="plain"
               aria-current={active ? "true" : undefined}
-              onclick={() => selectJob(job, { clearHiddenSearch: true })}
+              onclick={() => selectJob(job)}
               class={[
                 "inline-flex min-h-9 max-w-full items-center gap-2 rounded-control border px-3 " +
                   "font-mono text-xs font-medium",
@@ -1484,6 +1476,7 @@
           size="sm"
           mono
           bind:value={jobSearchQuery}
+          maxlength={256}
           placeholder="Filter jobs…"
           aria-label="Search jobs by name or matrix axis"
           class="min-h-9 flex-1"
@@ -1564,7 +1557,7 @@
       title={job.name}
       aria-current={active ? "true" : undefined}
       onclick={() => selectJob(job, { closeMobile: closeOnSelect })}
-      onkeydown={(event: KeyboardEvent) => handleJobListKeydown(event, 0)}
+      onkeydown={handleJobListKeydown}
       class={[
         "flex min-h-11 flex-col gap-1.5 border-l-2 py-2.5 pr-3.5 text-left",
         indented ? "pl-7" : "pl-3.5",
@@ -1642,6 +1635,9 @@
                 fullWidth
                 aria-expanded={expanded}
                 aria-controls={expanded ? panelId : undefined}
+                data-job-item
+                onkeydown={handleJobListKeydown}
+                disabled={hasActiveJobSearch}
                 onclick={() => toggleSidebarGroup(entry)}
                 class="flex min-h-10 items-center justify-between gap-2 bg-surface-header/40
                        px-3.5 py-2 text-left hover:bg-surface-elevated"

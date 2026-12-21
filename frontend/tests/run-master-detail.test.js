@@ -208,6 +208,9 @@ describe("run-job-selection helpers", () => {
 
     assert.deepEqual(jobSelection.tokenizeJobQuery("  AARCH64   Dev "), ["aarch64", "dev"]);
     assert.deepEqual(jobSelection.tokenizeJobQuery("   "), []);
+    assert.equal(jobSelection.matchesJobQuery(jobs[0], "TEST dev"), true);
+    assert.equal(jobSelection.matchesJobQuery(jobs[2], "TEST dev"), false);
+    assert.equal(jobSelection.matchesJobQuery(jobs[3], "   "), true);
 
     assert.deepEqual(
       jobSelection.filterJobs(jobs, "all", "aarch64-darwin").map((job) => job.id),

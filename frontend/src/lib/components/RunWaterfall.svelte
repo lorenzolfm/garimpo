@@ -283,6 +283,7 @@
             title={row.job.name}
             class={[
               "truncate font-mono text-xs text-fg-primary",
+              displayName !== row.job.name && "pl-3",
               selected ? "font-semibold" : "font-medium",
             ]}
           >
@@ -422,7 +423,7 @@
               id={groupId}
               role="list"
               aria-label={`${entry.family} matrix jobs`}
-              class="mt-1.5 space-y-1.5 pl-4 sm:pl-6"
+              class="mt-1.5 space-y-1.5"
             >
               {#each entry.children as child (child.row.job.id)}
                 {@const childIndex = rowIndexByKey.get(`job:${child.row.job.id}`) ?? 0}

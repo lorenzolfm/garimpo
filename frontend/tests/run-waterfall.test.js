@@ -185,6 +185,31 @@ describe("run waterfall helpers", () => {
     assert.equal(waterfall.nextWaterfallIndex(1, "Tab", 5), null);
   });
 
+  it("keeps the queue bar visible after a sibling finishes executing", () => {
+    const run = { ...sampleRun, state: "running", finishedAt: null };
+    const jobs = [
+      makeJob({ name: "test/linux" }),
+      makeJob({
+        id: "2",
+        name: "test/darwin",
+        state: "queued",
+        attempt: 0,
+        workerId: null,
+        startedAt: null,
+        finishedAt: null,
+      }),
+    ];
+    const [group] = waterfall.buildWaterfallTimeline(
+      run,
+      jobs,
+      new Date("2026-12-15T10:01:40.000Z"),
+    ).entries;
+    assert.equal(group.kind, "group");
+    assert.equal(group.wait?.widthPct, 100);
+    assert.equal(group.exec?.widthPct, 20);
+    assert.equal(group.spanLabel, "1m 40s");
+  });
+
   it("aggregates matrix family wait, execution, and rollup spans in timeline entries", () => {
     const jobs = [
       makeJob({
@@ -231,7 +256,7 @@ describe("run waterfall helpers", () => {
       assert.equal(timeline.entries[0].children[0].displayName, "x86_64-linux/dev");
       assert.equal(timeline.entries[0].isError, true);
       assert.equal(timeline.entries[0].rollup.shortLabel, "1 failed");
-      assert.deepEqual(timeline.entries[0].wait, { leftPct: 0, widthPct: 10, label: "10s" });
+      assert.deepEqual(timeline.entries[0].wait, { leftPct: 0, widthPct: 20, label: "20s" });
       assert.deepEqual(timeline.entries[0].exec, { leftPct: 10, widthPct: 90, label: "1m 30s" });
       assert.equal(timeline.entries[0].spanLabel, "1m 40s");
     }
