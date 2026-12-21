@@ -7,6 +7,7 @@
   }
 
   export type SegmentedToggleTone = "accent" | "neutral";
+  export type SegmentedToggleLayout = "grid" | "wrap";
 </script>
 
 <script lang="ts" generics="T extends string = string">
@@ -18,6 +19,7 @@
     onchange?: (value: T) => void;
     disabled?: boolean;
     tone?: SegmentedToggleTone;
+    layout?: SegmentedToggleLayout;
     id?: string;
     class?: string;
   }
@@ -32,6 +34,7 @@
     onchange,
     disabled = false,
     tone = "neutral",
+    layout = "grid",
     id = uid,
     class: className = "",
   }: Props = $props();
@@ -50,6 +53,20 @@
     neutral: "border border-border-strong bg-surface-elevated font-medium text-fg-primary",
   };
 
+  function assertNeverLayout(value: never): never {
+    throw new Error(`Invariant violation: unknown SegmentedToggleLayout ${String(value)}`);
+  }
+
+  function resolveLayout(value: SegmentedToggleLayout): SegmentedToggleLayout {
+    switch (value) {
+      case "grid":
+      case "wrap":
+        return value;
+      default:
+        return assertNeverLayout(value);
+    }
+  }
+
   const resolved = $derived.by(() => {
     if (label.trim().length === 0) {
       throw new Error("Invariant violation: SegmentedToggle label must be non-empty");
@@ -61,8 +78,12 @@
     if (activeClass === undefined) {
       throw new Error(`Invariant violation: unknown SegmentedToggleTone ${String(tone)}`);
     }
-    const gridClass = gridColumnClasses[options.length] ?? "grid-cols-2";
-    return { activeClass, gridClass };
+    const resolvedLayout = resolveLayout(layout);
+    const groupLayoutClass =
+      resolvedLayout === "wrap"
+        ? "flex flex-wrap"
+        : `grid ${gridColumnClasses[options.length] ?? "grid-cols-2"}`;
+    return { activeClass, groupLayoutClass };
   });
 
   function selectOption(option: SegmentedToggleOption<T>) {
@@ -74,7 +95,7 @@
   }
 </script>
 
-<div class={[hideLabel ? "inline-flex" : "flex flex-col gap-1.5", className]}>
+<div class={[hideLabel ? "inline-flex max-w-full" : "flex flex-col gap-1.5", className]}>
   <span
     id={labelId}
     class={hideLabel
@@ -87,8 +108,8 @@
     role="group"
     aria-labelledby={labelId}
     class={[
-      "grid gap-1 rounded-control border border-border-default bg-canvas p-1",
-      resolved.gridClass,
+      "gap-1 rounded-control border border-border-default bg-canvas p-1",
+      resolved.groupLayoutClass,
     ]}
   >
     {#each options as option (option.value)}

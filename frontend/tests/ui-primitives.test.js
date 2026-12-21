@@ -180,5 +180,37 @@ describe("native control semantics", () => {
       disabledActive.body,
       /<button[^>]*aria-pressed="false"[^>]*\sdisabled(?:="")?[\s>][^>]*>\s*B\s*<\/button>/,
     );
+
+    const wrapped = render(SegmentedToggle, {
+      props: {
+        id: "wrap-group",
+        label: "Priority",
+        hideLabel: true,
+        layout: "wrap",
+        value: "all",
+        options: [
+          { value: "all", label: "All priorities" },
+          { value: "configured", label: "Configured priority" },
+          { value: "core", label: "Core" },
+        ],
+      },
+    });
+    assert.match(wrapped.body, /role="group"[^>]*class="[^"]*\bflex\b[^"]*\bflex-wrap\b[^"]*"/);
+    assert.doesNotMatch(wrapped.body, /\bgrid-cols-\d+\b/);
+    assert.throws(
+      () =>
+        render(SegmentedToggle, {
+          props: {
+            label: "Invalid layout",
+            layout: "stack",
+            value: "a",
+            options: [
+              { value: "a", label: "A" },
+              { value: "b", label: "B" },
+            ],
+          },
+        }).body,
+      /unknown SegmentedToggleLayout/,
+    );
   });
 });

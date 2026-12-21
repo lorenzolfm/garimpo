@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 import { CargoLog } from "../src/lib/cargo-log.ts";
+import { resolveHorizontalLogNav, resolveRovingNavKey } from "../src/lib/log-keyboard-nav.ts";
 
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
@@ -241,6 +242,11 @@ cargo check -p worker -pshared
     assert.match(body, /suite &lt;slow/);
     assert.doesNotMatch(body, /<slow>/);
     assert.match(body, /No main baseline/);
+    assert.match(body, /<caption[^>]*>\s*Slowest tests\s*<\/caption>/);
+    assert.match(body, /\boverflow-x-auto\b/);
+    assert.match(body, /title="Median of up to three earlier main runs"/);
+    assert.match(body, /text-status-warning-text/);
+    assert.doesNotMatch(body, /\bsurface-card\b/);
     assert.doesNotMatch(render(component, { props: { suites: [] } }).body, /Slowest tests/);
   });
 
@@ -491,5 +497,208 @@ cargo check -p worker -pshared
     assert.match(body, /href="#job-101-L1001"/);
     assert.match(body, /mismatched types/);
     assert.doesNotMatch(body, /::endgroup::/);
+    assert.equal((body.match(/tabindex="0"/g) ?? []).length, 2);
+  });
+
+  it("maintains a single roving tabindex stop across grouped logs and leading groups", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const text = [
+      "::group::Restore Nix cargo cache",
+      "copying store paths",
+      "::endgroup::",
+      "--- Run cargo clippy --all-targets",
+      "Checking garimpo-worker",
+      "error[E0308]: mismatched types",
+      "+++ Upload build artifacts",
+      "uploaded report.xml",
+    ].join("\n");
+    const log = { segments: [{ stream: "stdout", text: `${text}\n` }], bytes: text.length + 1 };
+
+    const defaultRender = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log,
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal((defaultRender.match(/tabindex="0"/g) ?? []).length, 2);
+    assert.match(defaultRender, /href="#job-101-L1"[^>]*tabindex="-1"/);
+    assert.match(defaultRender, /tabindex="0"[^>]*data-group-id="group-1"/);
+    assert.match(defaultRender, /tabindex="-1"[^>]*data-group-id="group-4"/);
+    assert.match(defaultRender, /tabindex="-1"[^>]*data-group-id="group-7"/);
+    assert.equal((defaultRender.match(/aria-keyshortcuts="F2"/g) ?? []).length, 3);
+    assert.match(defaultRender, /data-group-content="group-4"/);
+    assert.match(defaultRender, /data-group-content="group-7"/);
+    assert.doesNotMatch(defaultRender, /data-group-content="group-1"/);
+
+    const selectedGroupStart = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log,
+        connection: "ended",
+        pinnedPage: null,
+        selectedLines: { jobId: "101", startLine: 4, endLine: 4 },
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal((selectedGroupStart.match(/tabindex="0"/g) ?? []).length, 2);
+    assert.match(selectedGroupStart, /href="#job-101-L4"[^>]*tabindex="-1"/);
+    assert.match(selectedGroupStart, /tabindex="0"[^>]*data-group-id="group-4"/);
+    assert.match(selectedGroupStart, /tabindex="-1"[^>]*data-group-id="group-1"/);
+
+    const selectedChildLine = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log,
+        connection: "ended",
+        pinnedPage: null,
+        selectedLines: { jobId: "101", startLine: 6, endLine: 6 },
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal((selectedChildLine.match(/tabindex="0"/g) ?? []).length, 2);
+    assert.match(selectedChildLine, /href="#job-101-L6"[^>]*tabindex="0"/);
+    assert.match(selectedChildLine, /tabindex="-1"[^>]*data-group-id="group-1"/);
+    assert.match(selectedChildLine, /tabindex="-1"[^>]*data-group-id="group-4"/);
+  });
+
+  it("keeps one roving stop for ::endgroup:: lines and collapsed continuations", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+
+    const endGroupText =
+      `::group::Step\n${"step line\n".repeat(999)}` + "::endgroup::\nafter group\nsecond line\n";
+    const endGroupBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: endGroupText }],
+          bytes: endGroupText.length,
+        },
+        connection: "ended",
+        pinnedPage: 1,
+        selectedLines: { jobId: "101", startLine: 1001, endLine: 1001 },
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal((endGroupBody.match(/tabindex="0"/g) ?? []).length, 2);
+    assert.doesNotMatch(endGroupBody, /::endgroup::/);
+    assert.match(
+      endGroupBody,
+      /tabindex="0"[^>]*data-group-id="group-1"[^>]*data-group-continuation="true"/,
+    );
+    assert.match(endGroupBody, /href="#job-101-L1002"[^>]*tabindex="-1"/);
+
+    const collapsedContinuationText =
+      `::group::Long step\n${"step output\n".repeat(999)}` + "more output\n::endgroup::\n";
+    const collapsedContinuationBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: collapsedContinuationText }],
+          bytes: collapsedContinuationText.length,
+        },
+        connection: "ended",
+        pinnedPage: 1,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal((collapsedContinuationBody.match(/tabindex="0"/g) ?? []).length, 2);
+    assert.match(
+      collapsedContinuationBody,
+      /tabindex="0"[^>]*data-group-id="group-1"[^>]*data-group-continuation="true"/,
+    );
+    assert.doesNotMatch(collapsedContinuationBody, /aria-keyshortcuts="F2"/);
+    assert.match(collapsedContinuationBody, /data-group-id="group-1"[^>]*aria-expanded="false"/);
+  });
+});
+
+describe("log keyboard navigation", () => {
+  it("resolves roving nav keys and falls back when a focused or selected line collapses", () => {
+    assert.equal(
+      resolveRovingNavKey({
+        visibleKeys: new Set(["G-group-1-s", "L-2", "L-3"]),
+        focusedKey: "L-3",
+        preferredKeys: ["L-2"],
+      }),
+      "L-3",
+    );
+    assert.equal(
+      resolveRovingNavKey({
+        visibleKeys: new Set(["G-group-1-s", "G-group-4-s"]),
+        focusedKey: "L-3",
+        preferredKeys: ["L-3", "G-group-1-s"],
+      }),
+      "G-group-1-s",
+    );
+    assert.equal(
+      resolveRovingNavKey({
+        visibleKeys: new Set(["G-group-1-s", "G-group-4-s"]),
+        focusedKey: "L-99",
+        preferredKeys: ["L-50"],
+      }),
+      "G-group-1-s",
+    );
+    assert.equal(
+      resolveRovingNavKey({
+        visibleKeys: new Set([]),
+        focusedKey: "L-1",
+        preferredKeys: ["L-1"],
+      }),
+      null,
+    );
+  });
+
+  it("expands groups before entering their first visible child", () => {
+    const child = {};
+    const groupId = "group-1";
+    assert.deepEqual(resolveHorizontalLogNav("ArrowRight", { kind: "collapsed", groupId }, null), {
+      type: "expand",
+      groupId,
+    });
+    assert.deepEqual(
+      resolveHorizontalLogNav("ArrowRight", { kind: "expanded", groupId, firstChild: child }, null),
+      { type: "focus", target: child },
+    );
+    assert.deepEqual(
+      resolveHorizontalLogNav("ArrowRight", { kind: "expanded", groupId, firstChild: null }, null),
+      { type: "none" },
+    );
+    assert.deepEqual(resolveHorizontalLogNav("ArrowRight", { kind: "line" }, {}), { type: "none" });
+  });
+
+  it("collapses expanded groups before moving to a parent", () => {
+    const parent = { id: "group-1" };
+    const groupId = "group-2";
+    const expanded = /** @type {const} */ ({ kind: "expanded", groupId, firstChild: {} });
+    const collapsed = /** @type {const} */ ({ kind: "collapsed", groupId });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", expanded, null), {
+      type: "collapse",
+      groupId,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", expanded, parent), {
+      type: "collapse",
+      groupId,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", collapsed, parent), {
+      type: "focus",
+      target: parent,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", { kind: "line" }, parent), {
+      type: "focus",
+      target: parent,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", collapsed, null), { type: "none" });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", { kind: "line" }, null), {
+      type: "none",
+    });
   });
 });

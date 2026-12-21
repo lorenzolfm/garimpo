@@ -29,8 +29,8 @@ const INDICATORS: Readonly<Record<LiveRefreshState, LiveRefreshIndicator>> = {
     pulse: true,
   },
   retrying: {
-    dot: "bg-amber-400",
-    text: "text-amber-300",
+    dot: "bg-status-warning-dot",
+    text: "text-status-warning-text",
     label: "Reconnecting",
     pulse: true,
   },

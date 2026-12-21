@@ -7,7 +7,13 @@
     perPackageMisses,
     type CargoTiming,
   } from "$lib/cargo-log";
-  import AlertBanner from "$lib/components/ui/AlertBanner.svelte";
+  import {
+    AlertBanner,
+    DataTable,
+    StatusBadge,
+    type DataTableColumns,
+    type StatusTone,
+  } from "$lib/components/ui";
 
   const MAX_VISIBLE_CRATES = 6;
   const MAX_SUMMARY_CRATES = 8;
@@ -34,12 +40,19 @@
     return `${Number(totalSeconds.toFixed(2))}s`;
   }
 
+  const commandColumns: DataTableColumns = [
+    { label: "Command" },
+    { label: "Status" },
+    { label: "External builds or checks", align: "right" },
+    { label: "Duration", align: "right" },
+  ];
+
   const statuses = {
-    running: { label: "Running", color: "text-status-info-text" },
-    failed: { label: "Failed", color: "text-status-error-text" },
-    finished: { label: "Finished", color: "text-status-ok-text" },
-    incomplete: { label: "Incomplete", color: "text-fg-muted" },
-  } satisfies Record<CargoTiming["status"], { label: string; color: string }>;
+    running: { label: "Running", tone: "info" },
+    failed: { label: "Failed", tone: "error" },
+    finished: { label: "Finished", tone: "ok" },
+    incomplete: { label: "Incomplete", tone: "neutral" },
+  } satisfies Record<CargoTiming["status"], { label: string; tone: StatusTone }>;
 
   function formatCrateList(crates: readonly string[], max: number): string {
     const visible = crates.slice(0, max);
@@ -81,58 +94,52 @@
     <summary class="cursor-pointer font-semibold text-fg-primary">
       Cargo commands ({timings.length})
     </summary>
-    <div class="overflow-x-auto">
-      <table class="mt-2 w-full text-left text-xs">
-        <thead class="text-fg-muted">
-          <tr>
-            <th scope="col" class="py-1">Command</th>
-            <th scope="col" class="px-2">Status</th>
-            <th scope="col" class="px-2 text-right">External builds or checks</th>
-            <th scope="col" class="text-right">Duration</th>
-          </tr>
-        </thead>
-        <tbody>
-          {#each timings as timing}
-            {@const status = statuses[timing.status]}
-            {@const crateSummary = formatCrateList(timing.crates, MAX_VISIBLE_CRATES)}
-            {@const missed = hasCacheMiss(timing)}
-            <tr class="border-t border-border-subtle">
-              <td class="py-1.5 font-mono text-fg-primary">
-                <div class="break-all">
-                  {#if timing.derivation}
-                    <span class="text-fg-muted">{timing.derivation}&gt;</span>
-                  {/if}
-                  {timing.command}
-                </div>
-                {#if crateSummary}
-                  <div
-                    class={[
-                      "mt-0.5 text-[11px] wrap-anywhere",
-                      missed ? "text-status-warning-text" : "text-fg-muted",
-                    ]}
-                  >
-                    {crateSummary}
-                  </div>
-                {/if}
-              </td>
-              <td class={["px-2 font-mono whitespace-nowrap", status.color]}>
-                {status.label}
-              </td>
-              <td
+    <DataTable
+      variant="embedded"
+      density="compact"
+      caption="Cargo command timings"
+      columns={commandColumns}
+      class="mt-2 rounded-control border border-border-subtle"
+    >
+      {#each timings as timing}
+        {@const status = statuses[timing.status]}
+        {@const crateSummary = formatCrateList(timing.crates, MAX_VISIBLE_CRATES)}
+        {@const missed = hasCacheMiss(timing)}
+        <tr class="transition-colors hover:bg-surface-subtle">
+          <td class="px-4 py-2 font-mono text-xs text-fg-primary">
+            <div class="break-all">
+              {#if timing.derivation}
+                <span class="text-fg-muted">{timing.derivation}&gt;</span>
+              {/if}
+              {timing.command}
+            </div>
+            {#if crateSummary}
+              <div
                 class={[
-                  "px-2 text-right font-mono",
-                  missed ? "text-status-warning-text" : "text-fg-secondary",
+                  "mt-0.5 text-[11px] wrap-anywhere",
+                  missed ? "text-status-warning-text" : "text-fg-muted",
                 ]}
               >
-                {timing.external}
-              </td>
-              <td class="text-right font-mono whitespace-nowrap text-fg-secondary">
-                {timing.seconds !== null ? `${timing.seconds}s` : "—"}
-              </td>
-            </tr>
-          {/each}
-        </tbody>
-      </table>
-    </div>
+                {crateSummary}
+              </div>
+            {/if}
+          </td>
+          <td class="px-4 py-2 whitespace-nowrap">
+            <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
+          </td>
+          <td
+            class={[
+              "px-4 py-2 text-right font-mono text-xs whitespace-nowrap",
+              missed ? "text-status-warning-text" : "text-fg-secondary",
+            ]}
+          >
+            {timing.external}
+          </td>
+          <td class="px-4 py-2 text-right font-mono text-xs whitespace-nowrap text-fg-secondary">
+            {timing.seconds !== null ? `${timing.seconds}s` : "—"}
+          </td>
+        </tr>
+      {/each}
+    </DataTable>
   </details>
 </section>
