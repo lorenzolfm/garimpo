@@ -162,14 +162,104 @@ describe("run-dag graph analysis", () => {
     assert.equal(buildLineage.relatedIds.has("2"), false);
     assert.equal(buildLineage.relatedIds.has("4"), false);
 
-    assert.equal(dag.criticalPathJobIds[0], "1");
-    assert.equal(dag.criticalPathJobIds[1], "3");
+    assert.deepEqual(dag.criticalPathJobIds, ["1", "3"]);
+    assert.equal(dag.criticalPathJobSet.has("5"), false);
+    assert.equal(dag.criticalPathJobSet.has("6"), false);
     assert.equal(dag.criticalPathEdgeIds.has("1->3"), true);
+    assert.equal(dag.criticalPathEdgeIds.has("3->5"), false);
     assert.equal(dag.criticalPathEdgeIds.has("2->4"), false);
     assert.equal(dag.criticalPathLabel, "2m 7s");
 
     const failureEdge = dag.edges.find((edge) => edge.id === "3->5");
     assert.equal(failureEdge?.isFailurePropagation, true);
+  });
+
+  it("handles disconnected subgraphs and ignores missing, self, or duplicate dependencies", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "a", dependsOn: ["missing-job", "a"] }),
+      makeJob({ id: "2", name: "b", dependsOn: ["a", "a"] }),
+      makeJob({ id: "3", name: "island", dependsOn: ["ghost"] }),
+      makeJob({ id: "4", name: "island-child", dependsOn: ["island"] }),
+    ];
+
+    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    assert.equal(dag.columns.length, 2);
+    assert.deepEqual(
+      dag.columns.map((col) => col.nodes.map((node) => node.job.name)),
+      [
+        ["a", "island"],
+        ["b", "island-child"],
+      ],
+    );
+    assert.equal(dag.edges.length, 2);
+  });
+
+  it("lays out a 512-job chain in reverse dependency order", () => {
+    const jobs = Array.from({ length: 512 }, (_, index) =>
+      makeJob({
+        id: String(index + 1),
+        name: String(index),
+        dependsOn: index === 0 ? [] : [String(index - 1)],
+      }),
+    );
+    const dag = runDag.buildRunDag(sampleRun, jobs.reverse(), new Date("2026-12-15T10:05:00.000Z"));
+    assert.equal(dag.columns.length, jobs.length);
+    assert.equal(dag.edges.length, jobs.length - 1);
+    assert.equal(dag.nodes[0].job.name, "0");
+    assert.equal(dag.nodes.at(-1)?.job.name, "511");
+  });
+
+  it("keeps navigation and independent edges intact on a malformed cycle", () => {
+    const dag = runDag.buildRunDag(
+      sampleRun,
+      [
+        makeJob({ id: "1", name: "a", dependsOn: ["b"] }),
+        makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
+        makeJob({ id: "3", name: "root" }),
+        makeJob({ id: "4", name: "child", dependsOn: ["root"] }),
+      ],
+      new Date("2026-12-15T10:05:00.000Z"),
+    );
+    assert.equal(dag.nodes.length, 4);
+    assert.equal(dag.edges.length, 1);
+    assert.equal(dag.edges[0].fromJobId, "3");
+    assert.equal(dag.edges[0].toJobId, "4");
+    for (const edge of dag.edges) {
+      assert.ok(edge.fromColumn < edge.toColumn);
+    }
+    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowLeft"), "3");
+    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowRight"), "4");
+  });
+
+  it("distinguishes blocked cancellations from jobs cancelled after starting", () => {
+    const dag = runDag.buildRunDag(
+      sampleRun,
+      [
+        makeJob({ id: "1", name: "build", state: "failed", exitCode: 1 }),
+        makeJob({
+          id: "2",
+          name: "test",
+          state: "cancelled",
+          dependsOn: ["build"],
+          startedAt: null,
+          workerId: null,
+          exitCode: null,
+          attempt: 0,
+        }),
+        makeJob({
+          id: "3",
+          name: "cleanup",
+          state: "cancelled",
+          dependsOn: ["build"],
+          exitCode: null,
+        }),
+      ],
+      new Date("2026-12-15T10:05:00.000Z"),
+    );
+    const blocked = dag.edges.find((edge) => edge.id === "1->2");
+    const startedThenCancelled = dag.edges.find((edge) => edge.id === "1->3");
+    assert.equal(blocked?.isFailurePropagation, true);
+    assert.equal(startedThenCancelled?.isFailurePropagation, false);
   });
 
   it("navigates DAG nodes with arrow, Home, and End keys", () => {
@@ -197,7 +287,7 @@ describe("run-dag graph analysis", () => {
 });
 
 describe("RunPipelineSplitView and /runs/[id] SSR", () => {
-  it("renders split view with critical path, Skipped badges, and inline rerun buttons", () => {
+  it("renders split view with critical path, Skipped badges, and single mounted DAG", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
       makeJob({ id: "2", name: "lint", state: "succeeded" }),
@@ -243,8 +333,9 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /Execution timeline/);
     assert.match(body, /Skipped/);
     assert.match(body, /Rerun with downstream/);
-    assert.match(body, /name="includeDownstream" value="true"/);
-    assert.match(body, /name="includeDownstream" value="false"/);
+    assert.equal(body.match(/data-dag-rerun-toolbar/g)?.length, 1);
+    assert.equal(body.match(/name="includeDownstream" value="true"/g)?.length, 1);
+    assert.equal(body.match(/name="includeDownstream" value="false"/g)?.length, 1);
     assert.match(body, /data-dag-dimmed="true"/);
     assert.match(body, /data-waterfall-dimmed="true"/);
   });

@@ -8,7 +8,7 @@
   export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
 
   export type RerunTarget =
-    | { kind: "job"; id: string; name: string; includeDownstream?: boolean }
+    | { kind: "job"; id: string; name: string; includeDownstream: boolean }
     | { kind: "failed_only" | "all" };
 
   interface Props {
@@ -38,6 +38,7 @@
   }: Props = $props();
 
   let graphContainerEl = $state<HTMLDivElement | undefined>(undefined);
+  let focusedJobId = $state<string | null>(null);
   let measuredSize = $state({ width: 580, height: 240 });
   let measuredPorts = $state<Record<string, { leftX: number; rightX: number; centerY: number }>>(
     {},
@@ -59,7 +60,16 @@
     neutral: "text-fg-muted",
   };
 
-  const activeFocusId = $derived(selectedJobId ?? dag.nodes[0]?.job.id ?? null);
+  const activeFocusId = $derived(
+    (focusedJobId !== null && dag.nodeById.has(focusedJobId) ? focusedJobId : null) ??
+      (selectedJobId !== null && dag.nodeById.has(selectedJobId) ? selectedJobId : null) ??
+      dag.nodes[0]?.job.id ??
+      null,
+  );
+  const layoutKey = $derived(
+    dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
+      `::${selectedJobId ?? ""}::${run.state === "succeeded" ? "s" : "r"}`,
+  );
 
   function measureGraph() {
     if (!graphContainerEl) {
@@ -91,19 +101,26 @@
   }
 
   $effect(() => {
-    void dag;
-    void selectedJobId;
-    if (!graphContainerEl || typeof ResizeObserver === "undefined") {
+    const container = graphContainerEl;
+    if (!container || typeof ResizeObserver === "undefined") {
       return;
     }
     measureGraph();
     const observer = new ResizeObserver(() => {
       measureGraph();
     });
-    observer.observe(graphContainerEl);
+    observer.observe(container);
     return () => {
       observer.disconnect();
     };
+  });
+
+  $effect(() => {
+    void layoutKey;
+    if (!graphContainerEl) {
+      return;
+    }
+    measureGraph();
   });
 
   function fallbackPort(
@@ -116,8 +133,9 @@
   } {
     const colCount = Math.max(1, dag.columns.length);
     const colNodes = dag.columns[column]?.nodes.length ?? 1;
-    const gap = 24;
-    const colWidth = (measuredSize.width - gap * Math.max(0, colCount - 1)) / colCount;
+    const maxGap = colCount > 1 ? Math.floor((measuredSize.width - colCount) / (colCount - 1)) : 0;
+    const gap = Math.max(0, Math.min(24, maxGap));
+    const colWidth = Math.max(1, (measuredSize.width - gap * Math.max(0, colCount - 1)) / colCount);
     const leftX = column * (colWidth + gap);
     const rightX = leftX + colWidth;
     const stepY = measuredSize.height / (colNodes + 1);
@@ -201,9 +219,11 @@
     if (nextId === jobId) {
       return;
     }
-    const targetButton = graphContainerEl?.querySelector<HTMLButtonElement>(
-      `button[data-dag-node="${CSS.escape(nextId)}"]`,
-    );
+    const buttons = graphContainerEl?.querySelectorAll<HTMLButtonElement>("button[data-dag-node]");
+    const targetButton = buttons
+      ? Array.from(buttons).find((button) => button.dataset.dagNode === nextId)
+      : undefined;
+    focusedJobId = nextId;
     targetButton?.focus();
     const nextNode = dag.nodeById.get(nextId);
     if (nextNode) {
@@ -296,7 +316,10 @@
                       `${node.upstreamIds.size} upstream, ${node.downstreamIds.size} downstream`}
                     onmouseenter={() => onHoverJob(node.job.id)}
                     onmouseleave={() => onHoverJob(null)}
-                    onfocus={() => onHoverJob(node.job.id)}
+                    onfocus={() => {
+                      focusedJobId = node.job.id;
+                      onHoverJob(node.job.id);
+                    }}
                     onblur={() => onHoverJob(null)}
                     onkeydown={(event: KeyboardEvent) => handleNodeKeydown(event, node.job.id)}
                     onclick={() => onSelectJob(node.job)}

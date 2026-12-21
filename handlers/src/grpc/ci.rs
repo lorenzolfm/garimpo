@@ -1303,50 +1303,24 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
     }
 }
 
-fn is_dependency_skipped(
-    run: &database::queries::ci_runs::RunRecord,
-    job: &database::queries::ci_runs::JobRecord,
-    failed_or_cancelled_names: &std::collections::BTreeSet<&str>,
-) -> bool {
-    if run.lifecycle.state() == database::types::RunState::Cancelled {
-        return false;
-    }
-    if job.depends_on.as_slice().is_empty() {
-        return false;
-    }
-    matches!(
-        job.lifecycle,
-        database::queries::ci_runs::JobLifecycle::Cancelled {
-            leased_by: None,
-            started_at: None,
-            summary_markdown: None,
-            ..
-        }
-    ) && job
-        .depends_on
-        .as_slice()
-        .iter()
-        .any(|dep| failed_or_cancelled_names.contains(dep.as_str()))
-}
-
 fn proto_run_jobs(
     run: &database::queries::ci_runs::RunRecord,
     jobs: &[database::queries::ci_runs::JobRecord],
 ) -> Vec<crate::proto::Job> {
-    let ended_without_success: std::collections::BTreeSet<&str> = jobs
+    assert!(jobs.len() <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
+    let dependency_skipped = database::queries::ci_runs::dependency_skipped_job_ids(run, jobs);
+    let mapped: Vec<crate::proto::Job> = jobs
         .iter()
-        .filter(|job| job.lifecycle.state().ended_without_success())
-        .map(|job| job.name.as_str())
-        .collect();
-    jobs.iter()
         .map(|job| {
             let mut mapped = proto_job(job);
-            if is_dependency_skipped(run, job, &ended_without_success) {
+            if dependency_skipped.contains(&job.id) {
                 mapped.state = crate::proto::JobState::Skipped.into();
             }
             mapped
         })
-        .collect()
+        .collect();
+    assert_eq!(mapped.len(), jobs.len());
+    mapped
 }
 
 fn proto_log_chunk(chunk: &database::queries::ci_runs::JobLogChunk) -> crate::proto::JobLogChunk {
@@ -4044,7 +4018,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         let inner = request.into_inner();
         let job_id = database::types::JobId::try_from(inner.job_id)
             .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
-        let include_downstream = inner.include_downstream;
+        let scope = match inner.include_downstream {
+            Some(false) => database::queries::ci_runs::RerunJobScope::JobOnly,
+            Some(true) | None => database::queries::ci_runs::RerunJobScope::WithDownstream,
+        };
+        let include_downstream = scope == database::queries::ci_runs::RerunJobScope::WithDownstream;
         let span = tracing::info_span!(
             "rerun_job",
             job_id = *job_id,
@@ -4053,13 +4031,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             project = tracing::field::Empty,
         );
         async move {
-            match features::ci_runs::rerun_job_with_options(
-                &self.state.database,
-                job_id,
-                include_downstream,
-            )
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?
+            match features::ci_runs::rerun_job_with_options(&self.state.database, job_id, scope)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?
             {
                 database::queries::ci_runs::RerunJobOutcome::Requeued {
                     job,
@@ -5826,6 +5800,7 @@ mod tests {
         id: i64,
         name: &str,
         depends_on: Vec<&str>,
+        spec_json: serde_json::Value,
         lifecycle: database::queries::ci_runs::JobLifecycle,
     ) -> database::queries::ci_runs::JobRecord {
         let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
@@ -5836,13 +5811,13 @@ mod tests {
             public_id: "01900000-0000-7000-8000-000000004822"
                 .parse::<database::types::Uuidv7>()
                 .unwrap(),
-            run_id: database::types::RunId::try_from(9).unwrap(),
+            run_id: database::types::RunId::try_from(4821).unwrap(),
             depends_on: database::types::ci::JobDependencies::parse(deps, &job_name).unwrap(),
             name: job_name,
             kind: database::types::JobKind::Step,
             required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::empty(),
-            spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
+            spec_json: database::types::ci::JobSpecJson::try_new(spec_json).unwrap(),
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
@@ -5874,6 +5849,7 @@ mod tests {
                 1,
                 "build-worker",
                 vec![],
+                serde_json::json!({}),
                 database::queries::ci_runs::JobLifecycle::Failed {
                     worker_id,
                     lease_id,
@@ -5887,6 +5863,7 @@ mod tests {
                 2,
                 "integration-tests",
                 vec!["build-worker"],
+                serde_json::json!({}),
                 database::queries::ci_runs::JobLifecycle::Cancelled {
                     leased_by: None,
                     started_at: None,
@@ -5898,9 +5875,48 @@ mod tests {
                 3,
                 "condition-only",
                 vec![],
+                serde_json::json!({}),
                 database::queries::ci_runs::JobLifecycle::Skipped {
                     reason: database::queries::ci_runs::SkipReason::Condition,
                     finished_at,
+                },
+            ),
+            sample_job_record(
+                4,
+                "advisory-lint",
+                vec![],
+                serde_json::json!({"ci_toml_step": "advisory-lint", "allow_failure": true}),
+                database::queries::ci_runs::JobLifecycle::Failed {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at,
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+            ),
+            sample_job_record(
+                5,
+                "after-advisory",
+                vec!["advisory-lint"],
+                serde_json::json!({}),
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at,
+                    summary_markdown: None,
+                },
+            ),
+            sample_job_record(
+                6,
+                "always-cleanup",
+                vec!["build-worker"],
+                serde_json::json!({"ci_toml_step": "always-cleanup", "when_status": "always"}),
+                database::queries::ci_runs::JobLifecycle::Cancelled {
+                    leased_by: None,
+                    started_at: None,
+                    finished_at,
+                    summary_markdown: None,
                 },
             ),
         ];
@@ -5909,9 +5925,14 @@ mod tests {
         assert_eq!(mapped_failed[0].state, i32::from(crate::proto::JobState::Failed));
         assert_eq!(mapped_failed[1].state, i32::from(crate::proto::JobState::Skipped));
         assert_eq!(mapped_failed[2].state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped_failed[3].state, i32::from(crate::proto::JobState::Failed));
+        assert_eq!(mapped_failed[4].state, i32::from(crate::proto::JobState::Cancelled));
+        assert_eq!(mapped_failed[5].state, i32::from(crate::proto::JobState::Cancelled));
 
         let mapped_cancelled = super::proto_run_jobs(&cancelled_run, &jobs);
         assert_eq!(mapped_cancelled[1].state, i32::from(crate::proto::JobState::Cancelled));
         assert_eq!(mapped_cancelled[2].state, i32::from(crate::proto::JobState::Skipped));
+        assert_eq!(mapped_cancelled[4].state, i32::from(crate::proto::JobState::Cancelled));
+        assert_eq!(mapped_cancelled[5].state, i32::from(crate::proto::JobState::Cancelled));
     }
 }

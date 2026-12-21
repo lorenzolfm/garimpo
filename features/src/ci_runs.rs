@@ -262,20 +262,24 @@ pub(crate) async fn rerun_job_in_tx(
     (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
     database::Error,
 > {
-    rerun_job_with_options_in_tx(connection, job_id, true).await
+    rerun_job_with_options_in_tx(
+        connection,
+        job_id,
+        database::queries::ci_runs::RerunJobScope::WithDownstream,
+    )
+    .await
 }
 
 pub(crate) async fn rerun_job_with_options_in_tx(
     connection: &mut database::WriteConnection<'_>,
     job_id: database::types::JobId,
-    include_downstream: bool,
+    scope: database::queries::ci_runs::RerunJobScope,
 ) -> Result<
     (database::queries::ci_runs::RerunJobOutcome, Option<database::types::ProjectSlug>),
     database::Error,
 > {
     let outcome =
-        database::queries::ci_runs::rerun_job_with_options(connection, job_id, include_downstream)
-            .await?;
+        database::queries::ci_runs::rerun_job_with_options(connection, job_id, scope).await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { job, requeued_dependents, run } =
         &outcome
     {
@@ -292,17 +296,18 @@ pub async fn rerun_job(
     pool: &database::Pool,
     job_id: database::types::JobId,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
-    rerun_job_with_options(pool, job_id, true).await
+    rerun_job_with_options(pool, job_id, database::queries::ci_runs::RerunJobScope::WithDownstream)
+        .await
 }
 
 pub async fn rerun_job_with_options(
     pool: &database::Pool,
     job_id: database::types::JobId,
-    include_downstream: bool,
+    scope: database::queries::ci_runs::RerunJobScope,
 ) -> Result<database::queries::ci_runs::RerunJobOutcome, database::Error> {
     let (outcome, project_slug) = pool
         .write(async move |connection| {
-            rerun_job_with_options_in_tx(connection, job_id, include_downstream).await
+            rerun_job_with_options_in_tx(connection, job_id, scope).await
         })
         .await?;
     if let database::queries::ci_runs::RerunJobOutcome::Requeued { ref job, ref run, .. } = outcome

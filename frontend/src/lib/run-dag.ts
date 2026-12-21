@@ -50,6 +50,8 @@ export type RunDag = {
   criticalPathLabel: string;
 };
 
+const MAX_DAG_NODES = 1024;
+
 const FAILURE_SOURCE_STATES = new Set([
   "failed",
   "crashed",
@@ -58,16 +60,44 @@ const FAILURE_SOURCE_STATES = new Set([
   "incomplete",
 ]);
 
+function insertDescendingByOrder(
+  ready: JobView[],
+  job: JobView,
+  orderIndex: ReadonlyMap<string, number>,
+): void {
+  const rank = orderIndex.get(job.id) ?? 0;
+  let low = 0;
+  let high = ready.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    const midRank = orderIndex.get(ready[mid].id) ?? 0;
+    if (midRank > rank) {
+      low = mid + 1;
+    } else {
+      high = mid;
+    }
+  }
+  ready.splice(low, 0, job);
+}
+
 function topologicalOrder(jobs: readonly JobView[]): {
   ordered: JobView[];
   parentsById: Map<string, string[]>;
   childrenById: Map<string, string[]>;
 } {
+  if (jobs.length > MAX_DAG_NODES) {
+    throw new Error(`Invariant violation: DAG job count ${jobs.length} exceeds ${MAX_DAG_NODES}`);
+  }
   const byName = new Map<string, JobView>();
+  const byId = new Map<string, JobView>();
   const orderIndex = new Map<string, number>();
   for (let i = 0; i < jobs.length; i += 1) {
-    byName.set(jobs[i].name, jobs[i]);
-    orderIndex.set(jobs[i].id, i);
+    const job = jobs[i];
+    if (!byName.has(job.name)) {
+      byName.set(job.name, job);
+    }
+    byId.set(job.id, job);
+    orderIndex.set(job.id, i);
   }
 
   const parentsById = new Map<string, string[]>();
@@ -97,16 +127,15 @@ function topologicalOrder(jobs: readonly JobView[]): {
   const ready: JobView[] = [];
   for (const job of jobs) {
     if ((inDegree.get(job.id) ?? 0) === 0) {
-      ready.push(job);
+      insertDescendingByOrder(ready, job, orderIndex);
     }
   }
 
   const ordered: JobView[] = [];
   const visited = new Set<string>();
 
-  while (ready.length > 0) {
-    ready.sort((a, b) => (orderIndex.get(a.id) ?? 0) - (orderIndex.get(b.id) ?? 0));
-    const current = ready.shift();
+  while (ready.length > 0 && ordered.length < jobs.length) {
+    const current = ready.pop();
     if (current === undefined || visited.has(current.id)) {
       continue;
     }
@@ -116,17 +145,27 @@ function topologicalOrder(jobs: readonly JobView[]): {
       const nextDegree = (inDegree.get(childId) ?? 0) - 1;
       inDegree.set(childId, nextDegree);
       if (nextDegree === 0) {
-        const child = jobs.find((candidate) => candidate.id === childId);
+        const child = byId.get(childId);
         if (child !== undefined) {
-          ready.push(child);
+          insertDescendingByOrder(ready, child, orderIndex);
         }
       }
     }
   }
 
-  for (const job of jobs) {
-    if (!visited.has(job.id)) {
-      ordered.push(job);
+  if (visited.size !== jobs.length) {
+    for (const job of jobs) {
+      if (!visited.has(job.id)) {
+        const acyclicParents = (parentsById.get(job.id) ?? []).filter((parentId) =>
+          visited.has(parentId),
+        );
+        parentsById.set(job.id, acyclicParents);
+        const acyclicChildren = (childrenById.get(job.id) ?? []).filter((childId) =>
+          visited.has(childId),
+        );
+        childrenById.set(job.id, acyclicChildren);
+        ordered.push(job);
+      }
     }
   }
 
@@ -136,10 +175,14 @@ function topologicalOrder(jobs: readonly JobView[]): {
 function collectTransitive(
   startId: string,
   adjacency: ReadonlyMap<string, string[]>,
+  nodeCount: number,
 ): ReadonlySet<string> {
   const result = new Set<string>();
   const stack = [...(adjacency.get(startId) ?? [])];
-  while (stack.length > 0) {
+  let steps = 0;
+  const maxSteps = nodeCount * nodeCount + nodeCount;
+  while (stack.length > 0 && steps < maxSteps) {
+    steps += 1;
     const current = stack.pop();
     if (current === undefined || current === startId || result.has(current)) {
       continue;
@@ -152,6 +195,19 @@ function collectTransitive(
     }
   }
   return result;
+}
+
+function contributesToCriticalPath(job: JobView, timing: JobTiming): boolean {
+  if (job.state === "skipped") {
+    return false;
+  }
+  if (job.state === "cancelled" && job.startedAt === null) {
+    return false;
+  }
+  if (job.state === "queued" && timing.waitMs === null) {
+    return false;
+  }
+  return true;
 }
 
 export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): RunDag {
@@ -191,10 +247,15 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
   const bestDurationById = new Map<string, number>();
   const bestDepthById = new Map<string, number>();
   const predecessorById = new Map<string, string | null>();
+  const eligibleEndIds = new Set<string>();
 
   for (const job of ordered) {
     const timing = timings.byJobId.get(job.id) ?? { waitMs: null, execMs: null, totalMs: 0 };
-    const weightMs = timing.totalMs;
+    const contributes = contributesToCriticalPath(job, timing);
+    const weightMs = contributes ? timing.totalMs : 0;
+    if (contributes) {
+      eligibleEndIds.add(job.id);
+    }
     let bestParentId: string | null = null;
     let bestParentMs = -1;
     let bestParentDepth = 0;
@@ -213,7 +274,7 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
     }
 
     bestDurationById.set(job.id, weightMs + Math.max(0, bestParentMs));
-    bestDepthById.set(job.id, 1 + bestParentDepth);
+    bestDepthById.set(job.id, (contributes ? 1 : 0) + bestParentDepth);
     predecessorById.set(job.id, bestParentId);
   }
 
@@ -221,6 +282,9 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
   let maxDurationMs = -1;
   let maxDepth = 0;
   for (const job of ordered) {
+    if (!eligibleEndIds.has(job.id)) {
+      continue;
+    }
     const total = bestDurationById.get(job.id) ?? 0;
     const depth = bestDepthById.get(job.id) ?? 1;
     if (total > maxDurationMs || (total === maxDurationMs && depth > maxDepth)) {
@@ -235,7 +299,7 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
   const criticalPathEdgeIds = new Set<string>();
   const seenBacktrack = new Set<string>();
   let cursor = endJobId;
-  while (cursor !== null && !seenBacktrack.has(cursor)) {
+  while (cursor !== null && !seenBacktrack.has(cursor) && seenBacktrack.size < jobs.length) {
     seenBacktrack.add(cursor);
     criticalPathJobIds.push(cursor);
     criticalPathJobSet.add(cursor);
@@ -276,8 +340,8 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
         durationMs,
         durationLabel,
         onCriticalPath: criticalPathJobSet.has(job.id),
-        upstreamIds: collectTransitive(job.id, parentsById),
-        downstreamIds: collectTransitive(job.id, childrenById),
+        upstreamIds: collectTransitive(job.id, parentsById, jobs.length),
+        downstreamIds: collectTransitive(job.id, childrenById, jobs.length),
       };
       nodes.push(node);
       nodeById.set(job.id, node);
@@ -293,10 +357,14 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
       if (parent === undefined) {
         continue;
       }
+      if (parent.column >= node.column) {
+        throw new Error("Invariant violation: dependency must precede its consumer");
+      }
       const edgeId = `${parent.job.id}->${node.job.id}`;
-      const isFailurePropagation =
-        FAILURE_SOURCE_STATES.has(parent.job.state) &&
-        (node.job.state === "skipped" || node.job.state === "cancelled");
+      const downstreamBlocked =
+        node.job.state === "skipped" ||
+        (node.job.state === "cancelled" && node.job.startedAt === null);
+      const isFailurePropagation = FAILURE_SOURCE_STATES.has(parent.job.state) && downstreamBlocked;
       edges.push({
         id: edgeId,
         fromJobId: parent.job.id,

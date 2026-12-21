@@ -177,7 +177,14 @@ export const actions: Actions = {
     if (jobId === null) {
       return fail(400, { problem: "Invalid job ID." });
     }
-    const rawIncludeDownstream = formData.get("includeDownstream");
+    const rawIncludeDownstreams = formData.getAll("includeDownstream");
+    const rawIncludeDownstream = rawIncludeDownstreams[0];
+    if (
+      rawIncludeDownstreams.length !== 1 ||
+      (rawIncludeDownstream !== "true" && rawIncludeDownstream !== "false")
+    ) {
+      return fail(400, { problem: "Invalid rerun scope." });
+    }
     const includeDownstream = rawIncludeDownstream === "true";
     try {
       const client = control();

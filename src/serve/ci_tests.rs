@@ -2538,12 +2538,31 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .unwrap();
     pg_client.execute("DELETE FROM outbox", &[]).await.unwrap();
     let rerun = control
-        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id, include_downstream: true })
+        .rerun_job(crate::proto::RerunJobRequest { job_id: eval_job.id, include_downstream: None })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(rerun.job.unwrap().id, eval_job.id);
+    assert_eq!(rerun.requeued_dependents.len(), 1);
     assert_reports().await;
+
+    control
+        .cancel_run(crate::proto::CancelRunRequest {
+            run_id,
+            reason: Some(crate::proto::cancel_run_request::Reason::UserRequested(())),
+        })
+        .await
+        .unwrap();
+    let rerun_only = control
+        .rerun_job(crate::proto::RerunJobRequest {
+            job_id: eval_job.id,
+            include_downstream: Some(false),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(rerun_only.job.unwrap().id, eval_job.id);
+    assert_eq!(rerun_only.requeued_dependents.len(), 0);
 }
 
 #[tokio::test]

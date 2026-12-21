@@ -137,8 +137,8 @@
     />
   </div>
 
-  <div class="lg:hidden">
-    {#if mobileTab === "dag"}
+  <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
+    <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
       <RunDag
         {run}
         {dag}
@@ -151,7 +151,8 @@
         onHoverJob={handleHoverJob}
         {onAnnounce}
       />
-    {:else}
+    </div>
+    <div class={mobileTab === "timeline" ? "block" : "hidden lg:block"}>
       <RunWaterfall
         embedded
         {timeline}
@@ -164,33 +165,6 @@
         onHoverJob={handleHoverJob}
         {onAnnounce}
       />
-    {/if}
-  </div>
-
-  <div class="hidden lg:grid lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
-    <RunDag
-      {run}
-      {dag}
-      {selectedJobId}
-      {relatedJobIds}
-      {criticalPathActive}
-      {rerunning}
-      {submitRerun}
-      {onSelectJob}
-      onHoverJob={handleHoverJob}
-      {onAnnounce}
-    />
-    <RunWaterfall
-      embedded
-      {timeline}
-      {failedJob}
-      {selectedJobId}
-      {relatedJobIds}
-      criticalPathJobIds={dag.criticalPathJobSet}
-      {criticalPathActive}
-      {onJumpToJob}
-      onHoverJob={handleHoverJob}
-      {onAnnounce}
-    />
+    </div>
   </div>
 </SurfaceCard>

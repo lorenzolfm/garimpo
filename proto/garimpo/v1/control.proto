@@ -296,7 +296,7 @@ message RerunRunResponse {
 
 message RerunJobRequest {
   int64 job_id = 1;
-  bool include_downstream = 2;
+  optional bool include_downstream = 2;
 }
 
 message RerunJobResponse {

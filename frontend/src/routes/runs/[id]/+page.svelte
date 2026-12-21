@@ -1442,9 +1442,11 @@
                     kind: "job",
                     id: selectedJob.id,
                     name: selectedJob.name,
+                    includeDownstream: true,
                   }))}
                 >
                   <HiddenInput name="jobId" value={selectedJob.id} />
+                  <HiddenInput name="includeDownstream" value="true" />
                   <Button
                     type="submit"
                     variant="warning"
