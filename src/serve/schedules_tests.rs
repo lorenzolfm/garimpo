@@ -547,7 +547,7 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
     }
 
     let final_schedule = schedules
-        .get_schedule(crate::proto::GetScheduleRequest { public_id: schedule.public_id })
+        .get_schedule(crate::proto::GetScheduleRequest { public_id: schedule.public_id.clone() })
         .await
         .unwrap()
         .into_inner()
@@ -557,6 +557,33 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
     let final_coverage = final_schedule.shard_coverage.unwrap();
     assert_eq!(final_coverage.recent_slots_count, 3);
     assert_eq!(final_coverage.covered_shards, vec![0, 1, 2]);
+
+    let look = served.look().await.unwrap();
+    let update_audit_rows = look
+        .query(
+            "SELECT l.admin_session_id IS NOT NULL, a.code, l.body
+             FROM admin_logs l
+             JOIN admin_log_answers a ON a.admin_log_id = l.id
+             WHERE l.method::text = '/garimpo.v1.SchedulesService/UpdateSchedule'
+             ORDER BY l.id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(update_audit_rows.len(), 2);
+    for row in &update_audit_rows {
+        assert!(row.get::<_, bool>(0));
+        assert_eq!(row.get::<_, i16>(1), 0);
+        let sealed_body: Vec<u8> = row.get(2);
+        let opened_body = seal::testing::cipher()
+            .open::<seal::AdminLog, Vec<u8>, _>(sealed_body.as_slice())
+            .unwrap();
+        let audit_json: serde_json::Value = serde_json::from_slice(&opened_body).unwrap();
+        assert_eq!(audit_json["public_id"], schedule.public_id);
+        assert_eq!(audit_json["days_of_week"]["monday"], true);
+        assert_eq!(audit_json["days_of_week"]["sunday"], true);
+        assert_eq!(audit_json["shard_count"], 3);
+    }
 }
 
 type ControlClient =
