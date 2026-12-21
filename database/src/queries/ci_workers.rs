@@ -290,11 +290,14 @@ impl WorkerScheduling {
         self,
         max_concurrency: crate::types::ci::MaxConcurrency,
         supports_budget_leasing: bool,
+        has_fresh_budget_headroom: bool,
     ) -> u16 {
         let fixed = u16::try_from(max_concurrency.get())
             .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
         match self {
-            Self::Budget { budget, .. } if supports_budget_leasing => budget.max_jobs_u16(),
+            Self::Budget { budget, .. } if supports_budget_leasing && has_fresh_budget_headroom => {
+                budget.max_jobs_u16()
+            },
             Self::FixedSlots { .. } | Self::Budget { .. } => fixed,
         }
     }
@@ -903,7 +906,11 @@ impl Worker {
             {
                 WorkerScheduling::Budget { budget, reservation }
             },
-            (None, saved_budget, None) => WorkerScheduling::FixedSlots { saved_budget },
+            (None, saved_budget, None)
+                if saved_budget.is_none() || !labels.reserve_for_deploys() =>
+            {
+                WorkerScheduling::FixedSlots { saved_budget }
+            },
             _ => {
                 return Err(corrupt(format!(
                     "worker {} has inconsistent budget leasing columns",
@@ -931,9 +938,19 @@ impl Worker {
     }
 
     #[must_use]
-    pub fn effective_build_concurrency(&self) -> u16 {
-        self.scheduling
-            .effective_build_concurrency(self.max_concurrency, self.supports_budget_leasing)
+    pub fn has_fresh_budget_headroom(&self, now: time::OffsetDateTime) -> bool {
+        self.live_headroom(now).fresh().is_some_and(|headroom| {
+            headroom.cores_free_millicores().is_some() && headroom.memory_available_mib().is_some()
+        })
+    }
+
+    #[must_use]
+    pub fn effective_build_concurrency(&self, now: time::OffsetDateTime) -> u16 {
+        self.scheduling.effective_build_concurrency(
+            self.max_concurrency,
+            self.supports_budget_leasing,
+            self.has_fresh_budget_headroom(now),
+        )
     }
 
     #[must_use]

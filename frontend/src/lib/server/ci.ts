@@ -606,8 +606,8 @@ export type UpdateWorkerInput = {
   budget?: {
     coresMillicores: number;
     memoryMib: number;
-    maxJobs: number;
-    memoryFloorMib: number;
+    maxJobs?: number;
+    memoryFloorMib?: number;
   };
   clearBudget?: boolean;
 };
@@ -772,8 +772,8 @@ export function workerView(worker: Worker): WorkerView {
         : {
             coresMillicores: worker.budget.coresMillicores,
             memoryMib: worker.budget.memoryMib,
-            maxJobs: worker.budget.maxJobs,
-            memoryFloorMib: worker.budget.memoryFloorMib,
+            maxJobs: worker.budget.maxJobs ?? 0,
+            memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
     os: enumName(WorkerOs, worker.os),

@@ -126,16 +126,18 @@ impl SlotPool {
         })
     }
 
-    pub fn set_ci_concurrency_limit(&self, limit: u16) -> bool {
+    pub fn set_ci_concurrency_limit(&self, limit: u16) -> Option<u16> {
         let clamped = limit.clamp(1, self.max_poller_slots);
+        assert!(clamped >= 1);
+        assert!(clamped <= self.max_poller_slots);
         let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if state.ci_concurrency_limit == clamped {
-            return false;
+            return None;
         }
         state.ci_concurrency_limit = clamped;
         drop(state);
         self.changed.notify_waiters();
-        true
+        Some(clamped)
     }
 
     #[must_use]
@@ -463,14 +465,15 @@ mod tests {
         let mut batch = pool.try_acquire_lease_permit().unwrap();
         assert!(pool.try_acquire_lease_permit().is_none());
 
-        assert!(pool.set_ci_concurrency_limit(8));
+        assert_eq!(pool.set_ci_concurrency_limit(8), Some(8));
+        assert_eq!(pool.set_ci_concurrency_limit(8), None);
         let p5 = pool.try_acquire_lease_permit().unwrap();
         let p6 = pool.try_acquire_lease_permit().unwrap();
         let p7 = pool.try_acquire_lease_permit().unwrap();
         let p8 = pool.try_acquire_lease_permit().unwrap();
         assert!(pool.try_acquire_lease_permit().is_none());
 
-        assert!(pool.set_ci_concurrency_limit(4));
+        assert_eq!(pool.set_ci_concurrency_limit(4), Some(4));
         assert!(pool.try_acquire_lease_permit().is_none());
         drop((p5, p6, p7, p8));
         assert!(pool.try_acquire_lease_permit().is_none());

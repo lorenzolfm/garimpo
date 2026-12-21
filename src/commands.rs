@@ -634,6 +634,12 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, Usa
 }
 
 fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BudgetModeFlag {
+        Budget,
+        FixedSlots,
+        ClearBudget,
+    }
     let mut machine: Option<&str> = None;
     let mut paused: Option<bool> = None;
     let mut drain: Option<bool> = None;
@@ -643,7 +649,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     let mut budget_memory_mib: Option<u32> = None;
     let mut budget_max_jobs: Option<u16> = None;
     let mut budget_memory_floor_mib: Option<u32> = None;
-    let mut mode_flag: Option<&'static str> = None;
+    let mut mode_flag: Option<BudgetModeFlag> = None;
     let mut labels_raw: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -772,9 +778,9 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             budget_memory_floor_mib = Some(floor_mib);
         } else if arg == "--budget" || arg == "--fixed-slots" || arg == "--clear-budget" {
             let flag = match arg {
-                "--budget" => "--budget",
-                "--fixed-slots" => "--fixed-slots",
-                _ => "--clear-budget",
+                "--budget" => BudgetModeFlag::Budget,
+                "--fixed-slots" => BudgetModeFlag::FixedSlots,
+                _ => BudgetModeFlag::ClearBudget,
             };
             if mode_flag.is_some() {
                 return Err(UsageError::InvalidWorkerArgs(
@@ -815,7 +821,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
         || budget_max_jobs.is_some()
         || budget_memory_floor_mib.is_some();
     let scheduling = if any_budget_param {
-        if mode_flag == Some("--clear-budget") {
+        if mode_flag == Some(BudgetModeFlag::ClearBudget) {
             return Err(UsageError::InvalidWorkerArgs(
                 "--clear-budget cannot be combined with budget dimensions",
             ));
@@ -838,22 +844,25 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             )
         })?;
         let enable = match mode_flag {
-            Some("--fixed-slots") => Some(false),
-            Some("--budget") | None => Some(true),
-            Some(_) => unreachable!(),
+            Some(BudgetModeFlag::FixedSlots) => Some(false),
+            Some(BudgetModeFlag::Budget) | None => Some(true),
+            Some(BudgetModeFlag::ClearBudget) => {
+                unreachable!("ClearBudget with budget dimensions rejected above")
+            },
         };
         database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
     } else {
         match mode_flag {
-            Some("--budget") => database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget,
-            Some("--fixed-slots") => {
+            Some(BudgetModeFlag::Budget) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
+            },
+            Some(BudgetModeFlag::FixedSlots) => {
                 database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
             },
-            Some("--clear-budget") => {
+            Some(BudgetModeFlag::ClearBudget) => {
                 database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
             },
             None => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
-            Some(_) => unreachable!(),
         }
     };
     if paused.is_none()
@@ -3414,6 +3423,39 @@ mod tests {
                     },
                 }),
             )))
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--budget",
+                "--fixed-slots"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--clear-budget",
+                "--budget-cores-millicores=4000",
+                "--budget-memory-mib=4096",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--budget-cores-millicores=4000",
+            ])
+            .is_err()
         );
 
         for bad in [

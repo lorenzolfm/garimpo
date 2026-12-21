@@ -5289,6 +5289,70 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let worker_id = paired.worker.as_ref().unwrap().id;
     let bearer = paired.bearer_token;
 
+    let zero_max_jobs_err = control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: Some(true),
+            budget: Some(crate::proto::WorkerBudget {
+                cores_millicores: 8_000,
+                memory_mib: 8_192,
+                max_jobs: Some(0),
+                memory_floor_mib: Some(2_048),
+            }),
+            clear_budget: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(zero_max_jobs_err.code(), tonic::Code::InvalidArgument);
+
+    let zero_floor_err = control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: Some(true),
+            budget: Some(crate::proto::WorkerBudget {
+                cores_millicores: 8_000,
+                memory_mib: 8_192,
+                max_jobs: Some(6),
+                memory_floor_mib: Some(0),
+            }),
+            clear_budget: false,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(zero_floor_err.code(), tonic::Code::InvalidArgument);
+
+    let defaulted = control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: Some(true),
+            budget: Some(crate::proto::WorkerBudget {
+                cores_millicores: 8_000,
+                memory_mib: 8_192,
+                max_jobs: None,
+                memory_floor_mib: None,
+            }),
+            clear_budget: false,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .worker
+        .unwrap();
+    assert_eq!(defaulted.budget.as_ref().unwrap().max_jobs, Some(8));
+    assert_eq!(defaulted.budget.as_ref().unwrap().memory_floor_mib, Some(2_048));
+
     let updated = control
         .update_worker(crate::proto::UpdateWorkerRequest {
             worker_id,
@@ -5300,8 +5364,8 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             budget: Some(crate::proto::WorkerBudget {
                 cores_millicores: 8_000,
                 memory_mib: 8_192,
-                max_jobs: 6,
-                memory_floor_mib: 2_048,
+                max_jobs: Some(6),
+                memory_floor_mib: Some(2_048),
             }),
             clear_budget: false,
         })
@@ -5311,7 +5375,43 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
         .worker
         .unwrap();
     assert!(updated.budget_leasing);
-    assert_eq!(updated.budget.as_ref().unwrap().max_jobs, 6);
+    assert_eq!(updated.budget.as_ref().unwrap().max_jobs, Some(6));
+
+    let beat_without_headroom = worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 16,
+                    memory_mib: 32_768,
+                    disk_free_mib: 200_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: None,
+                headroom: None,
+                supports_budget_leasing: true,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(
+        beat_without_headroom.build_concurrency_limit,
+        Some(2),
+        "without fresh headroom, HeartbeatResponse must advertise fixed slots"
+    );
 
     let beat = worker_client
         .heartbeat(bearer_request(

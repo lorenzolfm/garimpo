@@ -800,20 +800,18 @@ fn parse_worker_budget(
     let Some(budget) = budget else {
         return Ok(None);
     };
-    let max_jobs =
-        if budget.max_jobs == 0 {
-            None
-        } else {
-            Some(u16::try_from(budget.max_jobs).map_err(|_| {
-                tonic::Status::invalid_argument("budget max_jobs must be in 1..=32")
-            })?)
-        };
-    let floor = (budget.memory_floor_mib > 0).then_some(budget.memory_floor_mib);
+    let max_jobs = budget
+        .max_jobs
+        .map(|raw| {
+            u16::try_from(raw)
+                .map_err(|_| tonic::Status::invalid_argument("budget max_jobs must be in 1..=32"))
+        })
+        .transpose()?;
     database::queries::ci_workers::WorkerBudget::try_from_raw(
         budget.cores_millicores,
         budget.memory_mib,
         max_jobs,
-        floor,
+        budget.memory_floor_mib,
     )
     .map(Some)
     .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
@@ -825,8 +823,8 @@ fn proto_worker_budget(
     budget.map(|budget| crate::proto::WorkerBudget {
         cores_millicores: budget.cores_millicores_u32(),
         memory_mib: budget.memory_mib_u32(),
-        max_jobs: u32::from(budget.max_jobs_u16()),
-        memory_floor_mib: budget.memory_floor_mib_u32(),
+        max_jobs: Some(u32::from(budget.max_jobs_u16())),
+        memory_floor_mib: Some(budget.memory_floor_mib_u32()),
     })
 }
 
@@ -1805,7 +1803,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     worker.lifecycle,
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
                 );
-                let build_concurrency_limit = u32::from(worker.effective_build_concurrency());
+                let build_concurrency_limit =
+                    u32::from(worker.effective_build_concurrency(worker.last_heartbeat_at));
                 Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
                     release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
                     worker: Some(proto_worker(&worker, worker.last_heartbeat_at)),

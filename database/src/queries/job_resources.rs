@@ -19,7 +19,7 @@ const EXPECTED_SIZE_WINDOW_NZ: std::num::NonZeroU16 =
         Some(value) => value,
         None => unreachable!(),
     };
-const ATTEMPT_LOAD_CHUNK_MAX: usize = 64;
+pub(crate) const ATTEMPT_LOAD_CHUNK_MAX: usize = 64;
 
 const _: () = assert!(JOB_PEAK_MEMORY_MIB_MAX > 0);
 const _: () = assert!(JOB_CPU_TIME_MS_MAX > 0);
@@ -217,17 +217,22 @@ impl ExpectedDimension {
     }
 
     #[must_use]
-    pub const fn source(self) -> ExpectedSizeSource {
+    pub const fn source_for_default(self, default: u32) -> ExpectedSizeSource {
         match self {
             Self::Default => ExpectedSizeSource::Default,
-            Self::DefaultWithOutgrowth { .. } | Self::Measured { .. } => {
-                ExpectedSizeSource::Measured
+            Self::DefaultWithOutgrowth { floor } => {
+                if floor.get() > default {
+                    ExpectedSizeSource::Measured
+                } else {
+                    ExpectedSizeSource::Default
+                }
             },
+            Self::Measured { .. } => ExpectedSizeSource::Measured,
         }
     }
 
     #[must_use]
-    pub fn apply_outgrowth(self, latest: Option<u32>, default_baseline: u32) -> Self {
+    pub fn apply_outgrowth(self, latest: Option<u32>) -> Self {
         let Some(latest_raw) = latest else {
             return self;
         };
@@ -235,13 +240,7 @@ impl ExpectedDimension {
         let latest_nz = std::num::NonZeroU32::new(latest_raw)
             .unwrap_or_else(|| unreachable!("checked latest_raw > 0"));
         match self {
-            Self::Default => {
-                if latest_raw > default_baseline {
-                    Self::DefaultWithOutgrowth { floor: latest_nz }
-                } else {
-                    Self::Default
-                }
-            },
+            Self::Default => Self::DefaultWithOutgrowth { floor: latest_nz },
             Self::DefaultWithOutgrowth { floor } => {
                 if latest_raw > floor.get() {
                     Self::DefaultWithOutgrowth { floor: latest_nz }
@@ -294,12 +293,12 @@ impl JobExpectedSize {
 
     #[must_use]
     pub const fn memory_source(self) -> ExpectedSizeSource {
-        self.memory.source()
+        self.memory.source_for_default(DEFAULT_EXPECTED_MEMORY_MIB)
     }
 
     #[must_use]
     pub const fn cores_source(self) -> ExpectedSizeSource {
-        self.cores.source()
+        self.cores.source_for_default(DEFAULT_EXPECTED_CORES_MILLICORES)
     }
 
     #[must_use]
@@ -309,10 +308,8 @@ impl JobExpectedSize {
         latest_cores_millicores: Option<u32>,
     ) -> Self {
         Self {
-            memory: self.memory.apply_outgrowth(latest_memory_mib, DEFAULT_EXPECTED_MEMORY_MIB),
-            cores: self
-                .cores
-                .apply_outgrowth(latest_cores_millicores, DEFAULT_EXPECTED_CORES_MILLICORES),
+            memory: self.memory.apply_outgrowth(latest_memory_mib),
+            cores: self.cores.apply_outgrowth(latest_cores_millicores),
         }
     }
 
@@ -553,6 +550,7 @@ async fn load_single_expected_size(
         .order((
             crate::schema::job_attempt_resources::recorded_at.desc(),
             crate::schema::job_attempt_resources::job_id.desc(),
+            crate::schema::job_attempt_resources::attempt.desc(),
         ))
         .load_up_to(connection, EXPECTED_SIZE_WINDOW_NZ)
         .await?;
@@ -581,6 +579,7 @@ async fn load_single_expected_size(
         .order((
             crate::schema::job_attempt_resources::recorded_at.desc(),
             crate::schema::job_attempt_resources::job_id.desc(),
+            crate::schema::job_attempt_resources::attempt.desc(),
         ))
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?
@@ -831,14 +830,37 @@ mod tests {
         let budget =
             crate::queries::ci_workers::WorkerBudget::try_from_raw(12_000, 12_288, Some(8), None)
                 .unwrap();
+        let small_budget =
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(4_000, 4_096, Some(8), None)
+                .unwrap();
         let slots = crate::types::ci::MaxConcurrency::try_new(4).unwrap();
         let unseen_grown = unseen.apply_outgrowth(Some(2_500), Some(5_000));
         assert_eq!(unseen_grown.memory_mib(), 2_500);
         assert_eq!(unseen_grown.cores_millicores(), 5_000);
+        assert_eq!(
+            unseen_grown.memory_source(),
+            crate::queries::job_resources::ExpectedSizeSource::Measured
+        );
         assert_eq!(unseen_grown.resolve_for_worker(budget, slots, None), (3_072, 5_000));
         assert_eq!(
             unseen_grown.resolve_for_worker(budget, slots, Some((Some(6_000), Some(1_000)))),
             (6_000, 5_000)
+        );
+
+        let unseen_sub_default = unseen.apply_outgrowth(Some(1_800), Some(1_500));
+        assert_eq!(unseen_sub_default.memory_mib(), 2_048);
+        assert_eq!(unseen_sub_default.cores_millicores(), 2_000);
+        assert_eq!(
+            unseen_sub_default.memory_source(),
+            crate::queries::job_resources::ExpectedSizeSource::Default
+        );
+        assert_eq!(
+            unseen_sub_default.cores_source(),
+            crate::queries::job_resources::ExpectedSizeSource::Default
+        );
+        assert_eq!(
+            unseen_sub_default.resolve_for_worker(small_budget, slots, None),
+            (1_800, 1_500)
         );
     }
 }

@@ -19,11 +19,13 @@ ALTER TABLE workers
     AND (budget_memory_floor_mib IS NULL OR budget_memory_floor_mib BETWEEN 256 AND 16777216)
   ),
   ADD CONSTRAINT workers_budget_leasing_requires_budget CHECK (
-    budget_leasing_enabled IS NULL
-    OR (
-      budget_cores_millicores IS NOT NULL
-      AND NOT ('deploy' = ANY (labels))
-      AND status <> 'revoked'
+    (budget_cores_millicores IS NULL OR NOT ('deploy' = ANY (labels)))
+    AND (
+      budget_leasing_enabled IS NULL
+      OR (
+        budget_cores_millicores IS NOT NULL
+        AND status <> 'revoked'
+      )
     )
   ),
   ADD CONSTRAINT workers_budget_reservation_consistent CHECK (
@@ -69,7 +71,14 @@ CREATE TRIGGER jobs_clear_worker_budget_reservation
   EXECUTE FUNCTION clear_worker_budget_reservation_on_job_delete();
 
 CREATE INDEX job_attempt_resources_latest_default_lookup
-  ON job_attempt_resources (project_id, job_name, required_arch, recorded_at DESC, job_id DESC)
+  ON job_attempt_resources (
+    project_id,
+    job_name,
+    required_arch,
+    recorded_at DESC,
+    job_id DESC,
+    attempt DESC
+  )
   WHERE is_default_branch AND NOT from_cache;
 
 CREATE OR REPLACE FUNCTION jobs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$

@@ -4380,7 +4380,8 @@ async fn execute_nix_build(
                 );
             }
             logs.system(&format!(
-                "derivation `{}` not present locally; checking out {} to build `.#{flake_attr}`",
+                "derivation `{}` not present locally; checking out {} to build \
+                 `.#{flake_attr}`{cores_note}",
                 spec.drv_path, run.head_sha
             ))
             .await;
@@ -5758,10 +5759,11 @@ async fn execute_in_mode(
         run.head_sha
     ))
     .await;
+    let assigned_cores_max = crate::options::BUDGET_CORES_MILLICORES_MAX / 1_000;
     let assigned_cores = (!context.options.is_deploy_worker())
         .then_some(assignment.assigned_cores)
         .flatten()
-        .and_then(std::num::NonZeroU32::new);
+        .and_then(|raw| std::num::NonZeroU32::new(raw.min(assigned_cores_max)));
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = if context.options.is_deploy_worker() {
         Some(DEPLOY_NIX_CONFIG.to_owned())

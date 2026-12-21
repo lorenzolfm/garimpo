@@ -692,8 +692,8 @@ async fn credential(
         budget: options.budget.map(|budget| crate::proto::WorkerBudget {
             cores_millicores: budget.cores_millicores.get(),
             memory_mib: budget.memory_mib.get(),
-            max_jobs: u32::from(budget.max_jobs.get()),
-            memory_floor_mib: budget.memory_floor_mib.get(),
+            max_jobs: Some(u32::from(budget.max_jobs.get())),
+            memory_floor_mib: Some(budget.memory_floor_mib.get()),
         }),
         supports_budget_leasing: !options.is_deploy_worker(),
     });
@@ -743,9 +743,9 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         && let Some(raw_limit) = response.build_concurrency_limit
     {
         let limit = u16::try_from(raw_limit).unwrap_or(u16::MAX);
-        if context.slots.set_ci_concurrency_limit(limit) {
+        if let Some(applied) = context.slots.set_ci_concurrency_limit(limit) {
             tracing::info!(
-                build_concurrency_limit = limit,
+                build_concurrency_limit = applied,
                 "updated build concurrency limit from server heartbeat"
             );
         }
