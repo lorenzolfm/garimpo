@@ -39,6 +39,10 @@ BEGIN
 END
 $$;
 
+CREATE OR REPLACE TRIGGER jobs_attempt_log_start
+  BEFORE UPDATE OF lease_id, attempt, first_log_seq ON jobs
+  FOR EACH ROW EXECUTE FUNCTION jobs_attempt_log_start();
+
 CREATE OR REPLACE FUNCTION jobs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
   IF NEW.run_id <> OLD.run_id
@@ -80,6 +84,8 @@ BEGIN
        AND OLD.state IN ('leased', 'running')
        AND NEW.state = 'queued'
        AND NEW.attempt = OLD.attempt - 1
+       AND NEW.max_attempts = OLD.max_attempts
+       AND NEW.lost_on_workers IS NOT DISTINCT FROM OLD.lost_on_workers
      ) THEN
     RAISE EXCEPTION 'a job attempt never decreases'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
@@ -157,7 +163,12 @@ BEGIN
     IF NEW.lease_id <> OLD.lease_id
        OR NOT (
          NEW.attempt = OLD.attempt
-         OR (OLD.kind = 'nix_eval' AND NEW.attempt = OLD.attempt - 1)
+         OR (
+           OLD.kind = 'nix_eval'
+           AND NEW.attempt = OLD.attempt - 1
+           AND NEW.max_attempts = OLD.max_attempts
+           AND NEW.lost_on_workers IS NOT DISTINCT FROM OLD.lost_on_workers
+         )
        ) THEN
       RAISE EXCEPTION 'requeuing a leased job keeps lease_id and attempt'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';

@@ -4774,6 +4774,45 @@ async fn release_lease_refund_attempt_requeues_nix_eval_with_same_attempt_and_fe
     let eval_re_leased = lease_and_start_job(pool, worker.id, ttl).await?;
     assert_eq!(eval_re_leased.job.id, eval_id);
     assert_eq!(*eval_re_leased.job.attempt, 3);
+    let refund_with_max_bump = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 2, max_attempts = 4, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_with_max_bump.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let refund_with_lost = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 2, lost_on_workers = ARRAY['homelab-2'],
+                             worker_id = NULL, lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_with_lost.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let refund_drop_two = pg_client
+        .execute(
+            "UPDATE jobs SET state = 'queued', attempt = 1, worker_id = NULL,
+                             lease_expires_at = NULL, started_at = NULL
+              WHERE id = $1",
+            &[&*eval_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        refund_drop_two.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
     succeed_leased_job(pool, worker.id, eval_re_leased.job.id, eval_re_leased.lease_id, ttl)
         .await?;
 

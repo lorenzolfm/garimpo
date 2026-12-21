@@ -50,12 +50,12 @@ pub enum RootPriority {
 }
 
 impl RootPriority {
-    #[must_use]
-    pub const fn from_proto(priority: crate::proto::RunPriority) -> Self {
-        match priority {
-            crate::proto::RunPriority::High => Self::High,
-            crate::proto::RunPriority::Normal => Self::Normal,
-            crate::proto::RunPriority::Low | crate::proto::RunPriority::Unspecified => Self::Low,
+    pub fn try_from_proto(raw: i32) -> Result<Self, i32> {
+        match crate::proto::RunPriority::try_from(raw) {
+            Ok(crate::proto::RunPriority::High) => Ok(Self::High),
+            Ok(crate::proto::RunPriority::Normal) => Ok(Self::Normal),
+            Ok(crate::proto::RunPriority::Low) => Ok(Self::Low),
+            Ok(crate::proto::RunPriority::Unspecified) | Err(_) => Err(raw),
         }
     }
 
@@ -95,7 +95,9 @@ impl Default for RootedRuns {
 impl RootedRuns {
     #[must_use]
     pub fn in_use(&self) -> usize {
-        ROOTED_RUNS_MAX.saturating_sub(self.permits.available_permits())
+        let available = self.permits.available_permits();
+        assert!(available <= ROOTED_RUNS_MAX);
+        ROOTED_RUNS_MAX - available
     }
 
     #[must_use]
@@ -114,22 +116,29 @@ impl RootedRuns {
     }
 
     pub fn reserve(
-        &self,
+        &mut self,
         lease_id: i64,
         priority: RootPriority,
         roots: GcRoots,
     ) -> Result<RootedRun, NoRootCapacity> {
+        assert!(lease_id > 0);
+        assert!(self.runs.len() <= self.in_use());
         if !self.can_reserve(priority) {
             return Err(NoRootCapacity);
         }
         let permit = self.permits.clone().try_acquire_owned().map_err(|_| NoRootCapacity)?;
+        assert!(self.in_use() <= ROOTED_RUNS_MAX);
         Ok(RootedRun { lease_id, _roots: roots, _permit: permit })
     }
 
     pub fn retain(&mut self, id: i64, run: RootedRun) {
+        assert!(id > 0);
+        assert!(run.lease_id > 0);
         if self.runs.get(&id).is_none_or(|current| current.lease_id < run.lease_id) {
             self.runs.insert(id, run);
         }
+        assert!(self.runs.len() <= ROOTED_RUNS_MAX);
+        assert!(self.runs.len() <= self.in_use());
     }
 
     #[must_use]
@@ -143,6 +152,7 @@ impl RootedRuns {
                 self.runs.remove(id);
             }
         }
+        assert!(self.runs.len() <= self.in_use());
     }
 }
 
@@ -332,5 +342,27 @@ mod tests {
 
         runs.release(&snapshot, &[1]);
         assert!(runs.can_reserve(super::RootPriority::Low));
+    }
+
+    #[test]
+    fn root_priority_rejects_unspecified_and_unknown_proto_values() {
+        assert_eq!(
+            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::High)),
+            Ok(super::RootPriority::High)
+        );
+        assert_eq!(
+            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Normal)),
+            Ok(super::RootPriority::Normal)
+        );
+        assert_eq!(
+            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Low)),
+            Ok(super::RootPriority::Low)
+        );
+        assert_eq!(
+            super::RootPriority::try_from_proto(i32::from(crate::proto::RunPriority::Unspecified)),
+            Err(i32::from(crate::proto::RunPriority::Unspecified))
+        );
+        assert_eq!(super::RootPriority::try_from_proto(99), Err(99));
+        assert_eq!(super::RootPriority::try_from_proto(-1), Err(-1));
     }
 }

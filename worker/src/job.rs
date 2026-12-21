@@ -3466,6 +3466,15 @@ async fn execute_nix_eval(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
+    let root_priority = match crate::nix::roots::RootPriority::try_from_proto(run.priority) {
+        Ok(priority) => priority,
+        Err(raw) => {
+            return (
+                failed(None, format!("run carries unspecified or unknown priority {raw}")),
+                stats,
+            );
+        },
+    };
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
@@ -3532,7 +3541,6 @@ async fn execute_nix_eval(
         crate::changed_files::ChangedFiles::Unknown
     };
 
-    let root_priority = crate::nix::roots::RootPriority::from_proto(run.priority());
     let mut gc_roots = None;
     let mut discovered = Vec::new();
     let mut eval_errors = Vec::new();
@@ -5842,12 +5850,24 @@ pub fn forget_caches(assignment: &mut crate::proto::LeasedJobAssignment) {
     assignment.cache_machines.clear();
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReleaseLeaseMode {
+    ConsumeAttempt,
+    RefundAttempt,
+}
+
 pub async fn refuse(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
 ) {
     if let Some(job) = &assignment.job {
-        release_lease(&context.client, job.id, assignment.lease_id, false).await;
+        release_lease(
+            &context.client,
+            job.id,
+            assignment.lease_id,
+            ReleaseLeaseMode::ConsumeAttempt,
+        )
+        .await;
     }
 }
 
@@ -5855,10 +5875,14 @@ async fn release_lease<B: JobBackend>(
     backend: &B,
     job_id: i64,
     lease_id: i64,
-    refund_attempt: bool,
+    mode: ReleaseLeaseMode,
 ) {
     assert!(job_id > 0);
     assert!(lease_id > 0);
+    let refund_attempt = match mode {
+        ReleaseLeaseMode::ConsumeAttempt => false,
+        ReleaseLeaseMode::RefundAttempt => true,
+    };
     let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id, refund_attempt };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
@@ -6031,7 +6055,7 @@ async fn run_with_backend<B: JobBackend>(
         {
             if cause == crate::process::StopCause::Shutdown {
                 tracing::info!("job stopped before starting; releasing lease back to queue");
-                release_lease(&backend, job.id, lease_id, false).await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
             } else {
                 tracing::info!(?cause, "job stopped before starting");
             }
@@ -6214,11 +6238,11 @@ async fn run_with_backend<B: JobBackend>(
                 (reported, RunOutcome::Finished)
             },
             Ending::RequeueNoNixRoots => {
-                release_lease(&backend, job.id, lease_id, true).await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::RefundAttempt).await;
                 (false, RunOutcome::RequeuedNoNixRoots)
             },
             Ending::Abandon(crate::process::StopCause::Shutdown) => {
-                release_lease(&backend, job.id, lease_id, false).await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
                 (false, RunOutcome::Finished)
             },
             Ending::Abandon(_) => (false, RunOutcome::Finished),

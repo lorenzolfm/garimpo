@@ -687,10 +687,11 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         .await
         .map_err(|error| tonic::Status::internal(error.to_string()))?;
     let mut capabilities = probe.capabilities();
-    let rooted = {
+    let (advertised_eval_capacity, rooted) = {
         let roots = context.nix_roots.lock().await;
-        capabilities.nix_eval_jobs &= roots.has_capacity();
-        roots.snapshot()
+        let has_capacity = roots.has_capacity();
+        capabilities.nix_eval_jobs &= has_capacity;
+        (has_capacity, roots.snapshot())
     };
     let blocked = context.slots.blocked_snapshot();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
@@ -706,9 +707,8 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     let response = context.client.clone().heartbeat(request).await?.into_inner();
     let capacity_restored = {
         let mut roots = context.nix_roots.lock().await;
-        let had_capacity = roots.has_capacity();
         roots.release(&rooted, &response.release_rooted_run_ids);
-        !had_capacity && roots.has_capacity()
+        !advertised_eval_capacity && roots.has_capacity()
     };
     if capacity_restored {
         context.request_heartbeat();

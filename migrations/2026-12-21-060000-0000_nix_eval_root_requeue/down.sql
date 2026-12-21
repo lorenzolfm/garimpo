@@ -207,6 +207,10 @@ BEGIN
 END
 $$;
 
+CREATE OR REPLACE TRIGGER jobs_attempt_log_start
+  BEFORE UPDATE OF attempt, first_log_seq ON jobs
+  FOR EACH ROW EXECUTE FUNCTION jobs_attempt_log_start();
+
 DROP FUNCTION worker_rooted_nix_runs(BIGINT);
 
 DROP INDEX jobs_unfinished_nix_builds_by_run;
