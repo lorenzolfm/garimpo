@@ -486,6 +486,52 @@ impl_pg_enum!(JobKind as "job_kind" over JobKind);
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
+#[diesel(sql_type = crate::schema::sql_types::JobLeaseLane)]
+pub enum JobLeaseLane {
+    Build,
+    NixEval,
+    CachedBuild,
+    Batch,
+}
+
+impl JobLeaseLane {
+    pub const ALL: &[Self] = &[Self::Build, Self::NixEval, Self::CachedBuild, Self::Batch];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Build => "build",
+            Self::NixEval => "nix_eval",
+            Self::CachedBuild => "cached_build",
+            Self::Batch => "batch",
+        }
+    }
+
+    #[must_use]
+    pub const fn allows_kind(self, kind: JobKind) -> bool {
+        match self {
+            Self::NixEval => matches!(kind, JobKind::NixEval),
+            Self::CachedBuild => matches!(kind, JobKind::NixBuild),
+            Self::Batch => matches!(kind, JobKind::Fuzz | JobKind::Mutation),
+            Self::Build => matches!(kind, JobKind::NixEval | JobKind::NixBuild | JobKind::Step),
+        }
+    }
+}
+
+impl_pg_enum!(JobLeaseLane as "job_lease_lane" over JobLeaseLane);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::JobState)]
 pub enum JobState {
     Queued,

@@ -1548,6 +1548,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
                     worker: Some(proto_worker(&worker)),
                     drain_requested,
+                    dedicated_lanes: true,
                 }))
             },
             database::queries::ci_workers::HeartbeatOutcome::NotFound
@@ -1582,11 +1583,24 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             };
             let lease_ttl = database::queries::ci_runs::LeaseTtl::try_new(ttl_duration)
                 .map_err(|error| tonic::Status::invalid_argument(format!("lease_ttl: {error}")))?;
-            let outcome = features::ci_runs::lease_job(
+            let lane = match request.lane.map(|input| input.lane) {
+                None => database::queries::ci_runs::LeaseRequestLane::Any,
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::Build(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::Build
+                },
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::NixEval(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::NixEval
+                },
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::CachedBuild(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::CachedBuild
+                },
+            };
+            let outcome = features::ci_runs::lease_job_in_lane(
                 &self.state.database,
                 std::sync::Arc::clone(&self.state.cipher),
                 worker.id,
                 lease_ttl,
+                lane,
             )
             .await
             .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
@@ -1885,10 +1899,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         async move {
             let lease_id = database::types::LeaseId::try_from(request.lease_id)
                 .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
-            let mode = if request.refund_attempt {
-                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt
-            } else {
-                database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt
+            let mode = match (request.refund_attempt, request.require_build_slot) {
+                (false, false) => database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt,
+                (true, false) => database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt,
+                (true, true) => database::queries::ci_runs::ReleaseLeaseMode::DemoteToBuildSlot,
+                (false, true) => {
+                    return Err(tonic::Status::invalid_argument(
+                        "require_build_slot requires refund_attempt",
+                    ));
+                },
             };
             match features::ci_runs::release_lease(
                 &self.state.database,
@@ -1909,7 +1928,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 })),
                 database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported => {
                     Err(tonic::Status::invalid_argument(
-                        "refund_attempt is only valid for nix_eval jobs",
+                        "refund_attempt is only valid for nix_eval jobs or cached_build demotions",
                     ))
                 },
                 database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => {
