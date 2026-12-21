@@ -66,6 +66,12 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn worker_rooted_nix_runs(
+            target_worker: diesel::sql_types::BigInt,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
         fn job_queued_at(
             run_id: diesel::sql_types::BigInt,
             dependencies: diesel::sql_types::Array<

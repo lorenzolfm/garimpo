@@ -44,4 +44,5 @@ migrations = [
   "2026-12-20-213000-0000_step_retries",
   "2026-12-20-233000-0000_lost_lease_retries",
   "2026-12-20-234500-0000_run_dispatch_inputs",
+  "2026-12-21-060000-0000_nix_eval_root_requeue",
 ]

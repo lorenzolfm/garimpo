@@ -1,4 +1,4 @@
-pub(crate) mod roots;
+pub mod roots;
 use std::hash::BuildHasher as _;
 use std::hash::Hasher as _;
 use tokio::io::AsyncBufReadExt as _;

@@ -34,14 +34,50 @@ impl GcRoots {
     }
 }
 
-const ROOTED_RUNS_MAX: usize = 64;
+pub const ROOTED_RUNS_MAX: usize = 64;
+pub const ROOTED_RUNS_NORMAL_MAX: usize = 48;
+pub const ROOTED_RUNS_LOW_MAX: usize = 16;
 
-pub(crate) struct RootedRuns {
+const _: () = assert!(ROOTED_RUNS_LOW_MAX > 0);
+const _: () = assert!(ROOTED_RUNS_LOW_MAX < ROOTED_RUNS_NORMAL_MAX);
+const _: () = assert!(ROOTED_RUNS_NORMAL_MAX < ROOTED_RUNS_MAX);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RootPriority {
+    High,
+    Normal,
+    Low,
+}
+
+impl RootPriority {
+    #[must_use]
+    pub const fn from_proto(priority: crate::proto::RunPriority) -> Self {
+        match priority {
+            crate::proto::RunPriority::High => Self::High,
+            crate::proto::RunPriority::Normal => Self::Normal,
+            crate::proto::RunPriority::Low | crate::proto::RunPriority::Unspecified => Self::Low,
+        }
+    }
+
+    #[must_use]
+    pub const fn limit(self) -> usize {
+        match self {
+            Self::High => ROOTED_RUNS_MAX,
+            Self::Normal => ROOTED_RUNS_NORMAL_MAX,
+            Self::Low => ROOTED_RUNS_LOW_MAX,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoRootCapacity;
+
+pub struct RootedRuns {
     permits: std::sync::Arc<tokio::sync::Semaphore>,
     runs: std::collections::BTreeMap<i64, RootedRun>,
 }
 
-pub(crate) struct RootedRun {
+pub struct RootedRun {
     lease_id: i64,
     _roots: GcRoots,
     _permit: tokio::sync::OwnedSemaphorePermit,
@@ -57,30 +93,51 @@ impl Default for RootedRuns {
 }
 
 impl RootedRuns {
-    pub(crate) fn has_capacity(&self) -> bool {
-        self.permits.available_permits() > 0
+    #[must_use]
+    pub fn in_use(&self) -> usize {
+        ROOTED_RUNS_MAX.saturating_sub(self.permits.available_permits())
     }
 
-    pub(crate) fn reserve(
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.runs.is_empty()
+    }
+
+    #[must_use]
+    pub fn has_capacity(&self) -> bool {
+        self.can_reserve(RootPriority::High)
+    }
+
+    #[must_use]
+    pub fn can_reserve(&self, priority: RootPriority) -> bool {
+        self.in_use() < priority.limit()
+    }
+
+    pub fn reserve(
         &self,
         lease_id: i64,
+        priority: RootPriority,
         roots: GcRoots,
-    ) -> Result<RootedRun, tokio::sync::TryAcquireError> {
-        let permit = self.permits.clone().try_acquire_owned()?;
+    ) -> Result<RootedRun, NoRootCapacity> {
+        if !self.can_reserve(priority) {
+            return Err(NoRootCapacity);
+        }
+        let permit = self.permits.clone().try_acquire_owned().map_err(|_| NoRootCapacity)?;
         Ok(RootedRun { lease_id, _roots: roots, _permit: permit })
     }
 
-    pub(crate) fn retain(&mut self, id: i64, run: RootedRun) {
+    pub fn retain(&mut self, id: i64, run: RootedRun) {
         if self.runs.get(&id).is_none_or(|current| current.lease_id < run.lease_id) {
             self.runs.insert(id, run);
         }
     }
 
-    pub(crate) fn snapshot(&self) -> std::collections::BTreeMap<i64, i64> {
+    #[must_use]
+    pub fn snapshot(&self) -> std::collections::BTreeMap<i64, i64> {
         self.runs.iter().map(|(&id, run)| (id, run.lease_id)).collect()
     }
 
-    pub(crate) fn release(&mut self, snapshot: &std::collections::BTreeMap<i64, i64>, ids: &[i64]) {
+    pub fn release(&mut self, snapshot: &std::collections::BTreeMap<i64, i64>, ids: &[i64]) {
         for id in ids {
             if self.runs.get(id).is_some_and(|run| snapshot.get(id) == Some(&run.lease_id)) {
                 self.runs.remove(id);
@@ -182,13 +239,13 @@ mod tests {
     #[test]
     fn bounds_sessions_and_fences_delayed_reports_and_releases() {
         let mut runs = super::RootedRuns::default();
-        let first = runs.reserve(1, super::GcRoots::default()).unwrap();
-        let late = runs.reserve(2, super::GcRoots::default()).unwrap();
+        let first = runs.reserve(1, super::RootPriority::High, super::GcRoots::default()).unwrap();
+        let late = runs.reserve(2, super::RootPriority::High, super::GcRoots::default()).unwrap();
         runs.retain(1, first);
         let snapshot = runs.snapshot();
         let roots = super::GcRoots::default();
         let session = std::sync::Arc::downgrade(&roots.0);
-        let replacement = runs.reserve(3, roots).unwrap();
+        let replacement = runs.reserve(3, super::RootPriority::High, roots).unwrap();
         runs.retain(1, replacement);
         runs.retain(1, late);
         runs.release(&snapshot, &[1]);
@@ -196,13 +253,84 @@ mod tests {
         assert!(session.upgrade().is_some());
 
         for id in 2..=i64::try_from(super::ROOTED_RUNS_MAX).unwrap() {
-            let run = runs.reserve(1, super::GcRoots::default()).unwrap();
+            let run =
+                runs.reserve(1, super::RootPriority::High, super::GcRoots::default()).unwrap();
             runs.retain(id, run);
         }
         assert!(!runs.has_capacity());
-        assert!(runs.reserve(1, super::GcRoots::default()).is_err());
+        assert_eq!(
+            runs.reserve(1, super::RootPriority::High, super::GcRoots::default()).err(),
+            Some(super::NoRootCapacity)
+        );
         runs.release(&runs.snapshot(), &[1]);
         assert!(session.upgrade().is_none());
         assert!(runs.has_capacity());
+    }
+
+    #[test]
+    fn reserves_roots_for_higher_priorities() {
+        let mut runs = super::RootedRuns::default();
+        let low_max = i64::try_from(super::ROOTED_RUNS_LOW_MAX).unwrap();
+        let normal_max = i64::try_from(super::ROOTED_RUNS_NORMAL_MAX).unwrap();
+        let total_max = i64::try_from(super::ROOTED_RUNS_MAX).unwrap();
+
+        for id in 1..=low_max {
+            assert!(runs.can_reserve(super::RootPriority::Low));
+            let run = runs.reserve(1, super::RootPriority::Low, super::GcRoots::default()).unwrap();
+            runs.retain(id, run);
+        }
+        assert!(!runs.can_reserve(super::RootPriority::Low));
+        assert_eq!(
+            runs.reserve(1, super::RootPriority::Low, super::GcRoots::default()).err(),
+            Some(super::NoRootCapacity)
+        );
+        assert!(runs.can_reserve(super::RootPriority::Normal));
+        assert!(runs.can_reserve(super::RootPriority::High));
+        assert!(runs.has_capacity());
+
+        for id in (low_max + 1)..=normal_max {
+            let run =
+                runs.reserve(1, super::RootPriority::Normal, super::GcRoots::default()).unwrap();
+            runs.retain(id, run);
+        }
+        assert!(!runs.can_reserve(super::RootPriority::Low));
+        assert!(!runs.can_reserve(super::RootPriority::Normal));
+        assert_eq!(
+            runs.reserve(1, super::RootPriority::Normal, super::GcRoots::default()).err(),
+            Some(super::NoRootCapacity)
+        );
+        assert!(runs.can_reserve(super::RootPriority::High));
+        assert!(runs.has_capacity());
+
+        for id in (normal_max + 1)..=total_max {
+            let run =
+                runs.reserve(1, super::RootPriority::High, super::GcRoots::default()).unwrap();
+            runs.retain(id, run);
+        }
+        assert!(!runs.has_capacity());
+        assert!(!runs.can_reserve(super::RootPriority::High));
+        assert_eq!(runs.in_use(), super::ROOTED_RUNS_MAX);
+
+        let snapshot = runs.snapshot();
+        runs.release(&snapshot, &[total_max]);
+        assert!(runs.can_reserve(super::RootPriority::High));
+        assert!(!runs.can_reserve(super::RootPriority::Normal));
+
+        let release_high: Vec<i64> = ((normal_max + 1)..total_max).collect();
+        runs.release(&snapshot, &release_high);
+        assert!(runs.can_reserve(super::RootPriority::High));
+        assert!(!runs.can_reserve(super::RootPriority::Normal));
+
+        runs.release(&snapshot, &[normal_max]);
+        assert!(runs.can_reserve(super::RootPriority::Normal));
+        assert!(!runs.can_reserve(super::RootPriority::Low));
+
+        let release_normal: Vec<i64> = ((low_max + 1)..normal_max).collect();
+        runs.release(&snapshot, &release_normal);
+        assert!(runs.can_reserve(super::RootPriority::Normal));
+        assert!(!runs.can_reserve(super::RootPriority::Low));
+
+        runs.release(&snapshot, &[1]);
+        assert!(runs.can_reserve(super::RootPriority::Low));
     }
 }
