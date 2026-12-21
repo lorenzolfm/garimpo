@@ -4392,6 +4392,110 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_dedup.pr_sender_is_bot, Some(true));
     assert_eq!(bot_after_dedup.pr_prior_human_push, Some(true));
 
+    let replay_senders: features::github::TrustedSenders =
+        "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let shared_replay_sha = "c".repeat(40);
+    let bot_reopen_delivery = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("reopened", 14, bot, "Bot", &shared_replay_sha),
+    )
+    .await;
+    let bot_reopen_id = accepted_run_id(&bot_reopen_delivery);
+    let bot_reopen_delivery_id =
+        database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            bot_reopen_delivery["delivery_id"].as_str().unwrap(),
+        )
+        .unwrap();
+    let human_dedup = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("synchronize", 14, person, "User", &shared_replay_sha),
+    )
+    .await;
+    assert_deduplicated(&human_dedup, bot_reopen_id);
+    let human_dedup_delivery_id =
+        database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            human_dedup["delivery_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+    let replay_bot_reopen = Box::pin(database::within(
+        database::Budget::of(1),
+        features::github::replay_webhook_delivery(
+            &harness.public_db.pool(),
+            &replay_senders,
+            &bot_reopen_delivery_id,
+        ),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay_bot_reopen,
+        features::github::ReplayWebhookDeliveryOutcome::Replayed(_)
+    ));
+
+    let bot_after_replayed_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 14, bot, "Bot", &"d".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_replayed_reopen =
+        assert_run_queued(&mut control, bot_after_replayed_reopen_id).await;
+    assert_eq!(bot_after_replayed_reopen.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(bot_after_replayed_reopen.pr_prior_human_push, Some(true));
+
+    let closed_pr_14 = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("closed", 14, person, "User", &"d".repeat(40)),
+    )
+    .await;
+    assert_eq!(closed_pr_14["status"], "ignored");
+
+    let reopened_pr_14_bot_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("reopened", 14, bot, "Bot", &shared_replay_sha),
+        )
+        .await,
+    );
+    let reopened_pr_14_bot = assert_run_queued(&mut control, reopened_pr_14_bot_id).await;
+    assert_eq!(reopened_pr_14_bot.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(reopened_pr_14_bot.pr_prior_human_push, None);
+
+    let replay_human_dedup = Box::pin(database::within(
+        database::Budget::of(1),
+        features::github::replay_webhook_delivery(
+            &harness.public_db.pool(),
+            &replay_senders,
+            &human_dedup_delivery_id,
+        ),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay_human_dedup,
+        features::github::ReplayWebhookDeliveryOutcome::Replayed(_)
+    ));
+
+    let bot_after_replayed_human_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 14, bot, "Bot", &"e".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_replayed_human =
+        assert_run_queued(&mut control, bot_after_replayed_human_id).await;
+    assert_eq!(bot_after_replayed_human.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_replayed_human.pr_prior_human_push, None);
+
     mcp_closer.close();
 }
 

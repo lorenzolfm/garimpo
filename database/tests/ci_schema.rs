@@ -385,6 +385,17 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "bot pull request run forging pr_prior_human_push without a recorded human push",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, pr_sender_is_bot, pr_prior_human_push
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', repeat('b', 40),
+           head_sha, 1, actor, state, version, created_at, updated_at, TRUE, TRUE
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "pull request prior human push overwritten after assignment",
         "INSERT INTO runs (
            public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,

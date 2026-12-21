@@ -1113,6 +1113,7 @@ pub fn parse_pull_request_priority_reset(
     if event_name != "pull_request" || payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
         return None;
     }
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
     let raw: RawPullRequestPayload = serde_json::from_slice(payload).ok()?;
     let pull_request = raw.pull_request?;
     let resets = match raw.action.as_str() {
@@ -1134,6 +1135,18 @@ pub fn parse_pull_request_priority_reset(
         WebhookParseError::InvalidRepositoryId,
     )
     .ok()??;
+    if let Some(base) = pull_request.base.as_ref()
+        && let Some(base_repo_id) = extract_optional_repo_id(
+            base.repo.as_ref().and_then(|repo| repo.id),
+            WebhookParseError::InvalidRepositoryId,
+        )
+        .ok()?
+        && base_repo_id != repository_id
+    {
+        return None;
+    }
+    assert!(repo_url.starts_with(HTTPS_SCHEME));
+    assert!(repo_url.len() <= crate::validate::REPO_URL_MAX_LEN);
     Some(PullRequestPriorityReset { repository_id, repo_url, number })
 }
 

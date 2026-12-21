@@ -191,17 +191,120 @@ impl RunLifecycle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedPullRequestSender {
+    Human,
+    Bot { prior_human_push: bool },
+    Unknown { prior_human_push: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedRunTrigger {
+    Push {
+        base_sha: Option<crate::types::Commit>,
+    },
+    PullRequest {
+        sender: RecordedPullRequestSender,
+        pr_number: crate::types::PositiveInteger,
+        base_sha: crate::types::Commit,
+    },
+    Manual {
+        base_sha: Option<crate::types::Commit>,
+        inputs: crate::types::ci::RunInputs,
+    },
+    Schedule {
+        base_sha: Option<crate::types::Commit>,
+    },
+    Idle {
+        base_sha: Option<crate::types::Commit>,
+    },
+}
+
+impl RecordedRunTrigger {
+    #[must_use]
+    pub const fn event(&self) -> crate::types::RunTriggerEvent {
+        match self {
+            Self::Push { .. } => crate::types::RunTriggerEvent::Push,
+            Self::PullRequest { .. } => crate::types::RunTriggerEvent::PullRequest,
+            Self::Manual { .. } => crate::types::RunTriggerEvent::Manual,
+            Self::Schedule { .. } => crate::types::RunTriggerEvent::Schedule,
+            Self::Idle { .. } => crate::types::RunTriggerEvent::Idle,
+        }
+    }
+
+    #[must_use]
+    pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
+        match self {
+            Self::Push { base_sha }
+            | Self::Manual { base_sha, .. }
+            | Self::Schedule { base_sha }
+            | Self::Idle { base_sha } => base_sha.as_ref(),
+            Self::PullRequest { base_sha, .. } => Some(base_sha),
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_sender_is_bot(&self) -> Option<bool> {
+        match self {
+            Self::PullRequest { sender: RecordedPullRequestSender::Human, .. } => Some(false),
+            Self::PullRequest { sender: RecordedPullRequestSender::Bot { .. }, .. } => Some(true),
+            Self::PullRequest { sender: RecordedPullRequestSender::Unknown { .. }, .. }
+            | Self::Push { .. }
+            | Self::Manual { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_prior_human_push(&self) -> bool {
+        match self {
+            Self::PullRequest {
+                sender:
+                    RecordedPullRequestSender::Bot { prior_human_push }
+                    | RecordedPullRequestSender::Unknown { prior_human_push },
+                ..
+            } => *prior_human_push,
+            Self::PullRequest { sender: RecordedPullRequestSender::Human, .. }
+            | Self::Push { .. }
+            | Self::Manual { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_number(&self) -> Option<crate::types::PositiveInteger> {
+        match self {
+            Self::PullRequest { pr_number, .. } => Some(*pr_number),
+            Self::Push { .. } | Self::Manual { .. } | Self::Schedule { .. } | Self::Idle { .. } => {
+                None
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
+        match self {
+            Self::Manual { inputs, .. } => Some(inputs),
+            Self::Push { .. }
+            | Self::PullRequest { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
     pub project_id: crate::types::ProjectId,
-    pub trigger: RunTrigger,
+    pub trigger: RecordedRunTrigger,
     pub ref_name: crate::types::GitRefName,
     pub head_sha: crate::types::Commit,
     pub actor: crate::types::GithubActor,
     pub priority: crate::types::ci::RunPriority,
-    pub pr_prior_human_push: bool,
     pub lifecycle: RunLifecycle,
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
@@ -268,37 +371,85 @@ impl RunRecord {
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
-        let trigger = match (trigger_event, pr_number, base_sha, inputs_json) {
-            (crate::types::RunTriggerEvent::Push, None, base_sha, None) => {
-                RunTrigger::Push { base_sha }
+        let pr_prior_human_push = pr_prior_human_push.is_some();
+        let trigger = match (
+            trigger_event,
+            pr_number,
+            base_sha,
+            inputs_json,
+            pr_sender_is_bot,
+            pr_prior_human_push,
+        ) {
+            (crate::types::RunTriggerEvent::Push, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Push { base_sha }
             },
-            (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha), None)
-                if ref_name.as_str().starts_with("refs/pull/") =>
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                Some(false),
+                false,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && priority == crate::types::ci::RunPriority::Normal =>
             {
-                RunTrigger::PullRequest { pr_number, base_sha, sender_is_bot: pr_sender_is_bot }
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Human,
+                }
             },
-            (crate::types::RunTriggerEvent::Manual, None, base_sha, None) => {
-                RunTrigger::Manual { base_sha, inputs: crate::types::ci::RunInputs::empty() }
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                Some(true),
+                prior_human_push,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+            {
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Bot { prior_human_push },
+                }
             },
-            (crate::types::RunTriggerEvent::Manual, None, base_sha, Some(inputs))
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                None,
+                prior_human_push,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+            {
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Unknown { prior_human_push },
+                }
+            },
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Manual {
+                    base_sha,
+                    inputs: crate::types::ci::RunInputs::empty(),
+                }
+            },
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, Some(inputs), None, false)
                 if !inputs.is_empty() =>
             {
-                RunTrigger::Manual { base_sha, inputs }
+                RecordedRunTrigger::Manual { base_sha, inputs }
             },
-            (crate::types::RunTriggerEvent::Schedule, None, base_sha, None) => {
-                RunTrigger::Schedule { base_sha }
+            (crate::types::RunTriggerEvent::Schedule, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Schedule { base_sha }
             },
-            (crate::types::RunTriggerEvent::Idle, None, base_sha, None) => {
-                RunTrigger::Idle { base_sha }
+            (crate::types::RunTriggerEvent::Idle, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Idle { base_sha }
             },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
         };
-        let pr_prior_human_push = pr_prior_human_push.is_some();
-        if pr_prior_human_push
-            && !matches!(trigger, RunTrigger::PullRequest { sender_is_bot: None | Some(true), .. })
-        {
-            return Err(corrupt(format!("run {} has invalid pr_prior_human_push", *id)));
-        }
         let cancellation = match (cancel_reason, superseded_by_run_id) {
             (None, None) => None,
             (Some(crate::types::RunCancelReason::UserRequested), None) => {
@@ -338,7 +489,6 @@ impl RunRecord {
             head_sha,
             actor,
             priority,
-            pr_prior_human_push,
             lifecycle,
             version,
             root_flake_has_x86_64_linux_checks,
@@ -1588,8 +1738,15 @@ async fn insert_run(
     let run = RunRecord::from_row(run_row)?;
     assert_eq!(run.project_id, input.project_id);
     assert_eq!(run.head_sha, input.head_sha);
-    if let RunTrigger::PullRequest { sender_is_bot: Some(false), pr_number, .. } = run.trigger {
-        record_pr_human_push(connection, run.project_id, pr_number).await?;
+    if matches!(
+        run.trigger,
+        RecordedRunTrigger::PullRequest { sender: RecordedPullRequestSender::Human, .. }
+    ) {
+        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
+        assert!(!run.trigger.pr_prior_human_push());
+    }
+    if run.trigger.pr_prior_human_push() {
+        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
     }
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;

@@ -1843,4 +1843,20 @@ fn parses_pull_request_priority_reset_only_for_closed_and_draft_reopened() {
         ),
         None,
     );
+    let mismatched_base_repo = serde_json::json!({
+        "action": "closed",
+        "number": 37,
+        "pull_request": {
+            "number": 37,
+            "draft": false,
+            "base": { "ref": "main", "repo": { "id": 99 } },
+        },
+        "repository": { "id": 77, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset("pull_request", &mismatched_base_repo),
+        None,
+    );
 }

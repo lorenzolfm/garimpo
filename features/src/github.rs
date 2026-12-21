@@ -2796,8 +2796,14 @@ async fn evaluate_parsed_webhook_in_tx(
                     );
                     let repo_matches = u64::try_from(*repo_id) == Ok(reset.repository_id.get())
                         && reset.repo_url.eq_ignore_ascii_case(&expected_repo_url);
-                    if repo_matches
-                        && let Ok(raw_number) = i32::try_from(reset.number.get())
+                    if !repo_matches {
+                        tracing::warn!(
+                            delivery_id = delivery_id_ref.as_str(),
+                            project_id = *project.id,
+                            webhook_url = reset.repo_url.as_str(),
+                            "skipped pull request priority reset: repository mismatch"
+                        );
+                    } else if let Ok(raw_number) = i32::try_from(reset.number.get())
                         && let Ok(pr_number) =
                             database::types::PositiveInteger::try_from(raw_number)
                     {
@@ -2805,6 +2811,13 @@ async fn evaluate_parsed_webhook_in_tx(
                             connection, project.id, pr_number,
                         )
                         .await?;
+                    } else {
+                        tracing::warn!(
+                            delivery_id = delivery_id_ref.as_str(),
+                            project_id = *project.id,
+                            pr_number = reset.number.get(),
+                            "skipped pull request priority reset: invalid pull request number"
+                        );
                     }
                 }
             }
@@ -3164,7 +3177,8 @@ async fn evaluate_parsed_webhook_in_tx(
         });
     };
 
-    if let project_config::WebhookEvent::PullRequest(pull_request) = event
+    if original.is_none()
+        && let project_config::WebhookEvent::PullRequest(pull_request) = event
         && pull_request.action() == project_config::PullRequestAction::Reopened
         && pull_request.sender_is_bot() != Some(false)
     {
@@ -3178,7 +3192,8 @@ async fn evaluate_parsed_webhook_in_tx(
     if let Some(existing_run_id) =
         database::queries::ci_runs::find_matching_webhook_run(connection, &create_input).await?
     {
-        if let project_config::WebhookEvent::PullRequest(pull_request) = event
+        if original.is_none()
+            && let project_config::WebhookEvent::PullRequest(pull_request) = event
             && pull_request.sender_is_bot() == Some(false)
         {
             let pr_number = create_input
@@ -3873,12 +3888,13 @@ mod tests {
                     id: database::types::RunId::try_from(42).unwrap(),
                     public_id: "01950000-0000-7000-8000-000000000042".parse().unwrap(),
                     project_id: project.id,
-                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    trigger: database::queries::ci_runs::RecordedRunTrigger::Push {
+                        base_sha: None,
+                    },
                     ref_name: database::types::GitRefName::try_from("refs/heads/main".to_owned())
                         .unwrap(),
                     head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
                     priority: database::types::ci::RunPriority::High,
-                    pr_prior_human_push: false,
                     actor: database::types::GithubActor::try_from("lorenzolfm".to_owned()).unwrap(),
                     lifecycle: database::queries::ci_runs::RunLifecycle::Running {
                         started_at: now,
@@ -4234,11 +4250,10 @@ mod tests {
             id: database::types::RunId::try_from(7).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000007".parse().unwrap(),
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            trigger: database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             priority: database::types::ci::RunPriority::High,
-            pr_prior_human_push: false,
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
                 started_at: now,

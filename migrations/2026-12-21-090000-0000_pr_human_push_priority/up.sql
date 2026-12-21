@@ -13,7 +13,9 @@ ALTER TABLE runs
   ADD COLUMN pr_prior_human_push tautology,
   ADD CONSTRAINT runs_pr_prior_human_push_only_on_pull_request CHECK (
     pr_prior_human_push IS NULL OR (
-      trigger_event = 'pull_request' AND pr_sender_is_bot IS NOT FALSE
+      trigger_event = 'pull_request'
+      AND pr_sender_is_bot IS NOT FALSE
+      AND priority = 'normal'
     )
   );
 
@@ -43,14 +45,17 @@ BEGIN
     END IF;
     RETURN NEW;
   END IF;
-  IF NEW.trigger_event = 'pull_request'
-    AND NEW.pr_sender_is_bot IS NOT FALSE
-    AND NEW.pr_prior_human_push IS NULL
-    AND EXISTS (
+  IF NEW.trigger_event = 'pull_request' AND NEW.pr_sender_is_bot IS NOT FALSE THEN
+    IF NEW.pr_prior_human_push IS NOT NULL THEN
+      RAISE EXCEPTION 'pr_prior_human_push is assigned automatically'
+        USING ERRCODE = 'check_violation', CONSTRAINT = 'assign_run_priority';
+    END IF;
+    IF EXISTS (
       SELECT 1 FROM github_pr_human_pushes
       WHERE project_id = NEW.project_id AND pr_number = NEW.pr_number
     ) THEN
-    NEW.pr_prior_human_push := TRUE;
+      NEW.pr_prior_human_push := TRUE;
+    END IF;
   END IF;
   NEW.priority := classify_run_priority(
     NEW.trigger_event, NEW.actor, NEW.pr_sender_is_bot, NEW.pr_prior_human_push
@@ -62,5 +67,19 @@ $$;
 CREATE OR REPLACE TRIGGER assign_run_priority
   BEFORE INSERT OR UPDATE OF priority, pr_sender_is_bot, pr_prior_human_push ON runs
   FOR EACH ROW EXECUTE FUNCTION assign_run_priority();
+
+CREATE FUNCTION record_pr_human_push() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO github_pr_human_pushes (project_id, pr_number)
+  VALUES (NEW.project_id, NEW.pr_number)
+  ON CONFLICT DO NOTHING;
+  RETURN NEW;
+END
+$$;
+
+CREATE TRIGGER record_pr_human_push
+  AFTER INSERT ON runs
+  FOR EACH ROW WHEN (NEW.trigger_event = 'pull_request' AND NEW.pr_sender_is_bot IS FALSE)
+  EXECUTE FUNCTION record_pr_human_push();
 
 DROP FUNCTION classify_run_priority(run_trigger_event, github_actor, BOOLEAN);

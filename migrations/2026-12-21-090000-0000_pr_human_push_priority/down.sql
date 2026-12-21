@@ -30,6 +30,8 @@ CREATE OR REPLACE TRIGGER assign_run_priority
   BEFORE INSERT OR UPDATE OF priority, pr_sender_is_bot ON runs
   FOR EACH ROW EXECUTE FUNCTION assign_run_priority();
 
+DROP TRIGGER record_pr_human_push ON runs;
+DROP FUNCTION record_pr_human_push();
 DROP FUNCTION classify_run_priority(run_trigger_event, github_actor, BOOLEAN, tautology);
 ALTER TABLE runs DROP COLUMN pr_prior_human_push;
 DROP TABLE github_pr_human_pushes;
