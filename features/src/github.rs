@@ -3379,6 +3379,7 @@ pub(crate) fn ci_input(
             required_labels: project.default_labels.clone(),
             spec_json,
             max_attempts,
+            matrix: None,
         }],
     }
 }
@@ -4508,6 +4509,7 @@ memory_mib = 512
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+            matrix: None,
         }
     }
 

@@ -497,6 +497,10 @@ pub async fn run_pipeline(
 
     let mut ready_queue = std::collections::VecDeque::with_capacity(total_steps);
     let mut active = Vec::with_capacity(step_concurrency.min(total_steps));
+    let mut active_by_group: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut failed_fast_groups: std::collections::BTreeMap<&str, String> =
+        std::collections::BTreeMap::new();
     let mut completed_outcomes: Vec<(usize, crate::step::StepOutcome)> =
         Vec::with_capacity(total_steps);
     let mut unlocked_processed: usize = 0;
@@ -507,9 +511,17 @@ pub async fn run_pipeline(
             assert!(unlocked_processed <= total_steps, "each DAG step unlocks at most once");
             assert_eq!(remaining_step_deps[step_index], 0);
             let step = &config.steps[step_index];
-            if let Some((skip_reason, state)) =
-                check_dependencies(step, context, &completed_targets)
-            {
+            let skip = check_dependencies(step, context, &completed_targets).or_else(|| {
+                step.matrix.as_ref().and_then(|matrix| {
+                    failed_fast_groups.get(matrix.group.as_str()).map(|failing_sibling| {
+                        (
+                            crate::step::StepSkipReason::MatrixFailFast(failing_sibling.clone()),
+                            TargetState::Failed,
+                        )
+                    })
+                })
+            });
+            if let Some((skip_reason, state)) = skip {
                 let outcome = crate::step::skipped_step(step, skip_reason);
                 completed_targets.insert(step.name.as_str().to_owned(), state);
                 completed_outcomes.push((slot_of_step[step_index], outcome));
@@ -525,10 +537,22 @@ pub async fn run_pipeline(
             }
         }
 
-        while active.len() < step_concurrency
-            && let Some(step_index) = ready_queue.pop_front()
-        {
+        while active.len() < step_concurrency {
+            let Some(pos) = ready_queue.iter().position(|&step_index| {
+                config.steps[step_index].matrix.as_ref().is_none_or(|matrix| {
+                    matrix.max_parallel.is_none_or(|limit| {
+                        active_by_group.get(matrix.group.as_str()).copied().unwrap_or(0)
+                            < usize::from(limit.get())
+                    })
+                })
+            }) else {
+                break;
+            };
+            let step_index = ready_queue.remove(pos).unwrap_or_else(|| unreachable!());
             let step = &config.steps[step_index];
+            if let Some(matrix) = &step.matrix {
+                *active_by_group.entry(matrix.group.as_str()).or_insert(0) += 1;
+            }
             let future = crate::step::execute_step_with_masker(
                 repo_dir,
                 step,
@@ -570,6 +594,13 @@ pub async fn run_pipeline(
         for (step_index, output) in completed {
             let outcome = output.map_err(PipelineError::Step)?;
             let step = &config.steps[step_index];
+            if let Some(matrix) = &step.matrix {
+                let count = active_by_group
+                    .get_mut(matrix.group.as_str())
+                    .unwrap_or_else(|| unreachable!("active matrix step tracked in map"));
+                assert!(*count > 0);
+                *count -= 1;
+            }
             let state = match &outcome.status {
                 crate::step::StepStatus::Succeeded => TargetState::Succeeded,
                 crate::step::StepStatus::Skipped(_) => TargetState::Skipped,
@@ -589,6 +620,78 @@ pub async fn run_pipeline(
                 if remaining_step_deps[child] == 0 {
                     unlocked_queue.push_back(child);
                 }
+            }
+
+            if state == TargetState::Failed
+                && let Some(matrix) = &step.matrix
+                && matrix.fail_fast
+            {
+                let group_key = matrix.group.as_str();
+                let failing_name = failed_fast_groups
+                    .entry(group_key)
+                    .or_insert_with(|| step.name.as_str().to_owned())
+                    .clone();
+                let mut idx = 0;
+                while idx < active.len() {
+                    let sibling_idx = active[idx].0;
+                    let is_sibling = config.steps[sibling_idx]
+                        .matrix
+                        .as_ref()
+                        .is_some_and(|other| other.group.as_str() == group_key);
+                    if is_sibling {
+                        let (_, running_future) = active.swap_remove(idx);
+                        drop(running_future);
+                        let count = active_by_group
+                            .get_mut(group_key)
+                            .unwrap_or_else(|| unreachable!("active sibling tracked in map"));
+                        assert!(*count > 0);
+                        *count -= 1;
+                        let sibling = &config.steps[sibling_idx];
+                        let skip_outcome = crate::step::skipped_step(
+                            sibling,
+                            crate::step::StepSkipReason::MatrixFailFast(failing_name.clone()),
+                        );
+                        completed_targets
+                            .insert(sibling.name.as_str().to_owned(), TargetState::Failed);
+                        completed_outcomes.push((slot_of_step[sibling_idx], skip_outcome));
+                        for &child in &dependents[sibling_idx] {
+                            assert!(remaining_step_deps[child] > 0);
+                            remaining_step_deps[child] -= 1;
+                            if remaining_step_deps[child] == 0 {
+                                unlocked_queue.push_back(child);
+                            }
+                        }
+                    } else {
+                        idx += 1;
+                    }
+                }
+                let mut kept = std::collections::VecDeque::with_capacity(ready_queue.len());
+                while let Some(queued_idx) = ready_queue.pop_front() {
+                    let is_sibling = config.steps[queued_idx]
+                        .matrix
+                        .as_ref()
+                        .is_some_and(|other| other.group.as_str() == group_key);
+                    if is_sibling {
+                        let sibling = &config.steps[queued_idx];
+                        let skip_outcome = crate::step::skipped_step(
+                            sibling,
+                            crate::step::StepSkipReason::MatrixFailFast(failing_name.clone()),
+                        );
+                        completed_targets
+                            .insert(sibling.name.as_str().to_owned(), TargetState::Failed);
+                        completed_outcomes.push((slot_of_step[queued_idx], skip_outcome));
+                        for &child in &dependents[queued_idx] {
+                            assert!(remaining_step_deps[child] > 0);
+                            remaining_step_deps[child] -= 1;
+                            if remaining_step_deps[child] == 0 {
+                                unlocked_queue.push_back(child);
+                            }
+                        }
+                    } else {
+                        kept.push_back(queued_idx);
+                    }
+                }
+                ready_queue = kept;
             }
         }
     }
@@ -1524,5 +1627,189 @@ command = "echo unrelated"
                 "publish",
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matrix_max_parallel_caps_active_sibling_cells() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-max-parallel").unwrap();
+        let active_dir = temp.path().join("active");
+        std::fs::create_dir_all(&active_dir).unwrap();
+        let script = format!(
+            "set -eu; d={dir:?}; f=\"$d/{cell}\"; touch \"$f\"; \
+             n=$(ls -1 \"$d\" | wc -l); \
+             if [ \"$n\" -gt 1 ]; then echo \"overlap=$n\" >&2; rm -f \"$f\"; exit 1; fi; \
+             sleep 0.1; \
+             n=$(ls -1 \"$d\" | wc -l); \
+             rm -f \"$f\"; \
+             if [ \"$n\" -gt 1 ]; then echo \"overlap=$n\" >&2; exit 1; fi",
+            dir = active_dir.display(),
+            cell = "{matrix.cell}",
+        );
+        let toml = format!(
+            "[nix]\nenabled = false\n\n[[steps]]\nname = \"work\"\ncommand = {script:?}\n\
+             [steps.matrix]\ncell = [\"a\", \"b\", \"c\"]\nmax_parallel = 1\n"
+        );
+        let config = crate::config::CiConfig::parse_toml(&toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::pull_request("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(outcome.succeeded());
+        assert_eq!(outcome.steps.len(), 3);
+        assert!(outcome.steps.iter().all(|s| s.status == crate::step::StepStatus::Succeeded));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matrix_fail_fast_aborts_active_and_queued_siblings_without_affecting_unrelated() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-fail-fast").unwrap();
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "cell-{matrix.id}"
+command = "{matrix.cmd}"
+[steps.matrix]
+fail_fast = true
+max_parallel = 2
+include = [
+  { id = "fail", cmd = "sleep 0.05; exit 1" },
+  { id = "active", cmd = "sleep 30" },
+  { id = "queued", cmd = "echo queued-should-not-run" },
+]
+
+[[steps]]
+name = "unrelated"
+command = "sleep 0.15; echo unrelated-ok"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let started = std::time::Instant::now();
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::pull_request("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!outcome.succeeded());
+        let by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            outcome.steps.iter().map(|s| (s.name.as_str(), &s.status)).collect();
+        assert_eq!(by_name["cell-fail"], &crate::step::StepStatus::Failed { exit_code: Some(1) });
+        assert_eq!(
+            by_name["cell-active"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::MatrixFailFast(
+                "cell-fail".to_owned()
+            ))
+        );
+        assert_eq!(
+            by_name["cell-queued"],
+            &crate::step::StepStatus::Skipped(crate::step::StepSkipReason::MatrixFailFast(
+                "cell-fail".to_owned()
+            ))
+        );
+        assert_eq!(by_name["unrelated"], &crate::step::StepStatus::Succeeded);
+        assert!(!sink.combined_text().contains("queued-should-not-run"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn matrix_fail_fast_false_and_allow_failure_let_siblings_finish() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-pipeline-no-fail-fast").unwrap();
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "diag-{matrix.id}"
+command = "{matrix.cmd}"
+[steps.matrix]
+fail_fast = false
+max_parallel = 1
+include = [
+  { id = "bad", cmd = "exit 1" },
+  { id = "good", cmd = "echo diag-good" },
+]
+
+[[steps]]
+name = "soft-{matrix.id}"
+allow_failure = true
+command = "{matrix.cmd}"
+[steps.matrix]
+fail_fast = true
+max_parallel = 1
+include = [
+  { id = "bad", cmd = "exit 1" },
+  { id = "good", cmd = "echo soft-good" },
+]
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let limits =
+            crate::nix::EvalLimits::for_homelab_2(std::num::NonZeroU32::new(4).unwrap()).unwrap();
+        let pipeline_cfg = crate::pipeline::PipelineConfig {
+            nix: crate::nix::NixExecutorConfig::new(limits, runtime_env.clone()),
+            step: crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env),
+            flake_ref_override: None,
+        };
+        let reporter = crate::nix::MemoryEvalReporter::new();
+        let sink = crate::logs::MemoryLogSink::new();
+
+        let outcome = crate::pipeline::run_pipeline(
+            temp.path(),
+            &config,
+            &crate::config::RunContext::pull_request("refs/heads/main"),
+            &pipeline_cfg,
+            &crate::secrets::SecretStore::new(),
+            &reporter,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        assert!(!outcome.succeeded());
+        let by_name: std::collections::BTreeMap<&str, &crate::step::StepStatus> =
+            outcome.steps.iter().map(|s| (s.name.as_str(), &s.status)).collect();
+        assert_eq!(by_name["diag-bad"], &crate::step::StepStatus::Failed { exit_code: Some(1) });
+        assert_eq!(by_name["diag-good"], &crate::step::StepStatus::Succeeded);
+        assert_eq!(by_name["soft-bad"], &crate::step::StepStatus::Failed { exit_code: Some(1) });
+        assert_eq!(by_name["soft-good"], &crate::step::StepStatus::Succeeded);
     }
 }

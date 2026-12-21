@@ -3037,6 +3037,9 @@ fn plan_eval_jobs(
             required_labels: report.required_labels,
             spec_json: report.spec_json,
             max_attempts: Some(1),
+            matrix_group: None,
+            matrix_fail_fast: None,
+            matrix_max_parallel: None,
         });
     }
 
@@ -3086,6 +3089,14 @@ fn plan_eval_jobs(
         let required_labels = merge_labels(&eval_job.required_labels, &step.labels)?;
         let mut spec = serde_json::Map::new();
         spec.insert("ci_toml_step".to_owned(), serde_json::Value::String(step_name.to_owned()));
+        let (matrix_group, matrix_fail_fast, matrix_max_parallel) = match &step.matrix {
+            Some(matrix) => (
+                Some(matrix.group.as_str().to_owned()),
+                Some(matrix.fail_fast),
+                matrix.max_parallel.map(|limit| u32::from(limit.get())),
+            ),
+            None => (None, None, None),
+        };
         if path_skipped {
             spec.insert("skip_reason".to_owned(), serde_json::Value::String("paths".to_owned()));
             planned.push(crate::proto::NewJobInput {
@@ -3098,6 +3109,9 @@ fn plan_eval_jobs(
                 required_labels,
                 spec_json: serde_json::Value::Object(spec).to_string(),
                 max_attempts: Some(step.max_attempts.get()),
+                matrix_group,
+                matrix_fail_fast,
+                matrix_max_parallel,
             });
             skipped_steps.insert(step_name.to_owned());
             path_skipped_steps.push(step_name.to_owned());
@@ -3160,6 +3174,9 @@ fn plan_eval_jobs(
             required_labels,
             spec_json,
             max_attempts: Some(step.max_attempts.get()),
+            matrix_group,
+            matrix_fail_fast,
+            matrix_max_parallel,
         });
         included_steps.insert(step_name.to_owned());
         step_count += 1;
@@ -10854,6 +10871,9 @@ command = "echo publish"
             })
         );
         assert_eq!(x86_debug.required_labels, vec!["homelab-2", "tier-debug"]);
+        assert_eq!(x86_debug.matrix_group.as_deref(), Some("test"));
+        assert_eq!(x86_debug.matrix_fail_fast, Some(true));
+        assert_eq!(x86_debug.matrix_max_parallel, None);
 
         let darwin_debug =
             planned.jobs.iter().find(|j| j.name == "test/aarch64-darwin/debug").unwrap();
@@ -10863,8 +10883,14 @@ command = "echo publish"
                 arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
             })
         );
+        assert_eq!(darwin_debug.matrix_group.as_deref(), Some("test"));
+        assert_eq!(darwin_debug.matrix_fail_fast, Some(true));
+        assert_eq!(darwin_debug.matrix_max_parallel, None);
 
         let publish = planned.jobs.iter().find(|j| j.name == "publish").unwrap();
+        assert_eq!(publish.matrix_group, None);
+        assert_eq!(publish.matrix_fail_fast, None);
+        assert_eq!(publish.matrix_max_parallel, None);
         assert_eq!(
             publish.depends_on,
             vec![
@@ -10897,6 +10923,50 @@ command = "echo publish"
             panic!("expected fan-in limit error");
         };
         assert!(err.contains("exceeding maximum"), "{err}");
+
+        let controls_toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "named"
+command = "echo {matrix.v}"
+[steps.matrix]
+v = ["a", "b"]
+fail_fast = true
+max_parallel = 2
+
+[[steps]]
+name = "interp-{matrix.v}"
+command = "echo {matrix.v}"
+[steps.matrix]
+v = ["x", "y"]
+fail_fast = false
+max_parallel = 1
+"#;
+        let controls_cfg = crate::config::CiConfig::parse_toml(controls_toml).unwrap();
+        let controls_planned = crate::job::plan_eval_jobs(
+            &eval_job,
+            &[],
+            &controls_cfg,
+            &crate::config::RunContext::push("refs/heads/main"),
+            &crate::changed_files::ChangedFiles::Unknown,
+        )
+        .unwrap();
+        for name in ["named/a", "named/b"] {
+            let job = controls_planned.jobs.iter().find(|j| j.name == name).unwrap();
+            assert_eq!(job.matrix_group.as_deref(), Some("named"));
+            assert_eq!(job.matrix_fail_fast, Some(true));
+            assert_eq!(job.matrix_max_parallel, Some(2));
+        }
+        let interp_x = controls_planned.jobs.iter().find(|j| j.name == "interp-x").unwrap();
+        let interp_y = controls_planned.jobs.iter().find(|j| j.name == "interp-y").unwrap();
+        assert_eq!(interp_x.matrix_group.as_deref(), Some("interp-x"));
+        assert_eq!(interp_y.matrix_group, interp_x.matrix_group);
+        assert_eq!(interp_x.matrix_fail_fast, Some(false));
+        assert_eq!(interp_y.matrix_fail_fast, Some(false));
+        assert_eq!(interp_x.matrix_max_parallel, Some(1));
+        assert_eq!(interp_y.matrix_max_parallel, Some(1));
     }
 
     #[tokio::test(flavor = "multi_thread")]

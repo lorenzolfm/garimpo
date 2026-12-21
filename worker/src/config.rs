@@ -1055,9 +1055,17 @@ pub struct ArtifactDownloadSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepMatrixConfig {
+    pub group: StepName,
+    pub fail_fast: bool,
+    pub max_parallel: Option<std::num::NonZeroU16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
     pub group: Option<StepName>,
+    pub matrix: Option<StepMatrixConfig>,
     pub needs: Vec<StepName>,
     pub when: StepCondition,
     pub arch: Option<StepArch>,
@@ -1464,10 +1472,11 @@ fn validate_matrix_key(step: &str, key: &str) -> Result<(), ConfigError> {
     if key.is_empty() || key.len() > MAX_IDENTIFIER_LEN {
         return Err(invalid_matrix(step, "matrix key must be 1..=128 characters"));
     }
-    if matches!(key, "include" | "exclude") {
+    if matches!(key, "include" | "exclude" | "fail_fast" | "max_parallel") {
         return Err(invalid_matrix(
             step,
-            "matrix key must not be reserved name 'include' or 'exclude'",
+            "matrix key must not be reserved name 'include', 'exclude', 'fail_fast', or \
+             'max_parallel'",
         ));
     }
     if !key.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') {
@@ -1483,6 +1492,14 @@ fn validate_matrix_key(step: &str, key: &str) -> Result<(), ConfigError> {
 }
 
 fn validate_matrix(step: &str, matrix: &RawStepMatrix) -> Result<(), ConfigError> {
+    if let Some(max_parallel) = matrix.max_parallel
+        && (max_parallel == 0 || max_parallel > u32::try_from(i16::MAX).unwrap_or(0))
+    {
+        return Err(invalid_matrix(
+            step,
+            "matrix max_parallel must be a positive integer at most 32767",
+        ));
+    }
     if matrix.dimensions.is_empty() && matrix.include.is_empty() {
         return Err(invalid_matrix(
             step,
@@ -1662,7 +1679,7 @@ fn expand_raw_step(
     existing_steps: usize,
 ) -> Result<ExpandedRawStep, ConfigError> {
     let Some(matrix) = raw.matrix.take() else {
-        let step = parse_step_config(raw, None)?;
+        let step = parse_step_config(raw, None, None)?;
         return Ok(ExpandedRawStep { group: None, steps: vec![step] });
     };
 
@@ -1672,6 +1689,13 @@ fn expand_raw_step(
         Some(StepName::parse(&raw.name)?)
     };
     let combinations = expand_matrix_combinations(&raw.name, &matrix, existing_steps)?;
+    let max_parallel = matrix.max_parallel.map(|value| {
+        let narrow = u16::try_from(value)
+            .unwrap_or_else(|_| unreachable!("validate_matrix checks max_parallel <= i16::MAX"));
+        std::num::NonZeroU16::new(narrow)
+            .unwrap_or_else(|| unreachable!("validate_matrix checks max_parallel > 0"))
+    });
+    let mut matrix_group = group.clone();
     let mut steps = Vec::with_capacity(combinations.len());
     for combination in &combinations {
         let mut bytes_remaining = MAX_CONFIG_BYTES;
@@ -1681,12 +1705,16 @@ fn expand_raw_step(
                 interpolate_matrix_str(&raw.name, &raw.name, combination, &mut bytes_remaining)?
             },
         };
+        let cell_name = StepName::parse(&name)?;
+        let stable_group = matrix_group.get_or_insert_with(|| cell_name.clone()).clone();
+        let matrix_config =
+            StepMatrixConfig { group: stable_group, fail_fast: matrix.fail_fast, max_parallel };
         let mut step = raw.clone();
         for template in step.templates_mut() {
             *template = interpolate_matrix_str(&name, template, combination, &mut bytes_remaining)?;
         }
         step.name = name;
-        steps.push(parse_step_config(step, group.clone())?);
+        steps.push(parse_step_config(step, group.clone(), Some(matrix_config))?);
     }
     assert_eq!(steps.len(), combinations.len());
 
@@ -1696,6 +1724,7 @@ fn expand_raw_step(
 fn parse_step_config(
     raw: RawStepConfig,
     group: Option<StepName>,
+    matrix: Option<StepMatrixConfig>,
 ) -> Result<StepConfig, ConfigError> {
     let name = StepName::parse(&raw.name)?;
 
@@ -1822,6 +1851,7 @@ fn parse_step_config(
     Ok(StepConfig {
         name,
         group,
+        matrix,
         needs,
         when,
         arch,
@@ -2286,6 +2316,8 @@ struct RawStepMatrix {
     dimensions: std::collections::BTreeMap<String, Vec<String>>,
     include: Vec<std::collections::BTreeMap<String, String>>,
     exclude: Vec<std::collections::BTreeMap<String, String>>,
+    fail_fast: bool,
+    max_parallel: Option<u32>,
 }
 
 impl<'de> serde::Deserialize<'de> for RawStepMatrix {
@@ -2299,7 +2331,10 @@ impl<'de> serde::Deserialize<'de> for RawStepMatrix {
             type Value = RawStepMatrix;
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a matrix table of dimension arrays, include, and exclude")
+                formatter.write_str(
+                    "a matrix table of dimension arrays, include, exclude, fail_fast, and \
+                     max_parallel",
+                )
             }
 
             fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
@@ -2309,6 +2344,8 @@ impl<'de> serde::Deserialize<'de> for RawStepMatrix {
                 let mut dimensions = std::collections::BTreeMap::new();
                 let mut include: Option<Vec<std::collections::BTreeMap<String, String>>> = None;
                 let mut exclude: Option<Vec<std::collections::BTreeMap<String, String>>> = None;
+                let mut fail_fast: Option<bool> = None;
+                let mut max_parallel: Option<u32> = None;
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
@@ -2323,6 +2360,18 @@ impl<'de> serde::Deserialize<'de> for RawStepMatrix {
                                 return Err(serde::de::Error::duplicate_field("exclude"));
                             }
                             exclude = Some(map.next_value()?);
+                        },
+                        "fail_fast" => {
+                            if fail_fast.is_some() {
+                                return Err(serde::de::Error::duplicate_field("fail_fast"));
+                            }
+                            fail_fast = Some(map.next_value()?);
+                        },
+                        "max_parallel" => {
+                            if max_parallel.is_some() {
+                                return Err(serde::de::Error::duplicate_field("max_parallel"));
+                            }
+                            max_parallel = Some(map.next_value()?);
                         },
                         _ => {
                             if dimensions.contains_key(&key) {
@@ -2340,6 +2389,8 @@ impl<'de> serde::Deserialize<'de> for RawStepMatrix {
                     dimensions,
                     include: include.unwrap_or_default(),
                     exclude: exclude.unwrap_or_default(),
+                    fail_fast: fail_fast.unwrap_or(true),
+                    max_parallel,
                 })
             }
         }
@@ -3374,13 +3425,76 @@ include = [
             Err(crate::config::ConfigError::InvalidMatrix { .. })
         ));
 
-        let unknown_matrix_field = concat!(
+        let zero_max_parallel = concat!(
             "[[steps]]\nname = 'a'\ncommand = 'true'\n",
-            "[steps.matrix]\narch = ['x86_64-linux']\nfail_fast = true\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nmax_parallel = 0\n",
         );
         assert!(matches!(
-            crate::config::CiConfig::parse_toml(unknown_matrix_field),
+            crate::config::CiConfig::parse_toml(zero_max_parallel),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let negative_max_parallel = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nmax_parallel = -1\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(negative_max_parallel),
             Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let string_max_parallel = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nmax_parallel = '2'\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(string_max_parallel),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let float_max_parallel = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nmax_parallel = 1.5\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(float_max_parallel),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let oversized_max_parallel = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nmax_parallel = 40000\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(oversized_max_parallel),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
+        ));
+
+        let non_bool_fail_fast = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\nfail_fast = 'yes'\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(non_bool_fail_fast),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let step_level_fail_fast = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\nfail_fast = true\n",
+            "[steps.matrix]\narch = ['x86_64-linux']\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(step_level_fail_fast),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let include_reserved_key = concat!(
+            "[[steps]]\nname = 'a'\ncommand = 'true'\n",
+            "[steps.matrix]\ninclude = [{ fail_fast = 'true' }]\n",
+        );
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(include_reserved_key),
+            Err(crate::config::ConfigError::InvalidMatrix { .. })
         ));
 
         let bad_exclude_key = r#"
@@ -3660,5 +3774,72 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn parses_matrix_fail_fast_max_parallel_and_group_keys() {
+        let toml = r#"
+[[steps]]
+name = "plain"
+command = "true"
+
+[[steps]]
+name = "defaulted"
+command = "echo {matrix.v}"
+[steps.matrix]
+v = ["a", "b"]
+
+[[steps]]
+name = "explicit"
+command = "echo {matrix.v}"
+[steps.matrix]
+v = ["x", "y"]
+fail_fast = true
+max_parallel = 2
+
+[[steps]]
+name = "diag-{matrix.v}"
+command = "echo {matrix.v}"
+[steps.matrix]
+v = ["one", "two"]
+fail_fast = false
+max_parallel = 1
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+
+        let plain = config.steps.iter().find(|s| s.name.as_str() == "plain").unwrap();
+        assert_eq!(plain.group, None);
+        assert_eq!(plain.matrix, None);
+
+        for name in ["defaulted/a", "defaulted/b"] {
+            let step = config.steps.iter().find(|s| s.name.as_str() == name).unwrap();
+            assert_eq!(step.group.as_ref().map(crate::config::StepName::as_str), Some("defaulted"));
+            let matrix = step.matrix.as_ref().unwrap();
+            assert_eq!(matrix.group.as_str(), "defaulted");
+            assert!(matrix.fail_fast);
+            assert_eq!(matrix.max_parallel, None);
+        }
+
+        for name in ["explicit/x", "explicit/y"] {
+            let step = config.steps.iter().find(|s| s.name.as_str() == name).unwrap();
+            assert_eq!(step.group.as_ref().map(crate::config::StepName::as_str), Some("explicit"));
+            let matrix = step.matrix.as_ref().unwrap();
+            assert_eq!(matrix.group.as_str(), "explicit");
+            assert!(matrix.fail_fast);
+            assert_eq!(matrix.max_parallel, std::num::NonZeroU16::new(2));
+        }
+
+        let diag_one = config.steps.iter().find(|s| s.name.as_str() == "diag-one").unwrap();
+        let diag_two = config.steps.iter().find(|s| s.name.as_str() == "diag-two").unwrap();
+        assert_eq!(diag_one.group, None);
+        assert_eq!(diag_two.group, None);
+        let one_matrix = diag_one.matrix.as_ref().unwrap();
+        let two_matrix = diag_two.matrix.as_ref().unwrap();
+        assert_eq!(one_matrix.group, two_matrix.group);
+        assert_eq!(one_matrix.group.as_str(), "diag-one");
+        assert!(!one_matrix.fail_fast);
+        assert!(!two_matrix.fail_fast);
+        assert_eq!(one_matrix.max_parallel, std::num::NonZeroU16::new(1));
+        assert_eq!(two_matrix.max_parallel, std::num::NonZeroU16::new(1));
     }
 }

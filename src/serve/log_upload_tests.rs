@@ -142,6 +142,9 @@ impl Server {
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                 }],
             })
             .await?;

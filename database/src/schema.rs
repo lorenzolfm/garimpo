@@ -1255,6 +1255,9 @@ diesel::table! {
         aged_lease_priority -> Nullable<RunPriority>,
         replaced_by_run_id -> Nullable<Int8>,
         retry_at -> Nullable<Timestamptz>,
+        matrix_group -> Nullable<JobName>,
+        matrix_fail_fast -> Nullable<Bool>,
+        matrix_max_parallel -> Nullable<PositiveSmallint>,
     }
 }
 

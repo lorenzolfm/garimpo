@@ -163,6 +163,7 @@ fn job_spec(
         required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::try_new(max_attempts)?,
+        matrix: None,
     })
 }
 
@@ -1853,6 +1854,7 @@ async fn update_project_installation_id_uses_cas_and_create_run_rejects_uninstal
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            matrix: None,
         }],
     };
     let rejected = setup
@@ -2352,6 +2354,7 @@ fn custom_job_spec(
         required_labels: database::types::ci::Labels::parse(required_labels)?,
         spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({ "attr": name }))?,
         max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+        matrix: None,
     })
 }
 
@@ -3004,6 +3007,7 @@ async fn reconcile_nullable_github_repo_id_and_list_projects_reports_last_run_fl
             required_labels: database::types::ci::Labels::empty(),
             spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            matrix: None,
         }],
     };
     let rejected = setup
@@ -9086,5 +9090,472 @@ async fn ready_deploys_exclude_independent_pushes_from_history()
         assert_eq!(lease.run.id, expected.run.id);
         assert_eq!(lease.job.id, expected.jobs[0].id);
     }
+    Ok(())
+}
+
+fn matrix_step(
+    name: &str,
+    group: &str,
+    fail_fast: bool,
+    max_parallel: Option<i16>,
+    max_attempts: i16,
+    allow_failure: bool,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let mut spec =
+        ci_step(name, vec![], max_attempts, serde_json::json!({ "allow_failure": allow_failure }))?;
+    spec.matrix = Some(database::queries::ci_runs::JobMatrixSpec {
+        group: database::types::JobName::try_from(group)?,
+        fail_fast,
+        max_parallel: max_parallel.map(database::types::PositiveSmallint::try_from).transpose()?,
+    });
+    Ok(spec)
+}
+
+#[tokio::test]
+async fn matrix_max_parallel_limits_concurrent_leases_and_releases_on_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (w1, _) = pair_named_worker(pool, "m-w1", vec!["nix".into()], 2).await?;
+    let (w2, _) = pair_named_worker(pool, "m-w2", vec!["nix".into()], 2).await?;
+    let (w3, _) = pair_named_worker(pool, "m-w3", vec!["nix".into()], 2).await?;
+    let (w4, _) = pair_named_worker(pool, "m-w4", vec!["nix".into()], 2).await?;
+
+    let created = create_run_with_jobs(
+        pool,
+        project.id,
+        101,
+        vec![
+            matrix_step("test-a", "test", true, Some(2), 1, false)?,
+            matrix_step("test-b", "test", true, Some(2), 1, false)?,
+            matrix_step("test-c", "test", true, Some(2), 1, false)?,
+            matrix_step("test-d", "test", true, Some(2), 1, false)?,
+        ],
+    )
+    .await?;
+
+    let (l1, l2, l3, l4) = tokio::join!(
+        next_lease(pool, w1.id),
+        next_lease(pool, w2.id),
+        next_lease(pool, w3.id),
+        next_lease(pool, w4.id),
+    );
+    let mut leased = Vec::new();
+    for (worker_id, outcome) in [(w1.id, l1?), (w2.id, l2?), (w3.id, l3?), (w4.id, l4?)] {
+        if let Some(job) = outcome {
+            leased.push((worker_id, job));
+        }
+    }
+    assert_eq!(leased.len(), 2);
+
+    let (first_worker, first_lease) = leased.remove(0);
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let started = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                first_worker,
+                first_lease.job.id,
+                first_lease.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let completed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                first_worker,
+                first_lease.job.id,
+                first_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let third = next_lease(pool, w3.id).await?;
+    assert!(third.is_some());
+    assert!(next_lease(pool, w4.id).await?.is_none());
+
+    let run = read_run(pool, created.run.id).await?;
+    let active = run
+        .jobs
+        .iter()
+        .filter(|job| {
+            matches!(
+                job.lifecycle.state(),
+                database::types::JobState::Leased
+                    | database::types::JobState::Running
+                    | database::types::JobState::Stopping
+            )
+        })
+        .count();
+    assert_eq!(active, 2);
+
+    let other_run = create_run_with_jobs(
+        pool,
+        project.id,
+        102,
+        vec![
+            matrix_step("test-x", "test", true, Some(1), 1, false)?,
+            matrix_step("test-y", "test", true, Some(1), 1, false)?,
+            job_spec("lint", database::types::JobKind::Step, vec![], 1)?,
+        ],
+    )
+    .await?;
+    let (w5, _) = pair_named_worker(pool, "m-w5", vec!["nix".into()], 3).await?;
+    let mut other_leased = Vec::new();
+    while let Some(job) = next_lease(pool, w5.id).await? {
+        if job.run.id == other_run.run.id {
+            other_leased.push(job.job.name.as_str().to_owned());
+        }
+    }
+    assert_eq!(other_leased.len(), 2);
+    assert!(other_leased.contains(&"lint".to_owned()));
+    Ok(())
+}
+
+#[tokio::test]
+async fn matrix_fail_fast_cancels_queued_and_active_siblings_and_signals_renew_lease()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (w1, _) = pair_named_worker(pool, "ff-w1", vec!["nix".into()], 3).await?;
+    let (w2, _) = pair_named_worker(pool, "ff-w2", vec!["nix".into()], 3).await?;
+    let (w3, _) = pair_named_worker(pool, "ff-w3", vec!["nix".into()], 3).await?;
+
+    let created = create_run_with_jobs(
+        pool,
+        project.id,
+        201,
+        vec![
+            matrix_step("test-a", "test", true, Some(2), 1, false)?,
+            matrix_step("test-b", "test", true, Some(2), 1, false)?,
+            matrix_step("test-c", "test", true, Some(2), 1, false)?,
+            job_spec("after-test", database::types::JobKind::Step, vec!["test-a"], 1)?,
+            job_spec("unrelated", database::types::JobKind::Step, vec![], 1)?,
+        ],
+    )
+    .await?;
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let l1 = next_lease(pool, w1.id).await?.unwrap();
+    let l2 = next_lease(pool, w2.id).await?.unwrap();
+    let l3 = next_lease(pool, w3.id).await?.unwrap();
+    let leases = [(w1.id, l1), (w2.id, l2), (w3.id, l3)];
+
+    for (worker_id, lease) in &leases {
+        let started = pool
+            .write(async |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection,
+                    *worker_id,
+                    lease.job.id,
+                    lease.lease_id,
+                    lease_ttl,
+                    true,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    }
+
+    let (fail_worker, fail_lease) = leases
+        .iter()
+        .find(|(_, l)| l.job.name.as_str() == "test-a")
+        .ok_or("missing test-a lease")?;
+    let (sibling_worker, sibling_lease) = leases
+        .iter()
+        .find(|(_, l)| l.job.name.as_str() == "test-b")
+        .ok_or("missing test-b lease")?;
+    let (unrelated_worker, unrelated_lease) = leases
+        .iter()
+        .find(|(_, l)| l.job.name.as_str() == "unrelated")
+        .ok_or("missing unrelated lease")?;
+
+    let failed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                *fail_worker,
+                fail_lease.job.id,
+                fail_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(failed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let run = read_run(pool, created.run.id).await?;
+    let state_of = |name: &str| {
+        run.jobs.iter().find(|job| job.name.as_str() == name).unwrap().lifecycle.state()
+    };
+    assert_eq!(state_of("test-a"), database::types::JobState::Failed);
+    assert_eq!(state_of("test-b"), database::types::JobState::Cancelled);
+    assert_eq!(state_of("test-c"), database::types::JobState::Cancelled);
+    assert_eq!(state_of("after-test"), database::types::JobState::Cancelled);
+    assert_eq!(state_of("unrelated"), database::types::JobState::Running);
+
+    let sibling_renew = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                *sibling_worker,
+                sibling_lease.job.id,
+                sibling_lease.lease_id,
+                lease_ttl,
+                false,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(sibling_renew, database::queries::ci_runs::RenewLeaseOutcome::Cancelled);
+
+    let unrelated_renew = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                *unrelated_worker,
+                unrelated_lease.job.id,
+                unrelated_lease.lease_id,
+                lease_ttl,
+                false,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(
+        unrelated_renew,
+        database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn matrix_fail_fast_respects_false_allow_failure_and_retries()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "ff-opt-w1", vec!["nix".into()], 8).await?;
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let run_disabled = create_run_with_jobs(
+        pool,
+        project.id,
+        301,
+        vec![
+            matrix_step("no-ff-a", "no-ff", false, None, 1, false)?,
+            matrix_step("no-ff-b", "no-ff", false, None, 1, false)?,
+        ],
+    )
+    .await?;
+    let l1 = next_lease(pool, worker.id).await?.unwrap();
+    let _l2 = next_lease(pool, worker.id).await?.unwrap();
+    let s1 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                l1.job.id,
+                l1.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(s1, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let c1 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                l1.job.id,
+                l1.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(c1, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    let after_disabled = read_run(pool, run_disabled.run.id).await?;
+    let other_disabled = after_disabled.jobs.iter().find(|j| j.id != l1.job.id).unwrap();
+    assert_eq!(other_disabled.lifecycle.state(), database::types::JobState::Leased);
+
+    let run_allowed = create_run_with_jobs(
+        pool,
+        project.id,
+        302,
+        vec![
+            matrix_step("allow-a", "allow", true, Some(1), 1, true)?,
+            matrix_step("allow-b", "allow", true, Some(1), 1, false)?,
+        ],
+    )
+    .await?;
+    let la = next_lease(pool, worker.id).await?.unwrap();
+    let sa = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                la.job.id,
+                la.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(sa, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let ca = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                la.job.id,
+                la.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(ca, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    let after_allowed = read_run(pool, run_allowed.run.id).await?;
+    let sibling_allowed = after_allowed.jobs.iter().find(|j| j.id != la.job.id).unwrap();
+    assert_eq!(sibling_allowed.lifecycle.state(), database::types::JobState::Queued);
+    let lb = next_lease(pool, worker.id).await?.unwrap();
+    assert_eq!(lb.job.id, sibling_allowed.id);
+
+    let run_retry = create_run_with_jobs(
+        pool,
+        project.id,
+        303,
+        vec![
+            matrix_step("retry-a", "retry", true, Some(2), 2, false)?,
+            matrix_step("retry-b", "retry", true, Some(2), 1, false)?,
+        ],
+    )
+    .await?;
+    let r_lease_1 = next_lease(pool, worker.id).await?.unwrap();
+    let r_lease_2 = next_lease(pool, worker.id).await?.unwrap();
+    let (lr1, lr_sib) = if r_lease_1.job.name.as_str() == "retry-a" {
+        (r_lease_1, r_lease_2)
+    } else {
+        (r_lease_2, r_lease_1)
+    };
+    let sr1 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lr1.job.id,
+                lr1.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(sr1, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let sr_sib = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lr_sib.job.id,
+                lr_sib.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(sr_sib, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let cr1 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                lr1.job.id,
+                lr1.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(cr1, database::queries::ci_runs::CompleteJobOutcome::Requeued { .. }));
+    let after_first_fail = read_run(pool, run_retry.run.id).await?;
+    let sibling_retry = after_first_fail.jobs.iter().find(|j| j.id == lr_sib.job.id).unwrap();
+    assert_eq!(sibling_retry.lifecycle.state(), database::types::JobState::Running);
+
+    setup.advance(std::time::Duration::from_secs(60));
+    let lr2 = next_lease(pool, worker.id).await?.ok_or("expected retry lease for retry (a)")?;
+    assert_eq!(lr2.job.id, lr1.job.id);
+    let sr2 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                lr2.job.id,
+                lr2.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(sr2, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let cr2 = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                lr2.job.id,
+                lr2.lease_id,
+                &database::queries::ci_runs::JobCompletion::Failed {
+                    exit_code: std::num::NonZeroI32::new(1),
+                    summary_markdown: None,
+                },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(cr2, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+    let after_terminal_fail = read_run(pool, run_retry.run.id).await?;
+    let sibling_after_terminal =
+        after_terminal_fail.jobs.iter().find(|j| j.id == lr_sib.job.id).unwrap();
+    assert_eq!(sibling_after_terminal.lifecycle.state(), database::types::JobState::Cancelled);
     Ok(())
 }

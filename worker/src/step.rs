@@ -43,6 +43,7 @@ pub enum StepSkipReason {
     MissingLabel(String),
     DependencyFailed(String),
     DependencySkipped(String),
+    MatrixFailFast(String),
 }
 
 impl std::fmt::Display for StepSkipReason {
@@ -55,6 +56,9 @@ impl std::fmt::Display for StepSkipReason {
             Self::MissingLabel(label) => write!(f, "worker is missing required label {label:?}"),
             Self::DependencyFailed(dep) => write!(f, "upstream dependency {dep:?} failed"),
             Self::DependencySkipped(dep) => write!(f, "upstream dependency {dep:?} was skipped"),
+            Self::MatrixFailFast(sibling) => {
+                write!(f, "matrix sibling {sibling:?} failed with fail_fast enabled")
+            },
         }
     }
 }

@@ -2659,6 +2659,9 @@ github_repo_id = 630001
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -3918,6 +3921,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -3949,6 +3955,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -5949,6 +5958,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.fmtRust"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                     },
                     crate::proto::NewJobInput {
                         name: "clippy".to_owned(),
@@ -5962,6 +5974,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"flake_attr":"checks.x86_64-linux.clippy"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                     },
                     crate::proto::NewJobInput {
                         name: "lint".to_owned(),
@@ -5975,6 +5990,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"lint"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                     },
                     crate::proto::NewJobInput {
                         name: "mutants".to_owned(),
@@ -5988,6 +6006,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
                         required_labels: vec!["homelab-2".to_owned()],
                         spec_json: r#"{"ci_toml_step":"mutants"}"#.to_owned(),
                         max_attempts: Some(1),
+                        matrix_group: None,
+                        matrix_fail_fast: None,
+                        matrix_max_parallel: None,
                     },
                 ],
             },

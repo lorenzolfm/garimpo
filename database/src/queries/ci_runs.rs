@@ -485,6 +485,13 @@ pub struct MutationDiffSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JobMatrixSpec {
+    pub group: crate::types::JobName,
+    pub fail_fast: bool,
+    pub max_parallel: Option<crate::types::PositiveSmallint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobRecord {
     pub id: crate::types::JobId,
     pub public_id: crate::types::Uuidv7,
@@ -495,6 +502,7 @@ pub struct JobRecord {
     pub required_arch: crate::types::WorkerArch,
     pub required_labels: crate::types::ci::Labels,
     pub spec_json: crate::types::ci::JobSpecJson,
+    pub matrix: Option<JobMatrixSpec>,
     pub lifecycle: JobLifecycle,
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::ci::MaxAttempts,
@@ -553,6 +561,9 @@ struct JobRow {
     required_arch: crate::types::WorkerArch,
     required_labels: crate::types::ci::Labels,
     spec_json: crate::types::ci::JobSpecJson,
+    matrix_group: Option<crate::types::JobName>,
+    matrix_fail_fast: Option<bool>,
+    matrix_max_parallel: Option<crate::types::PositiveSmallint>,
     replaced_by_run_id: Option<crate::types::RunId>,
     condition_skipped: Option<crate::types::Tautology>,
     state: crate::types::JobState,
@@ -583,6 +594,9 @@ impl JobRecord {
             required_arch,
             required_labels,
             spec_json,
+            matrix_group,
+            matrix_fail_fast,
+            matrix_max_parallel,
             replaced_by_run_id,
             condition_skipped,
             state,
@@ -896,6 +910,15 @@ impl JobRecord {
                 }
             },
         };
+        let matrix = match (matrix_group, matrix_fail_fast, matrix_max_parallel) {
+            (None, None, None) => None,
+            (Some(group), Some(fail_fast), max_parallel) => {
+                Some(JobMatrixSpec { group, fail_fast, max_parallel })
+            },
+            _ => {
+                return Err(corrupt(format!("job {} has inconsistent matrix fields", *id)));
+            },
+        };
         Ok(Self {
             id,
             public_id,
@@ -906,6 +929,7 @@ impl JobRecord {
             required_arch,
             required_labels,
             spec_json,
+            matrix,
             lifecycle,
             attempt,
             max_attempts,
@@ -962,6 +986,7 @@ pub struct NewJobSpec {
     pub required_labels: crate::types::ci::Labels,
     pub spec_json: crate::types::ci::JobSpecJson,
     pub max_attempts: crate::types::ci::MaxAttempts,
+    pub matrix: Option<JobMatrixSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1099,6 +1124,10 @@ async fn insert_jobs(
             } else {
                 (crate::types::JobState::Queued, None, None)
             };
+            let (matrix_group, matrix_fail_fast, matrix_max_parallel) = match &job.matrix {
+                Some(matrix) => (Some(&matrix.group), Some(matrix.fail_fast), matrix.max_parallel),
+                None => (None, None, None),
+            };
             (
                 crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(run_id),
@@ -1109,6 +1138,9 @@ async fn insert_jobs(
                 crate::schema::jobs::required_arch.eq(job.required_arch),
                 crate::schema::jobs::required_labels.eq(&job.required_labels),
                 crate::schema::jobs::spec_json.eq(&job.spec_json),
+                crate::schema::jobs::matrix_group.eq(matrix_group),
+                crate::schema::jobs::matrix_fail_fast.eq(matrix_fail_fast),
+                crate::schema::jobs::matrix_max_parallel.eq(matrix_max_parallel),
                 crate::schema::jobs::state.eq(state),
                 crate::schema::jobs::condition_skipped.eq(condition_skipped),
                 crate::schema::jobs::attempt.eq(zero_attempt),
@@ -2238,6 +2270,8 @@ struct EligibleJob {
     kind: crate::types::JobKind,
     attempt: crate::types::NonNegativeSmallint,
     lease_id: crate::types::NonNegativeBigint,
+    matrix_group: Option<crate::types::JobName>,
+    matrix_max_parallel: Option<crate::types::PositiveSmallint>,
     #[diesel(embed)]
     run: RunRow,
     #[diesel(
@@ -2364,6 +2398,11 @@ async fn find_eligible_job(
             .filter(crate::schema::jobs::required_arch.eq(worker.arch))
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
+            .filter(crate::queries::sql_functions::job_matrix_capacity_available(
+                crate::schema::jobs::run_id,
+                crate::schema::jobs::matrix_group,
+                crate::schema::jobs::matrix_max_parallel,
+            ))
             .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -2582,12 +2621,31 @@ async fn lease_job_inner(
         worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
     let mut chosen = if has_ci_capacity {
         let ceiling = aging_ceiling(worker.last_ci_lease_promoted.is_some(), &active, false);
+        let mut matrix_retries = 0usize;
         loop {
             let Some(candidate) =
                 find_eligible_job(connection, &worker, LeaseQueue::Ci, ceiling).await?
             else {
                 break None;
             };
+            if let (Some(group), Some(max_parallel)) =
+                (&candidate.matrix_group, candidate.matrix_max_parallel)
+            {
+                let active_siblings: i64 = crate::schema::jobs::table
+                    .filter(crate::schema::jobs::run_id.eq(candidate.run.id))
+                    .filter(crate::schema::jobs::matrix_group.eq(Some(group)))
+                    .filter(crate::schema::jobs::state.eq_any(active_states))
+                    .count()
+                    .load_one(connection)
+                    .await?;
+                if active_siblings >= i64::from(*max_parallel) {
+                    matrix_retries += 1;
+                    if matrix_retries >= usize::from(RUN_JOBS_MAX) {
+                        break None;
+                    }
+                    continue;
+                }
+            }
             if !worker.labels.reserve_for_deploys()
                 || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
             {
@@ -2954,6 +3012,10 @@ pub(super) struct JobReconcileRow {
     condition_skipped: Option<crate::types::Tautology>,
     state: crate::types::JobState,
     github_check_run_id: Option<crate::types::PositiveBigint>,
+    matrix_group: Option<crate::types::JobName>,
+    matrix_fail_fast: Option<bool>,
+    worker_id: Option<crate::types::WorkerId>,
+    started_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -4972,6 +5034,94 @@ async fn reconcile_run_state_locked(
         .load_at_most(connection, RUN_JOBS_MAX)
         .await?;
     assert!(!jobs.is_empty(), "run {} has no jobs to reconcile", *run_id);
+    let fail_fast_groups: std::collections::BTreeSet<String> = jobs
+        .iter()
+        .filter_map(|job| {
+            let group = job.matrix_group.as_ref()?;
+            let fail_fast = job.matrix_fail_fast.unwrap_or(false);
+            let terminal_failure = job.state.is_terminal()
+                && !matches!(
+                    job.state,
+                    crate::types::JobState::Succeeded
+                        | crate::types::JobState::Incomplete
+                        | crate::types::JobState::Cancelled
+                );
+            if fail_fast && terminal_failure && !job.policy.allow_failure {
+                Some(group.as_str().to_owned())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut cascade_cancelled = Vec::new();
+    if !fail_fast_groups.is_empty() {
+        let mut fail_fast_queued_ids = Vec::new();
+        let mut fail_fast_active_ids = Vec::new();
+        for job in &mut jobs {
+            let in_failing_group = job
+                .matrix_group
+                .as_ref()
+                .is_some_and(|group| fail_fast_groups.contains(group.as_str()));
+            if !in_failing_group || job.state.is_terminal() {
+                continue;
+            }
+            let worker = if job.state == crate::types::JobState::Queued {
+                fail_fast_queued_ids.push(job.id);
+                None
+            } else {
+                fail_fast_active_ids.push(job.id);
+                job.worker_id
+                    .map(|worker_id| TerminatedJobWorker { worker_id, started_at: job.started_at })
+            };
+            job.state = crate::types::JobState::Cancelled;
+            cascade_cancelled.push(TerminatedJobRef {
+                job_id: job.id,
+                run_id,
+                job_name: job.name.clone(),
+                state: crate::types::TerminalJobState::Cancelled,
+                worker,
+                finished_at: now.get(),
+                trigger_event,
+                github_check_run_id: job.github_check_run_id,
+            });
+        }
+        if !fail_fast_queued_ids.is_empty() {
+            diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::id.eq_any(&fail_fast_queued_ids))
+                    .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued)),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .execute_exact(connection, fail_fast_queued_ids.len())
+            .await?;
+        }
+        if !fail_fast_active_ids.is_empty() {
+            diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::id.eq_any(&fail_fast_active_ids))
+                    .filter(crate::schema::jobs::state.eq_any([
+                        crate::types::JobState::Leased,
+                        crate::types::JobState::Running,
+                        crate::types::JobState::Stopping,
+                    ])),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .execute_exact(connection, fail_fast_active_ids.len())
+            .await?;
+        }
+    }
     let edges = jobs.iter().map(|job| (job.name.as_str(), job.depends_on.as_slice())).collect();
     let order = dependency_order(&edges).ok_or_else(|| {
         crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -4997,7 +5147,6 @@ async fn reconcile_run_state_locked(
     let decisions: Vec<_> = jobs.iter().map(|job| states[job.name.as_str()]).collect();
     let mut blocked_ids = Vec::new();
     let mut skipped_ids = Vec::new();
-    let mut cascade_cancelled = Vec::new();
     for (job, decision) in jobs.iter_mut().zip(decisions) {
         if job.state != crate::types::JobState::Queued {
             continue;

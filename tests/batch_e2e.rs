@@ -321,6 +321,7 @@ fn nix_step_job(name: &str) -> database::queries::ci_runs::NewJobSpec {
         required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
         spec_json: database::types::ci::JobSpecJson::parse_str("{}").unwrap(),
         max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
+        matrix: None,
     }
 }
 

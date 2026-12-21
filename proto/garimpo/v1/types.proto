@@ -203,6 +203,9 @@ message NewJobInput {
   repeated string required_labels = 5;
   string spec_json = 6;
   optional uint32 max_attempts = 7;
+  optional string matrix_group = 8;
+  optional bool matrix_fail_fast = 9;
+  optional uint32 matrix_max_parallel = 10;
 }
 
 message Worker {

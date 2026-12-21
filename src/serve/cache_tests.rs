@@ -617,6 +617,9 @@ impl CacheGrpcHarness {
                     required_labels: vec!["nix".to_owned()],
                     spec_json: spec_json.to_owned(),
                     max_attempts: Some(max_attempts),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                 }],
             })
             .await
@@ -2506,6 +2509,9 @@ async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secre
         required_labels: vec!["nix".to_owned()],
         spec_json: spec_json.to_owned(),
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
     };
     let jobs = || {
         vec![
@@ -2696,6 +2702,9 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                 required_labels: Vec::new(),
                 spec_json: r#"{"ci_toml_step":"check"}"#.to_owned(),
                 max_attempts: Some(3),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await

@@ -969,6 +969,9 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         required_labels: vec!["nix".to_owned()],
         spec_json: "{}".to_owned(),
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
     };
     let triggered = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -1262,6 +1265,9 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
                 required_labels: vec!["nix".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -1480,6 +1486,9 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
                 required_labels: vec!["nix".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
