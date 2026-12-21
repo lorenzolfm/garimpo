@@ -16,7 +16,8 @@ pub use holds::FinishedJob;
 
 pub const SUGGEST_WINDOW_DAYS_DEFAULT: u16 = 30;
 pub const SWEEP_PROJECT_TRANSACTIONS_MAX: u16 = 2;
-pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 = 3 + 2 * database::types::insights::INSIGHT_PROJECTS_MAX;
+pub const SWEEP_ALL_TRANSACTIONS_MAX: u16 =
+    3 + SWEEP_PROJECT_TRANSACTIONS_MAX * database::types::insights::INSIGHT_PROJECTS_MAX;
 const RECENT_DAYS_MAX: u16 = 7;
 const CARGO_SCAN_CHECKS_MAX: usize = 16;
 const CARGO_LOG_SCAN_BYTES_MAX: usize = 512 * 1024;
@@ -2742,9 +2743,9 @@ async fn save_suggestions(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
     suggestions: &[SuggestedInsight],
+    window_end: time::OffsetDateTime,
     summary: &mut SweepSummary,
 ) -> Result<(), database::Error> {
-    let window_end = connection.now().get();
     for suggestion in suggestions {
         let window_start = suggestion.baseline_since.unwrap_or_else(|| {
             window_end - time::Duration::days(i64::from(suggestion.baseline_days.days()))
@@ -2822,13 +2823,26 @@ async fn persist_project_sweep(
     pool.write(async move |connection| {
         let (inputs, findings, suggestions, confirmed) = state.as_ref();
         let mut summary = SweepSummary::default();
-        save_suggestions(connection, project_id, suggestions, &mut summary).await?;
+        save_suggestions(connection, project_id, suggestions, inputs.window_end, &mut summary)
+            .await?;
         let scope = database::queries::insights::RecheckScope::Project(project_id);
         let judge = |card: &database::queries::insights::OpenSuggestion| {
             recheck::judge_check(inputs, findings, confirmed, card)
         };
-        database::queries::insights::recheck_open_suggestions(connection, scope, &judge).await?;
-        database::queries::insights::recheck_filed_suggestions(connection, scope, &judge).await?;
+        database::queries::insights::recheck_open_suggestions(
+            connection,
+            scope,
+            inputs.window_end,
+            &judge,
+        )
+        .await?;
+        database::queries::insights::recheck_filed_suggestions(
+            connection,
+            scope,
+            inputs.window_end,
+            &judge,
+        )
+        .await?;
         summary.projects_scanned = 1;
         Ok(summary)
     })
@@ -2869,10 +2883,10 @@ pub async fn sweep_all_projects(
     pool: &database::Pool,
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
-    let (enabled, shared) = Box::pin(pool.read(async move |connection| {
+    let (enabled, shared, end) = Box::pin(pool.read(async move |connection| {
         let enabled = database::queries::ci_projects::list_insight_projects(connection).await?;
         let shared = load_shared_sweep_context(connection).await?;
-        Ok((enabled, shared))
+        Ok((enabled, shared, connection.now().get()))
     }))
     .await?;
     let recent = recent_days(window_days);
@@ -2882,7 +2896,6 @@ pub async fn sweep_all_projects(
         let project = std::sync::Arc::new(project);
         let read_project = std::sync::Arc::clone(&project);
         let data = Box::pin(pool.read(async move |connection| {
-            let end = connection.now().get();
             fetch_project_sweep_data(connection, &read_project, window_days, recent, end).await
         }))
         .await?;
@@ -2902,12 +2915,11 @@ pub async fn sweep_all_projects(
     }
     let fleet = std::sync::Arc::new(fleet);
     let read_fleet = std::sync::Arc::clone(&fleet);
-    let (workers, cause, end) = pool
+    let (workers, cause) = pool
         .read(async move |connection| {
             let workers = database::queries::performance::list_online_capacity(connection).await?;
             let cause = read_fleet.occupancy(connection).await?;
-            let end = connection.now().get();
-            Ok((workers, cause, end))
+            Ok((workers, cause))
         })
         .await?;
     let mut confirmed = std::collections::BTreeSet::new();
@@ -2926,6 +2938,7 @@ pub async fn sweep_all_projects(
                     connection,
                     *owner,
                     std::slice::from_ref(suggestion),
+                    end,
                     &mut summary,
                 )
                 .await?;
@@ -2934,9 +2947,9 @@ pub async fn sweep_all_projects(
             let judge = |card: &database::queries::insights::OpenSuggestion| {
                 recheck::judge_queue(runs, recent, confirmed, card)
             };
-            database::queries::insights::recheck_open_suggestions(connection, scope, &judge)
+            database::queries::insights::recheck_open_suggestions(connection, scope, end, &judge)
                 .await?;
-            database::queries::insights::recheck_filed_suggestions(connection, scope, &judge)
+            database::queries::insights::recheck_filed_suggestions(connection, scope, end, &judge)
                 .await?;
             Ok(summary)
         })

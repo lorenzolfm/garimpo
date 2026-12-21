@@ -664,6 +664,13 @@ pub async fn create_insight(
     Ok(created)
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+struct PreviousSuggestion {
+    id: crate::types::InsightId,
+    updated_at: time::OffsetDateTime,
+}
+
 pub async fn upsert_suggested_insight(
     connection: &mut crate::WriteConnection<'_>,
     input: &NewInsight,
@@ -701,6 +708,7 @@ pub async fn upsert_suggested_insight(
         .await?;
     if let Some(row) = existing {
         if row.state == crate::types::insights::InsightState::Open
+            && row.updated_at <= input.baseline_window_end
             && row.github_issue_number.is_none()
         {
             let updated: Option<InsightRow> = diesel::update(
@@ -749,11 +757,16 @@ pub async fn upsert_suggested_insight(
         }
         return Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed);
     }
-    let previous: Vec<crate::types::InsightId> = matching()
-        .select(crate::schema::insights::id)
+    let previous: Option<PreviousSuggestion> = matching()
+        .select(PreviousSuggestion::as_select())
         .load_up_to(connection, std::num::NonZeroU16::MIN)
-        .await?;
-    let mut previous_id = previous.first().copied();
+        .await?
+        .into_iter()
+        .next();
+    if previous.as_ref().is_some_and(|row| row.updated_at > input.baseline_window_end) {
+        return Ok(UpsertSuggestedOutcome::AlreadyTrackedOrDismissed);
+    }
+    let mut previous_id = previous.map(|row| row.id);
     if fleet && previous_id.is_none() {
         let legacy = crate::types::insights::InsightFingerprint::parse(LEGACY_QUEUE.to_owned())
             .unwrap_or_else(|_| unreachable!("valid legacy queue fingerprint"));
@@ -876,9 +889,10 @@ impl RecheckScope {
 pub async fn recheck_open_suggestions(
     connection: &mut crate::WriteConnection<'_>,
     scope: RecheckScope,
+    observed_at: time::OffsetDateTime,
     judge: &(dyn Fn(&OpenSuggestion) -> RecheckVerdict + Sync),
 ) -> Result<(), crate::Error> {
-    let now = connection.now();
+    assert!(observed_at <= connection.now().get());
     let mut after = None;
     loop {
         let mut query = crate::schema::insights::table
@@ -888,9 +902,9 @@ pub async fn recheck_open_suggestions(
             .filter(
                 crate::schema::insights::handoff_until
                     .is_null()
-                    .or(crate::schema::insights::handoff_until.le(now)),
+                    .or(crate::schema::insights::handoff_until.le(observed_at)),
             )
-            .filter(crate::schema::insights::updated_at.le(now))
+            .filter(crate::schema::insights::updated_at.le(observed_at))
             .into_boxed();
         query = scope.narrow(query);
         if let Some(last) = after {
@@ -922,9 +936,10 @@ pub async fn recheck_open_suggestions(
 pub async fn recheck_filed_suggestions(
     connection: &mut crate::WriteConnection<'_>,
     scope: RecheckScope,
+    observed_at: time::OffsetDateTime,
     judge: &(dyn Fn(&OpenSuggestion) -> RecheckVerdict + Sync),
 ) -> Result<(), crate::Error> {
-    let now = connection.now();
+    assert!(observed_at <= connection.now().get());
     let mut after = None;
     loop {
         let mut query = scope.narrow(
@@ -935,7 +950,7 @@ pub async fn recheck_filed_suggestions(
                 )
                 .filter(crate::schema::insights::github_issue_number.is_not_null())
                 .filter(crate::schema::insights::fingerprint.is_not_null())
-                .filter(crate::schema::insights::updated_at.le(now))
+                .filter(crate::schema::insights::updated_at.le(observed_at))
                 .into_boxed(),
         );
         if let Some(last) = after {

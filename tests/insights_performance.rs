@@ -5,7 +5,14 @@ fn database_at(
     url: &str,
     now_ref: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
 ) -> (database_runtime::Database, database_runtime::Closer) {
-    let clock = std::sync::Arc::new(move || *now_ref.lock().unwrap());
+    database_with_clock(url, move || *now_ref.lock().unwrap())
+}
+
+fn database_with_clock(
+    url: &str,
+    clock: impl Fn() -> time::OffsetDateTime + Send + Sync + 'static,
+) -> (database_runtime::Database, database_runtime::Closer) {
+    let clock = std::sync::Arc::new(clock);
     let connections = std::num::NonZeroU16::new(4).unwrap();
     let parsed: database_runtime::Url = url.parse().unwrap();
     database_runtime::Database::build_with_clock(
@@ -1921,20 +1928,24 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
     assert!(reason("metrics:slowest-check:removed").contains("no longer include this check"));
     assert!(reason("metrics:queue-wait:fleet").contains("no longer confirm"));
 
-    let recheck = |verdict: database::queries::insights::RecheckVerdict| {
+    let recheck = |observed_at, verdict: database::queries::insights::RecheckVerdict| {
         database::within(
             database::Budget::of(1),
             pool.write(async move |connection| {
                 database::queries::insights::recheck_open_suggestions(
                     connection,
                     database::queries::insights::RecheckScope::Project(project_id),
+                    observed_at,
                     &|_| verdict.clone(),
                 )
                 .await
             }),
         )
     };
-    recheck(database::queries::insights::RecheckVerdict::Confirmed).await.unwrap();
+    let confirm = database::queries::insights::RecheckVerdict::Confirmed;
+    recheck(now - time::Duration::SECOND, confirm.clone()).await.unwrap();
+    assert_eq!(list(false).await.unwrap(), open);
+    recheck(now, confirm).await.unwrap();
     let confirmed = list(false).await.unwrap();
     assert_eq!(keys(&confirmed), keys(&open));
     assert!(confirmed.iter().all(|card| card.recheck_note.is_none()));
@@ -2083,7 +2094,7 @@ async fn sweep_resolves_a_filed_card_once_its_problem_is_gone() {
     let sweep = async |at: time::OffsetDateTime| {
         *clock.lock().unwrap() = at;
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::DEFAULT,
@@ -4197,8 +4208,11 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
         runtime.block_on(async {
             let test_db = database::testing::test_database().await;
             let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_800_000).unwrap();
-            let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now));
-            let (db, close) = database_at(test_db.url(), std::sync::Arc::clone(&clock));
+            let ticks = std::sync::atomic::AtomicI64::new(0);
+            let (db, close) = database_with_clock(test_db.url(), move || {
+                let seconds = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                base_now + time::Duration::seconds(seconds)
+            });
             let pool = db.pool();
 
             let (first_project_id, worker_id) = seed_project_and_worker(&pool).await;
@@ -4214,6 +4228,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             let large_chunk = vec![b'x'; 65_536];
             let mut large_log_job_id = None;
             let mut retried_job_id = None;
+            let mut mutation_ids = Vec::new();
             let mut sha_seed = 90_000_u32;
 
             for (proj_idx, &project_id) in projects.iter().enumerate() {
@@ -4389,6 +4404,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
                         .await
                         .unwrap()
                         .get(0);
+                    mutation_ids.push(database::types::JobId::try_from(mut_job_id).unwrap());
                     let art_id: i64 = client
                         .query_one(
                             "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, \
@@ -4418,9 +4434,23 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
 
             let large_id = large_log_job_id.unwrap();
             let retried_id = retried_job_id.unwrap();
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+            let first = mutation_ids[0];
+            let second = mutation_ids[1];
             let batch_chunks = database::within(
                 database::Budget::of(1),
                 pool.read(async move |connection| {
+                    let reports = database::queries::runs::list_mutation_report_payloads(
+                        connection,
+                        &[
+                            (first, "mutants/report.json".parse().unwrap()),
+                            (second, "mutants/other.json".parse().unwrap()),
+                        ],
+                    )
+                    .await?;
+                    assert_eq!(reports.len(), 1);
+                    assert_eq!(reports[0].job_id, first);
                     database::queries::insights::list_job_log_chunks_for_scan_batch(
                         connection,
                         &[large_id, retried_id],
@@ -4436,7 +4466,32 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             assert_eq!(batch_chunks[&retried_id].len(), 1);
             assert_eq!(batch_chunks[&retried_id][0].data.as_bytes(), cargo_line.as_bytes());
 
-            tracing::callsite::rebuild_interest_cache();
+            let query_site = |event: &opentelemetry::trace::Event| {
+                let attribute = |name: &str| {
+                    event
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key.as_str() == name)
+                        .unwrap()
+                        .value
+                        .to_string()
+                };
+                (attribute("code.file.path"), attribute("code.line.number"))
+            };
+            let probe = exporter.get_finished_spans().unwrap();
+            let sites = |file: &str| {
+                probe
+                    .iter()
+                    .filter(|span| span.name == "read transaction")
+                    .flat_map(|span| &span.events.events)
+                    .map(query_site)
+                    .filter(|(path, _)| path.ends_with(file))
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let log_sites = sites("database/src/queries/insights.rs");
+            let mutation_sites = sites("database/src/queries/runs.rs");
+            assert_eq!(log_sites.len(), 3);
+            assert_eq!(mutation_sites.len(), 1);
             exporter.reset();
             let sweep_start = std::time::Instant::now();
             let summary = database::within(
@@ -4451,6 +4506,16 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             let sweep_elapsed = sweep_start.elapsed();
             assert_eq!(summary.projects_scanned, 3);
             assert!(summary.created >= 3);
+            let windows = client
+                .query_one(
+                    "SELECT count(DISTINCT baseline_window_end), \
+                     bool_and(baseline_window_end < created_at) FROM insights",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(windows.get::<_, i64>(0), 1);
+            assert!(windows.get::<_, bool>(1));
 
             let spans = exporter.get_finished_spans().unwrap();
             let mut read_txs = 0_usize;
@@ -4481,27 +4546,9 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
                 }
                 for event in &span.events.events {
                     total_queries += 1;
-                    let file = event
-                        .attributes
-                        .iter()
-                        .find(|kv| kv.key.as_str() == "code.file.path")
-                        .map(|kv| kv.value.as_str());
-                    let line = event
-                        .attributes
-                        .iter()
-                        .find(|kv| kv.key.as_str() == "code.line.number")
-                        .and_then(|kv| match kv.value {
-                            opentelemetry::Value::I64(n) => Some(n),
-                            _ => None,
-                        });
-                    let is_log_chunk_query = file
-                        .as_deref()
-                        .is_some_and(|path| path.ends_with("database/src/queries/insights.rs"))
-                        && line.is_some_and(|n| (1192..=1319).contains(&n));
-                    let is_mutation_payload_query = file
-                        .as_deref()
-                        .is_some_and(|path| path.ends_with("database/src/queries/runs.rs"))
-                        && line.is_some_and(|n| (1200..=1265).contains(&n));
+                    let site = query_site(event);
+                    let is_log_chunk_query = log_sites.contains(&site);
+                    let is_mutation_payload_query = mutation_sites.contains(&site);
                     if is_read {
                         if is_log_chunk_query {
                             read_log_chunk_queries += 1;
@@ -4524,11 +4571,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             assert_eq!(write_txs, 4);
             assert_eq!(write_log_chunk_queries, 0);
             assert_eq!(write_mutation_queries, 0);
-            assert!(
-                read_log_chunk_queries <= 9,
-                "expected batched log-chunk queries across 60 jobs (<= 9), \
-                 got {read_log_chunk_queries}"
-            );
+            assert_eq!(read_log_chunk_queries, 7);
             assert_eq!(
                 read_mutation_queries, 3,
                 "expected 1 batched mutation payload query per project across 9 shards, \
