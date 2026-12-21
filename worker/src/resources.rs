@@ -87,10 +87,14 @@ impl MeasuredResources {
 #[derive(Debug, Clone)]
 pub enum MeasureTarget {
     ProcessTree,
-    NixBuild {
-        nix_daemon_cgroup: Option<std::path::PathBuf>,
-        nix_daemon_observer: Option<crate::daemon_observer::NixBuildObserverTarget>,
-    },
+    NixBuild { nix_daemon_cgroup: Option<std::path::PathBuf> },
+    NixBuildObserver(crate::daemon_observer::NixBuildObserverTarget),
+}
+
+#[derive(Debug, Clone)]
+enum LocalMeasureTarget {
+    ProcessTree,
+    NixBuild { nix_daemon_cgroup: Option<std::path::PathBuf> },
 }
 
 impl MeasureTarget {
@@ -99,16 +103,14 @@ impl MeasureTarget {
         &self,
     ) -> Option<std::sync::Arc<std::sync::Mutex<crate::daemon_observer::ObservedDrvSet>>> {
         match self {
-            Self::NixBuild { nix_daemon_observer: Some(obs), .. } => {
-                Some(std::sync::Arc::clone(&obs.observed_drvs))
-            },
-            Self::ProcessTree | Self::NixBuild { nix_daemon_observer: None, .. } => None,
+            Self::NixBuildObserver(obs) => Some(std::sync::Arc::clone(&obs.observed_drvs)),
+            Self::ProcessTree | Self::NixBuild { .. } => None,
         }
     }
 
     #[must_use]
     pub(crate) const fn uses_remote_observer(&self) -> bool {
-        matches!(self, Self::NixBuild { nix_daemon_observer: Some(_), .. })
+        matches!(self, Self::NixBuildObserver(_))
     }
 }
 
@@ -161,10 +163,19 @@ async fn run_sampler(
     target: MeasureTarget,
     stop: tokio_util::sync::CancellationToken,
 ) -> SampleTotals {
+    let local_target = match target {
+        MeasureTarget::NixBuildObserver(obs) => {
+            return run_observer_nix_sampler(obs, stop).await;
+        },
+        MeasureTarget::ProcessTree => LocalMeasureTarget::ProcessTree,
+        MeasureTarget::NixBuild { nix_daemon_cgroup } => {
+            LocalMeasureTarget::NixBuild { nix_daemon_cgroup }
+        },
+    };
     if cfg!(target_os = "macos") {
-        run_macos_sampler(root_pid, target, stop).await
+        run_macos_sampler(root_pid, local_target, stop).await
     } else {
-        run_linux_sampler(root_pid, target, stop).await
+        run_linux_sampler(root_pid, local_target, stop).await
     }
 }
 
@@ -189,14 +200,14 @@ impl LinuxAccumulator {
     fn sample_once(
         &mut self,
         root_pid: u32,
-        target: &MeasureTarget,
+        target: &LocalMeasureTarget,
         proc_root: &std::path::Path,
         cgroup_root: &std::path::Path,
         page_size: u64,
     ) {
         let roots: Vec<u32> = match target {
-            MeasureTarget::ProcessTree => vec![root_pid],
-            MeasureTarget::NixBuild { nix_daemon_cgroup, .. } => {
+            LocalMeasureTarget::ProcessTree => vec![root_pid],
+            LocalMeasureTarget::NixBuild { nix_daemon_cgroup } => {
                 if self.handler_pid.is_none() {
                     self.handler_pid = find_nix_daemon_handler_pid(
                         proc_root,
@@ -241,7 +252,7 @@ impl LinuxAccumulator {
                     self.peak_tree_rss_bytes = self.peak_tree_rss_bytes.max(hwm);
                 }
             }
-            if matches!(target, MeasureTarget::NixBuild { .. })
+            if matches!(target, LocalMeasureTarget::NixBuild { .. })
                 && let Some(cg_path) = find_nix_build_cgroup_for_pid(proc_root, cgroup_root, pid)
             {
                 discovered_cgroups.insert(cg_path);
@@ -318,7 +329,7 @@ impl LinuxAccumulator {
 async fn sample_linux_blocking(
     mut acc: LinuxAccumulator,
     root_pid: u32,
-    target: MeasureTarget,
+    target: LocalMeasureTarget,
     page_size: u64,
 ) -> LinuxAccumulator {
     match tokio::task::spawn_blocking(move || {
@@ -343,12 +354,9 @@ async fn sample_linux_blocking(
 
 async fn run_linux_sampler(
     root_pid: u32,
-    target: MeasureTarget,
+    target: LocalMeasureTarget,
     stop: tokio_util::sync::CancellationToken,
 ) -> SampleTotals {
-    if let MeasureTarget::NixBuild { nix_daemon_observer: Some(obs), .. } = target {
-        return run_observer_nix_sampler(obs, stop).await;
-    }
     let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
     let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
     let mut acc = LinuxAccumulator::default();
@@ -374,6 +382,7 @@ async fn run_observer_nix_sampler(
     obs: crate::daemon_observer::NixBuildObserverTarget,
     stop: tokio_util::sync::CancellationToken,
 ) -> SampleTotals {
+    let started = std::time::Instant::now();
     let mut session = crate::daemon_observer::NixBuildObserverSession::default();
 
     let baseline = tokio::select! {
@@ -389,7 +398,14 @@ async fn run_observer_nix_sampler(
             session.record_baseline(&snapshot);
             session.record_poll(snapshot);
         },
-        Some(Err(error)) => session.record_poll_error(error),
+        Some(Err(error)) => {
+            tracing::debug!(
+                socket = %obs.socket_path.display(),
+                ?error,
+                "nix-daemon observer baseline query failed"
+            );
+            session.record_poll_error(error);
+        },
         None => {},
     }
 
@@ -412,28 +428,44 @@ async fn run_observer_nix_sampler(
                     };
                     match polled {
                         Ok(snapshot) => session.record_poll(snapshot),
-                        Err(error) => session.record_poll_error(error),
+                        Err(error) => {
+                            tracing::debug!(
+                                socket = %obs.socket_path.display(),
+                                ?error,
+                                "nix-daemon observer poll failed"
+                            );
+                            session.record_poll_error(error);
+                        },
                     }
                 },
             }
         }
     }
 
-    if !session.last_poll_timed_out()
-        && let Ok(snapshot) = crate::daemon_observer::fetch_snapshot(
+    if !session.last_poll_timed_out() {
+        match crate::daemon_observer::fetch_snapshot(
             &obs.socket_path,
             crate::daemon_observer::OBSERVER_FAST_QUERY_TIMEOUT,
         )
         .await
-    {
-        session.record_poll(snapshot);
+        {
+            Ok(snapshot) => session.record_poll(snapshot),
+            Err(error) => {
+                tracing::debug!(
+                    socket = %obs.socket_path.display(),
+                    ?error,
+                    "nix-daemon observer final query failed"
+                );
+            },
+        }
     }
 
     let observed_drvs = {
         let guard = obs.observed_drvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.snapshot()
     };
-    let (peak_memory_bytes, cpu_time_usec) = session.match_totals(&obs.primary_drv, &observed_drvs);
+    let (peak_memory_bytes, cpu_time_usec) =
+        session.match_totals(&obs.primary_drv, &observed_drvs, started.elapsed());
     SampleTotals { peak_memory_bytes, cpu_time_usec }
 }
 
@@ -639,7 +671,7 @@ fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
 
 async fn run_macos_sampler(
     root_pid: u32,
-    target: MeasureTarget,
+    target: LocalMeasureTarget,
     stop: tokio_util::sync::CancellationToken,
 ) -> SampleTotals {
     let mut peak_rss_bytes = 0_u64;
@@ -689,15 +721,15 @@ async fn run_macos_sampler(
 
 async fn sample_macos_once(
     root_pid: u32,
-    target: &MeasureTarget,
+    target: &LocalMeasureTarget,
     handler_pid: &mut Option<u32>,
     peak_rss_bytes: &mut u64,
     seen_cpu_usec: &mut std::collections::BTreeMap<u32, u64>,
     saw_any: &mut bool,
 ) {
     let format = match target {
-        MeasureTarget::ProcessTree => "pid=,ppid=,rss=,time=",
-        MeasureTarget::NixBuild { .. } => "pid=,ppid=,rss=,time=,args=",
+        LocalMeasureTarget::ProcessTree => "pid=,ppid=,rss=,time=",
+        LocalMeasureTarget::NixBuild { .. } => "pid=,ppid=,rss=,time=,args=",
     };
     let Ok(Ok(output)) = tokio::time::timeout(
         MACOS_PS_TIMEOUT,
@@ -716,11 +748,11 @@ async fn sample_macos_once(
     }
     let rows = parse_macos_ps(
         &String::from_utf8_lossy(&output.stdout),
-        matches!(target, MeasureTarget::NixBuild { .. }),
+        matches!(target, LocalMeasureTarget::NixBuild { .. }),
     );
     let seed = match target {
-        MeasureTarget::ProcessTree => root_pid,
-        MeasureTarget::NixBuild { .. } => {
+        LocalMeasureTarget::ProcessTree => root_pid,
+        LocalMeasureTarget::NixBuild { .. } => {
             if handler_pid.is_none() {
                 *handler_pid = rows
                     .iter()
@@ -908,10 +940,7 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild {
-                nix_daemon_cgroup: Some(nix_cg),
-                nix_daemon_observer: None,
-            },
+            &super::LocalMeasureTarget::NixBuild { nix_daemon_cgroup: Some(nix_cg) },
             &proc_root,
             &cgroup_root,
             4096,
@@ -946,7 +975,7 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: None, nix_daemon_observer: None },
+            &super::LocalMeasureTarget::NixBuild { nix_daemon_cgroup: None },
             &proc_root,
             &cgroup_root,
             4096,
@@ -1027,10 +1056,7 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild {
-                nix_daemon_cgroup: Some(nix_cg),
-                nix_daemon_observer: None,
-            },
+            &super::LocalMeasureTarget::NixBuild { nix_daemon_cgroup: Some(nix_cg) },
             &proc_root,
             &cgroup_root,
             4096,

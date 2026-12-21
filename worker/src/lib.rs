@@ -792,7 +792,7 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut socket_path: Option<std::path::PathBuf> = None;
-    let mut socket_mode: Option<u32> = None;
+    let mut socket_mode: Option<crate::daemon_observer::SocketMode> = None;
     let mut daemon_memory_limit_bytes: Option<u64> = None;
     let mut daemon_cpu_limit_millicores: Option<u32> = None;
     let mut daemon_cgroup: Option<std::path::PathBuf> = None;
@@ -814,23 +814,18 @@ where
             "--socket" => {
                 let raw = next_utf8(&mut iter, "--socket")?;
                 let path = std::path::PathBuf::from(&raw);
-                if !path.is_absolute() {
+                if !path.is_absolute() || path.parent().is_none() || path.file_name().is_none() {
                     return Err(UsageError::InvalidOptionValue { option: "--socket", value: raw });
                 }
                 set_unique_option(&mut socket_path, "--socket", path)?;
             },
             "--socket-mode" => {
                 let raw = next_utf8(&mut iter, "--socket-mode")?;
-                let mode = match raw.as_str() {
-                    "600" | "0600" => 0o600,
-                    "660" | "0660" => 0o660,
-                    "666" | "0666" => 0o666,
-                    _ => {
-                        return Err(UsageError::InvalidOptionValue {
-                            option: "--socket-mode",
-                            value: raw,
-                        });
-                    },
+                let Some(mode) = crate::daemon_observer::SocketMode::parse(&raw) else {
+                    return Err(UsageError::InvalidOptionValue {
+                        option: "--socket-mode",
+                        value: raw,
+                    });
                 };
                 set_unique_option(&mut socket_mode, "--socket-mode", mode)?;
             },
@@ -906,7 +901,7 @@ where
     };
     Ok(Command::ObserveNixDaemon(crate::daemon_observer::ObserverConfig {
         socket_path,
-        socket_mode: socket_mode.unwrap_or(crate::daemon_observer::DEFAULT_SOCKET_MODE),
+        socket_mode: socket_mode.unwrap_or_default(),
         daemon_memory_limit_bytes,
         daemon_cpu_limit_millicores,
         daemon_cgroup,
@@ -2329,7 +2324,7 @@ command = "echo PUBLISH"
             parsed,
             crate::Command::ObserveNixDaemon(crate::daemon_observer::ObserverConfig {
                 socket_path: std::path::PathBuf::from("/nix/var/nix/daemon-socket/observer.sock"),
-                socket_mode: 0o660,
+                socket_mode: crate::daemon_observer::SocketMode::OwnerAndGroup,
                 daemon_memory_limit_bytes: Some(17_179_869_184),
                 daemon_cpu_limit_millicores: Some(18_000),
                 daemon_cgroup: None,
@@ -2341,6 +2336,8 @@ command = "echo PUBLISH"
         assert!(
             crate::Command::parse(["observe-nix-daemon", "--socket", "relative.sock"]).is_err()
         );
+        assert!(crate::Command::parse(["observe-nix-daemon", "--socket", "/"]).is_err());
+        assert!(crate::Command::parse(["observe-nix-daemon", "--socket", "/tmp/.."]).is_err());
         assert!(
             crate::Command::parse([
                 "observe-nix-daemon",

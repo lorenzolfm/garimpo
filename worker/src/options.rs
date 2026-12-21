@@ -424,7 +424,16 @@ impl RunOptions {
             .transpose()?;
         let nix_daemon_observer = given
             .nix_daemon_observer
-            .map(|raw| absolute_path("--nix-daemon-observer", raw))
+            .map(|raw| {
+                let path = absolute_path("--nix-daemon-observer", raw)?;
+                if path.file_name().is_none() {
+                    return Err(OptionError::Invalid {
+                        flag: "--nix-daemon-observer",
+                        reason: "must name a socket file",
+                    });
+                }
+                Ok(path)
+            })
             .transpose()?;
         let owner_active_cmd = given
             .owner_active_cmd
@@ -992,6 +1001,8 @@ mod tests {
             &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "75"][..],
             &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "80"][..],
             &["--nix-daemon-observer", "relative/observer.sock"][..],
+            &["--nix-daemon-observer", "/"][..],
+            &["--nix-daemon-observer", "/tmp/.."][..],
         ] {
             let mut arguments = REQUIRED.to_vec();
             arguments.extend(invalid);

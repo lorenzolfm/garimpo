@@ -1,3 +1,5 @@
+use std::hash::BuildHasher as _;
+use std::io::Read as _;
 use std::os::unix::fs::FileTypeExt as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -8,7 +10,6 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_SAMPLE_INTERVAL_MS: u64 = 150;
 pub const SAMPLE_INTERVAL_MS_MIN: u64 = 50;
 pub const SAMPLE_INTERVAL_MS_MAX: u64 = 5_000;
-pub const DEFAULT_SOCKET_MODE: u32 = 0o600;
 pub const OBSERVER_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
 pub const OBSERVER_FAST_QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
 pub const OBSERVER_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -26,6 +27,8 @@ const MAX_CONCURRENT_CLIENTS: usize = 16;
 const TRACKED_HANDLERS_MAX: usize = 256;
 const COMPLETED_HANDLERS_MAX: usize = 128;
 const SNAPSHOT_HANDLERS_MAX: usize = TRACKED_HANDLERS_MAX + COMPLETED_HANDLERS_MAX;
+const OBSERVER_INSTANCES_MAX: usize = 16;
+const STALE_HANDLER_MARGIN_MS: u64 = 2_000;
 const COMPLETED_HANDLER_TTL_MS: u64 = 300_000;
 const HANDLER_FD_SCAN_MAX: usize = 1_024;
 const HANDLER_DRVS_MAX: usize = 64;
@@ -33,6 +36,7 @@ const OBSERVED_DRVS_MAX: usize = 256;
 const DRV_PATH_MAX_BYTES: usize = 256;
 const NIX_STORE_HASH_LEN: usize = 32;
 const STDERR_LINE_BUF_MAX: usize = 1_024;
+const CMDLINE_READ_MAX_BYTES: u64 = 4_096;
 const HEADROOM_SAMPLE_INTERVAL_MS: u64 = 1_000;
 const CPU_WINDOW_MS: u64 = 10_000;
 const CPU_WINDOW_MIN_ELAPSED_MS: u64 = 500;
@@ -55,20 +59,53 @@ const _: () = assert!(CPU_TIME_USEC_MAX > 0);
 const _: () = assert!(MAX_CONCURRENT_CLIENTS > 0);
 const _: () = assert!(TRACKED_HANDLERS_MAX > 0);
 const _: () = assert!(COMPLETED_HANDLERS_MAX > 0);
+const _: () = assert!(OBSERVER_INSTANCES_MAX > 0);
+const _: () = assert!(STALE_HANDLER_MARGIN_MS > 0);
 const _: () = assert!(HANDLER_FD_SCAN_MAX > 0);
 const _: () = assert!(HANDLER_DRVS_MAX > 0);
 const _: () = assert!(OBSERVED_DRVS_MAX > 0);
 const _: () = assert!(DRV_PATH_MAX_BYTES > NIX_STORE_HASH_LEN + 16);
 const _: () = assert!(STDERR_LINE_BUF_MAX >= DRV_PATH_MAX_BYTES);
+const _: () = assert!(CMDLINE_READ_MAX_BYTES >= 256);
 const _: () = assert!(HEADROOM_SAMPLE_INTERVAL_MS > 0);
 const _: () = assert!(CPU_WINDOW_MIN_ELAPSED_MS > 0);
 const _: () = assert!(CPU_WINDOW_MIN_ELAPSED_MS < CPU_WINDOW_MS);
 const _: () = assert!(CPU_WINDOW_SAMPLES_MAX >= 2);
 const _: () = assert!(DAEMON_ROOTS_MAX > 0);
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SocketMode {
+    #[default]
+    OwnerOnly,
+    OwnerAndGroup,
+    AllUsers,
+}
+
+impl SocketMode {
+    #[must_use]
+    pub const fn as_u32(self) -> u32 {
+        match self {
+            Self::OwnerOnly => 0o600,
+            Self::OwnerAndGroup => 0o660,
+            Self::AllUsers => 0o666,
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "600" | "0600" => Some(Self::OwnerOnly),
+            "660" | "0660" => Some(Self::OwnerAndGroup),
+            "666" | "0666" => Some(Self::AllUsers),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObserverSnapshot {
     pub version: u32,
+    pub instance_id: std::num::NonZeroU64,
     pub now_ms: u64,
     pub headroom: DaemonHeadroomSnapshot,
     pub handlers: Vec<ObservedHandler>,
@@ -86,7 +123,7 @@ pub struct DaemonHeadroomSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObservedHandler {
-    pub id: u64,
+    pub id: std::num::NonZeroU64,
     pub active: bool,
     pub started_ms: u64,
     pub last_seen_ms: u64,
@@ -98,7 +135,7 @@ pub struct ObservedHandler {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObserverConfig {
     pub socket_path: std::path::PathBuf,
-    pub socket_mode: u32,
+    pub socket_mode: SocketMode,
     pub daemon_memory_limit_bytes: Option<u64>,
     pub daemon_cpu_limit_millicores: Option<u32>,
     pub daemon_cgroup: Option<std::path::PathBuf>,
@@ -165,6 +202,7 @@ impl ObservedDrvSet {
         if self.drvs.len() < OBSERVED_DRVS_MAX {
             self.drvs.insert(drv_path);
         }
+        assert!(self.drvs.len() <= OBSERVED_DRVS_MAX);
     }
 
     #[must_use]
@@ -184,6 +222,7 @@ impl NixBuildObserverTarget {
     #[must_use]
     pub fn new(socket_path: std::path::PathBuf, primary_drv: String) -> Self {
         assert!(socket_path.is_absolute(), "observer socket path must be absolute");
+        assert!(socket_path.file_name().is_some(), "observer socket path must name a file");
         Self {
             socket_path,
             primary_drv,
@@ -221,6 +260,7 @@ impl StderrDrvLineScanner {
                 }
             }
         }
+        assert!(self.buf.len() <= STDERR_LINE_BUF_MAX);
     }
 
     pub fn finish(&mut self) {
@@ -238,6 +278,8 @@ impl StderrDrvLineScanner {
         }
         self.buf.clear();
         self.overflowed = false;
+        assert_eq!(self.buf.len(), 0);
+        assert!(!self.overflowed);
     }
 }
 
@@ -302,7 +344,7 @@ pub fn parse_and_validate_snapshot(raw: &[u8]) -> Option<ObserverSnapshot> {
     if raw.is_empty() || raw.len() > SNAPSHOT_MAX_BYTES {
         return None;
     }
-    let mut snapshot: ObserverSnapshot = serde_json::from_slice(raw).ok()?;
+    let snapshot: ObserverSnapshot = serde_json::from_slice(raw).ok()?;
     if snapshot.version != PROTOCOL_VERSION {
         return None;
     }
@@ -312,8 +354,12 @@ pub fn parse_and_validate_snapshot(raw: &[u8]) -> Option<ObserverSnapshot> {
     if !validate_headroom(&snapshot.headroom) {
         return None;
     }
-    for handler in &mut snapshot.handlers {
-        if handler.id == 0 || handler.last_seen_ms < handler.started_ms {
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for handler in &snapshot.handlers {
+        if !seen_ids.insert(handler.id) {
+            return None;
+        }
+        if handler.last_seen_ms < handler.started_ms || handler.last_seen_ms > snapshot.now_ms {
             return None;
         }
         if handler.peak_memory_bytes > PEAK_MEMORY_BYTES_MAX
@@ -324,8 +370,11 @@ pub fn parse_and_validate_snapshot(raw: &[u8]) -> Option<ObserverSnapshot> {
         if handler.derivations.len() > HANDLER_DRVS_MAX {
             return None;
         }
-        if handler.derivations.iter().any(|drv| !is_valid_observer_drv_path(drv)) {
-            return None;
+        let mut seen_drvs = std::collections::BTreeSet::new();
+        for drv in &handler.derivations {
+            if !is_valid_observer_drv_path(drv) || !seen_drvs.insert(drv.as_str()) {
+                return None;
+            }
         }
     }
     Some(snapshot)
@@ -334,12 +383,27 @@ pub fn parse_and_validate_snapshot(raw: &[u8]) -> Option<ObserverSnapshot> {
 fn validate_headroom(headroom: &DaemonHeadroomSnapshot) -> bool {
     let mem_max = crate::headroom::MEMORY_MIB_MAX;
     let cpu_max = crate::headroom::CORES_MILLICORES_MAX;
-    headroom.memory_limit_mib.is_none_or(|v| v <= mem_max)
+    if !(headroom.memory_limit_mib.is_none_or(|v| v <= mem_max)
         && headroom.memory_used_mib.is_none_or(|v| v <= mem_max)
         && headroom.memory_available_mib.is_none_or(|v| v <= mem_max)
         && headroom.cpu_limit_millicores.is_none_or(|v| v <= cpu_max)
         && headroom.cpu_used_millicores.is_none_or(|v| v <= cpu_max)
-        && headroom.cores_free_millicores.is_none_or(|v| v <= cpu_max)
+        && headroom.cores_free_millicores.is_none_or(|v| v <= cpu_max))
+    {
+        return false;
+    }
+    if let (Some(avail), Some(limit)) = (headroom.memory_available_mib, headroom.memory_limit_mib)
+        && avail > limit
+    {
+        return false;
+    }
+    if let (Some(free), Some(limit)) =
+        (headroom.cores_free_millicores, headroom.cpu_limit_millicores)
+        && free > limit
+    {
+        return false;
+    }
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -353,6 +417,7 @@ pub async fn fetch_snapshot(
     timeout: std::time::Duration,
 ) -> Result<ObserverSnapshot, FetchError> {
     assert!(socket_path.is_absolute(), "observer socket path must be absolute");
+    assert!(socket_path.file_name().is_some(), "observer socket path must name a file");
     assert!(!timeout.is_zero(), "observer query timeout must be positive");
     let read_future = async {
         let stream =
@@ -368,34 +433,73 @@ pub async fn fetch_snapshot(
     }
 }
 
+type HandlerKey = (std::num::NonZeroU64, std::num::NonZeroU64);
+
 #[derive(Debug, Default)]
 pub struct NixBuildObserverSession {
-    baseline_inactive_ids: std::collections::BTreeSet<u64>,
-    seen_handlers: std::collections::BTreeMap<u64, ObservedHandler>,
+    baseline_recorded: bool,
+    baseline_inactive_ids: std::collections::BTreeSet<HandlerKey>,
+    seen_handlers: std::collections::BTreeMap<HandlerKey, ObservedHandler>,
+    latest_instance_now_ms: std::collections::BTreeMap<std::num::NonZeroU64, u64>,
     last_poll_timed_out: bool,
 }
 
 impl NixBuildObserverSession {
     pub fn record_baseline(&mut self, snapshot: &ObserverSnapshot) {
+        self.baseline_recorded = true;
+        self.record_instance_now(snapshot.instance_id, snapshot.now_ms);
         for handler in &snapshot.handlers {
             if !handler.active && self.baseline_inactive_ids.len() < SNAPSHOT_HANDLERS_MAX {
-                self.baseline_inactive_ids.insert(handler.id);
+                self.baseline_inactive_ids.insert((snapshot.instance_id, handler.id));
             }
         }
+        assert!(self.baseline_inactive_ids.len() <= SNAPSHOT_HANDLERS_MAX);
     }
 
     pub fn record_poll(&mut self, snapshot: ObserverSnapshot) {
         self.last_poll_timed_out = false;
+        self.record_instance_now(snapshot.instance_id, snapshot.now_ms);
         for handler in snapshot.handlers {
-            if self.baseline_inactive_ids.contains(&handler.id) {
+            let key = (snapshot.instance_id, handler.id);
+            if self.baseline_inactive_ids.contains(&key) {
                 continue;
             }
-            if self.seen_handlers.len() < SNAPSHOT_HANDLERS_MAX
-                || self.seen_handlers.contains_key(&handler.id)
+            if let Some(existing) = self.seen_handlers.get_mut(&key) {
+                merge_observed_handler(existing, handler);
+                continue;
+            }
+            if self.seen_handlers.len() >= SNAPSHOT_HANDLERS_MAX
+                && let Some(evict_key) = self.oldest_inactive_handler_key()
             {
-                self.seen_handlers.insert(handler.id, handler);
+                self.seen_handlers.remove(&evict_key);
+            }
+            if self.seen_handlers.len() < SNAPSHOT_HANDLERS_MAX {
+                self.seen_handlers.insert(key, handler);
             }
         }
+        assert!(self.seen_handlers.len() <= SNAPSHOT_HANDLERS_MAX);
+    }
+
+    fn record_instance_now(&mut self, instance_id: std::num::NonZeroU64, now_ms: u64) {
+        if let Some(existing) = self.latest_instance_now_ms.get_mut(&instance_id) {
+            *existing = (*existing).max(now_ms);
+            return;
+        }
+        if self.latest_instance_now_ms.len() >= OBSERVER_INSTANCES_MAX
+            && let Some(&oldest_id) = self.latest_instance_now_ms.keys().next()
+        {
+            self.latest_instance_now_ms.remove(&oldest_id);
+        }
+        self.latest_instance_now_ms.insert(instance_id, now_ms);
+        assert!(self.latest_instance_now_ms.len() <= OBSERVER_INSTANCES_MAX);
+    }
+
+    fn oldest_inactive_handler_key(&self) -> Option<HandlerKey> {
+        self.seen_handlers
+            .iter()
+            .filter(|(_, handler)| !handler.active)
+            .min_by_key(|&(key, handler)| (handler.last_seen_ms, *key))
+            .map(|(&key, _)| key)
     }
 
     pub fn record_poll_error(&mut self, error: FetchError) {
@@ -412,8 +516,21 @@ impl NixBuildObserverSession {
         &self,
         primary_drv: &str,
         observed_drvs: &std::collections::BTreeSet<String>,
+        build_elapsed: std::time::Duration,
     ) -> (Option<u64>, Option<u64>) {
-        match match_handler_for_build(&self.seen_handlers, primary_drv, observed_drvs) {
+        let elapsed_ms = u64::try_from(build_elapsed.as_millis()).unwrap_or(u64::MAX);
+        let max_stale_age_ms = elapsed_ms.saturating_add(STALE_HANDLER_MARGIN_MS);
+        let candidates = self.seen_handlers.iter().filter_map(|(&(instance_id, _), handler)| {
+            if !self.baseline_recorded
+                && !handler.active
+                && let Some(&now_ms) = self.latest_instance_now_ms.get(&instance_id)
+                && now_ms.saturating_sub(handler.last_seen_ms) > max_stale_age_ms
+            {
+                return None;
+            }
+            Some(handler)
+        });
+        match match_handler_from_iter(candidates, primary_drv, observed_drvs) {
             Some(handler) => (
                 (handler.peak_memory_bytes > 0)
                     .then_some(handler.peak_memory_bytes.min(PEAK_MEMORY_BYTES_MAX)),
@@ -424,9 +541,35 @@ impl NixBuildObserverSession {
     }
 }
 
+fn merge_observed_handler(existing: &mut ObservedHandler, incoming: ObservedHandler) {
+    assert_eq!(existing.id, incoming.id);
+    existing.active = incoming.active;
+    existing.started_ms = existing.started_ms.min(incoming.started_ms);
+    existing.last_seen_ms = existing.last_seen_ms.max(incoming.last_seen_ms);
+    existing.peak_memory_bytes = existing.peak_memory_bytes.max(incoming.peak_memory_bytes);
+    existing.cpu_time_usec = existing.cpu_time_usec.max(incoming.cpu_time_usec);
+    for drv in incoming.derivations {
+        if existing.derivations.len() >= HANDLER_DRVS_MAX {
+            break;
+        }
+        if !existing.derivations.contains(&drv) {
+            existing.derivations.push(drv);
+        }
+    }
+    assert!(existing.derivations.len() <= HANDLER_DRVS_MAX);
+}
+
 #[must_use]
 pub fn match_handler_for_build<'a>(
-    handlers: &'a std::collections::BTreeMap<u64, ObservedHandler>,
+    handlers: &'a std::collections::BTreeMap<std::num::NonZeroU64, ObservedHandler>,
+    primary_drv: &str,
+    observed_drvs: &std::collections::BTreeSet<String>,
+) -> Option<&'a ObservedHandler> {
+    match_handler_from_iter(handlers.values(), primary_drv, observed_drvs)
+}
+
+fn match_handler_from_iter<'a>(
+    handlers: impl IntoIterator<Item = &'a ObservedHandler>,
     primary_drv: &str,
     observed_drvs: &std::collections::BTreeSet<String>,
 ) -> Option<&'a ObservedHandler> {
@@ -435,7 +578,7 @@ pub fn match_handler_for_build<'a>(
     }
     let primary_was_built = observed_drvs.contains(primary_drv);
     handlers
-        .values()
+        .into_iter()
         .filter(|handler| handler.peak_memory_bytes > 0 || handler.cpu_time_usec > 0)
         .filter_map(|handler| {
             let overlap =
@@ -445,7 +588,7 @@ pub fn match_handler_for_build<'a>(
             }
             let has_primary =
                 primary_was_built && handler.derivations.iter().any(|drv| drv == primary_drv);
-            Some((has_primary, overlap, handler.last_seen_ms, handler.id, handler))
+            Some((has_primary, overlap, handler.last_seen_ms, handler.id.get(), handler))
         })
         .max_by_key(|&(has_primary, overlap, last_seen_ms, id, _)| {
             (has_primary, overlap, last_seen_ms, id)
@@ -453,9 +596,8 @@ pub fn match_handler_for_build<'a>(
         .map(|(_, _, _, _, handler)| handler)
 }
 
-#[derive(Default)]
 struct ActiveHandler {
-    id: u64,
+    id: std::num::NonZeroU64,
     started_ms: u64,
     last_seen_ms: u64,
     derivations: std::collections::BTreeSet<String>,
@@ -466,7 +608,22 @@ struct ActiveHandler {
 }
 
 impl ActiveHandler {
+    fn new(id: std::num::NonZeroU64, now_ms: u64) -> Self {
+        Self {
+            id,
+            started_ms: now_ms,
+            last_seen_ms: now_ms,
+            derivations: std::collections::BTreeSet::new(),
+            seen_descendant_self_ticks: std::collections::BTreeMap::new(),
+            peak_inclusive_ticks: 0,
+            peak_memory_bytes: 0,
+            cpu_time_usec: 0,
+        }
+    }
+
     fn to_observed(&self, active: bool) -> ObservedHandler {
+        assert!(self.last_seen_ms >= self.started_ms);
+        assert!(self.derivations.len() <= HANDLER_DRVS_MAX);
         ObservedHandler {
             id: self.id,
             active,
@@ -485,8 +642,17 @@ struct CpuWindowSample {
     total_cpu_usec: u64,
 }
 
+static INSTANCE_ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn generate_instance_id() -> std::num::NonZeroU64 {
+    let seq = INSTANCE_ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let raw = std::collections::hash_map::RandomState::new().hash_one((std::process::id(), seq));
+    std::num::NonZeroU64::new(raw).unwrap_or(std::num::NonZeroU64::MIN)
+}
+
 pub struct ObserverState {
-    next_handler_id: u64,
+    instance_id: std::num::NonZeroU64,
+    next_handler_id: std::num::NonZeroU64,
     active_handlers: std::collections::BTreeMap<(u32, u64), ActiveHandler>,
     completed_handlers: std::collections::VecDeque<ObservedHandler>,
     daemon_memory_limit_bytes: Option<u64>,
@@ -507,8 +673,17 @@ impl ObserverState {
         daemon_cpu_limit_millicores: Option<u32>,
         daemon_cgroup: Option<std::path::PathBuf>,
     ) -> Self {
+        if let Some(bytes) = daemon_memory_limit_bytes {
+            assert!(bytes >= DAEMON_MEMORY_LIMIT_BYTES_MIN);
+            assert!(bytes <= DAEMON_MEMORY_LIMIT_BYTES_MAX);
+        }
+        if let Some(millicores) = daemon_cpu_limit_millicores {
+            assert!(millicores > 0);
+            assert!(millicores <= crate::headroom::CORES_MILLICORES_MAX);
+        }
         Self {
-            next_handler_id: 1,
+            instance_id: generate_instance_id(),
+            next_handler_id: std::num::NonZeroU64::MIN,
             active_handlers: std::collections::BTreeMap::new(),
             completed_handlers: std::collections::VecDeque::new(),
             daemon_memory_limit_bytes,
@@ -531,6 +706,8 @@ impl ObserverState {
         page_size: u64,
         ticks_per_sec: u64,
     ) {
+        assert!(page_size > 0, "page_size must be positive");
+        assert!(ticks_per_sec > 0, "ticks_per_sec must be positive");
         let now_ms = now_ms.max(self.last_now_ms);
         self.last_now_ms = now_ms;
 
@@ -545,16 +722,8 @@ impl ObserverState {
                     continue;
                 }
                 let id = self.next_handler_id;
-                self.next_handler_id = self.next_handler_id.saturating_add(1).max(1);
-                self.active_handlers.insert(
-                    key,
-                    ActiveHandler {
-                        id,
-                        started_ms: now_ms,
-                        last_seen_ms: now_ms,
-                        ..ActiveHandler::default()
-                    },
-                );
+                self.next_handler_id = self.next_handler_id.saturating_add(1);
+                self.active_handlers.insert(key, ActiveHandler::new(id, now_ms));
             }
             if let Some(handler) = self.active_handlers.get_mut(&key) {
                 handler.last_seen_ms = now_ms;
@@ -606,6 +775,9 @@ impl ObserverState {
                 ticks_per_sec,
             );
         }
+
+        assert!(self.active_handlers.len() <= TRACKED_HANDLERS_MAX);
+        assert!(self.completed_handlers.len() <= COMPLETED_HANDLERS_MAX);
     }
 
     #[must_use]
@@ -618,8 +790,10 @@ impl ObserverState {
         for handler in &self.completed_handlers {
             handlers.push(handler.clone());
         }
+        assert!(handlers.len() <= SNAPSHOT_HANDLERS_MAX);
         ObserverSnapshot {
             version: PROTOCOL_VERSION,
+            instance_id: self.instance_id,
             now_ms: self.last_now_ms,
             headroom: self.cached_headroom,
             handlers,
@@ -642,8 +816,30 @@ impl ObserverState {
             return;
         }
 
-        let root_pids: Vec<u32> = roots.iter().map(|&(pid, _)| pid).collect();
-        let all_pids = crate::resources::collect_linux_descendants(proc_root, &root_pids);
+        let mut all_pids = std::collections::BTreeSet::new();
+        let mut active_root_keys = std::collections::BTreeSet::new();
+        for &(root_pid, _) in roots {
+            let Some(root_stat) = crate::resources::read_linux_proc_stat(proc_root, root_pid)
+            else {
+                continue;
+            };
+            let key = (root_pid, root_stat.starttime);
+            active_root_keys.insert(key);
+            let subtree = crate::resources::collect_linux_descendants(proc_root, &[root_pid]);
+            let mut subtree_inclusive = 0_u64;
+            for &pid in &subtree {
+                all_pids.insert(pid);
+                if let Some(stat) = crate::resources::read_linux_proc_stat(proc_root, pid) {
+                    subtree_inclusive = subtree_inclusive
+                        .saturating_add(stat.utime)
+                        .saturating_add(stat.stime)
+                        .saturating_add(stat.cutime)
+                        .saturating_add(stat.cstime);
+                }
+            }
+            let entry = self.live_roots_cpu_ticks.entry(key).or_insert(0);
+            *entry = (*entry).max(subtree_inclusive);
+        }
 
         let mut used_mem_bytes = 0_u64;
         for &pid in &all_pids {
@@ -657,29 +853,6 @@ impl ObserverState {
             used_mem_bytes = used_mem_bytes.saturating_add(mem);
         }
 
-        let mut active_root_keys = std::collections::BTreeSet::new();
-        for &(root_pid, _) in roots {
-            let Some(root_stat) = crate::resources::read_linux_proc_stat(proc_root, root_pid)
-            else {
-                continue;
-            };
-            let key = (root_pid, root_stat.starttime);
-            active_root_keys.insert(key);
-            let subtree = crate::resources::collect_linux_descendants(proc_root, &[root_pid]);
-            let mut subtree_inclusive = 0_u64;
-            for &pid in &subtree {
-                if let Some(stat) = crate::resources::read_linux_proc_stat(proc_root, pid) {
-                    subtree_inclusive = subtree_inclusive
-                        .saturating_add(stat.utime)
-                        .saturating_add(stat.stime)
-                        .saturating_add(stat.cutime)
-                        .saturating_add(stat.cstime);
-                }
-            }
-            let entry = self.live_roots_cpu_ticks.entry(key).or_insert(0);
-            *entry = (*entry).max(subtree_inclusive);
-        }
-
         let gone_roots: Vec<(u32, u64)> = self
             .live_roots_cpu_ticks
             .keys()
@@ -691,6 +864,7 @@ impl ObserverState {
                 self.retired_roots_cpu_ticks = self.retired_roots_cpu_ticks.saturating_add(ticks);
             }
         }
+        assert!(self.live_roots_cpu_ticks.len() <= DAEMON_ROOTS_MAX);
 
         let total_ticks = self
             .live_roots_cpu_ticks
@@ -733,15 +907,27 @@ impl ObserverState {
             crate::headroom::read_cgroup_memory_available_bytes(cgroup_root, cg_dir);
         let max_bytes = crate::headroom::parse_cgroup_u64_limit(&cg_dir.join("memory.max"));
         let high_bytes = crate::headroom::parse_cgroup_u64_limit(&cg_dir.join("memory.high"));
-        let effective_limit = [max_bytes, high_bytes].into_iter().flatten().min();
+        let effective_limit =
+            [max_bytes, high_bytes, self.daemon_memory_limit_bytes].into_iter().flatten().min();
         let mem_used_bytes =
             crate::headroom::parse_cgroup_u64_limit(&cg_dir.join("memory.current")).map(|raw| {
                 raw.saturating_sub(crate::headroom::parse_cgroup_inactive_file_bytes(cg_dir))
             });
+        let limit_avail_bytes = match (self.daemon_memory_limit_bytes, mem_used_bytes) {
+            (Some(limit), Some(used)) => Some(limit.saturating_sub(used)),
+            _ => None,
+        };
+        let effective_avail_bytes =
+            [mem_avail_bytes, limit_avail_bytes].into_iter().flatten().min();
 
-        let cpu_limit = crate::headroom::parse_cgroup_cpu_max_millicores(cg_dir)
-            .or(self.daemon_cpu_limit_millicores)
-            .map(|limit| limit.min(crate::headroom::CORES_MILLICORES_MAX));
+        let cpu_limit = [
+            crate::headroom::parse_cgroup_cpu_max_millicores(cg_dir),
+            self.daemon_cpu_limit_millicores,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
+        .map(|limit| limit.min(crate::headroom::CORES_MILLICORES_MAX));
         let cpu_used_millicores = crate::headroom::read_cgroup_cpu_usage_usec(cg_dir)
             .and_then(|usage| self.update_cpu_window(now_ms, usage));
         let cores_free_millicores = cpu_limit.map(|limit| match cpu_used_millicores {
@@ -750,15 +936,9 @@ impl ObserverState {
         });
 
         self.cached_headroom = DaemonHeadroomSnapshot {
-            memory_limit_mib: effective_limit
-                .or(self.daemon_memory_limit_bytes)
-                .map(bytes_to_mib_clamped),
+            memory_limit_mib: effective_limit.map(bytes_to_mib_clamped),
             memory_used_mib: mem_used_bytes.map(bytes_to_mib_clamped),
-            memory_available_mib: mem_avail_bytes.map(bytes_to_mib_clamped).or_else(|| {
-                let limit = self.daemon_memory_limit_bytes?;
-                let used = mem_used_bytes?;
-                Some(bytes_to_mib_clamped(limit.saturating_sub(used)))
-            }),
+            memory_available_mib: effective_avail_bytes.map(bytes_to_mib_clamped),
             cpu_limit_millicores: cpu_limit,
             cpu_used_millicores,
             cores_free_millicores,
@@ -784,6 +964,7 @@ impl ObserverState {
                 break;
             }
         }
+        assert!(self.cpu_window.len() <= CPU_WINDOW_SAMPLES_MAX);
         let oldest = self.cpu_window.front()?;
         let elapsed_ms = now_ms.saturating_sub(oldest.at_ms);
         if elapsed_ms < CPU_WINDOW_MIN_ELAPSED_MS {
@@ -791,11 +972,11 @@ impl ObserverState {
         }
         let delta_usec = monotonic_cpu.saturating_sub(oldest.total_cpu_usec);
         let used_mc = delta_usec / elapsed_ms;
-        Some(
-            u32::try_from(used_mc)
-                .unwrap_or(crate::headroom::CORES_MILLICORES_MAX)
-                .min(crate::headroom::CORES_MILLICORES_MAX),
-        )
+        let clamped = u32::try_from(used_mc)
+            .unwrap_or(crate::headroom::CORES_MILLICORES_MAX)
+            .min(crate::headroom::CORES_MILLICORES_MAX);
+        assert!(clamped <= crate::headroom::CORES_MILLICORES_MAX);
+        Some(clamped)
     }
 }
 
@@ -826,27 +1007,31 @@ fn scan_nix_daemon_processes(proc_root: &std::path::Path) -> ScannedDaemonProcs 
         let Some(stat) = crate::resources::read_linux_proc_stat(proc_root, pid) else {
             continue;
         };
-        candidates.push((pid, comm == "nix-daemon", stat));
+        let is_nix_daemon_comm = comm == "nix-daemon";
+        let is_nix_daemon_subcmd =
+            !is_nix_daemon_comm && cmdline_is_nix_daemon_subcommand(proc_root, pid);
+        candidates.push((pid, is_nix_daemon_comm, is_nix_daemon_subcmd, stat));
     }
 
-    let mut nix_daemon_pids = std::collections::BTreeSet::new();
-    for &(pid, is_nix_daemon_comm, _) in &candidates {
-        if is_nix_daemon_comm {
-            nix_daemon_pids.insert(pid);
+    let mut all_daemon_pids = std::collections::BTreeSet::new();
+    for &(pid, is_nix_daemon_comm, is_nix_daemon_subcmd, _) in &candidates {
+        if is_nix_daemon_comm || is_nix_daemon_subcmd {
+            all_daemon_pids.insert(pid);
         }
     }
 
     let mut roots = Vec::new();
     let mut root_pids = std::collections::BTreeSet::new();
-    for &(pid, is_nix_daemon_comm, stat) in &candidates {
+    for &(pid, is_nix_daemon_comm, is_nix_daemon_subcmd, stat) in &candidates {
         if roots.len() >= DAEMON_ROOTS_MAX {
             break;
         }
-        let is_root = if is_nix_daemon_comm {
-            !nix_daemon_pids.contains(&stat.ppid) && !cmdline_is_handler_fork(proc_root, pid)
-        } else {
-            cmdline_is_nix_daemon_subcommand(proc_root, pid)
-        };
+        let is_root = !all_daemon_pids.contains(&stat.ppid)
+            && if is_nix_daemon_comm {
+                !cmdline_is_handler_fork(proc_root, pid)
+            } else {
+                is_nix_daemon_subcmd
+            };
         if is_root {
             root_pids.insert(pid);
             roots.push((pid, stat));
@@ -854,7 +1039,7 @@ fn scan_nix_daemon_processes(proc_root: &std::path::Path) -> ScannedDaemonProcs 
     }
 
     let mut handlers = Vec::new();
-    for &(pid, _, stat) in &candidates {
+    for &(pid, _, _, stat) in &candidates {
         if handlers.len() >= TRACKED_HANDLERS_MAX {
             break;
         }
@@ -863,11 +1048,24 @@ fn scan_nix_daemon_processes(proc_root: &std::path::Path) -> ScannedDaemonProcs 
         }
     }
 
+    assert!(roots.len() <= DAEMON_ROOTS_MAX);
+    assert!(handlers.len() <= TRACKED_HANDLERS_MAX);
     ScannedDaemonProcs { roots, handlers }
 }
 
+fn read_bounded_proc_bytes(path: &std::path::Path, max_bytes: u64) -> Option<Vec<u8>> {
+    assert!(max_bytes > 0);
+    let file = std::fs::File::open(path).ok()?;
+    let mut raw = Vec::new();
+    file.take(max_bytes).read_to_end(&mut raw).ok()?;
+    Some(raw)
+}
+
 fn cmdline_is_handler_fork(proc_root: &std::path::Path, pid: u32) -> bool {
-    let Ok(raw) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+    let Some(raw) = read_bounded_proc_bytes(
+        &proc_root.join(pid.to_string()).join("cmdline"),
+        CMDLINE_READ_MAX_BYTES,
+    ) else {
         return false;
     };
     let normalized: String =
@@ -884,7 +1082,10 @@ fn cmdline_is_handler_fork(proc_root: &std::path::Path, pid: u32) -> bool {
 }
 
 fn cmdline_is_nix_daemon_subcommand(proc_root: &std::path::Path, pid: u32) -> bool {
-    let Ok(raw) = std::fs::read(proc_root.join(pid.to_string()).join("cmdline")) else {
+    let Some(raw) = read_bounded_proc_bytes(
+        &proc_root.join(pid.to_string()).join("cmdline"),
+        CMDLINE_READ_MAX_BYTES,
+    ) else {
         return false;
     };
     let mut parts = raw.split(|&b| b == 0).filter(|slice| !slice.is_empty());
@@ -928,6 +1129,9 @@ fn update_active_handler(
             continue;
         }
         if let Some(stat) = crate::resources::read_linux_proc_stat(proc_root, pid) {
+            if stat.ppid == handler_pid && is_pre_exec_daemon_fork(proc_root, pid) {
+                continue;
+            }
             let self_ticks = stat.utime.saturating_add(stat.stime);
             let inclusive = self_ticks.saturating_add(stat.cutime).saturating_add(stat.cstime);
             live_descendants_inclusive_ticks =
@@ -961,6 +1165,20 @@ fn update_active_handler(
         .fold(0_u64, |sum, &ticks| sum.saturating_add(ticks));
     let best_ticks = handler.peak_inclusive_ticks.max(sum_seen_self);
     handler.cpu_time_usec = ticks_to_usec(best_ticks, ticks_per_sec);
+}
+
+fn is_pre_exec_daemon_fork(proc_root: &std::path::Path, pid: u32) -> bool {
+    let Ok(comm_raw) = std::fs::read_to_string(proc_root.join(pid.to_string()).join("comm")) else {
+        return false;
+    };
+    match comm_raw.trim() {
+        "nix-daemon" => true,
+        "nix" => {
+            cmdline_is_handler_fork(proc_root, pid)
+                || cmdline_is_nix_daemon_subcommand(proc_root, pid)
+        },
+        _ => false,
+    }
 }
 
 fn scan_handler_drv_fds(
@@ -1006,7 +1224,8 @@ fn parse_smaps_rollup_pss_bytes(text: &str) -> Option<u64> {
 }
 
 fn ticks_to_usec(ticks: u64, ticks_per_sec: u64) -> u64 {
-    if ticks == 0 || ticks_per_sec == 0 {
+    assert!(ticks_per_sec > 0, "ticks_per_sec must be positive");
+    if ticks == 0 {
         return 0;
     }
     let scaled = u128::from(ticks).saturating_mul(1_000_000) / u128::from(ticks_per_sec);
@@ -1014,16 +1233,21 @@ fn ticks_to_usec(ticks: u64, ticks_per_sec: u64) -> u64 {
 }
 
 fn bytes_to_mib_clamped(bytes: u64) -> u32 {
-    u32::try_from(bytes / MIB)
+    let mib = u32::try_from(bytes / MIB)
         .unwrap_or(crate::headroom::MEMORY_MIB_MAX)
-        .min(crate::headroom::MEMORY_MIB_MAX)
+        .min(crate::headroom::MEMORY_MIB_MAX);
+    assert!(mib <= crate::headroom::MEMORY_MIB_MAX);
+    mib
 }
 
 fn bind_observer_socket(
     socket_path: &std::path::Path,
-    socket_mode: u32,
+    socket_mode: SocketMode,
 ) -> Result<(tokio::net::UnixListener, u64, u64), ObserverError> {
-    if !socket_path.is_absolute() || socket_path.parent().is_none() {
+    if !socket_path.is_absolute()
+        || socket_path.parent().is_none()
+        || socket_path.file_name().is_none()
+    {
         return Err(ObserverError::InvalidSocketPath(socket_path.to_path_buf()));
     }
     match std::fs::symlink_metadata(socket_path) {
@@ -1039,27 +1263,38 @@ fn bind_observer_socket(
     let candidate_tmp = socket_path.with_extension(format!("tmp.{pid}"));
     let use_atomic_rename =
         candidate_tmp.as_os_str().len() <= SUN_PATH_SAFE_MAX && candidate_tmp != socket_path;
+    let mode_bits = socket_mode.as_u32();
 
-    let listener = if use_atomic_rename {
-        if let Ok(meta) = std::fs::symlink_metadata(&candidate_tmp) {
-            if meta.file_type().is_socket() {
-                drop(std::fs::remove_file(&candidate_tmp));
-            } else {
-                return Err(ObserverError::NotASocket(candidate_tmp));
-            }
+    if use_atomic_rename {
+        match std::fs::symlink_metadata(&candidate_tmp) {
+            Ok(meta) if meta.file_type().is_socket() => {
+                std::fs::remove_file(&candidate_tmp).map_err(|source| ObserverError::Bind {
+                    path: candidate_tmp.clone(),
+                    source,
+                })?;
+            },
+            Ok(_) => return Err(ObserverError::NotASocket(candidate_tmp)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
+            Err(source) => {
+                return Err(ObserverError::Bind { path: candidate_tmp.clone(), source });
+            },
         }
         let bound = tokio::net::UnixListener::bind(&candidate_tmp)
             .map_err(|source| ObserverError::Bind { path: candidate_tmp.clone(), source })?;
-        std::fs::set_permissions(&candidate_tmp, std::fs::Permissions::from_mode(socket_mode))
+        std::fs::set_permissions(&candidate_tmp, std::fs::Permissions::from_mode(mode_bits))
             .map_err(|source| {
                 drop(std::fs::remove_file(&candidate_tmp));
                 ObserverError::Permissions { path: candidate_tmp.clone(), source }
             })?;
+        let meta = std::fs::symlink_metadata(&candidate_tmp).map_err(|source| {
+            drop(std::fs::remove_file(&candidate_tmp));
+            ObserverError::Bind { path: candidate_tmp.clone(), source }
+        })?;
         std::fs::rename(&candidate_tmp, socket_path).map_err(|source| {
             drop(std::fs::remove_file(&candidate_tmp));
             ObserverError::Rename { path: socket_path.to_path_buf(), source }
         })?;
-        bound
+        Ok((bound, meta.dev(), meta.ino()))
     } else {
         if let Ok(meta) = std::fs::symlink_metadata(socket_path)
             && meta.file_type().is_socket()
@@ -1071,17 +1306,16 @@ fn bind_observer_socket(
         }
         let bound = tokio::net::UnixListener::bind(socket_path)
             .map_err(|source| ObserverError::Bind { path: socket_path.to_path_buf(), source })?;
-        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(socket_mode))
-            .map_err(|source| ObserverError::Permissions {
-                path: socket_path.to_path_buf(),
-                source,
-            })?;
-        bound
-    };
-
-    let meta = std::fs::symlink_metadata(socket_path)
-        .map_err(|source| ObserverError::Bind { path: socket_path.to_path_buf(), source })?;
-    Ok((listener, meta.dev(), meta.ino()))
+        std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(mode_bits)).map_err(
+            |source| {
+                drop(std::fs::remove_file(socket_path));
+                ObserverError::Permissions { path: socket_path.to_path_buf(), source }
+            },
+        )?;
+        let meta = std::fs::symlink_metadata(socket_path)
+            .map_err(|source| ObserverError::Bind { path: socket_path.to_path_buf(), source })?;
+        Ok((bound, meta.dev(), meta.ino()))
+    }
 }
 
 fn cleanup_observer_socket(socket_path: &std::path::Path, expected_dev: u64, expected_ino: u64) {
@@ -1089,8 +1323,10 @@ fn cleanup_observer_socket(socket_path: &std::path::Path, expected_dev: u64, exp
         && meta.file_type().is_socket()
         && meta.dev() == expected_dev
         && meta.ino() == expected_ino
+        && let Err(error) = std::fs::remove_file(socket_path)
+        && error.kind() != std::io::ErrorKind::NotFound
     {
-        drop(std::fs::remove_file(socket_path));
+        tracing::warn!(path = %socket_path.display(), %error, "failed to unlink observer socket");
     }
 }
 
@@ -1098,21 +1334,56 @@ fn serialize_snapshot_bytes(snapshot: &ObserverSnapshot) -> std::sync::Arc<Vec<u
     match serde_json::to_vec(snapshot) {
         Ok(mut bytes) if bytes.len() < SNAPSHOT_MAX_BYTES => {
             bytes.push(b'\n');
-            std::sync::Arc::new(bytes)
+            assert!(bytes.len() <= SNAPSHOT_MAX_BYTES);
+            return std::sync::Arc::new(bytes);
         },
-        Ok(_) => {
-            let trimmed = ObserverSnapshot {
-                version: snapshot.version,
-                now_ms: snapshot.now_ms,
-                headroom: snapshot.headroom,
-                handlers: Vec::new(),
-            };
-            let mut bytes = serde_json::to_vec(&trimmed).unwrap_or_default();
-            bytes.push(b'\n');
-            std::sync::Arc::new(bytes)
+        Ok(oversized) => {
+            tracing::warn!(
+                bytes = oversized.len(),
+                handlers = snapshot.handlers.len(),
+                "observer snapshot exceeded maximum byte budget; dropping completed handlers"
+            );
         },
         Err(error) => {
             tracing::warn!(%error, "failed to serialize observer snapshot");
+            return std::sync::Arc::new(Vec::new());
+        },
+    }
+
+    let active_only = ObserverSnapshot {
+        version: snapshot.version,
+        instance_id: snapshot.instance_id,
+        now_ms: snapshot.now_ms,
+        headroom: snapshot.headroom,
+        handlers: snapshot.handlers.iter().filter(|h| h.active).cloned().collect(),
+    };
+    if let Ok(mut bytes) = serde_json::to_vec(&active_only)
+        && bytes.len() < SNAPSHOT_MAX_BYTES
+    {
+        bytes.push(b'\n');
+        assert!(bytes.len() <= SNAPSHOT_MAX_BYTES);
+        return std::sync::Arc::new(bytes);
+    }
+
+    let headroom_only = ObserverSnapshot {
+        version: snapshot.version,
+        instance_id: snapshot.instance_id,
+        now_ms: snapshot.now_ms,
+        headroom: snapshot.headroom,
+        handlers: Vec::new(),
+    };
+    match serde_json::to_vec(&headroom_only) {
+        Ok(mut bytes) if bytes.len() < SNAPSHOT_MAX_BYTES => {
+            bytes.push(b'\n');
+            assert!(bytes.len() <= SNAPSHOT_MAX_BYTES);
+            std::sync::Arc::new(bytes)
+        },
+        Ok(_) => {
+            tracing::warn!("headroom-only observer snapshot exceeded maximum byte budget");
+            std::sync::Arc::new(Vec::new())
+        },
+        Err(error) => {
+            tracing::warn!(%error, "failed to serialize trimmed observer snapshot");
             std::sync::Arc::new(Vec::new())
         },
     }
@@ -1122,9 +1393,10 @@ pub async fn serve_observer(
     config: ObserverConfig,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), ObserverError> {
+    assert!(!config.sample_interval.is_zero(), "observer sample interval must be positive");
     let (listener, sock_dev, sock_ino) =
         bind_observer_socket(&config.socket_path, config.socket_mode)?;
-    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
+    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096).max(1);
     let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
     let started = std::time::Instant::now();
 
@@ -1200,13 +1472,20 @@ pub async fn serve_observer(
                         };
                         tokio::spawn(async move {
                             let _permit = permit;
-                            drop(tokio::time::timeout(
+                            let write_res = tokio::time::timeout(
                                 CLIENT_WRITE_TIMEOUT,
                                 async {
                                     stream.write_all(&payload).await?;
                                     stream.shutdown().await
                                 },
-                            ).await);
+                            )
+                            .await;
+                            if let Ok(Err(error)) = write_res
+                                && error.kind() != std::io::ErrorKind::BrokenPipe
+                                && error.kind() != std::io::ErrorKind::ConnectionReset
+                            {
+                                tracing::debug!(%error, "observer client write failed");
+                            }
                         });
                     },
                     Err(error) => {
@@ -1218,7 +1497,9 @@ pub async fn serve_observer(
         }
     }
 
-    drop(sampler_task.await);
+    if let Err(error) = sampler_task.await {
+        tracing::warn!(%error, "observer sampler task failed");
+    }
     drop(listener);
     cleanup_observer_socket(&config.socket_path, sock_dev, sock_ino);
     Ok(())
@@ -1525,7 +1806,7 @@ mod tests {
 
         let snap = state.snapshot();
         assert_eq!(snap.handlers.len(), 3);
-        let by_id: std::collections::BTreeMap<u64, super::ObservedHandler> =
+        let by_id: std::collections::BTreeMap<std::num::NonZeroU64, super::ObservedHandler> =
             snap.handlers.iter().cloned().map(|h| (h.id, h)).collect();
 
         let obs_a = std::collections::BTreeSet::from([drv_a.to_owned()]);
@@ -1587,6 +1868,7 @@ mod tests {
     fn validates_and_rejects_corrupt_or_out_of_bounds_snapshots() {
         let valid = super::ObserverSnapshot {
             version: super::PROTOCOL_VERSION,
+            instance_id: std::num::NonZeroU64::MIN,
             now_ms: 100,
             headroom: super::DaemonHeadroomSnapshot {
                 memory_limit_mib: Some(16_384),
@@ -1597,7 +1879,7 @@ mod tests {
                 cores_free_millicores: Some(16_000),
             },
             handlers: vec![super::ObservedHandler {
-                id: 1,
+                id: std::num::NonZeroU64::MIN,
                 active: true,
                 started_ms: 10,
                 last_seen_ms: 100,
@@ -1623,6 +1905,38 @@ mod tests {
             None
         );
 
+        let mut dup_id = valid.clone();
+        dup_id.handlers.push(dup_id.handlers[0].clone());
+        assert_eq!(super::parse_and_validate_snapshot(&serde_json::to_vec(&dup_id).unwrap()), None);
+
+        let mut dup_drv = valid.clone();
+        dup_drv.handlers[0].derivations.push(sample_drv("ok"));
+        assert_eq!(
+            super::parse_and_validate_snapshot(&serde_json::to_vec(&dup_drv).unwrap()),
+            None
+        );
+
+        let mut future_seen = valid.clone();
+        future_seen.handlers[0].last_seen_ms = 101;
+        assert_eq!(
+            super::parse_and_validate_snapshot(&serde_json::to_vec(&future_seen).unwrap()),
+            None
+        );
+
+        let mut avail_gt_limit = valid.clone();
+        avail_gt_limit.headroom.memory_available_mib = Some(16_385);
+        assert_eq!(
+            super::parse_and_validate_snapshot(&serde_json::to_vec(&avail_gt_limit).unwrap()),
+            None
+        );
+
+        let mut cpu_gt_limit = valid.clone();
+        cpu_gt_limit.headroom.cores_free_millicores = Some(18_001);
+        assert_eq!(
+            super::parse_and_validate_snapshot(&serde_json::to_vec(&cpu_gt_limit).unwrap()),
+            None
+        );
+
         let mut bad_drv = valid;
         bad_drv.handlers[0].derivations = vec!["/etc/passwd".to_owned()];
         assert_eq!(
@@ -1630,8 +1944,261 @@ mod tests {
             None
         );
 
+        assert_eq!(
+            super::parse_and_validate_snapshot(
+                br#"{"version":1,"instance_id":0,"now_ms":0,"headroom":{},"handlers":[]}"#
+            ),
+            None
+        );
         assert_eq!(super::parse_and_validate_snapshot(b"{not json"), None);
         assert_eq!(super::parse_and_validate_snapshot(b""), None);
+    }
+
+    #[test]
+    fn session_survives_observer_restart_and_evicts_stale_handlers() {
+        let inst_a = std::num::NonZeroU64::new(10).unwrap();
+        let inst_b = std::num::NonZeroU64::new(20).unwrap();
+        let id_1 = std::num::NonZeroU64::MIN;
+        let drv = sample_drv("restarted");
+
+        let mut session = super::NixBuildObserverSession::default();
+        session.record_baseline(&super::ObserverSnapshot {
+            version: super::PROTOCOL_VERSION,
+            instance_id: inst_a,
+            now_ms: 5_000,
+            headroom: super::DaemonHeadroomSnapshot::default(),
+            handlers: vec![super::ObservedHandler {
+                id: id_1,
+                active: false,
+                started_ms: 100,
+                last_seen_ms: 200,
+                derivations: vec![drv.clone()],
+                peak_memory_bytes: 10 * super::MIB,
+                cpu_time_usec: 100_000,
+            }],
+        });
+
+        session.record_poll(super::ObserverSnapshot {
+            version: super::PROTOCOL_VERSION,
+            instance_id: inst_b,
+            now_ms: 1_000,
+            headroom: super::DaemonHeadroomSnapshot::default(),
+            handlers: vec![super::ObservedHandler {
+                id: id_1,
+                active: true,
+                started_ms: 100,
+                last_seen_ms: 900,
+                derivations: vec![drv.clone()],
+                peak_memory_bytes: 96 * super::MIB,
+                cpu_time_usec: 800_000,
+            }],
+        });
+
+        let observed = std::collections::BTreeSet::from([drv.clone()]);
+        assert_eq!(
+            session.match_totals(&drv, &observed, std::time::Duration::from_secs(2)),
+            (Some(96 * super::MIB), Some(800_000))
+        );
+
+        let mut no_baseline = super::NixBuildObserverSession::default();
+        no_baseline.record_poll(super::ObserverSnapshot {
+            version: super::PROTOCOL_VERSION,
+            instance_id: inst_a,
+            now_ms: 120_000,
+            headroom: super::DaemonHeadroomSnapshot::default(),
+            handlers: vec![super::ObservedHandler {
+                id: id_1,
+                active: false,
+                started_ms: 1_000,
+                last_seen_ms: 2_000,
+                derivations: vec![drv.clone()],
+                peak_memory_bytes: 64 * super::MIB,
+                cpu_time_usec: 500_000,
+            }],
+        });
+        assert_eq!(
+            no_baseline.match_totals(&drv, &observed, std::time::Duration::from_secs(1)),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn forked_nix_daemon_subcommand_child_is_handler_not_second_root() {
+        let root = std::env::temp_dir().join(format!("garimpo-subcmd-{}", uuid::Uuid::new_v4()));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+
+        write_proc_entry(
+            &proc_root,
+            100,
+            1,
+            "nix",
+            b"/usr/bin/nix\0daemon\0",
+            10,
+            0,
+            0,
+            0,
+            100,
+            16_384,
+            16_384,
+            Some(8_192),
+            &[101],
+        );
+        write_proc_entry(
+            &proc_root,
+            101,
+            100,
+            "nix",
+            b"/usr/bin/nix\0daemon\0",
+            5,
+            0,
+            0,
+            0,
+            200,
+            16_384,
+            16_384,
+            Some(4_096),
+            &[102],
+        );
+        write_proc_entry(
+            &proc_root,
+            102,
+            101,
+            "rustc",
+            b"rustc\0",
+            100,
+            0,
+            0,
+            0,
+            210,
+            65_536,
+            65_536,
+            Some(65_536),
+            &[],
+        );
+
+        let scanned = super::scan_nix_daemon_processes(&proc_root);
+        assert_eq!(scanned.roots.len(), 1);
+        assert_eq!(scanned.roots[0].0, 100);
+        assert_eq!(scanned.handlers.len(), 1);
+        assert_eq!(scanned.handlers[0].0, 101);
+
+        let mut state = super::ObserverState::new(Some(1024 * super::MIB), Some(4_000), None);
+        state.sample_once(&proc_root, &cgroup_root, 0, 4096, 100);
+        write_proc_entry(
+            &proc_root,
+            102,
+            101,
+            "rustc",
+            b"rustc\0",
+            200,
+            0,
+            0,
+            0,
+            210,
+            65_536,
+            65_536,
+            Some(65_536),
+            &[],
+        );
+        state.sample_once(&proc_root, &cgroup_root, 1_000, 4096, 100);
+        let snap = state.snapshot();
+        assert_eq!(snap.headroom.cpu_used_millicores, Some(1_000));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pre_exec_nix_daemon_fork_does_not_inflate_handler_peak_memory() {
+        let root = std::env::temp_dir().join(format!("garimpo-preexec-{}", uuid::Uuid::new_v4()));
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        std::fs::create_dir_all(&proc_root).unwrap();
+        std::fs::create_dir_all(&cgroup_root).unwrap();
+
+        let drv = "/nix/store/44444444444444444444444444444444-small.drv";
+        write_proc_entry(
+            &proc_root,
+            2,
+            1,
+            "nix-daemon",
+            b"nix-daemon\0",
+            10,
+            0,
+            0,
+            0,
+            100,
+            40_960,
+            40_960,
+            Some(20_480),
+            &[10],
+        );
+        write_proc_entry(
+            &proc_root,
+            10,
+            2,
+            "nix-daemon",
+            b"nix-daemon 0\0",
+            5,
+            0,
+            0,
+            0,
+            200,
+            40_960,
+            40_960,
+            Some(4_096),
+            &[11],
+        );
+        std::os::unix::fs::symlink(
+            "/nix/var/log/nix/drvs/44/444444444444444444444444444444-small.drv.bz2",
+            proc_root.join("10/fd/26"),
+        )
+        .unwrap();
+        write_proc_entry(
+            &proc_root,
+            11,
+            10,
+            "nix-daemon",
+            b"nix-daemon 0\0",
+            0,
+            0,
+            0,
+            0,
+            210,
+            40_960,
+            40_960,
+            Some(4_096),
+            &[],
+        );
+
+        let mut state = super::ObserverState::new(Some(1024 * super::MIB), Some(4_000), None);
+        state.sample_once(&proc_root, &cgroup_root, 0, 4096, 100);
+        assert_eq!(state.snapshot().handlers[0].peak_memory_bytes, 0);
+
+        write_proc_entry(
+            &proc_root,
+            11,
+            10,
+            "sh",
+            b"/bin/sh\0-c\0true\0",
+            10,
+            0,
+            0,
+            0,
+            210,
+            8_192,
+            8_192,
+            Some(8_192),
+            &[],
+        );
+        state.sample_once(&proc_root, &cgroup_root, 150, 4096, 100);
+        let snap = state.snapshot();
+        assert_eq!(snap.handlers[0].peak_memory_bytes, 8_192 * 1024);
+        assert_eq!(snap.handlers[0].derivations, vec![drv.to_owned()]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

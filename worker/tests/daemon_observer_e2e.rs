@@ -52,7 +52,11 @@ async fn observer_binary_serves_readonly_snapshot_and_cleans_up_on_sigterm() {
     let mut stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
     let _ = stream.write_all(b"MUTATE /delete/everything\n").await;
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    match stream.read_to_end(&mut raw).await {
+        Ok(_) => {},
+        Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset && !raw.is_empty() => {},
+        Err(error) => panic!("reading observer snapshot failed: {error}"),
+    }
     let snapshot = garimpo_worker::daemon_observer::parse_and_validate_snapshot(&raw).unwrap();
     assert_eq!(snapshot.version, garimpo_worker::daemon_observer::PROTOCOL_VERSION);
     assert_eq!(snapshot.headroom.memory_limit_mib, Some(2_048));
@@ -148,10 +152,7 @@ async fn run_unshared_nix_build(
     let pid = child.id().ok_or_else(|| "spawned nix build has no pid".to_owned())?;
     let sampler = garimpo_worker::resources::ResourceSampler::start(
         pid,
-        garimpo_worker::resources::MeasureTarget::NixBuild {
-            nix_daemon_cgroup: None,
-            nix_daemon_observer: Some(obs_target),
-        },
+        garimpo_worker::resources::MeasureTarget::NixBuildObserver(obs_target),
     );
 
     let mut stderr = child.stderr.take().ok_or_else(|| "missing stderr pipe".to_owned())?;

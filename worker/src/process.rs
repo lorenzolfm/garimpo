@@ -935,13 +935,9 @@ mod tests {
             &step,
             &logs,
             &mut stopper,
-            crate::resources::MeasureTarget::NixBuild {
-                nix_daemon_cgroup: None,
-                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
-                    missing_sock,
-                    drv.to_owned(),
-                )),
-            },
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(missing_sock, drv.to_owned()),
+            ),
         )
         .await;
         assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
@@ -977,13 +973,9 @@ mod tests {
             &step,
             &logs,
             &mut stopper,
-            crate::resources::MeasureTarget::NixBuild {
-                nix_daemon_cgroup: None,
-                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
-                    garbage_sock,
-                    drv.to_owned(),
-                )),
-            },
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(garbage_sock, drv.to_owned()),
+            ),
         )
         .await;
         garbage_stop.cancel();
@@ -1024,13 +1016,9 @@ mod tests {
             &step,
             &logs,
             &mut stopper,
-            crate::resources::MeasureTarget::NixBuild {
-                nix_daemon_cgroup: None,
-                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
-                    stall_sock,
-                    drv.to_owned(),
-                )),
-            },
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(stall_sock, drv.to_owned()),
+            ),
         )
         .await;
         let elapsed = started.elapsed();

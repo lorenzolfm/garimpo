@@ -74,6 +74,10 @@ impl HeadroomSampler {
 
     #[must_use]
     pub fn with_nix_daemon_observer(mut self, socket: Option<std::path::PathBuf>) -> Self {
+        if let Some(path) = socket.as_deref() {
+            assert!(path.is_absolute(), "observer socket path must be absolute");
+            assert!(path.file_name().is_some(), "observer socket path must name a file");
+        }
         self.nix_daemon_observer = socket;
         self
     }
@@ -129,14 +133,22 @@ impl HeadroomSampler {
             }
         };
 
-        if let Some(observer_socket) = self.nix_daemon_observer.as_deref()
-            && let Ok(snapshot) = crate::daemon_observer::fetch_snapshot(
+        if let Some(observer_socket) = self.nix_daemon_observer.as_deref() {
+            match crate::daemon_observer::fetch_snapshot(
                 observer_socket,
                 crate::daemon_observer::OBSERVER_QUERY_TIMEOUT,
             )
             .await
-        {
-            apply_remote_daemon_headroom(&mut report, snapshot.headroom);
+            {
+                Ok(snapshot) => apply_remote_daemon_headroom(&mut report, snapshot.headroom),
+                Err(error) => {
+                    tracing::debug!(
+                        socket = %observer_socket.display(),
+                        ?error,
+                        "nix-daemon observer headroom query failed"
+                    );
+                },
+            }
         }
 
         if report.cores_free_millicores.is_none()
@@ -256,6 +268,8 @@ pub(crate) fn apply_remote_daemon_headroom(
         report.cores_free_millicores =
             min_option_u32([report.cores_free_millicores, Some(bounded)]);
     }
+    assert!(report.memory_available_mib.is_none_or(|v| v <= MEMORY_MIB_MAX));
+    assert!(report.cores_free_millicores.is_none_or(|v| v <= CORES_MILLICORES_MAX));
 }
 
 fn join_within_root(
@@ -984,6 +998,7 @@ Pages speculative:                         2768.
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
         let payload = serde_json::to_vec(&crate::daemon_observer::ObserverSnapshot {
             version: crate::daemon_observer::PROTOCOL_VERSION,
+            instance_id: std::num::NonZeroU64::MIN,
             now_ms: 500,
             headroom: crate::daemon_observer::DaemonHeadroomSnapshot {
                 memory_limit_mib: Some(16_384),
