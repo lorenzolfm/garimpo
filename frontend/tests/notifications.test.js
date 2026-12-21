@@ -119,6 +119,12 @@ describe("/projects/[slug]/notifications route", () => {
   let storedChannels = [];
   /** @type {string | null} */
   let listProblem = null;
+  /** @type {Error | null} */
+  let createError = null;
+  /** @type {Error | null} */
+  let updateError = null;
+  /** @type {typeof import("../src/routes/projects/[slug]/notifications/+page.server")} */
+  let notificationsRoute;
 
   /**
    * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
@@ -234,7 +240,23 @@ describe("/projects/[slug]/notifications route", () => {
         }
         return { channels: storedChannels };
       },
+      CreateNotifyChannel: () => {
+        if (createError !== null) {
+          throw createError;
+        }
+        return { channel: storedChannels[0] };
+      },
+      UpdateNotifyChannel: () => {
+        if (updateError !== null) {
+          throw updateError;
+        }
+        return { channel: storedChannels[0] };
+      },
     });
+
+    notificationsRoute = /** @type {typeof notificationsRoute} */ (
+      await vite.ssrLoadModule("/src/routes/projects/[slug]/notifications/+page.server.ts")
+    );
 
     http = createHttpServer(vite.middlewares);
     http.listen(0, "127.0.0.1");
@@ -245,6 +267,8 @@ describe("/projects/[slug]/notifications route", () => {
 
   beforeEach(() => {
     listProblem = null;
+    createError = null;
+    updateError = null;
     storedChannels = [
       {
         id: 21n,
@@ -377,5 +401,192 @@ describe("/projects/[slug]/notifications route", () => {
 
     assert.match(html, /role="alert"/);
     assert.equal(html.includes("No notification channels configured"), false);
+  });
+
+  it("validates shared channel fields and redacts secrets on create and update", async () => {
+    const locals = {
+      session: {
+        status: "authenticated",
+        publicId: "0195a100-0000-7000-8000-000000000001",
+        totpEnabled: false,
+        token,
+      },
+    };
+    const botToken = "123456789:AAH1234567890_abcdef-12345";
+    const secret = "top-secret-signing-value";
+
+    /** @param {Record<string, string>} fields */
+    function formRequest(fields) {
+      return new Request(`https://garimpo.local/projects/${slug}/notifications`, {
+        method: "POST",
+        body: new URLSearchParams(fields),
+      });
+    }
+
+    const badKindCreate = await notificationsRoute.actions.create(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({ projectId: "7", kind: "slack" }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (badKindCreate).status, 400);
+    assert.deepEqual(/** @type {any} */ (badKindCreate).data, {
+      intent: "error",
+      problem: "Invalid channel kind.",
+    });
+
+    const badKindUpdate = await notificationsRoute.actions.update(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({ projectId: "7", channelId: "21", kind: "slack" }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (badKindUpdate).status, 400);
+    assert.deepEqual(/** @type {any} */ (badKindUpdate).data, {
+      intent: "error",
+      problem: "Invalid channel kind.",
+    });
+
+    const noEventsCreate = await notificationsRoute.actions.create(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({
+          projectId: "7",
+          kind: "telegram",
+          name: "alerts",
+          telegramBotToken: botToken,
+          telegramChatId: "-1001",
+          signingSecret: secret,
+        }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (noEventsCreate).status, 400);
+    assert.equal(
+      /** @type {any} */ (noEventsCreate).data.problem,
+      "Select at least one notification event.",
+    );
+    assert.equal(/** @type {any} */ (noEventsCreate).data.intent, "create");
+    assert.equal("telegramBotToken" in /** @type {any} */ (noEventsCreate).data, false);
+    assert.equal("signingSecret" in /** @type {any} */ (noEventsCreate).data, false);
+
+    const noEventsUpdate = await notificationsRoute.actions.update(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({
+          projectId: "7",
+          channelId: "21",
+          kind: "webhook",
+          name: "ops-pager",
+          signingSecret: secret,
+        }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (noEventsUpdate).status, 400);
+    assert.equal(
+      /** @type {any} */ (noEventsUpdate).data.problem,
+      "Select at least one notification event.",
+    );
+    assert.equal(/** @type {any} */ (noEventsUpdate).data.intent, "update");
+    assert.equal(/** @type {any} */ (noEventsUpdate).data.channelId, "21");
+    assert.equal("telegramBotToken" in /** @type {any} */ (noEventsUpdate).data, false);
+    assert.equal("signingSecret" in /** @type {any} */ (noEventsUpdate).data, false);
+  });
+
+  it("preserves create and update gRPC error mapping and ALREADY_EXISTS copy", async () => {
+    const locals = {
+      session: {
+        status: "authenticated",
+        publicId: "0195a100-0000-7000-8000-000000000001",
+        totpEnabled: false,
+        token,
+      },
+    };
+    const validCreate = () =>
+      new Request(`https://garimpo.local/projects/${slug}/notifications`, {
+        method: "POST",
+        body: new URLSearchParams({
+          projectId: "7",
+          kind: "webhook",
+          name: "ops-pager",
+          webhookUrl: "https://hooks.example.com/ci",
+          notifyOnFailure: "on",
+        }),
+      });
+    const validUpdate = () =>
+      new Request(`https://garimpo.local/projects/${slug}/notifications`, {
+        method: "POST",
+        body: new URLSearchParams({
+          projectId: "7",
+          channelId: "21",
+          kind: "webhook",
+          name: "ops-pager",
+          notifyOnFailure: "on",
+        }),
+      });
+
+    createError = Object.assign(new Error("duplicate"), { code: status.ALREADY_EXISTS });
+    const createDup = await notificationsRoute.actions.create(
+      /** @type {any} */ ({ locals, params: { slug }, request: validCreate() }),
+    );
+    assert.equal(/** @type {any} */ (createDup).status, 409);
+    assert.equal(
+      /** @type {any} */ (createDup).data.problem,
+      "A channel with this name already exists.",
+    );
+
+    createError = Object.assign(new Error("limit"), { code: status.RESOURCE_EXHAUSTED });
+    const createLimit = await notificationsRoute.actions.create(
+      /** @type {any} */ ({ locals, params: { slug }, request: validCreate() }),
+    );
+    assert.equal(/** @type {any} */ (createLimit).status, 409);
+    assert.match(/** @type {any} */ (createLimit).data.problem, /maximum of/);
+
+    createError = Object.assign(new Error("bad field"), { code: status.INVALID_ARGUMENT });
+    const createInvalid = await notificationsRoute.actions.create(
+      /** @type {any} */ ({ locals, params: { slug }, request: validCreate() }),
+    );
+    assert.equal(/** @type {any} */ (createInvalid).status, 400);
+
+    createError = Object.assign(new Error("offline"), { code: status.UNAVAILABLE });
+    const createUnavailable = await notificationsRoute.actions.create(
+      /** @type {any} */ ({ locals, params: { slug }, request: validCreate() }),
+    );
+    assert.equal(/** @type {any} */ (createUnavailable).status, 502);
+
+    updateError = Object.assign(new Error("duplicate"), { code: status.ALREADY_EXISTS });
+    const updateDup = await notificationsRoute.actions.update(
+      /** @type {any} */ ({ locals, params: { slug }, request: validUpdate() }),
+    );
+    assert.equal(/** @type {any} */ (updateDup).status, 409);
+    assert.equal(
+      /** @type {any} */ (updateDup).data.problem,
+      "Another channel already uses that name.",
+    );
+
+    updateError = Object.assign(new Error("missing"), { code: status.NOT_FOUND });
+    const updateMissing = await notificationsRoute.actions.update(
+      /** @type {any} */ ({ locals, params: { slug }, request: validUpdate() }),
+    );
+    assert.equal(/** @type {any} */ (updateMissing).status, 404);
+    assert.deepEqual(/** @type {any} */ (updateMissing).data, {
+      intent: "error",
+      problem: "Channel not found or deleted.",
+    });
+
+    updateError = Object.assign(new Error("bad field"), { code: status.INVALID_ARGUMENT });
+    const updateInvalid = await notificationsRoute.actions.update(
+      /** @type {any} */ ({ locals, params: { slug }, request: validUpdate() }),
+    );
+    assert.equal(/** @type {any} */ (updateInvalid).status, 400);
+
+    updateError = Object.assign(new Error("offline"), { code: status.UNAVAILABLE });
+    const updateUnavailable = await notificationsRoute.actions.update(
+      /** @type {any} */ ({ locals, params: { slug }, request: validUpdate() }),
+    );
+    assert.equal(/** @type {any} */ (updateUnavailable).status, 502);
   });
 });
