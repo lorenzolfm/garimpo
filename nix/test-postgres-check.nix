@@ -295,11 +295,18 @@ pkgs.runCommand "garimpo-test-postgres"
     stale_reaper_ignores_recreated_directory() {
       GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 test-postgres up > /dev/null
       old_reaper="$(cat "$directory/reaper.pid")"
+      kill -STOP "$old_reaper"
       mv "$directory" "$directory.old"
       GARIMPO_TEST_POSTGRES_IDLE_SECONDS=0 test-postgres up > /dev/null
       new_postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
-      expect_stopped "$old_reaper" "the stale reaper"
-      sleep 3
+      (
+        exec 6< "$directory/lock"
+        flock 6
+        echo replacement > "$directory/reaper.idle"
+        kill -CONT "$old_reaper"
+        expect_stopped "$old_reaper" "the stale reaper"
+        [ -s "$directory/reaper.idle" ] || fail "stale reaper erased the new idle checkpoint"
+      )
       kill -0 "$new_postmaster" || fail "stale reaper stopped a recreated cluster"
       pg_ctl stop --silent --pgdata="$directory.old/data" --mode=fast --wait
       rm -rf "$directory.old"

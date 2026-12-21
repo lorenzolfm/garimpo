@@ -159,9 +159,13 @@ pkgs.writeShellApplication {
 
     reap_when_idle() {
       trap "" HUP
-      cd /
       local directory_identity="$1"
-      local checkpoint="$directory/reaper.idle" since expected=""
+      [[ "$directory_identity" = "directory $(id -u) 700 "* ]] || return 1
+      [[ "$idle_timeout" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+      cd -- "$directory" || return 0
+      [ "$(stat --format='%F %u %a %d:%i' .)" = "$directory_identity" ] || return 0
+
+      local checkpoint=reaper.idle since expected=""
       local sessions pg_sessions datid_sum sample current_identity
       local delay=1 poll_seconds_max=30 read_status=0
       local sample_query="SELECT ($client_backends), sum(sessions),
@@ -180,8 +184,8 @@ pkgs.writeShellApplication {
         if (( read_status <= 128 )); then
           return 0
         fi
-        exec 9< "$directory/lock" || exit 0
-        exec 6< "$directory/runs.lock" || exit 0
+        exec 9< lock || exit 0
+        exec 6< runs.lock || exit 0
         if ! flock --nonblock 9 || ! flock --nonblock 6; then
           exec 6>&-
           exec 9>&-
