@@ -8,13 +8,13 @@ const _: () = assert!(DATA_SOURCE_BASE_URL_BYTES_MAX == 512);
 const _: () = assert!(DATA_SOURCE_FEED_UID_BYTES_MAX == 40);
 const _: () = assert!(DATA_SOURCE_FEED_NAME_BYTES_MAX == 256);
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub DataSourceKind as crate::schema::sql_types::DataSourceKind, "data_source_kind" {
         Grafana => "grafana",
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub DataSourceFeedType
         as crate::schema::sql_types::DataSourceFeedType, "data_source_feed_type"
     {
@@ -37,7 +37,7 @@ impl std::str::FromStr for DataSourceFeedType {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub DataSourceCheckOutcome
         as crate::schema::sql_types::DataSourceCheckOutcome, "data_source_check_outcome"
     {
@@ -50,7 +50,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub DataSourceTokenAccess
         as crate::schema::sql_types::DataSourceTokenAccess, "data_source_token_access"
     {
@@ -125,16 +125,16 @@ fn check_feed_name(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DataSourceName as "data_source_name" over DataSourceName, check: check_name
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DataSourceBaseUrl as "data_source_base_url" over DataSourceBaseUrl, check: check_base_url
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DataSourceFeedUid as "data_source_feed_uid" over DataSourceFeedUid, check: check_feed_uid
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     DataSourceFeedName as "data_source_feed_name" over DataSourceFeedName, check: check_feed_name
 );
 

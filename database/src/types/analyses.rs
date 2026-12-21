@@ -5,7 +5,7 @@ pub const ANALYSIS_HARNESS_BYTES_MAX: usize = 32;
 pub const ANALYSIS_MODEL_BYTES_MAX: usize = 64;
 pub const ATTEMPTS_MAX: i16 = 3;
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisKind as crate::schema::sql_types::AnalysisKind, "an", "analysis_kind" {
         Observe => "observe",
         Investigate => "investigate",
@@ -14,7 +14,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisTrigger as crate::schema::sql_types::AnalysisTrigger, "an", "analysis_trigger" {
         Manual => "manual",
         Finding => "finding",
@@ -23,7 +23,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisState as crate::schema::sql_types::AnalysisState, "an", "analysis_state" {
         Queued => "queued",
         Leased => "leased",
@@ -38,7 +38,7 @@ impl AnalysisState {
     pub const OPEN: [Self; 3] = [Self::Queued, Self::Leased, Self::Verifying];
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisFailure as crate::schema::sql_types::AnalysisFailure, "an", "analysis_failure" {
         InvalidResult => "invalid_result",
         HarnessError => "harness_error",
@@ -49,7 +49,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisItem as crate::schema::sql_types::AnalysisItem, "an", "analysis_item" {
         Probe => "probe",
         Insight => "insight",
@@ -57,7 +57,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalysisRejection as crate::schema::sql_types::AnalysisRejection,
     "an", "analysis_rejection" {
         Invalid => "invalid",
@@ -73,7 +73,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub EvidenceMeasure as crate::schema::sql_types::EvidenceMeasure, "an", "evidence_measure" {
         Last => "last",
         Min => "min",
@@ -85,7 +85,7 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub InsightDismissal as crate::schema::sql_types::InsightDismissal, "an", "insight_dismissal" {
         Wrong => "wrong",
         Known => "known",
@@ -93,14 +93,14 @@ crate::types::ci::sql_enum! {
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub BetterDirection as crate::schema::sql_types::BetterDirection, "better_direction" {
         Lower => "lower",
         Higher => "higher",
     }
 }
 
-crate::types::ci::sql_enum! {
+crate::types::diesel_macros::sql_enum! {
     pub AnalystInsightOutcome as crate::schema::sql_types::AnalystInsightOutcome,
     "an", "analyst_insight_outcome" {
         Improved => "improved",
@@ -183,23 +183,23 @@ fn check_analyst_series(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnalystName as "analyst_name" over AnalystName,
     check: check_analyst_name
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnalysisHarness as "analysis_harness" over AnalysisHarness,
     check: check_analysis_harness
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnalysisModel as "analysis_model" over AnalysisModel,
     check: check_analysis_model
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnalystProse as "analyst_prose" over AnalystProse,
     check: check_analyst_prose
 );
-crate::types::domain_text::validated_text_domain!(
+crate::types::diesel_macros::validated_text_domain!(
     AnalystSeries as "analyst_series" over AnalystSeries,
     check: check_analyst_series
 );

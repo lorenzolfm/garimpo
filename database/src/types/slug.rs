@@ -53,50 +53,13 @@ macro_rules! slug_domain {
         $name:ident as $domain:literal over $sql:ident,
         allow_underscore: $allow_underscore:literal
     ) => {
-        #[derive(
-            Debug,
-            Clone,
-            PartialEq,
-            Eq,
-            PartialOrd,
-            Ord,
-            Hash,
-            diesel::expression::AsExpression,
-            diesel::deserialize::FromSqlRow,
-        )]
-        #[diesel(sql_type = crate::schema::sql_types::$sql)]
-        pub struct $name(String);
+        crate::types::diesel_macros::text_newtype!($name as crate::schema::sql_types::$sql);
+        crate::types::diesel_macros::impl_text_try_from_str!($name, error: SlugError);
 
         impl $name {
             #[must_use]
             pub const fn is_valid(text: &str) -> bool {
                 is_valid_words(text, $allow_underscore)
-            }
-
-            #[must_use]
-            pub fn as_str(&self) -> &str {
-                &self.0
-            }
-
-            #[must_use]
-            pub fn into_string(self) -> String {
-                self.0
-            }
-        }
-
-        impl std::ops::Deref for $name {
-            type Target = str;
-
-            fn deref(&self) -> &Self::Target {
-                &self.0
-            }
-        }
-
-        impl TryFrom<&str> for $name {
-            type Error = SlugError;
-
-            fn try_from(text: &str) -> Result<Self, Self::Error> {
-                Self::try_from(text.to_owned())
             }
         }
 
@@ -117,38 +80,11 @@ macro_rules! slug_domain {
             }
         }
 
-        impl std::str::FromStr for $name {
-            type Err = SlugError;
-
-            fn from_str(text: &str) -> Result<Self, Self::Err> {
-                Self::try_from(text.to_owned())
-            }
-        }
-
-        impl diesel::serialize::ToSql<crate::schema::sql_types::$sql, diesel::pg::Pg> for $name {
-            fn to_sql<'bytes>(
-                &'bytes self,
-                out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
-            ) -> diesel::serialize::Result {
-                diesel::serialize::ToSql::<diesel::sql_types::Text, diesel::pg::Pg>::to_sql(
-                    self.0.as_str(),
-                    &mut out.reborrow(),
-                )
-            }
-        }
-
-        impl diesel::deserialize::FromSql<crate::schema::sql_types::$sql, diesel::pg::Pg>
-            for $name
-        {
-            fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-                let text: String = diesel::deserialize::FromSql::<
-                    diesel::sql_types::Text,
-                    diesel::pg::Pg,
-                >::from_sql(bytes)?;
-                Self::try_from(text)
-                    .map_err(|error| format!(concat!("a ", $domain, " that {}"), error).into())
-            }
-        }
+        crate::types::diesel_macros::impl_text_sql!(
+            $name as crate::schema::sql_types::$sql,
+            parse: try_from,
+            domain: $domain
+        );
     };
 }
 
