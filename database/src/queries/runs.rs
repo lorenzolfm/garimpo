@@ -13,11 +13,15 @@ pub const ARTIFACTS_PER_JOB_MAX: i64 = 64;
 pub const ARTIFACT_PAYLOAD_BYTES_MAX: usize = 16_777_216;
 pub const BATCH_TICK_LIMIT: u16 = 64;
 pub const RETENTION_BATCH_MAX: u16 = 500;
+pub const MUTATION_REPORT_JOBS_BATCH_MAX: u16 = JOBS_PER_RUN_MAX;
+const MUTATION_REPORT_CHUNK_JOBS: u16 = 32;
 pub const STOPPED_MUTATION_FLUSH_GRACE: time::Duration = time::Duration::seconds(120);
 
 const _: () = assert!(ARTIFACTS_PER_JOB_MAX > 0);
 const _: () = assert!(ARTIFACT_PAYLOAD_BYTES_MAX > 0);
 const _: () = assert!(STOPPED_MUTATION_FLUSH_GRACE.whole_seconds() > 0);
+const _: () = assert!(MUTATION_REPORT_JOBS_BATCH_MAX > 0);
+const _: () = assert!(MUTATION_REPORT_CHUNK_JOBS > 0);
 
 const fn nonzero_u16(value: u16) -> std::num::NonZeroU16 {
     match std::num::NonZeroU16::new(value) {
@@ -1198,6 +1202,45 @@ pub async fn delete_artifacts_by_ids(
     )
     .execute_at_most(connection, ids.len())
     .await
+}
+
+#[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_artifacts, check_for_backend(diesel::pg::Pg))]
+pub struct MutationReportPayloadRow {
+    pub job_id: crate::types::JobId,
+    #[diesel(select_expression = crate::schema::job_artifact_payloads::content)]
+    #[diesel(select_expression_type = crate::schema::job_artifact_payloads::content)]
+    pub content: Vec<u8>,
+}
+
+pub async fn list_mutation_report_payloads(
+    connection: &mut crate::ReadConnection<'_>,
+    reports: &[(crate::types::JobId, crate::types::ArtifactRelativePath)],
+) -> Result<Vec<MutationReportPayloadRow>, crate::Error> {
+    assert!(reports.len() <= usize::from(MUTATION_REPORT_JOBS_BATCH_MAX));
+    let mut rows = Vec::with_capacity(reports.len());
+    for chunk in reports.chunks(usize::from(MUTATION_REPORT_CHUNK_JOBS)) {
+        let mut query = crate::schema::job_artifacts::table
+            .inner_join(crate::schema::job_artifact_payloads::table)
+            .into_boxed();
+        for (job_id, path) in chunk {
+            query = query.or_filter(
+                crate::schema::job_artifacts::job_id
+                    .eq(job_id)
+                    .and(crate::schema::job_artifacts::relative_path.eq(path)),
+            );
+        }
+        let mut batch: Vec<MutationReportPayloadRow> = query
+            .filter(
+                crate::schema::job_artifacts::kind.eq(crate::types::ArtifactKind::MutationReport),
+            )
+            .select(MutationReportPayloadRow::as_select())
+            .load_up_to(connection, nonzero_u16(MUTATION_REPORT_CHUNK_JOBS))
+            .await?;
+        assert!(batch.len() <= chunk.len());
+        rows.append(&mut batch);
+    }
+    Ok(rows)
 }
 
 pub async fn mutation_report_payload(

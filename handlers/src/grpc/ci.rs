@@ -3012,7 +3012,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget =
+        database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX);
     const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(3);
