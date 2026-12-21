@@ -226,10 +226,13 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     ],
   };
 
-  /** @param {object} [over] */
-  function page(over = {}) {
+  /**
+   * @param {object} [over]
+   * @param {object | null} [form]
+   */
+  function page(over = {}, form = null) {
     return render(observabilityPage, {
-      props: { data: { ...baseData, ...over }, form: null },
+      props: { data: { ...baseData, ...over }, form },
     }).body;
   }
 
@@ -313,5 +316,83 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     const body = page({ dataSources: null, feeds: [], feedsProblem: "Control is unavailable." });
     assert.match(body, /Control is unavailable\./);
     assert.doesNotMatch(body, /no data source is connected/);
+  });
+
+  it("wires CheckboxInput enabled checkboxes, delete trigger IDs, and Stitch-Loop banner", () => {
+    const body = page(
+      {
+        analysis: {
+          enabled: true,
+          budgets: {
+            usedToday: 5,
+            perDayMax: 20,
+            usedTodayByProject: 2,
+            perProjectPerDayMax: 4,
+            resetsAt: "2026-12-20T00:00:00.000Z",
+            spent: null,
+          },
+          analyses: [
+            {
+              publicId: "01900000-0000-7000-8000-0000000000b1",
+              kind: "observe",
+              trigger: "manual",
+              state: "completed",
+              findingFingerprint: null,
+              attempts: 1,
+              attemptsMax: 3,
+              harness: "claude",
+              model: "sonnet",
+              inputTokens: 1000,
+              outputTokens: 200,
+              lastFailure: null,
+              summary: "Proposed one probe.",
+              requestedAt: "2026-12-19T10:00:00.000Z",
+              finishedAt: "2026-12-19T10:00:18.000Z",
+              proposedProbes: [
+                {
+                  publicId: "01900000-0000-7000-8000-0000000000d1",
+                  name: "http-5xx-rate",
+                  kind: "metrics",
+                  query: 'sum(rate(http_requests_total{status=~"5.."}[5m]))',
+                  threshold: { comparator: "gt", value: 0.05 },
+                  windowSeconds: 300,
+                  severity: "warning",
+                  rationale: "Watches sustained 5xx errors.",
+                  pointsEvaluated: 168,
+                  pointsFired: 3,
+                },
+              ],
+              insights: [
+                {
+                  publicId: "01900000-0000-7000-8000-0000000000c1",
+                  severity: "high",
+                  title: "Elevated 5xx responses",
+                  summary: "Three 5m windows exceeded 6%.",
+                  action: "Increase DB_POOL_MAX_CONNS to 32.",
+                  evidence: [],
+                },
+              ],
+              rejections: [],
+            },
+          ],
+        },
+      },
+      {
+        action: "createInsight",
+        created: {
+          title: "Elevated 5xx responses",
+        },
+      },
+    );
+
+    const enabledCheckboxes = body.match(/type="checkbox"[^>]*name="enabled"/g) ?? [];
+    assert.equal(enabledCheckboxes.length, 2, "expected 2 enabled checkboxes via CheckboxInput");
+    assert.match(body, /id="delete-probe-trigger-01900000-0000-7000-8000-000000000091"/);
+    assert.match(body, /Insight added to Stitch-Loop/);
+    assert.match(body, /Open project insights →/);
+    assert.match(body, /href="\/insights\?project=garimpo"/);
+    assert.match(body, /Load into probe editor/);
+    assert.match(body, /Copy query/);
+    assert.match(body, /Track in Stitch-Loop/);
   });
 });
