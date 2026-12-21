@@ -11076,6 +11076,7 @@ command = "echo publish"
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {

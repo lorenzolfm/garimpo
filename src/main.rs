@@ -98,8 +98,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
             crate::commands::WorkerCommand::Revoke { machine },
         )) => {
-            crate::commands::admin_worker_revoke(crate::environment::Settings::read()?, machine)
-                .await?;
+            Box::pin(crate::commands::admin_worker_revoke(
+                crate::environment::Settings::read()?,
+                machine,
+            ))
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(

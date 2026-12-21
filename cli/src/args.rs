@@ -71,14 +71,14 @@ pub struct GlobalOptions {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
     Version,
     Help,
     Run { global: GlobalOptions, command: Box<RunCommand> },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RunCommand {
     List(ListRunsArgs),
     View(ViewRunArgs),
@@ -262,7 +262,7 @@ pub struct LogsArgs {
     pub timestamps: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TriggerRunArgs {
     pub project: ProjectSelector,
     pub ref_name: String,
@@ -759,26 +759,28 @@ fn parse_run_trigger(
     if event != TriggerKind::PullRequest && pr_number.is_some() {
         return Err(UsageError::ConflictingOptions("--pr-number requires --event pull_request"));
     }
-    let trigger =
-        match event {
-            TriggerKind::Manual => crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha },
-            ),
-            TriggerKind::Push => {
-                crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
-                    base_sha,
-                })
+    let trigger = match event {
+        TriggerKind::Manual => {
+            crate::proto::trigger_run_request::Trigger::Manual(crate::proto::ManualTriggerInput {
+                base_sha,
+                inputs: std::collections::HashMap::new(),
+            })
+        },
+        TriggerKind::Push => {
+            crate::proto::trigger_run_request::Trigger::Push(crate::proto::PushTriggerInput {
+                base_sha,
+            })
+        },
+        TriggerKind::Schedule => crate::proto::trigger_run_request::Trigger::Schedule(
+            crate::proto::ScheduleTriggerInput { base_sha },
+        ),
+        TriggerKind::PullRequest => crate::proto::trigger_run_request::Trigger::PullRequest(
+            crate::proto::PullRequestTriggerInput {
+                pr_number: pr_number.ok_or(UsageError::MissingOption("--pr-number"))?,
+                base_sha: base_sha.ok_or(UsageError::MissingOption("--base-sha"))?,
             },
-            TriggerKind::Schedule => crate::proto::trigger_run_request::Trigger::Schedule(
-                crate::proto::ScheduleTriggerInput { base_sha },
-            ),
-            TriggerKind::PullRequest => crate::proto::trigger_run_request::Trigger::PullRequest(
-                crate::proto::PullRequestTriggerInput {
-                    pr_number: pr_number.ok_or(UsageError::MissingOption("--pr-number"))?,
-                    base_sha: base_sha.ok_or(UsageError::MissingOption("--base-sha"))?,
-                },
-            ),
-        };
+        ),
+    };
 
     Ok(Command::Run {
         global,
