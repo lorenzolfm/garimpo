@@ -1444,12 +1444,8 @@ pub(crate) async fn cancel_slot_in_tx(
                 .collect();
             database::queries::schedules::notify_run_changed(connection, run.id).await?;
             if !newly_cancelled.is_empty() {
-                crate::notifications::enqueue_run_notifications(
-                    connection,
-                    run.id,
-                    Some(run.project_id),
-                )
-                .await?;
+                crate::notifications::enqueue_run_notifications(connection, run.id, run.project_id)
+                    .await?;
             }
             events = crate::metrics::resolve_project_terminal_events(
                 connection,

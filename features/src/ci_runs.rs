@@ -134,12 +134,8 @@ pub(crate) async fn conclude_cancelled_run(
         )
         .await?;
     }
-    crate::notifications::enqueue_run_notifications(
-        connection,
-        run.run.id,
-        Some(run.run.project_id),
-    )
-    .await?;
+    crate::notifications::enqueue_run_notifications(connection, run.run.id, run.run.project_id)
+        .await?;
     let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
         .iter()
         .map(|job| {
@@ -856,7 +852,7 @@ pub async fn complete_job_with_summary(
                     crate::notifications::enqueue_run_notifications(
                         connection,
                         run.id,
-                        Some(run.project_id),
+                        run.project_id,
                     )
                     .await?;
                 } else {
@@ -1126,7 +1122,7 @@ pub async fn release_lease(
                         crate::notifications::enqueue_run_notifications(
                             connection,
                             run.id,
-                            Some(run.project_id),
+                            run.project_id,
                         )
                         .await?;
                     } else {
@@ -1237,7 +1233,7 @@ pub async fn release_unstarted_lease(
                         crate::notifications::enqueue_run_notifications(
                             connection,
                             run_ref.run_id,
-                            None,
+                            run_ref.project_id,
                         )
                         .await?;
                     }

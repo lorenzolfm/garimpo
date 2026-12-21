@@ -955,6 +955,143 @@ async fn regression_filtering_branch_trigger_cancelled_and_batch_recovery_preced
         .unwrap();
     let by_id: std::collections::HashMap<_, _> =
         states.into_iter().map(|entry| (entry.run_id, entry.previous_state)).collect();
-    assert_eq!(by_id.get(&first_ok), Some(&database::types::RunState::Failed));
-    assert_eq!(by_id.get(&second_ok), Some(&database::types::RunState::Succeeded));
+    assert_eq!(
+        by_id.get(&first_ok),
+        Some(&database::queries::notifications::ConcludedRunState::Failed)
+    );
+    assert_eq!(
+        by_id.get(&second_ok),
+        Some(&database::queries::notifications::ConcludedRunState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn release_unstarted_lease_with_no_channels_executes_one_notification_query() {
+    let harness = Harness::start().await;
+    let run_row = harness
+        .client
+        .query_one(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+               version, created_at, started_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, 'manual', 'refs/heads/main', $2::text, 'lorenzolfm', 'running',
+               1, now() - interval '2 minutes', now() - interval '2 minutes', now()
+             ) RETURNING id::bigint",
+            &[&*harness.project_id, &HEAD_SHA],
+        )
+        .await
+        .unwrap();
+    let run_id: i64 = run_row.get(0);
+    let job_row = harness
+        .client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               summary_json, created_at, updated_at, lease_expires_at
+             ) VALUES (
+               uuidv7(), $1, 'unit', 'step', '{}', 'x86_64', '{}',
+               '{}', 'leased', 100, 100, $2, 1,
+               '{}', now() - interval '2 minutes', now(), now() + interval '5 minutes'
+             ) RETURNING id::bigint",
+            &[&run_id, &*harness.worker_id],
+        )
+        .await
+        .unwrap();
+    let job_id = database::types::JobId::try_from(job_row.get::<_, i64>(0)).unwrap();
+    let lease_id = database::types::LeaseId::try_from(1_i64).unwrap();
+
+    let (released, queries) = capture_queries(features::ci_runs::release_unstarted_lease(
+        &harness.pool,
+        harness.worker_id,
+        job_id,
+        lease_id,
+    ))
+    .await;
+    assert!(matches!(
+        released.unwrap(),
+        database::queries::ci_runs::ReleaseUnstartedLeaseOutcome::WorkerLost { .. }
+    ));
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 1, "expected 1 notification query, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 0);
+}
+
+#[tokio::test]
+async fn succeeded_run_skips_crash_query_even_when_channel_watches_fuzz_crashes() {
+    let harness = Harness::start().await;
+    harness.create_channel("failure-and-fuzz", true, false, true, None, Vec::new()).await;
+
+    harness.trigger_run().await;
+    let leased = harness.lease_one_job().await;
+    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+        &harness.pool,
+        harness.worker_id,
+        leased.job.id,
+        leased.lease_id,
+        &succeeded(),
+        None,
+        None,
+    ))
+    .await;
+    assert!(matches!(
+        completed.unwrap(),
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 2, "succeeded run must skip crash and recovery queries, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 0);
+}
+
+#[tokio::test]
+async fn batch_queries_deduplicate_inputs_and_use_bounded_subquery_for_previous_state() {
+    let harness = Harness::start().await;
+    harness.telegram_channel().await;
+
+    let first_failed = harness.insert_concluded_run("refs/heads/main", "push", "failed").await;
+    let first_ok = harness.insert_concluded_run("refs/heads/main", "push", "succeeded").await;
+    let second_ok = harness.insert_concluded_run("refs/heads/main", "push", "succeeded").await;
+    let no_prior = harness.insert_concluded_run("refs/heads/other", "push", "succeeded").await;
+    assert!(*first_failed < *first_ok && *first_ok < *second_ok);
+
+    let (channels, runs, states) = harness
+        .pool
+        .write(async move |connection| {
+            let channels =
+                database::queries::notifications::list_enabled_notification_channels_for_projects(
+                    connection,
+                    &[harness.project_id, harness.project_id],
+                )
+                .await?;
+            let runs = database::queries::notifications::load_runs_notification_meta(
+                connection,
+                &[first_ok, first_ok, second_ok],
+            )
+            .await?;
+            let states = database::queries::notifications::load_previous_concluded_states(
+                connection,
+                &[first_ok, first_ok, second_ok, no_prior],
+            )
+            .await?;
+            Ok((channels, runs, states))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(channels.len(), 1);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        states,
+        vec![
+            database::queries::notifications::PreviousConcludedState {
+                run_id: first_ok,
+                previous_state: database::queries::notifications::ConcludedRunState::Failed,
+            },
+            database::queries::notifications::PreviousConcludedState {
+                run_id: second_ok,
+                previous_state: database::queries::notifications::ConcludedRunState::Succeeded,
+            },
+        ]
+    );
 }

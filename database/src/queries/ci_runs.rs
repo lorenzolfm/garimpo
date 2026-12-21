@@ -3414,6 +3414,7 @@ pub struct TerminatedJobWorker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminatedRunRef {
     pub run_id: crate::types::RunId,
+    pub project_id: crate::types::ProjectId,
     pub trigger_event: crate::types::RunTriggerEvent,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
 }
@@ -4146,6 +4147,7 @@ pub async fn release_unstarted_lease(
             reconcile_run_state_locked(connection, run_row, None).await?;
         let terminated_run = reconciled_run.lifecycle.is_terminal().then_some(TerminatedRunRef {
             run_id: reconciled_run.id,
+            project_id: reconciled_run.project_id,
             trigger_event: reconciled_run.trigger.event(),
             github_check_run_id: reconciled_run.github_check_run_id,
         });
@@ -4435,6 +4437,7 @@ pub async fn expire_stale_leases_detailed(
             if reconciled_run.lifecycle.is_terminal() {
                 terminated_runs.push(TerminatedRunRef {
                     run_id: reconciled_run.id,
+                    project_id: reconciled_run.project_id,
                     trigger_event: reconciled_run.trigger.event(),
                     github_check_run_id: reconciled_run.github_check_run_id,
                 });
@@ -4721,6 +4724,7 @@ pub(crate) async fn release_worker_leases(
             if reconciled_run.lifecycle.is_terminal() {
                 terminated_runs.push(TerminatedRunRef {
                     run_id: reconciled_run.id,
+                    project_id: reconciled_run.project_id,
                     trigger_event: reconciled_run.trigger.event(),
                     github_check_run_id: reconciled_run.github_check_run_id,
                 });
