@@ -76,11 +76,18 @@
     return style;
   }
 
+  function assertNeverVariant(value: never): never {
+    throw new Error(`Invariant violation: unknown DataTableVariant ${String(value)}`);
+  }
+
   function resolveVariant(value: DataTableVariant): DataTableVariant {
-    if (value !== "card" && value !== "embedded") {
-      throw new Error(`Invariant violation: unknown DataTableVariant ${String(value)}`);
+    switch (value) {
+      case "card":
+      case "embedded":
+        return value;
+      default:
+        return assertNeverVariant(value);
     }
-    return value;
   }
 
   function resolveAlignClass(align: DataTableAlign | undefined): string {
@@ -111,9 +118,16 @@
       if (column.label.trim().length === 0) {
         throw new Error("Invariant violation: DataTable column label must be non-empty");
       }
+      if (column.title !== undefined && column.title.trim().length === 0) {
+        throw new Error(
+          "Invariant violation: DataTable column title must be non-empty when provided",
+        );
+      }
       resolveAlignClass(column.align);
     }
   }
+
+  const containerClass = $derived(className ? `overflow-hidden ${className}` : "overflow-hidden");
 
   const resolved = $derived.by(() => {
     validateTableProps(caption, columns);
@@ -143,7 +157,7 @@
           {#each columns as column}
             <th
               scope="col"
-              title={column.title || undefined}
+              title={column.title}
               class={[resolved.style.headerCell, resolveAlignClass(column.align), column.class]}
             >
               {column.label}
@@ -159,15 +173,11 @@
 {/snippet}
 
 {#if resolved.variant === "embedded"}
-  <div class={className ? `overflow-hidden ${className}` : "overflow-hidden"}>
+  <div class={containerClass}>
     {@render tableContent()}
   </div>
 {:else}
-  <SurfaceCard
-    as="div"
-    padding="none"
-    class={className ? `overflow-hidden ${className}` : "overflow-hidden"}
-  >
+  <SurfaceCard as="div" padding="none" class={containerClass}>
     {@render tableContent()}
   </SurfaceCard>
 {/if}

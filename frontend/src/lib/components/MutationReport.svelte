@@ -336,6 +336,7 @@
               label="Filter clusters by priority tier"
               hideLabel
               tone="accent"
+              layout="wrap"
               options={priorityTierOptions}
               bind:value={priorityTierFilter}
             />

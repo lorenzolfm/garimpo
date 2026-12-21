@@ -238,6 +238,20 @@ describe("DataTable semantics", () => {
         }).body,
       /unknown DataTableVariant/,
     );
+
+    for (const blankTitle of ["", "   "]) {
+      assert.throws(
+        () =>
+          render(dataTable, {
+            props: {
+              caption: "Blank Title",
+              columns: [{ label: "Name", title: blankTitle }],
+              children: emptyRows,
+            },
+          }).body,
+        /column title must be non-empty/,
+      );
+    }
   });
 
   it("supports embedded variant without SurfaceCard and column title tooltips", () => {

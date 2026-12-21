@@ -29,5 +29,9 @@ export type {
   DataTableVariant,
 } from "./DataTable.svelte";
 export type { LiveRefreshState, LiveRefreshStatus } from "./LiveRefreshControl.svelte";
-export type { SegmentedToggleOption, SegmentedToggleTone } from "./SegmentedToggle.svelte";
+export type {
+  SegmentedToggleLayout,
+  SegmentedToggleOption,
+  SegmentedToggleTone,
+} from "./SegmentedToggle.svelte";
 export type { StatusSize, StatusTone } from "./StatusBadge.svelte";
