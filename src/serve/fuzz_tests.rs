@@ -405,6 +405,8 @@ async fn fuzz_target_planted_crash_reads_back_and_second_run_reuses_corpus() {
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: data_dir.clone(),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(10),
     )
@@ -667,6 +669,8 @@ async fn cancelling_fuzz_run_stops_container_gracefully_and_keeps_corpus() {
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: data_dir.clone(),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
     )
@@ -757,6 +761,8 @@ async fn worker_shutdown_stops_fuzz_gracefully_keeps_corpus_and_requeues_job() {
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: data_dir.clone(),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(10),
     )
@@ -958,6 +964,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 podman: false,
                 docker: false,
                 fuzz: true,
+                batch_lane: None,
             }),
             labels: Vec::new(),
             max_concurrency: 1,
@@ -1042,6 +1049,8 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: live_data,
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
     )
@@ -1192,6 +1201,7 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
                 podman: false,
                 docker: false,
                 fuzz: true,
+                batch_lane: None,
             }),
             labels: Vec::new(),
             max_concurrency: 1,
@@ -1430,6 +1440,8 @@ async fn fuzz_results_group_recurring_crashes_compare_previous_run_and_acknowled
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: data_dir.clone(),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(30),
     )
@@ -1678,6 +1690,8 @@ esac
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary },
             data_dir: temp.path().join("data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(6),
     )
@@ -2281,6 +2295,8 @@ esac
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary: podman },
             data_dir: temp.path().join("data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2656,6 +2672,8 @@ esac
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary },
             data_dir: temp.path().join("data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
     )
@@ -3002,6 +3020,8 @@ ci_slot_weight = 3
         batch: Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Local,
             data_dir: temp.path().join("batch-data"),
+            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

@@ -11,6 +11,7 @@ pub const JOB_RUN_DURATION: &str = "garimpo.job.run.duration";
 pub const GITHUB_WEBHOOKS: &str = "garimpo.github.webhooks";
 pub const GITHUB_WEBHOOKS_RECOVERED: &str = "garimpo.github.webhooks.recovered";
 pub const GITHUB_CHECK_RUN_FAILURES: &str = "garimpo.github.check_run.failures";
+pub const GITHUB_PULL_REQUESTS: &str = "garimpo.github.pull_requests";
 pub const WORKER_NIX_BUILDS: &str = "garimpo.worker.nix.builds";
 pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
 pub const WORKER_PHASE_DURATION: &str = "garimpo.worker.phase.duration";
@@ -27,6 +28,8 @@ pub const ATTR_CHECK_RUN_STAGE: &str = "check_run.stage";
 pub const ATTR_NIX_BUILD_RESULT: &str = "nix.build.result";
 pub const ATTR_EVAL_CACHE_STATUS: &str = "eval.cache.status";
 pub const ATTR_WORKER_PHASE: &str = "worker.phase";
+pub const ATTR_PULL_REQUEST_AUTHOR: &str = "pull_request.author";
+pub const ATTR_PULL_REQUEST_STATE: &str = "pull_request.state";
 
 pub const QUEUE_WAIT_BUCKETS: [f64; 13] =
     [0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
@@ -45,6 +48,8 @@ pub const WORKER_PHASE_DURATION_MAX: std::time::Duration = std::time::Duration::
 pub const WORKER_LOG_BYTES_LOST_MAX: u64 = 16 * 1024 * 1024 * 1024;
 
 pub const SHOWN_JOBS_MAX: usize = 2048;
+pub const SHOWN_PULL_REQUESTS_MAX: usize =
+    database::queries::pull_requests::COUNTED_PULL_REQUEST_ROWS_MAX;
 pub const OVERDUE_LEASE_AFTER: database::queries::metrics::OverdueAfter =
     database::queries::metrics::OverdueAfter::new(std::time::Duration::from_secs(60));
 
@@ -969,13 +974,40 @@ pub fn worker_blocked_ci_slots_points(
     points
 }
 
+pub type PullRequestGaugePoint = (
+    database::types::ProjectSlug,
+    database::queries::pull_requests::PullRequestAuthorLabel,
+    database::types::PullRequestState,
+);
+
+#[must_use]
+pub fn pull_request_gauge_points(
+    counts: &[database::queries::pull_requests::PullRequestAuthorCount],
+    shown: &std::collections::BTreeSet<PullRequestGaugePoint>,
+) -> std::collections::BTreeMap<PullRequestGaugePoint, u64> {
+    assert!(shown.len() <= SHOWN_PULL_REQUESTS_MAX);
+    assert!(counts.len() <= SHOWN_PULL_REQUESTS_MAX);
+    let mut points: std::collections::BTreeMap<PullRequestGaugePoint, u64> =
+        shown.iter().map(|point| (point.clone(), 0)).collect();
+    for entry in counts {
+        points.insert(
+            (entry.project_slug.clone(), entry.author.clone(), entry.state),
+            entry.pull_requests,
+        );
+    }
+    assert!(points.len() <= shown.len() + counts.len());
+    points
+}
+
 pub struct DomainGauges {
     jobs: opentelemetry::metrics::Gauge<u64>,
     leases_overdue: opentelemetry::metrics::Gauge<u64>,
     workers: opentelemetry::metrics::Gauge<u64>,
     worker_ci_slots_blocked: opentelemetry::metrics::Gauge<u64>,
+    pull_requests: opentelemetry::metrics::Gauge<u64>,
     shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
     shown_workers: std::collections::BTreeSet<database::types::WorkerName>,
+    shown_pull_requests: std::collections::BTreeSet<PullRequestGaugePoint>,
 }
 
 impl Default for DomainGauges {
@@ -1019,13 +1051,23 @@ impl DomainGauges {
                  from the leader alone",
             )
             .build();
+        let pull_requests = meter
+            .u64_gauge(GITHUB_PULL_REQUESTS)
+            .with_unit("{pull_request}")
+            .with_description(
+                "GitHub pull requests per project, author (top 8 plus other), and state, \
+                 from the leader alone",
+            )
+            .build();
         Self {
             jobs,
             leases_overdue,
             workers,
             worker_ci_slots_blocked,
+            pull_requests,
             shown_jobs: std::collections::BTreeSet::new(),
             shown_workers: std::collections::BTreeSet::new(),
+            shown_pull_requests: std::collections::BTreeSet::new(),
         }
     }
 
@@ -1035,6 +1077,7 @@ impl DomainGauges {
         workers: &[database::queries::metrics::WorkerStatusCount],
         blocked_slots: &[database::queries::metrics::WorkerBlockedCiSlots],
         overdue_leases: database::queries::metrics::OverdueJobLeases,
+        pull_requests: &[database::queries::pull_requests::PullRequestAuthorCount],
     ) {
         if jobs.more {
             tracing::warn!("more job state groups exist than the gauge counts");
@@ -1082,6 +1125,21 @@ impl DomainGauges {
             .map(|entry| entry.worker_name.clone())
             .take(usize::from(database::queries::metrics::COUNTED_WORKERS_MAX))
             .collect();
+
+        let pr_points = pull_request_gauge_points(pull_requests, &self.shown_pull_requests);
+        for ((project_slug, author, state), count) in &pr_points {
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**project_slug).to_owned()),
+                opentelemetry::KeyValue::new(ATTR_PULL_REQUEST_AUTHOR, author.as_str().to_owned()),
+                opentelemetry::KeyValue::new(ATTR_PULL_REQUEST_STATE, state.as_str()),
+            ];
+            self.pull_requests.record(*count, &attributes);
+        }
+        self.shown_pull_requests = pull_requests
+            .iter()
+            .map(|entry| (entry.project_slug.clone(), entry.author.clone(), entry.state))
+            .take(SHOWN_PULL_REQUESTS_MAX)
+            .collect();
     }
 }
 
@@ -1089,7 +1147,7 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, workers, blocked_slots, overdue_leases) = pool
+    let (jobs, workers, blocked_slots, overdue_leases, pull_requests) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
             let workers = database::queries::metrics::count_workers_by_status(connection).await?;
@@ -1100,10 +1158,12 @@ pub async fn sample_domain_gauges(
                 OVERDUE_LEASE_AFTER,
             )
             .await?;
-            Ok((jobs, workers, blocked_slots, overdue_leases))
+            let pull_requests =
+                database::queries::pull_requests::count_pull_requests_by_author(connection).await?;
+            Ok((jobs, workers, blocked_slots, overdue_leases, pull_requests))
         })
         .await?;
-    gauges.record(jobs, &workers, &blocked_slots, overdue_leases);
+    gauges.record(jobs, &workers, &blocked_slots, overdue_leases, &pull_requests);
     Ok(())
 }
 
@@ -1214,6 +1274,72 @@ mod tests {
         }];
         let points = crate::metrics::worker_blocked_ci_slots_points(&current, &shown);
         assert_eq!(points, std::collections::BTreeMap::from([(w1, 2), (w2, 0)]));
+    }
+
+    fn author_label(raw: &str) -> database::queries::pull_requests::PullRequestAuthorLabel {
+        database::queries::pull_requests::PullRequestAuthorLabel::from_author(
+            database::types::PullRequestAuthor::try_from(raw).unwrap(),
+        )
+    }
+
+    #[test]
+    fn pull_request_gauge_zeros_dropped_author_series() {
+        let shown = std::collections::BTreeSet::from([
+            (
+                slug("palheiro"),
+                author_label("dropped-author"),
+                database::types::PullRequestState::Open,
+            ),
+            (
+                slug("palheiro"),
+                author_label("google-labs-stitch[bot]"),
+                database::types::PullRequestState::Open,
+            ),
+        ]);
+        let current = [
+            database::queries::pull_requests::PullRequestAuthorCount {
+                project_slug: slug("palheiro"),
+                author: author_label("google-labs-stitch[bot]"),
+                state: database::types::PullRequestState::Open,
+                pull_requests: 53,
+            },
+            database::queries::pull_requests::PullRequestAuthorCount {
+                project_slug: slug("palheiro"),
+                author: database::queries::pull_requests::PullRequestAuthorLabel::other(),
+                state: database::types::PullRequestState::Merged,
+                pull_requests: 4,
+            },
+        ];
+        let points = crate::metrics::pull_request_gauge_points(&current, &shown);
+        assert_eq!(
+            points,
+            std::collections::BTreeMap::from([
+                (
+                    (
+                        slug("palheiro"),
+                        author_label("dropped-author"),
+                        database::types::PullRequestState::Open,
+                    ),
+                    0,
+                ),
+                (
+                    (
+                        slug("palheiro"),
+                        author_label("google-labs-stitch[bot]"),
+                        database::types::PullRequestState::Open,
+                    ),
+                    53,
+                ),
+                (
+                    (
+                        slug("palheiro"),
+                        database::queries::pull_requests::PullRequestAuthorLabel::other(),
+                        database::types::PullRequestState::Merged,
+                    ),
+                    4,
+                ),
+            ])
+        );
     }
 
     #[test]

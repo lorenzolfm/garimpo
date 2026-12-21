@@ -309,6 +309,13 @@ async fn serve(
             trusted_senders: std::sync::Arc::clone(&webhook_trusted_senders),
         }
     });
+    let pull_request_sync_github: Option<
+        std::sync::Arc<dyn features::pull_request_sync::PullRequestLister>,
+    > = github_client.as_ref().map(|client| {
+        let cloned = std::sync::Arc::clone(client);
+        let lister: std::sync::Arc<dyn features::pull_request_sync::PullRequestLister> = cloned;
+        lister
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -580,6 +587,7 @@ async fn serve(
                 leader_outbox,
                 leader_reaper,
                 webhook_recovery,
+                pull_request_sync_github,
                 leader_sessions,
                 outbox_addresses,
                 leader_draining,

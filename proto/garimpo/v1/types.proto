@@ -145,6 +145,11 @@ enum InsightOptionEffort {
   INSIGHT_OPTION_EFFORT_HIGH = 3;
 }
 
+message BatchLaneCapacity {
+  uint32 max_cpu_millicores = 1;
+  uint32 max_memory_mib = 2;
+}
+
 message WorkerCapabilities {
   bool nix = 1;
   bool nix_eval_jobs = 2;
@@ -152,6 +157,7 @@ message WorkerCapabilities {
   bool docker = 4;
   reserved 5;
   bool fuzz = 6;
+  optional BatchLaneCapacity batch_lane = 7;
 }
 
 message WorkerHardware {

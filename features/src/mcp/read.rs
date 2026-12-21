@@ -64,6 +64,7 @@ pub struct ScheduleSummary {
     pub schedule: database::queries::schedules::ScheduleRow,
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
+    pub last_run: Option<database::queries::schedules::ScheduleLastRun>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -294,6 +295,12 @@ pub async fn list_schedules(
             .map(|row| (row.id, row.public_id))
             .collect();
 
+        let schedule_ids: Vec<database::types::ScheduleId> =
+            schedule_rows.iter().map(|row| row.id).collect();
+        let mut last_runs =
+            database::queries::schedules::list_last_runs_for_schedules(connection, &schedule_ids)
+                .await?;
+
         let schedules = schedule_rows
             .into_iter()
             .map(|schedule| {
@@ -302,10 +309,12 @@ pub async fn list_schedules(
                 else {
                     unreachable!("schedules.project_id references an existing project");
                 };
+                let last_run = last_runs.remove(&schedule.id);
                 ScheduleSummary {
                     schedule,
                     project_public_id: *project_public_id,
                     project_slug: project_slug.clone(),
+                    last_run,
                 }
             })
             .collect();

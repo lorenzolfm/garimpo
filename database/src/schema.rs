@@ -442,6 +442,14 @@ pub mod sql_types {
     pub struct ProjectVisibility;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pull_request_author"))]
+    pub struct PullRequestAuthor;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "pull_request_state"))]
+    pub struct PullRequestState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "run_cancel_reason"))]
     pub struct RunCancelReason;
 
@@ -1658,6 +1666,31 @@ diesel::table! {
 }
 
 diesel::table! {
+    project_pull_request_syncs (project_id) {
+        project_id -> Int8,
+        backfilled_at -> Timestamptz,
+        watermark_at -> Timestamptz,
+        last_synced_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::PositiveBigint;
+    use super::sql_types::PullRequestAuthor;
+    use super::sql_types::PullRequestState;
+
+    project_pull_requests (project_id, number) {
+        project_id -> Int8,
+        number -> PositiveBigint,
+        author -> PullRequestAuthor,
+        state -> PullRequestState,
+        github_updated_at -> Timestamptz,
+        synced_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::SecretName;
     use super::sql_types::BranchPattern;
@@ -2002,6 +2035,8 @@ diesel::table! {
         last_ci_lease_promoted -> Nullable<Tautology>,
         last_batch_lease_promoted -> Nullable<Tautology>,
         fallback -> Nullable<Tautology>,
+        batch_max_cpu_millicores -> Nullable<PositiveInteger>,
+        batch_max_memory_mib -> Nullable<PositiveInteger>,
     }
 }
 
@@ -2062,6 +2097,8 @@ diesel::joinable!(project_analysis_opt_ins -> project_observability (project_id)
 diesel::joinable!(project_notification_channels -> projects (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
+diesel::joinable!(project_pull_request_syncs -> projects (project_id));
+diesel::joinable!(project_pull_requests -> projects (project_id));
 diesel::joinable!(project_secrets -> projects (project_id));
 diesel::joinable!(run_annotations -> jobs (job_id));
 diesel::joinable!(runs -> projects (project_id));

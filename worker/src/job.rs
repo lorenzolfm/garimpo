@@ -2146,6 +2146,82 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
     )
 }
 
+const BATCH_REFUSAL_SUMMARY_BYTES_MAX: usize = 2_048;
+const BATCH_REFUSAL_REASON_BYTES_MAX: usize = 128;
+
+const _: () = assert!(BATCH_REFUSAL_REASON_BYTES_MAX > 0);
+const _: () = assert!(BATCH_REFUSAL_REASON_BYTES_MAX < BATCH_REFUSAL_SUMMARY_BYTES_MAX);
+const _: () = assert!(BATCH_REFUSAL_SUMMARY_BYTES_MAX <= 65_535);
+
+fn sanitize_single_line(raw: &str, max_bytes: usize) -> String {
+    let mut out = String::with_capacity(raw.len().min(max_bytes));
+    for word in
+        raw.split(|ch: char| ch.is_whitespace() || ch.is_control()).filter(|word| !word.is_empty())
+    {
+        if !out.is_empty() {
+            if out.len() >= max_bytes {
+                break;
+            }
+            out.push(' ');
+        }
+        let remaining = max_bytes - out.len();
+        let slice = &word[..word.floor_char_boundary(remaining)];
+        out.push_str(slice);
+        if slice.len() < word.len() {
+            break;
+        }
+    }
+    while out.ends_with(' ') {
+        out.pop();
+    }
+    assert!(out.len() <= max_bytes);
+    assert!(!out.contains('\0'));
+    out
+}
+
+fn batch_job_refused(spec: &runner::RunSpec, status: u16, reason: &str, message: &str) -> Ending {
+    let kind = match spec.kind {
+        runner::RunKind::Fuzz => "Fuzz",
+        runner::RunKind::Mutation => "Mutation",
+    };
+    let target = sanitize_single_line(&spec.target_name, runner::spec::METADATA_VALUE_BYTES_MAX);
+    let clean_reason = sanitize_single_line(reason, BATCH_REFUSAL_REASON_BYTES_MAX);
+    let reason_label = if clean_reason.is_empty() { "Refused" } else { clean_reason.as_str() };
+    let prefix = format!(
+        "{kind} target `{target}` batch Job was refused by the cluster \
+         (HTTP {status} {reason_label})"
+    );
+    let detail_budget = BATCH_REFUSAL_SUMMARY_BYTES_MAX.saturating_sub(prefix.len() + 2);
+    let detail = sanitize_single_line(message, detail_budget);
+    let summary =
+        if detail.is_empty() { format!("{prefix}.") } else { format!("{prefix}: {detail}") };
+    assert!(summary.len() <= BATCH_REFUSAL_SUMMARY_BYTES_MAX);
+    assert!(!summary.contains('\0'));
+    failed(None, summary)
+}
+
+fn classify_batch_error(
+    spec: &runner::RunSpec,
+    elapsed: std::time::Duration,
+    error: &crate::batch::BatchError,
+) -> Ending {
+    if is_permanent_batch_spec_error(error) {
+        return failed(None, format!("invalid batch job spec: {error}"));
+    }
+    if let crate::batch::BatchError::Runner(runner::RunnerError::JobRefused {
+        status,
+        reason,
+        message,
+    }) = error
+    {
+        return batch_job_refused(spec, *status, reason, message);
+    }
+    if let crate::batch::BatchError::NeverStarted(block) = error {
+        return never_started(spec, elapsed, block);
+    }
+    infra_failed(format!("batch job runner failed: {error}"))
+}
+
 fn never_started(
     spec: &runner::RunSpec,
     elapsed: std::time::Duration,
@@ -2622,13 +2698,7 @@ async fn execute_batch(
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
             }
-            if is_permanent_batch_spec_error(&error) {
-                return (failed(None, format!("invalid batch job spec: {error}")), stats);
-            }
-            if let crate::batch::BatchError::NeverStarted(block) = &error {
-                return (never_started(&spec, started.elapsed(), block), stats);
-            }
-            return (infra_failed(format!("batch job runner failed: {error}")), stats);
+            return (classify_batch_error(&spec, started.elapsed(), &error), stats);
         },
     };
     let elapsed = elapsed_text(started.elapsed());
@@ -10568,6 +10638,91 @@ command = \"true\"
                 .to_owned(),
             ),
         );
+    }
+
+    #[test]
+    fn refused_batch_job_ends_as_failed_with_reason_not_infra_failed() {
+        let job = crate::proto::Job {
+            id: 2,
+            kind: i32::from(crate::proto::JobKind::Mutation),
+            spec_json: concat!(
+                r#"{"target":"garimpo-mutants","#,
+                r#""image":"ghcr.io/lorenzolfm/garimpo-mutants:main","#,
+                r#""cpu_millicores":2000,"memory_mib":1536}"#,
+            )
+            .to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 2,
+            project_id: 1,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let parsed = crate::job::parse_batch_job_spec(&job, &run, &project, 1).unwrap();
+        let refused = crate::batch::BatchError::Runner(runner::RunnerError::JobRefused {
+            status: 422,
+            reason: "Invalid".to_owned(),
+            message: "Batch requests must equal limits and fit the garimpo-batch CPU and \
+                      memory quota."
+                .to_owned(),
+        });
+
+        let ending = crate::job::classify_batch_error(
+            &parsed.spec,
+            std::time::Duration::from_millis(40),
+            &refused,
+        );
+        assert_eq!(
+            summary(&ending),
+            (
+                "failed",
+                None,
+                concat!(
+                    "Mutation target `garimpo-mutants` batch Job was refused by the cluster ",
+                    "(HTTP 422 Invalid): Batch requests must equal limits and fit the ",
+                    "garimpo-batch CPU and memory quota.",
+                )
+                .to_owned(),
+            ),
+        );
+
+        let transient = crate::batch::BatchError::Runner(runner::RunnerError::KubernetesApi {
+            status: 500,
+            reason: "InternalError".to_owned(),
+            message: "etcd timeout".to_owned(),
+        });
+        let infra = crate::job::classify_batch_error(
+            &parsed.spec,
+            std::time::Duration::from_millis(40),
+            &transient,
+        );
+        assert!(matches!(
+            infra,
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+                _
+            ))
+        ));
+
+        let dirty = crate::batch::BatchError::Runner(runner::RunnerError::JobRefused {
+            status: 403,
+            reason: "Forbidden\0\nExtra".to_owned(),
+            message: format!("line one\0\nline two {}", "é".repeat(4_000)),
+        });
+        let sanitized = crate::job::classify_batch_error(
+            &parsed.spec,
+            std::time::Duration::from_millis(40),
+            &dirty,
+        );
+        let (state, code, text) = summary(&sanitized);
+        assert_eq!(state, "failed");
+        assert_eq!(code, None);
+        assert!(text.len() <= crate::job::BATCH_REFUSAL_SUMMARY_BYTES_MAX);
+        assert!(!text.contains('\0'));
+        assert!(!text.contains('\n'));
+        assert!(text.contains("(HTTP 403 Forbidden Extra): line one line two"));
     }
 
     #[test]

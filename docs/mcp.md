@@ -181,7 +181,7 @@ List recurring fuzz/mutation schedules and upcoming agenda slots per project and
 | `include_cancelled` | boolean | no | `false` | Include cancelled slots in `upcoming_slots`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum schedules and maximum upcoming slots returned. |
 
-**Returns:** `{ schedules: [{ public_id, project_public_id, project_slug, kind, capacity_unit, days_of_week, days, start_minute_of_day, start_time, time_zone, duration_seconds, enabled, created_at, updated_at }], upcoming_slots: [{ public_id, schedule_public_id, schedule_date, project_public_id, project_slug, kind, capacity_unit, starts_at, ends_at, status, run_id, run_public_id, created_at, updated_at }], window_start, window_end, schedules_truncated, slots_truncated }`.
+**Returns:** `{ schedules: [{ public_id, project_public_id, project_slug, kind, capacity_unit, days_of_week, days, start_minute_of_day, start_time, time_zone, duration_seconds, enabled, last_run: { run_id, run_public_id, state, started_at, finished_at, failure_reason } | null, created_at, updated_at }], upcoming_slots: [{ public_id, schedule_public_id, schedule_date, project_public_id, project_slug, kind, capacity_unit, starts_at, ends_at, status, run_id, run_public_id, created_at, updated_at }], window_start, window_end, schedules_truncated, slots_truncated }`.
 
 ### `list_fuzz_targets_and_runs`
 
@@ -207,7 +207,7 @@ Summarize recent mutation runs newest-first with killed vs surviving mutant coun
 | `limit` | integer (`1..=50`) | no | `25` | Maximum mutation runs to return. |
 | `survivors_per_run` | integer (`1..=25`) | no | `10` | Maximum surviving mutants included per run. |
 
-**Returns:** `{ runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, killed, surviving, timeout, unviable, tested, total, baseline_failed, top_surviving_mutants: [{ package, file, line, column, function_name, replacement, genre }], surviving_mutants_truncated, created_at, started_at, finished_at }], next_before_job_id }`.
+**Returns:** `{ runs: [{ job_id, job_public_id, run_id, run_public_id, project_public_id, project_slug, target_name, job_name, head_sha, state, summary_markdown, killed, surviving, timeout, unviable, tested, total, baseline_failed, top_surviving_mutants: [{ package, file, line, column, function_name, replacement, genre }], surviving_mutants_truncated, created_at, started_at, finished_at }], next_before_job_id }`.
 
 ### `list_insights`
 

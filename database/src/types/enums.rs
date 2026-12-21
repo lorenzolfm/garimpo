@@ -774,6 +774,40 @@ impl AnnotationStyle {
 
 impl_pg_enum!(AnnotationStyle as "annotation_style" over AnnotationStyle);
 
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::PullRequestState)]
+pub enum PullRequestState {
+    Open,
+    Merged,
+    Closed,
+}
+
+impl PullRequestState {
+    pub const ALL: &[Self] = &[Self::Open, Self::Merged, Self::Closed];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Merged => "merged",
+            Self::Closed => "closed",
+        }
+    }
+}
+
+impl_pg_enum!(PullRequestState as "pull_request_state" over PullRequestState);
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -825,6 +859,9 @@ mod tests {
         }
         for kind in crate::types::enums::ArtifactKind::ALL {
             assert_eq!(kind.as_str().parse(), Ok(*kind));
+        }
+        for state in crate::types::enums::PullRequestState::ALL {
+            assert_eq!(state.as_str().parse(), Ok(*state));
         }
         assert!("bogus".parse::<crate::types::enums::JobState>().is_err());
         assert!(crate::types::enums::JobKind::Fuzz.is_batch());

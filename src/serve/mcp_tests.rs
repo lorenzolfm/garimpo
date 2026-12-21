@@ -2337,3 +2337,302 @@ async fn observability_mcp_tools_enforce_scope_budget_and_admin_log_auditing() {
 
     closer.close();
 }
+
+#[tokio::test]
+async fn mcp_surfaces_refused_mutation_run_schedule_last_run_and_batch_lane_refusal() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, client) = pool_of(&test_database).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let state = handlers::mcp::McpState::new(pool.clone(), cipher).with_writes(
+        features::mcp::WriteSettings {
+            runs_per_hour: std::num::NonZeroU16::new(2).unwrap(),
+            trigger: None,
+            commit: features::admin_logs::RunningCommit::NONE,
+        },
+    );
+    let router = handlers::mcp::router(state);
+
+    let project = upsert_test_project(&pool, "elo", 411, true).await;
+    let reader = mint_read_token(&pool, "reader", "7d").await;
+    let writer = mint_writer(&pool, "writer").await;
+
+    let config_toml = r#"
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "elo-mutants"
+image = "ghcr.io/lorenzolfm/elo-mutants:latest"
+tool = "cargo_mutants"
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 6000
+memory_mib = 8192
+"#;
+    let sync_outcome = database::within(
+        database::Budget::of(1),
+        features::projects::sync_config(&pool, project.slug, config_toml),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(sync_outcome, features::projects::SyncProjectConfigOutcome::Synced { .. }));
+
+    let created = tool_json(
+        &call_tool(
+            &router,
+            &writer,
+            "create_schedule",
+            serde_json::json!({
+                "project": "elo",
+                "kind": "mutation",
+                "capacity_unit": "homelab-1",
+                "days_of_week": 127,
+                "start_minute_of_day": 120,
+                "time_zone": "UTC",
+                "duration_seconds": 3600,
+                "enabled": true,
+            }),
+        )
+        .await,
+    );
+    let schedule_id = created["schedule"]["public_id"].as_str().unwrap().to_owned();
+
+    let run_outcome = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Schedule,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "garimpo[bot]".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "mutation:elo-mutants".parse().unwrap(),
+                    kind: database::types::JobKind::Mutation,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({ "target": "elo-mutants" }),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let features::runs::TriggerRunOutcome::Created { run, jobs, .. } = run_outcome else {
+        panic!("expected run");
+    };
+    let pair_token = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            Some(database::types::WorkerName::try_from("homelab-small").unwrap()),
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_mins(10),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let paired = database::within(
+        database::Budget::of(1),
+        features::ci_workers::pair_worker(
+            &pool,
+            pair_token.token.as_str(),
+            database::types::WorkerName::try_from("homelab-small").unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(50_000_i64).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            )
+            .with_batch_lane(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores: database::types::PositiveInteger::try_from(2_000).unwrap(),
+                max_memory_mib: database::types::PositiveInteger::try_from(4_096).unwrap(),
+            }),
+            database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } = paired else {
+        panic!("expected paired worker");
+    };
+
+    let refusal = "mutation target `elo-mutants` batch Job was refused by the cluster \
+        (HTTP 422 Invalid): memory limit 8Gi exceeds batch-jobs limit 4Gi";
+    client
+        .execute(
+            "UPDATE runs
+             SET state = 'running',
+                 version = version + 1,
+                 started_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*run.id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE jobs
+             SET state = 'leased',
+                 worker_id = $2,
+                 lease_id = 1,
+                 attempt = 1,
+                 lease_expires_at = now() + INTERVAL '5 minutes',
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*jobs[0].id, &*worker.id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE jobs
+             SET state = 'running',
+                 started_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*jobs[0].id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE jobs
+             SET state = 'failed',
+                 lease_expires_at = NULL,
+                 summary_markdown = $1::text::ci_summary_markdown,
+                 finished_at = now(),
+                 updated_at = now()
+             WHERE id = $2",
+            &[&refusal, &*jobs[0].id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE runs
+             SET state = 'failed',
+                 version = version + 1,
+                 finished_at = now(),
+                 updated_at = now()
+             WHERE id = $1",
+            &[&*run.id],
+        )
+        .await
+        .unwrap();
+    client
+        .execute(
+            "UPDATE slots
+             SET status = 'active',
+                 run_id = $1
+             WHERE id = (
+                 SELECT id FROM slots
+                 WHERE schedule_id = (
+                     SELECT id FROM schedules WHERE public_id = $2::text::uuid
+                 )
+                 ORDER BY starts_at ASC
+                 LIMIT 1
+             )",
+            &[&*run.id, &schedule_id],
+        )
+        .await
+        .unwrap();
+
+    let mutation_runs = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_mutation_runs",
+            serde_json::json!({ "project": "elo", "limit": 5 }),
+        )
+        .await,
+    );
+    let runs_arr = mutation_runs["runs"].as_array().unwrap();
+    assert_eq!(runs_arr.len(), 1);
+    assert_eq!(runs_arr[0]["state"], serde_json::json!("failed"));
+    assert_eq!(runs_arr[0]["summary_markdown"], serde_json::json!(refusal));
+
+    let schedules_json = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "list_schedules",
+            serde_json::json!({ "project": "elo", "horizon_days": 7 }),
+        )
+        .await,
+    );
+    let listed = schedules_json["schedules"].as_array().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0]["last_run"]["run_id"], serde_json::json!(*run.id));
+    assert_eq!(listed[0]["last_run"]["state"], serde_json::json!("failed"));
+    assert_eq!(listed[0]["last_run"]["failure_reason"], serde_json::json!(refusal));
+
+    let oversized_schedule = call_tool(
+        &router,
+        &writer,
+        "create_schedule",
+        serde_json::json!({
+            "project": "elo",
+            "kind": "mutation",
+            "capacity_unit": "homelab-small",
+            "days_of_week": 127,
+            "start_minute_of_day": 180,
+            "time_zone": "UTC",
+            "duration_seconds": 3600,
+            "enabled": true,
+        }),
+    )
+    .await;
+    assert_eq!(oversized_schedule["result"]["isError"], serde_json::json!(true));
+    let err_text = oversized_schedule["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(err_text.contains("elo-mutants"), "{err_text}");
+    assert!(err_text.contains("6000m"), "{err_text}");
+    assert!(err_text.contains("8192 MiB"), "{err_text}");
+    assert!(err_text.contains("2000m"), "{err_text}");
+    assert!(err_text.contains("4096 MiB"), "{err_text}");
+
+    let now = db_now(&client).await;
+    let oversized_slot = call_tool(
+        &router,
+        &writer,
+        "book_slot",
+        serde_json::json!({
+            "project": "elo",
+            "kind": "mutation",
+            "capacity_unit": "homelab-small",
+            "starts_at": rfc3339(now + time::Duration::hours(24)),
+            "ends_at": rfc3339(now + time::Duration::hours(25)),
+        }),
+    )
+    .await;
+    assert_eq!(oversized_slot["result"]["isError"], serde_json::json!(true));
+    let slot_err_text = oversized_slot["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(slot_err_text.contains("elo-mutants"), "{slot_err_text}");
+    assert!(slot_err_text.contains("8192 MiB"), "{slot_err_text}");
+    assert!(slot_err_text.contains("4096 MiB"), "{slot_err_text}");
+
+    let recorded: i64 =
+        client.query_one("SELECT count(*) FROM mcp_schedule_actions", &[]).await.unwrap().get(0);
+    assert_eq!(recorded, 1);
+
+    closer.close();
+}
