@@ -216,7 +216,7 @@ ALTER TABLE workers
 ALTER TABLE jobs
   DROP CONSTRAINT jobs_require_build_slot_never_cached_lane,
   DROP CONSTRAINT jobs_require_build_slot_only_on_nix_build,
-  DROP CONSTRAINT jobs_queued_has_no_lease_lane,
+  DROP CONSTRAINT jobs_lease_lane_requires_worker,
   DROP CONSTRAINT jobs_lease_lane_matches_kind,
   DROP COLUMN require_build_slot,
   DROP COLUMN lease_lane;

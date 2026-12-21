@@ -11380,6 +11380,49 @@ async fn cached_build_lane_demotes_to_build_slot_and_enforces_partition_and_boun
         .await
         .unwrap_err();
     assert_eq!(unset_err.as_db_error().and_then(|e| e.constraint()), Some("jobs_state_transition"));
+    let unleased_run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        2,
+        vec![job_spec("never-leased", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let unleased_id = unleased_run.jobs[0].id;
+    let cancel_lane_err = client
+        .execute(
+            "UPDATE jobs SET state = 'cancelled', finished_at = NOW(), lease_lane = 'build' \
+             WHERE id = $1",
+            &[&*unleased_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cancel_lane_err.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let insert_lane_public_id = database::types::Uuidv7::new(setup.database.now()).to_string();
+    let insert_lane_err = client
+        .execute(
+            "INSERT INTO jobs ( \
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels, \
+               spec_json, state, attempt, max_attempts, worker_id, lease_lane, lease_id, \
+               summary_json, created_at, finished_at, updated_at \
+             ) \
+             SELECT \
+               $1::text::uuid, run_id, 'cancelled-with-lane', kind, depends_on, required_arch, \
+               required_labels, spec_json, 'cancelled', 0, max_attempts, NULL, 'build', 0, \
+               summary_json, created_at, created_at, updated_at \
+             FROM jobs WHERE id = $2",
+            &[&insert_lane_public_id, &*unleased_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        insert_lane_err.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_lease_lane_requires_worker")
+    );
     Ok(())
 }
 

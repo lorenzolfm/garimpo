@@ -506,6 +506,16 @@ impl JobLeaseLane {
             Self::Batch => "batch",
         }
     }
+
+    #[must_use]
+    pub const fn allows_kind(self, kind: JobKind) -> bool {
+        match self {
+            Self::NixEval => matches!(kind, JobKind::NixEval),
+            Self::CachedBuild => matches!(kind, JobKind::NixBuild),
+            Self::Batch => matches!(kind, JobKind::Fuzz | JobKind::Mutation),
+            Self::Build => matches!(kind, JobKind::NixEval | JobKind::NixBuild | JobKind::Step),
+        }
+    }
 }
 
 impl_pg_enum!(JobLeaseLane as "job_lease_lane" over JobLeaseLane);

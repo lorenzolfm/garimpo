@@ -35,6 +35,7 @@ impl GcRoots {
         drv_path: &str,
         outputs: &std::collections::BTreeMap<String, String>,
     ) -> Result<ProtectedPaths, super::NixError> {
+        super::validate_store_path(drv_path)?;
         let io_error = |error: std::io::Error| super::NixError::RootSession(error.to_string());
         let mut guard = self.0.lock().await;
         let session = match guard.as_mut() {
@@ -47,6 +48,9 @@ impl GcRoots {
             super::validate_store_path(path)?;
             let valid = session.lock_path(path).await.map_err(io_error)?;
             all_outputs_local &= valid;
+        }
+        if outputs.is_empty() {
+            assert!(!all_outputs_local);
         }
         Ok(ProtectedPaths { drv_present, all_outputs_local })
     }

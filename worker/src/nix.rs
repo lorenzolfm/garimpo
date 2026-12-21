@@ -629,7 +629,7 @@ pub fn build_nix_build_args(drv_path: &str, rebuild: bool) -> Vec<String> {
 #[must_use]
 pub fn build_nix_cached_dry_run_args(targets: &[String]) -> Vec<String> {
     assert!(!targets.is_empty(), "cached dry-run requires at least one Nix target");
-    let mut args = Vec::with_capacity(7 + targets.len());
+    let mut args = Vec::with_capacity(8 + targets.len());
     args.extend([
         "build".to_owned(),
         "--dry-run".to_owned(),
@@ -638,6 +638,7 @@ pub fn build_nix_cached_dry_run_args(targets: &[String]) -> Vec<String> {
         "0".to_owned(),
         "--log-format".to_owned(),
         "raw".to_owned(),
+        "--".to_owned(),
     ]);
     args.extend(targets.iter().cloned());
     args
@@ -646,13 +647,14 @@ pub fn build_nix_cached_dry_run_args(targets: &[String]) -> Vec<String> {
 #[must_use]
 pub fn build_nix_cached_fetch_args(targets: &[String]) -> Vec<String> {
     assert!(!targets.is_empty(), "cached fetch requires at least one Nix target");
-    let mut args = Vec::with_capacity(5 + targets.len());
+    let mut args = Vec::with_capacity(6 + targets.len());
     args.extend([
         "build".to_owned(),
         "--no-link".to_owned(),
         "--max-jobs".to_owned(),
         "0".to_owned(),
         "--print-build-logs".to_owned(),
+        "--".to_owned(),
     ]);
     args.extend(targets.iter().cloned());
     args
@@ -682,8 +684,8 @@ pub fn format_cached_output_paths(outputs: &std::collections::BTreeMap<String, S
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FetchEstimate {
     pub path_count: u64,
-    pub download_bytes: Option<u64>,
-    pub unpacked_bytes: Option<u64>,
+    pub download_bytes: u64,
+    pub unpacked_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -738,6 +740,8 @@ pub fn parse_nix_size_bytes(raw: &str) -> Option<u64> {
 }
 
 fn parse_fetch_header(line: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    const FETCH_SIZE_PARTS_MAX: usize = 2;
+
     let trimmed = line.trim();
     let (count, rest) = if let Some(rest) = trimmed.strip_prefix("this path will be fetched") {
         (1_u64, rest)
@@ -756,12 +760,23 @@ fn parse_fetch_header(line: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
     let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
     let mut download_bytes = None;
     let mut unpacked_bytes = None;
+    let mut part_count = 0_usize;
     for part in inner.split(',') {
+        part_count += 1;
+        if part_count > FETCH_SIZE_PARTS_MAX {
+            return None;
+        }
         let segment = part.trim();
         if let Some(size_str) = segment.strip_suffix(" download") {
+            if download_bytes.is_some() {
+                return None;
+            }
             download_bytes = Some(parse_nix_size_bytes(size_str)?);
         } else {
             let size_str = segment.strip_suffix(" unpacked")?;
+            if unpacked_bytes.is_some() {
+                return None;
+            }
             unpacked_bytes = Some(parse_nix_size_bytes(size_str)?);
         }
     }
@@ -781,6 +796,10 @@ pub fn parse_dry_run_fetch_plan(stderr: &str) -> DryRunDecision {
             in_fetch_list = false;
             continue;
         }
+        if in_fetch_list && trimmed.starts_with("/nix/store/") {
+            listed_fetch_paths = listed_fetch_paths.saturating_add(1);
+            continue;
+        }
         if trimmed.contains("will be built")
             || trimmed.contains("don't know how to build")
             || trimmed.starts_with("error:")
@@ -797,10 +816,6 @@ pub fn parse_dry_run_fetch_plan(stderr: &str) -> DryRunDecision {
             in_fetch_list = true;
             continue;
         }
-        if in_fetch_list && trimmed.starts_with("/nix/store/") {
-            listed_fetch_paths = listed_fetch_paths.saturating_add(1);
-            continue;
-        }
         in_fetch_list = false;
         if trimmed.starts_with("warning:")
             || trimmed.starts_with("querying info about ")
@@ -813,22 +828,25 @@ pub fn parse_dry_run_fetch_plan(stderr: &str) -> DryRunDecision {
         }
     }
 
+    if let Some(line) = unexpected_line {
+        return DryRunDecision::UnrecognizedOutput {
+            reason: format!("unexpected nix build --dry-run output: {line}"),
+        };
+    }
+
     let Some((header_count, download_bytes, unpacked_bytes)) = fetch_header else {
-        if let Some(line) = unexpected_line {
-            return DryRunDecision::UnrecognizedOutput {
-                reason: format!("unexpected nix build --dry-run output: {line}"),
-            };
-        }
         return DryRunDecision::AlreadyLocal;
     };
 
-    let path_count = header_count.max(listed_fetch_paths);
-    let estimate = FetchEstimate { path_count, download_bytes, unpacked_bytes };
-    if download_bytes.is_none() && unpacked_bytes.is_none() {
+    let (Some(download_bytes), Some(unpacked_bytes)) = (download_bytes, unpacked_bytes) else {
         return DryRunDecision::UnrecognizedOutput {
-            reason: "nix build --dry-run omitted closure download and unpacked sizes".to_owned(),
+            reason: "nix build --dry-run omitted closure download or unpacked size".to_owned(),
         };
-    }
+    };
+
+    let path_count = header_count.max(listed_fetch_paths);
+    assert!(path_count > 0, "parsed fetch header count must be positive");
+    let estimate = FetchEstimate { path_count, download_bytes, unpacked_bytes };
     if path_count > CACHED_FETCH_PATHS_MAX {
         return DryRunDecision::ExceedsBounds {
             estimate,
@@ -838,28 +856,27 @@ pub fn parse_dry_run_fetch_plan(stderr: &str) -> DryRunDecision {
             ),
         };
     }
-    if let Some(download) = download_bytes
-        && download > CACHED_FETCH_DOWNLOAD_BYTES_MAX
-    {
+    if download_bytes > CACHED_FETCH_DOWNLOAD_BYTES_MAX {
         return DryRunDecision::ExceedsBounds {
             estimate,
             reason: format!(
-                "closure download size ({download} bytes) exceeds cached-lane limit of \
+                "closure download size ({download_bytes} bytes) exceeds cached-lane limit of \
                  {CACHED_FETCH_DOWNLOAD_BYTES_MAX} bytes"
             ),
         };
     }
-    if let Some(unpacked) = unpacked_bytes
-        && unpacked > CACHED_FETCH_UNPACKED_BYTES_MAX
-    {
+    if unpacked_bytes > CACHED_FETCH_UNPACKED_BYTES_MAX {
         return DryRunDecision::ExceedsBounds {
             estimate,
             reason: format!(
-                "closure unpacked size ({unpacked} bytes) exceeds cached-lane limit of \
+                "closure unpacked size ({unpacked_bytes} bytes) exceeds cached-lane limit of \
                  {CACHED_FETCH_UNPACKED_BYTES_MAX} bytes"
             ),
         };
     }
+    assert!(estimate.path_count <= CACHED_FETCH_PATHS_MAX);
+    assert!(estimate.download_bytes <= CACHED_FETCH_DOWNLOAD_BYTES_MAX);
+    assert!(estimate.unpacked_bytes <= CACHED_FETCH_UNPACKED_BYTES_MAX);
     DryRunDecision::FetchAllowed(estimate)
 }
 
@@ -2251,8 +2268,8 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             crate::nix::parse_dry_run_fetch_plan(single),
             crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
                 path_count: 1,
-                download_bytes: Some(75_264),
-                unpacked_bytes: Some(202_240),
+                download_bytes: 75_264,
+                unpacked_bytes: 202_240,
             })
         );
 
@@ -2263,8 +2280,8 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             crate::nix::parse_dry_run_fetch_plan(multi),
             crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
                 path_count: 2,
-                download_bytes: Some(11_429_479),
-                unpacked_bytes: Some(52_009_370),
+                download_bytes: 11_429_479,
+                unpacked_bytes: 52_009_370,
             })
         ));
 
@@ -2307,11 +2324,61 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             crate::nix::DryRunDecision::UnrecognizedOutput { .. }
         ));
 
+        let download_only =
+            "these 2 paths will be fetched (10.0 MiB download):\n  /nix/store/abc-a\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(download_only),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let unpacked_only =
+            "these 2 paths will be fetched (10.0 MiB unpacked):\n  /nix/store/abc-a\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(unpacked_only),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let duplicate_download =
+            "these 2 paths will be fetched (1.0 MiB download, 2.0 MiB download):\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(duplicate_download),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let with_extra = concat!(
+            "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n",
+            "  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a\n",
+            "some unrecognized trailing section\n",
+        );
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(with_extra),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let path_with_phrase = concat!(
+            "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n",
+            "  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-will-be-built\n",
+        );
+        assert_eq!(
+            crate::nix::parse_dry_run_fetch_plan(path_with_phrase),
+            crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
+                path_count: 1,
+                download_bytes: 1_048_576,
+                unpacked_bytes: 2_097_152,
+            })
+        );
+
         let mystery = "something unexpected from nix\n";
         assert!(matches!(
             crate::nix::parse_dry_run_fetch_plan(mystery),
             crate::nix::DryRunDecision::UnrecognizedOutput { .. }
         ));
+
+        let targets = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out".to_owned()];
+        let dry_args = crate::nix::build_nix_cached_dry_run_args(&targets);
+        assert_eq!(dry_args[dry_args.len() - 2], "--");
+        let fetch_args = crate::nix::build_nix_cached_fetch_args(&targets);
+        assert_eq!(fetch_args[fetch_args.len() - 2], "--");
     }
 
     #[test]

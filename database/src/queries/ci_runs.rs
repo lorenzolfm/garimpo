@@ -825,8 +825,16 @@ impl JobRecord {
         if *attempt > max_attempts.get() {
             return Err(corrupt(format!("job {} has attempt > max_attempts", *id)));
         }
-        if state == crate::types::JobState::Queued && lease_lane.is_some() {
-            return Err(corrupt(format!("queued job {} has a lease_lane", *id)));
+        if let Some(lane) = lease_lane {
+            if worker_id.is_none() {
+                return Err(corrupt(format!("job {} has lease_lane without worker_id", *id)));
+            }
+            if !lane.allows_kind(kind) {
+                return Err(corrupt(format!(
+                    "job {} has incompatible lease_lane {:?} for kind {:?}",
+                    *id, lane, kind
+                )));
+            }
         }
         if require_build_slot.is_some()
             && (kind != crate::types::JobKind::NixBuild
@@ -2775,6 +2783,7 @@ const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i
     }
 }
 
+#[derive(Clone, Copy)]
 enum LeaseQueue {
     AnyCi,
     BuildOnly,
@@ -3276,13 +3285,9 @@ async fn lease_job_inner(
                 let ci_queue =
                     if include_dedicated_lanes { LeaseQueue::AnyCi } else { LeaseQueue::BuildOnly };
                 loop {
-                    let queue = match ci_queue {
-                        LeaseQueue::AnyCi => LeaseQueue::AnyCi,
-                        LeaseQueue::BuildOnly => LeaseQueue::BuildOnly,
-                        _ => unreachable!("ci_queue is AnyCi or BuildOnly"),
-                    };
                     let Some(candidate) =
-                        find_eligible_job(connection, worker_id, &worker, queue, ceiling).await?
+                        find_eligible_job(connection, worker_id, &worker, ci_queue, ceiling)
+                            .await?
                     else {
                         break None;
                     };
@@ -3477,6 +3482,13 @@ async fn lease_job_inner(
     assert_eq!(job.required_arch, worker.arch);
     assert!(worker.labels.contains_all(&job.required_labels));
     assert_eq!(worker.labels.reserve_for_deploys(), job.is_deploy());
+    assert!(assigned_lane.allows_kind(job.kind));
+    if lane == LeaseRequestLane::NixEval {
+        assert_eq!(assigned_lane, crate::types::JobLeaseLane::NixEval);
+    }
+    if lane == LeaseRequestLane::CachedBuild {
+        assert_eq!(assigned_lane, crate::types::JobLeaseLane::CachedBuild);
+    }
     record_lease_promotion(connection, worker_id, &worker, assigned_lane, promoted).await?;
     let run_started = run_row.state == crate::types::RunState::Pending;
     let updated_run_row = if run_started {

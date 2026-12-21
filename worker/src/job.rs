@@ -3904,6 +3904,8 @@ fn cached_build_executed_argv(
     nix_binary: &str,
     outputs: &std::collections::BTreeMap<String, String>,
 ) -> Vec<String> {
+    assert!(!nix_binary.is_empty(), "nix binary path must be non-empty");
+    assert!(!outputs.is_empty(), "cached build executed argv requires outputs");
     let mut argv = Vec::with_capacity(3 + outputs.len());
     argv.push(nix_binary.to_owned());
     argv.push("build".to_owned());
@@ -3929,6 +3931,17 @@ fn cached_success_ending(
     ))
 }
 
+async fn kill_and_reap_group(
+    group: &mut crate::process::ProcessGroupGuard,
+    child: &mut tokio::process::Child,
+    label: &str,
+) {
+    group.kill_now();
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, label, "failed to reap child process");
+    }
+}
+
 async fn run_cached_dry_run(
     nix_binary: &str,
     targets: &[String],
@@ -3938,6 +3951,7 @@ async fn run_cached_dry_run(
 ) -> Result<Result<(std::process::ExitStatus, Vec<u8>), String>, crate::process::StopCause> {
     use tokio::io::AsyncReadExt as _;
 
+    assert!(!targets.is_empty(), "cached dry-run requires non-empty targets");
     let args = crate::nix::build_nix_cached_dry_run_args(targets);
     let mut child = match tokio::process::Command::new(nix_binary)
         .args(&args)
@@ -3947,37 +3961,54 @@ async fn run_cached_dry_run(
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true)
         .spawn()
     {
         Ok(child) => child,
         Err(error) => return Ok(Err(format!("Could not start `{nix_binary}`: {error}"))),
     };
+    let mut group = crate::process::ProcessGroupGuard::from_child(&child);
     let Some(stderr_pipe) = child.stderr.take() else {
-        kill_and_reap_child(&mut child, "nix build --dry-run").await;
+        kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
         return Ok(Err("nix build --dry-run had no stderr pipe".to_owned()));
     };
-    let read_limit = u64::try_from(CACHED_DRY_RUN_OUTPUT_MAX_BYTES).unwrap_or(u64::MAX);
+    let read_limit =
+        u64::try_from(CACHED_DRY_RUN_OUTPUT_MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
     let mut stderr = Vec::new();
     let work = async {
         stderr_pipe.take(read_limit).read_to_end(&mut stderr).await?;
-        child.wait().await
+        if stderr.len() > CACHED_DRY_RUN_OUTPUT_MAX_BYTES {
+            return Ok(None);
+        }
+        child.wait().await.map(Some)
     };
     let outcome = tokio::select! {
-        timed = tokio::time::timeout(crate::nix::CACHED_DRY_RUN_TIMEOUT, work) => timed,
+        biased;
         cause = stopper.wait() => {
-            kill_and_reap_child(&mut child, "nix build --dry-run").await;
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
             return Err(cause);
         },
+        timed = tokio::time::timeout(crate::nix::CACHED_DRY_RUN_TIMEOUT, work) => timed,
     };
     match outcome {
-        Ok(Ok(status)) => Ok(Ok((status, stderr))),
+        Ok(Ok(Some(status))) => {
+            group.kill_now();
+            assert!(stderr.len() <= CACHED_DRY_RUN_OUTPUT_MAX_BYTES);
+            Ok(Ok((status, stderr)))
+        },
+        Ok(Ok(None)) => {
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+            Ok(Err(format!(
+                "nix build --dry-run stderr exceeded {CACHED_DRY_RUN_OUTPUT_MAX_BYTES} bytes"
+            )))
+        },
         Ok(Err(error)) => {
-            kill_and_reap_child(&mut child, "nix build --dry-run").await;
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
             Ok(Err(format!("reading nix build --dry-run stderr failed: {error}")))
         },
         Err(_) => {
-            kill_and_reap_child(&mut child, "nix build --dry-run").await;
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
             Ok(Err(format!(
                 "nix build --dry-run timed out after {}s",
                 crate::nix::CACHED_DRY_RUN_TIMEOUT.as_secs()
@@ -4002,6 +4033,8 @@ async fn execute_nix_cached_fetch(
     stopper: &mut crate::process::Stopper,
     mut stats: ExecutionStats,
 ) -> (Ending, ExecutionStats) {
+    assert!(!spec.rebuild, "cached fetch must never run for rebuild jobs");
+    assert!(!spec.outputs.is_empty(), "cached fetch requires known output paths");
     let targets: Vec<String> = if drv_present {
         vec![format!("{}^*", spec.drv_path)]
     } else {
@@ -4049,7 +4082,7 @@ async fn execute_nix_cached_fetch(
         },
         crate::nix::DryRunDecision::FetchAllowed(estimate) => {
             logs.system(&format!(
-                "fetching {} path(s) from trusted cache for `{}` (download={:?}B, unpacked={:?}B)",
+                "fetching {} path(s) from trusted cache for `{}` (download={}B, unpacked={}B)",
                 estimate.path_count,
                 spec.flake_attr,
                 estimate.download_bytes,
@@ -4083,21 +4116,31 @@ async fn execute_nix_cached_fetch(
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
-    let Ok(end) = tokio::time::timeout(
-        crate::nix::CACHED_FETCH_TIMEOUT,
-        crate::process::run(&step, logs, stopper),
-    )
-    .await
-    else {
-        logs.system(&format!(
-            "cached-lane fetch timed out after {}s; requeuing for a build slot",
-            crate::nix::CACHED_FETCH_TIMEOUT.as_secs()
-        ))
-        .await;
-        return (Ending::RequeueNeedsBuildSlot, stats);
-    };
+    let timed_end =
+        crate::process::run_with_timeout(&step, logs, stopper, crate::nix::CACHED_FETCH_TIMEOUT)
+            .await;
     let fetch_elapsed = started.elapsed();
     let elapsed = elapsed_text(fetch_elapsed);
+    let end = match timed_end {
+        crate::process::TimedStepEnd::Step(end) => end,
+        crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
+            if let Some(failure) = detect_nix_daemon_failure(
+                context.nix_daemon.as_ref(),
+                &context.shutdown,
+                &stderr_tail,
+            )
+            .await
+            {
+                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            }
+            logs.system(&format!(
+                "cached-lane fetch timed out after {}s; requeuing for a build slot",
+                crate::nix::CACHED_FETCH_TIMEOUT.as_secs()
+            ))
+            .await;
+            return (Ending::RequeueNeedsBuildSlot, stats);
+        },
+    };
     match end {
         crate::process::StepEnd::Exited { status, .. } if status.success() => {
             stats.build_duration = Some(fetch_elapsed);
@@ -4353,11 +4396,7 @@ async fn execute_nix_build(
                 } else {
                     crate::proto::NixBuildCounts { built: 1, cached: 0 }
                 });
-                if cached && !spec.outputs.is_empty() {
-                    cached_success_ending(&command_text, "cached", &elapsed, &spec.outputs)
-                } else {
-                    exited(status, &command_text, &elapsed)
-                }
+                exited(status, &command_text, &elapsed)
             } else {
                 match detect_nix_daemon_failure(
                     context.nix_daemon.as_ref(),
@@ -12060,6 +12099,10 @@ command = "echo publish"
                      echo '  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy.drv' >&2\n\
                      exit 0\n\
                      ;;\n\
+                   huge-stderr)\n\
+                     dd if=/dev/zero bs=4096 count=140 2>/dev/null | tr '\\0' ' ' >&2\n\
+                     exit 0\n\
+                     ;;\n\
                  esac\n",
                 args_log.display(),
                 mode_file.display(),
@@ -12159,9 +12202,12 @@ command = "echo publish"
         assert!(fetch_summary.contains("cached, fetched"), "{fetch_summary}");
         assert!(fetch_summary.contains(out_path), "{fetch_summary}");
 
-        for (job_id, lease_id, mode, rebuild) in
-            [(603, 3, "too-large", false), (604, 4, "needs-build", false), (605, 5, "forbid", true)]
-        {
+        for (job_id, lease_id, mode, rebuild) in [
+            (603, 3, "too-large", false),
+            (604, 4, "needs-build", false),
+            (605, 5, "forbid", true),
+            (606, 6, "huge-stderr", false),
+        ] {
             std::fs::write(&mode_file, mode).unwrap();
             let demote_backend = MockJobBackend::default();
             let outcome = crate::job::run_with_backend_in_mode(

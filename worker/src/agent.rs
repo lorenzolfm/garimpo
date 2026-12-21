@@ -1015,7 +1015,9 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
                 .await;
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                if !context.nix_roots.lock().await.is_empty() {
+                if outcome == crate::job::RunOutcome::Finished
+                    && !context.nix_roots.lock().await.is_empty()
+                {
                     context.request_heartbeat();
                 }
                 if outcome == crate::job::RunOutcome::RequeuedNeedsBuildSlot {

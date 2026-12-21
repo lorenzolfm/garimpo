@@ -10,8 +10,8 @@ ALTER TABLE jobs
     OR (lease_lane = 'batch' AND kind IN ('fuzz', 'mutation'))
     OR (lease_lane = 'build' AND kind IN ('nix_eval', 'nix_build', 'step'))
   ),
-  ADD CONSTRAINT jobs_queued_has_no_lease_lane CHECK (
-    state <> 'queued' OR lease_lane IS NULL
+  ADD CONSTRAINT jobs_lease_lane_requires_worker CHECK (
+    lease_lane IS NULL OR worker_id IS NOT NULL
   ),
   ADD CONSTRAINT jobs_require_build_slot_only_on_nix_build CHECK (
     require_build_slot IS NULL OR kind = 'nix_build'
@@ -101,8 +101,10 @@ BEGIN
   IF OLD.state = 'queued' AND NEW.state IN ('queued', 'cancelled', 'failed') THEN
     IF NEW.lease_id <> OLD.lease_id
        OR NEW.attempt <> OLD.attempt
-       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id THEN
-      RAISE EXCEPTION 'ending or updating a queued job keeps lease_id, attempt, and worker_id'
+       OR NEW.worker_id IS DISTINCT FROM OLD.worker_id
+       OR NEW.lease_lane IS DISTINCT FROM OLD.lease_lane THEN
+      RAISE EXCEPTION
+        'ending or updating a queued job keeps lease_id, attempt, worker_id, and lease_lane'
         USING ERRCODE = 'check_violation', CONSTRAINT = 'jobs_state_transition';
     END IF;
     RETURN NEW;
