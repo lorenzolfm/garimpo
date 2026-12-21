@@ -638,4 +638,58 @@ describe("run detail master-detail SSR layout", () => {
     }).body;
     assert.doesNotMatch(noArtifactJobRender, /aria-label="Jump to .* for build-linux"/);
   });
+
+  it("renders job measured size and expected size on the run detail page", () => {
+    const sizedJobs = [
+      {
+        id: "401",
+        name: "clippy",
+        kind: "nix_build",
+        state: "succeeded",
+        attempt: 1,
+        maxAttempts: 2,
+        workerId: "7",
+        exitCode: 0,
+        summary: null,
+        leaseExpiresAt: null,
+        createdAt: "2026-12-21T12:00:00.000Z",
+        updatedAt: "2026-12-21T12:00:40.000Z",
+        startedAt: "2026-12-21T12:00:05.000Z",
+        finishedAt: "2026-12-21T12:00:40.000Z",
+        dependsOn: [],
+        measuredSize: {
+          peakMemoryMib: 1536,
+          cpuTimeMs: "70000",
+          cpuCoresMillicores: 2000,
+          wallTimeMs: "35000",
+        },
+        expectedSize: {
+          memoryMib: 2048,
+          coresMillicores: 2500,
+          memorySampleCount: 12,
+          coresSampleCount: 12,
+          memorySource: "measured",
+          coresSource: "measured",
+        },
+      },
+    ];
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #241",
+          run: sampleRun,
+          jobs: sizedJobs,
+          stepArtifacts: [],
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 7: "homelab-2" },
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /1\.5 GiB peak · cpu 1m 10s · 2\.0c · wall 35\.0s/);
+    assert.match(body, /2\.0 GiB · 2\.5c \(p90 of 12\)/);
+  });
 });

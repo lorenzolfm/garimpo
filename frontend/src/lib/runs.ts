@@ -142,6 +142,24 @@ export function runPriorityLabel(run: RunView): string {
   if (run.prSenderIsBot === true) return `${label} (bot sender)`;
   return `${label} (sender type unavailable)`;
 }
+export type JobResourceUsageView = {
+  peakMemoryMib: number | null;
+  cpuTimeMs: string | null;
+  cpuCoresMillicores: number | null;
+  wallTimeMs: string | null;
+};
+
+export type JobExpectedSizeSourceName = "default" | "measured" | "unknown";
+
+export type JobExpectedSizeView = {
+  memoryMib: number;
+  coresMillicores: number;
+  memorySampleCount: number;
+  coresSampleCount: number;
+  memorySource: JobExpectedSizeSourceName;
+  coresSource: JobExpectedSizeSourceName;
+};
+
 export type JobView = {
   id: string;
   publicId?: string | null;
@@ -152,6 +170,8 @@ export type JobView = {
   maxAttempts: number;
   workerId: string | null;
   waitReason?: string | null;
+  measuredSize?: JobResourceUsageView | null;
+  expectedSize?: JobExpectedSizeView | null;
   exitCode: number | null;
   summary: string | null;
   replacedByRunId?: string;
@@ -181,6 +201,78 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
       job.waitReason !== undefined &&
       job.waitReason !== null &&
       job.waitReason.trim().length > 0,
+  );
+}
+
+function formatSizeMib(mib: number): string {
+  if (!Number.isFinite(mib) || mib <= 0) {
+    return "unknown";
+  }
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`;
+}
+
+function formatSizeCores(millicores: number): string {
+  if (!Number.isFinite(millicores) || millicores <= 0) {
+    return "unknown";
+  }
+  return `${(millicores / 1000).toFixed(1)}c`;
+}
+
+function formatSizeMillis(rawMs: string | null): string {
+  if (rawMs === null) {
+    return "unknown";
+  }
+  const ms = Number(rawMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "unknown";
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`;
+  }
+  const seconds = ms / 1000;
+  if (seconds < 60) {
+    return `${seconds.toFixed(1)}s`;
+  }
+  const minutes = Math.floor(seconds / 60);
+  const remSeconds = Math.round(seconds % 60);
+  return `${minutes}m ${remSeconds}s`;
+}
+
+export function formatJobMeasuredSize(usage: JobResourceUsageView | null | undefined): string {
+  if (usage === null || usage === undefined) {
+    return "unknown";
+  }
+  const mem =
+    usage.peakMemoryMib === null ? "mem unknown" : `${formatSizeMib(usage.peakMemoryMib)} peak`;
+  const cpu = usage.cpuTimeMs === null ? "cpu unknown" : `cpu ${formatSizeMillis(usage.cpuTimeMs)}`;
+  const cores =
+    usage.cpuCoresMillicores === null ? "cores unknown" : formatSizeCores(usage.cpuCoresMillicores);
+  const wall =
+    usage.wallTimeMs === null ? "wall unknown" : `wall ${formatSizeMillis(usage.wallTimeMs)}`;
+  return `${mem} · ${cpu} · ${cores} · ${wall}`;
+}
+
+export function formatJobExpectedSize(expected: JobExpectedSizeView | null | undefined): string {
+  if (expected === null || expected === undefined) {
+    return "unknown";
+  }
+  const memOrigin =
+    expected.memorySource === "measured"
+      ? `p90 of ${expected.memorySampleCount}`
+      : expected.memorySource;
+  const coresOrigin =
+    expected.coresSource === "measured"
+      ? `p90 of ${expected.coresSampleCount}`
+      : expected.coresSource;
+  if (memOrigin === coresOrigin) {
+    return (
+      `${formatSizeMib(expected.memoryMib)} · ` +
+      `${formatSizeCores(expected.coresMillicores)} (${memOrigin})`
+    );
+  }
+  return (
+    `${formatSizeMib(expected.memoryMib)} (${memOrigin}) · ` +
+    `${formatSizeCores(expected.coresMillicores)} (${coresOrigin})`
   );
 }
 

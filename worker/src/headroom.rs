@@ -1,0 +1,787 @@
+const MIB: u64 = 1024 * 1024;
+const CGROUP_ANCESTOR_DEPTH_MAX: usize = 32;
+const CORES_MILLICORES_MAX: u32 = 256_000;
+const MEMORY_MIB_MAX: u32 = 16_777_216;
+const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
+const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
+
+const _: () = assert!(CGROUP_ANCESTOR_DEPTH_MAX > 0);
+const _: () = assert!(CORES_MILLICORES_MAX > 0);
+const _: () = assert!(MEMORY_MIB_MAX > 0);
+const _: () = assert!(OWNER_IDLE_THRESHOLD_SECS > 0);
+const _: () = assert!(!OWNER_CMD_TIMEOUT.is_zero());
+
+#[derive(Debug, Clone, Copy)]
+struct CpuTicksSample {
+    idle: u64,
+    total: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct CgroupCpuSample {
+    at: std::time::Instant,
+    usage_usec: u64,
+}
+
+#[derive(Default)]
+struct SamplerState {
+    prev_host_cpu: Option<CpuTicksSample>,
+    prev_cgroup_cpu: std::collections::BTreeMap<std::path::PathBuf, CgroupCpuSample>,
+}
+
+pub struct HeadroomSampler {
+    host_cores: u32,
+    nix_daemon_cgroup: Option<std::path::PathBuf>,
+    owner_active_cmd: Option<std::path::PathBuf>,
+    state: std::sync::Mutex<SamplerState>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum OwnerPresenceOverride {
+    Auto,
+    Fixed(Option<bool>),
+}
+
+impl HeadroomSampler {
+    #[must_use]
+    pub fn new(
+        host_cores: u32,
+        has_nix: bool,
+        nix_daemon_cgroup: Option<std::path::PathBuf>,
+        owner_active_cmd: Option<std::path::PathBuf>,
+    ) -> Self {
+        assert!(host_cores > 0, "host_cores must be positive");
+        let resolved_nix_cgroup = nix_daemon_cgroup.or_else(|| {
+            if cfg!(target_os = "linux") && has_nix {
+                let candidate = std::path::PathBuf::from(DEFAULT_NIX_DAEMON_CGROUP);
+                candidate.is_dir().then_some(candidate)
+            } else {
+                None
+            }
+        });
+        Self {
+            host_cores,
+            nix_daemon_cgroup: resolved_nix_cgroup,
+            owner_active_cmd,
+            state: std::sync::Mutex::new(SamplerState::default()),
+        }
+    }
+
+    #[must_use]
+    pub fn nix_daemon_cgroup(&self) -> Option<&std::path::Path> {
+        self.nix_daemon_cgroup.as_deref()
+    }
+
+    pub async fn sample(
+        &self,
+        gate_veto: Option<&crate::gate::GateVeto>,
+    ) -> Option<crate::proto::WorkerHeadroomReport> {
+        let owner_override = match self.owner_active_cmd.as_deref() {
+            Some(cmd) => OwnerPresenceOverride::Fixed(run_owner_active_cmd(cmd).await),
+            None => OwnerPresenceOverride::Auto,
+        };
+        let gate_idle =
+            gate_veto.is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Idle);
+
+        let report = if cfg!(target_os = "macos") {
+            sample_macos(self.host_cores, owner_override, gate_idle).await
+        } else {
+            let mut guard = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            sample_linux_with_roots(
+                self.host_cores,
+                std::path::Path::new("/proc"),
+                std::path::Path::new("/sys/fs/cgroup"),
+                std::path::Path::new("/run"),
+                self.nix_daemon_cgroup.as_deref(),
+                owner_override,
+                gate_idle,
+                &mut guard,
+                std::time::Instant::now(),
+            )
+        };
+
+        if report.cores_free_millicores.is_none()
+            && report.memory_available_mib.is_none()
+            && report.root_disk_free_mib.is_none()
+            && report.nix_store_disk_free_mib.is_none()
+            && report.owner_active.is_none()
+        {
+            None
+        } else {
+            Some(report)
+        }
+    }
+}
+
+async fn run_owner_active_cmd(command: &std::path::Path) -> Option<bool> {
+    let output = tokio::time::timeout(
+        OWNER_CMD_TIMEOUT,
+        tokio::process::Command::new(command)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .status(),
+    )
+    .await;
+    match output {
+        Ok(Ok(status)) => match status.code() {
+            Some(0) => Some(true),
+            Some(1) => Some(false),
+            _ => None,
+        },
+        Ok(Err(_)) | Err(_) => None,
+    }
+}
+
+fn statvfs_free_mib(path: &std::path::Path) -> Option<u64> {
+    let stat = rustix::fs::statvfs(path).ok()?;
+    Some(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure Linux headroom sampler accepts injectable roots for tests"
+)]
+fn sample_linux_with_roots(
+    host_cores: u32,
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    run_root: &std::path::Path,
+    nix_daemon_cgroup: Option<&std::path::Path>,
+    owner_override: OwnerPresenceOverride,
+    gate_idle: bool,
+    state: &mut SamplerState,
+    now: std::time::Instant,
+) -> crate::proto::WorkerHeadroomReport {
+    let self_cgroup_dir =
+        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+
+    let host_mem_bytes = read_mem_available_bytes(proc_root);
+    let self_mem_bytes = self_cgroup_dir
+        .as_deref()
+        .and_then(|dir| read_cgroup_memory_available_bytes(cgroup_root, dir));
+    let nix_mem_bytes =
+        nix_daemon_cgroup.and_then(|dir| read_cgroup_memory_available_bytes(cgroup_root, dir));
+    let memory_available_mib = min_option_u64([host_mem_bytes, self_mem_bytes, nix_mem_bytes])
+        .map(|bytes| u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX));
+
+    let host_cores_free = compute_linux_host_cores_free(host_cores, proc_root, state);
+    let self_cores_free = self_cgroup_dir
+        .as_deref()
+        .and_then(|dir| compute_cgroup_cores_free(cgroup_root, dir, state, now));
+    let nix_cores_free =
+        nix_daemon_cgroup.and_then(|dir| compute_cgroup_cores_free(cgroup_root, dir, state, now));
+    let cores_free_millicores = min_option_u32([host_cores_free, self_cores_free, nix_cores_free])
+        .map(|mc| mc.min(CORES_MILLICORES_MAX));
+
+    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
+    let nix_store_path = std::path::Path::new("/nix/store");
+    let nix_store_disk_free_mib =
+        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+
+    let owner_active = match owner_override {
+        OwnerPresenceOverride::Fixed(value) => value,
+        OwnerPresenceOverride::Auto if gate_idle => Some(true),
+        OwnerPresenceOverride::Auto => detect_linux_owner_active(run_root),
+    };
+
+    crate::proto::WorkerHeadroomReport {
+        cores_free_millicores,
+        memory_available_mib,
+        root_disk_free_mib,
+        nix_store_disk_free_mib,
+        owner_active,
+    }
+}
+
+fn min_option_u64<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
+    values.into_iter().flatten().min()
+}
+
+fn min_option_u32<const N: usize>(values: [Option<u32>; N]) -> Option<u32> {
+    values.into_iter().flatten().min()
+}
+
+fn join_within_root(
+    cgroup_root: &std::path::Path,
+    relpath: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    let mut path = cgroup_root.to_path_buf();
+    for component in relpath.components() {
+        match component {
+            std::path::Component::RootDir | std::path::Component::CurDir => {},
+            std::path::Component::Normal(part) => path.push(part),
+            std::path::Component::ParentDir | std::path::Component::Prefix(_) => return None,
+        }
+    }
+    path.is_dir().then_some(path)
+}
+
+fn read_mem_available_bytes(proc_root: &std::path::Path) -> Option<u64> {
+    let meminfo = std::fs::read_to_string(proc_root.join("meminfo")).ok()?;
+    let kib = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))
+        .and_then(|rest| rest.trim().strip_suffix("kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())?;
+    Some(kib.saturating_mul(1024))
+}
+
+fn read_cpu_stat_ticks(proc_root: &std::path::Path) -> Option<CpuTicksSample> {
+    let stat = std::fs::read_to_string(proc_root.join("stat")).ok()?;
+    let line = stat.lines().find(|line| line.starts_with("cpu "))?;
+    let mut parts = line.split_ascii_whitespace();
+    let label = parts.next()?;
+    if label != "cpu" {
+        return None;
+    }
+    let mut total = 0_u64;
+    let mut idle = 0_u64;
+    let mut count = 0_usize;
+    for part in parts.take(10) {
+        let value = part.parse::<u64>().ok()?;
+        if count == 3 || count == 4 {
+            idle = idle.saturating_add(value);
+        }
+        total = total.saturating_add(value);
+        count += 1;
+    }
+    (count >= 4 && total > 0).then_some(CpuTicksSample { idle, total })
+}
+
+fn read_loadavg_1m(proc_root: &std::path::Path) -> Option<f64> {
+    let text = std::fs::read_to_string(proc_root.join("loadavg")).ok()?;
+    let first = text.split_ascii_whitespace().next()?;
+    let value = first.parse::<f64>().ok()?;
+    (value.is_finite() && value >= 0.0).then_some(value)
+}
+
+fn read_cpu_psi_some_avg10(proc_root: &std::path::Path) -> Option<f64> {
+    let text = std::fs::read_to_string(proc_root.join("pressure").join("cpu")).ok()?;
+    let some_line = text.lines().find(|line| line.starts_with("some "))?;
+    let avg10 = some_line
+        .split_ascii_whitespace()
+        .find_map(|token| token.strip_prefix("avg10="))?
+        .parse::<f64>()
+        .ok()?;
+    (avg10.is_finite() && avg10 >= 0.0).then(|| avg10.min(100.0))
+}
+
+fn compute_linux_host_cores_free(
+    host_cores: u32,
+    proc_root: &std::path::Path,
+    state: &mut SamplerState,
+) -> Option<u32> {
+    let total_millicores = host_cores.saturating_mul(1000).min(CORES_MILLICORES_MAX);
+    let mut free_millicores = None;
+    if let Some(current) = read_cpu_stat_ticks(proc_root) {
+        if let Some(previous) = state.prev_host_cpu {
+            let delta_total = current.total.saturating_sub(previous.total);
+            let delta_idle = current.idle.saturating_sub(previous.idle).min(delta_total);
+            if delta_total > 0 {
+                let scaled = u128::from(total_millicores).saturating_mul(u128::from(delta_idle))
+                    / u128::from(delta_total);
+                free_millicores = Some(u32::try_from(scaled).unwrap_or(total_millicores));
+            }
+        }
+        state.prev_host_cpu = Some(current);
+    }
+    if free_millicores.is_none()
+        && let Some(load1) = read_loadavg_1m(proc_root)
+    {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "load1 is validated finite and non-negative and clamped to total_millicores"
+        )]
+        let load_mc = (load1 * 1000.0).round().min(f64::from(total_millicores)) as u32;
+        free_millicores = Some(total_millicores.saturating_sub(load_mc));
+    }
+    let free = free_millicores?;
+    if let Some(psi_avg10) = read_cpu_psi_some_avg10(proc_root)
+        && psi_avg10 > 0.0
+    {
+        let factor = ((100.0 - psi_avg10) / 100.0).clamp(0.0, 1.0);
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "product of non-negative u32 and factor in [0, 1] fits in u32"
+        )]
+        return Some((f64::from(free) * factor).round() as u32);
+    }
+    Some(free)
+}
+
+fn read_self_cgroup_v2_relpath(proc_root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let text = std::fs::read_to_string(proc_root.join("self").join("cgroup")).ok()?;
+    let rel = text.lines().find_map(|line| line.strip_prefix("0::"))?;
+    Some(std::path::PathBuf::from(rel.trim()))
+}
+
+fn parse_cgroup_u64_limit(path: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let trimmed = text.trim();
+    if trimmed == "max" {
+        return None;
+    }
+    trimmed.parse::<u64>().ok()
+}
+
+fn parse_cgroup_inactive_file_bytes(dir: &std::path::Path) -> u64 {
+    let Ok(text) = std::fs::read_to_string(dir.join("memory.stat")) else {
+        return 0;
+    };
+    text.lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("inactive_file ")?;
+            rest.trim().parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+}
+
+fn read_cgroup_memory_available_bytes(
+    cgroup_root: &std::path::Path,
+    cgroup_dir: &std::path::Path,
+) -> Option<u64> {
+    let mut current = cgroup_dir;
+    let mut min_avail: Option<u64> = None;
+    for _ in 0..CGROUP_ANCESTOR_DEPTH_MAX {
+        let max_bytes = parse_cgroup_u64_limit(&current.join("memory.max"));
+        let high_bytes = parse_cgroup_u64_limit(&current.join("memory.high"));
+        let effective_limit = min_option_u64([max_bytes, high_bytes]);
+        if let Some(limit) = effective_limit
+            && let Some(used_raw) = parse_cgroup_u64_limit(&current.join("memory.current"))
+        {
+            let inactive_file = parse_cgroup_inactive_file_bytes(current);
+            let working_set = used_raw.saturating_sub(inactive_file);
+            let avail = limit.saturating_sub(working_set);
+            min_avail = Some(min_avail.map_or(avail, |prev| prev.min(avail)));
+        }
+        if current == cgroup_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        current = parent;
+    }
+    min_avail
+}
+
+fn read_cgroup_cpu_limit_millicores(
+    cgroup_root: &std::path::Path,
+    cgroup_dir: &std::path::Path,
+) -> Option<u32> {
+    let mut current = cgroup_dir;
+    let mut min_limit: Option<u32> = None;
+    for _ in 0..CGROUP_ANCESTOR_DEPTH_MAX {
+        if let Ok(text) = std::fs::read_to_string(current.join("cpu.max")) {
+            let mut parts = text.split_ascii_whitespace();
+            if let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next())
+                && quota_str != "max"
+                && let (Ok(quota), Ok(period)) =
+                    (quota_str.parse::<u64>(), period_str.parse::<u64>())
+                && period > 0
+            {
+                let limit_mc = u128::from(quota).saturating_mul(1000) / u128::from(period);
+                let bounded = u32::try_from(limit_mc)
+                    .unwrap_or(CORES_MILLICORES_MAX)
+                    .min(CORES_MILLICORES_MAX);
+                min_limit = Some(min_limit.map_or(bounded, |prev| prev.min(bounded)));
+            }
+        }
+        if current == cgroup_root {
+            break;
+        }
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if !parent.starts_with(cgroup_root) {
+            break;
+        }
+        current = parent;
+    }
+    min_limit
+}
+
+fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
+    let text = std::fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
+    text.lines().find_map(|line| {
+        let rest = line.strip_prefix("usage_usec ")?;
+        rest.trim().parse::<u64>().ok()
+    })
+}
+
+fn compute_cgroup_cores_free(
+    cgroup_root: &std::path::Path,
+    cgroup_dir: &std::path::Path,
+    state: &mut SamplerState,
+    now: std::time::Instant,
+) -> Option<u32> {
+    let limit_mc = read_cgroup_cpu_limit_millicores(cgroup_root, cgroup_dir)?;
+    let Some(usage_usec) = read_cgroup_cpu_usage_usec(cgroup_dir) else {
+        return Some(limit_mc);
+    };
+    let key = cgroup_dir.to_path_buf();
+    let prev = state.prev_cgroup_cpu.insert(key, CgroupCpuSample { at: now, usage_usec });
+    let Some(prev) = prev else {
+        return Some(limit_mc);
+    };
+    let elapsed_usec = now.saturating_duration_since(prev.at).as_micros();
+    if elapsed_usec == 0 {
+        return Some(limit_mc);
+    }
+    let delta_usage = u128::from(usage_usec.saturating_sub(prev.usage_usec));
+    let used_mc = delta_usage.saturating_mul(1000) / elapsed_usec;
+    let used_bounded = u32::try_from(used_mc).unwrap_or(limit_mc);
+    Some(limit_mc.saturating_sub(used_bounded))
+}
+
+fn detect_linux_owner_active(run_root: &std::path::Path) -> Option<bool> {
+    let seat_path = run_root.join("systemd").join("seats").join("seat0");
+    let Ok(seat_text) = std::fs::read_to_string(&seat_path) else {
+        return Some(false);
+    };
+    let active_session = seat_text
+        .lines()
+        .find_map(|line| line.strip_prefix("ACTIVE="))
+        .map(str::trim)
+        .filter(|sid| !sid.is_empty());
+    let Some(session_id) = active_session else {
+        return Some(false);
+    };
+    if session_id.contains('/') || session_id.contains("..") {
+        return None;
+    }
+    let session_path = run_root.join("systemd").join("sessions").join(session_id);
+    let Ok(session_text) = std::fs::read_to_string(session_path) else {
+        return Some(false);
+    };
+    let mut state_active = false;
+    let mut class_user = false;
+    let mut remote_yes = false;
+    for line in session_text.lines() {
+        if let Some(value) = line.strip_prefix("STATE=") {
+            state_active = value.trim() == "active";
+        } else if let Some(value) = line.strip_prefix("CLASS=") {
+            class_user = value.trim() == "user";
+        } else if let Some(value) = line.strip_prefix("REMOTE=") {
+            remote_yes = value.trim() == "yes";
+        }
+    }
+    Some(state_active && class_user && !remote_yes)
+}
+
+async fn sample_macos(
+    host_cores: u32,
+    owner_override: OwnerPresenceOverride,
+    gate_idle: bool,
+) -> crate::proto::WorkerHeadroomReport {
+    let memory_available_mib = macos_memory_available_mib().await;
+    let cores_free_millicores = macos_cores_free_millicores(host_cores).await;
+    let root_disk_free_mib = statvfs_free_mib(std::path::Path::new("/"));
+    let nix_store_path = std::path::Path::new("/nix/store");
+    let nix_store_disk_free_mib =
+        nix_store_path.exists().then(|| statvfs_free_mib(nix_store_path)).flatten();
+    let owner_active = match owner_override {
+        OwnerPresenceOverride::Fixed(value) => value,
+        OwnerPresenceOverride::Auto if gate_idle => Some(true),
+        OwnerPresenceOverride::Auto => macos_owner_active().await,
+    };
+    crate::proto::WorkerHeadroomReport {
+        cores_free_millicores,
+        memory_available_mib,
+        root_disk_free_mib,
+        nix_store_disk_free_mib,
+        owner_active,
+    }
+}
+
+async fn macos_memory_available_mib() -> Option<u32> {
+    let output = tokio::time::timeout(
+        OWNER_CMD_TIMEOUT,
+        tokio::process::Command::new("vm_stat")
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_vm_stat_available_mib(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_macos_vm_stat_available_mib(text: &str) -> Option<u32> {
+    let mut page_size = 4096_u64;
+    let mut free_pages = 0_u64;
+    let mut inactive_pages = 0_u64;
+    let mut speculative_pages = 0_u64;
+    let mut saw_any = false;
+    for line in text.lines() {
+        if let Some(after) = line.split("page size of ").nth(1)
+            && let Some(num) = after.split_ascii_whitespace().next()
+            && let Ok(parsed) = num.parse::<u64>()
+            && parsed > 0
+        {
+            page_size = parsed;
+            continue;
+        }
+        let parse_pages = |prefix: &str| -> Option<u64> {
+            let rest = line.strip_prefix(prefix)?;
+            rest.trim().trim_end_matches('.').parse::<u64>().ok()
+        };
+        if let Some(pages) = parse_pages("Pages free:") {
+            free_pages = pages;
+            saw_any = true;
+        } else if let Some(pages) = parse_pages("Pages inactive:") {
+            inactive_pages = pages;
+            saw_any = true;
+        } else if let Some(pages) = parse_pages("Pages speculative:") {
+            speculative_pages = pages;
+            saw_any = true;
+        }
+    }
+    if !saw_any {
+        return None;
+    }
+    let bytes = free_pages
+        .saturating_add(inactive_pages)
+        .saturating_add(speculative_pages)
+        .saturating_mul(page_size);
+    Some(u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX))
+}
+
+async fn macos_cores_free_millicores(host_cores: u32) -> Option<u32> {
+    let output = tokio::time::timeout(
+        OWNER_CMD_TIMEOUT,
+        tokio::process::Command::new("sysctl")
+            .args(["-n", "vm.loadavg"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_loadavg_cores_free(host_cores, &String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
+    let total_mc = host_cores.saturating_mul(1000).min(CORES_MILLICORES_MAX);
+    let load1 = text
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .split_ascii_whitespace()
+        .next()?
+        .parse::<f64>()
+        .ok()?;
+    if !load1.is_finite() || load1 < 0.0 {
+        return None;
+    }
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "load1 is finite and non-negative and clamped to total_mc"
+    )]
+    let load_mc = (load1 * 1000.0).round().min(f64::from(total_mc)) as u32;
+    Some(total_mc.saturating_sub(load_mc))
+}
+
+async fn macos_owner_active() -> Option<bool> {
+    let output = tokio::time::timeout(
+        OWNER_CMD_TIMEOUT,
+        tokio::process::Command::new("ioreg")
+            .args(["-c", "IOHIDSystem"])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    parse_macos_hid_owner_active(&String::from_utf8_lossy(&output.stdout))
+}
+
+fn parse_macos_hid_owner_active(text: &str) -> Option<bool> {
+    for line in text.lines() {
+        if let Some((_, rhs)) = line.split_once("\"HIDIdleTime\"") {
+            let digits = rhs.trim().strip_prefix('=')?.trim();
+            let nanos = digits.parse::<u64>().ok()?;
+            let idle_secs = nanos / 1_000_000_000;
+            return Some(idle_secs < OWNER_IDLE_THRESHOLD_SECS);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    fn unique_temp_dir(label: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-headroom-{label}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn linux_headroom_reports_against_tighter_cgroup_memory_and_cpu_limits() {
+        let root = unique_temp_dir("cgroup-limit");
+        let proc_root = root.join("proc");
+        let cgroup_root = root.join("cgroup");
+        let run_root = root.join("run");
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
+        std::fs::create_dir_all(cgroup_root.join("kubepods/pod1/worker")).unwrap();
+        std::fs::create_dir_all(cgroup_root.join("system.slice/nix-daemon.service")).unwrap();
+
+        std::fs::write(
+            proc_root.join("meminfo"),
+            "MemTotal:       65536000 kB\nMemAvailable:   49152000 kB\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("stat"), "cpu  1000 0 200 8800 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(proc_root.join("loadavg"), "1.00 1.00 1.00 1/200 1234\n").unwrap();
+        std::fs::write(
+            proc_root.join("pressure/cpu"),
+            "some avg10=0.00 avg60=0.00 avg300=0.00 total=0\n",
+        )
+        .unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "0::/kubepods/pod1/worker\n").unwrap();
+
+        let worker_cg = cgroup_root.join("kubepods/pod1/worker");
+        std::fs::write(worker_cg.join("memory.max"), format!("{}\n", 4 * 1024 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(worker_cg.join("memory.current"), format!("{}\n", 1536 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(
+            worker_cg.join("memory.stat"),
+            format!("inactive_file {}\n", 512 * 1024 * 1024_u64),
+        )
+        .unwrap();
+        std::fs::write(worker_cg.join("cpu.max"), "600000 100000\n").unwrap();
+        std::fs::write(worker_cg.join("cpu.stat"), "usage_usec 1000000\n").unwrap();
+
+        let nix_cg = cgroup_root.join("system.slice/nix-daemon.service");
+        std::fs::write(nix_cg.join("memory.max"), format!("{}\n", 8 * 1024 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(nix_cg.join("memory.current"), format!("{}\n", 7 * 1024 * 1024 * 1024_u64))
+            .unwrap();
+        std::fs::write(nix_cg.join("cpu.max"), "400000 100000\n").unwrap();
+        std::fs::write(nix_cg.join("cpu.stat"), "usage_usec 500000\n").unwrap();
+
+        let mut state = super::SamplerState::default();
+        let t0 = std::time::Instant::now();
+        let first = super::sample_linux_with_roots(
+            16,
+            &proc_root,
+            &cgroup_root,
+            &run_root,
+            Some(&nix_cg),
+            super::OwnerPresenceOverride::Auto,
+            false,
+            &mut state,
+            t0,
+        );
+        assert_eq!(first.memory_available_mib, Some(1024));
+        assert_eq!(first.cores_free_millicores, Some(4000));
+        assert_eq!(first.owner_active, Some(false));
+
+        std::fs::write(proc_root.join("stat"), "cpu  1200 0 300 9500 0 0 0 0 0 0\n").unwrap();
+        std::fs::write(worker_cg.join("cpu.stat"), "usage_usec 3000000\n").unwrap();
+        std::fs::write(nix_cg.join("cpu.stat"), "usage_usec 2000000\n").unwrap();
+        let second = super::sample_linux_with_roots(
+            16,
+            &proc_root,
+            &cgroup_root,
+            &run_root,
+            Some(&nix_cg),
+            super::OwnerPresenceOverride::Auto,
+            false,
+            &mut state,
+            t0 + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(second.cores_free_millicores, Some(2500));
+
+        std::fs::write(nix_cg.join("memory.current"), format!("{}\n", 1024 * 1024 * 1024_u64))
+            .unwrap();
+        let third = super::sample_linux_with_roots(
+            16,
+            &proc_root,
+            &cgroup_root,
+            &run_root,
+            Some(&nix_cg),
+            super::OwnerPresenceOverride::Auto,
+            false,
+            &mut state,
+            t0 + std::time::Duration::from_secs(2),
+        );
+        assert_eq!(third.memory_available_mib, Some(3072));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn linux_owner_active_reads_logind_seat_and_session() {
+        let root = unique_temp_dir("logind-owner");
+        std::fs::create_dir_all(root.join("systemd/seats")).unwrap();
+        std::fs::create_dir_all(root.join("systemd/sessions")).unwrap();
+
+        assert_eq!(super::detect_linux_owner_active(&root), Some(false));
+
+        std::fs::write(root.join("systemd/seats/seat0"), "ACTIVE=3\n").unwrap();
+        std::fs::write(
+            root.join("systemd/sessions/3"),
+            "STATE=active\nCLASS=user\nTYPE=wayland\nREMOTE=no\n",
+        )
+        .unwrap();
+        assert_eq!(super::detect_linux_owner_active(&root), Some(true));
+
+        std::fs::write(
+            root.join("systemd/sessions/3"),
+            "STATE=online\nCLASS=user\nTYPE=wayland\nREMOTE=no\n",
+        )
+        .unwrap();
+        assert_eq!(super::detect_linux_owner_active(&root), Some(false));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_parsers_extract_available_memory_cores_and_idle() {
+        let vm = "\
+Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                               10000.
+Pages active:                             50000.
+Pages inactive:                           20000.
+Pages speculative:                         2768.
+";
+        assert_eq!(super::parse_macos_vm_stat_available_mib(vm), Some(512));
+        assert_eq!(super::parse_macos_loadavg_cores_free(8, "{ 2.50 1.80 1.20 }\n"), Some(5500));
+        assert_eq!(
+            super::parse_macos_hid_owner_active("  \"HIDIdleTime\" = 120000000000\n"),
+            Some(true)
+        );
+        assert_eq!(
+            super::parse_macos_hid_owner_active("  \"HIDIdleTime\" = 400000000000\n"),
+            Some(false)
+        );
+    }
+}

@@ -4202,7 +4202,7 @@ memory_mib = 4096
         let completed = pool
             .write(async move |connection| {
                 database::queries::ci_runs::complete_job_with_summary(
-                    connection, worker_id, job_id, lease_id, &outcome, None, None,
+                    connection, worker_id, job_id, lease_id, &outcome, None, None, None,
                 )
                 .await
             })

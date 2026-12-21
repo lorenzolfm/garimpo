@@ -636,6 +636,9 @@ in
     nix.settings = lib.mkMerge [
       (common.cacheSettings cfg)
       (common.nixGcSettings cfg)
+      (lib.mkIf cfg.enableNix {
+        use-cgroups = lib.mkDefault true;
+      })
     ];
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)

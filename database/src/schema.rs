@@ -1205,6 +1205,35 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::JobName;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::JobKind;
+    use super::sql_types::JobState;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::PositiveBigint;
+
+    job_attempt_resources (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> PositiveSmallint,
+        project_id -> Int8,
+        job_name -> JobName,
+        required_arch -> WorkerArch,
+        job_kind -> JobKind,
+        worker_id -> Int8,
+        outcome -> JobState,
+        is_default_branch -> Bool,
+        from_cache -> Bool,
+        peak_memory_mib -> Nullable<PositiveInteger>,
+        cpu_time_ms -> Nullable<PositiveBigint>,
+        cpu_cores_millicores -> Nullable<PositiveInteger>,
+        wall_time_ms -> Nullable<PositiveBigint>,
+        recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::JobLogStream;
     use super::sql_types::JobLogChunkData;
@@ -2047,6 +2076,7 @@ diesel::table! {
     use super::sql_types::PositiveSmallint;
     use super::sql_types::JobName;
     use super::sql_types::WorkerGateKind;
+    use super::sql_types::NonNegativeInteger;
 
     workers (id) {
         id -> Int8,
@@ -2085,6 +2115,12 @@ diesel::table! {
         gate_reason -> Nullable<Text>,
         gated_since -> Nullable<Timestamptz>,
         disk_gate_alerted_at -> Nullable<Timestamptz>,
+        headroom_cores_free_millicores -> Nullable<NonNegativeInteger>,
+        headroom_memory_available_mib -> Nullable<NonNegativeInteger>,
+        headroom_root_disk_free_mib -> Nullable<NonNegativeBigint>,
+        headroom_nix_store_disk_free_mib -> Nullable<NonNegativeBigint>,
+        headroom_owner_active -> Nullable<Bool>,
+        headroom_reported_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -2117,6 +2153,9 @@ diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
+diesel::joinable!(job_attempt_resources -> jobs (job_id));
+diesel::joinable!(job_attempt_resources -> projects (project_id));
+diesel::joinable!(job_attempt_resources -> workers (worker_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));

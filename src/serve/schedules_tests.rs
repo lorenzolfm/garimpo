@@ -1000,6 +1000,7 @@ memory_mib = 1536
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
                 gate: None,
+                headroom: None,
             },
             &worker_token,
         ))
