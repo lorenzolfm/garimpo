@@ -37,6 +37,9 @@ const CA_BUNDLE_CANDIDATES: &[&str] = &[
 const USER_AGENT: &str = "garimpo";
 const HOOK_DELIVERY_BODY_MAX_BYTES: usize = 4 * 1024 * 1024;
 const HOOK_CURSOR_MAX_LEN: usize = 512;
+const PULL_REQUESTS_PAGE_BODY_MAX_BYTES: usize = 8 * 1024 * 1024;
+const PULL_REQUESTS_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PULL_REQUESTS_OPERATION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 const _: () = assert!(OPERATION_TIMEOUT.as_millis() >= REQUEST_TIMEOUT.as_millis() * 3);
 const _: () =
@@ -45,6 +48,18 @@ const _: () = assert!(RESPONSE_BODY_MAX_BYTES > 0);
 const _: () = assert!(RESPONSE_FRAMES_MAX > 0);
 const _: () = assert!(HOOK_DELIVERY_BODY_MAX_BYTES > features::github::WEBHOOK_PAYLOAD_BYTES_MAX);
 const _: () = assert!(HOOK_CURSOR_MAX_LEN > 0 && HOOK_CURSOR_MAX_LEN < URL_MAX_LEN);
+const _: () = assert!(PULL_REQUESTS_PAGE_BODY_MAX_BYTES >= RESPONSE_BODY_MAX_BYTES);
+const _: () = assert!(
+    PULL_REQUESTS_OPERATION_TIMEOUT.as_millis() >= PULL_REQUESTS_REQUEST_TIMEOUT.as_millis()
+);
+const _: () = assert!(
+    "/repos/".len()
+        + database::types::GITHUB_LOGIN_MAX_LEN
+        + 1
+        + database::types::GITHUB_REPO_NAME_MAX_LEN
+        + "/pulls?state=all&sort=updated&direction=desc&per_page=100&page=65535".len()
+        <= URL_MAX_LEN
+);
 const _: () = assert!(TOKEN_CACHE_TTL.as_secs() > 0);
 const _: () = assert!(TOKEN_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(INSTALLATION_CACHE_ENTRIES_MAX > 0);
@@ -843,6 +858,41 @@ struct HookDeliveryDetailResponse {
 }
 
 #[derive(serde::Deserialize)]
+struct PullRequestUserResponse {
+    login: String,
+}
+
+#[derive(Default)]
+enum PullRequestUserField {
+    #[default]
+    Missing,
+    Null,
+    User(PullRequestUserResponse),
+}
+
+fn deserialize_pull_request_user<'de, D>(deserializer: D) -> Result<PullRequestUserField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let parsed: Option<PullRequestUserResponse> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(match parsed {
+        Some(user) => PullRequestUserField::User(user),
+        None => PullRequestUserField::Null,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct PullRequestSummaryResponse {
+    number: i64,
+    state: String,
+    #[serde(default)]
+    merged_at: Option<String>,
+    updated_at: String,
+    #[serde(default, deserialize_with = "deserialize_pull_request_user")]
+    user: PullRequestUserField,
+}
+
+#[derive(serde::Deserialize)]
 struct AppInstallationSummary {
     id: i64,
     #[serde(default)]
@@ -1071,6 +1121,7 @@ enum RepoTokenScope {
     ContentsRead,
     IssuesRead,
     IssuesWrite,
+    PullRequestsRead,
 }
 
 impl RepoTokenScope {
@@ -1079,6 +1130,7 @@ impl RepoTokenScope {
             Self::ContentsRead => ("contents", "read"),
             Self::IssuesRead => ("issues", "read"),
             Self::IssuesWrite => ("issues", "write"),
+            Self::PullRequestsRead => ("pull_requests", "read"),
         }
     }
 }
@@ -1144,6 +1196,7 @@ pub struct Client {
     issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    pull_request_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
     check_run_locks: std::sync::Arc<
         std::sync::Mutex<
@@ -1190,6 +1243,9 @@ impl Client {
             issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             issue_write_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            pull_request_tokens: std::sync::Arc::new(
+                tokio::sync::Mutex::new(RepoTokenCache::new()),
+            ),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
@@ -1660,6 +1716,7 @@ impl Client {
             RepoTokenScope::ContentsRead => &self.contents_tokens,
             RepoTokenScope::IssuesRead => &self.issue_tokens,
             RepoTokenScope::IssuesWrite => &self.issue_write_tokens,
+            RepoTokenScope::PullRequestsRead => &self.pull_request_tokens,
         }
     }
 
@@ -2077,6 +2134,11 @@ impl Client {
             .await
             .entries
             .retain(|key, _| key.installation_id != installation_id);
+        self.pull_request_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
     }
 
     async fn send_with_scoped_token<Resp>(
@@ -2329,6 +2391,204 @@ impl Client {
         serde_json::to_vec(&payload)
             .map_err(|error| GithubError::InvalidResponse(format!("delivery {id}: {error}")))
     }
+
+    pub async fn list_pull_requests_page(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        page: std::num::NonZeroU16,
+    ) -> Result<features::pull_request_sync::PullRequestPage, GithubError> {
+        tokio::time::timeout(
+            PULL_REQUESTS_OPERATION_TIMEOUT,
+            self.list_pull_requests_page_inner(owner, repo, hint_installation_id, page),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn list_pull_requests_page_inner(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        page: std::num::NonZeroU16,
+    ) -> Result<features::pull_request_sync::PullRequestPage, GithubError> {
+        let per_page = features::pull_request_sync::PULL_REQUESTS_PER_PAGE;
+        let path = format!(
+            "/repos/{}/{}/pulls?state=all&sort=updated&direction=desc&per_page={per_page}&\
+             page={}",
+            owner.as_str(),
+            repo.as_str(),
+            page.get(),
+        );
+        assert!(path.starts_with('/'));
+        assert!(path.len() <= URL_MAX_LEN);
+        let ((pull_requests, has_next), refreshed_installation_id) = self
+            .with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::OnInstallationChange,
+                |installation_id| {
+                    self.get_pull_requests_page_with_token(installation_id, repo, &path, per_page)
+                },
+            )
+            .await?;
+        Ok(features::pull_request_sync::PullRequestPage {
+            pull_requests,
+            has_next,
+            refreshed_installation_id,
+        })
+    }
+
+    async fn get_pull_requests_page_with_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        path: &str,
+        per_page: u8,
+    ) -> Result<(Vec<database::queries::pull_requests::PullRequestRecord>, bool), GithubError> {
+        assert!(path.starts_with('/'));
+        assert!(per_page > 0);
+        let transport = self
+            .transport
+            .clone()
+            .with_timeout(PULL_REQUESTS_REQUEST_TIMEOUT)
+            .with_response_body_max(PULL_REQUESTS_PAGE_BODY_MAX_BYTES);
+        let (mut token, origin) = self
+            .get_or_mint_repo_scoped_token(
+                installation_id,
+                repository,
+                RepoTokenScope::PullRequestsRead,
+            )
+            .await?;
+        let mut response: Result<(http::HeaderMap, Vec<PullRequestSummaryResponse>), GithubError> =
+            self.send_request_over(&transport, http::Method::GET, path, token.bearer.as_str(), None)
+                .await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.pull_request_tokens.lock().await.remove_rejected(&token);
+            (token, _) = self
+                .get_or_mint_repo_scoped_token(
+                    installation_id,
+                    repository,
+                    RepoTokenScope::PullRequestsRead,
+                )
+                .await?;
+            response = self
+                .send_request_over(&transport, http::Method::GET, path, token.bearer.as_str(), None)
+                .await;
+        }
+        if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
+            self.pull_request_tokens.lock().await.remove_rejected(&token);
+        }
+        let (headers, found) = response?;
+        if found.len() > usize::from(per_page) {
+            return Err(GithubError::InvalidResponse(format!(
+                "{} pull requests in a page of {per_page}",
+                found.len()
+            )));
+        }
+        let pull_requests =
+            found.iter().map(parse_pull_request_summary).collect::<Result<Vec<_>, _>>()?;
+        assert!(pull_requests.len() <= usize::from(per_page));
+        let has_next = match has_next_link(&headers)? {
+            Some(has_next) => has_next,
+            None => pull_requests.len() == usize::from(per_page),
+        };
+        Ok((pull_requests, has_next))
+    }
+}
+
+fn parse_pull_request_summary(
+    raw: &PullRequestSummaryResponse,
+) -> Result<database::queries::pull_requests::PullRequestRecord, GithubError> {
+    let number = database::types::PositiveBigint::try_from(raw.number).map_err(|_| {
+        GithubError::InvalidResponse(format!("pull request number {} is not positive", raw.number))
+    })?;
+    let merged = match raw.merged_at.as_deref() {
+        None => false,
+        Some(value) => {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|error| {
+                    GithubError::InvalidResponse(format!(
+                        "pull request {} has invalid merged_at '{value}': {error}",
+                        *number
+                    ))
+                })?;
+            true
+        },
+    };
+    let state = match (raw.state.as_str(), merged) {
+        ("open", false) => database::types::PullRequestState::Open,
+        ("closed", true) => database::types::PullRequestState::Merged,
+        ("closed", false) => database::types::PullRequestState::Closed,
+        ("open", true) => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} is open with merged_at set",
+                *number
+            )));
+        },
+        (other, _) => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} has unexpected state '{other}'",
+                *number
+            )));
+        },
+    };
+    let author = match &raw.user {
+        PullRequestUserField::User(user) => {
+            database::types::PullRequestAuthor::try_from(user.login.as_str()).map_err(|error| {
+                GithubError::InvalidResponse(format!(
+                    "pull request {} has invalid author '{}': {error}",
+                    *number, user.login
+                ))
+            })?
+        },
+        PullRequestUserField::Null => database::types::PullRequestAuthor::ghost(),
+        PullRequestUserField::Missing => {
+            return Err(GithubError::InvalidResponse(format!(
+                "pull request {} is missing user field",
+                *number
+            )));
+        },
+    };
+    let github_updated_at = time::OffsetDateTime::parse(
+        &raw.updated_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|error| {
+        GithubError::InvalidResponse(format!(
+            "pull request {} has invalid updated_at '{}': {error}",
+            *number, raw.updated_at
+        ))
+    })?;
+    Ok(database::queries::pull_requests::PullRequestRecord {
+        number,
+        author,
+        state,
+        github_updated_at,
+    })
+}
+
+fn has_next_link(headers: &http::HeaderMap) -> Result<Option<bool>, GithubError> {
+    let mut saw_link = false;
+    for value in headers.get_all(http::header::LINK) {
+        saw_link = true;
+        let text = value.to_str().map_err(|error| {
+            GithubError::InvalidResponse(format!("Link header is not ASCII: {error}"))
+        })?;
+        let has_next = text
+            .split(',')
+            .filter_map(|link| link.split_once(';'))
+            .any(|(_, parameters)| parameters.split(';').any(|one| one.trim() == "rel=\"next\""));
+        if has_next {
+            return Ok(Some(true));
+        }
+    }
+    Ok(saw_link.then_some(false))
 }
 
 fn parse_hook_delivery(
@@ -2624,6 +2884,32 @@ impl features::webhook_recovery::HookDeliveries for Client {
     fn fetch_hook_payload(&self, id: u64) -> features::webhook_recovery::HookAnswer<'_, Vec<u8>> {
         Box::pin(async move {
             self.fetch_hook_payload(id).await.map_err(|error| hook_delivery_error(&error))
+        })
+    }
+}
+
+impl features::pull_request_sync::PullRequestLister for Client {
+    fn list_pull_requests_page<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        page: std::num::NonZeroU16,
+    ) -> features::pull_request_sync::PullRequestPageFuture<'a> {
+        Box::pin(async move {
+            self.list_pull_requests_page(owner, repo, installation_id, page).await.map_err(
+                |error| match error {
+                    GithubError::AppNotInstalled { owner, repo } => {
+                        features::pull_request_sync::PullRequestListError::AppNotInstalled {
+                            owner,
+                            repo,
+                        }
+                    },
+                    other => features::pull_request_sync::PullRequestListError::Unavailable(
+                        other.to_string(),
+                    ),
+                },
+            )
         })
     }
 }
@@ -3873,5 +4159,217 @@ fkNCo6xzgu++DC8bJw==
                 "message": "info",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn list_pull_requests_page_mints_pull_requests_read_token_and_parses_states() {
+        let token_bodies =
+            std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+        let paths = std::sync::Arc::new(tokio::sync::Mutex::new(Vec::<String>::new()));
+        let app = axum::Router::new()
+            .route(
+                "/app/installations/{id}/access_tokens",
+                axum::routing::post({
+                    let token_bodies = std::sync::Arc::clone(&token_bodies);
+                    move |axum::Json(body): axum::Json<serde_json::Value>| {
+                        let token_bodies = std::sync::Arc::clone(&token_bodies);
+                        async move {
+                            let mut guard = token_bodies.lock().await;
+                            guard.push(body);
+                            let idx = guard.len();
+                            (
+                                http::StatusCode::CREATED,
+                                axum::Json(serde_json::json!({
+                                    "token": format!("ghs_pr_token_{idx}")
+                                })),
+                            )
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/repos/lorenzolfm/palheiro/pulls",
+                axum::routing::get({
+                    let paths = std::sync::Arc::clone(&paths);
+                    move |uri: http::Uri, headers: http::HeaderMap| {
+                        let paths = std::sync::Arc::clone(&paths);
+                        async move {
+                            assert_eq!(
+                                headers
+                                    .get(http::header::AUTHORIZATION)
+                                    .and_then(|v| v.to_str().ok()),
+                                Some("Bearer ghs_pr_token_1")
+                            );
+                            let path_and_query =
+                                uri.path_and_query().map_or_else(String::new, ToString::to_string);
+                            let is_page_one = path_and_query.ends_with("&page=1");
+                            paths.lock().await.push(path_and_query);
+                            if is_page_one {
+                                let body = serde_json::json!([
+                                    {
+                                        "number": 10,
+                                        "state": "open",
+                                        "merged_at": null,
+                                        "updated_at": "2026-12-21T07:18:00Z",
+                                        "user": { "login": "google-labs-stitch[bot]" }
+                                    },
+                                    {
+                                        "number": 9,
+                                        "state": "closed",
+                                        "merged_at": "2026-12-21T06:00:00Z",
+                                        "updated_at": "2026-12-21T06:00:00Z",
+                                        "user": { "login": "lorenzolfm" }
+                                    }
+                                ]);
+                                let mut response_headers = http::HeaderMap::new();
+                                response_headers.insert(
+                                    http::header::LINK,
+                                    http::HeaderValue::from_static(
+                                        "<https://api.github.com/repos/lorenzolfm/palheiro/pulls?\
+                                         page=2>; rel=\"next\"",
+                                    ),
+                                );
+                                (http::StatusCode::OK, response_headers, axum::Json(body))
+                            } else {
+                                let body = serde_json::json!([
+                                    {
+                                        "number": 8,
+                                        "state": "closed",
+                                        "merged_at": null,
+                                        "updated_at": "2026-12-20T12:00:00Z",
+                                        "user": null
+                                    }
+                                ]);
+                                let mut response_headers = http::HeaderMap::new();
+                                response_headers.insert(
+                                    http::header::LINK,
+                                    http::HeaderValue::from_static(
+                                        "<https://api.github.com/repos/lorenzolfm/palheiro/pulls?\
+                                         page=1>; rel=\"prev\"",
+                                    ),
+                                );
+                                (http::StatusCode::OK, response_headers, axum::Json(body))
+                            }
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+
+        let key = crate::github::jwt::tests::test_private_key();
+        let api_base: crate::github::client::ApiBaseUrl =
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap();
+        let details_base: crate::github::client::DetailsBaseUrl =
+            "https://garimpo.example.test".parse().unwrap();
+        let client = crate::github::client::Client::new(
+            database::types::PositiveBigint::try_from(123_456).unwrap(),
+            key,
+            api_base,
+            details_base,
+            None,
+        )
+        .unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("palheiro").unwrap();
+        let installation_id = Some(database::types::PositiveBigint::try_from(777).unwrap());
+
+        let page1 = client
+            .list_pull_requests_page(
+                &owner,
+                &repo,
+                installation_id,
+                std::num::NonZeroU16::new(1).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(page1.has_next);
+        assert_eq!(page1.pull_requests.len(), 2);
+        assert_eq!(*page1.pull_requests[0].number, 10);
+        assert_eq!(page1.pull_requests[0].author.as_str(), "google-labs-stitch[bot]");
+        assert_eq!(page1.pull_requests[0].state, database::types::PullRequestState::Open);
+        assert_eq!(*page1.pull_requests[1].number, 9);
+        assert_eq!(page1.pull_requests[1].author.as_str(), "lorenzolfm");
+        assert_eq!(page1.pull_requests[1].state, database::types::PullRequestState::Merged);
+
+        let page2 = client
+            .list_pull_requests_page(
+                &owner,
+                &repo,
+                installation_id,
+                std::num::NonZeroU16::new(2).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(!page2.has_next);
+        assert_eq!(page2.pull_requests.len(), 1);
+        assert_eq!(*page2.pull_requests[0].number, 8);
+        assert_eq!(page2.pull_requests[0].author.as_str(), "ghost");
+        assert_eq!(page2.pull_requests[0].state, database::types::PullRequestState::Closed);
+
+        let minted = token_bodies.lock().await;
+        assert_eq!(minted.len(), 1);
+        assert_eq!(
+            minted[0],
+            serde_json::json!({
+                "repositories": ["palheiro"],
+                "permissions": { "pull_requests": "read" }
+            })
+        );
+        let seen_paths = paths.lock().await;
+        assert_eq!(
+            seen_paths.as_slice(),
+            &[
+                "/repos/lorenzolfm/palheiro/pulls?state=all&sort=updated&direction=desc&\
+                 per_page=100&page=1",
+                "/repos/lorenzolfm/palheiro/pulls?state=all&sort=updated&direction=desc&\
+                 per_page=100&page=2",
+            ]
+        );
+        drop(minted);
+        drop(seen_paths);
+        server.abort();
+    }
+
+    #[test]
+    fn parse_pull_request_summary_rejects_missing_user_and_contradictory_merge_state() {
+        let missing_user: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 1,
+                "state": "open",
+                "merged_at": null,
+                "updated_at": "2026-12-21T07:18:00Z"
+            }))
+            .unwrap();
+        let error = crate::github::client::parse_pull_request_summary(&missing_user).unwrap_err();
+        assert!(error.to_string().contains("missing user field"), "{error}");
+
+        let open_with_merged_at: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 2,
+                "state": "open",
+                "merged_at": "2026-12-21T07:18:00Z",
+                "updated_at": "2026-12-21T07:18:00Z",
+                "user": { "login": "lorenzolfm" }
+            }))
+            .unwrap();
+        let error =
+            crate::github::client::parse_pull_request_summary(&open_with_merged_at).unwrap_err();
+        assert!(error.to_string().contains("open with merged_at set"), "{error}");
+
+        let bad_merged_at: crate::github::client::PullRequestSummaryResponse =
+            serde_json::from_value(serde_json::json!({
+                "number": 3,
+                "state": "closed",
+                "merged_at": "not-a-timestamp",
+                "updated_at": "2026-12-21T07:18:00Z",
+                "user": { "login": "lorenzolfm" }
+            }))
+            .unwrap();
+        let error = crate::github::client::parse_pull_request_summary(&bad_merged_at).unwrap_err();
+        assert!(error.to_string().contains("invalid merged_at"), "{error}");
     }
 }

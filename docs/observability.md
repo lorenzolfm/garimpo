@@ -21,6 +21,7 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.github.webhooks` | `garimpo_github_webhooks` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | On every GitHub webhook delivery handled by `/webhooks/github` (`ingest_github_webhook` and header validation), replayed from the delivery log, or recovered from GitHub. A missed delivery whose payload GitHub cannot return counts as `bad_request`. |
 | `garimpo.github.webhooks.recovered` | `garimpo_github_webhooks_recovered` | Counter (`u64`) | `{delivery}` | `webhook.result`, `project.slug` *(optional)* | When the leader recovers a delivery that garimpo missed or answered with a 5xx. It also counts in `garimpo.github.webhooks`. |
 | `garimpo.github.check_run.failures` | `garimpo_github_check_run_failures` | Counter (`u64`) | `{failure}` | `check_run.stage`, `project.slug` *(optional)*, `check.name` *(optional)* | When the outbox `ReportCheckRun` handler fails to load job context, call GitHub Checks API, or persist the Check Run ID. |
+| `garimpo.github.pull_requests` | `garimpo_github_pull_requests` | Gauge (`u64`) | `{pull_request}` | `project.slug`, `pull_request.author`, `pull_request.state` | Leader-only periodic DB query (`10s`) over `project_pull_requests` for enabled, backfilled projects; per project, top 8 authors by total PRs plus `other`, emitting `open`, `merged`, and `closed`. |
 | `garimpo.worker.nix.builds` | `garimpo_worker_nix_builds` | Counter (`u64`) | `{build}` | `worker.name`, `project.slug`, `nix.build.result` | When a worker completes a job (`CompleteJob`) and includes `stats.nix_builds` (built fresh vs served from cache). |
 | `garimpo.worker.eval.cache` | `garimpo_worker_eval_cache` | Counter (`u64`) | `{derivation}` | `worker.name`, `project.slug`, `eval.cache.status` | When a worker completes a job (`CompleteJob`) and includes `stats.eval_cache_status`. |
 | `garimpo.worker.phase.duration` | `garimpo_worker_phase_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `worker.name`, `project.slug`, `worker.phase` | When a worker completes a job (`CompleteJob`) and reports phase durations (`checkout`, `eval`, `build`, `upload`). |
@@ -32,7 +33,7 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | Label | Bounded Values / Source | Present On |
 | --- | --- | --- |
-| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures` |
 | `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
@@ -42,6 +43,33 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `nix.build.result` | Nix build cache outcome: `built` (executed on worker) or `cached` (served from cache). | `garimpo.worker.nix.builds` |
 | `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
 | `worker.phase` | `checkout`, `eval`, `build`, `upload` | `garimpo.worker.phase.duration` |
+| `pull_request.author` | GitHub login of the pull request author (or `ghost` for deleted accounts), bounded per project to the 8 authors with the most pull requests across all states (ties broken alphabetically), with all remaining authors summed under `other`. | `garimpo.github.pull_requests` |
+| `pull_request.state` | Pull request state: `open` (open now), `merged` (merged, all time), or `closed` (closed without a merge, all time). | `garimpo.github.pull_requests` |
+
+#### Pull Request Gauge Sync and GitHub API Budget
+
+Only the leader syncs and exports `garimpo.github.pull_requests`. Pull requests are stored in
+Postgres (`project_pull_requests` and `project_pull_request_syncs`), so restarts export the
+persisted counts immediately without dropping to zero or re-fetching history.
+
+- **Initial backfill (once per project):** The leader paginates
+  `GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100` using a
+  repo-scoped `pull_requests: read` token (`ceil(total_prs / 100)` calls, capped at `100` pages /
+  `10,000` pull requests). A project is exported only after its backfill succeeds, so the first
+  export includes full history.
+- **Webhook updates (`0` API calls):** Every signed `pull_request` webhook delivery for a
+  registered project updates `project_pull_requests` in the same transaction without changing CI
+  routing, priority, or check reporting, so opens, merges, and closes appear on the next `10s`
+  gauge tick.
+- **Periodic reconcile (every `4m`, checked every `1m`):** After backfill, each refresh requests
+  `GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc&per_page=100` and stops as
+  soon as it passes the previous watermark minus a `5m` overlap. In steady state (fewer than `100`
+  pull requests updated since the last refresh), a refresh makes **1 API call per project** (plus
+  at most `1` token-mint call every `50m` when the cached repo token expires), capped at **`10`
+  pages per project per refresh**.
+- **Failure handling:** When GitHub refuses or cannot be reached, the leader logs a `WARN` naming
+  the project and error and leaves the stored rows untouched. The last known numbers keep
+  exporting and are not zeroed.
 
 The `upload` phase measures time spent on log upload RPCs. Cache uploads run before job
 completion under the active lease. The worker logs `elapsed_ms` after a successful upload.

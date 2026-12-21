@@ -1052,3 +1052,41 @@ fn a_credential_id_is_one_exactly_when_the_domain_takes_it() {
     )
     .unwrap();
 }
+
+#[test]
+fn pull_request_author_takes_a_text_exactly_when_the_domain_does() {
+    let max = database::types::PULL_REQUEST_AUTHOR_MAX_LEN;
+    let character = proptest::prop_oneof![
+        8 => proptest::char::range('a', 'z'),
+        4 => proptest::sample::select(vec!['A', '0', '-', '_', '.', '[', ']']),
+        2 => proptest::sample::select(vec![' ', '/', '@', '\n', 'é', '\0']),
+    ];
+    let length = proptest::prop_oneof![
+        proptest::strategy::Just(0),
+        proptest::strategy::Just(1),
+        proptest::strategy::Just(max),
+        proptest::strategy::Just(max + 1),
+        0..max + 4
+    ];
+    agrees(
+        &length.prop_flat_map(move |length| {
+            proptest::collection::vec(character.clone(), length).prop_map(String::from_iter)
+        }),
+        "SELECT $1::text::pull_request_author",
+        Clone::clone,
+        |author| database::types::PullRequestAuthor::try_from(author).is_ok(),
+        |author| {
+            if author.is_empty() {
+                "empty"
+            } else if author.len() > max {
+                "long"
+            } else if database::types::PullRequestAuthor::try_from(author.as_str()).is_err() {
+                "bad char"
+            } else {
+                "an author"
+            }
+        },
+        &["empty", "long", "bad char", "an author"],
+    )
+    .unwrap();
+}

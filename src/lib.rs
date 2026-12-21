@@ -7,6 +7,7 @@ pub mod messages;
 pub mod metrics;
 pub mod notifications;
 pub mod outbox;
+pub mod pull_request_sync;
 pub mod reaper;
 pub mod sentinel;
 pub mod watch;
