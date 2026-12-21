@@ -75,6 +75,7 @@ export const DEPLOY_WORKER_LABEL = "deploy";
 export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
+export const CACHE_MACHINES_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
 export const LABELS_COUNT_MAX = 32;
 export const LABELS_INPUT_MAX = LABELS_COUNT_MAX * (LABEL_SIZE_MAX + 2);
@@ -956,4 +957,148 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     "active status counts must not exceed worker count",
   );
   return { online, gated, draining, paused, offline, deployWorkers, totalSlots, readySlots };
+}
+
+export type CacheMachineView = {
+  id: string;
+  name: string;
+  publicKey: string;
+  keyName: string;
+  active: boolean;
+  registeredAt: string | null;
+  revokedAt: string | null;
+};
+
+export type CacheMachineInventoryView = {
+  machines: CacheMachineView[];
+  usedBytes: string;
+  maxBytes: string;
+};
+
+export type CacheMachineSummary = {
+  active: number;
+  revoked: number;
+  total: number;
+  capacityMax: number;
+};
+
+const BYTES_KIB = 1024;
+const BYTES_MIB = BYTES_KIB * 1024;
+const BYTES_GIB = BYTES_MIB * 1024;
+const BYTES_TIB = BYTES_GIB * 1024;
+
+function formatByteUnit(value: number, divisor: number, unit: string): string {
+  const scaled = value / divisor;
+  const fixed = scaled.toFixed(1);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed} ${unit}`;
+}
+
+export function formatBytes(bytes: number | string): string {
+  if (typeof bytes === "string" && bytes.trim().length === 0) {
+    return "—";
+  }
+  const value = typeof bytes === "string" ? Number(bytes) : bytes;
+  if (!Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  if (value >= BYTES_TIB) {
+    return formatByteUnit(value, BYTES_TIB, "TiB");
+  }
+  if (value >= BYTES_GIB) {
+    return formatByteUnit(value, BYTES_GIB, "GiB");
+  }
+  if (value >= BYTES_MIB) {
+    return formatByteUnit(value, BYTES_MIB, "MiB");
+  }
+  if (value >= BYTES_KIB) {
+    return formatByteUnit(value, BYTES_KIB, "KiB");
+  }
+  return `${Math.round(value)} B`;
+}
+
+export function extractPublicKeyName(publicKey: string): string {
+  const separator = publicKey.indexOf(":");
+  if (separator <= 0) {
+    return publicKey;
+  }
+  return publicKey.slice(0, separator);
+}
+
+export function formatPublicKeyPreview(publicKey: string): string {
+  const separator = publicKey.indexOf(":");
+  if (separator <= 0) {
+    return publicKey;
+  }
+  const keyName = publicKey.slice(0, separator);
+  const material = publicKey.slice(separator + 1);
+  if (material.length <= 14) {
+    return publicKey;
+  }
+  return `${keyName}:${material.slice(0, 6)}…${material.slice(-4)}`;
+}
+
+export function summarizeCacheMachines(machines: readonly CacheMachineView[]): CacheMachineSummary {
+  assertInvariant(
+    machines.length <= CACHE_MACHINES_MAX,
+    `cache machines count ${machines.length} exceeds bound ${CACHE_MACHINES_MAX}`,
+  );
+  let active = 0;
+  let revoked = 0;
+  for (const machine of machines) {
+    if (machine.active) {
+      active += 1;
+    } else {
+      revoked += 1;
+    }
+  }
+  return {
+    active,
+    revoked,
+    total: machines.length,
+    capacityMax: CACHE_MACHINES_MAX,
+  };
+}
+
+export function buildPublisherKeygenCommands(keyName: string = "desktop-1"): string {
+  const secretPath = `/etc/nix/${keyName}.secret`;
+  return [
+    `install -m 600 /dev/null ${secretPath}`,
+    `nix key generate-secret --key-name ${keyName} > ${secretPath}`,
+    `nix key convert-secret-to-public < ${secretPath}`,
+  ].join("\n");
+}
+
+export function buildPublisherRegisterCommand(
+  machineName: string = "desktop-linux",
+  keyName: string = "desktop-1",
+): string {
+  return `garimpo admin cache machine add ${machineName} "${keyName}:<public-key>"`;
+}
+
+export function buildPublisherSetupPublishCommand(workerServerUrl: string): string {
+  const url = assertValidWorkerServerUrl(workerServerUrl);
+  return `garimpo-worker publish --server ${formatShellUrlArg(url)}`;
+}
+
+export function buildPublisherPublishCommand(machineName: string, workerServerUrl: string): string {
+  const name = assertValidMachineName(machineName);
+  const url = assertValidWorkerServerUrl(workerServerUrl);
+  return `garimpo-worker publish --server ${formatShellUrlArg(url)} --machine ${name}`;
+}
+
+export function buildPublisherRevokeCommand(machineName: string): string {
+  const name = assertValidMachineName(machineName);
+  return `garimpo admin cache machine revoke ${name}`;
+}
+
+export function buildRevokedPublisherCleanupCommand(keyName: string): string {
+  const trimmed = keyName.trim();
+  assertInvariant(trimmed.length > 0, "keyName must not be empty");
+  const jqEscaped = trimmed.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("'", "");
+  return (
+    "nix path-info --all --json | " +
+    "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+    `startswith("${jqEscaped}:"))) | .key' | ` +
+    "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete"
+  );
 }

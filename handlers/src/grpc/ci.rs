@@ -724,6 +724,18 @@ fn parse_new_jobs(
     Ok(parsed)
 }
 
+fn proto_cache_machine(
+    machine: &database::queries::nix_cache_machines::Machine,
+) -> crate::proto::RegisteredCacheMachine {
+    crate::proto::RegisteredCacheMachine {
+        id: *machine.id,
+        name: machine.name.as_str().to_owned(),
+        public_key: machine.public_key.as_str().to_owned(),
+        registered_at: Some(crate::grpc::timestamp(machine.registered_at)),
+        revoked_at: machine.revoked_at.map(crate::grpc::timestamp),
+    }
+}
+
 fn proto_worker_gate_kind(kind: database::types::WorkerGateKind) -> crate::proto::WorkerGateKind {
     match kind {
         database::types::WorkerGateKind::Disk => crate::proto::WorkerGateKind::Disk,
@@ -3527,6 +3539,7 @@ impl tonic::codegen::tokio_stream::Stream for FlakeInputStream {
 impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const CREATE_PAIRING_TOKEN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_WORKERS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const LIST_CACHE_MACHINES_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const UPDATE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const REVOKE_WORKER_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_PROJECTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -3614,6 +3627,20 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListWorkersResponse {
             workers: workers.iter().map(|worker| proto_worker(worker, now)).collect(),
+        }))
+    }
+
+    async fn list_cache_machines(
+        &self,
+        _request: tonic::Request<crate::grpc::whole::public::ListCacheMachinesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListCacheMachinesResponse>, tonic::Status> {
+        let inventory = features::nix_cache_machines::list_with_usage(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::ListCacheMachinesResponse {
+            machines: inventory.machines.iter().map(proto_cache_machine).collect(),
+            machine_bytes_used: inventory.used_bytes,
+            machine_bytes_max: self.state.cache_machine_max_bytes,
         }))
     }
 

@@ -8,7 +8,15 @@ import type {
   InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { CodeRuleView, OwnerBudgetName, PairingTokenView, WorkerView } from "$lib/machines";
+import type {
+  CacheMachineInventoryView,
+  CacheMachineView,
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerView,
+} from "$lib/machines";
+import { extractPublicKeyName } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -57,8 +65,10 @@ import {
   type DispatchInputSpec,
   type GetProjectPerformanceResponse,
   type GetRunResponse,
+  type ListCacheMachinesResponse,
   type ListRunsResponse,
   type ListUndeclaredReposResponse,
+  type RegisteredCacheMachine,
 } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
@@ -623,6 +633,11 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+export async function listCacheMachines(): Promise<ListCacheMachinesResponse> {
+  const client = control();
+  return unary(client, client.listCacheMachines, {});
+}
+
 function codeRuleInput(rule: CodeRuleView) {
   switch (rule.kind) {
     case "any-run":
@@ -874,6 +889,29 @@ export function workerView(worker: Worker): WorkerView {
     acceptingWork: worker.acceptingWork,
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),
     revokedAt: iso(worker.revokedAt),
+  };
+}
+
+export function cacheMachineView(machine: RegisteredCacheMachine): CacheMachineView {
+  const revokedAt = iso(machine.revokedAt);
+  return {
+    id: machine.id.toString(),
+    name: machine.name,
+    publicKey: machine.publicKey,
+    keyName: extractPublicKeyName(machine.publicKey),
+    active: revokedAt === null,
+    registeredAt: iso(machine.registeredAt),
+    revokedAt,
+  };
+}
+
+export function cacheMachineInventoryView(
+  response: ListCacheMachinesResponse,
+): CacheMachineInventoryView {
+  return {
+    machines: (response.machines ?? []).map(cacheMachineView),
+    usedBytes: response.machineBytesUsed.toString(),
+    maxBytes: response.machineBytesMax.toString(),
   };
 }
 

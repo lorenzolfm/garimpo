@@ -1875,7 +1875,17 @@ describe("machines page", () => {
       function listWorkers(_req, _metadata, _options, reply) {
         reply(null, { workers: [] });
       }
+      /**
+       * @param {Control.ListCacheMachinesRequest} _req
+       * @param {unknown} _metadata
+       * @param {unknown} _options
+       * @param {import("@grpc/grpc-js").requestCallback<Control.ListCacheMachinesResponse>} reply
+       */
+      function listCacheMachines(_req, _metadata, _options, reply) {
+        reply(null, { machines: [], machineBytesUsed: 0n, machineBytesMax: 0n });
+      }
       t.mock.method(serverControl(), "listWorkers", listWorkers);
+      t.mock.method(serverControl(), "listCacheMachines", listCacheMachines);
       const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
       const loaded = await load({
         depends: () => {},
@@ -1895,6 +1905,8 @@ describe("machines page", () => {
           controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
           workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
           workers: [],
+          cacheMachinesProblem: null,
+          cacheMachines: null,
         },
         form: null,
       },
@@ -1912,6 +1924,8 @@ describe("machines page", () => {
           controls: { pair: true, preset: "standard", edit: null, drain: null, revoke: null },
           workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
           workers: [],
+          cacheMachinesProblem: null,
+          cacheMachines: null,
         },
         form: {
           action: "pair",
@@ -1998,6 +2012,8 @@ describe("machines page", () => {
           problem: null,
           workers: [],
           workerServerUrl: "http://garimpo:50051",
+          cacheMachinesProblem: null,
+          cacheMachines: null,
         },
         form: {
           action: "pair",
@@ -2024,6 +2040,8 @@ describe("machines page", () => {
           problem: null,
           workers: [],
           workerServerUrl: "http://garimpo:50051",
+          cacheMachinesProblem: null,
+          cacheMachines: null,
         },
         form: {
           action: "pair",
@@ -2094,6 +2112,291 @@ describe("machines page", () => {
       machinesLib.workerScheduleHref("box/1 & 2"),
       "/schedule?machine=box%2F1%20%26%202",
     );
+  });
+
+  it("formats cache machine bytes, key previews, summaries, and CLI commands", () => {
+    assert.equal(machinesLib.CACHE_MACHINES_MAX, 64);
+    assert.equal(machinesLib.formatBytes(0), "0 B");
+    assert.equal(machinesLib.formatBytes(512), "512 B");
+    assert.equal(machinesLib.formatBytes(1024), "1 KiB");
+    assert.equal(machinesLib.formatBytes(1536), "1.5 KiB");
+    assert.equal(machinesLib.formatBytes(String(10 * 1024 * 1024 * 1024)), "10 GiB");
+    assert.equal(machinesLib.formatBytes(Math.round(2.4 * 1024 * 1024 * 1024)), "2.4 GiB");
+    assert.equal(machinesLib.formatBytes(""), "—");
+    assert.equal(machinesLib.formatBytes(-1), "—");
+
+    const pubKey = "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kLm=";
+    assert.equal(machinesLib.extractPublicKeyName(pubKey), "desktop-1");
+    assert.equal(machinesLib.formatPublicKeyPreview(pubKey), "desktop-1:AbCdEf…kLm=");
+
+    const summary = machinesLib.summarizeCacheMachines([
+      {
+        id: "1",
+        name: "desktop-linux",
+        publicKey: pubKey,
+        keyName: "desktop-1",
+        active: true,
+        registeredAt: "2026-12-18T12:00:00.000Z",
+        revokedAt: null,
+      },
+      {
+        id: "2",
+        name: "old-laptop",
+        publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEF4sTu=",
+        keyName: "old-1",
+        active: false,
+        registeredAt: "2026-12-06T12:00:00.000Z",
+        revokedAt: "2026-12-19T12:00:00.000Z",
+      },
+    ]);
+    assert.deepEqual(summary, { active: 1, revoked: 1, total: 2, capacityMax: 64 });
+
+    const serverUrl = "http://garimpo.tail174781.ts.net:50051";
+    assert.equal(
+      machinesLib.buildPublisherPublishCommand("desktop-linux", serverUrl),
+      `garimpo-worker publish --server ${serverUrl} --machine desktop-linux`,
+    );
+    assert.equal(
+      machinesLib.buildPublisherRevokeCommand("desktop-linux"),
+      "garimpo admin cache machine revoke desktop-linux",
+    );
+    assert.equal(
+      machinesLib.buildPublisherSetupPublishCommand(serverUrl),
+      "garimpo-worker publish --server http://garimpo.tail174781.ts.net:50051",
+    );
+    assert.match(machinesLib.buildPublisherKeygenCommands(), /nix key generate-secret/);
+    assert.match(machinesLib.buildPublisherKeygenCommands(), /nix key convert-secret-to-public/);
+    assert.match(machinesLib.buildPublisherRegisterCommand(), /garimpo admin cache machine add/);
+    assert.equal(
+      machinesLib.buildRevokedPublisherCleanupCommand("old-1"),
+      "nix path-info --all --json | " +
+        "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+        'startswith("old-1:"))) | .key\' | ' +
+        "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete",
+    );
+  });
+
+  it("loads cache machines independently so publisher errors preserve CI workers", async (t) => {
+    const server = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    t.after(() => server.close());
+
+    const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
+
+    const sampleWorker = {
+      id: 1n,
+      name: "homelab-2",
+      status: 1,
+      os: 1,
+      arch: 1,
+      hardware: { cpuCores: 16, memoryMib: 65536, diskFreeMib: 419840n },
+      capabilities: { nix: true, nixEvalJobs: true, fuzz: false, mutation: false },
+      labels: ["homelab-2"],
+      maxConcurrency: 6,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: { seconds: 1766000000n, nanos: 0 },
+      revokedAt: undefined,
+      blockedCiSlots: 0,
+      blockedCiSlotsBy: undefined,
+    };
+
+    const listWorkersMock = t.mock.method(
+      serverControl(),
+      "listWorkers",
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        reply(null, { workers: [sampleWorker] });
+      },
+    );
+    const listCacheMachinesMock = t.mock.method(
+      serverControl(),
+      "listCacheMachines",
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        reply(null, {
+          machines: [
+            {
+              id: 1n,
+              name: "desktop-linux",
+              publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kLm=",
+              registeredAt: { seconds: 1766000000n, nanos: 0 },
+              revokedAt: undefined,
+            },
+            {
+              id: 2n,
+              name: "old-laptop",
+              publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEF4sTu=",
+              registeredAt: { seconds: 1765000000n, nanos: 0 },
+              revokedAt: { seconds: 1765900000n, nanos: 0 },
+            },
+          ],
+          machineBytesUsed: 2_576_980_378n,
+          machineBytesMax: 10_737_418_240n,
+        });
+      },
+    );
+
+    const okResult = await load({
+      depends: () => {},
+      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+    });
+    assert.equal(okResult.problem, null);
+    assert.equal(okResult.workers.length, 1);
+    assert.equal(okResult.cacheMachinesProblem, null);
+    assert.ok(okResult.cacheMachines);
+    assert.equal(okResult.cacheMachines.machines.length, 2);
+    assert.equal(okResult.cacheMachines.machines[0].active, true);
+    assert.equal(okResult.cacheMachines.machines[0].keyName, "desktop-1");
+    assert.equal(okResult.cacheMachines.machines[1].active, false);
+    assert.equal(okResult.cacheMachines.machines[1].keyName, "old-1");
+    assert.equal(okResult.cacheMachines.usedBytes, "2576980378");
+    assert.equal(okResult.cacheMachines.maxBytes, "10737418240");
+
+    listCacheMachinesMock.mock.mockImplementation(
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        const error = Object.assign(new Error("cache publisher service unavailable"), {
+          code: grpcStatus.UNAVAILABLE,
+          details: "cache publisher service unavailable",
+        });
+        reply(error);
+      },
+    );
+
+    const degraded = await load({
+      depends: () => {},
+      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+    });
+    assert.equal(degraded.problem, null);
+    assert.equal(degraded.workers.length, 1);
+    assert.equal(degraded.cacheMachines, null);
+    assert.ok(degraded.cacheMachinesProblem);
+    assert.match(degraded.cacheMachinesProblem, /unavailable/i);
+    listWorkersMock.mock.restore();
+  });
+
+  it("renders Trusted Nix build publishers summary, rows, empty state, and degraded error", () => {
+    const worker = {
+      id: "1",
+      name: "homelab-2",
+      status: /** @type {const} */ ("online"),
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 16,
+      memoryMib: 65536,
+      diskFreeMib: "419840",
+      capabilities: ["nix"],
+      labels: ["homelab-2"],
+      maxConcurrency: 6,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-20T12:00:00.000Z",
+      revokedAt: null,
+    };
+
+    const populated = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesProblem: null,
+          cacheMachines: {
+            usedBytes: String(Math.round(2.4 * 1024 * 1024 * 1024)),
+            maxBytes: String(10 * 1024 * 1024 * 1024),
+            machines: [
+              {
+                id: "1",
+                name: "desktop-linux",
+                publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kLm=",
+                keyName: "desktop-1",
+                active: true,
+                registeredAt: "2026-12-18T12:00:00.000Z",
+                revokedAt: null,
+              },
+              {
+                id: "2",
+                name: "old-laptop",
+                publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEF4sTu=",
+                keyName: "old-1",
+                active: false,
+                registeredAt: "2026-12-06T12:00:00.000Z",
+                revokedAt: "2026-12-19T12:00:00.000Z",
+              },
+            ],
+          },
+        },
+        form: null,
+      },
+    });
+    assert.match(populated.body, /Trusted Nix build publishers/);
+    assert.match(populated.body, /2 \/ 64/);
+    assert.match(populated.body, /2\.4 GiB \/ 10 GiB/);
+    assert.match(populated.body, /desktop-linux/);
+    assert.match(populated.body, /old-laptop/);
+    assert.match(populated.body, /Copy key/);
+    assert.match(populated.body, /Copy publish cmd/);
+    assert.match(populated.body, /Copy revoke cmd/);
+    assert.match(populated.body, /Copy cleanup cmd/);
+    assert.match(populated.body, /Register a build publisher \(CLI\)/);
+    assert.match(
+      populated.body,
+      /garimpo-worker publish --server http:\/\/garimpo\.tail174781\.ts\.net:50051/,
+    );
+
+    const empty = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesProblem: null,
+          cacheMachines: {
+            usedBytes: "0",
+            maxBytes: String(10 * 1024 * 1024 * 1024),
+            machines: [],
+          },
+        },
+        form: null,
+      },
+    });
+    assert.match(empty.body, /No trusted Nix build publishers registered yet/);
+    assert.match(empty.body, /0 \/ 64/);
+
+    const degraded = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesProblem: "control service unavailable",
+          cacheMachines: null,
+        },
+        form: null,
+      },
+    });
+    assert.match(degraded.body, /Could not list Nix build publishers: control service unavailable/);
+    assert.match(degraded.body, /homelab-2/);
   });
 
   it("renders fresh, stale, and unknown worker headroom cleanly", () => {

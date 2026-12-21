@@ -12,6 +12,7 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
+    SectionHeading,
     SegmentedToggle,
     Select,
     StatusBadge,
@@ -36,13 +37,21 @@
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
     applyDeployLabel,
+    buildPublisherKeygenCommands,
+    buildPublisherPublishCommand,
+    buildPublisherRegisterCommand,
+    buildPublisherRevokeCommand,
+    buildPublisherSetupPublishCommand,
+    buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
+    formatBytes,
     formatCodeRule,
     formatExpiryCountdown,
     formatMib,
+    formatPublicKeyPreview,
     formatRelativeTime,
     formatWorkerBudget,
     formatWorkerHeadroom,
@@ -52,9 +61,11 @@
     nextRevokeFocusTargetId,
     pairingWorkerMode,
     parseWorkerServerUrl,
+    summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
+    type CacheMachineView,
     type OnboardingPreset,
     type PairingTokenView,
     type PairingWorkerMode,
@@ -74,6 +85,14 @@
     { label: "Labels", class: "whitespace-nowrap" },
     { label: "Heartbeat", class: "whitespace-nowrap" },
     { label: "Actions", align: "right", class: "whitespace-nowrap" },
+  ];
+
+  const publisherColumns: DataTableColumns = [
+    { label: "Machine", class: "whitespace-nowrap" },
+    { label: "Status", class: "whitespace-nowrap" },
+    { label: "Signing key", class: "whitespace-nowrap" },
+    { label: "Registered", class: "whitespace-nowrap" },
+    { label: "CLI commands", align: "right", class: "whitespace-nowrap" },
   ];
 
   const pairingModeOptions: readonly SegmentedToggleOption<PairingWorkerMode>[] = [
@@ -220,7 +239,17 @@
   let now = $state<Date | null>(null);
 
   const fleet = $derived(summarizeFleet(data.workers));
+  const cacheMachines = $derived(data.cacheMachines ?? null);
+  const cacheMachinesProblem = $derived(data.cacheMachinesProblem ?? null);
+  const publisherSummary = $derived(
+    cacheMachines === null ? null : summarizeCacheMachines(cacheMachines.machines),
+  );
+  const publisherKeygenCommand = buildPublisherKeygenCommands();
+  const publisherRegisterCommand = buildPublisherRegisterCommand();
   const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
+  const publisherSetupPublishCommand = $derived(
+    parsedServerUrl.ok ? buildPublisherSetupPublishCommand(parsedServerUrl.value) : null,
+  );
   const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
   const activeRow = $derived(
@@ -453,6 +482,17 @@
     "inline-flex items-center justify-center rounded-control border border-border-default " +
     "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
     "transition-colors hover:border-border-strong hover:bg-surface-elevated";
+
+  const compactCopyButtonClass =
+    "inline-flex items-center justify-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-2 py-1 font-mono text-[11px] font-medium text-fg-primary " +
+    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
+
+  const warningCopyButtonClass =
+    "inline-flex items-center justify-center rounded-control border " +
+    "border-status-warning-border bg-status-warning-bg px-2.5 py-1 font-mono text-[11px] " +
+    "font-medium text-status-warning-text transition-colors " +
+    "hover:border-status-warning-dot/60 hover:bg-status-warning-bg";
 
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
@@ -1699,4 +1739,321 @@
       {/each}
     </DataTable>
   {/if}
+
+  <section id="publishers" aria-labelledby="publishers-heading" class="space-y-3">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <SectionHeading id="publishers-heading" title="Trusted Nix build publishers" />
+      <p class="font-mono text-xs text-fg-secondary">Server-wide trust · Managed via CLI</p>
+    </div>
+
+    {#if cacheMachinesProblem}
+      <AlertBanner tone="error">
+        Could not list Nix build publishers: {cacheMachinesProblem}
+      </AlertBanner>
+    {:else if cacheMachines && publisherSummary}
+      <section aria-label="Nix build publishers summary">
+        <SurfaceCard as="div" padding="sm">
+          <dl class="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-4">
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Active
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.active > 0 ? "text-status-ok-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.active}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Revoked
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.revoked > 0 ? "text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.revoked}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Capacity
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {publisherSummary.total} / {publisherSummary.capacityMax}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Cache budget
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {formatBytes(cacheMachines.usedBytes)} / {formatBytes(cacheMachines.maxBytes)}
+              </dd>
+            </div>
+          </dl>
+        </SurfaceCard>
+      </section>
+
+      {#if cacheMachines.machines.length === 0}
+        <SurfaceCard as="div" padding="sm">
+          <p class="text-sm text-fg-secondary">
+            No trusted Nix build publishers registered yet. Generate a signing key on your
+            workstation and register it on the server with
+            <code class={inlineCodeClass}>garimpo admin cache machine add</code> below.
+          </p>
+        </SurfaceCard>
+      {:else}
+        <DataTable
+          caption="Trusted Nix build publishers"
+          columns={publisherColumns}
+          density="compact"
+        >
+          {#each cacheMachines.machines as machine (machine.id)}
+            {@const publishCmd =
+              machine.active && parsedServerUrl.ok
+                ? buildPublisherPublishCommand(machine.name, parsedServerUrl.value)
+                : null}
+            {@const revokeCmd = machine.active ? buildPublisherRevokeCommand(machine.name) : null}
+            {@const cleanupCmd = !machine.active
+              ? buildRevokedPublisherCleanupCommand(machine.keyName)
+              : null}
+            <tr class="transition-colors hover:bg-surface-subtle">
+              <td class="whitespace-nowrap px-3 py-3">
+                <div
+                  class={[
+                    "font-mono text-xs font-medium",
+                    machine.active ? "text-fg-primary" : "text-fg-secondary",
+                  ]}
+                >
+                  {machine.name}
+                </div>
+                <div class="font-mono text-[11px] text-fg-muted">{machine.keyName}</div>
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <StatusBadge
+                  tone={machine.active ? "ok" : "error"}
+                  label={machine.active ? "active" : "revoked"}
+                  size="sm"
+                  live={false}
+                />
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <div class="inline-flex items-center gap-2">
+                  <code
+                    title={machine.publicKey}
+                    class={[
+                      "rounded-control border border-border-default bg-canvas",
+                      "px-2 py-0.5 font-mono text-xs",
+                      machine.active ? "text-fg-secondary" : "text-fg-muted",
+                    ]}
+                  >
+                    {formatPublicKeyPreview(machine.publicKey)}
+                  </code>
+                  <CopyButton
+                    value={machine.publicKey}
+                    label="Copy key"
+                    ariaLabels={{
+                      idle: `Copy public key for ${machine.name}`,
+                      copied: `Copied public key for ${machine.name}`,
+                      failed: `Copy failed for public key for ${machine.name}`,
+                    }}
+                    statusMessage={`Public key for ${machine.name} copied`}
+                    errorMessage={`Could not copy public key for ${machine.name}`}
+                    class={compactCopyButtonClass}
+                  />
+                </div>
+              </td>
+
+              <td
+                class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary tabular-nums"
+              >
+                <div>
+                  {formatRelativeTime(machine.registeredAt)}
+                  {#if machine.registeredAt}
+                    <span class="text-fg-muted">
+                      · <Timestamp iso={machine.registeredAt} />
+                    </span>
+                  {/if}
+                </div>
+                {#if machine.revokedAt}
+                  <div class="mt-0.5 text-[11px] text-status-error-text">
+                    Revoked {formatRelativeTime(machine.revokedAt)}
+                    · <Timestamp iso={machine.revokedAt} />
+                  </div>
+                {/if}
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3 text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                  {#if machine.active}
+                    {#if publishCmd}
+                      <CopyButton
+                        value={publishCmd}
+                        label="Copy publish cmd"
+                        ariaLabels={{
+                          idle: `Copy publish command for ${machine.name}`,
+                          copied: `Copied publish command for ${machine.name}`,
+                          failed: `Copy failed for publish command for ${machine.name}`,
+                        }}
+                        statusMessage={`Publish command for ${machine.name} copied`}
+                        errorMessage={`Could not copy publish command for ${machine.name}`}
+                        class={compactCopyButtonClass}
+                      />
+                    {/if}
+                    {#if revokeCmd}
+                      <CopyButton
+                        value={revokeCmd}
+                        label="Copy revoke cmd"
+                        ariaLabels={{
+                          idle: `Copy revoke command for ${machine.name}`,
+                          copied: `Copied revoke command for ${machine.name}`,
+                          failed: `Copy failed for revoke command for ${machine.name}`,
+                        }}
+                        statusMessage={`Revoke command for ${machine.name} copied`}
+                        errorMessage={`Could not copy revoke command for ${machine.name}`}
+                        class={compactCopyButtonClass}
+                      />
+                    {/if}
+                  {:else if cleanupCmd}
+                    <CopyButton
+                      value={cleanupCmd}
+                      label="Copy cleanup cmd"
+                      ariaLabels={{
+                        idle: `Copy worker store cleanup command for ${machine.name}`,
+                        copied: `Copied worker store cleanup command for ${machine.name}`,
+                        failed: `Copy failed for worker store cleanup command for ${machine.name}`,
+                      }}
+                      statusMessage={`Cleanup command for ${machine.name} copied`}
+                      errorMessage={`Could not copy cleanup command for ${machine.name}`}
+                      class={warningCopyButtonClass}
+                    />
+                  {/if}
+                </div>
+              </td>
+            </tr>
+          {/each}
+        </DataTable>
+      {/if}
+    {/if}
+
+    <SurfaceCard as="div" padding="none" class="overflow-hidden">
+      <details>
+        <summary
+          class="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5
+                 text-sm font-semibold text-fg-primary transition-colors hover:bg-surface-subtle
+                 select-none"
+        >
+          <span>Register a build publisher (CLI)</span>
+          <span class="font-mono text-xs font-normal text-fg-secondary">Setup reference</span>
+        </summary>
+        <div class="space-y-4 border-t border-border-subtle px-5 py-4">
+          <div class="space-y-1.5">
+            <label
+              for="publisher-server-url"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Server URL (plain http:// gRPC)
+            </label>
+            <TextInput
+              id="publisher-server-url"
+              name="publisherServerUrl"
+              type="text"
+              size="sm"
+              mono
+              bind:value={serverUrl}
+              aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              placeholder={DEFAULT_WORKER_SERVER_URL}
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                1. Generate a machine signing key (as root on the workstation)
+              </span>
+              <CopyButton
+                value={publisherKeygenCommand}
+                label="Copy keygen"
+                ariaLabels={{
+                  idle: "Copy signing key generation commands",
+                  copied: "Copied signing key generation commands",
+                  failed: "Copy failed for signing key generation commands",
+                }}
+                statusMessage="Key generation commands copied"
+                errorMessage="Could not copy key generation commands"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherKeygenCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                2. Register the public key on the server
+              </span>
+              <CopyButton
+                value={publisherRegisterCommand}
+                label="Copy register"
+                ariaLabels={{
+                  idle: "Copy publisher registration command",
+                  copied: "Copied publisher registration command",
+                  failed: "Copy failed for publisher registration command",
+                }}
+                statusMessage="Registration command copied"
+                errorMessage="Could not copy registration command"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherRegisterCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                3. Publish built flake checks from the workstation
+              </span>
+              {#if publisherSetupPublishCommand}
+                <CopyButton
+                  value={publisherSetupPublishCommand}
+                  label="Copy publish"
+                  ariaLabels={{
+                    idle: "Copy garimpo-worker publish command",
+                    copied: "Copied garimpo-worker publish command",
+                    failed: "Copy failed for garimpo-worker publish command",
+                  }}
+                  statusMessage="Publish command copied"
+                  errorMessage="Could not copy publish command"
+                  class={copyButtonClass}
+                />
+              {/if}
+            </div>
+            {#if publisherSetupPublishCommand}
+              <pre
+                class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                       p-3 font-mono text-xs text-fg-primary"><code
+                  >{publisherSetupPublishCommand}</code
+                ></pre>
+            {:else}
+              {@render invalidUrlNotice("the publish command")}
+            {/if}
+          </div>
+        </div>
+      </details>
+    </SurfaceCard>
+  </section>
 </div>

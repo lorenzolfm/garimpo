@@ -9,9 +9,11 @@ import {
   resolveWorkerServerUrlWithStatus,
 } from "$lib/machines";
 import {
+  cacheMachineInventoryView,
   createPairingToken,
   grpcCode,
   grpcProblem,
+  listCacheMachines,
   listWorkers,
   parseId,
   revokeWorker,
@@ -47,18 +49,37 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     );
   }
   const workerServerUrl = workerServerResolution.url;
-  try {
-    const workers = await listWorkers();
-    return {
-      controls,
-      workerServerUrl,
-      workers: workers.map(workerView),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListWorkers failed:", caught);
-    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
+  const [workersResult, cacheMachinesResult] = await Promise.allSettled([
+    listWorkers(),
+    listCacheMachines(),
+  ]);
+
+  let workers: ReturnType<typeof workerView>[] = [];
+  let problem: string | null = null;
+  if (workersResult.status === "fulfilled") {
+    workers = workersResult.value.map(workerView);
+  } else {
+    console.error("ListWorkers failed:", workersResult.reason);
+    problem = grpcProblem(workersResult.reason);
   }
+
+  let cacheMachines: ReturnType<typeof cacheMachineInventoryView> | null = null;
+  let cacheMachinesProblem: string | null = null;
+  if (cacheMachinesResult.status === "fulfilled") {
+    cacheMachines = cacheMachineInventoryView(cacheMachinesResult.value);
+  } else {
+    console.error("ListCacheMachines failed:", cacheMachinesResult.reason);
+    cacheMachinesProblem = grpcProblem(cacheMachinesResult.reason);
+  }
+
+  return {
+    controls,
+    workerServerUrl,
+    workers,
+    problem,
+    cacheMachines,
+    cacheMachinesProblem,
+  };
 };
 
 function text(form: FormData, name: string): string {
