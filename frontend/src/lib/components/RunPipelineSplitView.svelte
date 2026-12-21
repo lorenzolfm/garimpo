@@ -153,18 +153,20 @@
       />
     </div>
     <div class={mobileTab === "timeline" ? "block" : "hidden lg:block"}>
-      <RunWaterfall
-        embedded
-        {timeline}
-        {failedJob}
-        {selectedJobId}
-        {relatedJobIds}
-        criticalPathJobIds={dag.criticalPathJobSet}
-        {criticalPathActive}
-        {onJumpToJob}
-        onHoverJob={handleHoverJob}
-        {onAnnounce}
-      />
+      {#key run.id}
+        <RunWaterfall
+          embedded
+          {timeline}
+          {failedJob}
+          {selectedJobId}
+          {relatedJobIds}
+          criticalPathJobIds={dag.criticalPathJobSet}
+          {criticalPathActive}
+          {onJumpToJob}
+          onHoverJob={handleHoverJob}
+          {onAnnounce}
+        />
+      {/key}
     </div>
   </div>
 </SurfaceCard>
