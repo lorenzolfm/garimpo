@@ -9,7 +9,6 @@ const POLL_GRACE_SECONDS: u32 =
 pub const DEFAULT_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 const ADAPTIVE_POLL_SCHEDULE: PollSchedule =
     PollSchedule::exponential(DEFAULT_POLL_INTERVAL, std::time::Duration::from_secs(2), 2);
-pub const K8S_POLL_MAX_INTERVAL: std::time::Duration = ADAPTIVE_POLL_SCHEDULE.max_interval();
 const START_GRACE: std::time::Duration = std::time::Duration::from_secs(1)
     .saturating_mul(runner::k8s_manifest::ACTIVE_DEADLINE_GRACE_SECONDS);
 const DIR_ENTRIES_MAX: usize = 100_000;
@@ -258,26 +257,11 @@ impl PollSchedule {
     }
 
     #[must_use]
-    pub const fn kubernetes_default() -> Self {
-        ADAPTIVE_POLL_SCHEDULE
-    }
-
-    #[must_use]
     pub const fn for_backend(backend: &BatchBackend) -> Self {
         match backend {
             BatchBackend::Kubernetes { .. } | BatchBackend::Podman { .. } => ADAPTIVE_POLL_SCHEDULE,
             BatchBackend::Local => Self::fixed(DEFAULT_POLL_INTERVAL),
         }
-    }
-
-    #[must_use]
-    pub const fn initial_interval(self) -> std::time::Duration {
-        self.initial
-    }
-
-    #[must_use]
-    pub const fn max_interval(self) -> std::time::Duration {
-        self.max
     }
 
     #[must_use]
@@ -353,16 +337,6 @@ fn prepare_batch_dirs(
             .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
     }
     Ok(dirs)
-}
-
-pub async fn execute_batch_job<R: runner::Runner>(
-    backend: &R,
-    spec: &runner::RunSpec,
-    data_root: &std::path::Path,
-    poll_interval: std::time::Duration,
-) -> Result<BatchExecutionReport, BatchError> {
-    execute_batch_job_with_schedule(backend, spec, data_root, PollSchedule::fixed(poll_interval))
-        .await
 }
 
 pub async fn execute_batch_job_with_schedule<R: runner::Runner>(

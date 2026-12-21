@@ -33,14 +33,6 @@ crate::types::ci::sql_enum! {
 
 impl AnalysisState {
     pub const OPEN: [Self; 3] = [Self::Queued, Self::Leased, Self::Verifying];
-
-    #[must_use]
-    pub const fn is_open(self) -> bool {
-        match self {
-            Self::Queued | Self::Leased | Self::Verifying => true,
-            Self::Completed | Self::Failed | Self::Cancelled => false,
-        }
-    }
 }
 
 crate::types::ci::sql_enum! {

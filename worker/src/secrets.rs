@@ -65,26 +65,6 @@ impl std::fmt::Debug for SecretValue {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScopedSecret {
-    pub name: crate::config::SecretName,
-    pub value: SecretValue,
-    pub allowed_branches: Vec<crate::config::BranchPattern>,
-}
-
-impl ScopedSecret {
-    #[must_use]
-    pub fn is_allowed_for(&self, context: &crate::config::RunContext) -> bool {
-        if context.event == crate::config::TriggerEvent::PullRequest {
-            return false;
-        }
-        if self.allowed_branches.is_empty() {
-            return false;
-        }
-        self.allowed_branches.iter().any(|pattern| pattern.matches(&context.ref_name))
-    }
-}
-
 #[derive(Debug, Clone, Default)]
 pub struct SecretStore {
     secrets: std::collections::BTreeMap<crate::config::SecretName, SecretValue>,
@@ -108,20 +88,6 @@ impl SecretStore {
     #[must_use]
     pub fn contains_name(&self, name: &str) -> bool {
         self.secrets.contains_key(name)
-    }
-
-    #[must_use]
-    pub fn from_scoped_for_context(
-        scoped: &[ScopedSecret],
-        context: &crate::config::RunContext,
-    ) -> Self {
-        let mut store = Self::new();
-        for secret in scoped {
-            if secret.is_allowed_for(context) {
-                store.insert(secret.name.clone(), secret.value.clone());
-            }
-        }
-        store
     }
 
     #[must_use]
@@ -1062,23 +1028,6 @@ mod tests {
         );
         assert!(truncated.len() <= crate::secrets::CHECK_RUN_MAX_BYTES);
         assert!(truncated.ends_with("\n```\n...[truncated]"));
-    }
-
-    #[test]
-    fn scoped_secrets_never_resolve_for_pull_requests() {
-        let secret = crate::secrets::ScopedSecret {
-            name: crate::config::SecretName::parse("BUILD_TOKEN").unwrap(),
-            value: crate::secrets::SecretValue::new("build-secret-xyz"),
-            allowed_branches: vec![crate::config::BranchPattern::parse("main").unwrap()],
-        };
-        let pr = crate::config::RunContext::pull_request("refs/heads/main");
-        assert!(!secret.is_allowed_for(&pr));
-
-        let push_feature = crate::config::RunContext::push("refs/heads/feature");
-        assert!(!secret.is_allowed_for(&push_feature));
-
-        let push_main = crate::config::RunContext::push("refs/heads/main");
-        assert!(secret.is_allowed_for(&push_main));
     }
 
     #[test]
