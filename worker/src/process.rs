@@ -401,7 +401,8 @@ async fn run_inner(
     logs: &crate::upload::Sender,
     stopper: &mut Stopper,
     timeout: Option<std::time::Duration>,
-) -> TimedStepEnd {
+    measure: Option<crate::resources::MeasureTarget>,
+) -> (TimedStepEnd, Option<crate::resources::MeasuredResources>) {
     if let Some(limit) = timeout {
         assert!(!limit.is_zero(), "step attempt timeout must be positive");
     }
@@ -421,15 +422,22 @@ async fn run_inner(
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => return TimedStepEnd::Step(StepEnd::SpawnFailed(error)),
+        Err(error) => return (TimedStepEnd::Step(StepEnd::SpawnFailed(error)), None),
     };
+    let child_pid = child.id();
     let group =
-        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
+        child_pid.and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let Some(group) = group else {
-        return TimedStepEnd::Step(StepEnd::WaitFailed(std::io::Error::other(
-            "the spawned job has no pid",
-        )));
+        return (
+            TimedStepEnd::Step(StepEnd::WaitFailed(std::io::Error::other(
+                "the spawned job has no pid",
+            ))),
+            None,
+        );
     };
+    let sampler = measure
+        .zip(child_pid)
+        .map(|(target, pid)| crate::resources::ResourceSampler::start(pid, target));
     let stdout_reader = child.stdout.take().map(|stdout| {
         tokio::spawn(read_into(
             stdout,
@@ -475,10 +483,14 @@ async fn run_inner(
             Err(error) => RawEnd::WaitFailed(error),
         },
     };
+    let measured = match sampler {
+        Some(sampler) => Some(sampler.finish().await),
+        None => None,
+    };
     signal_group(group, rustix::process::Signal::KILL);
     let (stdout_tail, stderr_tail) =
         drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
-    match raw_end {
+    let end = match raw_end {
         RawEnd::Exited(status) => {
             TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail })
         },
@@ -488,14 +500,30 @@ async fn run_inner(
             Some(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
             None => TimedStepEnd::AttemptTimedOut { stderr_tail },
         },
-    }
+    };
+    (end, measured)
 }
 
 pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut Stopper) -> StepEnd {
-    match run_inner(step, logs, stopper, None).await {
+    match run_inner(step, logs, stopper, None, None).await.0 {
         TimedStepEnd::Step(end) => end,
         TimedStepEnd::AttemptTimedOut { .. } => {
             unreachable!("run without timeout cannot produce AttemptTimedOut")
+        },
+    }
+}
+
+pub async fn run_measured(
+    step: &Step<'_>,
+    logs: &crate::upload::Sender,
+    stopper: &mut Stopper,
+    target: crate::resources::MeasureTarget,
+) -> (StepEnd, Option<crate::resources::MeasuredResources>) {
+    let (end, measured) = run_inner(step, logs, stopper, None, Some(target)).await;
+    match end {
+        TimedStepEnd::Step(end) => (end, measured),
+        TimedStepEnd::AttemptTimedOut { .. } => {
+            unreachable!("run_measured without timeout cannot produce AttemptTimedOut")
         },
     }
 }
@@ -507,7 +535,7 @@ pub async fn run_with_timeout(
     timeout: std::time::Duration,
 ) -> TimedStepEnd {
     assert!(!timeout.is_zero(), "run_with_timeout requires a positive timeout");
-    run_inner(step, logs, stopper, Some(timeout)).await
+    run_inner(step, logs, stopper, Some(timeout), None).await.0
 }
 
 #[derive(Debug)]

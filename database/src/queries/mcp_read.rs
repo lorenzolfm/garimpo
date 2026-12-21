@@ -152,6 +152,12 @@ pub struct WorkerSummaryRow {
     pub gate_kind: Option<crate::types::WorkerGateKind>,
     pub gate_reason: Option<crate::types::ci::GateReason>,
     pub gated_since: Option<time::OffsetDateTime>,
+    pub headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    pub headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    pub headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    pub headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    pub headroom_owner_active: Option<bool>,
+    pub headroom_reported_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -184,6 +190,22 @@ impl WorkerSummaryRow {
                 .into(),
             ))),
         }
+    }
+
+    pub fn live_headroom(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> Result<crate::queries::ci_workers::LiveWorkerHeadroom, crate::Error> {
+        let stored = crate::queries::ci_workers::StoredWorkerHeadroom::from_columns(
+            self.id,
+            self.headroom_cores_free_millicores,
+            self.headroom_memory_available_mib,
+            self.headroom_root_disk_free_mib,
+            self.headroom_nix_store_disk_free_mib,
+            self.headroom_owner_active,
+            self.headroom_reported_at,
+        )?;
+        Ok(crate::queries::ci_workers::LiveWorkerHeadroom::resolve(self.status, stored, now))
     }
 }
 

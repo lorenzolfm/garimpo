@@ -542,6 +542,7 @@ describe("machines route accessibility", () => {
     assertAccessibleTable(tables[0], "Machines", [
       "Machine",
       "Status",
+      "Headroom",
       "Hardware",
       "Slots",
       "Labels",

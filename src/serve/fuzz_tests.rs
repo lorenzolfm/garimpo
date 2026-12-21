@@ -189,6 +189,8 @@ async fn start_worker(
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
         gate: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
         nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2152,6 +2154,8 @@ esac
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         gate: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
         nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
@@ -2826,6 +2830,8 @@ ci_slot_weight = 3
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         gate: None,
+        nix_daemon_cgroup: None,
+        owner_active_cmd: None,
         nix_gc: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

@@ -9063,6 +9063,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 },
                 Some(&summary_json),
                 None,
+                None,
             )
             .await
         })
@@ -9083,6 +9084,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                     summary_markdown: Some(summary_md.clone()),
                 },
                 Some(&summary_json),
+                None,
                 None,
             )
             .await

@@ -26,6 +26,7 @@ pub mod data_sources;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
+pub mod job_resources;
 pub mod key_checks;
 pub mod mcp_actions;
 pub mod mcp_read;

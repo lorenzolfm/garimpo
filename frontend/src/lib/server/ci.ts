@@ -78,6 +78,7 @@ import {
   InsightMetric,
   InsightOptionEffort,
   InsightSignalKind,
+  JobExpectedSizeSource,
   JobKind,
   JobLogStream,
   JobState,
@@ -215,6 +216,17 @@ export async function getDispatchInputs(
   return response.inputs.map(dispatchInputSpecView);
 }
 
+function expectedSizeSourceName(source: JobExpectedSizeSource): "default" | "measured" | "unknown" {
+  switch (source) {
+    case JobExpectedSizeSource.DEFAULT:
+      return "default";
+    case JobExpectedSizeSource.MEASURED:
+      return "measured";
+    default:
+      return "unknown";
+  }
+}
+
 export function jobView(job: Job): JobView {
   return {
     id: job.id.toString(),
@@ -226,6 +238,32 @@ export function jobView(job: Job): JobView {
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
     waitReason: job.waitReason ?? null,
+    measuredSize:
+      job.measuredSize === undefined
+        ? null
+        : {
+            peakMemoryMib: job.measuredSize.peakMemoryMib ?? null,
+            cpuTimeMs:
+              job.measuredSize.cpuTimeMs === undefined
+                ? null
+                : job.measuredSize.cpuTimeMs.toString(),
+            cpuCoresMillicores: job.measuredSize.cpuCoresMillicores ?? null,
+            wallTimeMs:
+              job.measuredSize.wallTimeMs === undefined
+                ? null
+                : job.measuredSize.wallTimeMs.toString(),
+          },
+    expectedSize:
+      job.expectedSize === undefined
+        ? null
+        : {
+            memoryMib: job.expectedSize.memoryMib,
+            coresMillicores: job.expectedSize.coresMillicores,
+            memorySampleCount: job.expectedSize.memorySampleCount,
+            coresSampleCount: job.expectedSize.coresSampleCount,
+            memorySource: expectedSizeSourceName(job.expectedSize.memorySource),
+            coresSource: expectedSizeSourceName(job.expectedSize.coresSource),
+          },
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
@@ -697,6 +735,24 @@ export function workerView(worker: Worker): WorkerView {
             kind: enumName(WorkerGateKind, worker.gate.kind),
             reason: worker.gate.reason,
             since: iso(worker.gate.since),
+          },
+    headroom:
+      worker.headroom === undefined
+        ? null
+        : {
+            coresFreeMillicores: worker.headroom.coresFreeMillicores ?? null,
+            memoryAvailableMib: worker.headroom.memoryAvailableMib ?? null,
+            rootDiskFreeMib:
+              worker.headroom.rootDiskFreeMib === undefined
+                ? null
+                : worker.headroom.rootDiskFreeMib.toString(),
+            nixStoreDiskFreeMib:
+              worker.headroom.nixStoreDiskFreeMib === undefined
+                ? null
+                : worker.headroom.nixStoreDiskFreeMib.toString(),
+            ownerActive: worker.headroom.ownerActive ?? null,
+            reportedAt: iso(worker.headroom.reportedAt),
+            stale: worker.headroom.stale,
           },
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),

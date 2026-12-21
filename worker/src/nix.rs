@@ -492,6 +492,7 @@ pub struct NixEvalResult {
     pub eval_errors: Vec<EvalAttrError>,
     pub duration: std::time::Duration,
     pub gc_roots: roots::GcRoots,
+    pub resources: Option<crate::resources::MeasuredResources>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1077,6 +1078,7 @@ struct TargetEvalOutput {
     index: usize,
     discovered: Vec<DiscoveredNixJob>,
     errors: Vec<EvalAttrError>,
+    resources: Option<crate::resources::MeasuredResources>,
 }
 
 enum TargetEvalOutcome {
@@ -1104,6 +1106,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
         .map_err(NixError::Io)?;
     #[cfg(unix)]
     let mut group_guard = crate::process::ProcessGroupGuard::from_child(&child);
+    let sampler = child.id().map(|pid| {
+        crate::resources::ResourceSampler::start(pid, crate::resources::MeasureTarget::ProcessTree)
+    });
 
     let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut reader = stderr;
@@ -1197,6 +1202,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
     let (target_discovered, target_errors) = match raced {
         Some(Ok(Ok(pair))) => pair,
         Some(Ok(Err(error))) => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -1205,6 +1213,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             return Err(error);
         },
         Some(Err(_)) => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -1216,6 +1227,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             });
         },
         None => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -1224,11 +1238,16 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             return Ok(TargetEvalOutcome::Cancelled);
         },
     };
+    let resources = match sampler {
+        Some(sampler) => Some(sampler.finish().await),
+        None => None,
+    };
 
     Ok(TargetEvalOutcome::Completed(TargetEvalOutput {
         index: task.index,
         discovered: target_discovered,
         errors: target_errors,
+        resources,
     }))
 }
 
@@ -1338,9 +1357,20 @@ async fn evaluate_once(
     let mut eval_errors = Vec::new();
     let mut seen_flake_attrs = std::collections::BTreeSet::new();
     let mut total_records: usize = 0;
+    let mut target_peak_memories_mib: Vec<u32> = Vec::with_capacity(completed_targets.len());
+    let mut sum_cpu_time_ms: Option<u64> = None;
 
     for (expected_index, output) in completed_targets.into_iter().enumerate() {
         assert_eq!(output.index, expected_index, "sorted targets match 0..targets.len()");
+        if let Some(res) = output.resources {
+            if let Some(mem) = res.peak_memory_mib {
+                target_peak_memories_mib.push(mem);
+            }
+            if let Some(cpu) = res.cpu_time_ms {
+                sum_cpu_time_ms =
+                    Some(sum_cpu_time_ms.map_or(cpu, |prev| prev.saturating_add(cpu)));
+            }
+        }
         let target_attr_root = targets[expected_index].attr_root();
         for job in output.discovered {
             total_records += 1;
@@ -1368,7 +1398,22 @@ async fn evaluate_once(
         }
     }
 
-    Ok(NixEvalResult { discovered, eval_errors, duration: started.elapsed(), gc_roots })
+    let duration = started.elapsed();
+    target_peak_memories_mib.sort_unstable_by(|a, b| b.cmp(a));
+    let concurrent_peak_memory_bytes = (!target_peak_memories_mib.is_empty()).then(|| {
+        target_peak_memories_mib
+            .iter()
+            .take(max_parallel.get())
+            .fold(0_u64, |sum, &mib| sum.saturating_add(u64::from(mib)))
+            .saturating_mul(1024 * 1024)
+    });
+    let resources = Some(crate::resources::MeasuredResources::from_raw(
+        concurrent_peak_memory_bytes,
+        sum_cpu_time_ms.map(|ms| ms.saturating_mul(1_000)),
+        duration,
+    ));
+
+    Ok(NixEvalResult { discovered, eval_errors, duration, gc_roots, resources })
 }
 
 enum BoundedLine {

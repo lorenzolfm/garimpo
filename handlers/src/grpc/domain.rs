@@ -233,6 +233,8 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
         wait_reason: None,
+        measured_size: None,
+        expected_size: None,
     }
 }
 
@@ -1059,6 +1061,8 @@ impl crate::grpc::whole::public::RunsService for Runs {
                 run,
                 jobs,
                 wait_reasons,
+                measured_sizes,
+                expected_sizes,
                 artifacts,
             } => {
                 let job_public_ids: std::collections::BTreeMap<_, _> =
@@ -1070,6 +1074,18 @@ impl crate::grpc::whole::public::RunsService for Runs {
                         .map(|job| {
                             let mut mapped = proto_job(job);
                             mapped.wait_reason = wait_reasons.get(&job.id).cloned();
+                            mapped.measured_size = measured_sizes
+                                .get(&job.id)
+                                .copied()
+                                .map(crate::grpc::ci::proto_job_resource_usage);
+                            let expected = expected_sizes
+                                .get(&(job.name.clone(), job.required_arch))
+                                .copied()
+                                .unwrap_or_else(
+                                    database::queries::job_resources::JobExpectedSize::default_slot,
+                                );
+                            mapped.expected_size =
+                                Some(crate::grpc::ci::proto_job_expected_size(expected));
                             mapped
                         })
                         .collect(),
