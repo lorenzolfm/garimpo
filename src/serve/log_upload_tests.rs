@@ -151,6 +151,7 @@ impl Server {
             .await?;
         let request = self.authorized(garimpo_worker::proto::LeaseJobRequest {
             lease_ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            lane: None,
         });
         let assignment =
             self.worker.lease_job(request).await?.into_inner().assignment.ok_or("no lease")?;

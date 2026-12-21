@@ -994,6 +994,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         .lease_job(bearer_rpc(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             },
             &bearer,
         ))
@@ -1050,6 +1051,7 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
         .lease_job(bearer_rpc(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             },
             &bearer,
         ))
@@ -1281,6 +1283,7 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
         .lease_job(bearer_rpc(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             },
             &bearer,
         ))
@@ -1504,6 +1507,7 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
         .lease_job(bearer_rpc(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
+                lane: None,
             },
             &bearer,
         ))
