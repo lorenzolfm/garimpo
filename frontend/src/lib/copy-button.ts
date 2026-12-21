@@ -1,4 +1,5 @@
 import type { ButtonVariant } from "$lib/components/ui/Button.svelte";
+import { assertNever } from "$lib/invariant";
 
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
@@ -43,10 +44,6 @@ export interface CopyButtonController {
   readonly getState: () => CopyButtonState;
 }
 
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected CopyButtonState ${String(value)}`);
-}
-
 function assertNonEmptyLabel(value: string, fieldName: string): void {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`Invariant violation: CopyButton ${fieldName} must be non-empty`);
@@ -81,7 +78,7 @@ export function resolveCopyButtonView(
     case "failed":
       return { buttonText: labels.failedLabel, statusText: labels.errorMessage, ariaLabel };
     default:
-      return assertNever(state);
+      return assertNever(state, "CopyButtonState");
   }
 }
 
@@ -97,7 +94,7 @@ export function resolveCopyButtonVariant(
     case "failed":
       return "destructive";
     default:
-      return assertNever(state);
+      return assertNever(state, "CopyButtonState");
   }
 }
 
