@@ -5,7 +5,14 @@ fn database_at(
     url: &str,
     now_ref: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
 ) -> (database_runtime::Database, database_runtime::Closer) {
-    let clock = std::sync::Arc::new(move || *now_ref.lock().unwrap());
+    database_with_clock(url, move || *now_ref.lock().unwrap())
+}
+
+fn database_with_clock(
+    url: &str,
+    clock: impl Fn() -> time::OffsetDateTime + Send + Sync + 'static,
+) -> (database_runtime::Database, database_runtime::Closer) {
+    let clock = std::sync::Arc::new(clock);
     let connections = std::num::NonZeroU16::new(4).unwrap();
     let parsed: database_runtime::Url = url.parse().unwrap();
     database_runtime::Database::build_with_clock(
@@ -1581,7 +1588,7 @@ async fn ci_sweep_groups_five_queues_expires_noise_and_links_recurrences() {
     }
     let sweep = |days| {
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::try_new(days).unwrap(),
@@ -1825,7 +1832,7 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
     };
     let sweep = || {
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::DEFAULT,
@@ -1921,20 +1928,24 @@ async fn ci_sweep_confirms_from_recent_runs_and_drops_removed_checks() {
     assert!(reason("metrics:slowest-check:removed").contains("no longer include this check"));
     assert!(reason("metrics:queue-wait:fleet").contains("no longer confirm"));
 
-    let recheck = |verdict: database::queries::insights::RecheckVerdict| {
+    let recheck = |observed_at, verdict: database::queries::insights::RecheckVerdict| {
         database::within(
             database::Budget::of(1),
             pool.write(async move |connection| {
                 database::queries::insights::recheck_open_suggestions(
                     connection,
                     database::queries::insights::RecheckScope::Project(project_id),
+                    observed_at,
                     &|_| verdict.clone(),
                 )
                 .await
             }),
         )
     };
-    recheck(database::queries::insights::RecheckVerdict::Confirmed).await.unwrap();
+    let confirm = database::queries::insights::RecheckVerdict::Confirmed;
+    recheck(now - time::Duration::SECOND, confirm.clone()).await.unwrap();
+    assert_eq!(list(false).await.unwrap(), open);
+    recheck(now, confirm).await.unwrap();
     let confirmed = list(false).await.unwrap();
     assert_eq!(keys(&confirmed), keys(&open));
     assert!(confirmed.iter().all(|card| card.recheck_note.is_none()));
@@ -2019,7 +2030,7 @@ async fn sweep_follows_a_check_that_became_slow_and_expires_it_once_it_is_fast_a
     tokio::spawn(conn);
     let cards = async || {
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::DEFAULT,
@@ -2083,7 +2094,7 @@ async fn sweep_resolves_a_filed_card_once_its_problem_is_gone() {
     let sweep = async |at: time::OffsetDateTime| {
         *clock.lock().unwrap() = at;
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::DEFAULT,
@@ -2367,7 +2378,7 @@ async fn sweep_ranks_queues_checks_and_shared_builds_by_how_much_later_runs_fini
         }
     }
     database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_all_projects(
             &pool,
             features::insights::BaselineDays::DEFAULT,
@@ -2477,7 +2488,7 @@ async fn sweep_counts_every_cargo_command_that_rebuilt_dependencies() {
         .unwrap();
 
     database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_all_projects(
             &pool,
             features::insights::BaselineDays::DEFAULT,
@@ -2586,7 +2597,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 
     let sweep = || {
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::try_new(7).unwrap(),
@@ -2915,7 +2926,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         .unwrap();
 
     let first_sweep = match database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -2934,7 +2945,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     assert_eq!(first_sweep.updated, 0);
 
     let second_sweep = match database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -3096,7 +3107,7 @@ async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     );
 
     let third_sweep = match database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -3319,7 +3330,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     insert_mutation_report(9100, base_now - time::Duration::hours(1), initial_report).await;
 
     let sweep = match database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -3337,7 +3348,7 @@ async fn mutation_cluster_insights_deduplicate_exclude_cosmetic_and_reflect_impr
     assert_eq!(sweep.created, 2);
 
     let repeat_sweep = match database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -3665,7 +3676,7 @@ async fn sharded_mutation_insights_aggregate_all_shards_and_wait_for_full_cycle(
     .await;
 
     let sweep = database::within(
-        database::Budget::of(1),
+        database::Budget::of(features::insights::suggest::SWEEP_PROJECT_TRANSACTIONS_MAX),
         features::insights::suggest::sweep_project_suggestions(
             &pool,
             project_id,
@@ -4020,7 +4031,7 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
     };
     let sweep = || {
         database::within(
-            database::Budget::of(1),
+            database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
             features::insights::suggest::sweep_all_projects(
                 &pool,
                 features::insights::BaselineDays::DEFAULT,
@@ -4178,4 +4189,412 @@ async fn fuzz_sweep_separates_crashes_from_runs_that_did_no_work() {
         [("fuzz:crash-rate:idle".to_owned(), 0.25, 4), ("fuzz:no-work".to_owned(), 0.5, 4)]
     );
     close.close();
+}
+
+#[test]
+fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(provider.tracer("test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    tracing::subscriber::with_default(subscriber, || {
+        runtime.block_on(async {
+            let test_db = database::testing::test_database().await;
+            let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_800_000).unwrap();
+            let ticks = std::sync::atomic::AtomicI64::new(0);
+            let (db, close) = database_with_clock(test_db.url(), move || {
+                let seconds = ticks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                base_now + time::Duration::seconds(seconds)
+            });
+            let pool = db.pool();
+
+            let (first_project_id, worker_id) = seed_project_and_worker(&pool).await;
+            let second_project_id = seed_project(&pool, "alpha-svc", 42_002).await;
+            let third_project_id = seed_project(&pool, "beta-svc", 42_003).await;
+            let projects = [first_project_id, second_project_id, third_project_id];
+
+            let (client, conn) =
+                tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+
+            let cargo_line = "   Compiling serde v1.0.200\n    Finished `dev` profile in 12.34s\n";
+            let large_chunk = vec![b'x'; 65_536];
+            let mut large_log_job_id = None;
+            let mut retried_job_id = None;
+            let mut mutation_ids = Vec::new();
+            let mut sha_seed = 90_000_u32;
+
+            for (proj_idx, &project_id) in projects.iter().enumerate() {
+                for check_idx in 0_u32..4 {
+                    let check_name = format!("check-{check_idx}");
+                    for run_idx in 0_u32..5 {
+                        sha_seed += 1;
+                        let at = base_now
+                            - time::Duration::hours(i64::from(run_idx) * 3 + i64::from(check_idx));
+                        let at_secs = f64::from(i32::try_from(at.unix_timestamp()).unwrap());
+                        let finish_secs = at_secs + 120.0;
+                        let head_sha = fixed_sha(sha_seed);
+                        let run_id: i64 = client
+                            .query_one(
+                                "INSERT INTO runs (public_id, project_id, trigger_event, \
+                                 ref_name, head_sha, actor, state, version, priority, created_at, \
+                                 started_at, finished_at, updated_at) \
+                                 VALUES (uuidv7(), $1, 'push', 'refs/heads/main', $2::text, \
+                                 'lorenzolfm', 'succeeded', 1, 'normal', to_timestamp($3), \
+                                 to_timestamp($3), to_timestamp($4), to_timestamp($4)) \
+                                 RETURNING id",
+                                &[&*project_id, &head_sha.as_str(), &at_secs, &finish_secs],
+                            )
+                            .await
+                            .unwrap()
+                            .get(0);
+                        let is_retried = proj_idx == 0 && check_idx == 0 && run_idx == 1;
+                        let attempt: i16 = if is_retried { 2 } else { 1 };
+                        let first_log_seq: Option<i64> = is_retried.then_some(2);
+                        let job_id: i64 = client
+                            .query_one(
+                                "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, \
+                                 required_arch, required_labels, spec_json, state, attempt, \
+                                 max_attempts, worker_id, lease_id, first_log_seq, summary_json, \
+                                 created_at, started_at, finished_at, updated_at) \
+                                 VALUES (uuidv7(), $1, $2::text, 'step', ARRAY[]::text[], \
+                                 'x86_64', ARRAY[]::text[], '{}'::jsonb, 'succeeded', \
+                                 $3::smallint, 2, $4, 1, $5::bigint, '{}'::jsonb, \
+                                 to_timestamp($6), to_timestamp($6), to_timestamp($7), \
+                                 to_timestamp($7)) RETURNING id",
+                                &[
+                                    &run_id,
+                                    &check_name,
+                                    &attempt,
+                                    &*worker_id,
+                                    &first_log_seq,
+                                    &at_secs,
+                                    &finish_secs,
+                                ],
+                            )
+                            .await
+                            .unwrap()
+                            .get(0);
+
+                        if proj_idx == 0 && check_idx == 0 && run_idx == 0 {
+                            let parsed_id = database::types::JobId::try_from(job_id).unwrap();
+                            large_log_job_id = Some(parsed_id);
+                            for seq in 0_i64..12 {
+                                let offset = i32::try_from(seq).unwrap() * 65_536;
+                                client
+                                    .execute(
+                                        "INSERT INTO job_log_chunks (job_id, seq, stream, data, \
+                                         byte_offset, created_at) \
+                                         VALUES ($1, $2::bigint, 'stdout', $3::bytea, \
+                                         $4::integer, to_timestamp($5))",
+                                        &[&job_id, &seq, &large_chunk, &offset, &at_secs],
+                                    )
+                                    .await
+                                    .unwrap();
+                            }
+                        } else if is_retried {
+                            let parsed_id = database::types::JobId::try_from(job_id).unwrap();
+                            retried_job_id = Some(parsed_id);
+                            let mut offset = 0_i32;
+                            for (seq, text) in [
+                                (0_i64, "stale attempt line 0\n"),
+                                (1_i64, "stale attempt line 1\n"),
+                                (2_i64, cargo_line),
+                            ] {
+                                let bytes = text.as_bytes();
+                                client
+                                    .execute(
+                                        "INSERT INTO job_log_chunks (job_id, seq, stream, data, \
+                                         byte_offset, created_at) \
+                                         VALUES ($1, $2::bigint, 'stdout', $3::bytea, \
+                                         $4::integer, to_timestamp($5))",
+                                        &[&job_id, &seq, &bytes, &offset, &at_secs],
+                                    )
+                                    .await
+                                    .unwrap();
+                                offset += i32::try_from(bytes.len()).unwrap();
+                            }
+                        } else {
+                            let bytes = cargo_line.as_bytes();
+                            client
+                                .execute(
+                                    "INSERT INTO job_log_chunks (job_id, seq, stream, data, \
+                                     byte_offset, created_at) \
+                                     VALUES ($1, 0, 'stdout', $2::bytea, 0, to_timestamp($3))",
+                                    &[&job_id, &bytes, &at_secs],
+                                )
+                                .await
+                                .unwrap();
+                        }
+                    }
+                }
+
+                let mut_ts = (base_now - time::Duration::hours(1)).unix_timestamp();
+                let mut_at_secs = f64::from(i32::try_from(mut_ts).unwrap());
+                for shard_idx in 0_u32..3 {
+                    sha_seed += 1;
+                    let mut_run_id: i64 = client
+                        .query_one(
+                            "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, \
+                             head_sha, actor, state, version, priority, created_at, started_at, \
+                             finished_at, updated_at) \
+                             VALUES (uuidv7(), $1, 'schedule', 'refs/heads/main', $2::text, \
+                             'lorenzolfm', 'succeeded', 1, 'low', to_timestamp($3), \
+                             to_timestamp($3), to_timestamp($3), to_timestamp($3)) RETURNING id",
+                            &[&*project_id, &fixed_sha(sha_seed).as_str(), &mut_at_secs],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    let spec_json = format!(
+                        "{{\"mutation\":{{\"shard\":{{\"index\":{shard_idx},\"count\":3}}}}}}"
+                    );
+                    let report = serde_json::json!({
+                        "caught": 1,
+                        "timeout": 0,
+                        "unviable": 0,
+                        "baseline_failed": false,
+                        "missed_mutants": [
+                            {
+                                "package": "pkg",
+                                "file": format!("src/mod_{shard_idx}.rs"),
+                                "span": {
+                                    "start": { "line": 10, "column": 1 },
+                                    "end": { "line": 10, "column": 5 }
+                                },
+                                "function_name": "run",
+                                "replacement": "true",
+                                "genre": "FnValue"
+                            },
+                            {
+                                "package": "pkg",
+                                "file": format!("src/mod_{shard_idx}.rs"),
+                                "span": {
+                                    "start": { "line": 14, "column": 1 },
+                                    "end": { "line": 14, "column": 6 }
+                                },
+                                "function_name": "run",
+                                "replacement": "false",
+                                "genre": "FnValue"
+                            }
+                        ]
+                    });
+                    let report_bytes = serde_json::to_vec(&report).unwrap();
+                    let mut_job_id: i64 = client
+                        .query_one(
+                            "INSERT INTO jobs (public_id, run_id, name, kind, depends_on, \
+                             required_arch, required_labels, spec_json, state, attempt, \
+                             max_attempts, worker_id, lease_id, summary_json, created_at, \
+                             started_at, finished_at, updated_at) \
+                             VALUES (uuidv7(), $1, 'mutation:core', 'mutation', ARRAY[]::text[], \
+                             'x86_64', ARRAY[]::text[], $2::text::jsonb, 'succeeded', 1, 1, $3, \
+                             1, '{\"report_path\":\"mutants/report.json\",\
+                             \"tested\":3,\"total\":3}'::jsonb, \
+                             to_timestamp($4), to_timestamp($4), to_timestamp($4), \
+                             to_timestamp($4)) RETURNING id",
+                            &[&mut_run_id, &spec_json, &*worker_id, &mut_at_secs],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    mutation_ids.push(database::types::JobId::try_from(mut_job_id).unwrap());
+                    let art_id: i64 = client
+                        .query_one(
+                            "INSERT INTO job_artifacts (public_id, job_id, kind, relative_path, \
+                             size_bytes, sha256, metadata_json, created_at) \
+                             VALUES (uuidv7(), $1, 'mutation_report', 'mutants/report.json', \
+                             $2::bigint, decode(repeat('ef', 32), 'hex'), '{}'::jsonb, \
+                             to_timestamp($3)) RETURNING id",
+                            &[
+                                &mut_job_id,
+                                &i64::try_from(report_bytes.len()).unwrap(),
+                                &mut_at_secs,
+                            ],
+                        )
+                        .await
+                        .unwrap()
+                        .get(0);
+                    client
+                        .execute(
+                            "INSERT INTO job_artifact_payloads (artifact_id, content) \
+                             VALUES ($1, $2)",
+                            &[&art_id, &report_bytes],
+                        )
+                        .await
+                        .unwrap();
+                }
+            }
+
+            let large_id = large_log_job_id.unwrap();
+            let retried_id = retried_job_id.unwrap();
+            tracing::callsite::rebuild_interest_cache();
+            exporter.reset();
+            let first = mutation_ids[0];
+            let second = mutation_ids[1];
+            let batch_chunks = database::within(
+                database::Budget::of(1),
+                pool.read(async move |connection| {
+                    let reports = database::queries::runs::list_mutation_report_payloads(
+                        connection,
+                        &[
+                            (first, "mutants/report.json".parse().unwrap()),
+                            (second, "mutants/other.json".parse().unwrap()),
+                        ],
+                    )
+                    .await?;
+                    assert_eq!(reports.len(), 1);
+                    assert_eq!(reports[0].job_id, first);
+                    database::queries::insights::list_job_log_chunks_for_scan_batch(
+                        connection,
+                        &[large_id, retried_id],
+                    )
+                    .await
+                }),
+            )
+            .await
+            .unwrap();
+            let large_bytes: usize =
+                batch_chunks[&large_id].iter().map(|chunk| chunk.data.as_bytes().len()).sum();
+            assert_eq!(large_bytes, 512 * 1024);
+            assert_eq!(batch_chunks[&retried_id].len(), 1);
+            assert_eq!(batch_chunks[&retried_id][0].data.as_bytes(), cargo_line.as_bytes());
+
+            let query_site = |event: &opentelemetry::trace::Event| {
+                let attribute = |name: &str| {
+                    event
+                        .attributes
+                        .iter()
+                        .find(|kv| kv.key.as_str() == name)
+                        .unwrap()
+                        .value
+                        .to_string()
+                };
+                (attribute("code.file.path"), attribute("code.line.number"))
+            };
+            let probe = exporter.get_finished_spans().unwrap();
+            let sites = |file: &str| {
+                probe
+                    .iter()
+                    .filter(|span| span.name == "read transaction")
+                    .flat_map(|span| &span.events.events)
+                    .map(query_site)
+                    .filter(|(path, _)| path.ends_with(file))
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            let log_sites = sites("database/src/queries/insights.rs");
+            let mutation_sites = sites("database/src/queries/runs.rs");
+            assert_eq!(log_sites.len(), 3);
+            assert_eq!(mutation_sites.len(), 1);
+            exporter.reset();
+            let sweep_start = std::time::Instant::now();
+            let summary = database::within(
+                database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
+                features::insights::suggest::sweep_all_projects(
+                    &pool,
+                    features::insights::BaselineDays::DEFAULT,
+                ),
+            )
+            .await
+            .unwrap();
+            let sweep_elapsed = sweep_start.elapsed();
+            assert_eq!(summary.projects_scanned, 3);
+            assert!(summary.created >= 3);
+            let windows = client
+                .query_one(
+                    "SELECT count(DISTINCT baseline_window_end), \
+                     bool_and(baseline_window_end < created_at) FROM insights",
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(windows.get::<_, i64>(0), 1);
+            assert!(windows.get::<_, bool>(1));
+
+            let spans = exporter.get_finished_spans().unwrap();
+            let mut read_txs = 0_usize;
+            let mut write_txs = 0_usize;
+            let mut total_queries = 0_usize;
+            let mut read_log_chunk_queries = 0_usize;
+            let mut read_mutation_queries = 0_usize;
+            let mut write_log_chunk_queries = 0_usize;
+            let mut write_mutation_queries = 0_usize;
+            let mut max_write_tx = std::time::Duration::ZERO;
+            let mut max_read_tx = std::time::Duration::ZERO;
+
+            for span in &spans {
+                let duration = span
+                    .end_time
+                    .duration_since(span.start_time)
+                    .unwrap_or(std::time::Duration::ZERO);
+                let is_read = span.name.as_ref() == "read transaction";
+                let is_write = span.name.as_ref() == "write transaction";
+                if is_read {
+                    read_txs += 1;
+                    max_read_tx = max_read_tx.max(duration);
+                } else if is_write {
+                    write_txs += 1;
+                    max_write_tx = max_write_tx.max(duration);
+                } else {
+                    continue;
+                }
+                for event in &span.events.events {
+                    total_queries += 1;
+                    let site = query_site(event);
+                    let is_log_chunk_query = log_sites.contains(&site);
+                    let is_mutation_payload_query = mutation_sites.contains(&site);
+                    if is_read {
+                        if is_log_chunk_query {
+                            read_log_chunk_queries += 1;
+                        }
+                        if is_mutation_payload_query {
+                            read_mutation_queries += 1;
+                        }
+                    } else if is_write {
+                        if is_log_chunk_query {
+                            write_log_chunk_queries += 1;
+                        }
+                        if is_mutation_payload_query {
+                            write_mutation_queries += 1;
+                        }
+                    }
+                }
+            }
+
+            assert_eq!(read_txs, 5);
+            assert_eq!(write_txs, 4);
+            assert_eq!(write_log_chunk_queries, 0);
+            assert_eq!(write_mutation_queries, 0);
+            assert_eq!(read_log_chunk_queries, 7);
+            assert_eq!(
+                read_mutation_queries, 3,
+                "expected 1 batched mutation payload query per project across 9 shards, \
+                 got {read_mutation_queries}"
+            );
+            assert!(
+                max_write_tx < std::time::Duration::from_secs(1),
+                "max write transaction took {max_write_tx:?}"
+            );
+            assert!(
+                max_read_tx < std::time::Duration::from_secs(5),
+                "max read transaction took {max_read_tx:?}"
+            );
+            assert!(
+                total_queries <= 70,
+                "expected batched multi-project sweep to stay <= 70 queries, got {total_queries}"
+            );
+            assert!(
+                sweep_elapsed < std::time::Duration::from_secs(10),
+                "multi-project sweep took {sweep_elapsed:?}"
+            );
+
+            close.close();
+        });
+    });
 }

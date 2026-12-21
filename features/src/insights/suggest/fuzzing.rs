@@ -115,29 +115,42 @@ pub(super) fn finished_runs<'jobs>(
         .collect()
 }
 
-pub(super) async fn load_results(
+pub(super) async fn load_artifacts(
     connection: &mut database::ReadConnection<'_>,
     jobs: &[&database::queries::runs::JobRow],
-) -> Result<std::collections::BTreeMap<database::types::JobId, RunResult>, database::Error> {
+) -> Result<Vec<database::queries::runs::JobArtifactRow>, database::Error> {
     let ids: Vec<_> = jobs
         .iter()
         .map(|job| job.id)
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let artifacts = database::queries::fuzz::list_artifacts_for_jobs(connection, &ids).await?;
+    database::queries::fuzz::list_artifacts_for_jobs(connection, &ids).await
+}
+
+pub(super) fn results_from_artifacts(
+    jobs: &[&database::queries::runs::JobRow],
+    artifacts: &[database::queries::runs::JobArtifactRow],
+) -> std::collections::BTreeMap<database::types::JobId, RunResult> {
     let mut by_job = std::collections::BTreeMap::<_, Vec<_>>::new();
-    for artifact in &artifacts {
+    for artifact in artifacts {
         by_job.entry(artifact.job_id).or_default().push(artifact);
     }
-    Ok(jobs
-        .iter()
+    jobs.iter()
         .map(|job| {
             let artifacts = by_job.get(&job.id).map_or(&[][..], Vec::as_slice);
             let metrics = crate::fuzz::extract_fuzz_metrics(job, artifacts);
             (job.id, RunResult::of(job.state, &metrics))
         })
-        .collect())
+        .collect()
+}
+
+pub(super) async fn load_results(
+    connection: &mut database::ReadConnection<'_>,
+    jobs: &[&database::queries::runs::JobRow],
+) -> Result<std::collections::BTreeMap<database::types::JobId, RunResult>, database::Error> {
+    let artifacts = load_artifacts(connection, jobs).await?;
+    Ok(results_from_artifacts(jobs, &artifacts))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
