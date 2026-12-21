@@ -230,6 +230,17 @@ export function formatRelativeTime(iso: string | null, now: Date = new Date()): 
   return `${days}d ago`;
 }
 
+export function isPairingTokenExpired(iso: string | null, now: Date = new Date()): boolean {
+  if (iso === null) {
+    return false;
+  }
+  const timestamp = new Date(iso).getTime();
+  if (Number.isNaN(timestamp)) {
+    return false;
+  }
+  return timestamp <= now.getTime();
+}
+
 export function formatExpiryCountdown(iso: string | null, now: Date = new Date()): string {
   if (iso === null) {
     return "";
@@ -549,27 +560,6 @@ export function buildWorkerSetupSnippets(
   };
 }
 
-export function nextWorkerSetupPlatform(
-  current: WorkerSetupPlatform,
-  key: string,
-): WorkerSetupPlatform | null {
-  const index = WORKER_SETUP_PLATFORMS.findIndex((platform) => platform.id === current);
-  assertInvariant(index >= 0, `unknown WorkerSetupPlatform: ${String(current)}`);
-  const count = WORKER_SETUP_PLATFORMS.length;
-  switch (key) {
-    case "ArrowRight":
-      return WORKER_SETUP_PLATFORMS[(index + 1) % count].id;
-    case "ArrowLeft":
-      return WORKER_SETUP_PLATFORMS[(index - 1 + count) % count].id;
-    case "Home":
-      return WORKER_SETUP_PLATFORMS[0].id;
-    case "End":
-      return WORKER_SETUP_PLATFORMS[count - 1].id;
-    default:
-      return null;
-  }
-}
-
 export function isHttpsServerUrl(value: string): boolean {
   assertInvariant(typeof value === "string", "server URL must be a string");
   return /^https:\/\//i.test(value.trim());
@@ -594,6 +584,51 @@ export function effectiveBlockedCiSlots(
   }
   const maxBlocked = Math.max(0, worker.maxConcurrency - 1);
   return Math.min(raw, maxBlocked);
+}
+
+export function canManageWorker(worker: Pick<WorkerView, "status">): boolean {
+  return worker.status === "online" || worker.status === "offline" || worker.status === "draining";
+}
+
+export function nextRevokeFocusTargetId(
+  workersBefore: readonly Pick<WorkerView, "id" | "status">[],
+  workersAfter: readonly Pick<WorkerView, "id" | "status">[],
+  revokedWorkerId: string,
+): string {
+  const surviving = new Set<string>();
+  for (const worker of workersAfter) {
+    if (worker.id !== revokedWorkerId && canManageWorker(worker)) {
+      surviving.add(worker.id);
+    }
+  }
+
+  const revokedIndex = workersBefore.findIndex((worker) => worker.id === revokedWorkerId);
+  if (revokedIndex >= 0) {
+    for (let index = revokedIndex + 1; index < workersBefore.length; index += 1) {
+      const candidate = workersBefore[index];
+      if (surviving.has(candidate.id)) {
+        return `edit-btn-${candidate.id}`;
+      }
+    }
+    for (let index = revokedIndex - 1; index >= 0; index -= 1) {
+      const candidate = workersBefore[index];
+      if (surviving.has(candidate.id)) {
+        return `edit-btn-${candidate.id}`;
+      }
+    }
+  }
+
+  for (const worker of workersAfter) {
+    if (surviving.has(worker.id)) {
+      return `edit-btn-${worker.id}`;
+    }
+  }
+
+  return "toggle-pairing-btn";
+}
+
+export function workerScheduleHref(workerName: string): string {
+  return `/schedule?machine=${encodeURIComponent(workerName)}`;
 }
 
 export function formatBlockedCiSlots(
