@@ -4,6 +4,9 @@ pub(crate) async fn lead(
     outbox_database: database_runtime::Database,
     reaper_database: database_runtime::Database,
     webhook_recovery: Option<garimpo::webhook_recovery::Source>,
+    pull_request_sync_github: Option<
+        std::sync::Arc<dyn features::pull_request_sync::PullRequestLister>,
+    >,
     sessions: database_runtime::Sessions,
     outbox_addresses: Vec<garimpo::outbox::Address>,
     draining: stop::Draining,
@@ -44,6 +47,13 @@ pub(crate) async fn lead(
         let recovery_database = reaper_database.clone();
         tasks.spawn("webhook recovery", |stop| async move {
             garimpo::webhook_recovery::run(recovery_database, source, stop).await;
+            Ok(())
+        });
+    }
+    if let Some(github) = pull_request_sync_github {
+        let sync_database = reaper_database.clone();
+        tasks.spawn("pull request sync", |stop| async move {
+            garimpo::pull_request_sync::run(sync_database, github, stop).await;
             Ok(())
         });
     }

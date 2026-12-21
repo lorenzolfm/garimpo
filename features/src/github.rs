@@ -2043,6 +2043,13 @@ async fn apply_payload_in_tx(
             metadata,
         },
     };
+    observe_pull_request_webhook_in_tx(
+        connection,
+        event_name,
+        evaluated.metadata.project_id,
+        payload,
+    )
+    .await?;
     let record =
         build_delivery_outcome_record(&evaluated.outcome, evaluated.metadata, Some(payload));
     let summary = database::queries::github_webhook_deliveries::update_delivery_outcome(
@@ -2185,6 +2192,143 @@ fn metadata_text(raw: &str) -> Option<String> {
         return None;
     }
     Some(raw.to_owned())
+}
+
+#[derive(serde::Deserialize)]
+struct WebhookPullRequestUser {
+    login: String,
+}
+
+#[derive(Default)]
+enum WebhookPullRequestUserField {
+    #[default]
+    Missing,
+    Null,
+    User(WebhookPullRequestUser),
+}
+
+fn deserialize_webhook_pr_user<'de, D>(
+    deserializer: D,
+) -> Result<WebhookPullRequestUserField, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let parsed: Option<WebhookPullRequestUser> = serde::Deserialize::deserialize(deserializer)?;
+    Ok(match parsed {
+        Some(user) => WebhookPullRequestUserField::User(user),
+        None => WebhookPullRequestUserField::Null,
+    })
+}
+
+#[derive(serde::Deserialize)]
+struct WebhookPullRequestBody {
+    number: Option<i64>,
+    state: Option<String>,
+    merged: Option<bool>,
+    merged_at: Option<String>,
+    updated_at: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_webhook_pr_user")]
+    user: WebhookPullRequestUserField,
+}
+
+#[derive(serde::Deserialize)]
+struct WebhookPullRequestPayload {
+    number: Option<i64>,
+    pull_request: Option<WebhookPullRequestBody>,
+}
+
+fn extract_pull_request_webhook_record(
+    payload: &[u8],
+) -> Result<database::queries::pull_requests::PullRequestRecord, String> {
+    assert!(payload.len() <= WEBHOOK_PAYLOAD_BYTES_MAX);
+    let raw: WebhookPullRequestPayload =
+        serde_json::from_slice(payload).map_err(|error| format!("invalid JSON: {error}"))?;
+    let pr = raw.pull_request.ok_or_else(|| "missing pull_request object".to_owned())?;
+    let raw_number = match (raw.number, pr.number) {
+        (Some(top), Some(nested)) if top != nested => {
+            return Err(format!(
+                "mismatched pull_request numbers: top-level {top}, nested {nested}"
+            ));
+        },
+        (Some(value), _) | (_, Some(value)) => value,
+        (None, None) => return Err("missing pull_request.number".to_owned()),
+    };
+    let number = database::types::PositiveBigint::try_from(raw_number)
+        .map_err(|_| format!("pull_request.number {raw_number} is not positive"))?;
+    let merged_by_timestamp = match pr.merged_at.as_deref() {
+        None => false,
+        Some(value) => {
+            time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                .map_err(|error| format!("invalid pull_request.merged_at '{value}': {error}"))?;
+            true
+        },
+    };
+    if pr.merged == Some(false) && merged_by_timestamp {
+        return Err("pull_request.merged is false while merged_at is set".to_owned());
+    }
+    let merged = pr.merged == Some(true) || merged_by_timestamp;
+    let state = match (pr.state.as_deref(), merged) {
+        (Some("open"), false) => database::types::PullRequestState::Open,
+        (Some("closed"), true) => database::types::PullRequestState::Merged,
+        (Some("closed"), false) => database::types::PullRequestState::Closed,
+        (Some("open"), true) => {
+            return Err("pull_request.state is open while merged is true".to_owned());
+        },
+        (Some(other), _) => {
+            return Err(format!("unexpected pull_request.state '{other}'"));
+        },
+        (None, _) => return Err("missing pull_request.state".to_owned()),
+    };
+    let author = match pr.user {
+        WebhookPullRequestUserField::User(ref user) => {
+            database::types::PullRequestAuthor::try_from(user.login.as_str()).map_err(|error| {
+                format!("invalid pull_request.user.login '{}': {error}", user.login)
+            })?
+        },
+        WebhookPullRequestUserField::Null => database::types::PullRequestAuthor::ghost(),
+        WebhookPullRequestUserField::Missing => {
+            return Err("missing pull_request.user".to_owned());
+        },
+    };
+    let raw_updated_at =
+        pr.updated_at.as_deref().ok_or_else(|| "missing pull_request.updated_at".to_owned())?;
+    let github_updated_at =
+        time::OffsetDateTime::parse(raw_updated_at, &time::format_description::well_known::Rfc3339)
+            .map_err(|error| {
+                format!("invalid pull_request.updated_at '{raw_updated_at}': {error}")
+            })?;
+    Ok(database::queries::pull_requests::PullRequestRecord {
+        number,
+        author,
+        state,
+        github_updated_at,
+    })
+}
+
+async fn observe_pull_request_webhook_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    event_name: &database::queries::github_webhook_deliveries::WebhookEventName,
+    project_id: Option<database::types::ProjectId>,
+    payload: &[u8],
+) -> Result<(), database::Error> {
+    if event_name.as_str() != "pull_request" {
+        return Ok(());
+    }
+    let Some(project_id) = project_id else {
+        return Ok(());
+    };
+    let record = match extract_pull_request_webhook_record(payload) {
+        Ok(record) => record,
+        Err(reason) => {
+            tracing::warn!(
+                project_id = *project_id,
+                reason,
+                "skipped pull request gauge update for webhook payload"
+            );
+            return Ok(());
+        },
+    };
+    database::queries::pull_requests::upsert_pull_request(connection, project_id, &record).await
 }
 
 fn extract_verified_payload_metadata(
@@ -2572,6 +2716,13 @@ async fn ingest_github_webhook_inner(
                 trusted_senders,
                 base_metadata.clone(),
                 None,
+            )
+            .await?;
+            observe_pull_request_webhook_in_tx(
+                connection,
+                event_name_ref,
+                evaluated.metadata.project_id,
+                payload_bytes,
             )
             .await?;
             let record = build_delivery_outcome_record(

@@ -11,6 +11,7 @@ import type {
   FuzzMetricsView,
   FuzzTargetSummaryView,
   PreviousFuzzRunView,
+  ProjectFuzzingSummaryView,
   ProjectFuzzingView,
   ProjectHeaderView,
   TargetLastRunView,
@@ -26,6 +27,7 @@ import type {
   FuzzTargetSummary,
   GetArtifactPayloadResponse,
   GetCrashReportResponse,
+  GetProjectFuzzSummaryResponse,
   GetProjectFuzzingResponse,
   PreviousFuzzRun,
   TargetLastRun,
@@ -242,6 +244,17 @@ function crashOccurrenceView(item: CrashOccurrence): CrashOccurrenceView {
   };
 }
 
+function projectHeaderViewWithBadge(
+  rawProject: DomainProject,
+  restUrl: string | undefined,
+): ProjectHeaderView {
+  const project = domainProjectHeaderView(rawProject);
+  if (project.visibility === "private" && badgeOrigin(restUrl)) {
+    project.badgeToken = rawProject.badgeToken ?? null;
+  }
+  return project;
+}
+
 export function projectFuzzingView(
   response: GetProjectFuzzingResponse,
   restUrl: string | undefined,
@@ -249,15 +262,25 @@ export function projectFuzzingView(
   if (response.project === undefined) {
     throw new InvalidResponseError("GetProjectFuzzing returned no project");
   }
-  const project = domainProjectHeaderView(response.project);
-  if (project.visibility === "private" && badgeOrigin(restUrl)) {
-    project.badgeToken = response.project.badgeToken ?? null;
-  }
   return {
-    project,
+    project: projectHeaderViewWithBadge(response.project, restUrl),
     targets: response.targets.map(fuzzTargetSummaryView),
     unacknowledgedCrashes: response.unacknowledgedCrashes.map(crashGroupView),
     acknowledgedCrashes: response.acknowledgedCrashes.map(crashGroupView),
+  };
+}
+
+export function projectFuzzingSummaryView(
+  response: GetProjectFuzzSummaryResponse,
+  restUrl: string | undefined,
+): ProjectFuzzingSummaryView {
+  if (response.project === undefined) {
+    throw new InvalidResponseError("GetProjectFuzzSummary returned no project");
+  }
+  return {
+    project: projectHeaderViewWithBadge(response.project, restUrl),
+    fuzzTargetCount: response.fuzzTargetCount,
+    unacknowledgedCrashCount: response.unacknowledgedCrashGroupCount,
   };
 }
 
@@ -280,6 +303,15 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
   }
   if (response.artifact === undefined) {
     throw new InvalidResponseError("GetCrashReport returned no artifact");
+  }
+  if (
+    response.totalOccurrenceCount !== 0 &&
+    response.totalOccurrenceCount < response.occurrences.length
+  ) {
+    throw new InvalidResponseError(
+      `GetCrashReport total_occurrence_count (${response.totalOccurrenceCount}) ` +
+        `is less than occurrences length (${response.occurrences.length})`,
+    );
   }
   return {
     project: domainProjectHeaderView(response.project),
@@ -307,6 +339,10 @@ export function crashReportView(response: GetCrashReportResponse): CrashReportVi
     payloadPreview: crashPayloadPreviewView(response.payloadPreview),
     groupAcknowledgedAt: iso(response.groupAcknowledgedAt),
     occurrences: response.occurrences.map(crashOccurrenceView),
+    totalOccurrenceCount:
+      response.totalOccurrenceCount === 0
+        ? response.occurrences.length
+        : response.totalOccurrenceCount,
   };
 }
 
@@ -322,6 +358,16 @@ export async function getProjectFuzzingBySlug(slug: string): Promise<ProjectFuzz
     lookup: { oneofKind: "slug", slug },
   });
   return projectFuzzingView(response, env.GARIMPO_REST_URL);
+}
+
+export async function getProjectFuzzSummaryBySlug(
+  slug: string,
+): Promise<ProjectFuzzingSummaryView> {
+  const client = runs();
+  const response = await unary(client, client.getProjectFuzzSummary, {
+    lookup: { oneofKind: "slug", slug },
+  });
+  return projectFuzzingSummaryView(response, env.GARIMPO_REST_URL);
 }
 
 export async function getCrashReport(artifactPublicId: string): Promise<CrashReportView> {

@@ -567,7 +567,7 @@ impl crate::spec::Runner for K8sClient {
             });
         }
         if !status.is_success() {
-            return Err(parse_api_error(status, &body));
+            return Err(parse_submit_error(status, &body));
         }
         let created: K8sJob =
             serde_json::from_slice(&body).map_err(|error| crate::error::RunnerError::Parse {
@@ -964,20 +964,48 @@ fn read_k8s_env(name: &'static str) -> Result<String, crate::error::RunnerError>
     Ok(trimmed.to_owned())
 }
 
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    let end = raw.floor_char_boundary(max_bytes);
+    raw[..end].to_owned()
+}
+
+fn parse_api_error_parts(status: http::StatusCode, body: &[u8]) -> (u16, String, String) {
+    let (reason, message) = if let Ok(parsed) = serde_json::from_slice::<K8sStatusResponse>(body) {
+        (
+            truncate_utf8(
+                &parsed.reason.unwrap_or_else(|| status.to_string()),
+                API_ERROR_BODY_BYTES_MAX,
+            ),
+            truncate_utf8(&parsed.message.unwrap_or_default(), API_ERROR_BODY_BYTES_MAX),
+        )
+    } else {
+        let truncated = &body[..body.len().min(API_ERROR_BODY_BYTES_MAX)];
+        (
+            status.canonical_reason().unwrap_or("Unknown").to_owned(),
+            truncate_utf8(&String::from_utf8_lossy(truncated), API_ERROR_BODY_BYTES_MAX),
+        )
+    };
+    assert!(reason.len() <= API_ERROR_BODY_BYTES_MAX);
+    assert!(message.len() <= API_ERROR_BODY_BYTES_MAX);
+    (status.as_u16(), reason, message)
+}
+
 fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::RunnerError {
-    if let Ok(parsed) = serde_json::from_slice::<K8sStatusResponse>(body) {
-        return crate::error::RunnerError::KubernetesApi {
-            status: status.as_u16(),
-            reason: parsed.reason.unwrap_or_else(|| status.to_string()),
-            message: parsed.message.unwrap_or_default(),
-        };
+    let (status, reason, message) = parse_api_error_parts(status, body);
+    crate::error::RunnerError::KubernetesApi { status, reason, message }
+}
+
+fn parse_submit_error(status: http::StatusCode, body: &[u8]) -> crate::error::RunnerError {
+    let (code, reason, message) = parse_api_error_parts(status, body);
+    if matches!(
+        status,
+        http::StatusCode::BAD_REQUEST
+            | http::StatusCode::FORBIDDEN
+            | http::StatusCode::UNPROCESSABLE_ENTITY
+    ) {
+        return crate::error::RunnerError::JobRefused { status: code, reason, message };
     }
-    let truncated = &body[..body.len().min(API_ERROR_BODY_BYTES_MAX)];
-    crate::error::RunnerError::KubernetesApi {
-        status: status.as_u16(),
-        reason: status.canonical_reason().unwrap_or("Unknown").to_owned(),
-        message: String::from_utf8_lossy(truncated).into_owned(),
-    }
+    crate::error::RunnerError::KubernetesApi { status: code, reason, message }
 }
 
 fn pod_active_state(pods: &[K8sPod]) -> crate::spec::JobState {

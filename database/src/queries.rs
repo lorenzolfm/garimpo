@@ -38,6 +38,7 @@ pub mod observability;
 pub mod outbox;
 pub mod performance;
 pub mod projects;
+pub mod pull_requests;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;

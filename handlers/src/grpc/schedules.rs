@@ -56,6 +56,19 @@ fn proto_shard_coverage(
     crate::proto::ShardCycleCoverage { shard_count, next_shard, recent_slots_count, covered_shards }
 }
 
+fn proto_schedule_last_run(
+    last_run: &database::queries::schedules::ScheduleLastRun,
+) -> crate::proto::ScheduleLastRun {
+    crate::proto::ScheduleLastRun {
+        run_id: *last_run.run_id,
+        run_public_id: last_run.run_public_id.to_string(),
+        state: crate::grpc::domain::proto_run_state(last_run.lifecycle.state()),
+        started_at: last_run.lifecycle.started_at().map(crate::grpc::timestamp),
+        finished_at: last_run.lifecycle.finished_at().map(crate::grpc::timestamp),
+        failure_reason: last_run.lifecycle.failure_reason().map(str::to_owned),
+    }
+}
+
 fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Schedule {
     let start_minute_of_day = u32::try_from(view.schedule.start_minute_of_day.get())
         .unwrap_or_else(|_| unreachable!("MinuteOfDay is non-negative and fits in u32"));
@@ -86,6 +99,7 @@ fn proto_schedule(view: &features::schedules::ScheduleView) -> crate::proto::Sch
         shard_count,
         next_shard,
         shard_coverage: view.shard_coverage.as_deref().map(proto_shard_coverage),
+        last_run: view.last_run.as_deref().map(proto_schedule_last_run),
     }
 }
 
@@ -455,6 +469,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::CreateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
                 },
+                features::schedules::CreateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                    Err(tonic::Status::failed_precondition(reason))
+                },
                 features::schedules::CreateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
                 },
@@ -528,6 +545,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::UpdateScheduleOutcome::InvalidTimeZone => {
                     Err(tonic::Status::invalid_argument("time_zone: unknown IANA time zone"))
                 },
+                features::schedules::UpdateScheduleOutcome::TargetExceedsBatchLane(reason) => {
+                    Err(tonic::Status::failed_precondition(reason))
+                },
                 features::schedules::UpdateScheduleOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
                 },
@@ -566,6 +586,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::SetScheduleEnabledOutcome::ProjectDisabled => {
                     Err(tonic::Status::failed_precondition("project is disabled"))
+                },
+                features::schedules::SetScheduleEnabledOutcome::TargetExceedsBatchLane(reason) => {
+                    Err(tonic::Status::failed_precondition(reason))
                 },
                 features::schedules::SetScheduleEnabledOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
@@ -695,6 +718,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 features::schedules::BookSlotOutcome::WindowInPast => {
                     Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
                 },
+                features::schedules::BookSlotOutcome::TargetExceedsBatchLane(reason) => {
+                    Err(tonic::Status::failed_precondition(reason))
+                },
                 features::schedules::BookSlotOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))
                 },
@@ -751,6 +777,9 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
                 },
                 features::schedules::UpdateSlotOutcome::WindowInPast => {
                     Err(tonic::Status::invalid_argument("ends_at: slot window is in the past"))
+                },
+                features::schedules::UpdateSlotOutcome::TargetExceedsBatchLane(reason) => {
+                    Err(tonic::Status::failed_precondition(reason))
                 },
                 features::schedules::UpdateSlotOutcome::Conflict(conflict) => {
                     Err(conflict_status(&conflict))

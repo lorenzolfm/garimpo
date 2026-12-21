@@ -208,6 +208,9 @@
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
+  const failingSummaries = $derived(
+    failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
+  );
   const hasActiveJobSearch = $derived(jobSearchQuery.trim().length > 0);
   const visibleJobs = $derived(filterJobs(jobs, jobFilter, jobSearchQuery));
   const groupedVisibleJobs = $derived(groupJobsByMatrixPrefix(visibleJobs, matrixFamilies));
@@ -1464,6 +1467,16 @@
             </Button>
           {/each}
         </div>
+      {/if}
+      {#if failingSummaries.length > 0}
+        <ul class="mt-2.5 space-y-1 border-t border-status-error-border/50 pt-2 text-xs">
+          {#each failingSummaries as job (job.id)}
+            <li class="wrap-anywhere text-fg-primary">
+              <span class="font-mono font-semibold text-status-error-text">{job.name}:</span>
+              {" "}{job.summary?.trim().split("\n")[0]}
+            </li>
+          {/each}
+        </ul>
       {/if}
     </section>
   {/if}

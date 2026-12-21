@@ -546,7 +546,8 @@ describe("MutationReport and project mutants page SSR", () => {
             enabled: true,
             mode: "active",
           },
-          fuzzing: { unacknowledgedCrashes: [] },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
           reports: [report],
           schedules: [],
@@ -598,7 +599,8 @@ describe("MutationReport and project mutants page SSR", () => {
       props: {
         data: {
           project,
-          fuzzing: { unacknowledgedCrashes: [] },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
           pageTitle: "garimpo · Mutants",
           reports: [],
           schedules: [
@@ -889,5 +891,67 @@ describe("MutationReport and project mutants page SSR", () => {
     });
     assert.equal(notFound.status, 404);
     assert.equal(createRpc.mock.callCount(), 1);
+  });
+
+  it("renders failed last-run reason on the mutation schedule card", () => {
+    const report = sampleReportView();
+    const refusal =
+      "mutation target `garimpo-mutants` batch Job was refused by the cluster " +
+      "(HTTP 403 Forbidden): exceeded quota batch-jobs";
+    const { body } = render(projectMutantsPage, {
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "proj_1",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            visibility: "public",
+            defaultBranch: "main",
+            enabled: true,
+            mode: "active",
+          },
+          fuzzing: { unacknowledgedCrashes: [] },
+          pageTitle: "garimpo · Mutants",
+          reports: [report],
+          schedules: [
+            {
+              publicId: "sched-1",
+              projectPublicId: "proj_1",
+              projectSlug: "garimpo",
+              kind: "mutation",
+              capacityUnit: "homelab-1",
+              daysOfWeek: 127,
+              startMinuteOfDay: 120,
+              timeZone: "UTC",
+              durationSeconds: 3600,
+              enabled: true,
+              createdAt: null,
+              updatedAt: null,
+              shardCount: 7,
+              nextShard: 1,
+              shardCoverage: {
+                shardCount: 7,
+                nextShard: 1,
+                recentSlotsCount: 1,
+                coveredShards: [0],
+              },
+              lastRun: {
+                runId: "517",
+                runPublicId: "01950000-0000-7000-8000-000000000517",
+                state: "failed",
+                finishedAt: "2026-12-21T03:00:00.000Z",
+                failureReason: refusal,
+              },
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /href="\/runs\/517"/);
+    assert.match(body, /Last scheduled run failed/);
+    assert.match(body, /Run #517/);
+    assert.match(body, /exceeded quota batch-jobs/);
   });
 });

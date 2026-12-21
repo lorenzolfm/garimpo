@@ -13,7 +13,6 @@
   import type { DataTableColumns } from "$lib/components/ui";
   import {
     acknowledgeConfirmPrompt,
-    crashGroupOccurrenceCount,
     crashKindTone,
     formatBytes,
     sanitizeDownloadFilename,
@@ -31,13 +30,7 @@
 
   const report = $derived(data.report);
   const artifactPublicId = $derived(report.artifactPublicId);
-  const occurrenceCount = $derived(
-    crashGroupOccurrenceCount(
-      data.fuzzing.unacknowledgedCrashes,
-      report.signature,
-      report.occurrences.length,
-    ),
-  );
+  const occurrenceCount = $derived(report.totalOccurrenceCount);
   const slug = $derived(data.project.slug);
   const stackText = $derived(report.stackLines.join("\n"));
   const downloadHref = $derived(`/projects/${slug}/crashes/${report.artifactPublicId}/download`);
