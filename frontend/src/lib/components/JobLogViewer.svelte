@@ -39,9 +39,11 @@
     log: JobLog | undefined;
     connection: StreamConnection;
     pinnedPage: number | null;
+    showTimes?: boolean;
     selectedLines?: JobLineSelection | null;
     pendingScrollLine?: number | null;
     onPinnedPageChange: (page: number | null) => void;
+    onShowTimesChange?: (show: boolean) => void;
     onSelectLines?: (selection: JobLineSelection) => void;
     onLineRevealed?: (line: number) => void;
   }
@@ -52,9 +54,11 @@
     log,
     connection,
     pinnedPage,
+    showTimes: controlledShowTimes,
     selectedLines = null,
     pendingScrollLine = null,
     onPinnedPageChange,
+    onShowTimesChange,
     onSelectLines,
     onLineRevealed,
   }: Props = $props();
@@ -94,7 +98,10 @@
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
   let focusedNav = $state<{ jobId: string; key: string } | null>(null);
 
-  let showTimes = $state(false);
+  let localShowTimes = $state(false);
+  const showTimes = $derived(controlledShowTimes ?? localShowTimes);
+  const hasTimes = $derived(log?.segments.some((segment) => segment.receivedAt) ?? false);
+  const showTimeColumn = $derived(showTimes && hasTimes);
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
     const index = pages;
@@ -558,8 +565,20 @@
     }
   }
 
+  function toggleShowTimes() {
+    const next = !showTimes;
+    if (controlledShowTimes === undefined) {
+      localShowTimes = next;
+    }
+    onShowTimesChange?.(next);
+  }
+
   function download() {
-    const text = joinJobLogText(log);
+    const text = joinJobLogText(log, {
+      includeTimes: showTimeColumn,
+      startedAt: job.startedAt,
+      zone: $viewerZone,
+    });
     if (text.length === 0) {
       return;
     }
@@ -616,7 +635,7 @@
 
   function lineLabel(line: LogLine): string {
     const label = `Line ${line.number} of ${job.name}`;
-    return showTimes && line.receivedAt
+    return showTimeColumn && line.receivedAt
       ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}`
       : label;
   }
@@ -718,14 +737,14 @@
     </span>
   </div>
   <div class="flex flex-wrap items-center gap-2">
-    {#if log?.segments.some((segment) => segment.receivedAt)}
+    {#if hasTimes}
       <Button
         type="button"
         variant="secondary"
         size="sm"
         class="min-h-9"
         aria-pressed={showTimes}
-        onclick={() => (showTimes = !showTimes)}
+        onclick={toggleShowTimes}
       >
         {showTimes ? "Hide times" : "Show times"}
       </Button>
@@ -779,13 +798,17 @@
 </div>
 
 {#snippet lineTime(line: LogLine)}
-  {#if showTimes && line.receivedAt}
-    <time
-      datetime={line.receivedAt}
-      title={utcTitle(line.receivedAt)}
-      class="mr-3 inline-block min-w-[32ch] text-left text-fg-muted whitespace-nowrap"
-      >{logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}</time
-    >
+  {#if showTimeColumn}
+    {#if line.receivedAt}
+      <time
+        datetime={line.receivedAt}
+        title={utcTitle(line.receivedAt)}
+        class="mr-3 inline-block min-w-[32ch] text-left text-fg-muted whitespace-nowrap"
+        >{logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}</time
+      >
+    {:else}
+      <span aria-hidden="true" class="mr-3 inline-block min-w-[32ch]"></span>
+    {/if}
   {/if}
 {/snippet}
 
@@ -873,7 +896,9 @@
             >{@render lineTime(lines[node.headerIndex])}{group.startLine}</a
           >{:else}<span
             aria-hidden="true"
-            class="min-w-[3.5ch] select-none text-right text-fg-muted tabular-nums">…</span
+            class="min-w-[3.5ch] select-none text-right text-fg-muted tabular-nums"
+            >{#if showTimeColumn}<span aria-hidden="true" class="mr-3 inline-block min-w-[32ch]"
+              ></span>{/if}…</span
           >{/if}<Button
           variant="plain"
           type="button"

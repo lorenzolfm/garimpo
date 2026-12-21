@@ -173,7 +173,13 @@ export function hasJobLogOutput(log: JobLog | undefined): boolean {
   return log.segments.some((segment) => segment.text.length > 0);
 }
 
-export function joinJobLogText(log: JobLog | undefined): string {
+export type JoinJobLogTextOptions = {
+  readonly includeTimes?: boolean;
+  readonly startedAt?: string | null;
+  readonly zone?: string;
+};
+
+export function joinJobLogText(log: JobLog | undefined, options?: JoinJobLogTextOptions): string {
   if (log === undefined) {
     return "";
   }
@@ -185,7 +191,18 @@ export function joinJobLogText(log: JobLog | undefined): string {
   if (log.segments.length === 0) {
     return "";
   }
-  return stripAnsi(log.segments.map((segment) => segment.text).join(""));
+  if (!options?.includeTimes) {
+    return stripAnsi(log.segments.map((segment) => segment.text).join(""));
+  }
+  const startedAt = options.startedAt ?? null;
+  const zone = options.zone ?? "UTC";
+  return indexLogLines(log.segments)
+    .map((line) => {
+      const text = stripAnsi(line.text);
+      const prefix = line.receivedAt ? `${logTimeLabel(line.receivedAt, startedAt, zone)} ` : "";
+      return `${prefix}${text}${line.terminated ? "\n" : ""}`;
+    })
+    .join("");
 }
 
 export function segmentStreamBadge(
