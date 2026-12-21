@@ -5,6 +5,27 @@
     readonly tabId?: string;
     readonly panelId?: string;
   }
+
+  export function nextTabIndex(index: number, count: number, key: string): number | null {
+    if (!Number.isInteger(count) || count < 2) {
+      throw new Error("Invariant violation: TabList requires at least two items");
+    }
+    if (!Number.isInteger(index) || index < 0 || index >= count) {
+      throw new Error("Invariant violation: tab index out of bounds");
+    }
+    switch (key) {
+      case "ArrowRight":
+        return (index + 1) % count;
+      case "ArrowLeft":
+        return (index + count - 1) % count;
+      case "Home":
+        return 0;
+      case "End":
+        return count - 1;
+      default:
+        return null;
+    }
+  }
 </script>
 
 <script lang="ts" generics="T extends string = string">
@@ -14,7 +35,7 @@
   interface Props {
     label: string;
     items: readonly TabListItem<T>[];
-    value: T;
+    value: NoInfer<T>;
     onchange?: (value: T) => void;
     tabIdPrefix?: string;
     panelIdPrefix?: string;
@@ -33,13 +54,18 @@
 
   let tabElements: Array<HTMLButtonElement | undefined> = [];
 
-  $effect.pre(() => {
+  const tabs = $derived.by(() => {
     if (label.trim().length === 0) {
       throw new Error("Invariant violation: TabList label must be non-empty");
     }
     if (items.length < 2) {
       throw new Error("Invariant violation: TabList requires at least two items");
     }
+    const index = items.findIndex((item) => item.id === value);
+    if (index < 0) {
+      throw new Error("Invariant violation: TabList value must match a tab");
+    }
+    return { items, selectedIndex: index };
   });
 
   function resolveTabId(item: TabListItem<T>): string | undefined {
@@ -56,24 +82,9 @@
   }
 
   async function handleKeydown(event: KeyboardEvent, currentIndex: number) {
-    const count = items.length;
-    let nextIndex: number | null = null;
-    switch (event.key) {
-      case "ArrowRight":
-        nextIndex = (currentIndex + 1) % count;
-        break;
-      case "ArrowLeft":
-        nextIndex = (currentIndex - 1 + count) % count;
-        break;
-      case "Home":
-        nextIndex = 0;
-        break;
-      case "End":
-        nextIndex = count - 1;
-        break;
-      default:
-        return;
-    }
+    if (event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    const nextIndex = nextTabIndex(currentIndex, items.length, event.key);
+    if (nextIndex === null) return;
     event.preventDefault();
     const nextItem = items[nextIndex];
     selectTab(nextItem.id);
@@ -87,8 +98,8 @@
   aria-label={label}
   class={["flex flex-wrap gap-1.5 border-b border-border-subtle pb-2", className]}
 >
-  {#each items as item, index (item.id)}
-    {@const selected = value === item.id}
+  {#each tabs.items as item, index (item.id)}
+    {@const selected = index === tabs.selectedIndex}
     <button
       bind:this={tabElements[index]}
       type="button"

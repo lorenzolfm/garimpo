@@ -16,6 +16,7 @@
     statusMessage?: string;
     errorMessage?: string;
     disabled?: boolean;
+    canCopy?: () => boolean;
     class?: string;
   }
 
@@ -33,6 +34,7 @@
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
     disabled = false,
+    canCopy,
     class: className = DEFAULT_BUTTON_CLASS,
   }: Props = $props();
 
@@ -90,11 +92,11 @@
     type="button"
     {disabled}
     onclick={() => {
-      if (!disabled) {
+      if (!disabled && (canCopy?.() ?? true)) {
         void controller.copy(value);
       }
     }}
-    class={[className, "disabled:cursor-not-allowed disabled:opacity-50"]}
+    class={[className, disabled && "disabled:cursor-not-allowed disabled:opacity-50"]}
   >
     {view.buttonText}
   </button>

@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import { utcTitle } from "$lib/format";
   import { untrack, tick } from "svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
@@ -31,7 +32,7 @@
     WORKER_SETUP_PLATFORMS,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
-    canManageWorker,
+    canManageWorker as canManage,
     formatBlockedCiSlots,
     formatExpiryCountdown,
     formatMib,
@@ -138,10 +139,6 @@
     return null;
   }
 
-  function canManage(worker: WorkerView) {
-    return canManageWorker(worker);
-  }
-
   let row = $state<Row | null>(untrack(initialRow));
   let failure = $state<Failure | null>(untrack(() => (form && !form.ok ? form : null)));
   let pairingPanelOpen = $state(untrack(() => form?.action === "pair" || !!data.controls?.pair));
@@ -172,7 +169,6 @@
       };
   let pending = $state<Pending | null>(null);
   let now = $state<Date | null>(null);
-  let returnFocusId: string | null = null;
 
   const fleet = $derived(summarizeFleet(data.workers));
   const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
@@ -209,10 +205,9 @@
   }
 
   function cancelActiveRow() {
-    const targetId = returnFocusId ?? (row ? `${row.kind}-btn-${row.id}` : null);
+    const targetId = row ? `${row.kind}-btn-${row.id}` : null;
     row = null;
-    failure = null;
-    returnFocusId = null;
+    if (failure?.action !== "pair") failure = null;
     void focusElementById(targetId);
   }
 
@@ -221,7 +216,10 @@
       event.defaultPrevented ||
       event.key !== "Escape" ||
       pending !== null ||
-      activeRow === null
+      activeRow === null ||
+      event.isComposing ||
+      !(event.target instanceof Element) ||
+      !event.target.closest("[data-active-worker-row]")
     ) {
       return;
     }
@@ -231,7 +229,7 @@
 
   function mintFreshToken(machineName: string) {
     pairMachineName = machineName;
-    failure = null;
+    if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
 
@@ -255,7 +253,6 @@
       case "edit": {
         const worker = data.workers.find((item) => item.id === button.value && canManage(item));
         if (!worker) return;
-        returnFocusId = `edit-btn-${worker.id}`;
         row = editRow(worker);
         failure = null;
         void focusElementById(`edit-slots-${worker.id}`);
@@ -266,7 +263,6 @@
           (item) => item.id === button.value && canManage(item) && item.status !== "draining",
         );
         if (!worker) return;
-        returnFocusId = `drain-btn-${worker.id}`;
         row = { kind: "drain", id: worker.id };
         failure = null;
         void focusElementById(`confirm-drain-${worker.id}`);
@@ -275,7 +271,6 @@
       case "revoke": {
         const worker = data.workers.find((item) => item.id === button.value && canManage(item));
         if (!worker) return;
-        returnFocusId = `revoke-btn-${worker.id}`;
         row = { kind: "revoke", id: worker.id };
         failure = null;
         void focusElementById(`confirm-revoke-${worker.id}`);
@@ -320,18 +315,15 @@
             } else if (action === "revoke") {
               const workersBefore = data.workers;
               row = null;
-              returnFocusId = null;
               await invalidateMachines();
               nextFocusId = nextRevokeFocusTargetId(workersBefore, data.workers, operation.id);
             } else {
               if (action === "update") {
-                nextFocusId = returnFocusId ?? `edit-btn-${operation.id}`;
+                nextFocusId = `edit-btn-${operation.id}`;
                 row = null;
-                returnFocusId = null;
               } else if (action === "drain") {
                 nextFocusId = `undrain-btn-${operation.id}`;
                 row = null;
-                returnFocusId = null;
               } else if (action === "undrain") {
                 nextFocusId = `drain-btn-${operation.id}`;
               }
@@ -341,7 +333,6 @@
             failure = result.data;
             if (action !== "pair" && (result.status === 404 || result.status === 412)) {
               row = null;
-              returnFocusId = null;
               await invalidateMachines();
             }
           } else {
@@ -583,14 +574,16 @@
                     class="inline-flex items-center rounded border border-status-error-border
                            bg-status-error-bg px-2 py-0.5 font-mono text-[11px] font-medium
                            text-status-error-text"
+                    title={utcTitle(issued.expiresAt)}
                   >
                     Expired
                   </span>
+                {:else}
+                  <span class="font-mono text-[11px] text-fg-secondary">
+                    {#if now}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
+                    {/if}<Timestamp iso={issued.expiresAt} />
+                  </span>
                 {/if}
-                <span class="font-mono text-[11px] text-fg-secondary">
-                  {#if now && !tokenExpired}{formatExpiryCountdown(issued.expiresAt, now)}{" · "}
-                  {/if}<Timestamp iso={issued.expiresAt} />
-                </span>
               </div>
               <div class="flex flex-wrap items-center gap-2">
                 {#if tokenExpired}
@@ -613,6 +606,10 @@
                   statusMessage="Pairing token copied"
                   errorMessage="Could not copy pairing token"
                   disabled={tokenExpired}
+                  canCopy={() => {
+                    now = new Date();
+                    return !isPairingTokenExpired(issued.expiresAt, now);
+                  }}
                   class={copyButtonClass}
                 />
                 <Button
@@ -1044,6 +1041,7 @@
         {@const isRevoked = worker.status === "revoked"}
         {@const heldSlots = formatBlockedCiSlots(worker)}
         <tr
+          data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
             "transition-colors hover:bg-surface-subtle",
             isEditing && "bg-surface-elevated/40",
@@ -1314,7 +1312,7 @@
         </tr>
 
         {#if row?.kind === "edit" && isEditing}
-          <tr class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
+          <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
             <td colspan="7" class="px-4 py-3">
               <form
                 method="POST"

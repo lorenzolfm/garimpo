@@ -560,27 +560,6 @@ export function buildWorkerSetupSnippets(
   };
 }
 
-export function nextWorkerSetupPlatform(
-  current: WorkerSetupPlatform,
-  key: string,
-): WorkerSetupPlatform | null {
-  const index = WORKER_SETUP_PLATFORMS.findIndex((platform) => platform.id === current);
-  assertInvariant(index >= 0, `unknown WorkerSetupPlatform: ${String(current)}`);
-  const count = WORKER_SETUP_PLATFORMS.length;
-  switch (key) {
-    case "ArrowRight":
-      return WORKER_SETUP_PLATFORMS[(index + 1) % count].id;
-    case "ArrowLeft":
-      return WORKER_SETUP_PLATFORMS[(index - 1 + count) % count].id;
-    case "Home":
-      return WORKER_SETUP_PLATFORMS[0].id;
-    case "End":
-      return WORKER_SETUP_PLATFORMS[count - 1].id;
-    default:
-      return null;
-  }
-}
-
 export function isHttpsServerUrl(value: string): boolean {
   assertInvariant(typeof value === "string", "server URL must be a string");
   return /^https:\/\//i.test(value.trim());

@@ -1715,13 +1715,29 @@ describe("machines page", () => {
       () => machinesLib.buildWorkerCliSnippet("homelab-3", "http://a$(id):50051"),
       /Invariant violation: workerServerUrl/,
     );
+  });
 
-    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "ArrowRight"), "nixos");
-    assert.equal(machinesLib.nextWorkerSetupPlatform("darwin", "ArrowRight"), "cli");
-    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "ArrowLeft"), "darwin");
-    assert.equal(machinesLib.nextWorkerSetupPlatform("darwin", "Home"), "cli");
-    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "End"), "darwin");
-    assert.equal(machinesLib.nextWorkerSetupPlatform("cli", "Enter"), null);
+  it("uses the shared tab navigation for worker setup", async () => {
+    const { default: TabList, nextTabIndex } = await vite.ssrLoadModule(
+      "/src/lib/components/ui/TabList.svelte",
+    );
+    const items = machinesLib.WORKER_SETUP_PLATFORMS;
+    const count = items.length;
+    assert.equal(nextTabIndex(0, count, "ArrowRight"), 1);
+    assert.equal(nextTabIndex(count - 1, count, "ArrowRight"), 0);
+    assert.equal(nextTabIndex(0, count, "ArrowLeft"), count - 1);
+    assert.equal(nextTabIndex(count - 1, count, "Home"), 0);
+    assert.equal(nextTabIndex(0, count, "End"), count - 1);
+    assert.equal(nextTabIndex(0, count, "Enter"), null);
+    assert.throws(() => nextTabIndex(count, count, "ArrowRight"), /out of bounds/);
+    assert.throws(
+      () => render(TabList, { props: { label: "Setup", items: [], value: "cli" } }).body,
+      /at least two items/,
+    );
+    assert.throws(
+      () => render(TabList, { props: { label: "Setup", items, value: "unknown" } }).body,
+      /value must match a tab/,
+    );
   });
 
   it("renders pre-filled setup command, platform tabs, and copy button on /machines", () => {
@@ -1870,6 +1886,7 @@ describe("machines page", () => {
   it("renders expired pairing token banner with error styling and Mint fresh token", () => {
     const expiredAt = new Date(Date.now() - 60 * 1000).toISOString();
     const activeAt = new Date(Date.now() + 14 * 60 * 1000).toISOString();
+    assert.equal(machinesLib.isPairingTokenExpired(activeAt, new Date(activeAt)), true);
     assert.equal(machinesLib.isPairingTokenExpired(expiredAt), true);
     assert.equal(machinesLib.isPairingTokenExpired(activeAt), false);
     assert.equal(machinesLib.isPairingTokenExpired(null), false);
