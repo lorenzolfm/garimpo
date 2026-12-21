@@ -190,6 +190,7 @@ async fn start_worker(
         batch,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };
@@ -2155,6 +2156,7 @@ esac
         }),
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };
@@ -2831,6 +2833,7 @@ ci_slot_weight = 3
         }),
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };

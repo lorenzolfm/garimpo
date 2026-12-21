@@ -4383,18 +4383,21 @@ async fn execute_nix_build(
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
-    let (end, measured) = crate::process::run_measured(
-        &step,
-        logs,
-        stopper,
-        crate::resources::MeasureTarget::NixBuild {
+    let measure_target = match context.headroom.nix_daemon_observer() {
+        Some(socket) => crate::resources::MeasureTarget::NixBuildObserver(
+            crate::daemon_observer::NixBuildObserverTarget::new(
+                socket.to_path_buf(),
+                spec.drv_path.clone(),
+            ),
+        ),
+        None => crate::resources::MeasureTarget::NixBuild {
             nix_daemon_cgroup: context
                 .headroom
                 .nix_daemon_cgroup()
                 .map(std::path::Path::to_path_buf),
         },
-    )
-    .await;
+    };
+    let (end, measured) = crate::process::run_measured(&step, logs, stopper, measure_target).await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
@@ -8057,6 +8060,7 @@ mod tests {
             gate: None,
             nix_gc: None,
             nix_daemon_cgroup: None,
+            nix_daemon_observer: None,
             owner_active_cmd: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
@@ -8137,6 +8141,7 @@ mod tests {
                 gate: None,
                 nix_gc: None,
                 nix_daemon_cgroup: None,
+                nix_daemon_observer: None,
                 owner_active_cmd: None,
             },
             host: crate::HostInfo::detect().unwrap(),

@@ -1243,7 +1243,8 @@ pub async fn serve_with_runtime(
         probe.nix,
         options.nix_daemon_cgroup.clone(),
         options.owner_active_cmd.clone(),
-    );
+    )
+    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
     let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
     gate.check_initial().await;
     let context = std::sync::Arc::new(Context {

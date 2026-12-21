@@ -77,6 +77,7 @@ pub(super) fn spawn_named_worker(
         gate: None,
         nix_gc: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
     };
     let runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv {
