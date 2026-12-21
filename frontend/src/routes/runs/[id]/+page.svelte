@@ -3,7 +3,7 @@
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
-  import { onDestroy, tick } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import {
     CargoLog,
     externalWork,
@@ -77,6 +77,12 @@
     type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
+  import {
+    ARTIFACT_REFRESH_THROTTLE_MS,
+    countStepArtifactsForJob,
+    createStepJobTerminalTracker,
+    createTrailingThrottle,
+  } from "$lib/run-artifacts";
   import { buildWaterfallTimeline } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
@@ -123,6 +129,9 @@
     prevMatch(): void;
     jumpToFirstError(): void;
   };
+  type ArtifactsSectionHandle = {
+    revealJobGroup(jobId: string): Promise<boolean>;
+  };
   let logs = $state<Record<string, LiveLog>>({});
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
@@ -143,6 +152,7 @@
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
   let lineTarget = $state<LineTarget | null>(null);
   let logViewer = $state<LogViewerHandle | undefined>(undefined);
+  let artifactsSection = $state<ArtifactsSectionHandle | undefined>(undefined);
   let userSelectedJobId = $state<string | null>(null);
   let jobFilter = $state<JobListFilter>("all");
   let mobileJobsOpen = $state(false);
@@ -180,6 +190,14 @@
 
   const decoder = new LogChunkDecoder();
   const lastSeq = new Map<string, bigint>();
+  const stepJobTerminalTracker = createStepJobTerminalTracker();
+  const artifactRefreshThrottle = createTrailingThrottle(() => {
+    if (!destroyed) {
+      void invalidateAll().catch((caught) => {
+        console.error("Refreshing run artifacts failed:", caught);
+      });
+    }
+  }, ARTIFACT_REFRESH_THROTTLE_MS);
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
@@ -199,6 +217,7 @@
   onDestroy(() => {
     destroyed = true;
     clearCopyTimer();
+    artifactRefreshThrottle.cancel();
   });
 
   $effect(() => {
@@ -260,7 +279,9 @@
 
   $effect(() => {
     void runId;
+    stepJobTerminalTracker.reset(untrack(() => data.jobs));
     return () => {
+      artifactRefreshThrottle.reset();
       live = null;
       liveVersion += 1;
       logs = {};
@@ -369,6 +390,10 @@
       streamProblem = null;
       live = snapshot;
       liveVersion += 1;
+      const newlyTerminalStepJobs = stepJobTerminalTracker.observe(snapshot.jobs);
+      if (newlyTerminalStepJobs.length > 0 && !isTerminalRun(snapshot.run.state)) {
+        artifactRefreshThrottle.trigger();
+      }
     });
     source.addEventListener("log", (event) => {
       if (!active) {
@@ -404,6 +429,7 @@
       statusAnnouncement = "Stream ended.";
       source.close();
       clearInterval(timer);
+      artifactRefreshThrottle.cancel();
       if (
         jobs.some((job) => job.kind === "step" || job.kind === "fuzz" || job.kind === "mutation")
       ) {
@@ -429,6 +455,7 @@
       active = false;
       source.close();
       clearInterval(timer);
+      artifactRefreshThrottle.cancel();
       if (pending.length > 0) {
         flush();
       } else {
@@ -576,16 +603,30 @@
     }
   }
 
-  async function jumpToJob(job: JobView, reason: "failure" | "waterfall" | "cache" | "summary") {
+  function jumpAnnouncement(
+    jobName: string,
+    reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
+  ): string {
+    switch (reason) {
+      case "failure":
+        return `Jumped to first failed job ${jobName}.`;
+      case "cache":
+        return `Jumped to job ${jobName} with Cargo cache rebuilds.`;
+      case "summary":
+        return `Jumped to job ${jobName} from Run Summary.`;
+      case "artifact":
+        return `Jumped to job ${jobName} from Artifacts.`;
+      case "waterfall":
+        return `Jumped to job ${jobName}.`;
+    }
+  }
+
+  async function jumpToJob(
+    job: JobView,
+    reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
+  ) {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
-    statusAnnouncement =
-      reason === "failure"
-        ? `Jumped to first failed job ${job.name}.`
-        : reason === "cache"
-          ? `Jumped to job ${job.name} with Cargo cache rebuilds.`
-          : reason === "summary"
-            ? `Jumped to job ${job.name} from Run Summary.`
-            : `Jumped to job ${job.name}.`;
+    statusAnnouncement = jumpAnnouncement(job.name, reason);
     await tick();
     if (destroyed || typeof document === "undefined") {
       return;
@@ -598,6 +639,14 @@
     card?.scrollIntoView({ behavior: prefersReduced ? "auto" : "smooth", block: "start" });
     const heading = document.getElementById(`job-heading-${job.id}`);
     heading?.focus({ preventScroll: true });
+  }
+
+  async function jumpToJobArtifacts(job: JobView) {
+    const startedRunId = runId;
+    const revealed = await artifactsSection?.revealJobGroup(job.id);
+    if (!destroyed && runId === startedRunId && revealed) {
+      statusAnnouncement = `Jumped to artifacts for ${job.name}.`;
+    }
   }
 
   function selectLines(selection: JobLineSelection) {
@@ -1143,7 +1192,16 @@
   {/if}
 
   {#if (data.stepArtifacts?.length ?? 0) > 0}
-    <RunArtifactsSection runId={run.id} artifacts={data.stepArtifacts ?? []} />
+    <RunArtifactsSection
+      bind:this={artifactsSection}
+      {runId}
+      artifacts={data.stepArtifacts ?? []}
+      {jobs}
+      selectedJobId={selectedJobEntry?.job.id ?? null}
+      hasFailingJobs={failingJobs.length > 0}
+      isLive={!isTerminalRun(run.state) && canFollowStream(connection)}
+      onSelectJob={(job) => void jumpToJob(job, "artifact")}
+    />
   {/if}
 
   {#if failingJobs.length > 0}
@@ -1301,6 +1359,10 @@
     {@const fuzzSummary = data.fuzzSummaries?.[selectedJob.id]}
     {@const hasOutput = hasJobLogOutput(log)}
     {@const workerLabel = formatWorkerLabel(selectedJob.workerId, data.workerNames)}
+    {@const selectedJobArtifactCount = countStepArtifactsForJob(
+      data.stepArtifacts ?? [],
+      selectedJob.id,
+    )}
     {@const row = timeline.rows[selectedJobEntry.index]}
 
     <div class="lg:hidden">
@@ -1409,6 +1471,22 @@
                 · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
+              {#if selectedJobArtifactCount > 0}
+                {@const artifactCountLabel =
+                  selectedJobArtifactCount === 1
+                    ? "1 artifact"
+                    : `${selectedJobArtifactCount} artifacts`}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-label={`Jump to ${artifactCountLabel} for ${selectedJob.name}`}
+                  onclick={() => void jumpToJobArtifacts(selectedJob)}
+                  class="min-h-9 font-mono"
+                >
+                  {artifactCountLabel} <span aria-hidden="true">↑</span>
+                </Button>
+              {/if}
               <Button
                 type="button"
                 variant="secondary"
