@@ -16,6 +16,7 @@ pkgs.runCommand "garimpo-test-postgres"
     nativeBuildInputs = [
       postgres.postgresql
       sandboxTestPostgres
+      pkgs.python3
       pkgs.flock
     ];
 
@@ -209,6 +210,38 @@ pkgs.runCommand "garimpo-test-postgres"
       expect_stopped "$reaper" "the reaper after remove"
     }
 
+    expect_removed() {
+      for ((attempt = 0; attempt < ''${3:-100}; attempt++)); do
+        if [ ! -e "$1" ]; then return; fi
+        sleep 0.1
+      done
+      fail "$2"
+    }
+
+    reaper_survives_group_kill() {
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 python3 - <<'PYTHON'
+    import os
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    with subprocess.Popen(
+        ["bash", "-c", "test-postgres up && exec sleep 30"],
+        start_new_session=True, stdout=subprocess.PIPE,
+    ) as command:
+        if not command.stdout.readline():
+            raise SystemExit("test-postgres up failed")
+        reaper = int(Path("test-postgres/reaper.pid").read_text())
+        os.killpg(command.pid, signal.SIGKILL)
+        if os.getsid(reaper) != reaper:
+            raise SystemExit("reaper did not start a new session")
+    PYTHON
+      postmaster="$(head -n 1 "$directory/data/postmaster.pid")"
+      kill -0 "$postmaster" || fail "group kill stopped Postgres"
+      expect_removed "$directory" "group kill left an idle server"
+      expect_stopped "$postmaster" "the postmaster after group kill"
+    }
+
     idle_cleanup_waits_for_clients_and_the_lock() {
       first="$(GARIMPO_TEST_POSTGRES_IDLE_SECONDS=2 test-postgres up)"
       server="''${first%/*}"
@@ -235,11 +268,7 @@ pkgs.runCommand "garimpo-test-postgres"
       test-postgres ssi-check
       sleep 1
       kill -0 "$postmaster" || fail "idle cleanup ignored ssi-check"
-      for ((attempt = 0; attempt < 100; attempt++)); do
-        if [ ! -e "$directory" ]; then break; fi
-        sleep 0.1
-      done
-      [ ! -e "$directory" ] || fail "idle cleanup left the directory"
+      expect_removed "$directory" "idle cleanup left the directory"
       expect_stopped "$postmaster" "the idle postmaster"
       expect_stopped "$reaper" "the idle reaper"
     }
@@ -258,11 +287,7 @@ pkgs.runCommand "garimpo-test-postgres"
       reaper_2="$(cat "$directory/reaper.pid")"
       [ "$reaper_2" != "$reaper_900" ] || fail "changing idle timeout kept the old reaper"
       expect_stopped "$reaper_900" "the replaced reaper"
-      for ((attempt = 0; attempt < 100; attempt++)); do
-        if [ ! -e "$directory" ]; then break; fi
-        sleep 0.1
-      done
-      [ ! -e "$directory" ] || fail "the updated idle timeout did not reap the cluster"
+      expect_removed "$directory" "the updated idle timeout did not reap the cluster"
       expect_stopped "$postmaster" "the postmaster after timeout update"
       expect_stopped "$reaper_2" "the reaper after timeout update"
     }
@@ -293,14 +318,14 @@ pkgs.runCommand "garimpo-test-postgres"
       "$worktree_postgres" up
     )
 
-    sweep_only_deleted_worktrees() {
+    sweep_deleted_worktrees() {
       worktree_postgres="${pkgs.lib.getExe worktreeTestPostgres}"
       for checkout in active stale current; do
         mkdir "$checkout"
         cp -r migrations "$checkout/"
       done
 
-      active="$(worktree_up active)"
+      active="$(GARIMPO_TEST_POSTGRES_IDLE_SECONDS=0 worktree_up active)"
       stale="$(worktree_up stale)"
       checksum="$(printf %s "$PWD/stale" | cksum | cut --delimiter=' ' --fields=1)"
       stale_dir="$NIX_BUILD_TOP/garimpo-test-$(id -u)-$checksum"
@@ -323,6 +348,36 @@ pkgs.runCommand "garimpo-test-postgres"
       for checkout in active current; do
         (cd "$checkout" && "$worktree_postgres" ssi-check && "$worktree_postgres" remove)
       done
+    }
+
+    sweep_recovers_a_dead_reaper() {
+      local sibling postmaster reaper
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=6 worktree_up active > /dev/null
+      sibling="$(cd active && "$worktree_postgres" run-lock)"
+      sibling="''${sibling%/*}"
+      postmaster="$(head -n 1 "$sibling/data/postmaster.pid")"
+      reaper="$(cat "$sibling/reaper.pid")"
+      for ((attempt = 0; attempt < 100; attempt++)); do
+        if [ -s "$sibling/reaper.idle" ]; then break; fi
+        sleep 0.1
+      done
+      [ -s "$sibling/reaper.idle" ] || fail "reaper never sampled the idle sibling"
+      kill -KILL "$reaper"
+      expect_stopped "$reaper" "the killed reaper"
+
+      exec 6< "$sibling/runs.lock"
+      flock --shared 6
+      sleep 7
+      (cd current && timeout 10 "$worktree_postgres" up) 6>&- > /dev/null
+      sleep 2
+      kill -0 "$postmaster" || fail "sweep interrupted a running test"
+      [ "$(cat "$sibling/reaper.pid")" = "$reaper" ] || fail "sweep took a busy sibling"
+      exec 6>&-
+
+      GARIMPO_TEST_POSTGRES_IDLE_SECONDS=0 worktree_up current > /dev/null
+      expect_removed "$sibling" "sweep left a sibling without a reaper" 50
+      expect_stopped "$postmaster" "the sibling postmaster"
+      (cd current && "$worktree_postgres" remove)
     }
 
     up_at_once() {
@@ -389,11 +444,13 @@ pkgs.runCommand "garimpo-test-postgres"
     a_directory_others_can_reach_is_refused
 
     GARIMPO_TEST_POSTGRES_IDLE_SECONDS=900 up_detaches_one_reaper
+    reaper_survives_group_kill
     idle_cleanup_waits_for_clients_and_the_lock
     idle_timeout_changes_update_or_stop_reaper
     stale_reaper_ignores_recreated_directory
     a_run_survives_without_clients
-    sweep_only_deleted_worktrees
+    sweep_deleted_worktrees
+    sweep_recovers_a_dead_reaper
 
     touch "$out"
   ''
