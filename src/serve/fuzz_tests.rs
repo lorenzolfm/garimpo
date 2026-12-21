@@ -894,8 +894,10 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     let probe_bearer = paired_probe.bearer_token;
 
     let mut probe = async || {
-        let request =
-            bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer);
+        let request = bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &probe_bearer,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(5), worker_client.lease_job(request))
             .await
             .expect("lease poll must skip busy rows")
@@ -931,6 +933,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
+                require_build_slot: false,
             },
             &probe_bearer,
         ))
@@ -1112,7 +1115,10 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     let bearer = paired.bearer_token;
 
     let leased = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()

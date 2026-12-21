@@ -54,10 +54,20 @@ message HeartbeatResponse {
   Worker worker = 1;
   bool drain_requested = 2;
   repeated int64 release_rooted_run_ids = 3;
+  bool dedicated_lanes = 4;
+}
+
+message LeaseLaneInput {
+  oneof lane {
+    google.protobuf.Empty build = 1;
+    google.protobuf.Empty nix_eval = 2;
+    google.protobuf.Empty cached_build = 3;
+  }
 }
 
 message LeaseJobRequest {
   optional google.protobuf.Duration lease_ttl = 1;
+  optional LeaseLaneInput lane = 2;
 }
 
 message ResolvedSecret {
@@ -116,6 +126,7 @@ message ReleaseLeaseRequest {
   int64 job_id = 1;
   int64 lease_id = 2;
   bool refund_attempt = 3;
+  bool require_build_slot = 4;
 }
 
 message ReleaseLeaseResponse {

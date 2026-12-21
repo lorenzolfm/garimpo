@@ -1,4 +1,5 @@
 use crate::Run as _;
+use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::PgArrayExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
 use diesel::PgJsonbExpressionMethods as _;
@@ -771,6 +772,8 @@ struct JobRow {
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
     lost_lease_terminal: Option<crate::types::Tautology>,
     worker_id: Option<crate::types::WorkerId>,
+    lease_lane: Option<crate::types::JobLeaseLane>,
+    require_build_slot: Option<crate::types::Tautology>,
     lease_id: crate::types::NonNegativeBigint,
     lease_expires_at: Option<time::OffsetDateTime>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -803,6 +806,8 @@ impl JobRecord {
             lost_on_workers,
             lost_lease_terminal,
             worker_id,
+            lease_lane,
+            require_build_slot,
             lease_id,
             lease_expires_at,
             github_check_run_id,
@@ -819,6 +824,15 @@ impl JobRecord {
         };
         if *attempt > max_attempts.get() {
             return Err(corrupt(format!("job {} has attempt > max_attempts", *id)));
+        }
+        if state == crate::types::JobState::Queued && lease_lane.is_some() {
+            return Err(corrupt(format!("queued job {} has a lease_lane", *id)));
+        }
+        if require_build_slot.is_some()
+            && (kind != crate::types::JobKind::NixBuild
+                || lease_lane == Some(crate::types::JobLeaseLane::CachedBuild))
+        {
+            return Err(corrupt(format!("job {} has invalid require_build_slot state", *id)));
         }
         if lost_lease_terminal.is_some()
             && (state != crate::types::JobState::WorkerLost
@@ -1499,6 +1513,9 @@ async fn release_or_lose_job_lease(
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Queued),
                     crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                    crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+                    crate::schema::jobs::aged_lease_priority
+                        .eq(None::<crate::types::ci::RunPriority>),
                     crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
@@ -1560,6 +1577,8 @@ async fn release_or_lose_job_lease(
                 crate::schema::jobs::max_attempts.eq(next_max),
                 crate::schema::jobs::lost_on_workers.eq(Some(&next_lost)),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+                crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
@@ -2458,7 +2477,17 @@ pub struct LeasedJob {
     pub worker_name: crate::types::WorkerName,
     pub queued_at: time::OffsetDateTime,
     pub lease_id: crate::types::LeaseId,
+    pub lease_lane: crate::types::JobLeaseLane,
     pub lease_expires_at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum LeaseRequestLane {
+    #[default]
+    Any,
+    Build,
+    NixEval,
+    CachedBuild,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2687,6 +2716,8 @@ struct WorkerLeaseEligibilityRow {
     accepting_work: bool,
     fallback: Option<crate::types::Tautology>,
     last_ci_lease_promoted: Option<crate::types::Tautology>,
+    last_eval_lease_promoted: Option<crate::types::Tautology>,
+    last_cached_lease_promoted: Option<crate::types::Tautology>,
     last_batch_lease_promoted: Option<crate::types::Tautology>,
 }
 
@@ -2694,10 +2725,27 @@ struct WorkerLeaseEligibilityRow {
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct ActiveJobRow {
     kind: crate::types::JobKind,
+    lease_lane: Option<crate::types::JobLeaseLane>,
     aged_lease_priority: Option<crate::types::ci::RunPriority>,
 }
 
+impl ActiveJobRow {
+    const fn effective_lane(&self) -> crate::types::JobLeaseLane {
+        match self.lease_lane {
+            Some(lane) => lane,
+            None if self.kind.is_batch() => crate::types::JobLeaseLane::Batch,
+            None => crate::types::JobLeaseLane::Build,
+        }
+    }
+}
+
 const BATCH_CONCURRENCY_MAX: usize = 1;
+pub const NIX_EVAL_CONCURRENCY_MAX: usize = 1;
+pub const NIX_CACHED_BUILD_CONCURRENCY_MAX: usize = 2;
+
+const _: () = assert!(BATCH_CONCURRENCY_MAX > 0);
+const _: () = assert!(NIX_EVAL_CONCURRENCY_MAX > 0);
+const _: () = assert!(NIX_CACHED_BUILD_CONCURRENCY_MAX > 0);
 
 const LEASE_AGING_AFTER: time::Duration = time::Duration::HOUR;
 
@@ -2728,21 +2776,24 @@ const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i
 }
 
 enum LeaseQueue {
-    Ci,
-    Batch { yield_to_ready_ci: bool },
+    AnyCi,
+    BuildOnly,
+    NixEval,
+    CachedBuild,
+    Batch { yield_to_ready_ci: bool, include_dedicated_lanes: bool },
 }
 
 fn aging_ceiling(
     last_lease_promoted: bool,
     active: &[ActiveJobRow],
-    batch: bool,
+    lane: crate::types::JobLeaseLane,
 ) -> crate::types::ci::RunPriority {
     if last_lease_promoted {
         return crate::types::ci::RunPriority::Low;
     }
     active
         .iter()
-        .filter(|job| job.kind.is_batch() == batch)
+        .filter(|job| job.effective_lane() == lane)
         .filter_map(|job| job.aged_lease_priority)
         .max()
         .unwrap_or(crate::types::ci::RunPriority::High)
@@ -2842,6 +2893,24 @@ async fn find_eligible_job(
             .into_sql::<diesel::sql_types::Integer>(),
     )
     .otherwise(0_i32.into_sql::<diesel::sql_types::Integer>());
+    let cache_status = crate::schema::jobs::spec_json.retrieve_as_text("cache_status");
+    let rebuild = crate::schema::jobs::spec_json.retrieve_as_text("rebuild");
+    let cached_build_eligible = crate::schema::jobs::kind
+        .eq(crate::types::JobKind::NixBuild)
+        .and(crate::schema::jobs::require_build_slot.is_null())
+        .and(cache_status.is_not_null())
+        .and(cache_status.eq("local").or(cache_status.eq("cached")))
+        .and(rebuild.is_null().or(rebuild.ne("true")));
+    let build_slot_ci =
+        crate::schema::jobs::kind.eq(crate::types::JobKind::Step).or(crate::schema::jobs::kind
+            .eq(crate::types::JobKind::NixBuild)
+            .and(
+                crate::schema::jobs::require_build_slot
+                    .is_not_null()
+                    .or(cache_status.is_null())
+                    .or(cache_status.ne("local").and(cache_status.ne("cached")))
+                    .or(rebuild.eq("true")),
+            ));
     let ci = eligible()
         .filter(crate::schema::jobs::kind.eq_any(supported))
         .filter(
@@ -2861,7 +2930,7 @@ async fn find_eligible_job(
                 .or(diesel::dsl::not(diesel::dsl::exists(matching_fallback))),
         );
     let mut rows = match queue {
-        LeaseQueue::Ci => {
+        LeaseQueue::AnyCi => {
             ci.order(order)
                 .select(EligibleJob::as_select())
                 .for_update()
@@ -2869,7 +2938,36 @@ async fn find_eligible_job(
                 .load_up_to(connection, std::num::NonZeroU16::MIN)
                 .await?
         },
-        LeaseQueue::Batch { yield_to_ready_ci } => {
+        LeaseQueue::BuildOnly => {
+            ci.filter(build_slot_ci)
+                .order(order)
+                .select(EligibleJob::as_select())
+                .for_update()
+                .skip_locked()
+                .load_up_to(connection, std::num::NonZeroU16::MIN)
+                .await?
+        },
+        LeaseQueue::NixEval => {
+            assert!(worker.cap_nix_eval_jobs);
+            ci.filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
+                .order(order)
+                .select(EligibleJob::as_select())
+                .for_update()
+                .skip_locked()
+                .load_up_to(connection, std::num::NonZeroU16::MIN)
+                .await?
+        },
+        LeaseQueue::CachedBuild => {
+            assert!(worker.cap_nix);
+            ci.filter(cached_build_eligible)
+                .order(order)
+                .select(EligibleJob::as_select())
+                .for_update()
+                .skip_locked()
+                .load_up_to(connection, std::num::NonZeroU16::MIN)
+                .await?
+        },
+        LeaseQueue::Batch { yield_to_ready_ci, include_dedicated_lanes } => {
             assert_eq!(worker.cap_fuzz, Some(true));
             let min_budget_window = fuzz_lease_grace_period().as_duration()
                 + time::Duration::seconds(i64::from(FUZZ_LEASE_OVERHEAD_SECONDS) + 1);
@@ -2883,7 +2981,13 @@ async fn find_eligible_job(
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
                 .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
             if yield_to_ready_ci {
-                let ready_ci = ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>();
+                let ready_ci = if include_dedicated_lanes {
+                    ci.select(crate::schema::jobs::id).into_boxed::<diesel::pg::Pg>()
+                } else {
+                    ci.filter(build_slot_ci)
+                        .select(crate::schema::jobs::id)
+                        .into_boxed::<diesel::pg::Pg>()
+                };
                 batch
                     .filter(diesel::dsl::not(diesel::dsl::exists(ready_ci)))
                     .order(order)
@@ -2911,20 +3015,50 @@ async fn record_lease_promotion(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     worker: &WorkerLeaseEligibilityRow,
-    kind: crate::types::JobKind,
+    lane: crate::types::JobLeaseLane,
     promoted: Option<crate::types::Tautology>,
 ) -> Result<(), crate::Error> {
-    let (ci, batch) = if kind.is_batch() {
-        (worker.last_ci_lease_promoted, promoted)
-    } else {
-        (promoted, worker.last_batch_lease_promoted)
+    let (ci, eval, cached, batch) = match lane {
+        crate::types::JobLeaseLane::Build => (
+            promoted,
+            worker.last_eval_lease_promoted,
+            worker.last_cached_lease_promoted,
+            worker.last_batch_lease_promoted,
+        ),
+        crate::types::JobLeaseLane::NixEval => (
+            worker.last_ci_lease_promoted,
+            promoted,
+            worker.last_cached_lease_promoted,
+            worker.last_batch_lease_promoted,
+        ),
+        crate::types::JobLeaseLane::CachedBuild => (
+            worker.last_ci_lease_promoted,
+            worker.last_eval_lease_promoted,
+            promoted,
+            worker.last_batch_lease_promoted,
+        ),
+        crate::types::JobLeaseLane::Batch => (
+            worker.last_ci_lease_promoted,
+            worker.last_eval_lease_promoted,
+            worker.last_cached_lease_promoted,
+            promoted,
+        ),
     };
-    if (ci, batch) == (worker.last_ci_lease_promoted, worker.last_batch_lease_promoted) {
+    if (ci, eval, cached, batch)
+        == (
+            worker.last_ci_lease_promoted,
+            worker.last_eval_lease_promoted,
+            worker.last_cached_lease_promoted,
+            worker.last_batch_lease_promoted,
+        )
+    {
         return Ok(());
     }
     diesel::update(crate::schema::workers::table.find(worker_id))
         .set((
             crate::schema::workers::last_ci_lease_promoted.eq(ci),
+            crate::schema::workers::last_eval_lease_promoted.eq(eval),
+            crate::schema::workers::last_cached_lease_promoted.eq(cached),
             crate::schema::workers::last_batch_lease_promoted.eq(batch),
         ))
         .returning(crate::schema::workers::id)
@@ -2939,7 +3073,17 @@ pub async fn lease_next_job(
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
 ) -> Result<LeaseJobOutcome, crate::Error> {
-    let (outcome, _) = lease_with_replacements(connection, worker_id, lease_ttl).await?;
+    lease_next_job_in_lane(connection, worker_id, lease_ttl, LeaseRequestLane::Any).await
+}
+
+#[cfg(feature = "testing")]
+pub async fn lease_next_job_in_lane(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    lease_ttl: LeaseTtl,
+    lane: LeaseRequestLane,
+) -> Result<LeaseJobOutcome, crate::Error> {
+    let (outcome, _) = lease_with_replacements(connection, worker_id, lease_ttl, lane).await?;
     Ok(outcome)
 }
 
@@ -3009,9 +3153,10 @@ pub async fn lease_with_replacements(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
+    lane: LeaseRequestLane,
 ) -> Result<(LeaseJobOutcome, Vec<ReplacedStep>), crate::Error> {
     let mut replaced = Vec::new();
-    let outcome = lease_job_inner(connection, worker_id, lease_ttl, &mut replaced).await?;
+    let outcome = lease_job_inner(connection, worker_id, lease_ttl, lane, &mut replaced).await?;
     assert!(replaced.len() <= REPLACEMENTS_PER_LEASE_MAX);
     Ok((outcome, replaced))
 }
@@ -3020,6 +3165,7 @@ async fn lease_job_inner(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
     lease_ttl: LeaseTtl,
+    lane: LeaseRequestLane,
     replaced: &mut Vec<ReplacedStep>,
 ) -> Result<LeaseJobOutcome, crate::Error> {
     let now = connection.now();
@@ -3049,69 +3195,145 @@ async fn lease_job_inner(
         .select(ActiveJobRow::as_select())
         .load_at_most(connection, RUN_JOBS_MAX)
         .await?;
-    let active_ci_leases = active.iter().filter(|row| !row.kind.is_batch()).count();
-    let active_batch_leases = active.iter().filter(|row| row.kind.is_batch()).count();
-    let max_ci = usize::try_from(worker.max_concurrency.get())
-        .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
-    let blocked_ci = if active_batch_leases > 0 {
-        worker
-            .blocked_ci_slots
-            .map_or(0, |value| {
-                usize::try_from(*value)
-                    .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
-            })
-            .min(max_ci.saturating_sub(1))
-    } else {
-        0
-    };
-    let ci_limit = max_ci.saturating_sub(blocked_ci).max(1);
-    let has_ci_capacity = active_ci_leases < ci_limit;
-    let has_batch_capacity =
-        worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
-    let mut chosen = if has_ci_capacity {
-        let ceiling = aging_ceiling(worker.last_ci_lease_promoted.is_some(), &active, false);
-        loop {
-            let Some(candidate) =
-                find_eligible_job(connection, worker_id, &worker, LeaseQueue::Ci, ceiling).await?
-            else {
-                break None;
-            };
-            if !worker.labels.reserve_for_deploys()
-                || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
-            {
-                break Some((candidate, ceiling));
-            }
-            let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(candidate.id))
-                .select(crate::queries::sql_functions::ready_successor(crate::schema::jobs::id))
-                .load_one(connection)
-                .await?;
-            let Some(replacement) = replacement else {
-                break Some((candidate, ceiling));
-            };
-            replaced.push(skip_replaced_step(connection, candidate, replacement).await?);
-            if replaced.len() == REPLACEMENTS_PER_LEASE_MAX {
+    let (chosen, at_capacity) = match lane {
+        LeaseRequestLane::NixEval => {
+            if !worker.cap_nix_eval_jobs || worker.labels.reserve_for_deploys() {
                 return Ok(LeaseJobOutcome::NoEligibleJob);
             }
-        }
-    } else {
-        None
+            let active_eval = active
+                .iter()
+                .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::NixEval)
+                .count();
+            if active_eval >= NIX_EVAL_CONCURRENCY_MAX {
+                return Ok(LeaseJobOutcome::AtCapacity);
+            }
+            let ceiling = aging_ceiling(
+                worker.last_eval_lease_promoted.is_some(),
+                &active,
+                crate::types::JobLeaseLane::NixEval,
+            );
+            let chosen =
+                find_eligible_job(connection, worker_id, &worker, LeaseQueue::NixEval, ceiling)
+                    .await?
+                    .map(|candidate| (candidate, ceiling, crate::types::JobLeaseLane::NixEval));
+            (chosen, false)
+        },
+        LeaseRequestLane::CachedBuild => {
+            if !worker.cap_nix || worker.labels.reserve_for_deploys() {
+                return Ok(LeaseJobOutcome::NoEligibleJob);
+            }
+            let active_cached = active
+                .iter()
+                .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::CachedBuild)
+                .count();
+            if active_cached >= NIX_CACHED_BUILD_CONCURRENCY_MAX {
+                return Ok(LeaseJobOutcome::AtCapacity);
+            }
+            let ceiling = aging_ceiling(
+                worker.last_cached_lease_promoted.is_some(),
+                &active,
+                crate::types::JobLeaseLane::CachedBuild,
+            );
+            let chosen =
+                find_eligible_job(connection, worker_id, &worker, LeaseQueue::CachedBuild, ceiling)
+                    .await?
+                    .map(|candidate| (candidate, ceiling, crate::types::JobLeaseLane::CachedBuild));
+            (chosen, false)
+        },
+        LeaseRequestLane::Any | LeaseRequestLane::Build => {
+            let include_dedicated_lanes = lane == LeaseRequestLane::Any;
+            let active_ci_leases = active
+                .iter()
+                .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::Build)
+                .count();
+            let active_batch_leases = active
+                .iter()
+                .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::Batch)
+                .count();
+            let max_ci = usize::try_from(worker.max_concurrency.get())
+                .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+            let blocked_ci = if active_batch_leases > 0 {
+                worker
+                    .blocked_ci_slots
+                    .map_or(0, |value| {
+                        usize::try_from(*value)
+                            .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
+                    })
+                    .min(max_ci.saturating_sub(1))
+            } else {
+                0
+            };
+            let ci_limit = max_ci.saturating_sub(blocked_ci).max(1);
+            let has_ci_capacity = active_ci_leases < ci_limit;
+            let has_batch_capacity =
+                worker.cap_fuzz.unwrap_or(false) && active_batch_leases < BATCH_CONCURRENCY_MAX;
+            let mut chosen = if has_ci_capacity {
+                let ceiling = aging_ceiling(
+                    worker.last_ci_lease_promoted.is_some(),
+                    &active,
+                    crate::types::JobLeaseLane::Build,
+                );
+                let ci_queue =
+                    if include_dedicated_lanes { LeaseQueue::AnyCi } else { LeaseQueue::BuildOnly };
+                loop {
+                    let queue = match ci_queue {
+                        LeaseQueue::AnyCi => LeaseQueue::AnyCi,
+                        LeaseQueue::BuildOnly => LeaseQueue::BuildOnly,
+                        _ => unreachable!("ci_queue is AnyCi or BuildOnly"),
+                    };
+                    let Some(candidate) =
+                        find_eligible_job(connection, worker_id, &worker, queue, ceiling).await?
+                    else {
+                        break None;
+                    };
+                    if !worker.labels.reserve_for_deploys()
+                        || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
+                    {
+                        break Some((candidate, ceiling, crate::types::JobLeaseLane::Build));
+                    }
+                    let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
+                        .filter(crate::schema::jobs::id.eq(candidate.id))
+                        .select(crate::queries::sql_functions::ready_successor(
+                            crate::schema::jobs::id,
+                        ))
+                        .load_one(connection)
+                        .await?;
+                    let Some(replacement) = replacement else {
+                        break Some((candidate, ceiling, crate::types::JobLeaseLane::Build));
+                    };
+                    replaced.push(skip_replaced_step(connection, candidate, replacement).await?);
+                    if replaced.len() == REPLACEMENTS_PER_LEASE_MAX {
+                        return Ok(LeaseJobOutcome::NoEligibleJob);
+                    }
+                }
+            } else {
+                None
+            };
+            if chosen.is_none() && has_batch_capacity {
+                let ceiling = aging_ceiling(
+                    worker.last_batch_lease_promoted.is_some(),
+                    &active,
+                    crate::types::JobLeaseLane::Batch,
+                );
+                chosen = find_eligible_job(
+                    connection,
+                    worker_id,
+                    &worker,
+                    LeaseQueue::Batch {
+                        yield_to_ready_ci: has_ci_capacity,
+                        include_dedicated_lanes,
+                    },
+                    ceiling,
+                )
+                .await?
+                .map(|candidate| (candidate, ceiling, crate::types::JobLeaseLane::Batch));
+            }
+            (chosen, !has_ci_capacity)
+        },
     };
-    if chosen.is_none() && has_batch_capacity {
-        let ceiling = aging_ceiling(worker.last_batch_lease_promoted.is_some(), &active, true);
-        chosen = find_eligible_job(
-            connection,
-            worker_id,
-            &worker,
-            LeaseQueue::Batch { yield_to_ready_ci: has_ci_capacity },
-            ceiling,
-        )
-        .await?
-        .map(|candidate| (candidate, ceiling));
-    }
 
-    let Some((candidate, ceiling)) = chosen else {
-        if !has_ci_capacity {
+    let Some((candidate, ceiling, assigned_lane)) = chosen else {
+        if at_capacity {
             return Ok(LeaseJobOutcome::AtCapacity);
         }
         return Ok(LeaseJobOutcome::NoEligibleJob);
@@ -3219,6 +3441,7 @@ async fn lease_job_inner(
                 crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::worker_id.eq(Some(worker_id)),
+                crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
                 crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
@@ -3235,6 +3458,7 @@ async fn lease_job_inner(
                 crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::worker_id.eq(Some(worker_id)),
+                crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
                 crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
@@ -3253,7 +3477,7 @@ async fn lease_job_inner(
     assert_eq!(job.required_arch, worker.arch);
     assert!(worker.labels.contains_all(&job.required_labels));
     assert_eq!(worker.labels.reserve_for_deploys(), job.is_deploy());
-    record_lease_promotion(connection, worker_id, &worker, candidate.kind, promoted).await?;
+    record_lease_promotion(connection, worker_id, &worker, assigned_lane, promoted).await?;
     let run_started = run_row.state == crate::types::RunState::Pending;
     let updated_run_row = if run_started {
         start_pending_run(connection, &run_row).await?
@@ -3269,6 +3493,7 @@ async fn lease_job_inner(
         worker_name: worker.name,
         queued_at,
         lease_id: next_lease_id,
+        lease_lane: assigned_lane,
         lease_expires_at,
     })))
 }
@@ -3759,6 +3984,8 @@ async fn try_requeue_job(
         crate::schema::jobs::state.eq(crate::types::JobState::Queued),
         crate::schema::jobs::retry_at.eq(retry_at),
         crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
         crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
         crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
@@ -4100,6 +4327,7 @@ pub async fn report_run_flake_checks(
 pub enum ReleaseLeaseMode {
     ConsumeAttempt,
     RefundAttempt,
+    DemoteToBuildSlot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4156,6 +4384,8 @@ pub async fn release_lease_with_mode(
     let Some(active_row) = active_row else {
         return Ok(ReleaseLeaseOutcome::StaleLease);
     };
+    let active_lease_lane = active_row.lease_lane;
+    let active_require_build_slot = active_row.require_build_slot;
     let active = JobRecord::from_row(active_row)?;
     assert_eq!(
         run_row.state,
@@ -4173,25 +4403,37 @@ pub async fn release_lease_with_mode(
     if mode == ReleaseLeaseMode::RefundAttempt && active.kind != crate::types::JobKind::NixEval {
         return Ok(ReleaseLeaseOutcome::RefundUnsupported);
     }
+    if mode == ReleaseLeaseMode::DemoteToBuildSlot
+        && (active.kind != crate::types::JobKind::NixBuild
+            || active_lease_lane != Some(crate::types::JobLeaseLane::CachedBuild)
+            || active_require_build_slot.is_some())
+    {
+        return Ok(ReleaseLeaseOutcome::RefundUnsupported);
+    }
     let requeue_plan = if active.lifecycle.state() == crate::types::JobState::Stopping {
         None
     } else {
         match mode {
-            ReleaseLeaseMode::RefundAttempt => {
+            ReleaseLeaseMode::RefundAttempt | ReleaseLeaseMode::DemoteToBuildSlot => {
                 let previous_attempt =
                     crate::types::NonNegativeSmallint::try_from(*active.attempt - 1)
                         .unwrap_or_else(|_| unreachable!("active attempt is positive"));
-                Some((previous_attempt, active.max_attempts))
+                let next_require_build_slot = if mode == ReleaseLeaseMode::DemoteToBuildSlot {
+                    Some(crate::types::Tautology)
+                } else {
+                    active_require_build_slot
+                };
+                Some((previous_attempt, active.max_attempts, next_require_build_slot))
             },
             ReleaseLeaseMode::ConsumeAttempt => {
                 let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
-                crate::types::ci::MaxAttempts::try_new(needed)
-                    .ok()
-                    .map(|next_max_attempts| (active.attempt, next_max_attempts))
+                crate::types::ci::MaxAttempts::try_new(needed).ok().map(|next_max_attempts| {
+                    (active.attempt, next_max_attempts, active_require_build_slot)
+                })
             },
         }
     };
-    if let Some((next_attempt, next_max_attempts)) = requeue_plan {
+    if let Some((next_attempt, next_max_attempts, next_require_build_slot)) = requeue_plan {
         let requeue_target = crate::schema::jobs::table
             .filter(crate::schema::jobs::id.eq(job_id))
             .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
@@ -4206,6 +4448,8 @@ pub async fn release_lease_with_mode(
                 crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::max_attempts.eq(next_max_attempts),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+                crate::schema::jobs::require_build_slot.eq(next_require_build_slot),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
@@ -4321,6 +4565,8 @@ pub async fn release_unstarted_lease(
             crate::schema::jobs::state.eq(crate::types::JobState::Queued),
             crate::schema::jobs::max_attempts.eq(next_max_attempts),
             crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+            crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+            crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
             crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
             crate::schema::jobs::updated_at.eq(now),
         ))
@@ -5143,6 +5389,8 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),
                 crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+                crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+                crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),

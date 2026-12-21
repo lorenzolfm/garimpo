@@ -376,12 +376,29 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
+    lease_job_in_lane(
+        pool,
+        cipher,
+        worker_id,
+        lease_ttl,
+        database::queries::ci_runs::LeaseRequestLane::Any,
+    )
+    .await
+}
+
+pub async fn lease_job_in_lane(
+    pool: &database::Pool,
+    cipher: std::sync::Arc<seal::Cipher>,
+    worker_id: database::types::WorkerId,
+    lease_ttl: database::queries::ci_runs::LeaseTtl,
+    lane: database::queries::ci_runs::LeaseRequestLane,
+) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
         .unwrap_or_else(|| unreachable!());
     let assignment = pool
         .write(async move |connection| {
             let (leased, replaced) = database::queries::ci_runs::lease_with_replacements(
-                connection, worker_id, lease_ttl,
+                connection, worker_id, lease_ttl, lane,
             )
             .await?;
             let mut concluded_run_ids = Vec::new();
