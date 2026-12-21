@@ -1042,6 +1042,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         }),
         actor: run.actor.as_str().to_owned(),
         pr_sender_is_bot: run.trigger.pr_sender_is_bot(),
+        pr_prior_human_push: run.pr_prior_human_push.then_some(true),
         priority: match run.priority {
             database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
             database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
@@ -5656,6 +5657,7 @@ mod tests {
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             priority: database::types::ci::RunPriority::Normal,
+            pr_prior_human_push: false,
             lifecycle,
             version: database::types::PositiveBigint::try_from(1).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),

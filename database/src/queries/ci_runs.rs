@@ -201,6 +201,7 @@ pub struct RunRecord {
     pub head_sha: crate::types::Commit,
     pub actor: crate::types::GithubActor,
     pub priority: crate::types::ci::RunPriority,
+    pub pr_prior_human_push: bool,
     pub lifecycle: RunLifecycle,
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
@@ -221,6 +222,7 @@ struct RunRow {
     base_sha: Option<crate::types::Commit>,
     pr_number: Option<crate::types::PositiveInteger>,
     pr_sender_is_bot: Option<bool>,
+    pr_prior_human_push: Option<crate::types::Tautology>,
     actor: crate::types::GithubActor,
     priority: crate::types::ci::RunPriority,
     state: crate::types::RunState,
@@ -248,6 +250,7 @@ impl RunRecord {
             base_sha,
             pr_number,
             pr_sender_is_bot,
+            pr_prior_human_push,
             actor,
             priority,
             state,
@@ -290,6 +293,12 @@ impl RunRecord {
             },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
         };
+        let pr_prior_human_push = pr_prior_human_push.is_some();
+        if pr_prior_human_push
+            && !matches!(trigger, RunTrigger::PullRequest { sender_is_bot: None | Some(true), .. })
+        {
+            return Err(corrupt(format!("run {} has invalid pr_prior_human_push", *id)));
+        }
         let cancellation = match (cancel_reason, superseded_by_run_id) {
             (None, None) => None,
             (Some(crate::types::RunCancelReason::UserRequested), None) => {
@@ -329,6 +338,7 @@ impl RunRecord {
             head_sha,
             actor,
             priority,
+            pr_prior_human_push,
             lifecycle,
             version,
             root_flake_has_x86_64_linux_checks,
@@ -1578,6 +1588,9 @@ async fn insert_run(
     let run = RunRecord::from_row(run_row)?;
     assert_eq!(run.project_id, input.project_id);
     assert_eq!(run.head_sha, input.head_sha);
+    if let RunTrigger::PullRequest { sender_is_bot: Some(false), pr_number, .. } = run.trigger {
+        record_pr_human_push(connection, run.project_id, pr_number).await?;
+    }
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
@@ -2006,6 +2019,39 @@ pub struct WebhookRefUpdate {
     head_sha: crate::types::Commit,
     previous_sha: Option<crate::types::Commit>,
     follows_tip: bool,
+}
+
+pub async fn record_pr_human_push(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<(), crate::Error> {
+    let inserted = diesel::insert_into(crate::schema::github_pr_human_pushes::table)
+        .values((
+            crate::schema::github_pr_human_pushes::project_id.eq(project_id),
+            crate::schema::github_pr_human_pushes::pr_number.eq(pr_number),
+        ))
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, 1)
+        .await?;
+    assert!(inserted <= 1);
+    Ok(())
+}
+
+pub async fn clear_pr_human_push(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<(), crate::Error> {
+    let deleted = diesel::delete(
+        crate::schema::github_pr_human_pushes::table
+            .filter(crate::schema::github_pr_human_pushes::project_id.eq(project_id))
+            .filter(crate::schema::github_pr_human_pushes::pr_number.eq(pr_number)),
+    )
+    .execute_at_most(connection, 1)
+    .await?;
+    assert!(deleted <= 1);
+    Ok(())
 }
 
 pub async fn prepare_webhook_ref(

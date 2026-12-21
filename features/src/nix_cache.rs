@@ -1535,6 +1535,7 @@ mod tests {
             ref_name: database::types::GitRefName::try_from(ref_name).unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             priority: database::types::ci::RunPriority::High,
+            pr_prior_human_push: false,
             actor: database::types::GithubActor::try_from(actor).unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
             version: database::types::PositiveBigint::try_from(1).unwrap(),

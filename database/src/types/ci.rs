@@ -110,6 +110,62 @@ sql_enum! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunPriorityReason {
+    Push,
+    HumanSender,
+    EarlierHumanPush,
+    BotSender,
+    SenderTypeUnavailable,
+    BotActor,
+    Default,
+}
+
+impl RunPriorityReason {
+    #[must_use]
+    pub const fn for_run(
+        trigger_event: crate::types::RunTriggerEvent,
+        priority: RunPriority,
+        pr_sender_is_bot: Option<bool>,
+        pr_prior_human_push: bool,
+    ) -> Self {
+        match trigger_event {
+            crate::types::RunTriggerEvent::Push => match priority {
+                RunPriority::High => Self::Push,
+                RunPriority::Low => Self::BotActor,
+                RunPriority::Normal => Self::Default,
+            },
+            crate::types::RunTriggerEvent::PullRequest => {
+                match (pr_sender_is_bot, pr_prior_human_push) {
+                    (Some(false), _) => Self::HumanSender,
+                    (_, true) => Self::EarlierHumanPush,
+                    (Some(true), false) => Self::BotSender,
+                    (None, false) => Self::SenderTypeUnavailable,
+                }
+            },
+            crate::types::RunTriggerEvent::Manual
+            | crate::types::RunTriggerEvent::Schedule
+            | crate::types::RunTriggerEvent::Idle => match priority {
+                RunPriority::Low => Self::BotActor,
+                RunPriority::Normal | RunPriority::High => Self::Default,
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::HumanSender => "human_sender",
+            Self::EarlierHumanPush => "earlier_human_push",
+            Self::BotSender => "bot_sender",
+            Self::SenderTypeUnavailable => "sender_type_unavailable",
+            Self::BotActor => "bot_actor",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
     X86_64Linux,
     Aarch64Linux,

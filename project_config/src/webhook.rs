@@ -1098,6 +1098,45 @@ fn parse_pull_request_action(action: &str) -> Option<PullRequestAction> {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestPriorityReset {
+    pub repository_id: std::num::NonZeroU64,
+    pub repo_url: String,
+    pub number: std::num::NonZeroU64,
+}
+
+#[must_use]
+pub fn parse_pull_request_priority_reset(
+    event_name: &str,
+    payload: &[u8],
+) -> Option<PullRequestPriorityReset> {
+    if event_name != "pull_request" || payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
+        return None;
+    }
+    let raw: RawPullRequestPayload = serde_json::from_slice(payload).ok()?;
+    let pull_request = raw.pull_request?;
+    let resets = match raw.action.as_str() {
+        "closed" => true,
+        "reopened" => pull_request.draft,
+        _ => false,
+    };
+    if !resets {
+        return None;
+    }
+    let number = match (raw.number, pull_request.number) {
+        (Some(top_level), Some(nested)) if top_level != nested => return None,
+        (Some(value), _) | (_, Some(value)) => std::num::NonZeroU64::new(value)?,
+        (None, None) => return None,
+    };
+    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )
+    .ok()??;
+    Some(PullRequestPriorityReset { repository_id, repo_url, number })
+}
+
 #[must_use]
 pub fn github_event_may_start_ci(event_name: &str, action: Option<&str>) -> bool {
     match event_name {
