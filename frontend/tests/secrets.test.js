@@ -44,6 +44,7 @@ let forceListError = false;
 let listOverride = null;
 let getProjectCalls = 0;
 let getProjectFuzzingCalls = 0;
+let getProjectFuzzSummaryCalls = 0;
 /**
  * @type {{
  *   projectId: bigint;
@@ -195,6 +196,18 @@ before(async () => {
         acknowledgedCrashes: [],
       };
     },
+
+    GetProjectFuzzSummary: ({ request }) => {
+      getProjectFuzzSummaryCalls += 1;
+      if (request.lookup.oneofKind !== "slug" || request.lookup.slug !== slug) {
+        throw Object.assign(new Error("project not found"), { code: status.NOT_FOUND });
+      }
+      return {
+        project: sampleProject(),
+        fuzzTargetCount: 0,
+        unacknowledgedCrashGroupCount: 0,
+      };
+    },
   });
 
   register(ControlService, {
@@ -330,6 +343,7 @@ beforeEach(() => {
   listOverride = null;
   getProjectCalls = 0;
   getProjectFuzzingCalls = 0;
+  getProjectFuzzSummaryCalls = 0;
   saveCalls = [];
   deleteCalls = [];
 });
@@ -567,6 +581,7 @@ describe("/projects/[slug]/secrets route", () => {
     assert.match(redirect.location, /^\/login/);
     assert.equal(getProjectCalls, 0);
     assert.equal(getProjectFuzzingCalls, 0);
+    assert.equal(getProjectFuzzSummaryCalls, 0);
     assert.deepEqual(saveCalls, []);
     assert.deepEqual(deleteCalls, []);
   });
@@ -642,6 +657,7 @@ describe("/projects/[slug]/secrets route", () => {
     assert.equal(storedSecrets.length, 1);
     assert.equal(getProjectCalls, 1);
     assert.equal(getProjectFuzzingCalls, 0);
+    assert.equal(getProjectFuzzSummaryCalls, 0);
 
     const missingRes = await postForm(`/projects/${slug}/secrets?/delete`, {
       secretId: "11",
