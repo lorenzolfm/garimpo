@@ -1197,6 +1197,7 @@ pub async fn claim_workers_for_disk_gate_alert(
                 format!("disk-gated worker {} missing gate_reason or gated_since", *row.id).into(),
             )));
         };
+        assert!(gated_since <= now.get());
         alerts.push(DiskGatedWorkerAlert {
             worker_id: row.id,
             worker_name: row.name,
@@ -1205,5 +1206,6 @@ pub async fn claim_workers_for_disk_gate_alert(
             disk_free_mib: row.disk_free_mib,
         });
     }
+    assert!(alerts.len() <= usize::from(batch.get()));
     Ok(alerts)
 }

@@ -47,7 +47,7 @@ let
             print int(m[1] / 1000000000)
             exit
           }
-        ' <<<"$ioreg_out")"
+        ' <<<"$ioreg_out")" || idle_secs=""
         if [[ ! "$idle_secs" =~ ^[0-9]+$ ]]; then
           veto idle "user idle time unavailable"
         fi

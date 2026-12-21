@@ -6586,7 +6586,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
         )
-        .with_gate_cancel(gate_cancel.clone());
+        .with_gate_cancel(gate_cancel.token());
         let (raw_ending, exec_stats) = execute_in_mode(
             context,
             &assignment,
@@ -6628,7 +6628,7 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         );
         let ending = mask_ending(resolved, &logs.masker());
         let gate_veto = (ending == Ending::Abandon(crate::process::StopCause::GateVetoed))
-            .then(|| context.gate.current_veto())
+            .then(|| gate_cancel.veto().or_else(|| context.gate.current_veto()))
             .flatten();
         let line =
             ending_line_with_gate(&ending, gate_veto.as_ref().map(|veto| veto.reason.as_str()));
@@ -6804,7 +6804,23 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             Ending::Abandon(crate::process::StopCause::GateVetoed) => {
                 remove_scratch(scratch.clone()).await;
                 let gate_release = gate_veto.as_ref().map(crate::gate::GateVeto::to_proto);
-                let disk_free_mib = crate::agent::disk_free_mib(&context.options.state_dir).ok();
+                let disk_free_mib = if gate_veto
+                    .as_ref()
+                    .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
+                {
+                    match crate::agent::disk_free_mib(&context.options.state_dir) {
+                        Ok(free_mib) => Some(free_mib),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "failed to read post-cleanup disk_free_mib for gate release"
+                            );
+                            None
+                        },
+                    }
+                } else {
+                    None
+                };
                 release_lease(
                     &backend,
                     job.id,

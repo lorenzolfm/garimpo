@@ -430,6 +430,7 @@ let
       enable = true;
       package = fakeWorker;
       serverUrl = "https://garimpo.tail174781.ts.net";
+      nixGc.triggerDiskPercent = null;
       availabilityGate = {
         enable = true;
         inhibitFile = null;
@@ -624,6 +625,10 @@ let
       in
       !badPreset.success && !badMode.success
     ) "preset helpers must reject unrecognized preset values";
+    assert lib.assertMsg (
+      darwinCustomOnlyGateEval.config.services.garimpo-worker.nixGc.triggerDiskPercent == null
+      && darwinCustomOnlyGateEval.config.services.garimpo-worker.nixGc.targetDiskPercent == null
+    ) "explicitly null nixGc.triggerDiskPercent must also clear targetDiskPercent";
     assert lib.assertMsg (lib.all lib.id darwinNegativeChecks) "negative Darwin checks must fail";
     true;
 

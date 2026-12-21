@@ -1109,12 +1109,17 @@ pub async fn alert_long_disk_gated_workers_after(
                 WORKER_DISK_GATE_ALERT_BATCH,
             )
             .await?;
+            assert!(claimed.len() <= usize::from(WORKER_DISK_GATE_ALERT_BATCH.get()));
             if claimed.is_empty() {
                 return Ok(Vec::new());
             }
             let channels =
                 database::queries::notifications::list_enabled_fleet_alert_channels(connection)
                     .await?;
+            assert!(
+                channels.len()
+                    <= usize::from(database::queries::notifications::FLEET_ALERT_CHANNELS_MAX)
+            );
             let mut seen_targets = std::collections::BTreeSet::new();
             let distinct_channels: Vec<database::types::NotificationChannelId> = channels
                 .into_iter()

@@ -171,7 +171,7 @@ let
       ''}
     '';
     checksAfterDisk = lib.optionalString (gate.minAvailableMemoryGiB != null) ''
-      mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
+      mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)" || mem_avail_kib=""
       min_kib=$((${toString gate.minAvailableMemoryGiB} * 1024 * 1024))
       if [[ ! "$mem_avail_kib" =~ ^[0-9]+$ ]]; then
         veto memory "available memory unavailable"

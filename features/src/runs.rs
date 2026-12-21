@@ -504,8 +504,13 @@ pub async fn get_run(
                 return Ok((GetRunOutcome::NotFound, None));
             };
             let jobs = database::queries::runs::list_jobs_for_run(connection, run.id).await?;
-            let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> =
-                jobs.iter().filter_map(database::queries::runs::JobRow::to_wait_target).collect();
+            let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> = jobs
+                .iter()
+                .map(database::queries::runs::JobRow::to_wait_target)
+                .collect::<Result<Vec<_>, _>>()?
+                .into_iter()
+                .flatten()
+                .collect();
             let wait_reasons =
                 database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets)
                     .await?;

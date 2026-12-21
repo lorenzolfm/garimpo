@@ -3634,6 +3634,39 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
         .into_inner();
     let bearer = paired.bearer_token;
 
+    let invalid_hb = worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 12,
+                    memory_mib: 32_768,
+                    disk_free_mib: 68_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                    reason: "root disk at 85%, limit 85%".to_owned(),
+                    since: None,
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_hb.code(), tonic::Code::InvalidArgument);
+
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
@@ -4102,6 +4135,62 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         ))
         .await
         .unwrap();
+    let invalid_disk_without_gate = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: resumed.lease_id,
+                refund_attempt: false,
+                require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: Some(60_000),
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_disk_without_gate.code(), tonic::Code::InvalidArgument);
+
+    let invalid_disk_on_power_gate = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: resumed.lease_id,
+                refund_attempt: false,
+                require_build_slot: false,
+                gate_release: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Power),
+                    reason: "on battery power".to_owned(),
+                    since: None,
+                }),
+                disk_free_mib: Some(60_000),
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_disk_on_power_gate.code(), tonic::Code::InvalidArgument);
+
+    let invalid_refund_with_gate = worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: resumed.lease_id,
+                refund_attempt: true,
+                require_build_slot: false,
+                gate_release: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                    reason: "root disk at 85%, limit 85%".to_owned(),
+                    since: None,
+                }),
+                disk_free_mib: Some(60_000),
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(invalid_refund_with_gate.code(), tonic::Code::InvalidArgument);
+
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
@@ -4114,7 +4203,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     reason: "root disk at 85%, limit 85%".to_owned(),
                     since: None,
                 }),
-                disk_free_mib: Some(60_000),
+                disk_free_mib: Some(50_000),
             },
             &macbook_bearer,
         ))
@@ -4154,12 +4243,30 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     reason: "root disk at 85%, limit 85%".to_owned(),
                     since: None,
                 }),
-                disk_free_mib: Some(60_000),
+                disk_free_mib: Some(50_000),
             },
             &macbook_bearer,
         ))
         .await
         .unwrap();
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(pg_conn);
+    let stored_baseline: i64 = pg
+        .query_one(
+            "SELECT baseline_disk_free_mib FROM job_worker_gate_releases \
+             WHERE job_id = $1 AND held_at IS NOT NULL",
+            &[&resumed_job.id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(
+        stored_baseline, 50_000,
+        "post-cleanup disk_free_mib must not be polluted by stale pre-job heartbeat (66_000)"
+    );
+    pg_task.abort();
 
     control
         .update_worker(crate::proto::UpdateWorkerRequest {

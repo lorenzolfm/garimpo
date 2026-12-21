@@ -122,7 +122,8 @@ CREATE TABLE job_worker_gate_releases (
     (gate_kind = 'disk') = (baseline_disk_free_mib IS NOT NULL)
   ),
   CONSTRAINT job_worker_gate_releases_held_at_valid CHECK (
-    held_at IS NULL OR (isfinite(held_at) AND release_count >= 2)
+    (release_count >= 2) = (held_at IS NOT NULL)
+    AND (held_at IS NULL OR (isfinite(held_at) AND held_at <= updated_at))
   ),
   CONSTRAINT job_worker_gate_releases_updated_at_finite CHECK (isfinite(updated_at))
 );

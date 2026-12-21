@@ -1601,6 +1601,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
         let gate = parse_worker_gate_report(request.gate)?;
+        if gate.is_some() && request.accepting_work {
+            return Err(tonic::Status::invalid_argument(
+                "gated worker must not report accepting_work = true",
+            ));
+        }
         if request.rooted_run_ids.len() > usize::from(u16::MAX) {
             return Err(tonic::Status::invalid_argument("too many rooted runs"));
         }
@@ -2007,12 +2012,28 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         })
                 })
                 .transpose()?;
-            let gate_release =
-                gate_report.map(|report| database::queries::ci_runs::GateReleaseInput {
-                    kind: report.kind,
-                    reason: report.reason,
-                    disk_free_mib,
-                });
+            if gate_report.is_none() && disk_free_mib.is_some() {
+                return Err(tonic::Status::invalid_argument(
+                    "disk_free_mib requires a disk gate_release",
+                ));
+            }
+            if gate_report.is_some()
+                && mode != database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt
+            {
+                return Err(tonic::Status::invalid_argument(
+                    "gate_release cannot be combined with refund_attempt or require_build_slot",
+                ));
+            }
+            let gate_release = gate_report
+                .map(|report| {
+                    database::queries::ci_runs::GateReleaseInput::try_new(
+                        report.kind,
+                        report.reason,
+                        disk_free_mib,
+                    )
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+                })
+                .transpose()?;
             match features::ci_runs::release_lease(
                 &self.state.database,
                 worker.id,

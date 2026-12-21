@@ -384,9 +384,7 @@ let
     cfg:
     let
       trigger = defaultNixGcTriggerPercent cfg.availabilityGate;
-      effectiveTrigger =
-        if cfg.nixGc.triggerDiskPercent != null then cfg.nixGc.triggerDiskPercent else trigger;
-      target = defaultNixGcTargetPercent effectiveTrigger;
+      target = defaultNixGcTargetPercent cfg.nixGc.triggerDiskPercent;
     in
     {
       nixGc = {
@@ -766,7 +764,7 @@ let
         ${checksBeforeDisk}
 
         ${lib.optionalString (maxRootDiskPercent != null) ''
-          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')"
+          disk_pct="$(df --output=pcent / | tail -n1 | tr -dc '0-9')" || disk_pct=""
           if [[ ! "$disk_pct" =~ ^[0-9]+$ ]]; then
             veto disk "root disk usage unavailable"
           fi

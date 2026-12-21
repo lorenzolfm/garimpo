@@ -2113,64 +2113,58 @@ pub(crate) async fn execute(
             let page = features::mcp::list_workers(pool, visibility, after_id, limit)
                 .await
                 .map_err(ToolCallError::Database)?;
-            let output = ListWorkersOutput {
-                workers: page
-                    .workers
-                    .into_iter()
-                    .map(|item| {
-                        let gate = match (
-                            item.worker.gate_kind,
-                            item.worker.gate_reason,
-                            item.worker.gated_since,
-                        ) {
-                            (Some(kind), Some(reason), Some(since)) => Some(McpWorkerGateOutput {
-                                kind: kind.as_str().to_owned(),
-                                reason: reason.into_string(),
-                                since: format_timestamp(since),
-                            }),
-                            _ => None,
-                        };
-                        McpWorkerOutput {
-                            id: *item.worker.id,
-                            name: item.worker.name.into_string(),
-                            online: item.worker.status == database::types::WorkerStatus::Online,
-                            status: item.worker.status.as_str().to_owned(),
-                            gate,
-                            os: item.worker.os.as_str().to_owned(),
-                            arch: item.worker.arch.as_str().to_owned(),
-                            cpu_cores: *item.worker.cpu_cores,
-                            memory_mib: *item.worker.memory_mib,
-                            disk_free_mib: *item.worker.disk_free_mib,
-                            capabilities: McpWorkerCapabilitiesOutput {
-                                nix: item.worker.cap_nix,
-                                nix_eval_jobs: item.worker.cap_nix_eval_jobs,
-                                podman: item.worker.cap_podman,
-                                docker: item.worker.cap_docker,
-                            },
-                            labels: item.worker.labels.to_strings(),
-                            max_concurrency: item.worker.max_concurrency.get(),
-                            paused: item.worker.paused,
-                            accepting_work: item.worker.accepting_work,
-                            current_jobs: item
-                                .current_jobs
-                                .into_iter()
-                                .map(|active| McpWorkerJobOutput {
-                                    job_id: *active.job.id,
-                                    job_public_id: active.job.public_id.to_string(),
-                                    run_public_id: active.run_public_id.to_string(),
-                                    name: active.job.name.into_string(),
-                                    kind: active.job.kind.as_str().to_owned(),
-                                    state: active.job.state.as_str().to_owned(),
-                                    started_at: active.job.started_at.map(format_timestamp),
-                                })
-                                .collect(),
-                            created_at: format_timestamp(item.worker.created_at),
-                            last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
+            let workers = page
+                .workers
+                .into_iter()
+                .map(|item| {
+                    let gate = item.worker.gate().map_err(ToolCallError::Database)?.map(|gate| {
+                        McpWorkerGateOutput {
+                            kind: gate.kind.as_str().to_owned(),
+                            reason: gate.reason.into_string(),
+                            since: format_timestamp(gate.since),
                         }
+                    });
+                    Ok(McpWorkerOutput {
+                        id: *item.worker.id,
+                        name: item.worker.name.into_string(),
+                        online: item.worker.status == database::types::WorkerStatus::Online,
+                        status: item.worker.status.as_str().to_owned(),
+                        gate,
+                        os: item.worker.os.as_str().to_owned(),
+                        arch: item.worker.arch.as_str().to_owned(),
+                        cpu_cores: *item.worker.cpu_cores,
+                        memory_mib: *item.worker.memory_mib,
+                        disk_free_mib: *item.worker.disk_free_mib,
+                        capabilities: McpWorkerCapabilitiesOutput {
+                            nix: item.worker.cap_nix,
+                            nix_eval_jobs: item.worker.cap_nix_eval_jobs,
+                            podman: item.worker.cap_podman,
+                            docker: item.worker.cap_docker,
+                        },
+                        labels: item.worker.labels.to_strings(),
+                        max_concurrency: item.worker.max_concurrency.get(),
+                        paused: item.worker.paused,
+                        accepting_work: item.worker.accepting_work,
+                        current_jobs: item
+                            .current_jobs
+                            .into_iter()
+                            .map(|active| McpWorkerJobOutput {
+                                job_id: *active.job.id,
+                                job_public_id: active.job.public_id.to_string(),
+                                run_public_id: active.run_public_id.to_string(),
+                                name: active.job.name.into_string(),
+                                kind: active.job.kind.as_str().to_owned(),
+                                state: active.job.state.as_str().to_owned(),
+                                started_at: active.job.started_at.map(format_timestamp),
+                            })
+                            .collect(),
+                        created_at: format_timestamp(item.worker.created_at),
+                        last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
                     })
-                    .collect(),
-                next_after_id: page.next_after_id.map(|id| *id),
-            };
+                })
+                .collect::<Result<Vec<_>, ToolCallError>>()?;
+            let output =
+                ListWorkersOutput { workers, next_after_id: page.next_after_id.map(|id| *id) };
             Ok(serde_json::to_value(output)
                 .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
         },

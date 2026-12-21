@@ -605,8 +605,13 @@ pub async fn get_run(
             .into_iter()
             .map(|row| (row.id, row.name))
             .collect();
-        let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> =
-            job_rows.iter().filter_map(database::queries::runs::JobRow::to_wait_target).collect();
+        let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> = job_rows
+            .iter()
+            .map(database::queries::runs::JobRow::to_wait_target)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
         let mut wait_reasons =
             database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets).await?;
         let jobs = job_rows

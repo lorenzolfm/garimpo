@@ -1099,6 +1099,17 @@ async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> 
                 .await;
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if context.has_nix && outcome == crate::job::RunOutcome::Finished {
+                    context
+                        .nix_gc
+                        .maybe_collect(
+                            &context.options.state_dir,
+                            &context.runtime_env,
+                            "nix-store",
+                            &context.shutdown,
+                        )
+                        .await;
+                }
                 if outcome == crate::job::RunOutcome::Finished
                     && !context.nix_roots.lock().await.is_empty()
                 {

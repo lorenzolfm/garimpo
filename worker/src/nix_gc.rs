@@ -1,10 +1,14 @@
+use tokio::io::AsyncReadExt as _;
+
 pub const NIX_GC_COOLDOWN: std::time::Duration = std::time::Duration::from_mins(5);
 const NIX_GC_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(10);
 const NIX_GC_MIN_FREED_BYTES: u64 = 1024 * 1024 * 1024;
+const NIX_GC_STDERR_CAPTURE_BYTES_MAX: usize = 4_096;
 
 const _: () = assert!(!NIX_GC_COOLDOWN.is_zero());
 const _: () = assert!(!NIX_GC_TIMEOUT.is_zero());
 const _: () = assert!(NIX_GC_MIN_FREED_BYTES > 0);
+const _: () = assert!(NIX_GC_STDERR_CAPTURE_BYTES_MAX > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NixGcConfig {
@@ -73,6 +77,24 @@ pub fn bytes_to_free(usage: DiskUsage, config: NixGcConfig) -> Option<u64> {
     Some(needed.max(NIX_GC_MIN_FREED_BYTES))
 }
 
+async fn drain_stderr_bounded(mut reader: tokio::process::ChildStderr) -> String {
+    let mut captured = Vec::new();
+    let mut buf = [0_u8; 4_096];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if captured.len() < NIX_GC_STDERR_CAPTURE_BYTES_MAX {
+                    let take = n.min(NIX_GC_STDERR_CAPTURE_BYTES_MAX - captured.len());
+                    captured.extend_from_slice(&buf[..take]);
+                }
+            },
+        }
+    }
+    assert!(captured.len() <= NIX_GC_STDERR_CAPTURE_BYTES_MAX);
+    String::from_utf8_lossy(&captured).trim().to_owned()
+}
+
 pub struct NixGc {
     config: Option<NixGcConfig>,
     cooldown: std::time::Duration,
@@ -113,8 +135,12 @@ impl NixGc {
         }
         let store_path = std::path::Path::new("/nix/store");
         let usage = DiskUsage::for_path(store_path).or_else(|_| DiskUsage::for_path(probe_path));
-        let Ok(before) = usage else {
-            return false;
+        let before = match usage {
+            Ok(before) => before,
+            Err(error) => {
+                tracing::warn!(%error, "failed to read disk usage before Nix store GC");
+                return false;
+            },
         };
         let Some(max_freed) = bytes_to_free(before, config) else {
             return false;
@@ -139,20 +165,34 @@ impl NixGc {
         if let Some(remote) = &runtime_env.nix_remote {
             command.env("NIX_REMOTE", remote);
         }
-        let Ok(mut child) = command.spawn() else {
-            tracing::warn!(binary = nix_store_bin, "failed to spawn nix-store --gc");
-            return false;
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                tracing::warn!(binary = nix_store_bin, %error, "failed to spawn nix-store --gc");
+                return false;
+            },
         };
+        let stderr_reader =
+            child.stderr.take().map(|stderr| tokio::spawn(drain_stderr_bounded(stderr)));
         let status = tokio::select! {
             biased;
             () = shutdown.cancelled() => {
-                drop(child.kill().await);
+                if let Err(error) = child.kill().await {
+                    tracing::debug!(%error, "failed to kill nix-store --gc on shutdown");
+                }
+                if let Some(handle) = stderr_reader {
+                    handle.abort();
+                }
                 return false;
             },
             waited = tokio::time::timeout(NIX_GC_TIMEOUT, child.wait()) => waited,
         };
+        *last_run = Some(tokio::time::Instant::now());
         match status {
             Ok(Ok(exit)) if exit.success() => {
+                if let Some(handle) = stderr_reader {
+                    handle.abort();
+                }
                 let after =
                     DiskUsage::for_path(store_path).or_else(|_| DiskUsage::for_path(probe_path));
                 let after_pct = after.map_or(before.used_percent, |u| u.used_percent);
@@ -164,15 +204,27 @@ impl NixGc {
                 true
             },
             Ok(Ok(exit)) => {
-                tracing::warn!(%exit, "nix-store --gc exited with non-zero status");
+                let stderr = match stderr_reader {
+                    Some(handle) => handle.await.unwrap_or_default(),
+                    None => String::new(),
+                };
+                tracing::warn!(%exit, %stderr, "nix-store --gc exited with non-zero status");
                 false
             },
             Ok(Err(error)) => {
+                if let Some(handle) = stderr_reader {
+                    handle.abort();
+                }
                 tracing::warn!(%error, "failed to wait for nix-store --gc");
                 false
             },
             Err(_) => {
-                drop(child.kill().await);
+                if let Err(error) = child.kill().await {
+                    tracing::debug!(%error, "failed to kill timed-out nix-store --gc");
+                }
+                if let Some(handle) = stderr_reader {
+                    handle.abort();
+                }
                 tracing::warn!("nix-store --gc timed out");
                 false
             },
@@ -215,7 +267,20 @@ mod tests {
         let fake_nix_store = dir.join("nix-store");
         std::fs::write(
             &fake_nix_store,
-            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\nexit 0\n", args_log.display()),
+            format!(
+                concat!(
+                    "#!/bin/sh\n",
+                    "printf '%s\\n' \"$*\" > '{}'\n",
+                    "i=0\n",
+                    "while [ \"$i\" -lt 2500 ]; do\n",
+                    "  printf 'deleting /nix/store/00000000000000000000000000000000-item-%d\\n' ",
+                    "\"$i\" >&2\n",
+                    "  i=$((i + 1))\n",
+                    "done\n",
+                    "exit 0\n",
+                ),
+                args_log.display()
+            ),
         )
         .unwrap();
         std::fs::set_permissions(&fake_nix_store, std::fs::Permissions::from_mode(0o755)).unwrap();

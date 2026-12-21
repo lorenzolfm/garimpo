@@ -395,6 +395,11 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         };
         let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
         else {
+            tracing::warn!(
+                outbox_id = *id,
+                channel_id = message.channel_id,
+                "dropping worker gate alert with invalid channel_id"
+            );
             return Ok(());
         };
         let Ok(run_id) = database::types::RunId::try_from(message.run_id) else {
@@ -504,6 +509,11 @@ impl crate::outbox::Outside for features::notifications::DeliverWorkerGateAlert 
         };
         let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
         else {
+            tracing::warn!(
+                outbox_id = *id,
+                channel_id = message.channel_id,
+                "dropping worker gate alert with invalid channel_id"
+            );
             return Ok(());
         };
         let pool = context.database.pool();
@@ -735,6 +745,7 @@ fn machines_url_for(details_base_url: Option<&str>) -> Option<String> {
 }
 
 fn format_free_disk_mib(mib: i64) -> String {
+    assert!(mib >= 0, "disk_free_mib must be non-negative");
     if mib >= 1024 {
         let whole_gib = mib / 1024;
         let tenths = ((mib % 1024) * 10) / 1024;
