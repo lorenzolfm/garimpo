@@ -1,63 +1,48 @@
 export interface RovingNavKeyOptions {
-  readonly visibleKeys: readonly string[];
+  readonly visibleKeys: ReadonlySet<string>;
   readonly focusedKey: string | null;
   readonly preferredKeys: readonly string[];
 }
 
 export function resolveRovingNavKey(options: RovingNavKeyOptions): string | null {
   const { visibleKeys, focusedKey, preferredKeys } = options;
-  if (visibleKeys.length === 0) {
-    return null;
-  }
-  const visible = new Set(visibleKeys);
-  if (focusedKey !== null && visible.has(focusedKey)) {
+  if (focusedKey !== null && visibleKeys.has(focusedKey)) {
     return focusedKey;
   }
   for (const key of preferredKeys) {
-    if (visible.has(key)) {
+    if (visibleKeys.has(key)) {
       return key;
     }
   }
-  return visibleKeys[0];
+  return visibleKeys.values().next().value ?? null;
 }
 
-export interface HorizontalLogNavContext {
-  readonly key: string;
-  readonly isGroupHeader: boolean;
-  readonly groupId: string | null;
-  readonly expanded: boolean;
-  readonly hasVisibleChild: boolean;
-  readonly parentGroupId: string | null;
-}
+type LogNavRow<T> =
+  | { kind: "line" }
+  | { kind: "collapsed"; groupId: string }
+  | { kind: "expanded"; groupId: string; firstChild: T | null };
 
-export type HorizontalLogNavAction =
-  | { readonly type: "none" }
-  | { readonly type: "expand"; readonly groupId: string }
-  | { readonly type: "collapse"; readonly groupId: string }
-  | { readonly type: "focus-first-child"; readonly groupId: string }
-  | { readonly type: "focus-parent"; readonly groupId: string };
+type HorizontalLogNavAction<T> =
+  | { type: "none" }
+  | { type: "expand" | "collapse"; groupId: string }
+  | { type: "focus"; target: T };
 
-export function resolveHorizontalLogNav(ctx: HorizontalLogNavContext): HorizontalLogNavAction {
-  if (ctx.key === "ArrowRight") {
-    if (!ctx.isGroupHeader || ctx.groupId === null) {
-      return { type: "none" };
+export function resolveHorizontalLogNav<T extends object>(
+  key: "ArrowLeft" | "ArrowRight",
+  row: LogNavRow<T>,
+  parent: T | null,
+): HorizontalLogNavAction<T> {
+  if (key === "ArrowRight") {
+    if (row.kind === "collapsed") {
+      return { type: "expand", groupId: row.groupId };
     }
-    if (!ctx.expanded) {
-      return { type: "expand", groupId: ctx.groupId };
-    }
-    if (ctx.hasVisibleChild) {
-      return { type: "focus-first-child", groupId: ctx.groupId };
+    if (row.kind === "expanded" && row.firstChild !== null) {
+      return { type: "focus", target: row.firstChild };
     }
     return { type: "none" };
   }
-  if (ctx.key === "ArrowLeft") {
-    if (ctx.isGroupHeader && ctx.groupId !== null && ctx.expanded) {
-      return { type: "collapse", groupId: ctx.groupId };
-    }
-    if (ctx.parentGroupId !== null) {
-      return { type: "focus-parent", groupId: ctx.parentGroupId };
-    }
-    return { type: "none" };
+  if (row.kind === "expanded") {
+    return { type: "collapse", groupId: row.groupId };
   }
-  return { type: "none" };
+  return parent === null ? { type: "none" } : { type: "focus", target: parent };
 }

@@ -92,8 +92,7 @@
   let revealNonce = $state(0);
   let overrideJobId = $state<string | null>(null);
   let groupOverrides = $state<Partial<Record<string, boolean>>>({});
-  let focusedNavJobId = $state<string | null>(null);
-  let focusedNavKey = $state<string | null>(null);
+  let focusedNav = $state<{ jobId: string; key: string } | null>(null);
 
   let showTimes = $state(false);
   const pages = $derived(new LogPages(log?.segments ?? []));
@@ -175,7 +174,7 @@
     }
     return resolveRovingNavKey({
       visibleKeys: visibleNavKeys,
-      focusedKey: focusedNavJobId === job.id ? focusedNavKey : null,
+      focusedKey: focusedNav?.jobId === job.id ? focusedNav.key : null,
       preferredKeys,
     });
   });
@@ -201,9 +200,8 @@
       overrideJobId = currentJobId;
       groupOverrides = {};
     }
-    if (focusedNavJobId !== currentJobId) {
-      focusedNavJobId = currentJobId;
-      focusedNavKey = null;
+    if (focusedNav?.jobId !== currentJobId) {
+      focusedNav = null;
     }
   });
 
@@ -251,6 +249,7 @@
       return;
     }
     untrack(() => {
+      focusedNav = null;
       expandGroupsForLine(target);
       onPinnedPageChange(pageForLine(target));
       void tick().then(() => {
@@ -277,22 +276,25 @@
   }
 
   function setFocusedNavKey(key: string) {
-    focusedNavJobId = job.id;
-    focusedNavKey = key;
+    focusedNav = { jobId: job.id, key };
   }
 
-  function collectVisibleNavKeys(nodes: readonly PageNode[], out: string[] = []): string[] {
-    for (const node of nodes) {
-      if (node.kind === "line") {
-        out.push(nodeKey(node));
-      } else if (node.kind === "group") {
-        out.push(nodeKey(node));
-        if (isGroupExpanded(node.group)) {
-          collectVisibleNavKeys(node.children, out);
+  function collectVisibleNavKeys(nodes: readonly PageNode[]): ReadonlySet<string> {
+    const keys = new Set<string>();
+    const pending = [...nodes].reverse();
+    while (pending.length > 0) {
+      const node = pending.pop();
+      if (node === undefined || node.kind === "end") {
+        continue;
+      }
+      keys.add(nodeKey(node));
+      if (node.kind === "group" && isGroupExpanded(node.group)) {
+        for (let index = node.children.length - 1; index >= 0; index -= 1) {
+          pending.push(node.children[index]);
         }
       }
     }
-    return out;
+    return keys;
   }
 
   function setGroupOverride(groupId: string, expanded: boolean) {
@@ -412,6 +414,20 @@
     revealLine(lineNumber, true);
   }
 
+  function horizontalRow(container: HTMLElement, target: HTMLElement) {
+    const groupId = target.dataset.groupId;
+    if (groupId === undefined) {
+      return { kind: "line" } as const;
+    }
+    if (target.getAttribute("aria-expanded") === "false") {
+      return { kind: "collapsed", groupId } as const;
+    }
+    const firstChild = container.querySelector<HTMLElement>(
+      `[data-group-content="${groupId}"] [data-log-nav="true"]`,
+    );
+    return { kind: "expanded", groupId, firstChild } as const;
+  }
+
   function onLineKeydown(event: KeyboardEvent) {
     if (event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) {
       return;
@@ -419,54 +435,51 @@
     if (pane === undefined) {
       return;
     }
-    const isVertical = event.key === "ArrowUp" || event.key === "ArrowDown";
-    const isHorizontal = event.key === "ArrowRight" || event.key === "ArrowLeft";
-    if (!isVertical && !isHorizontal) {
+    const current = event.currentTarget;
+    if (!(current instanceof HTMLElement)) {
       return;
     }
-    const current = event.currentTarget as HTMLElement;
+    const row = current.closest<HTMLElement>("[data-group-row]");
     const navTarget =
       current.dataset.logNav === "true"
         ? current
-        : (current
-            .closest<HTMLElement>("[data-line-number]")
-            ?.querySelector<HTMLElement>('[data-log-nav="true"]') ?? current);
-    if (isHorizontal) {
-      const isGroupHeader = navTarget.dataset.groupHeader === "true";
-      const groupId = navTarget.dataset.groupId ?? null;
-      const expanded = isGroupHeader && navTarget.getAttribute("aria-expanded") === "true";
-      const content =
-        isGroupHeader && expanded && groupId !== null
-          ? pane.querySelector<HTMLElement>(`[data-group-content="${groupId}"]`)
-          : null;
-      const firstChild = content?.querySelector<HTMLElement>('[data-log-nav="true"]') ?? null;
-      const rawParentGroupId =
-        navTarget.closest<HTMLElement>("[data-group-content]")?.dataset.groupContent ?? null;
-      const parentHeader =
-        rawParentGroupId === null
+        : row?.querySelector<HTMLElement>('[data-log-nav="true"]');
+    if (!navTarget) {
+      return;
+    }
+    if (event.key === "F2" && navTarget.dataset.groupHeader === "true") {
+      const target = current === navTarget ? row?.querySelector("a") : navTarget;
+      if (target) {
+        event.preventDefault();
+        target.focus();
+      }
+      return;
+    }
+    if (event.key === "ArrowRight" || event.key === "ArrowLeft") {
+      const parentId = navTarget.closest<HTMLElement>("[data-group-content]")?.dataset.groupContent;
+      const parent =
+        parentId === undefined
           ? null
           : pane.querySelector<HTMLElement>(
-              `[data-group-header="true"][data-group-id="${rawParentGroupId}"]`,
+              `[data-group-header="true"][data-group-id="${parentId}"]`,
             );
-      const action = resolveHorizontalLogNav({
-        key: event.key,
-        isGroupHeader,
-        groupId,
-        expanded,
-        hasVisibleChild: firstChild !== null,
-        parentGroupId: parentHeader === null ? null : rawParentGroupId,
-      });
+      const action = resolveHorizontalLogNav<HTMLElement>(
+        event.key,
+        horizontalRow(pane, navTarget),
+        parent,
+      );
       if (action.type === "none") {
         return;
       }
       event.preventDefault();
-      if (action.type === "expand" || action.type === "collapse") {
-        setGroupOverride(action.groupId, action.type === "expand");
-      } else if (action.type === "focus-first-child") {
-        firstChild?.focus();
+      if (action.type === "focus") {
+        action.target.focus();
       } else {
-        parentHeader?.focus();
+        setGroupOverride(action.groupId, action.type === "expand");
       }
+      return;
+    }
+    if (event.key !== "ArrowUp" && event.key !== "ArrowDown") {
       return;
     }
     const items = Array.from(pane.querySelectorAll<HTMLElement>('[data-log-nav="true"]'));
@@ -865,6 +878,8 @@
           tabindex={rovingKey === key ? 0 : -1}
           data-log-nav="true"
           data-group-header="true"
+          aria-keyshortcuts={node.headerIndex === null ? undefined : "F2"}
+          title={node.headerIndex === null ? undefined : "Press F2 to focus the line link"}
           data-group-id={group.id}
           data-group-continuation={node.headerIndex === null ? "true" : undefined}
           data-group-error={group.hasError ? "true" : undefined}

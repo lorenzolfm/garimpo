@@ -530,6 +530,7 @@ cargo check -p worker -pshared
     assert.match(defaultRender, /tabindex="0"[^>]*data-group-id="group-1"/);
     assert.match(defaultRender, /tabindex="-1"[^>]*data-group-id="group-4"/);
     assert.match(defaultRender, /tabindex="-1"[^>]*data-group-id="group-7"/);
+    assert.equal((defaultRender.match(/aria-keyshortcuts="F2"/g) ?? []).length, 3);
     assert.match(defaultRender, /data-group-content="group-4"/);
     assert.match(defaultRender, /data-group-content="group-7"/);
     assert.doesNotMatch(defaultRender, /data-group-content="group-1"/);
@@ -615,6 +616,7 @@ cargo check -p worker -pshared
       collapsedContinuationBody,
       /tabindex="0"[^>]*data-group-id="group-1"[^>]*data-group-continuation="true"/,
     );
+    assert.doesNotMatch(collapsedContinuationBody, /aria-keyshortcuts="F2"/);
     assert.match(collapsedContinuationBody, /data-group-id="group-1"[^>]*aria-expanded="false"/);
   });
 });
@@ -623,7 +625,7 @@ describe("log keyboard navigation", () => {
   it("resolves roving nav keys and falls back when a focused or selected line collapses", () => {
     assert.equal(
       resolveRovingNavKey({
-        visibleKeys: ["G-group-1-s", "L-2", "L-3"],
+        visibleKeys: new Set(["G-group-1-s", "L-2", "L-3"]),
         focusedKey: "L-3",
         preferredKeys: ["L-2"],
       }),
@@ -631,7 +633,7 @@ describe("log keyboard navigation", () => {
     );
     assert.equal(
       resolveRovingNavKey({
-        visibleKeys: ["G-group-1-s", "G-group-4-s"],
+        visibleKeys: new Set(["G-group-1-s", "G-group-4-s"]),
         focusedKey: "L-3",
         preferredKeys: ["L-3", "G-group-1-s"],
       }),
@@ -639,7 +641,7 @@ describe("log keyboard navigation", () => {
     );
     assert.equal(
       resolveRovingNavKey({
-        visibleKeys: ["G-group-1-s", "G-group-4-s"],
+        visibleKeys: new Set(["G-group-1-s", "G-group-4-s"]),
         focusedKey: "L-99",
         preferredKeys: ["L-50"],
       }),
@@ -647,7 +649,7 @@ describe("log keyboard navigation", () => {
     );
     assert.equal(
       resolveRovingNavKey({
-        visibleKeys: [],
+        visibleKeys: new Set([]),
         focusedKey: "L-1",
         preferredKeys: ["L-1"],
       }),
@@ -655,130 +657,48 @@ describe("log keyboard navigation", () => {
     );
   });
 
-  it("handles ArrowRight transitions for collapsed, expanded, empty, and plain rows", () => {
+  it("expands groups before entering their first visible child", () => {
+    const child = {};
+    const groupId = "group-1";
+    assert.deepEqual(resolveHorizontalLogNav("ArrowRight", { kind: "collapsed", groupId }, null), {
+      type: "expand",
+      groupId,
+    });
     assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowRight",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: null,
-      }),
-      { type: "expand", groupId: "group-1" },
+      resolveHorizontalLogNav("ArrowRight", { kind: "expanded", groupId, firstChild: child }, null),
+      { type: "focus", target: child },
     );
     assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowRight",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: true,
-        hasVisibleChild: true,
-        parentGroupId: null,
-      }),
-      { type: "focus-first-child", groupId: "group-1" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowRight",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: true,
-        hasVisibleChild: false,
-        parentGroupId: null,
-      }),
+      resolveHorizontalLogNav("ArrowRight", { kind: "expanded", groupId, firstChild: null }, null),
       { type: "none" },
     );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowRight",
-        isGroupHeader: false,
-        groupId: null,
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: "group-1",
-      }),
-      { type: "none" },
-    );
+    assert.deepEqual(resolveHorizontalLogNav("ArrowRight", { kind: "line" }, {}), { type: "none" });
   });
 
-  it("handles ArrowLeft transitions for expanded, child, nested, and top-level rows", () => {
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: true,
-        hasVisibleChild: true,
-        parentGroupId: null,
-      }),
-      { type: "collapse", groupId: "group-1" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: true,
-        groupId: "group-2",
-        expanded: true,
-        hasVisibleChild: true,
-        parentGroupId: "group-1",
-      }),
-      { type: "collapse", groupId: "group-2" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: true,
-        groupId: "group-2",
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: "group-1",
-      }),
-      { type: "focus-parent", groupId: "group-1" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: false,
-        groupId: null,
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: "group-2",
-      }),
-      { type: "focus-parent", groupId: "group-2" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: null,
-      }),
-      { type: "none" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowLeft",
-        isGroupHeader: false,
-        groupId: null,
-        expanded: false,
-        hasVisibleChild: false,
-        parentGroupId: null,
-      }),
-      { type: "none" },
-    );
-    assert.deepEqual(
-      resolveHorizontalLogNav({
-        key: "ArrowDown",
-        isGroupHeader: true,
-        groupId: "group-1",
-        expanded: true,
-        hasVisibleChild: true,
-        parentGroupId: null,
-      }),
-      { type: "none" },
-    );
+  it("collapses expanded groups before moving to a parent", () => {
+    const parent = { id: "group-1" };
+    const groupId = "group-2";
+    const expanded = /** @type {const} */ ({ kind: "expanded", groupId, firstChild: {} });
+    const collapsed = /** @type {const} */ ({ kind: "collapsed", groupId });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", expanded, null), {
+      type: "collapse",
+      groupId,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", expanded, parent), {
+      type: "collapse",
+      groupId,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", collapsed, parent), {
+      type: "focus",
+      target: parent,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", { kind: "line" }, parent), {
+      type: "focus",
+      target: parent,
+    });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", collapsed, null), { type: "none" });
+    assert.deepEqual(resolveHorizontalLogNav("ArrowLeft", { kind: "line" }, null), {
+      type: "none",
+    });
   });
 });
