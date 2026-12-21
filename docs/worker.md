@@ -300,6 +300,24 @@ before the lease expires. A job that ends meanwhile keeps reporting its outcome 
 120 seconds. If a worker dies without releasing its leases, garimpo needs up to the whole
 lease to notice, and only then requeues the jobs or ends them as `worker_lost`.
 
+For CI jobs (`nix_eval`, `nix_build`, and `step`), lost leases are counted apart from
+failed attempts. Garimpo requeues a CI job up to two times after a lost lease even when
+`max_attempts` is `1`, without retrying if the job's own command later fails. On a third
+lost lease, the job ends as `worker_lost` and its summary names the workers it was lost
+on. Jobs belonging to a cancelled run are never requeued. Batch jobs (`fuzz` and
+`mutation`) keep their previous behaviour and requeue only while `attempt < max_attempts`.
+
+To send lost-lease retries to a reliable machine, mark that worker as a fallback:
+
+```sh
+garimpo admin worker update --machine homelab-2 --fallback
+```
+
+Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
+fallback worker that matches its architecture, labels, and capabilities while such a
+worker is online, not paused, and accepting work. If no matching fallback worker is
+online and accepting work, any matching worker can lease it so the job never gets stuck.
+
 [Log uploads](#log-uploads) are retried for a shorter time than outcomes, so a long
 restart can leave a gap in a job's log.
 

@@ -534,7 +534,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
             ref_name: "refs/heads/main".to_owned(),
             head_sha: head_sha.clone(),
             actor: "lorenzolfm".to_owned(),
-            jobs: vec![make_job("lost-requeue", 2), make_job("lost-terminal", 1)],
+            jobs: vec![make_job("lost-requeue", 2), make_job("lost-default", 1)],
         })
         .await
         .unwrap();
@@ -558,7 +558,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
 
     until_job_states(&look, "both commands started after checkout on worker 1", |states| {
         states.get("lost-requeue").is_some_and(|(state, _)| state == "running")
-            && states.get("lost-terminal").is_some_and(|(state, _)| state == "running")
+            && states.get("lost-default").is_some_and(|(state, _)| state == "running")
             && std::fs::read_dir(&started).unwrap().count() == 2
     })
     .await;
@@ -583,7 +583,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
 
     let after_crash = job_states(&look).await;
     assert_eq!(after_crash.get("lost-requeue"), Some(&("running".to_owned(), 1)));
-    assert_eq!(after_crash.get("lost-terminal"), Some(&("running".to_owned(), 1)));
+    assert_eq!(after_crash.get("lost-default"), Some(&("running".to_owned(), 1)));
     assert_eq!(after_crash.get("after-restart"), Some(&("queued".to_owned(), 0)));
 
     let (worker2_shutdown, mut worker2_handle) = crate::worker::spawn_worker(
@@ -595,7 +595,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
     );
 
     let recovery = until_job_states(&look, "reaper frees slots and worker 2 finishes", |states| {
-        states.get("lost-terminal").is_some_and(|(state, _)| state == "worker_lost")
+        states.get("lost-default").is_some_and(|(state, _)| state == "succeeded")
             && states.get("lost-requeue").is_some_and(|(state, _)| state == "succeeded")
             && states.get("after-restart").is_some_and(|(state, _)| state == "succeeded")
     });
@@ -603,7 +603,7 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
         states = recovery => states,
         result = &mut worker2_handle => panic!("worker 2 exited before recovery: {result:?}"),
     };
-    assert_eq!(recovered.get("lost-terminal"), Some(&("worker_lost".to_owned(), 1)));
+    assert_eq!(recovered.get("lost-default"), Some(&("succeeded".to_owned(), 2)));
     assert_eq!(recovered.get("lost-requeue"), Some(&("succeeded".to_owned(), 2)));
     assert_eq!(recovered.get("after-restart"), Some(&("succeeded".to_owned(), 1)));
 

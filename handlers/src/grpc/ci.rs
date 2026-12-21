@@ -1092,7 +1092,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 lease_id,
                 started_at,
                 finished_at,
-                summary_markdown,
+                reason,
             } => (
                 crate::proto::JobState::WorkerLost,
                 Some(**worker_id),
@@ -1100,7 +1100,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
                 None,
                 started_at.map(crate::grpc::timestamp),
                 Some(crate::grpc::timestamp(*finished_at)),
-                summary_markdown.as_ref().map(|text| text.as_str().to_owned()),
+                reason.summary_markdown().map(|text| text.as_str().to_owned()),
                 None,
             ),
             database::queries::ci_runs::JobLifecycle::Crashed {
@@ -2915,6 +2915,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             max_concurrency,
             labels,
             drain: request.drain,
+            fallback: None,
         };
         match features::ci_workers::update_worker(&self.state.database, worker_id, &patch)
             .await
@@ -5495,6 +5496,7 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            lost_on_workers: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: finished_at,

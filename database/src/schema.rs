@@ -1255,6 +1255,8 @@ diesel::table! {
         aged_lease_priority -> Nullable<RunPriority>,
         replaced_by_run_id -> Nullable<Int8>,
         retry_at -> Nullable<Timestamptz>,
+        lost_on_workers -> Nullable<Array<Nullable<Text>>>,
+        lost_lease_terminal -> Nullable<Tautology>,
     }
 }
 
@@ -1998,6 +2000,7 @@ diesel::table! {
         blocked_ci_slots_by -> Nullable<JobName>,
         last_ci_lease_promoted -> Nullable<Tautology>,
         last_batch_lease_promoted -> Nullable<Tautology>,
+        fallback -> Nullable<Tautology>,
     }
 }
 

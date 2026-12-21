@@ -6,6 +6,12 @@ pub const TRUSTED_AUTHORS_COUNT_MAX: usize = 64;
 pub const JOB_DEPENDENCIES_COUNT_MAX: usize = 64;
 pub const WORKER_MAX_CONCURRENCY_MAX: i16 = 256;
 pub const JOB_MAX_ATTEMPTS_MAX: i16 = 100;
+pub const LOST_LEASE_REQUEUES_MAX: usize = 2;
+pub const LOST_WORKERS_MAX: usize = LOST_LEASE_REQUEUES_MAX + 1;
+
+const _: () = assert!(LOST_LEASE_REQUEUES_MAX > 0);
+const _: () = assert!(LOST_WORKERS_MAX == LOST_LEASE_REQUEUES_MAX + 1);
+const _: () = assert!(JOB_MAX_ATTEMPTS_MAX == 100 && LOST_WORKERS_MAX <= 100);
 pub const JOB_LOG_CHUNK_BYTES_MAX: usize = 65_536;
 pub const JOB_LOG_TOTAL_BYTES_MAX: i32 = 16_777_216;
 pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
@@ -926,6 +932,59 @@ impl JobDependencies {
 }
 
 text_array_sql!(JobDependencies, "depends_on", JobDependencies::parse_stored);
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+pub struct LostWorkers(Vec<crate::types::WorkerName>);
+
+impl LostWorkers {
+    pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
+        if items.is_empty() || items.len() > LOST_WORKERS_MAX {
+            return Err(InvalidValue("lost_on_workers must contain 1..=3 worker names"));
+        }
+        let mut parsed = Vec::with_capacity(items.len());
+        for item in items {
+            let name = crate::types::WorkerName::try_from(item)
+                .map_err(|_| InvalidValue("lost_on_workers contains an invalid worker name"))?;
+            parsed.push(name);
+        }
+        assert_ne!(parsed.len(), 0);
+        assert!(parsed.len() <= LOST_WORKERS_MAX);
+        Ok(Self(parsed))
+    }
+
+    #[must_use]
+    pub fn with_lost(existing: Option<Self>, worker: crate::types::WorkerName) -> Self {
+        let mut workers = existing.map_or_else(|| Vec::with_capacity(1), |lost| lost.0);
+        assert!(
+            workers.len() < LOST_WORKERS_MAX,
+            "lost_on_workers already has {} entries",
+            workers.len(),
+        );
+        workers.push(worker);
+        assert_ne!(workers.len(), 0);
+        assert!(workers.len() <= LOST_WORKERS_MAX);
+        Self(workers)
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[crate::types::WorkerName] {
+        &self.0
+    }
+
+    #[expect(
+        clippy::len_without_is_empty,
+        reason = "LostWorkers always contains at least one worker name"
+    )]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+text_array_sql!(LostWorkers, "lost_on_workers", LostWorkers::parse);
 
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::expression::AsExpression, diesel::deserialize::FromSqlRow,
