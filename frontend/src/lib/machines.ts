@@ -8,11 +8,22 @@ export type WorkerGateView = {
   since: string | null;
 };
 
+export type WorkerHeadroomView = {
+  coresFreeMillicores: number | null;
+  memoryAvailableMib: number | null;
+  rootDiskFreeMib: string | null;
+  nixStoreDiskFreeMib: string | null;
+  ownerActive: boolean | null;
+  reportedAt: string | null;
+  stale: boolean;
+};
+
 export type WorkerView = {
   id: string;
   name: string;
   status: WorkerStatusName;
   gate?: WorkerGateView | null;
+  headroom?: WorkerHeadroomView | null;
   os: string;
   arch: string;
   cpuCores: number;
@@ -213,6 +224,70 @@ export function formatMib(mib: number | string): string {
     return `${(value / 1024).toFixed(1)} GiB`;
   }
   return `${value} MiB`;
+}
+
+export function formatMillicores(millicores: number | null | undefined): string {
+  if (
+    millicores === null ||
+    millicores === undefined ||
+    !Number.isFinite(millicores) ||
+    millicores < 0
+  ) {
+    return "unknown";
+  }
+  return `${(millicores / 1000).toFixed(1)}c`;
+}
+
+export type WorkerHeadroomSummary = {
+  primary: string;
+  secondary: string | null;
+  stale: boolean;
+  known: boolean;
+};
+
+export function formatWorkerHeadroom(
+  headroom: WorkerHeadroomView | null | undefined,
+  now: Date = new Date(),
+): WorkerHeadroomSummary {
+  if (headroom === null || headroom === undefined) {
+    return { primary: "unknown", secondary: null, stale: false, known: false };
+  }
+  const age = formatRelativeTime(headroom.reportedAt, now);
+  if (headroom.stale) {
+    return {
+      primary: "unknown (stale)",
+      secondary: headroom.reportedAt !== null ? `last reported ${age}` : null,
+      stale: true,
+      known: false,
+    };
+  }
+  const cores =
+    headroom.coresFreeMillicores === null
+      ? "cores unknown"
+      : `${formatMillicores(headroom.coresFreeMillicores)} free`;
+  const mem =
+    headroom.memoryAvailableMib === null
+      ? "mem unknown"
+      : `${formatMib(headroom.memoryAvailableMib)} avail`;
+  const details: string[] = [];
+  if (headroom.rootDiskFreeMib !== null) {
+    details.push(`root ${formatMib(headroom.rootDiskFreeMib)}`);
+  }
+  if (headroom.nixStoreDiskFreeMib !== null) {
+    details.push(`store ${formatMib(headroom.nixStoreDiskFreeMib)}`);
+  }
+  if (headroom.ownerActive !== null) {
+    details.push(headroom.ownerActive ? "owner active" : "owner away");
+  }
+  if (headroom.reportedAt !== null) {
+    details.push(age);
+  }
+  return {
+    primary: `${cores} · ${mem}`,
+    secondary: details.length > 0 ? details.join(" · ") : null,
+    stale: false,
+    known: true,
+  };
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

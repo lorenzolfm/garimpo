@@ -57,6 +57,12 @@ pub struct WorkerBlockedCiSlots {
     pub blocked_ci_slots: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHeadroomMetric {
+    pub worker_name: crate::types::WorkerName,
+    pub live: crate::queries::ci_workers::LiveWorkerHeadroom,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OverdueAfter(std::time::Duration);
 
@@ -155,6 +161,20 @@ struct WorkerBlockedCiSlotsRow {
     status: crate::types::WorkerStatus,
     max_concurrency: crate::types::ci::MaxConcurrency,
     blocked_ci_slots: Option<crate::types::PositiveSmallint>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerHeadroomMetricRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
+    headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_owner_active: Option<bool>,
+    headroom_reported_at: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -264,6 +284,34 @@ pub async fn list_worker_blocked_ci_slots(
             WorkerBlockedCiSlots { worker_name: row.name, blocked_ci_slots }
         })
         .collect())
+}
+
+pub async fn list_worker_headroom(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<WorkerHeadroomMetric>, crate::Error> {
+    let now = connection.now().get();
+    let rows: Vec<WorkerHeadroomMetricRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
+        .select(WorkerHeadroomMetricRow::as_select())
+        .order(crate::schema::workers::id.asc())
+        .load_at_most(connection, COUNTED_WORKERS_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(COUNTED_WORKERS_MAX));
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stored = crate::queries::ci_workers::StoredWorkerHeadroom::from_columns(
+            row.id,
+            row.headroom_cores_free_millicores,
+            row.headroom_memory_available_mib,
+            row.headroom_root_disk_free_mib,
+            row.headroom_nix_store_disk_free_mib,
+            row.headroom_owner_active,
+            row.headroom_reported_at,
+        )?;
+        let live = crate::queries::ci_workers::LiveWorkerHeadroom::resolve(row.status, stored, now);
+        results.push(WorkerHeadroomMetric { worker_name: row.name, live });
+    }
+    Ok(results)
 }
 
 pub async fn count_overdue_job_leases(

@@ -237,6 +237,7 @@ impl PipelineOutcome {
             upload_duration: None,
             log_bytes_lost: Some(log_bytes_lost),
             root_flake_has_x86_64_linux_checks: None,
+            resources: None,
         }
     }
 }

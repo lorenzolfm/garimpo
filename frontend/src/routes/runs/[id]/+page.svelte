@@ -44,6 +44,8 @@
   import {
     buildRunsUrl,
     formatDuration,
+    formatJobExpectedSize,
+    formatJobMeasuredSize,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
@@ -1917,6 +1919,21 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.measuredSize || selectedJob.expectedSize}
+            <div
+              class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle
+                     bg-surface-subtle/60 px-5 py-2 font-mono text-[11px] text-fg-secondary"
+            >
+              <span>
+                <span class="text-fg-muted">measured:</span>
+                {formatJobMeasuredSize(selectedJob.measuredSize)}
+              </span>
+              <span>
+                <span class="text-fg-muted">expected:</span>
+                {formatJobExpectedSize(selectedJob.expectedSize)}
+              </span>
+            </div>
+          {/if}
           {#if selectedJob.state === "queued" && selectedJob.waitReason}
             <div
               class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5

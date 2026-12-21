@@ -26,6 +26,14 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.worker.eval.cache` | `garimpo_worker_eval_cache` | Counter (`u64`) | `{derivation}` | `worker.name`, `project.slug`, `eval.cache.status` | When a worker completes a job (`CompleteJob`) and includes `stats.eval_cache_status`. |
 | `garimpo.worker.phase.duration` | `garimpo_worker_phase_duration_{bucket,count,sum}` | Histogram (`f64`) | `s` | `worker.name`, `project.slug`, `worker.phase` | When a worker completes a job (`CompleteJob`) and reports phase durations (`checkout`, `eval`, `build`, `upload`). |
 | `garimpo.worker.log.bytes_lost` | `garimpo_worker_log_bytes_lost` | Counter (`u64`) | `By` | `worker.name`, `project.slug` | When a worker completes a job (`CompleteJob`) and reports non-zero `stats.log_bytes_lost`. |
+| `garimpo.worker.headroom.cores_free` | `garimpo_worker_headroom_cores_free` | ObservableGauge (`f64`) | `{core}` | `worker.name` | Leader-only periodic DB query (`10s`); fresh live free CPU cores per worker (omitted when stale `> 30s` or unknown). |
+| `garimpo.worker.headroom.memory_available` | `garimpo_worker_headroom_memory_available` | ObservableGauge (`u64`) | `MiBy` | `worker.name` | Leader-only periodic DB query (`10s`); fresh live available memory in MiB against the tightest host/cgroup/Nix-daemon limit (omitted when stale or unknown). |
+| `garimpo.worker.headroom.disk_free` | `garimpo_worker_headroom_disk_free` | ObservableGauge (`u64`) | `MiBy` | `worker.name`, `disk.mount` | Leader-only periodic DB query (`10s`); fresh free disk on `root` and `nix_store` (omitted when stale or unknown). |
+| `garimpo.worker.headroom.owner_active` | `garimpo_worker_headroom_owner_active` | ObservableGauge (`u64`) | `{state}` | `worker.name` | Leader-only periodic DB query (`10s`); `1` when owner is active, `0` when away, for fresh reports. |
+| `garimpo.worker.headroom.age` | `garimpo_worker_headroom_age` | ObservableGauge (`u64`) | `s` | `worker.name` | Leader-only periodic DB query (`10s`); seconds since last headroom report for non-revoked workers that have reported headroom. |
+| `garimpo.job.peak_memory` | `garimpo_job_peak_memory_{bucket,count,sum}` | Histogram (`f64`) | `MiBy` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.peak_memory_mib` (no PR-controlled `check.name` label). |
+| `garimpo.job.cpu_time` | `garimpo_job_cpu_time_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_time_ms` (no PR-controlled `check.name` label). |
+| `garimpo.job.cpu_cores` | `garimpo_job_cpu_cores_{bucket,count,sum}` | Histogram (`f64`) | `{core}` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_cores_millicores` (no PR-controlled `check.name` label). |
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters and `_seconds` to duration histograms.
 
@@ -45,6 +53,9 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `worker.phase` | `checkout`, `eval`, `build`, `upload` | `garimpo.worker.phase.duration` |
 | `pull_request.author` | GitHub login of the pull request author (or `ghost` for deleted accounts), bounded per project to the 8 authors with the most pull requests across all states (ties broken alphabetically), with all remaining authors summed under `other`. | `garimpo.github.pull_requests` |
 | `pull_request.state` | Pull request state: `open` (open now), `merged` (merged, all time), or `closed` (closed without a merge, all time). | `garimpo.github.pull_requests` |
+| `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
+| `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
+| `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
 
 #### Pull Request Gauge Sync and GitHub API Budget
 
@@ -79,6 +90,9 @@ completion under the active lease. The worker logs `elapsed_ms` after a successf
 - `garimpo.job.queue.wait` (seconds): `[0.1, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0]`
 - `garimpo.job.run.duration` (seconds): `[1.0, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1200.0, 1800.0, 3600.0, 7200.0, 14400.0]`
 - `garimpo.worker.phase.duration` (seconds): `[0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0, 14400.0]`
+- `garimpo.job.peak_memory` (MiB): `[16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0, 65536.0]`
+- `garimpo.job.cpu_time` (seconds): `[0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 180.0, 600.0, 1800.0, 3600.0, 14400.0]`
+- `garimpo.job.cpu_cores` (cores): `[0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0]`
 
 ### Existing Infrastructure Metrics
 

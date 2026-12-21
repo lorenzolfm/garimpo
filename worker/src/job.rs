@@ -1522,6 +1522,7 @@ struct ExecutionStats {
     build_duration: Option<std::time::Duration>,
     nix_builds: Option<crate::proto::NixBuildCounts>,
     eval_cache_status: Option<crate::proto::EvalCacheStatusCounts>,
+    resources: Option<crate::resources::MeasuredResources>,
     flake: FlakeObservation,
     summary_json: Option<String>,
 }
@@ -3745,6 +3746,7 @@ async fn execute_nix_eval(
         };
 
         stats.eval_duration = Some(eval_result.duration);
+        stats.resources = eval_result.resources;
         let mut cache_counts = crate::pipeline::EvalCacheCounts::default();
         for found in &eval_result.discovered {
             cache_counts.record(found.cache_status);
@@ -4398,10 +4400,22 @@ async fn execute_nix_build(
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
-    let end = crate::process::run(&step, logs, stopper).await;
+    let (end, measured) = crate::process::run_measured(
+        &step,
+        logs,
+        stopper,
+        crate::resources::MeasureTarget::NixBuild {
+            nix_daemon_cgroup: context
+                .headroom
+                .nix_daemon_cgroup()
+                .map(std::path::Path::to_path_buf),
+        },
+    )
+    .await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+        stats.resources = measured;
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
@@ -5191,10 +5205,17 @@ async fn execute_step(
         stderr: crate::upload::Stream::Stderr,
         masker,
     };
-    let end = crate::process::run(&step, logs, stopper).await;
+    let (end, measured) = crate::process::run_measured(
+        &step,
+        logs,
+        stopper,
+        crate::resources::MeasureTarget::ProcessTree,
+    )
+    .await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+        stats.resources = measured;
     }
     let collected_summary = if matches!(end, crate::process::StepEnd::Exited { .. }) {
         let workspace = summary_workspace.clone();
@@ -6762,6 +6783,9 @@ async fn run_with_backend_in_mode<B: JobBackend>(
                         FlakeObservation::Known(value) => Some(value),
                         FlakeObservation::Unknown | FlakeObservation::Probe(_) => None,
                     },
+                    resources: exec_stats
+                        .resources
+                        .and_then(crate::resources::MeasuredResources::to_proto),
                 };
                 let has_any_stat = stats.nix_builds.is_some()
                     || stats.eval_cache_status.is_some()
@@ -6770,7 +6794,8 @@ async fn run_with_backend_in_mode<B: JobBackend>(
                     || stats.build_duration.is_some()
                     || stats.upload_duration.is_some()
                     || stats.log_bytes_lost.is_some()
-                    || stats.root_flake_has_x86_64_linux_checks.is_some();
+                    || stats.root_flake_has_x86_64_linux_checks.is_some()
+                    || stats.resources.is_some();
                 let reported = complete(
                     &backend,
                     job.id,
@@ -8048,12 +8073,17 @@ mod tests {
             batch: None,
             gate: None,
             nix_gc: None,
+            nix_daemon_cgroup: None,
+            owner_active_cmd: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
+        let host = crate::HostInfo::detect().unwrap();
+        let headroom =
+            crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
             client,
             options,
-            host: crate::HostInfo::detect().unwrap(),
+            host,
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
             nix_roots: tokio::sync::Mutex::default(),
@@ -8078,6 +8108,7 @@ mod tests {
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots,
             gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            headroom,
             nix_gc: crate::nix_gc::NixGc::new(None),
             has_nix: false,
         })
@@ -8122,6 +8153,8 @@ mod tests {
                 batch: None,
                 gate: None,
                 nix_gc: None,
+                nix_daemon_cgroup: None,
+                owner_active_cmd: None,
             },
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -8148,6 +8181,12 @@ mod tests {
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots: crate::slots::SlotPool::new(std::num::NonZeroU16::MIN, false),
             gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            headroom: crate::headroom::HeadroomSampler::new(
+                crate::HostInfo::detect().unwrap().cpu_cores().get(),
+                false,
+                None,
+                None,
+            ),
             nix_gc: crate::nix_gc::NixGc::new(None),
             has_nix: false,
         }
@@ -8179,6 +8218,8 @@ mod tests {
                 exit_code: None,
                 replaced_by_run_id: None,
                 wait_reason: None,
+                measured_size: None,
+                expected_size: None,
                 summary_markdown: None,
                 created_at: None,
                 started_at: None,
@@ -9142,6 +9183,8 @@ command = "touch {dir}/late-started"
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9262,6 +9305,8 @@ command = "touch {dir}/late-started"
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9591,6 +9636,8 @@ when.paths = ["docs/**"]
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9831,6 +9878,8 @@ command = \"true\"
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10406,6 +10455,8 @@ command = \"true\"
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11713,6 +11764,8 @@ command = \"true\"
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11961,6 +12014,8 @@ max_parallel = 1
             github_check_run_id: None,
             replaced_by_run_id: None,
             wait_reason: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -12152,6 +12207,8 @@ max_parallel = 1
                 github_check_run_id: None,
                 replaced_by_run_id: None,
                 wait_reason: None,
+                measured_size: None,
+                expected_size: None,
                 summary_markdown: None,
                 exit_code: None,
                 created_at: None,

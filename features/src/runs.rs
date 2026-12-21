@@ -89,6 +89,8 @@ pub enum GetRunOutcome {
         run: Box<database::queries::runs::RunRow>,
         jobs: Vec<database::queries::runs::JobRow>,
         wait_reasons: database::queries::ci_runs::JobWaitReasons,
+        measured_sizes: database::queries::job_resources::JobMeasuredSizes,
+        expected_sizes: database::queries::job_resources::JobExpectedSizes,
         artifacts: Vec<database::queries::runs::JobArtifactRow>,
     },
     NotFound,
@@ -514,6 +516,23 @@ pub async fn get_run(
             let wait_reasons =
                 database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets)
                     .await?;
+            let measured_targets: Vec<(
+                database::types::JobId,
+                database::types::NonNegativeSmallint,
+            )> = jobs.iter().map(|job| (job.id, job.attempt)).collect();
+            let expected_keys: Vec<(database::types::JobName, database::types::WorkerArch)> =
+                jobs.iter().map(|job| (job.name.clone(), job.required_arch)).collect();
+            let measured_sizes = database::queries::job_resources::load_measured_sizes_for_jobs(
+                connection,
+                &measured_targets,
+            )
+            .await?;
+            let expected_sizes = database::queries::job_resources::load_expected_sizes(
+                connection,
+                run.project_id,
+                &expected_keys,
+            )
+            .await?;
             let artifacts =
                 database::queries::runs::list_artifacts_for_run(connection, run.id, None, false)
                     .await?;
@@ -528,6 +547,8 @@ pub async fn get_run(
                     run: Box::new(run),
                     jobs,
                     wait_reasons,
+                    measured_sizes,
+                    expected_sizes,
                     artifacts,
                 },
                 Some(project_slug),

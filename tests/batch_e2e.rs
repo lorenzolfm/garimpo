@@ -407,6 +407,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 .unwrap(),
         ),
         log_bytes_lost: Some(features::metrics::LogBytesLost::try_new(1_024).unwrap()),
+        resources: None,
     };
     let completed = features::ci_runs::complete_job(
         &pool,

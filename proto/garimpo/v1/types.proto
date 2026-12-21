@@ -187,6 +187,46 @@ message WorkerHardware {
   uint64 disk_free_mib = 3;
 }
 
+message WorkerHeadroomReport {
+  optional uint32 cores_free_millicores = 1;
+  optional uint32 memory_available_mib = 2;
+  optional uint64 root_disk_free_mib = 3;
+  optional uint64 nix_store_disk_free_mib = 4;
+  optional bool owner_active = 5;
+}
+
+message WorkerHeadroom {
+  optional uint32 cores_free_millicores = 1;
+  optional uint32 memory_available_mib = 2;
+  optional uint64 root_disk_free_mib = 3;
+  optional uint64 nix_store_disk_free_mib = 4;
+  optional bool owner_active = 5;
+  optional google.protobuf.Timestamp reported_at = 6;
+  bool stale = 7;
+}
+
+message JobResourceUsage {
+  optional uint32 peak_memory_mib = 1;
+  optional uint64 cpu_time_ms = 2;
+  optional uint32 cpu_cores_millicores = 3;
+  optional uint64 wall_time_ms = 4;
+}
+
+enum JobExpectedSizeSource {
+  JOB_EXPECTED_SIZE_SOURCE_UNSPECIFIED = 0;
+  JOB_EXPECTED_SIZE_SOURCE_DEFAULT = 1;
+  JOB_EXPECTED_SIZE_SOURCE_MEASURED = 2;
+}
+
+message JobExpectedSize {
+  uint32 memory_mib = 1;
+  uint32 cores_millicores = 2;
+  uint32 memory_sample_count = 3;
+  uint32 cores_sample_count = 4;
+  JobExpectedSizeSource memory_source = 5;
+  JobExpectedSizeSource cores_source = 6;
+}
+
 message WorkerTargetInput {
   oneof target {
     google.protobuf.Empty x86_64_linux = 1;
@@ -253,6 +293,7 @@ message Worker {
   uint32 blocked_ci_slots = 15;
   optional string blocked_ci_slots_by = 16;
   optional WorkerGateState gate = 17;
+  optional WorkerHeadroom headroom = 18;
 }
 
 message TrustPolicy {
@@ -343,6 +384,8 @@ message Job {
   optional string public_id = 22;
   optional int64 replaced_by_run_id = 23;
   optional string wait_reason = 24;
+  optional JobResourceUsage measured_size = 25;
+  optional JobExpectedSize expected_size = 26;
 }
 
 message JobLogChunk {

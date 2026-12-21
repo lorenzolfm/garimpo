@@ -18,6 +18,8 @@ pub async fn gauges(
                     database::queries::metrics::count_workers_by_status(connection).await?;
                 let worker_blocked =
                     database::queries::metrics::list_worker_blocked_ci_slots(connection).await?;
+                let worker_headroom =
+                    database::queries::metrics::list_worker_headroom(connection).await?;
                 let overdue_leases = database::queries::metrics::count_overdue_job_leases(
                     connection,
                     features::metrics::OVERDUE_LEASE_AFTER,
@@ -31,6 +33,7 @@ pub async fn gauges(
                     job_counts,
                     worker_counts,
                     worker_blocked,
+                    worker_headroom,
                     overdue_leases,
                     pull_requests,
                 ))
@@ -46,6 +49,7 @@ pub async fn gauges(
                 job_counts,
                 worker_counts,
                 worker_blocked,
+                worker_headroom,
                 overdue_leases,
                 pull_requests,
             )) => {
@@ -54,6 +58,7 @@ pub async fn gauges(
                     job_counts,
                     &worker_counts,
                     &worker_blocked,
+                    &worker_headroom,
                     overdue_leases,
                     &pull_requests,
                 );

@@ -2277,3 +2277,194 @@ async fn pull_request_merged_state_is_terminal_and_reconcile_page_cap_advances_w
     assert_eq!(steady_summary.pages_fetched, 1);
     assert_eq!(steady_github.requested(), vec![1]);
 }
+
+fn f64_gauge_points(
+    exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
+    name: &str,
+) -> Vec<(std::collections::BTreeMap<String, String>, f64)> {
+    exported
+        .scope_metrics()
+        .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+        .filter(|metric| metric.name() == name)
+        .flat_map(|metric| {
+            let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                opentelemetry_sdk::metrics::data::MetricData::Gauge(gauge),
+            ) = metric.data()
+            else {
+                panic!("{name} must be an f64 gauge");
+            };
+            gauge
+                .data_points()
+                .map(|point| (attrs_map(point.attributes()), point.value()))
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn worker_headroom_and_job_size_metrics_use_bounded_labels_and_omit_stale() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let test_database = database::testing::test_database().await;
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(10)).unwrap();
+    let pool =
+        database::testing::pool(test_database.url(), std::num::NonZeroU16::new(4).unwrap(), wait)
+            .unwrap();
+
+    let pair_and_hb = |name: &'static str, cores_free: u32, mem_avail: u32| {
+        let pool = pool.clone();
+        async move {
+            let token = features::ci_workers::create_pairing_token(
+                &pool,
+                &database::types::ci::Labels::empty(),
+                Some(name.parse().unwrap()),
+                database::queries::ci_workers::PairingTokenTtl::try_new(
+                    std::time::Duration::from_mins(5),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+            let features::ci_workers::PairOutcome::Paired { worker, .. } =
+                features::ci_workers::pair_worker(
+                    &pool,
+                    token.token.as_str(),
+                    name.parse().unwrap(),
+                    database::types::ci::WorkerTarget::X86_64Linux,
+                    database::queries::ci_workers::WorkerHardware {
+                        cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
+                        memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                        disk_free_mib: database::types::NonNegativeBigint::try_from(100_000)
+                            .unwrap(),
+                    },
+                    database::types::ci::WorkerCapabilities::new(
+                        database::types::ci::NixCapability::Available { eval_jobs: true },
+                        false,
+                        false,
+                    ),
+                    database::types::ci::Labels::empty(),
+                    database::types::ci::MaxConcurrency::try_new(2).unwrap(),
+                    true,
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("expected paired worker");
+            };
+            let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+                Some(cores_free),
+                Some(mem_avail),
+                Some(120_000),
+                Some(90_000),
+                Some(false),
+            )
+            .unwrap();
+            let (hb, _) = features::ci_workers::heartbeat(
+                &pool,
+                worker.id,
+                database::queries::ci_workers::WorkerHardware {
+                    cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
+                    memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                    disk_free_mib: database::types::NonNegativeBigint::try_from(100_000).unwrap(),
+                },
+                database::types::ci::WorkerCapabilities::new(
+                    database::types::ci::NixCapability::Available { eval_jobs: true },
+                    false,
+                    false,
+                ),
+                true,
+                None,
+                Vec::new(),
+                None,
+                headroom,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+            worker.id
+        }
+    };
+
+    let fresh_id = pair_and_hb("fresh-box", 6_000, 16_384).await;
+    let stale_id = pair_and_hb("stale-box", 8_000, 24_576).await;
+    assert_ne!(fresh_id, stale_id);
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(async move {
+        drop(pg_conn.await);
+    });
+    pg.execute("ALTER TABLE workers DISABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+    pg.execute(
+        "UPDATE workers \
+         SET created_at = created_at - INTERVAL '2 minutes', \
+             headroom_reported_at = headroom_reported_at - INTERVAL '45 seconds' \
+         WHERE id = $1",
+        &[&*stale_id],
+    )
+    .await
+    .unwrap();
+    pg.execute("ALTER TABLE workers ENABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+
+    let mut gauges = features::metrics::DomainGauges::new();
+    features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
+
+    let project_slug: database::types::ProjectSlug = "garimpo".parse().unwrap();
+    let worker_name: database::types::WorkerName = "fresh-box".parse().unwrap();
+    let usage = database::queries::job_resources::JobResourceUsage::try_from_raw(
+        Some(2_048),
+        Some(10_000),
+        Some(2_500),
+        Some(4_000),
+    )
+    .unwrap();
+    features::metrics::record_job_resource_usage(
+        features::metrics::JobResourceMetricTarget {
+            project_slug: &project_slug,
+            job_kind: database::types::JobKind::NixBuild,
+            required_arch: database::types::WorkerArch::X86_64,
+            worker_name: &worker_name,
+        },
+        &usage,
+    );
+
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+
+    let cores_pts = f64_gauge_points(&snapshot, features::metrics::WORKER_HEADROOM_CORES_FREE);
+    assert_eq!(cores_pts.len(), 1, "stale worker must not emit free cores");
+    assert_eq!(cores_pts[0].0, bt(&[(features::metrics::ATTR_WORKER_NAME, "fresh-box")]));
+    assert!((cores_pts[0].1 - 6.0).abs() < 1e-6);
+
+    let mem_pts = u64_gauge_points(&snapshot, features::metrics::WORKER_HEADROOM_MEMORY_AVAILABLE);
+    assert_eq!(mem_pts, vec![(bt(&[(features::metrics::ATTR_WORKER_NAME, "fresh-box")]), 16_384)]);
+
+    let age_pts = u64_gauge_points(&snapshot, features::metrics::WORKER_HEADROOM_AGE);
+    assert_eq!(age_pts.len(), 2, "both fresh and stale workers emit headroom age");
+
+    let peak_pts = f64_histogram_points(&snapshot, features::metrics::JOB_PEAK_MEMORY);
+    assert_eq!(peak_pts.len(), 1);
+    assert_eq!(
+        peak_pts[0].attrs,
+        bt(&[
+            (features::metrics::ATTR_PROJECT_SLUG, "garimpo"),
+            (features::metrics::ATTR_JOB_KIND, "nix_build"),
+            (features::metrics::ATTR_WORKER_ARCH, "x86_64"),
+            (features::metrics::ATTR_WORKER_NAME, "fresh-box"),
+        ])
+    );
+    assert!(
+        !peak_pts[0].attrs.contains_key(features::metrics::ATTR_CHECK_NAME),
+        "job size metrics must never attach PR-controlled check.name label"
+    );
+    assert!((peak_pts[0].sum - 2_048.0).abs() < 1e-6);
+
+    pg_task.abort();
+}

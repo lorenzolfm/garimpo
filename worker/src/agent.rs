@@ -335,6 +335,7 @@ pub struct Context {
     pub slots: std::sync::Arc<crate::slots::SlotPool>,
     pub local_work: crate::local_work::LocalWork,
     pub gate: std::sync::Arc<crate::gate::GateController>,
+    pub headroom: crate::headroom::HeadroomSampler,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
 }
@@ -714,6 +715,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     };
     let blocked = context.slots.blocked_snapshot();
     let veto = context.gate.current_veto();
+    let headroom = context.headroom.sample(veto.as_ref()).await;
     let accepting_work =
         !context.draining.load(std::sync::atomic::Ordering::Relaxed) && veto.is_none();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
@@ -725,6 +727,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         blocked_ci_slots_by: blocked.held_by,
         rooted_run_ids: rooted.keys().copied().collect(),
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
+        headroom,
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
@@ -1235,6 +1238,12 @@ pub async fn serve_with_runtime(
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
     let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, batch_lane.is_some());
     let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
+    let headroom = crate::headroom::HeadroomSampler::new(
+        host.cpu_cores().get(),
+        probe.nix,
+        options.nix_daemon_cgroup.clone(),
+        options.owner_active_cmd.clone(),
+    );
     let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
     gate.check_initial().await;
     let context = std::sync::Arc::new(Context {
@@ -1264,6 +1273,7 @@ pub async fn serve_with_runtime(
         slots: slots_pool,
         local_work,
         gate,
+        headroom,
         nix_gc,
         has_nix: probe.nix,
         options,
