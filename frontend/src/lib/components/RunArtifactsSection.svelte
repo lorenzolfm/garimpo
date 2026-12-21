@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { onDestroy, tick } from "svelte";
   import { Button, SurfaceCard } from "$lib/components/ui";
   import { formatBytes } from "$lib/fuzz";
   import {
@@ -28,24 +28,32 @@
     onSelectJob?: (job: JobView) => void;
   } = $props();
 
+  type DisclosureOverride = "auto" | "expanded" | "collapsed";
+
   const groups = $derived(groupStepArtifactsByJob(artifacts));
   const jobsById = $derived(new Map(jobs.map((job) => [job.id, job])));
-  let userExpanded = $state<boolean | null>(null);
-  let lastRunId = $state<string | null>(null);
+  let disclosureOverride = $state<DisclosureOverride>("auto");
+  let destroyed = false;
+
+  onDestroy(() => {
+    destroyed = true;
+  });
 
   $effect(() => {
-    if (lastRunId !== null && lastRunId !== runId) {
-      userExpanded = null;
-    }
-    lastRunId = runId;
+    void runId;
+    return () => {
+      disclosureOverride = "auto";
+    };
   });
 
   const isExpanded = $derived(
-    userExpanded ?? !shouldCollapseArtifactsByDefault(hasFailingJobs, groups.length),
+    disclosureOverride === "auto"
+      ? !shouldCollapseArtifactsByDefault(hasFailingJobs, groups.length)
+      : disclosureOverride === "expanded",
   );
 
   function toggleExpanded() {
-    userExpanded = !isExpanded;
+    disclosureOverride = isExpanded ? "collapsed" : "expanded";
   }
 
   export async function revealJobGroup(jobId: string): Promise<boolean> {
@@ -53,23 +61,30 @@
     if (targetGroup === null) {
       return false;
     }
-    userExpanded = true;
+    const startedRunId = runId;
+    disclosureOverride = "expanded";
     await tick();
+    if (destroyed || runId !== startedRunId) {
+      return false;
+    }
     if (typeof document === "undefined") {
       return true;
+    }
+    const groupEl = document.getElementById(stepArtifactGroupId(targetGroup));
+    if (groupEl === null) {
+      return false;
     }
     const prefersReduced =
       typeof window !== "undefined" &&
       typeof window.matchMedia === "function" &&
       window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    const groupEl = document.getElementById(stepArtifactGroupId(targetGroup));
-    groupEl?.scrollIntoView({
+    groupEl.scrollIntoView({
       behavior: prefersReduced ? "auto" : "smooth",
       block: "start",
     });
     const focusTarget =
-      groupEl?.querySelector<HTMLElement>("[data-artifact-job-trigger]") ??
-      groupEl?.querySelector<HTMLElement>("h3");
+      groupEl.querySelector<HTMLElement>("[data-artifact-job-trigger]") ??
+      groupEl.querySelector<HTMLElement>("h3");
     focusTarget?.focus({ preventScroll: true });
     return true;
   }
@@ -152,7 +167,7 @@
                         isSelected ? "text-accent" : "text-fg-secondary",
                       ]}
                     >
-                      View job →
+                      View job <span aria-hidden="true">→</span>
                     </span>
                   </Button>
                 </h3>

@@ -193,7 +193,9 @@
   const stepJobTerminalTracker = createStepJobTerminalTracker();
   const artifactRefreshThrottle = createTrailingThrottle(() => {
     if (!destroyed) {
-      void invalidateAll();
+      void invalidateAll().catch((caught) => {
+        console.error("Refreshing run artifacts failed:", caught);
+      });
     }
   }, ARTIFACT_REFRESH_THROTTLE_MS);
   let pending: LogChunkView[] = [];
@@ -279,7 +281,7 @@
     void runId;
     stepJobTerminalTracker.reset(untrack(() => data.jobs));
     return () => {
-      artifactRefreshThrottle.cancel();
+      artifactRefreshThrottle.reset();
       live = null;
       liveVersion += 1;
       logs = {};
@@ -601,19 +603,30 @@
     }
   }
 
+  function jumpAnnouncement(
+    jobName: string,
+    reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
+  ): string {
+    switch (reason) {
+      case "failure":
+        return `Jumped to first failed job ${jobName}.`;
+      case "cache":
+        return `Jumped to job ${jobName} with Cargo cache rebuilds.`;
+      case "summary":
+        return `Jumped to job ${jobName} from Run Summary.`;
+      case "artifact":
+        return `Jumped to job ${jobName} from Artifacts.`;
+      case "waterfall":
+        return `Jumped to job ${jobName}.`;
+    }
+  }
+
   async function jumpToJob(
     job: JobView,
     reason: "failure" | "waterfall" | "cache" | "summary" | "artifact",
   ) {
     selectJob(job, { syncUrl: true, closeMobile: true, announce: false });
-    statusAnnouncement =
-      reason === "failure"
-        ? `Jumped to first failed job ${job.name}.`
-        : reason === "cache"
-          ? `Jumped to job ${job.name} with Cargo cache rebuilds.`
-          : reason === "summary"
-            ? `Jumped to job ${job.name} from Run Summary.`
-            : `Jumped to job ${job.name}.`;
+    statusAnnouncement = jumpAnnouncement(job.name, reason);
     await tick();
     if (destroyed || typeof document === "undefined") {
       return;
@@ -629,8 +642,9 @@
   }
 
   async function jumpToJobArtifacts(job: JobView) {
+    const startedRunId = runId;
     const revealed = await artifactsSection?.revealJobGroup(job.id);
-    if (revealed) {
+    if (!destroyed && runId === startedRunId && revealed) {
       statusAnnouncement = `Jumped to artifacts for ${job.name}.`;
     }
   }
@@ -1180,7 +1194,7 @@
   {#if (data.stepArtifacts?.length ?? 0) > 0}
     <RunArtifactsSection
       bind:this={artifactsSection}
-      runId={run.id}
+      {runId}
       artifacts={data.stepArtifacts ?? []}
       {jobs}
       selectedJobId={selectedJobEntry?.job.id ?? null}
@@ -1470,7 +1484,7 @@
                   onclick={() => void jumpToJobArtifacts(selectedJob)}
                   class="min-h-9 font-mono"
                 >
-                  {artifactCountLabel} ↑
+                  {artifactCountLabel} <span aria-hidden="true">↑</span>
                 </Button>
               {/if}
               <Button

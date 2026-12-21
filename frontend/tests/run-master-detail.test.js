@@ -473,7 +473,7 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(body, /aria-expanded="false"[^>]*aria-controls="run-artifacts-body"/);
     assert.match(body, /id="run-artifacts-body"[^>]*hidden/);
     assert.match(body, /aria-label="Jump to 2 artifacts for test-unit"/);
-    assert.match(body, /2 artifacts ↑/);
+    assert.match(body, /2 artifacts\s*<span aria-hidden="true">↑<\/span>/);
     assert.match(body, /aria-label="Download target\/coverage\/lcov\.info from test-unit"/);
 
     const noArtifactJobRender = render(runDetailPage, {

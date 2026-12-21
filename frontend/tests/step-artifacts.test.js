@@ -210,7 +210,7 @@ describe("RunArtifactsSection component", () => {
     assert.match(body, /data-selected-group="true"/);
     assert.match(body, /data-artifact-job-trigger/);
     assert.match(body, /aria-current="true"/);
-    assert.match(body, /View job →/);
+    assert.match(body, /View job\s*<span aria-hidden="true">→<\/span>/);
     assert.match(body, /aria-label="Download target\/coverage\.xml from test-unit"/);
   });
 
@@ -295,6 +295,14 @@ describe("run-artifacts interaction and live refresh helpers", () => {
       runArtifactsLib.stepArtifactGroupId(groups[1]),
       "artifact-group-01950000-0000-7000-8000-000000000099",
     );
+    assert.equal(
+      runArtifactsLib.stepArtifactGroupId({
+        jobId: "job 10/a",
+        jobPublicId: "",
+        jobName: "build",
+      }),
+      "artifact-group-job-10-a",
+    );
   });
 
   it("computes default collapse state and formats accessible download labels", () => {
@@ -302,6 +310,14 @@ describe("run-artifacts interaction and live refresh helpers", () => {
     assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(false, 1), false);
     assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(false, 2), true);
     assert.equal(runArtifactsLib.shouldCollapseArtifactsByDefault(true, 1), true);
+    assert.throws(
+      () => runArtifactsLib.shouldCollapseArtifactsByDefault(false, -1),
+      /groupCount must be non-negative/,
+    );
+    assert.throws(
+      () => runArtifactsLib.shouldCollapseArtifactsByDefault(false, 1.5),
+      /groupCount must be an integer/,
+    );
 
     assert.equal(
       runArtifactsLib.formatArtifactDownloadAriaLabel("target/coverage.xml", "test-unit"),
@@ -317,7 +333,7 @@ describe("run-artifacts interaction and live refresh helpers", () => {
     );
   });
 
-  it("detects new terminal transitions for step jobs only and handles reruns and resets", () => {
+  it("detects completed step attempts across terminal, auto-retry, and rerun changes", () => {
     for (const state of [
       "succeeded",
       "failed",
@@ -340,52 +356,62 @@ describe("run-artifacts interaction and live refresh helpers", () => {
     }
 
     const tracker = runArtifactsLib.createStepJobTerminalTracker([
-      { id: "1", kind: "step", state: "succeeded" },
-      { id: "2", kind: "step", state: "running" },
-      { id: "3", kind: "fuzz", state: "running" },
+      { id: "1", kind: "step", state: "succeeded", attempt: 1 },
+      { id: "2", kind: "step", state: "running", attempt: 1 },
+      { id: "3", kind: "fuzz", state: "running", attempt: 1 },
+      { id: "4", kind: "step", state: "queued", attempt: 0 },
     ]);
 
     assert.deepEqual(
       tracker.observe([
-        { id: "1", kind: "step", state: "succeeded" },
-        { id: "2", kind: "step", state: "running" },
-        { id: "3", kind: "fuzz", state: "succeeded" },
+        { id: "1", kind: "step", state: "succeeded", attempt: 1 },
+        { id: "2", kind: "step", state: "running", attempt: 1 },
+        { id: "3", kind: "fuzz", state: "succeeded", attempt: 1 },
+        { id: "4", kind: "step", state: "skipped", attempt: 0 },
       ]),
       [],
     );
 
     assert.deepEqual(
       tracker.observe([
-        { id: "1", kind: "step", state: "succeeded" },
-        { id: "2", kind: "step", state: "failed" },
-        { id: "3", kind: "fuzz", state: "succeeded" },
+        { id: "1", kind: "step", state: "succeeded", attempt: 1 },
+        { id: "2", kind: "step", state: "queued", attempt: 1 },
+        { id: "3", kind: "fuzz", state: "succeeded", attempt: 1 },
       ]),
       ["2"],
     );
 
-    assert.deepEqual(
-      tracker.observe([
-        { id: "1", kind: "step", state: "succeeded" },
-        { id: "2", kind: "step", state: "failed" },
-      ]),
-      [],
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "leased", attempt: 2 }]), []);
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "failed", attempt: 2 }]), [
+      "2",
+    ]);
+
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "failed", attempt: 2 }]), []);
+
+    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "succeeded", attempt: 3 }]), [
+      "2",
+    ]);
+
+    assert.throws(
+      () => tracker.observe([{ id: "2", kind: "step", state: "running", attempt: -1 }]),
+      /attempt must be a non-negative integer/,
     );
 
-    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "running" }]), []);
-    assert.deepEqual(tracker.observe([{ id: "2", kind: "step", state: "succeeded" }]), ["2"]);
-
-    tracker.reset([{ id: "10", kind: "step", state: "failed" }]);
-    assert.deepEqual(tracker.observe([{ id: "10", kind: "step", state: "failed" }]), []);
+    tracker.reset([{ id: "10", kind: "step", state: "failed", attempt: 1 }]);
+    assert.deepEqual(
+      tracker.observe([{ id: "10", kind: "step", state: "failed", attempt: 1 }]),
+      [],
+    );
     assert.deepEqual(
       tracker.observe([
-        { id: "10", kind: "step", state: "failed" },
-        { id: "11", kind: "step", state: "succeeded" },
+        { id: "10", kind: "step", state: "failed", attempt: 1 },
+        { id: "11", kind: "step", state: "succeeded", attempt: 1 },
       ]),
       ["11"],
     );
   });
 
-  it("throttles rapid triggers with a trailing edge and cancels pending refreshes cleanly", () => {
+  it("throttles rapid triggers with trailing edge, clock-skew guard, and reset", () => {
     let clock = 1_000;
     /** @type {Array<{ id: number; at: number; fn: () => void }>} */
     let timers = [];
@@ -438,6 +464,19 @@ describe("run-artifacts interaction and live refresh helpers", () => {
     clock = 6_000;
     throttle.trigger();
     assert.equal(calls, 3);
+
+    clock = 5_000;
+    throttle.trigger();
+    assert.equal(calls, 4);
+    assert.equal(timers.length, 0);
+
+    clock = 5_500;
+    throttle.trigger();
+    assert.equal(timers.length, 1);
+    throttle.reset();
+    assert.equal(timers.length, 0);
+    throttle.trigger();
+    assert.equal(calls, 5);
   });
 });
 
