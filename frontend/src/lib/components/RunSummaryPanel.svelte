@@ -1,6 +1,6 @@
 <script lang="ts">
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
-  import { Button } from "$lib/components/ui";
+  import { Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
   import type { AnnotationStyle, JobView } from "$lib/runs";
 
@@ -72,12 +72,12 @@
   {@const job = item.job}
   {@const isSelected = job !== null && job.id === selectedJobId}
   <article
-    class={`overflow-hidden rounded-md border transition-colors ${styleShellClasses(item.style)}`}
+    class={`overflow-hidden rounded-lg border transition-colors ${styleShellClasses(item.style)}`}
     data-annotation-style={item.style}
     data-annotation-context={item.context}
   >
     <div
-      class={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5
+      class={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3
               ${styleHeaderBorder(item.style)}`}
     >
       <div class="flex min-w-0 flex-wrap items-center gap-2">
@@ -89,76 +89,60 @@
         >
           {styleIconLabel(item.style)}
         </span>
-        <h3 class={`truncate text-xs font-semibold tracking-tight ${styleAccentText(item.style)}`}>
+        <h3 class={`truncate text-sm font-semibold tracking-tight ${styleAccentText(item.style)}`}>
           {item.title}
         </h3>
-        {#if job !== null}
-          <Button
-            type="button"
-            variant="plain"
-            size="sm"
-            onclick={() => onSelectJob(job)}
-            aria-label={`Select job ${item.jobName}`}
-            class={`max-w-44 truncate border px-1.5 py-0.5 font-mono text-[11px]
-                    ${
-                      isSelected
-                        ? "border-accent/60 bg-accent/15 text-fg-primary"
-                        : "border-border-subtle bg-canvas/70 text-fg-secondary " +
-                          "hover:border-accent/50 hover:text-fg-primary"
-                    }`}
-          >
-            {item.jobName}
-          </Button>
-        {:else}
-          <span
-            class="inline-flex max-w-44 items-center truncate rounded border border-border-subtle
-                   bg-canvas/70 px-1.5 py-0.5 font-mono text-[11px] text-fg-muted"
-          >
-            {item.jobName}
-          </span>
-        {/if}
+        <span
+          class={[
+            "inline-flex max-w-44 items-center truncate rounded border border-border-subtle " +
+              "bg-canvas/70 px-2 py-0.5 font-mono text-[11px]",
+            job !== null ? "text-fg-secondary" : "text-fg-muted",
+          ]}
+        >
+          {item.jobName}
+        </span>
       </div>
       {#if job !== null}
         <Button
           type="button"
-          variant="plain"
+          variant="secondary"
           size="sm"
           onclick={() => onSelectJob(job)}
           aria-label={`Jump to job ${item.jobName}`}
-          class="shrink-0 gap-1 px-2 py-1 font-mono text-[11px] font-medium text-fg-secondary
-                 hover:bg-surface-elevated hover:text-fg-primary"
+          aria-current={isSelected ? "true" : undefined}
+          class={[
+            "min-h-9 shrink-0 gap-1.5",
+            isSelected && "border-accent/70! hover:border-accent!",
+          ]}
         >
           <span>Jump to job</span>
           <span aria-hidden="true">→</span>
         </Button>
       {/if}
     </div>
-    <div class="px-3.5 py-3">
+    <div class="px-4 py-3.5">
       <MarkdownSummary content={item.markdown} embedded={true} />
     </div>
   </article>
 {/snippet}
 
 {#if partitioned.total > 0}
-  <section
-    aria-label="Run Summary"
-    class="overflow-hidden rounded-lg border border-border-subtle bg-surface"
+  <SurfaceCard
+    as="section"
+    padding="none"
+    ariaLabelledby="run-summary-heading"
+    class="overflow-hidden"
   >
     <div
-      class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle
-             bg-surface-header px-4 py-3"
+      class={[
+        "flex flex-wrap items-center justify-between gap-2 bg-surface-header/60 px-5 py-3.5",
+        !collapsed && "border-b border-border-subtle",
+      ]}
     >
-      <div class="flex items-center gap-2.5">
+      <div class="flex flex-wrap items-center gap-3">
+        <SectionHeading id="run-summary-heading" title="Run Summary" />
         <span
-          aria-hidden="true"
-          class="inline-flex h-5 w-5 items-center justify-center rounded border border-accent/30
-                 bg-accent/10 font-mono text-[11px] font-semibold text-accent"
-        >
-          ≡
-        </span>
-        <h2 class="text-sm font-semibold tracking-tight text-fg-primary">Run Summary</h2>
-        <span
-          class="rounded-full border border-border-subtle bg-canvas/70 px-2 py-0.5 font-mono
+          class="rounded-full border border-border-subtle bg-canvas/70 px-2.5 py-0.5 font-mono
                  text-[11px] tabular-nums text-fg-secondary"
         >
           {partitioned.total}
@@ -174,7 +158,7 @@
         onclick={() => {
           collapsed = !collapsed;
         }}
-        class="gap-1.5 font-mono text-[11px]"
+        class="min-h-9 gap-1.5 font-mono text-[11px]"
       >
         <span>{collapsed ? "Expand" : "Collapse"}</span>
         <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
@@ -182,7 +166,7 @@
     </div>
 
     {#if !collapsed}
-      <div id="run-summary-body" class="space-y-4 p-4">
+      <div id="run-summary-body" class="space-y-4 p-5">
         {#if partitioned.banners.length > 0}
           <div class="space-y-3">
             {#each partitioned.banners as item (item.id)}
@@ -203,5 +187,5 @@
         {/if}
       </div>
     {/if}
-  </section>
+  </SurfaceCard>
 {/if}
