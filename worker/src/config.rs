@@ -687,6 +687,20 @@ impl RunContext {
         }
         Some(&self.ref_name)
     }
+
+    #[must_use]
+    pub(crate) fn short_ref_name(&self) -> Option<&str> {
+        short_ref_name(&self.ref_name)
+    }
+}
+
+#[must_use]
+pub(crate) fn short_ref_name(ref_name: &str) -> Option<&str> {
+    let stripped = ref_name
+        .strip_prefix("refs/heads/")
+        .or_else(|| ref_name.strip_prefix("refs/tags/"))
+        .unwrap_or(ref_name);
+    if stripped.is_empty() { None } else { Some(stripped) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3916,5 +3930,53 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn rejects_builtin_garimpo_context_env_keys_and_secret_names() {
+        let builtin_keys = [
+            "GARIMPO_SHA",
+            "GARIMPO_REF",
+            "GARIMPO_REF_NAME",
+            "GARIMPO_EVENT",
+            "GARIMPO_PR_NUMBER",
+            "GARIMPO_RUN_ID",
+            "GARIMPO_JOB_ID",
+            "GARIMPO_JOB_NAME",
+            "GARIMPO_JOB_ATTEMPT",
+            "GARIMPO_ACTOR",
+            "GARIMPO_REPOSITORY",
+            "GARIMPO_PROJECT_SLUG",
+            "GARIMPO_DEFAULT_BRANCH",
+        ];
+        for key in builtin_keys {
+            assert!(crate::config::is_reserved_env_key(key), "{key}");
+            assert!(
+                matches!(
+                    crate::config::EnvKey::parse(key),
+                    Err(crate::config::ConfigError::InvalidEnvKey { .. })
+                ),
+                "EnvKey::parse should reject {key}"
+            );
+            assert!(
+                matches!(
+                    crate::config::SecretName::parse(key),
+                    Err(crate::config::ConfigError::InvalidSecretName { .. })
+                ),
+                "SecretName::parse should reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_heads_and_tags_prefixes_for_short_ref_name() {
+        assert_eq!(crate::config::short_ref_name("refs/heads/main"), Some("main"));
+        assert_eq!(crate::config::short_ref_name("refs/heads/feat/ci-vars"), Some("feat/ci-vars"));
+        assert_eq!(crate::config::short_ref_name("refs/tags/v1.2.3"), Some("v1.2.3"));
+        assert_eq!(crate::config::short_ref_name("refs/pull/42/head"), Some("refs/pull/42/head"));
+        assert_eq!(crate::config::short_ref_name("main"), Some("main"));
+        assert_eq!(crate::config::short_ref_name("refs/heads/"), None);
+        assert_eq!(crate::config::short_ref_name("refs/tags/"), None);
+        assert_eq!(crate::config::short_ref_name(""), None);
     }
 }
