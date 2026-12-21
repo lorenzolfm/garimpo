@@ -2,10 +2,10 @@ use base64::Engine as _;
 use ed25519_dalek::Signer as _;
 use std::fmt::Write as _;
 
+pub use nix_cache_core::{CACHE_NAR_BYTES_MAX, CACHE_NAR_UNCOMPRESSED_BYTES_MAX};
+
 pub const CACHE_INFO_BYTES_MAX: usize = 1_024;
 pub const CACHE_NARINFO_BYTES_MAX: usize = 1_048_576;
-pub const CACHE_NAR_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
-pub const CACHE_NAR_UNCOMPRESSED_BYTES_MAX: u64 = 16 * 1024 * 1024 * 1024;
 pub const CACHE_NAR_CHUNK_BYTES: usize = 64 * 1024;
 pub const CACHE_HANDLER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 pub const CACHE_NAR_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -632,30 +632,7 @@ pub fn verify_nix_signature(
 pub fn parse_nix_sha256(
     text: &str,
 ) -> Result<database::types::Sha256Digest, database::types::nix_cache::NixCacheValueError> {
-    if let Some(b64) = text.strip_prefix("sha256-") {
-        let decoded = base64::engine::general_purpose::STANDARD.decode(b64).map_err(|_| {
-            database::types::nix_cache::NixCacheValueError::new("invalid base64 in SRI sha256")
-        })?;
-        return database::types::Sha256Digest::try_from(decoded).map_err(|_| {
-            database::types::nix_cache::NixCacheValueError::new(
-                "SRI sha256 must decode to 32 bytes",
-            )
-        });
-    }
-    if let Some(rest) = text.strip_prefix("sha256:") {
-        if rest.len() == database::types::nix_cache::NIX_BASE32_SHA256_LEN {
-            return database::types::nix_cache::decode_nixbase32_sha256(rest);
-        }
-        if rest.len() == database::types::nix_cache::NIX_HEX_SHA256_LEN {
-            return database::types::nix_cache::decode_hex_sha256(rest);
-        }
-        return Err(database::types::nix_cache::NixCacheValueError::new(
-            "sha256:<hash> must be 52 Nix base32 chars or 64 hex chars",
-        ));
-    }
-    Err(database::types::nix_cache::NixCacheValueError::new(
-        "hash must start with 'sha256-' or 'sha256:'",
-    ))
+    nix_cache_core::parse_nix_sha256(text).map(database::types::Sha256Digest::from)
 }
 
 fn unseal_signing_key(

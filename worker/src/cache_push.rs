@@ -3,12 +3,14 @@ use sha2::Digest as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 
+pub use nix_cache_core::{ParsedPathInfo as LocalPathInfo, parse_path_info_json};
+
 pub const QUERY_MISSING_PATHS_BATCH_MAX: usize = 1_024;
 pub const CACHE_PUSH_ROOT_PATHS_MAX: usize = 4_096;
-pub const CACHE_PUSH_CLOSURE_PATHS_MAX: usize = 65_536;
+pub const CACHE_PUSH_CLOSURE_PATHS_MAX: usize = nix_cache_core::CLOSURE_PATHS_MAX;
 pub const CACHE_PUSH_BYTES_MAX: u64 = 32 * 1024 * 1024 * 1024;
-pub const CACHE_NAR_BYTES_MAX: u64 = 4 * 1024 * 1024 * 1024;
-pub const CACHE_NAR_UNCOMPRESSED_BYTES_MAX: u64 = 16 * 1024 * 1024 * 1024;
+pub const CACHE_NAR_BYTES_MAX: u64 = nix_cache_core::CACHE_NAR_BYTES_MAX;
+pub const CACHE_NAR_UNCOMPRESSED_BYTES_MAX: u64 = nix_cache_core::CACHE_NAR_UNCOMPRESSED_BYTES_MAX;
 pub const UPLOAD_NAR_CHUNK_BYTES: usize = 256 * 1024;
 pub const UPLOAD_NAR_CHUNKS_MAX: u32 = 131_072;
 pub const OUTPUT_DISCOVERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
@@ -19,20 +21,7 @@ pub const CACHE_PUSH_CONCURRENCY_MAX: usize = 4;
 
 const MACHINE_PUSH_CONCURRENCY_MAX: usize = 1;
 
-const NIX_STORE_PREFIX: &str = "/nix/store/";
-const NIX_STORE_HASH_LEN: usize = 32;
-const NIX_STORE_PATH_SIZE_MAX: usize = 512;
-const NIX_BASE32_SHA256_LEN: usize = 52;
-const NIX_HEX_SHA256_LEN: usize = 64;
-const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
-const NIX_SIGNATURES_COUNT_MAX: usize = 64;
-const NIX_SIGNATURE_SIZE_MAX: usize = 512;
-const NIX_CA_SIZE_MAX: usize = 256;
-const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-const UPSTREAM_KEYS_MAX: usize = 8;
-const SHA256_BYTES: usize = 32;
 const PATH_INFO_ROOT_BATCH_MAX: usize = 256;
-const PATH_INFO_JSON_BYTES_MAX: usize = 64 * 1024 * 1024;
 const EVAL_OUTPUT_BYTES_MAX: usize = 16 * 1024 * 1024;
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
@@ -73,22 +62,8 @@ const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES > 0);
 const _: () = assert!(UPLOAD_NAR_CHUNK_BYTES <= 256 * 1024);
 const _: () = assert!(UPLOAD_NAR_CHUNKS_MAX > 0);
 const _: () = assert!(PATH_INFO_ROOT_BATCH_MAX > 0);
-const _: () = assert!(NIX_STORE_PREFIX.len() == 11);
-const _: () = assert!(NIX_STORE_HASH_LEN == 32);
-const _: () = assert!(SHA256_BYTES == 32);
 
 static TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalPathInfo {
-    pub store_path: String,
-    pub nar_sha256: [u8; SHA256_BYTES],
-    pub nar_size: u64,
-    pub references: Vec<String>,
-    pub deriver: Option<String>,
-    pub signatures: Vec<String>,
-    pub ca: Option<String>,
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PushSummary {
@@ -138,86 +113,14 @@ pub struct NixInvocation {
     pub kind: NixCommandKind,
 }
 
-const fn decode_nixbase32_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'd' => Some(byte - b'a' + 10),
-        b'f'..=b'n' => Some(byte - b'f' + 14),
-        b'p'..=b's' => Some(byte - b'p' + 23),
-        b'v'..=b'z' => Some(byte - b'v' + 27),
-        _ => None,
-    }
-}
-
-const fn is_store_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-')
-}
-
-fn is_valid_store_basename(text: &str) -> bool {
-    if text.len() <= NIX_STORE_HASH_LEN + 1
-        || NIX_STORE_PREFIX.len() + text.len() > NIX_STORE_PATH_SIZE_MAX
-    {
-        return false;
-    }
-    let Some((hash, rest)) = text.split_at_checked(NIX_STORE_HASH_LEN) else {
-        return false;
-    };
-    if !hash.bytes().all(|byte| decode_nixbase32_digit(byte).is_some()) {
-        return false;
-    }
-    let Some(name) = rest.strip_prefix('-') else {
-        return false;
-    };
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    name.bytes().all(is_store_name_byte)
+#[must_use]
+pub fn is_valid_store_path(text: &str) -> bool {
+    nix_cache_core::is_store_path(text)
 }
 
 #[must_use]
-pub fn is_valid_store_path(text: &str) -> bool {
-    if text.len() > NIX_STORE_PATH_SIZE_MAX {
-        return false;
-    }
-    text.strip_prefix(NIX_STORE_PREFIX).is_some_and(is_valid_store_basename)
-}
-
-fn decode_nixbase32_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
-    let bytes = text.as_bytes();
-    if bytes.len() != NIX_BASE32_SHA256_LEN {
-        return Err("nix base32 sha256 must be 52 characters".to_owned());
-    }
-    let mut out = [0_u8; SHA256_BYTES];
-    for (position, &byte) in bytes.iter().enumerate() {
-        let digit = decode_nixbase32_digit(byte)
-            .ok_or_else(|| "nix base32 sha256 contains an invalid character".to_owned())?;
-        let n = NIX_BASE32_SHA256_LEN - 1 - position;
-        let bit = n * 5;
-        let i = bit / 8;
-        let j = bit % 8;
-        out[i] |= digit << j;
-        let high = if j > 3 { digit >> (8 - j) } else { 0 };
-        if high != 0 {
-            let Some(next) = out.get_mut(i + 1) else {
-                return Err("nix base32 sha256 has non-zero padding bits".to_owned());
-            };
-            *next |= high;
-        }
-    }
-    Ok(out)
-}
-
 pub(crate) fn encode_nixbase32(bytes: &[u8]) -> String {
-    (0..(bytes.len() * 8).div_ceil(5))
-        .rev()
-        .map(|n| {
-            let bit = n * 5;
-            let (i, j) = (bit / 8, bit % 8);
-            let next = bytes.get(i + 1).copied().unwrap_or(0);
-            let digit = (u16::from_le_bytes([bytes[i], next]) >> j) & 0x1f;
-            char::from(NIX_BASE32_ALPHABET[usize::from(digit)])
-        })
-        .collect()
+    nix_cache_core::encode_nixbase32(bytes)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -276,7 +179,7 @@ impl UpstreamKeys {
     #[must_use]
     pub fn parse(texts: &[String]) -> Self {
         let mut keys = Vec::new();
-        for text in texts.iter().take(UPSTREAM_KEYS_MAX) {
+        for text in texts.iter().take(nix_cache_core::NIX_UPSTREAM_KEYS_COUNT_MAX) {
             if let Some(key) = SigningKey::parse(text) {
                 keys.push(key);
             } else {
@@ -300,229 +203,22 @@ impl UpstreamKeys {
 
 fn fingerprint(info: &LocalPathInfo) -> String {
     assert!(info.references.is_sorted());
-    let references: Vec<String> =
-        info.references.iter().map(|name| format!("{NIX_STORE_PREFIX}{name}")).collect();
+    let references: Vec<String> = info
+        .references
+        .iter()
+        .map(|name| format!("{}{name}", nix_cache_core::NIX_STORE_PREFIX))
+        .collect();
     format!(
         "1;{};sha256:{};{};{}",
         info.store_path,
-        encode_nixbase32(&info.nar_sha256),
+        nix_cache_core::encode_nixbase32_sha256(&info.nar_sha256),
         info.nar_size,
         references.join(",")
     )
 }
 
-fn decode_hex_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
-    let bytes = text.as_bytes();
-    if bytes.len() != NIX_HEX_SHA256_LEN {
-        return Err("hex sha256 must be 64 characters".to_owned());
-    }
-    let nibble = |byte: u8| -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0_u8; SHA256_BYTES];
-    for (index, slot) in out.iter_mut().enumerate() {
-        let hi =
-            nibble(bytes[index * 2]).ok_or_else(|| "hex sha256 contains non-hex".to_owned())?;
-        let lo =
-            nibble(bytes[index * 2 + 1]).ok_or_else(|| "hex sha256 contains non-hex".to_owned())?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-pub fn parse_nix_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
-    if let Some(b64) = text.strip_prefix("sha256-") {
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(b64)
-            .map_err(|_| "invalid base64 in SRI sha256".to_owned())?;
-        return decoded.try_into().map_err(|_| "SRI sha256 must decode to 32 bytes".to_owned());
-    }
-    if let Some(rest) = text.strip_prefix("sha256:") {
-        if rest.len() == NIX_BASE32_SHA256_LEN {
-            return decode_nixbase32_sha256(rest);
-        }
-        if rest.len() == NIX_HEX_SHA256_LEN {
-            return decode_hex_sha256(rest);
-        }
-        return Err("sha256:<hash> must be 52 Nix base32 chars or 64 hex chars".to_owned());
-    }
-    Err("hash must start with 'sha256-' or 'sha256:'".to_owned())
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPathInfo {
-    path: Option<String>,
-    nar_hash: String,
-    nar_size: u64,
-    #[serde(default)]
-    references: Vec<String>,
-    deriver: Option<String>,
-    #[serde(default)]
-    signatures: Vec<String>,
-    ca: Option<String>,
-}
-
-fn is_valid_signature_text(text: &str) -> bool {
-    if text.is_empty() || text.len() > NIX_SIGNATURE_SIZE_MAX {
-        return false;
-    }
-    let Some((name, sig)) = text.split_once(':') else {
-        return false;
-    };
-    if name.is_empty() || sig.is_empty() {
-        return false;
-    }
-    text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
-}
-
-fn is_valid_ca_text(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= NIX_CA_SIZE_MAX
-        && text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
-}
-
-fn convert_raw_path_info(store_path: String, raw: RawPathInfo) -> Result<LocalPathInfo, String> {
-    if !is_valid_store_path(&store_path) {
-        return Err(format!("invalid store path: {store_path:?}"));
-    }
-    let nar_sha256 = parse_nix_sha256(&raw.nar_hash)
-        .map_err(|error| format!("{store_path}: invalid narHash: {error}"))?;
-    if raw.nar_size == 0 || raw.nar_size > CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
-        return Err(format!(
-            "{store_path}: narSize {} out of bounds 1..={CACHE_NAR_UNCOMPRESSED_BYTES_MAX}",
-            raw.nar_size
-        ));
-    }
-    if raw.references.len() > NIX_REFERENCES_COUNT_MAX {
-        return Err(format!(
-            "{store_path}: {} references exceed maximum {NIX_REFERENCES_COUNT_MAX}",
-            raw.references.len()
-        ));
-    }
-    let mut references = Vec::with_capacity(raw.references.len());
-    for raw_ref in raw.references {
-        let basename = raw_ref.strip_prefix(NIX_STORE_PREFIX).unwrap_or(&raw_ref);
-        if !is_valid_store_basename(basename) {
-            return Err(format!("{store_path}: invalid reference {raw_ref:?}"));
-        }
-        references.push(basename.to_owned());
-    }
-    references.sort();
-    references.dedup();
-    assert!(references.len() <= NIX_REFERENCES_COUNT_MAX);
-
-    let deriver = match raw.deriver.as_deref() {
-        None | Some("" | "unknown-deriver") => None,
-        Some(value) => {
-            let basename = value.strip_prefix(NIX_STORE_PREFIX).unwrap_or(value);
-            let Some(stem) = basename.strip_suffix(".drv") else {
-                return Err(format!("{store_path}: invalid deriver {value:?}"));
-            };
-            if stem.len() <= NIX_STORE_HASH_LEN + 1 || !is_valid_store_basename(basename) {
-                return Err(format!("{store_path}: invalid deriver {value:?}"));
-            }
-            Some(basename.to_owned())
-        },
-    };
-
-    if raw.signatures.len() > NIX_SIGNATURES_COUNT_MAX {
-        return Err(format!(
-            "{store_path}: {} signatures exceed maximum {NIX_SIGNATURES_COUNT_MAX}",
-            raw.signatures.len()
-        ));
-    }
-    let mut signatures = Vec::with_capacity(raw.signatures.len());
-    let mut seen_sigs = std::collections::BTreeSet::new();
-    for sig in raw.signatures {
-        if !is_valid_signature_text(&sig) {
-            return Err(format!("{store_path}: invalid signature {sig:?}"));
-        }
-        if seen_sigs.insert(sig.clone()) {
-            signatures.push(sig);
-        }
-    }
-    assert!(signatures.len() <= NIX_SIGNATURES_COUNT_MAX);
-
-    let ca = match raw.ca {
-        None => None,
-        Some(value) if value.is_empty() => None,
-        Some(value) => {
-            if !is_valid_ca_text(&value) {
-                return Err(format!("{store_path}: invalid ca {value:?}"));
-            }
-            Some(value)
-        },
-    };
-
-    Ok(LocalPathInfo {
-        store_path,
-        nar_sha256,
-        nar_size: raw.nar_size,
-        references,
-        deriver,
-        signatures,
-        ca,
-    })
-}
-
-pub fn parse_path_info_json(bytes: &[u8]) -> Result<Vec<LocalPathInfo>, String> {
-    if bytes.len() > PATH_INFO_JSON_BYTES_MAX {
-        return Err(format!("nix path-info output exceeded {PATH_INFO_JSON_BYTES_MAX} bytes"));
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("nix path-info JSON: {error}"))?;
-    let mut entries = Vec::new();
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.len() > CACHE_PUSH_CLOSURE_PATHS_MAX {
-                return Err(format!(
-                    "closure has {} paths, exceeding maximum {CACHE_PUSH_CLOSURE_PATHS_MAX}",
-                    map.len()
-                ));
-            }
-            for (path_key, item) in map {
-                if item.is_null() {
-                    return Err(format!("store path {path_key} is not valid in local Nix store"));
-                }
-                let raw: RawPathInfo = serde_json::from_value(item)
-                    .map_err(|error| format!("nix path-info entry for {path_key}: {error}"))?;
-                if let Some(embedded) = &raw.path
-                    && embedded != &path_key
-                {
-                    return Err(format!(
-                        "nix path-info key {path_key} disagrees with path field {embedded}"
-                    ));
-                }
-                entries.push(convert_raw_path_info(path_key, raw)?);
-            }
-        },
-        serde_json::Value::Array(array) => {
-            if array.len() > CACHE_PUSH_CLOSURE_PATHS_MAX {
-                return Err(format!(
-                    "closure has {} paths, exceeding maximum {CACHE_PUSH_CLOSURE_PATHS_MAX}",
-                    array.len()
-                ));
-            }
-            for item in array {
-                let raw: RawPathInfo = serde_json::from_value(item)
-                    .map_err(|error| format!("nix path-info array entry: {error}"))?;
-                let path = raw
-                    .path
-                    .clone()
-                    .ok_or_else(|| "nix path-info array entry missing 'path'".to_owned())?;
-                entries.push(convert_raw_path_info(path, raw)?);
-            }
-        },
-        _ => return Err("nix path-info JSON must be an object or array".to_owned()),
-    }
-    entries.sort_by(|left, right| left.store_path.cmp(&right.store_path));
-    Ok(entries)
+pub fn parse_nix_sha256(text: &str) -> Result<[u8; nix_cache_core::SHA256_BYTES], String> {
+    nix_cache_core::parse_nix_sha256(text).map_err(|error| error.to_string())
 }
 
 fn is_nix_binary(program: &str) -> bool {
@@ -961,7 +657,7 @@ pub async fn discover_output_paths(
                     &args,
                     source,
                     env,
-                    PATH_INFO_JSON_BYTES_MAX,
+                    nix_cache_core::PATH_INFO_JSON_BYTES_MAX,
                     timeout,
                     shutdown,
                 )
@@ -1028,7 +724,7 @@ pub async fn query_closure_info(
             &args,
             cwd,
             env,
-            PATH_INFO_JSON_BYTES_MAX,
+            nix_cache_core::PATH_INFO_JSON_BYTES_MAX,
             timeout,
             shutdown,
         )
@@ -1071,9 +767,16 @@ pub async fn query_available(
         }
         args.push("--".to_owned());
         args.extend(batch.iter().cloned());
-        let (status, stdout, stderr) =
-            run_nix_capture(&program, &args, cwd, env, PATH_INFO_JSON_BYTES_MAX, timeout, shutdown)
-                .await?;
+        let (status, stdout, stderr) = run_nix_capture(
+            &program,
+            &args,
+            cwd,
+            env,
+            nix_cache_core::PATH_INFO_JSON_BYTES_MAX,
+            timeout,
+            shutdown,
+        )
+        .await?;
         if !status.success() {
             return Err(format!("{program} --check-validity exited with {status}: {stderr}"));
         }
@@ -1118,7 +821,8 @@ impl ClosureDag {
         let mut basename_to_index: std::collections::BTreeMap<&str, usize> =
             std::collections::BTreeMap::new();
         for (index, entry) in closure.iter().enumerate() {
-            let Some(basename) = entry.store_path.strip_prefix(NIX_STORE_PREFIX) else {
+            let Some(basename) = entry.store_path.strip_prefix(nix_cache_core::NIX_STORE_PREFIX)
+            else {
                 continue;
             };
             let previous = basename_to_index.insert(basename, index);
@@ -1274,49 +978,9 @@ impl Drop for TempFileGuard {
     }
 }
 
-struct HashingFileWriter {
-    file: std::fs::File,
-    hasher: sha2::Sha256,
-    written: u64,
-    max_bytes: u64,
-}
-
-impl HashingFileWriter {
-    fn new(file: std::fs::File, max_bytes: u64) -> Self {
-        Self { file, hasher: sha2::Sha256::new(), written: 0, max_bytes }
-    }
-
-    fn finish(mut self) -> Result<([u8; SHA256_BYTES], u64), std::io::Error> {
-        assert!(self.written <= self.max_bytes);
-        self.flush()?;
-        Ok((self.hasher.finalize().into(), self.written))
-    }
-}
-
-impl std::io::Write for HashingFileWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        let next = self.written.saturating_add(count);
-        if next > self.max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "compressed NAR exceeds maximum allowed size",
-            ));
-        }
-        self.file.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written = next;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
-}
-
 struct CompressedNar {
     temp_file: TempFileGuard,
-    file_sha256: [u8; SHA256_BYTES],
+    file_sha256: [u8; nix_cache_core::SHA256_BYTES],
     file_size: u64,
 }
 
@@ -1328,7 +992,7 @@ enum CompressChunk {
 fn compress_nar_blocking(
     tmp_dir: &std::path::Path,
     store_path: &str,
-    expected_nar_sha256: [u8; SHA256_BYTES],
+    expected_nar_sha256: [u8; nix_cache_core::SHA256_BYTES],
     expected_nar_size: u64,
     mut chunks: tokio::sync::mpsc::Receiver<CompressChunk>,
 ) -> Result<CompressedNar, String> {
@@ -1336,7 +1000,7 @@ fn compress_nar_blocking(
     assert!(expected_nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
     let (file_guard, temp_file) = TempFileGuard::create(tmp_dir)
         .map_err(|error| format!("{store_path}: creating temporary upload file: {error}"))?;
-    let writer = HashingFileWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
+    let writer = nix_cache_core::HashingFileWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
         .map_err(|error| format!("{store_path}: initializing zstd encoder: {error}"))?;
     let mut nar_hasher = sha2::Sha256::new();
@@ -1371,9 +1035,9 @@ fn compress_nar_blocking(
         .finish()
         .map_err(|error| format!("{store_path}: finalizing zstd stream: {error}"))?;
     let (file_sha256, file_size) = hashing_writer
-        .finish()
+        .finish_without_sync()
         .map_err(|error| format!("{store_path}: flushing compressed NAR: {error}"))?;
-    let computed_nar_sha256: [u8; SHA256_BYTES] = nar_hasher.finalize().into();
+    let computed_nar_sha256: [u8; nix_cache_core::SHA256_BYTES] = nar_hasher.finalize().into();
     if computed_nar_sha256 != expected_nar_sha256 || nar_size != expected_nar_size {
         return Err(format!(
             "{store_path}: dumped NAR hash/size did not match nix path-info metadata"

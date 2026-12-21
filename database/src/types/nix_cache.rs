@@ -1,150 +1,41 @@
 use std::io::Write as _;
 
+pub use nix_cache_core::{
+    NIX_BASE32_SHA256_LEN, NIX_CA_SIZE_MAX, NIX_DERIVER_NAME_SIZE_MAX, NIX_HEX_SHA256_LEN,
+    NIX_REFERENCES_COUNT_MAX, NIX_SIGNATURE_SIZE_MAX, NIX_SIGNATURES_COUNT_MAX,
+    NIX_STORE_BASENAME_SIZE_MAX, NIX_STORE_DIR, NIX_STORE_HASH_LEN, NIX_STORE_PATH_SIZE_MAX,
+    NIX_STORE_PREFIX, NIX_UPSTREAM_KEYS_COUNT_MAX, NixCacheValueError, decode_nixbase32_digit,
+    is_nixbase32_byte,
+};
+
 pub const NIX_CACHE_NAME_SIZE_MAX: usize = 64;
-pub const NIX_STORE_DIR: &str = "/nix/store";
-pub const NIX_STORE_PREFIX: &str = "/nix/store/";
-pub const NIX_STORE_HASH_LEN: usize = 32;
-pub const NIX_BASE32_SHA256_LEN: usize = 52;
-pub const NIX_HEX_SHA256_LEN: usize = 64;
-pub const NIX_STORE_PATH_SIZE_MAX: usize = 512;
-pub const NIX_STORE_BASENAME_SIZE_MAX: usize = NIX_STORE_PATH_SIZE_MAX - NIX_STORE_PREFIX.len();
-pub const NIX_DERIVER_NAME_SIZE_MAX: usize = NIX_STORE_BASENAME_SIZE_MAX;
-pub const NIX_REFERENCES_COUNT_MAX: usize = 4_096;
-pub const NIX_SIGNATURES_COUNT_MAX: usize = 64;
-pub const NIX_SIGNATURE_SIZE_MAX: usize = 512;
-pub const NIX_CA_SIZE_MAX: usize = 256;
-pub const NIX_UPSTREAM_KEYS_COUNT_MAX: usize = 8;
 pub const NIX_PUBLIC_KEY_NAME_SIZE_MAX: usize = 128;
 pub const NIXOS_PUBLIC_KEY: &str = "cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=";
 pub const NIX_PUBLIC_KEY_BASE64_LEN: usize = 44;
 pub const ED25519_PUBLIC_KEY_BYTES: usize = 32;
 pub const NIX_CACHE_PRIORITY_DEFAULT: i32 = 40;
 
-const NIX_BASE32_ALPHABET: &[u8; 32] = b"0123456789abcdfghijklmnpqrsvwxyz";
-
-const _: () = assert!(NIX_STORE_PREFIX.len() == 11);
-const _: () = assert!(NIX_STORE_BASENAME_SIZE_MAX == 501);
-const _: () = assert!(NIX_DERIVER_NAME_SIZE_MAX == NIX_STORE_BASENAME_SIZE_MAX);
-const _: () = assert!(NIX_BASE32_SHA256_LEN == 52);
-const _: () = assert!(NIX_HEX_SHA256_LEN == 64);
 const _: () = assert!(ED25519_PUBLIC_KEY_BYTES == 32);
 const _: () = assert!(NIX_CACHE_PRIORITY_DEFAULT > 0);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct NixCacheValueError(&'static str);
-
-impl NixCacheValueError {
-    #[must_use]
-    pub const fn new(message: &'static str) -> Self {
-        Self(message)
-    }
-}
-
-impl std::fmt::Display for NixCacheValueError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(self.0)
-    }
-}
-
-impl std::error::Error for NixCacheValueError {}
-
-#[must_use]
-pub const fn decode_nixbase32_digit(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'd' => Some(byte - b'a' + 10),
-        b'f'..=b'n' => Some(byte - b'f' + 14),
-        b'p'..=b's' => Some(byte - b'p' + 23),
-        b'v'..=b'z' => Some(byte - b'v' + 27),
-        _ => None,
-    }
-}
-
-#[must_use]
-pub const fn is_nixbase32_byte(byte: u8) -> bool {
-    decode_nixbase32_digit(byte).is_some()
-}
-
 #[must_use]
 pub fn encode_nixbase32_sha256(digest: &crate::types::Sha256Digest) -> String {
-    let bytes = digest.as_bytes();
-    let mut encoded = String::with_capacity(NIX_BASE32_SHA256_LEN);
-    let mut n = NIX_BASE32_SHA256_LEN;
-    while n > 0 {
-        n -= 1;
-        let bit = n * 5;
-        let i = bit / 8;
-        let j = bit % 8;
-        let lo = bytes[i] >> j;
-        let hi = if j > 0 && i + 1 < bytes.len() { bytes[i + 1] << (8 - j) } else { 0 };
-        let digit = usize::from((lo | hi) & 0x1f);
-        encoded.push(char::from(NIX_BASE32_ALPHABET[digit]));
-    }
-    assert_eq!(encoded.len(), NIX_BASE32_SHA256_LEN);
-    encoded
+    nix_cache_core::encode_nixbase32_sha256(digest.as_bytes())
 }
 
 pub fn decode_nixbase32_sha256(
     text: &str,
 ) -> Result<crate::types::Sha256Digest, NixCacheValueError> {
-    let bytes = text.as_bytes();
-    if bytes.len() != NIX_BASE32_SHA256_LEN {
-        return Err(NixCacheValueError("nix base32 sha256 must be 52 characters"));
-    }
-    let mut out = [0_u8; crate::types::SHA256_BYTES];
-    for (position, &byte) in bytes.iter().enumerate() {
-        let digit = decode_nixbase32_digit(byte)
-            .ok_or(NixCacheValueError("nix base32 sha256 contains an invalid character"))?;
-        let n = NIX_BASE32_SHA256_LEN - 1 - position;
-        let bit = n * 5;
-        let i = bit / 8;
-        let j = bit % 8;
-        out[i] |= digit << j;
-        let high = if j > 3 { digit >> (8 - j) } else { 0 };
-        if high != 0 {
-            let Some(next) = out.get_mut(i + 1) else {
-                return Err(NixCacheValueError("nix base32 sha256 has non-zero padding bits"));
-            };
-            *next |= high;
-        }
-    }
-    Ok(crate::types::Sha256Digest::from(out))
+    nix_cache_core::decode_nixbase32_sha256(text).map(crate::types::Sha256Digest::from)
 }
 
 #[must_use]
 pub fn encode_hex_sha256(digest: &crate::types::Sha256Digest) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(NIX_HEX_SHA256_LEN);
-    for &byte in digest.as_bytes() {
-        encoded.push(char::from(HEX[usize::from(byte >> 4)]));
-        encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
-    }
-    assert_eq!(encoded.len(), NIX_HEX_SHA256_LEN);
-    encoded
+    nix_cache_core::encode_hex_sha256(digest.as_bytes())
 }
 
 pub fn decode_hex_sha256(text: &str) -> Result<crate::types::Sha256Digest, NixCacheValueError> {
-    let bytes = text.as_bytes();
-    if bytes.len() != NIX_HEX_SHA256_LEN {
-        return Err(NixCacheValueError("hex sha256 must be 64 characters"));
-    }
-    let hex_nibble = |byte: u8| -> Option<u8> {
-        match byte {
-            b'0'..=b'9' => Some(byte - b'0'),
-            b'a'..=b'f' => Some(byte - b'a' + 10),
-            b'A'..=b'F' => Some(byte - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut out = [0_u8; crate::types::SHA256_BYTES];
-    for (index, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[index * 2])
-            .ok_or(NixCacheValueError("hex sha256 contains a non-hex character"))?;
-        let lo = hex_nibble(bytes[index * 2 + 1])
-            .ok_or(NixCacheValueError("hex sha256 contains a non-hex character"))?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(crate::types::Sha256Digest::from(out))
+    nix_cache_core::decode_hex_sha256(text).map(crate::types::Sha256Digest::from)
 }
 
 #[derive(
@@ -230,82 +121,6 @@ const fn is_cache_name(text: &str) -> bool {
     !word_starts
 }
 
-const fn is_store_hash(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    if bytes.len() != NIX_STORE_HASH_LEN {
-        return false;
-    }
-    let mut index = 0;
-    while index < bytes.len() {
-        if !is_nixbase32_byte(bytes[index]) {
-            return false;
-        }
-        index += 1;
-    }
-    true
-}
-
-const fn is_store_name_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'.' | b'_' | b'?' | b'=' | b'-')
-}
-
-fn is_store_basename(text: &str) -> bool {
-    if text.len() <= NIX_STORE_HASH_LEN + 1
-        || NIX_STORE_PREFIX.len() + text.len() > NIX_STORE_PATH_SIZE_MAX
-    {
-        return false;
-    }
-    let Some((hash, rest)) = text.split_at_checked(NIX_STORE_HASH_LEN) else {
-        return false;
-    };
-    if !is_store_hash(hash) {
-        return false;
-    }
-    let Some(name) = rest.strip_prefix('-') else {
-        return false;
-    };
-    if name.is_empty() || name == "." || name == ".." {
-        return false;
-    }
-    name.bytes().all(is_store_name_byte)
-}
-
-fn is_store_path(text: &str) -> bool {
-    if text.len() > NIX_STORE_PATH_SIZE_MAX {
-        return false;
-    }
-    let Some(basename) = text.strip_prefix(NIX_STORE_PREFIX) else {
-        return false;
-    };
-    is_store_basename(basename)
-}
-
-fn is_deriver_name(text: &str) -> bool {
-    if text.len() > NIX_DERIVER_NAME_SIZE_MAX {
-        return false;
-    }
-    let Some(stem) = text.strip_suffix(".drv") else {
-        return false;
-    };
-    if stem.len() <= NIX_STORE_HASH_LEN + 1 {
-        return false;
-    }
-    is_store_basename(text)
-}
-
-fn is_signature_text(text: &str) -> bool {
-    if text.is_empty() || text.len() > NIX_SIGNATURE_SIZE_MAX {
-        return false;
-    }
-    let Some((name, sig)) = text.split_once(':') else {
-        return false;
-    };
-    if name.is_empty() || sig.is_empty() {
-        return false;
-    }
-    text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
-}
-
 fn is_public_key_text(text: &str) -> bool {
     let Some((name, key)) = text.split_once(':') else {
         return false;
@@ -320,12 +135,6 @@ fn is_public_key_text(text: &str) -> bool {
         && key.len() == NIX_PUBLIC_KEY_BASE64_LEN
         && body.iter().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
         && b"AEIMQUYcgkosw048".contains(last)
-}
-
-fn is_ca_text(text: &str) -> bool {
-    !text.is_empty()
-        && text.len() <= NIX_CA_SIZE_MAX
-        && text.bytes().all(|byte| byte > 0x20 && byte < 0x7f)
 }
 
 #[derive(
@@ -346,7 +155,7 @@ impl NixCacheName {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
         if !is_cache_name(&text) {
-            return Err(NixCacheValueError(
+            return Err(NixCacheValueError::new(
                 "cache name must be lowercase alphanumeric words joined by '.', '_' or '-', \
                  at most 64 bytes",
             ));
@@ -425,8 +234,8 @@ pub struct NixStoreHash(String);
 impl NixStoreHash {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_store_hash(&text) {
-            return Err(NixCacheValueError("store hash must be 32 Nix base32 characters"));
+        if !nix_cache_core::is_store_hash(&text) {
+            return Err(NixCacheValueError::new("store hash must be 32 Nix base32 characters"));
         }
         Ok(Self(text))
     }
@@ -502,8 +311,8 @@ pub struct NixStorePath(String);
 impl NixStorePath {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_store_path(&text) {
-            return Err(NixCacheValueError(
+        if !nix_cache_core::is_store_path(&text) {
+            return Err(NixCacheValueError::new(
                 "store path must be /nix/store/<32-char hash>-<name>, at most 512 bytes",
             ));
         }
@@ -589,8 +398,8 @@ pub struct NixStoreBasename(String);
 impl NixStoreBasename {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_store_basename(&text) {
-            return Err(NixCacheValueError("store basename must be <32-char hash>-<name>"));
+        if !nix_cache_core::is_store_basename(&text) {
+            return Err(NixCacheValueError::new("store basename must be <32-char hash>-<name>"));
         }
         Ok(Self(text))
     }
@@ -637,8 +446,8 @@ pub struct NixDeriverName(String);
 impl NixDeriverName {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_deriver_name(&text) {
-            return Err(NixCacheValueError("deriver name must be <32-char hash>-<name>.drv"));
+        if !nix_cache_core::is_deriver_name(&text) {
+            return Err(NixCacheValueError::new("deriver name must be <32-char hash>-<name>.drv"));
         }
         Ok(Self(text))
     }
@@ -708,7 +517,7 @@ impl NixReferences {
 
     pub fn parse_and_sort(items: Vec<String>) -> Result<Self, NixCacheValueError> {
         if items.len() > NIX_REFERENCES_COUNT_MAX {
-            return Err(NixCacheValueError("at most 4096 references are allowed"));
+            return Err(NixCacheValueError::new("at most 4096 references are allowed"));
         }
         let mut unique = std::collections::BTreeSet::new();
         for item in items {
@@ -787,8 +596,8 @@ pub struct NixSignature(String);
 impl NixSignature {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_signature_text(&text) {
-            return Err(NixCacheValueError(
+        if !nix_cache_core::is_signature_text(&text) {
+            return Err(NixCacheValueError::new(
                 "signature must be printable non-whitespace <key-name>:<signature>, \
                  at most 512 bytes",
             ));
@@ -822,7 +631,7 @@ impl NixSignatures {
 
     pub fn parse(items: Vec<String>) -> Result<Self, NixCacheValueError> {
         if items.len() > NIX_SIGNATURES_COUNT_MAX {
-            return Err(NixCacheValueError("at most 64 signatures are allowed"));
+            return Err(NixCacheValueError::new("at most 64 signatures are allowed"));
         }
         let mut parsed = Vec::with_capacity(items.len());
         let mut seen = std::collections::BTreeSet::new();
@@ -931,7 +740,7 @@ impl NixMachineKey {
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         {
-            return Err(NixCacheValueError(
+            return Err(NixCacheValueError::new(
                 "the name of a machine's key holds only letters, digits, '.', '_' and '-'",
             ));
         }
@@ -968,7 +777,7 @@ impl NixPublicKey {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
         if !is_public_key_text(&text) {
-            return Err(NixCacheValueError(
+            return Err(NixCacheValueError::new(
                 "public key must be <name>:<base64 Ed25519 key>, with a printable name of at \
                  most 128 bytes",
             ));
@@ -1020,11 +829,11 @@ impl NixUpstreamKeys {
         let mut parsed: Vec<NixPublicKey> = Vec::new();
         for item in items {
             if parsed.len() == NIX_UPSTREAM_KEYS_COUNT_MAX {
-                return Err(NixCacheValueError("at most 8 upstream keys are allowed"));
+                return Err(NixCacheValueError::new("at most 8 upstream keys are allowed"));
             }
             let key = NixPublicKey::parse(item)?;
             if parsed.iter().any(|known| known.name() == key.name()) {
-                return Err(NixCacheValueError("upstream keys must have distinct names"));
+                return Err(NixCacheValueError::new("upstream keys must have distinct names"));
             }
             parsed.push(key);
         }
@@ -1092,8 +901,8 @@ pub struct NixCa(String);
 impl NixCa {
     pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
         let text = text.into();
-        if !is_ca_text(&text) {
-            return Err(NixCacheValueError(
+        if !nix_cache_core::is_ca_text(&text) {
+            return Err(NixCacheValueError::new(
                 "CA field must be 1..=256 printable non-whitespace ASCII bytes",
             ));
         }
@@ -1165,7 +974,7 @@ impl TryFrom<&[u8]> for Ed25519PublicKey {
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
         let array: [u8; ED25519_PUBLIC_KEY_BYTES] = bytes
             .try_into()
-            .map_err(|_| NixCacheValueError("Ed25519 public key must be 32 bytes"))?;
+            .map_err(|_| NixCacheValueError::new("Ed25519 public key must be 32 bytes"))?;
         Ok(Self(array))
     }
 }
