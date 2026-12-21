@@ -6,3 +6,12 @@ pub static HANDLERS: &[crate::outbox::Handler] = &[
     crate::outbox::Handler::prepared::<features::sentinel::webhook::TriageNotification>(),
     crate::outbox::Handler::outside::<features::notifications::DeliverNotification>(),
 ];
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn handlers_fit_within_outbox_limits() {
+        let outbox = crate::outbox::Outbox::new(crate::messages::HANDLERS).unwrap();
+        assert_eq!(outbox.addresses().len(), crate::messages::HANDLERS.len());
+    }
+}
