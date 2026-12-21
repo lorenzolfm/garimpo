@@ -2800,6 +2800,42 @@ impl features::github::AccessibleRepoLister for Client {
     }
 }
 
+impl features::github::RepoFileFetcher for Client {
+    fn fetch_repo_file<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repository: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        file_path: &'a str,
+        git_ref: &'a str,
+        max_bytes: usize,
+    ) -> std::pin::Pin<
+        Box<
+            dyn Future<
+                    Output = Result<
+                        features::github::RepoFileOutcome,
+                        features::github::RepoFileError,
+                    >,
+                > + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let fetched = self
+                .fetch_repo_file(owner, repository, installation_id, file_path, git_ref, max_bytes)
+                .await
+                .map_err(|error| {
+                    tracing::warn!(%error, file_path, git_ref, "failed to fetch repository file");
+                    features::github::RepoFileError::new(error.operator_summary())
+                })?;
+            Ok(match fetched.file {
+                RepoFileLookup::Found(content) => features::github::RepoFileOutcome::Found(content),
+                RepoFileLookup::NotFound => features::github::RepoFileOutcome::NotFound,
+            })
+        })
+    }
+}
+
 fn parse_issue_status_response(
     response: IssueStatusResponse,
 ) -> Result<features::insights::IssueState, GithubError> {

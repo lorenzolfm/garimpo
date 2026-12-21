@@ -499,7 +499,10 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
@@ -827,7 +830,8 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
                 database::types::ci::NixCapability::Available { eval_jobs: false },
                 false,
                 false,
-            ),
+            )
+            .with_fuzz(true),
             database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
             database::types::ci::MaxConcurrency::try_new(4).unwrap(),
             true,
@@ -838,12 +842,12 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         panic!("worker pairing must succeed");
     };
 
-    let make_job = |name: &str| {
+    let make_job = |name: &str, kind: database::types::JobKind| {
         let parsed = database::types::JobName::try_from(name).unwrap();
         let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &parsed).unwrap();
         database::queries::ci_runs::NewJobSpec {
             name: parsed,
-            kind: database::types::JobKind::Step,
+            kind,
             depends_on,
             required_arch: database::types::WorkerArch::X86_64,
             required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
@@ -855,11 +859,18 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
-            jobs: vec![make_job("unit"), make_job("slow-check"), make_job("lost-check")],
+            jobs: vec![
+                make_job("unit", database::types::JobKind::Step),
+                make_job("slow-check", database::types::JobKind::Step),
+                make_job("lost-check", database::types::JobKind::Mutation),
+            ],
         },
     )
     .await
@@ -1085,7 +1096,8 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
                 database::types::ci::NixCapability::Available { eval_jobs: false },
                 false,
                 false,
-            ),
+            )
+            .with_fuzz(true),
             database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
             database::types::ci::MaxConcurrency::try_new(2).unwrap(),
             true,
@@ -1293,7 +1305,8 @@ async fn overdue_job_leases_past_a_minute_record_gauge_and_warn_in_logs() {
                 database::types::ci::NixCapability::Available { eval_jobs: false },
                 false,
                 false,
-            ),
+            )
+            .with_fuzz(true),
             database::types::ci::Labels::empty(),
             database::types::ci::MaxConcurrency::try_new(4).unwrap(),
             true,

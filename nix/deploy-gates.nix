@@ -71,6 +71,49 @@ let
     + " remove when"
   );
 
+  endsNixFlags = arg: arg == "--" || arg == "--command" || arg == "-c";
+  nixArgs =
+    args:
+    if args == [ ] then
+      [ ]
+    else
+      let
+        prog = baseNameOf (builtins.head args);
+        rest = builtins.tail args;
+        stop = lib.lists.findFirstIndex endsNixFlags null rest;
+      in
+      if prog == "nix" || lib.hasPrefix "nix-" prog then
+        if stop == null then rest else lib.take stop rest
+      else
+        [ ];
+  argvSetsCores =
+    args:
+    let
+      flags = nixArgs args;
+      pairs = lib.zipLists flags (lib.drop 1 flags);
+    in
+    lib.any (arg: arg == "--cores" || lib.hasPrefix "--cores=" arg) flags
+    || lib.any (pair: pair.fst == "--option" && pair.snd == "cores") pairs;
+  coresPattern =
+    "(.*[[:space:]])?(--cores([=[:space:]]|$)" + "|--option[[:space:]]+cores([[:space:]]|$)).*";
+  shellSetsCores = command: builtins.match coresPattern command != null;
+  shellCommand = shell: if builtins.isAttrs shell then shell.command or [ ] else shell;
+  stepCommand = step: step.command or (shellCommand (step.nix_shell or [ ]));
+  commandSetsCores =
+    command:
+    if builtins.isList command then
+      argvSetsCores command
+    else if builtins.isString command then
+      shellSetsCores command
+    else
+      false;
+  stepSetsCores = step: commandSetsCores (stepCommand step);
+  setsCores = map (step: step.name) (lib.filter stepSetsCores ci.steps);
+  noCores = lib.assertMsg (setsCores == [ ]) (
+    "ci.toml: [${lib.concatStringsSep ", " setsCores}] sets --cores:"
+    + " leave build parallelism to the worker's /etc/nix/nix.conf"
+  );
+
   pushToMain = {
     event = [ "push" ];
     branch = [ "main" ];
@@ -120,6 +163,7 @@ let
   configuration =
     noneMayFail
     && noneMaySkip
+    && noCores
     && onlyOnMain
     && neverOnAPush
     && registryOnly

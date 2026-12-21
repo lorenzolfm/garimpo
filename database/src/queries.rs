@@ -151,6 +151,30 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        #[sql_name = "cardinality"]
+        fn text_array_cardinality(
+            array: diesel::sql_types::Nullable<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            >,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "coalesce"]
+        fn coalesce_integer(
+            value: diesel::sql_types::Nullable<diesel::sql_types::Integer>,
+            fallback: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "int4"]
+        fn smallint_to_integer(
+            value: diesel::sql_types::SmallInt,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
         #[sql_name = "greatest"]
         fn greatest_timestamptz(
             left: diesel::sql_types::Timestamptz,

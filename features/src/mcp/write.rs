@@ -12,6 +12,7 @@ pub struct WriteSettings {
 #[derive(Clone)]
 pub struct TriggerSettings {
     pub github: std::sync::Arc<dyn RefResolver>,
+    pub repo_file_fetcher: Option<std::sync::Arc<dyn crate::github::RepoFileFetcher>>,
     pub trusted_senders: crate::github::TrustedSenders,
 }
 
@@ -171,7 +172,7 @@ pub struct DeleteProjectProbeWrite {
 }
 
 pub enum WriteRequest {
-    Trigger(crate::mcp::ProjectFilter, RequestedRef),
+    Trigger(crate::mcp::ProjectFilter, RequestedRef, std::collections::BTreeMap<String, String>),
     Rerun(crate::mcp::JobLookup),
     Cancel(crate::mcp::RunLookup),
     Acknowledge(database::types::Uuidv7),
@@ -302,6 +303,7 @@ struct Resolved {
     trusted_senders: crate::github::TrustedSenders,
     project: database::queries::ci_projects::Project,
     sha: database::types::Commit,
+    inputs: database::types::ci::RunInputs,
 }
 
 async fn resolve(
@@ -309,9 +311,13 @@ async fn resolve(
     settings: &WriteSettings,
     filter: crate::mcp::ProjectFilter,
     requested: RequestedRef,
+    inputs: std::collections::BTreeMap<String, String>,
     token_id: database::types::McpTokenId,
 ) -> Result<Result<Prepared, WriteOutcome>, database::Error> {
     let limit = settings.runs_per_hour;
+    if let Err(error) = project_config::validate_raw_dispatch_input_values(&inputs) {
+        return Ok(Err(WriteOutcome::Invalid(Some(error.to_string()))));
+    }
     let project = pool
         .read(async move |connection| {
             if !database::queries::mcp_actions::budget_available(connection, token_id, limit)
@@ -342,11 +348,52 @@ async fn resolve(
             "cannot verify this ref in the GitHub repository".to_owned(),
         )));
     };
+    let resolved_inputs = if let Some(fetcher) = &config.repo_file_fetcher {
+        let fetched = fetcher
+            .fetch_repo_file(
+                &project.github_owner,
+                &project.github_repo,
+                project.installation_id,
+                crate::github::CI_CONFIG_PATH,
+                sha.as_str(),
+                crate::github::REPO_CONFIG_BYTES_MAX,
+            )
+            .await;
+        let specs = match fetched {
+            Ok(crate::github::RepoFileOutcome::Found(content)) => {
+                match project_config::parse_ci_toml_dispatch_inputs(&content) {
+                    Ok(specs) => specs,
+                    Err(error) => {
+                        return Ok(Err(WriteOutcome::Invalid(Some(format!(
+                            "invalid ci.toml inputs: {error}"
+                        )))));
+                    },
+                }
+            },
+            Ok(crate::github::RepoFileOutcome::NotFound) => {
+                project_config::DispatchInputSpecs::default()
+            },
+            Err(error) => {
+                return Ok(Err(WriteOutcome::Refused(format!("failed to fetch ci.toml: {error}"))));
+            },
+        };
+        match project_config::resolve_dispatch_inputs(&specs, &inputs) {
+            Ok(resolved) => resolved,
+            Err(error) => return Ok(Err(WriteOutcome::Invalid(Some(error.to_string())))),
+        }
+    } else {
+        inputs
+    };
+    let inputs = match database::types::ci::RunInputs::try_new(resolved_inputs) {
+        Ok(inputs) => inputs,
+        Err(error) => return Ok(Err(WriteOutcome::Invalid(Some(error.to_string())))),
+    };
     Ok(Ok(Prepared::Trigger(Box::new(Resolved {
         project,
         sha,
         requested,
         trusted_senders: config.trusted_senders.clone(),
+        inputs,
     }))))
 }
 
@@ -391,7 +438,10 @@ async fn trigger(
     };
     let input = crate::github::ci_input(
         project,
-        database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+        database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: resolved.inputs.clone(),
+        },
         ref_name,
         resolved.sha,
         "garimpo-mcp".parse().unwrap_or_else(|_| unreachable!("valid MCP actor")),
@@ -722,8 +772,8 @@ pub async fn execute_write(
     } else {
         match request {
             WriteRequest::Invalid(_, detail) => Err(WriteOutcome::Invalid(detail)),
-            WriteRequest::Trigger(filter, requested) => {
-                resolve(pool, settings, filter, requested, token.id)
+            WriteRequest::Trigger(filter, requested, inputs) => {
+                resolve(pool, settings, filter, requested, inputs, token.id)
                     .await
                     .map_err(crate::admin_logs::Error::Database)?
             },

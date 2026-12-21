@@ -2874,7 +2874,11 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
             if matches!(run.ref_name.as_str(), "refs/tags/" | "refs/heads/") {
                 return Err("push ref is missing its name".to_owned());
             }
-            return Ok(crate::config::RunContext::push(run.ref_name.clone()));
+            if run.ref_name.starts_with("refs/tags/") {
+                crate::config::TriggerEvent::Tag
+            } else {
+                crate::config::TriggerEvent::Push
+            }
         },
         Ok(crate::proto::RunTriggerEvent::PullRequest) => crate::config::TriggerEvent::PullRequest,
         Ok(crate::proto::RunTriggerEvent::Manual) => crate::config::TriggerEvent::WorkflowDispatch,
@@ -2888,7 +2892,23 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
             ));
         },
     };
-    Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event })
+    let inputs: std::collections::BTreeMap<String, String> =
+        if event == crate::config::TriggerEvent::WorkflowDispatch {
+            if run.inputs.len() > project_config::DISPATCH_INPUTS_MAX {
+                return Err(format!(
+                    "run carries {} dispatch inputs, exceeding maximum {}",
+                    run.inputs.len(),
+                    project_config::DISPATCH_INPUTS_MAX
+                ));
+            }
+            run.inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        } else {
+            if !run.inputs.is_empty() {
+                return Err(format!("non-manual run ({event}) must not carry dispatch inputs"));
+            }
+            std::collections::BTreeMap::new()
+        };
+    Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event, inputs })
 }
 
 fn is_valid_server_job_name(text: &str) -> bool {
@@ -3588,6 +3608,12 @@ async fn execute_nix_eval(
         Ok(context) => context,
         Err(reason) => return (failed(None, reason), stats),
     };
+    if run_context.event == crate::config::TriggerEvent::WorkflowDispatch
+        && let Err(error) =
+            project_config::resolve_dispatch_inputs(&config.inputs, &run_context.inputs)
+    {
+        return (failed(None, format!("Invalid dispatch inputs: {error}.")), stats);
+    }
     let changed_files = if requested_selection.is_none()
         && config
             .steps
@@ -4606,8 +4632,51 @@ async fn execute_step(
                 let step_timeout = context.options.job_timeout.min(step_cfg.timeout.as_duration());
                 stopper.tighten_deadline(tokio::time::Instant::now() + step_timeout);
 
+                let resolved_inputs = match run_context_from_proto(run) {
+                    Ok(run_ctx)
+                        if run_ctx.event == crate::config::TriggerEvent::WorkflowDispatch =>
+                    {
+                        match project_config::resolve_dispatch_inputs(
+                            &config.inputs,
+                            &run_ctx.inputs,
+                        ) {
+                            Ok(resolved) => resolved,
+                            Err(error) => {
+                                return (
+                                    failed(
+                                        None,
+                                        format!(
+                                            "Invalid dispatch inputs for `{step_name}`: {error}."
+                                        ),
+                                    ),
+                                    stats,
+                                );
+                            },
+                        }
+                    },
+                    Ok(_) => std::collections::BTreeMap::new(),
+                    Err(error) => {
+                        return (failed(None, error), stats);
+                    },
+                };
+
+                let secret_keys: std::collections::BTreeSet<String> =
+                    secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
                 let mut forwarded_env_keys: Vec<String> =
                     step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+                for name in resolved_inputs.keys() {
+                    if !project_config::is_valid_dispatch_input_name(name) {
+                        continue;
+                    }
+                    let env_key = project_config::dispatch_input_env_key(name);
+                    if crate::config::is_reserved_env_key(&env_key)
+                        || secret_keys.contains(&env_key)
+                        || step_cfg.env.keys().any(|key| key.as_str() == env_key)
+                    {
+                        continue;
+                    }
+                    forwarded_env_keys.push(env_key);
+                }
                 forwarded_env_keys.extend(secrets.iter().map(|(name, _)| name.as_str().to_owned()));
                 if base_sha.is_some() {
                     forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
@@ -4656,6 +4725,7 @@ async fn execute_step(
                     &step_secrets,
                     include_nix_vars,
                 );
+                scrubbed.insert_dispatch_inputs(&resolved_inputs, &secret_keys);
                 if matches!(step_cfg.sandbox, crate::config::SandboxMode::ReadOnly) {
                     scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
                 }
@@ -7538,6 +7608,7 @@ mod tests {
                 updated_at: None,
                 root_flake_has_x86_64_linux_checks,
                 public_id: None,
+                inputs: std::collections::HashMap::new(),
             }),
             lease_id,
             lease_expires_at: None,
@@ -8449,6 +8520,7 @@ command = "touch {dir}/late-started"
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
             id: 20,
@@ -8649,6 +8721,7 @@ command = "touch {dir}/late-started"
         let pr_ctx = crate::config::RunContext {
             ref_name: "refs/pull/74/head".to_owned(),
             event: crate::config::TriggerEvent::PullRequest,
+            inputs: std::collections::BTreeMap::new(),
         };
         let planned = crate::job::plan_eval_jobs(
             &eval_job,
@@ -8893,6 +8966,7 @@ when.paths = ["docs/**"]
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
             id: 30,
@@ -9100,8 +9174,29 @@ command = \"true\"
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
+
+        let mut non_manual_inputs = std::collections::HashMap::new();
+        non_manual_inputs.insert("env".to_owned(), "staging".to_owned());
+        let push_with_inputs = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            inputs: non_manual_inputs,
+            ..bad_run.clone()
+        };
+        assert!(crate::job::run_context_from_proto(&push_with_inputs).is_err());
+
+        let mut too_many_inputs = std::collections::HashMap::new();
+        for index in 0..=project_config::DISPATCH_INPUTS_MAX {
+            too_many_inputs.insert(format!("input_{index}"), "v".to_owned());
+        }
+        let manual_too_many = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Manual),
+            inputs: too_many_inputs,
+            ..bad_run
+        };
+        assert!(crate::job::run_context_from_proto(&manual_too_many).is_err());
 
         assert!(
             crate::job::proto_worker_arch_from_step_arch(
@@ -9682,6 +9777,7 @@ command = \"true\"
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         let job = crate::proto::Job {
             id: 1,
@@ -11094,6 +11190,7 @@ command = "echo publish"
             priority: i32::from(crate::proto::RunPriority::High),
             root_flake_has_x86_64_linux_checks: None,
             public_id: None,
+            inputs: std::collections::HashMap::new(),
         };
         let expanded_step = format!("matrix-echo/{host}/release");
         let job = crate::proto::Job {

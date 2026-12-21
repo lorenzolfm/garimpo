@@ -197,6 +197,7 @@ before(async () => {
           actor: "garimpo",
           state: request.runId === 43n ? 3 : 4,
           version: 2n,
+          inputs: {},
           createdAt: { seconds: 1_700_086_000n, nanos: 0 },
           startedAt: { seconds: 1_700_086_010n, nanos: 0 },
           finishedAt: { seconds: 1_700_086_400n, nanos: 0 },

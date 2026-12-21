@@ -601,6 +601,8 @@ impl WalkingHarness {
         let minter: std::sync::Arc<dyn features::github::CloneTokenMinter> = cloned;
         let cloned_lister = std::sync::Arc::clone(&github_client);
         let lister: std::sync::Arc<dyn features::github::AccessibleRepoLister> = cloned_lister;
+        let cloned_fetcher = std::sync::Arc::clone(&github_client);
+        let fetcher: std::sync::Arc<dyn features::github::RepoFileFetcher> = cloned_fetcher;
         let cloned_opener = std::sync::Arc::clone(&github_client);
         let opener: std::sync::Arc<dyn features::insights::IssueOpener> = cloned_opener;
         let trusted_senders = std::sync::Arc::new(trusted_senders);
@@ -613,6 +615,7 @@ impl WalkingHarness {
             job_logs_watch,
             clone_token_minter: Some(minter),
             accessible_repo_lister: Some(lister),
+            repo_file_fetcher: Some(fetcher),
             issue_opener: Some(opener),
             data_source_connector: std::sync::Arc::new(
                 garimpo::data_sources::GrafanaConnector::new(
@@ -2646,7 +2649,10 @@ github_repo_id = 630001
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "6".repeat(40),
@@ -3905,7 +3911,10 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/feat/pr-118".to_owned(),
             head_sha: head_sha.to_owned(),
@@ -3936,7 +3945,10 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
         .trigger_run(crate::proto::TriggerRunRequest {
             project_id,
             trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
-                crate::proto::ManualTriggerInput { base_sha: None },
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
             )),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: sha_manual_before.to_owned(),
@@ -7342,6 +7354,7 @@ fn mcp_router_with_pool(harness: &WalkingHarness, pool: database::Pool) -> axum:
         .with_writes(features::mcp::WriteSettings {
             trigger: Some(features::mcp::TriggerSettings {
                 github: harness.github_client.clone(),
+                repo_file_fetcher: Some(harness.github_client.clone()),
                 trusted_senders: features::github::TrustedSenders::default_owner(),
             }),
             runs_per_hour: features::mcp::RUNS_PER_HOUR_DEFAULT,

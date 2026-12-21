@@ -135,7 +135,10 @@ impl Harness {
             &self.pool,
             &database::queries::ci_runs::CreateRunInput {
                 project_id: self.project_id,
-                trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+                trigger: database::queries::ci_runs::RunTrigger::Manual {
+                    base_sha: None,
+                    inputs: database::types::ci::RunInputs::empty(),
+                },
                 ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
                 head_sha: database::types::Commit::try_from(HEAD_SHA).unwrap(),
                 actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),

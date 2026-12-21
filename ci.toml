@@ -79,7 +79,7 @@ needs = [
   "packages.x86_64-linux.serviceClosures",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#deploy"]
+command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
 name = "publish-batch-images"
@@ -130,4 +130,4 @@ needs = [
   "packages.x86_64-linux.serviceClosures",
 ]
 secrets = ["GHCR_USERNAME", "GHCR_TOKEN"]
-command = ["nix", "run", "--no-update-lock-file", "--cores", "1", ".#publishBatchImages"]
+command = ["nix", "run", "--no-update-lock-file", ".#publishBatchImages"]

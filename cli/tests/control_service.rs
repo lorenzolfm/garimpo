@@ -58,6 +58,7 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         priority: i32::from(garimpo_cli::proto::RunPriority::Normal),
         superseded_by_run_id: None,
         public_id: None,
+        inputs: std::collections::HashMap::new(),
     }
 }
 
@@ -108,6 +109,13 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         _request: tonic::Request<garimpo_cli::proto::CreatePairingTokenRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::CreatePairingTokenResponse>, tonic::Status>
     {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn get_dispatch_inputs(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::GetDispatchInputsRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::GetDispatchInputsResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 

@@ -348,7 +348,10 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("0123456789abcdef0123456789abcdef01234567")
                 .unwrap(),
@@ -570,7 +573,10 @@ async fn junit_uploads_merge_once_into_the_leased_attempt_and_expire() {
         &pool,
         &database::queries::ci_runs::CreateRunInput {
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Manual { base_sha: None },
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::default(),
+            },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("0123456789abcdef0123456789abcdef01234567")
                 .unwrap(),
