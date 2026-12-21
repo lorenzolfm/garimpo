@@ -617,9 +617,17 @@ pub fn build_nix_eval_jobs_args(
 }
 
 #[must_use]
-pub fn build_nix_build_args(drv_path: &str, rebuild: bool) -> Vec<String> {
+pub fn build_nix_build_args(
+    drv_path: &str,
+    rebuild: bool,
+    cores: Option<std::num::NonZeroU32>,
+) -> Vec<String> {
     let mut args =
         vec!["build".to_owned(), "--no-link".to_owned(), "--print-build-logs".to_owned()];
+    if let Some(cores) = cores {
+        args.push("--cores".to_owned());
+        args.push(cores.get().to_string());
+    }
     if rebuild {
         args.push("--rebuild".to_owned());
     }
@@ -1514,7 +1522,7 @@ pub async fn build_derivation(
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, executor_config.log_budget);
     recorder.push_system_line(masker, &format!("building {} ({})", job.flake_attr, job.drv_path));
 
-    let args = build_nix_build_args(&job.drv_path, job.rebuild);
+    let args = build_nix_build_args(&job.drv_path, job.rebuild, None);
     let started = std::time::Instant::now();
     let crate::process::PipedChild { mut child, stdout, stderr } =
         crate::process::spawn_scrubbed_piped(
@@ -1659,12 +1667,27 @@ mod tests {
         );
 
         assert_eq!(
-            crate::nix::build_nix_build_args("/nix/store/abc.drv", false),
+            crate::nix::build_nix_build_args("/nix/store/abc.drv", false, None),
             vec!["build", "--no-link", "--print-build-logs", "/nix/store/abc.drv^*"]
         );
         assert_eq!(
-            crate::nix::build_nix_build_args("/nix/store/abc.drv", true),
+            crate::nix::build_nix_build_args("/nix/store/abc.drv", true, None),
             vec!["build", "--no-link", "--print-build-logs", "--rebuild", "/nix/store/abc.drv^*"]
+        );
+        assert_eq!(
+            crate::nix::build_nix_build_args(
+                "/nix/store/abc.drv",
+                false,
+                Some(std::num::NonZeroU32::new(4).unwrap()),
+            ),
+            vec![
+                "build",
+                "--no-link",
+                "--print-build-logs",
+                "--cores",
+                "4",
+                "/nix/store/abc.drv^*"
+            ]
         );
     }
 

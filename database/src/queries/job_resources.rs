@@ -188,6 +188,7 @@ impl ExpectedSizeSource {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedDimension {
     Default,
+    DefaultWithOutgrowth { floor: std::num::NonZeroU32 },
     Measured { value: std::num::NonZeroU32, sample_count: std::num::NonZeroU32 },
 }
 
@@ -196,6 +197,13 @@ impl ExpectedDimension {
     pub const fn value_or(self, default: u32) -> u32 {
         match self {
             Self::Default => default,
+            Self::DefaultWithOutgrowth { floor } => {
+                if floor.get() > default {
+                    floor.get()
+                } else {
+                    default
+                }
+            },
             Self::Measured { value, .. } => value.get(),
         }
     }
@@ -203,7 +211,7 @@ impl ExpectedDimension {
     #[must_use]
     pub const fn sample_count(self) -> u32 {
         match self {
-            Self::Default => 0,
+            Self::Default | Self::DefaultWithOutgrowth { .. } => 0,
             Self::Measured { sample_count, .. } => sample_count.get(),
         }
     }
@@ -212,7 +220,42 @@ impl ExpectedDimension {
     pub const fn source(self) -> ExpectedSizeSource {
         match self {
             Self::Default => ExpectedSizeSource::Default,
-            Self::Measured { .. } => ExpectedSizeSource::Measured,
+            Self::DefaultWithOutgrowth { .. } | Self::Measured { .. } => {
+                ExpectedSizeSource::Measured
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn apply_outgrowth(self, latest: Option<u32>, default_baseline: u32) -> Self {
+        let Some(latest_raw) = latest else {
+            return self;
+        };
+        assert!(latest_raw > 0, "latest outgrowth sample must be strictly positive");
+        let latest_nz = std::num::NonZeroU32::new(latest_raw)
+            .unwrap_or_else(|| unreachable!("checked latest_raw > 0"));
+        match self {
+            Self::Default => {
+                if latest_raw > default_baseline {
+                    Self::DefaultWithOutgrowth { floor: latest_nz }
+                } else {
+                    Self::Default
+                }
+            },
+            Self::DefaultWithOutgrowth { floor } => {
+                if latest_raw > floor.get() {
+                    Self::DefaultWithOutgrowth { floor: latest_nz }
+                } else {
+                    Self::DefaultWithOutgrowth { floor }
+                }
+            },
+            Self::Measured { value, sample_count } => {
+                if latest_raw > value.get() {
+                    Self::Measured { value: latest_nz, sample_count }
+                } else {
+                    Self::Measured { value, sample_count }
+                }
+            },
         }
     }
 }
@@ -257,6 +300,37 @@ impl JobExpectedSize {
     #[must_use]
     pub const fn cores_source(self) -> ExpectedSizeSource {
         self.cores.source()
+    }
+
+    #[must_use]
+    pub fn apply_outgrowth(
+        self,
+        latest_memory_mib: Option<u32>,
+        latest_cores_millicores: Option<u32>,
+    ) -> Self {
+        Self {
+            memory: self.memory.apply_outgrowth(latest_memory_mib, DEFAULT_EXPECTED_MEMORY_MIB),
+            cores: self
+                .cores
+                .apply_outgrowth(latest_cores_millicores, DEFAULT_EXPECTED_CORES_MILLICORES),
+        }
+    }
+
+    #[must_use]
+    pub fn resolve_for_worker(
+        self,
+        budget: crate::queries::ci_workers::WorkerBudget,
+        fixed_slots: crate::types::ci::MaxConcurrency,
+        prior_attempt_max: Option<(Option<u32>, Option<u32>)>,
+    ) -> (u32, u32) {
+        let default_mem = budget.default_slot_memory_mib(fixed_slots);
+        let default_cores = budget.default_slot_cores_millicores(fixed_slots);
+        let (prior_mem, prior_cores) = prior_attempt_max.unwrap_or((None, None));
+        let memory = self.memory.value_or(default_mem).max(prior_mem.unwrap_or(0));
+        let cores = self.cores.value_or(default_cores).max(prior_cores.unwrap_or(0));
+        assert!(memory > 0);
+        assert!(cores > 0);
+        (memory, cores)
     }
 }
 
@@ -460,6 +534,70 @@ struct ExpectedSampleRow {
     cpu_cores_millicores: Option<crate::types::PositiveInteger>,
 }
 
+async fn load_single_expected_size(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    job_name: &crate::types::JobName,
+    required_arch: crate::types::WorkerArch,
+    cutoff: time::OffsetDateTime,
+) -> Result<JobExpectedSize, crate::Error> {
+    let rows: Vec<ExpectedSampleRow> = crate::schema::job_attempt_resources::table
+        .filter(crate::schema::job_attempt_resources::project_id.eq(project_id))
+        .filter(crate::schema::job_attempt_resources::job_name.eq(job_name))
+        .filter(crate::schema::job_attempt_resources::required_arch.eq(required_arch))
+        .filter(crate::schema::job_attempt_resources::outcome.eq(crate::types::JobState::Succeeded))
+        .filter(crate::schema::job_attempt_resources::is_default_branch.eq(true))
+        .filter(crate::schema::job_attempt_resources::from_cache.eq(false))
+        .filter(crate::schema::job_attempt_resources::recorded_at.ge(cutoff))
+        .select(ExpectedSampleRow::as_select())
+        .order((
+            crate::schema::job_attempt_resources::recorded_at.desc(),
+            crate::schema::job_attempt_resources::job_id.desc(),
+        ))
+        .load_up_to(connection, EXPECTED_SIZE_WINDOW_NZ)
+        .await?;
+    let mut memory_samples = Vec::with_capacity(rows.len());
+    let mut cores_samples = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(mem) = row.peak_memory_mib {
+            let value = u32::try_from(*mem).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+            memory_samples.push(value);
+        }
+        if let Some(cores) = row.cpu_cores_millicores {
+            let value =
+                u32::try_from(*cores).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+            cores_samples.push(value);
+        }
+    }
+    let baseline = compute_expected_size_from_samples(&mut memory_samples, &mut cores_samples);
+    let latest: Option<ExpectedSampleRow> = crate::schema::job_attempt_resources::table
+        .filter(crate::schema::job_attempt_resources::project_id.eq(project_id))
+        .filter(crate::schema::job_attempt_resources::job_name.eq(job_name))
+        .filter(crate::schema::job_attempt_resources::required_arch.eq(required_arch))
+        .filter(crate::schema::job_attempt_resources::is_default_branch.eq(true))
+        .filter(crate::schema::job_attempt_resources::from_cache.eq(false))
+        .filter(crate::schema::job_attempt_resources::recorded_at.ge(cutoff))
+        .select(ExpectedSampleRow::as_select())
+        .order((
+            crate::schema::job_attempt_resources::recorded_at.desc(),
+            crate::schema::job_attempt_resources::job_id.desc(),
+        ))
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .into_iter()
+        .next();
+    let (latest_mem, latest_cores) = match latest {
+        Some(row) => (
+            row.peak_memory_mib
+                .map(|v| u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))),
+            row.cpu_cores_millicores
+                .map(|v| u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))),
+        ),
+        None => (None, None),
+    };
+    Ok(baseline.apply_outgrowth(latest_mem, latest_cores))
+}
+
 pub async fn load_expected_sizes(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -478,41 +616,95 @@ pub async fn load_expected_sizes(
     let cutoff = connection.now().get() - time::Duration::days(EXPECTED_SIZE_LOOKBACK_DAYS);
     let mut results = JobExpectedSizes::new();
     for (job_name, required_arch) in unique {
-        let rows: Vec<ExpectedSampleRow> = crate::schema::job_attempt_resources::table
-            .filter(crate::schema::job_attempt_resources::project_id.eq(project_id))
-            .filter(crate::schema::job_attempt_resources::job_name.eq(&job_name))
-            .filter(crate::schema::job_attempt_resources::required_arch.eq(required_arch))
-            .filter(
-                crate::schema::job_attempt_resources::outcome.eq(crate::types::JobState::Succeeded),
-            )
-            .filter(crate::schema::job_attempt_resources::is_default_branch.eq(true))
-            .filter(crate::schema::job_attempt_resources::from_cache.eq(false))
-            .filter(crate::schema::job_attempt_resources::recorded_at.ge(cutoff))
-            .select(ExpectedSampleRow::as_select())
-            .order((
-                crate::schema::job_attempt_resources::recorded_at.desc(),
-                crate::schema::job_attempt_resources::job_id.desc(),
-            ))
-            .load_up_to(connection, EXPECTED_SIZE_WINDOW_NZ)
-            .await?;
-        let mut memory_samples = Vec::with_capacity(rows.len());
-        let mut cores_samples = Vec::with_capacity(rows.len());
-        for row in rows {
-            if let Some(mem) = row.peak_memory_mib {
-                let value =
-                    u32::try_from(*mem).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
-                memory_samples.push(value);
-            }
-            if let Some(cores) = row.cpu_cores_millicores {
-                let value =
-                    u32::try_from(*cores).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
-                cores_samples.push(value);
-            }
-        }
-        let expected = compute_expected_size_from_samples(&mut memory_samples, &mut cores_samples);
+        let expected =
+            load_single_expected_size(connection, project_id, &job_name, required_arch, cutoff)
+                .await?;
         results.insert((job_name, required_arch), expected);
     }
     Ok(results)
+}
+
+pub type MultiProjectExpectedSizes = std::collections::BTreeMap<
+    (crate::types::ProjectId, crate::types::JobName, crate::types::WorkerArch),
+    JobExpectedSize,
+>;
+
+pub async fn load_expected_sizes_multi_project(
+    connection: &mut crate::ReadConnection<'_>,
+    keys: &[(crate::types::ProjectId, crate::types::JobName, crate::types::WorkerArch)],
+) -> Result<MultiProjectExpectedSizes, crate::Error> {
+    if keys.is_empty() {
+        return Ok(MultiProjectExpectedSizes::new());
+    }
+    let unique: std::collections::BTreeSet<(
+        crate::types::ProjectId,
+        crate::types::JobName,
+        crate::types::WorkerArch,
+    )> = keys.iter().cloned().collect();
+    assert!(
+        unique.len() <= EXPECTED_SIZE_KEYS_BATCH_MAX,
+        "load_expected_sizes_multi_project exceeded EXPECTED_SIZE_KEYS_BATCH_MAX: {}",
+        unique.len()
+    );
+    let cutoff = connection.now().get() - time::Duration::days(EXPECTED_SIZE_LOOKBACK_DAYS);
+    let mut results = MultiProjectExpectedSizes::new();
+    for (project_id, job_name, required_arch) in unique {
+        let expected =
+            load_single_expected_size(connection, project_id, &job_name, required_arch, cutoff)
+                .await?;
+        results.insert((project_id, job_name, required_arch), expected);
+    }
+    Ok(results)
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+struct PriorAttemptPeakRow {
+    job_id: crate::types::JobId,
+    peak_memory_mib: Option<crate::types::PositiveInteger>,
+    cpu_cores_millicores: Option<crate::types::PositiveInteger>,
+}
+
+pub type JobPriorAttemptPeaks =
+    std::collections::BTreeMap<crate::types::JobId, (Option<u32>, Option<u32>)>;
+
+pub async fn load_prior_attempt_peaks(
+    connection: &mut crate::ReadConnection<'_>,
+    job_ids: &[crate::types::JobId],
+) -> Result<JobPriorAttemptPeaks, crate::Error> {
+    if job_ids.is_empty() {
+        return Ok(JobPriorAttemptPeaks::new());
+    }
+    assert!(
+        job_ids.len() <= ATTEMPT_LOAD_CHUNK_MAX,
+        "load_prior_attempt_peaks exceeded ATTEMPT_LOAD_CHUNK_MAX: {}",
+        job_ids.len()
+    );
+    let max_rows = u16::try_from(
+        ATTEMPT_LOAD_CHUNK_MAX
+            * usize::try_from(crate::types::ci::JOB_MAX_ATTEMPTS_MAX)
+                .unwrap_or_else(|_| unreachable!("JOB_MAX_ATTEMPTS_MAX is positive")),
+    )
+    .unwrap_or_else(|_| unreachable!("chunk bound fits in u16"));
+    let rows: Vec<PriorAttemptPeakRow> = crate::schema::job_attempt_resources::table
+        .filter(crate::schema::job_attempt_resources::job_id.eq_any(job_ids))
+        .select(PriorAttemptPeakRow::as_select())
+        .load_at_most(connection, max_rows)
+        .await?;
+    let mut peaks = JobPriorAttemptPeaks::new();
+    for row in rows {
+        let entry = peaks.entry(row.job_id).or_insert((None, None));
+        if let Some(mem) = row.peak_memory_mib {
+            let value = u32::try_from(*mem).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+            entry.0 = Some(entry.0.map_or(value, |cur| cur.max(value)));
+        }
+        if let Some(cores) = row.cpu_cores_millicores {
+            let value =
+                u32::try_from(*cores).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"));
+            entry.1 = Some(entry.1.map_or(value, |cur| cur.max(value)));
+        }
+    }
+    Ok(peaks)
 }
 
 #[cfg(test)]
@@ -614,5 +806,39 @@ mod tests {
         assert_eq!(ok.cpu_time_ms().map(|v| *v), Some(2_500));
         assert_eq!(ok.cpu_cores_millicores().map(|v| *v), Some(1_500));
         assert_eq!(ok.wall_time_ms().map(|v| *v), Some(1_800));
+    }
+
+    #[test]
+    fn outgrowth_ratchet_raises_immediately_and_never_shrinks_below_baseline() {
+        let mut twenty = vec![1_024_u32; 20];
+        let mut cores = vec![1_500_u32; 20];
+        let baseline = crate::queries::job_resources::compute_expected_size_from_samples(
+            &mut twenty,
+            &mut cores,
+        );
+        assert_eq!(baseline.memory_mib(), 1_024);
+        assert_eq!(baseline.cores_millicores(), 1_500);
+
+        let grown = baseline.apply_outgrowth(Some(4_500), Some(3_200));
+        assert_eq!(grown.memory_mib(), 4_500);
+        assert_eq!(grown.cores_millicores(), 3_200);
+
+        let small_failure = baseline.apply_outgrowth(Some(128), Some(200));
+        assert_eq!(small_failure.memory_mib(), 1_024);
+        assert_eq!(small_failure.cores_millicores(), 1_500);
+
+        let unseen = crate::queries::job_resources::JobExpectedSize::default_slot();
+        let budget =
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(12_000, 12_288, Some(8), None)
+                .unwrap();
+        let slots = crate::types::ci::MaxConcurrency::try_new(4).unwrap();
+        let unseen_grown = unseen.apply_outgrowth(Some(2_500), Some(5_000));
+        assert_eq!(unseen_grown.memory_mib(), 2_500);
+        assert_eq!(unseen_grown.cores_millicores(), 5_000);
+        assert_eq!(unseen_grown.resolve_for_worker(budget, slots, None), (3_072, 5_000));
+        assert_eq!(
+            unseen_grown.resolve_for_worker(budget, slots, Some((Some(6_000), Some(1_000)))),
+            (6_000, 5_000)
+        );
     }
 }

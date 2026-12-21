@@ -36,32 +36,36 @@ struct BatchHold {
     held_by: String,
 }
 
-#[derive(Default)]
 struct SlotPoolState {
     ci_in_flight: u16,
     batch_in_flight: u16,
+    ci_concurrency_limit: u16,
     next_hold_id: u64,
     holds: Vec<BatchHold>,
 }
 
 impl SlotPoolState {
-    fn blocked_ci_slots(&self, max_ci_slots: u16) -> u16 {
-        let max_blocked = max_ci_slots.saturating_sub(1);
+    fn blocked_ci_slots(&self, fixed_ci_slots: u16) -> u16 {
+        let max_blocked = fixed_ci_slots.saturating_sub(1);
         let sum = self.holds.iter().fold(0_u16, |acc, hold| acc.saturating_add(hold.weight));
         let bounded = sum.min(max_blocked);
-        assert!(bounded < max_ci_slots);
+        assert!(bounded < fixed_ci_slots);
         bounded
     }
 
-    fn available_ci_slots(&self, max_ci_slots: u16) -> u16 {
-        let available = max_ci_slots.saturating_sub(self.blocked_ci_slots(max_ci_slots)).max(1);
+    fn available_ci_slots(&self, fixed_ci_slots: u16) -> u16 {
+        let blocked = self.blocked_ci_slots(fixed_ci_slots);
+        let available = if blocked > 0 {
+            fixed_ci_slots.saturating_sub(blocked).max(1).min(self.ci_concurrency_limit.max(1))
+        } else {
+            self.ci_concurrency_limit.max(1)
+        };
         assert!(available >= 1);
-        assert!(available <= max_ci_slots);
         available
     }
 
-    fn snapshot(&self, max_ci_slots: u16) -> BlockedCiSlotsSnapshot {
-        let blocked_ci_slots = self.blocked_ci_slots(max_ci_slots);
+    fn snapshot(&self, fixed_ci_slots: u16) -> BlockedCiSlotsSnapshot {
+        let blocked_ci_slots = self.blocked_ci_slots(fixed_ci_slots);
         let held_by = if blocked_ci_slots > 0 {
             self.holds.first().map(|hold| hold.held_by.clone())
         } else {
@@ -73,6 +77,7 @@ impl SlotPoolState {
 
 pub struct SlotPool {
     max_ci_slots: u16,
+    max_poller_slots: u16,
     batch_enabled: bool,
     state: std::sync::Mutex<SlotPoolState>,
     changed: tokio::sync::Notify,
@@ -93,14 +98,44 @@ pub struct SlotPermit {
 impl SlotPool {
     #[must_use]
     pub fn new(max_ci_slots: std::num::NonZeroU16, batch_enabled: bool) -> std::sync::Arc<Self> {
+        Self::with_poller_cap(max_ci_slots, max_ci_slots, batch_enabled)
+    }
+
+    #[must_use]
+    pub fn with_poller_cap(
+        max_ci_slots: std::num::NonZeroU16,
+        max_poller_slots: std::num::NonZeroU16,
+        batch_enabled: bool,
+    ) -> std::sync::Arc<Self> {
         assert!(max_ci_slots.get() <= crate::options::MAX_CONCURRENCY_MAX);
+        assert!(max_poller_slots.get() >= max_ci_slots.get());
+        assert!(max_poller_slots.get() <= crate::options::MAX_CONCURRENCY_MAX);
         std::sync::Arc::new(Self {
             max_ci_slots: max_ci_slots.get(),
+            max_poller_slots: max_poller_slots.get(),
             batch_enabled,
-            state: std::sync::Mutex::new(SlotPoolState::default()),
+            state: std::sync::Mutex::new(SlotPoolState {
+                ci_in_flight: 0,
+                batch_in_flight: 0,
+                ci_concurrency_limit: max_ci_slots.get(),
+                next_hold_id: 0,
+                holds: Vec::new(),
+            }),
             changed: tokio::sync::Notify::new(),
             heartbeat_wake: tokio::sync::Notify::new(),
         })
+    }
+
+    pub fn set_ci_concurrency_limit(&self, limit: u16) -> bool {
+        let clamped = limit.clamp(1, self.max_poller_slots);
+        let mut state = self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state.ci_concurrency_limit == clamped {
+            return false;
+        }
+        state.ci_concurrency_limit = clamped;
+        drop(state);
+        self.changed.notify_waiters();
+        true
     }
 
     #[must_use]
@@ -416,5 +451,37 @@ mod tests {
         })
         .await
         .expect("all 4 CI slots must run concurrently once the batch job ends");
+    }
+
+    #[test]
+    fn dynamic_build_concurrency_scales_up_rolls_back_and_respects_heavy_batch_holds() {
+        let pool = crate::slots::SlotPool::with_poller_cap(nz16(4), nz16(16), true);
+        let p1 = pool.try_acquire_lease_permit().unwrap();
+        let p2 = pool.try_acquire_lease_permit().unwrap();
+        let p3 = pool.try_acquire_lease_permit().unwrap();
+        let p4 = pool.try_acquire_lease_permit().unwrap();
+        let mut batch = pool.try_acquire_lease_permit().unwrap();
+        assert!(pool.try_acquire_lease_permit().is_none());
+
+        assert!(pool.set_ci_concurrency_limit(8));
+        let p5 = pool.try_acquire_lease_permit().unwrap();
+        let p6 = pool.try_acquire_lease_permit().unwrap();
+        let p7 = pool.try_acquire_lease_permit().unwrap();
+        let p8 = pool.try_acquire_lease_permit().unwrap();
+        assert!(pool.try_acquire_lease_permit().is_none());
+
+        assert!(pool.set_ci_concurrency_limit(4));
+        assert!(pool.try_acquire_lease_permit().is_none());
+        drop((p5, p6, p7, p8));
+        assert!(pool.try_acquire_lease_permit().is_none());
+
+        assert_eq!(batch.into_batch(3, "mutation:garimpo-mutants"), 3);
+        drop((p1, p2, p3, p4));
+        let held_ci = pool.try_acquire_lease_permit().unwrap();
+        assert!(
+            pool.try_acquire_lease_permit().is_none(),
+            "heavy batch hold must cap CI permits at max_concurrency - blocked even if raised"
+        );
+        drop((held_ci, batch));
     }
 }

@@ -79,8 +79,13 @@ pub enum PairOutcome {
     MachineMismatch,
     NameTaken,
     TooManyLabels,
+    DeployBudgetUnsupported,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker pairing takes target, hardware, capabilities, labels, and concurrency"
+)]
 pub async fn pair_worker(
     pool: &database::Pool,
     pairing_token: &str,
@@ -91,6 +96,39 @@ pub async fn pair_worker(
     labels: database::types::ci::Labels,
     max_concurrency: database::types::ci::MaxConcurrency,
     accepting_work: bool,
+) -> Result<PairOutcome, Error> {
+    pair_worker_with_budget(
+        pool,
+        pairing_token,
+        name,
+        target,
+        hardware,
+        capabilities,
+        labels,
+        max_concurrency,
+        accepting_work,
+        None,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker pairing takes target, hardware, capabilities, labels, concurrency, and budget"
+)]
+pub async fn pair_worker_with_budget(
+    pool: &database::Pool,
+    pairing_token: &str,
+    name: database::types::WorkerName,
+    target: database::types::ci::WorkerTarget,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    labels: database::types::ci::Labels,
+    max_concurrency: database::types::ci::MaxConcurrency,
+    accepting_work: bool,
+    budget: Option<database::queries::ci_workers::WorkerBudget>,
+    supports_budget_leasing: bool,
 ) -> Result<PairOutcome, Error> {
     let (bearer_token, worker_token_digest) = generate_token()?;
     let pairing_token_digest =
@@ -105,6 +143,8 @@ pub async fn pair_worker(
         labels,
         max_concurrency,
         accepting_work,
+        budget,
+        supports_budget_leasing,
     };
     let paired = pool
         .write(async move |connection| {
@@ -126,6 +166,9 @@ pub async fn pair_worker(
         database::queries::ci_workers::PairWorkerOutcome::NameTaken => PairOutcome::NameTaken,
         database::queries::ci_workers::PairWorkerOutcome::TooManyLabels => {
             PairOutcome::TooManyLabels
+        },
+        database::queries::ci_workers::PairWorkerOutcome::DeployBudgetUnsupported => {
+            PairOutcome::DeployBudgetUnsupported
         },
     })
 }
@@ -173,8 +216,42 @@ pub async fn heartbeat(
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
     database::Error,
 > {
+    heartbeat_with_budget(
+        pool,
+        worker_id,
+        hardware,
+        capabilities,
+        accepting_work,
+        blocked_ci_slots,
+        rooted_runs,
+        gate,
+        headroom,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat carries worker state, roots, gate, live headroom, and budget capability"
+)]
+pub async fn heartbeat_with_budget(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+    blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
+    rooted_runs: Vec<database::types::RunId>,
+    gate: Option<database::queries::ci_workers::WorkerGateReport>,
+    headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
+    supports_budget_leasing: bool,
+) -> Result<
+    (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
+    database::Error,
+> {
     pool.write(async move |connection| {
-        let outcome = database::queries::ci_workers::heartbeat_with_gate(
+        let outcome = database::queries::ci_workers::heartbeat_with_gate_and_budget(
             connection,
             worker_id,
             hardware,
@@ -183,6 +260,7 @@ pub async fn heartbeat(
             blocked_ci_slots.as_ref(),
             gate.as_ref(),
             headroom.as_ref(),
+            supports_budget_leasing,
         )
         .await?;
         if rooted_runs.is_empty()

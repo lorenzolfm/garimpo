@@ -603,6 +603,8 @@ async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, 
             labels: vec![name.to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -835,6 +837,8 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
     else {
@@ -1001,6 +1005,7 @@ memory_mib = 1536
                 rooted_run_ids: Vec::new(),
                 gate: None,
                 headroom: None,
+                supports_budget_leasing: false,
             },
             &worker_token,
         ))

@@ -2129,4 +2129,46 @@ describe("machines page", () => {
     assert.match(body, /24\.0c free · 48\.0 GiB avail/);
     assert.match(body, /owner active/);
   });
+
+  it("renders worker budget summary and Fixed slots rollback control on /machines", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "12",
+              name: "homelab-2",
+              status: "online",
+              headroom: null,
+              budgetLeasing: true,
+              budget: {
+                coresMillicores: 12000,
+                memoryMib: 12288,
+                maxJobs: 8,
+                memoryFloorMib: 2048,
+              },
+              supportsBudgetLeasing: true,
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 8,
+              memoryMib: 31928,
+              diskFreeMib: "200000",
+              capabilities: ["nix"],
+              labels: ["homelab-2"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, /budget 12\.0c · 12\.0 GiB · max 8 · floor 2\.0 GiB/);
+    assert.match(body, /action="\?\/fixedSlots"/);
+    assert.match(body, /Switch homelab-2 to fixed slots/);
+  });
 });

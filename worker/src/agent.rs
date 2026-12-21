@@ -689,6 +689,13 @@ async fn credential(
         labels: options.labels.clone(),
         max_concurrency: u32::from(options.max_concurrency.get()),
         accepting_work: true,
+        budget: options.budget.map(|budget| crate::proto::WorkerBudget {
+            cores_millicores: budget.cores_millicores.get(),
+            memory_mib: budget.memory_mib.get(),
+            max_jobs: u32::from(budget.max_jobs.get()),
+            memory_floor_mib: budget.memory_floor_mib.get(),
+        }),
+        supports_budget_leasing: !options.is_deploy_worker(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let paired = client.pair(request).await.map_err(Error::Pair)?.into_inner();
@@ -728,9 +735,21 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         rooted_run_ids: rooted.keys().copied().collect(),
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
         headroom,
+        supports_budget_leasing: !context.options.is_deploy_worker(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
+    if !context.options.is_deploy_worker()
+        && let Some(raw_limit) = response.build_concurrency_limit
+    {
+        let limit = u16::try_from(raw_limit).unwrap_or(u16::MAX);
+        if context.slots.set_ci_concurrency_limit(limit) {
+            tracing::info!(
+                build_concurrency_limit = limit,
+                "updated build concurrency limit from server heartbeat"
+            );
+        }
+    }
     let had_dedicated_lanes = context
         .dedicated_lanes
         .swap(response.dedicated_lanes, std::sync::atomic::Ordering::Relaxed);
@@ -1236,7 +1255,19 @@ pub async fn serve_with_runtime(
     let bearer = credential(&options, &channel, probe).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
-    let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, batch_lane.is_some());
+    let max_poller_slots = if options.is_deploy_worker() {
+        options.max_concurrency
+    } else {
+        std::num::NonZeroU16::new(
+            options.max_concurrency.get().max(crate::options::BUDGET_MAX_JOBS_MAX),
+        )
+        .unwrap_or_else(|| unreachable!("BUDGET_MAX_JOBS_MAX is positive"))
+    };
+    let slots_pool = crate::slots::SlotPool::with_poller_cap(
+        options.max_concurrency,
+        max_poller_slots,
+        batch_lane.is_some(),
+    );
     let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
     let headroom = crate::headroom::HeadroomSampler::new(
         host.cpu_cores().get(),
@@ -1302,6 +1333,11 @@ pub async fn serve_with_runtime(
     } else {
         context.options.max_concurrency.get()
     };
+    let poller_slots = if context.batch.is_some() {
+        max_poller_slots.get().saturating_add(1)
+    } else {
+        max_poller_slots.get()
+    };
     let eval_lanes =
         if probe.nix_eval_jobs && !context.options.is_deploy_worker() { NIX_EVAL_LANES } else { 0 };
     let cached_lanes =
@@ -1311,6 +1347,7 @@ pub async fn serve_with_runtime(
         server = context.options.server,
         slots = total_slots,
         ci_slots = context.options.max_concurrency.get(),
+        budget_slots_cap = max_poller_slots.get(),
         eval_lanes,
         cached_build_lanes = cached_lanes,
         dedicated_lanes = context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed),
@@ -1324,16 +1361,16 @@ pub async fn serve_with_runtime(
         "garimpo-worker is online and leasing jobs"
     );
     let mut slots = tokio::task::JoinSet::new();
-    for index in 0..total_slots {
+    for index in 0..poller_slots {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
     }
     for index in 0..eval_lanes {
-        slots.spawn(eval_lane(std::sync::Arc::clone(&context), total_slots.saturating_add(index)));
+        slots.spawn(eval_lane(std::sync::Arc::clone(&context), poller_slots.saturating_add(index)));
     }
     for index in 0..cached_lanes {
         slots.spawn(cached_build_lane(
             std::sync::Arc::clone(&context),
-            total_slots.saturating_add(eval_lanes).saturating_add(index),
+            poller_slots.saturating_add(eval_lanes).saturating_add(index),
         ));
     }
     let mut beating = tokio::task::JoinSet::new();

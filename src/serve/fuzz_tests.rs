@@ -193,6 +193,7 @@ async fn start_worker(
         nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
@@ -892,6 +893,8 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -1115,6 +1118,8 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -2159,6 +2164,7 @@ esac
         nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
@@ -2836,6 +2842,7 @@ ci_slot_weight = 3
         nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

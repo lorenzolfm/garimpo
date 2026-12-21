@@ -37,6 +37,7 @@
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
+    formatWorkerBudget,
     formatWorkerHeadroom,
     isHttpsServerUrl,
     isPairingTokenExpired,
@@ -1047,6 +1048,7 @@
         {@const isRevoked = worker.status === "revoked"}
         {@const heldSlots = formatBlockedCiSlots(worker)}
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
+        {@const budgetSummary = formatWorkerBudget(worker)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1136,6 +1138,9 @@
             ]}
           >
             <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
+            {#if budgetSummary}
+              <div class="mt-0.5 text-[11px] text-fg-muted">{budgetSummary}</div>
+            {/if}
             {#if heldSlots}
               <div class="mt-0.5 text-[11px]">
                 <a
@@ -1308,6 +1313,29 @@
                   >
                     Drain
                   </Button>
+                {/if}
+
+                {#if worker.budgetLeasing}
+                  <form
+                    method="POST"
+                    action="?/fixedSlots"
+                    class="inline"
+                    use:enhance={submit({ action: "fixedSlots", id: worker.id })}
+                  >
+                    <HiddenInput name="workerId" value={worker.id} />
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`Switch ${worker.name} to fixed slots`}
+                      class={compactRowButtonClass}
+                    >
+                      {pending?.action === "fixedSlots" && pending.id === worker.id
+                        ? "Switching…"
+                        : "Fixed slots"}
+                    </Button>
+                  </form>
                 {/if}
 
                 <Button
