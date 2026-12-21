@@ -450,7 +450,10 @@ async fn execute_rerun_job(
     stdout: &mut dyn std::io::Write,
 ) -> Result<RunOutcome, CliError> {
     let response = client
-        .rerun_job(crate::proto::RerunJobRequest { job_id: args.job_id })
+        .rerun_job(crate::proto::RerunJobRequest {
+            job_id: args.job_id,
+            include_downstream: Some(true),
+        })
         .await
         .map_err(|status| CliError::Rpc { rpc: "RerunJob", status })?
         .into_inner();

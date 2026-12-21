@@ -356,6 +356,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         Ok(tonic::Response::new(garimpo_cli::proto::RerunJobResponse {
             job: Some(sample_job(job_id, 42, garimpo_cli::proto::JobState::Queued, None)),
             run: Some(sample_run(42, garimpo_cli::proto::RunState::Running)),
+            requeued_dependents: Vec::new(),
         }))
     }
 
@@ -1019,7 +1020,10 @@ async fn mutations_trigger_cancel_rerun_and_rerun_job_work_with_json() {
     )
     .await
     .unwrap();
-    assert_eq!(state.rerun_job_request.lock().unwrap().as_ref().unwrap().job_id, 203);
+    let rerun_job_req = state.rerun_job_request.lock().unwrap();
+    let rerun_job_req = rerun_job_req.as_ref().unwrap();
+    assert_eq!(rerun_job_req.job_id, 203);
+    assert_eq!(rerun_job_req.include_downstream, Some(true));
     let rj_json: serde_json::Value = serde_json::from_slice(&out).unwrap();
     assert_eq!(rj_json["job"]["id"], 203);
     handle.abort();
