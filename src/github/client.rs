@@ -725,6 +725,37 @@ pub struct RepoFileFetch {
     pub refreshed_installation_id: Option<database::types::PositiveBigint>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PullRequestState {
+    Open,
+    Closed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestSnapshot {
+    pub number: database::types::PositiveInteger,
+    pub state: PullRequestState,
+    pub merged: bool,
+    pub draft: bool,
+    pub author_login: Option<database::types::GithubActor>,
+    pub head_sha: database::types::Commit,
+    pub base_sha: database::types::Commit,
+    pub head_repo_id: Option<database::types::PositiveBigint>,
+    pub base_repo_id: database::types::PositiveBigint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullRequestLookup {
+    Found(Box<PullRequestSnapshot>),
+    NotFound,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PullRequestFetch {
+    pub pull_request: PullRequestLookup,
+    pub refreshed_installation_id: Option<database::types::PositiveBigint>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckRunAnnotationLevel {
@@ -813,6 +844,37 @@ struct RepoInstallationResponse {
 struct IssueStatusResponse {
     state: String,
     closed_at: Option<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct PullRequestUserResponse {
+    login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct PullRequestRepoResponse {
+    id: i64,
+}
+
+#[derive(serde::Deserialize)]
+struct PullRequestRefResponse {
+    sha: String,
+    #[serde(default)]
+    repo: Option<PullRequestRepoResponse>,
+}
+
+#[derive(serde::Deserialize)]
+struct PullRequestResponse {
+    number: i64,
+    state: String,
+    #[serde(default)]
+    merged: bool,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    user: Option<PullRequestUserResponse>,
+    head: PullRequestRefResponse,
+    base: PullRequestRefResponse,
 }
 
 #[derive(serde::Deserialize)]
@@ -1071,6 +1133,7 @@ enum RepoTokenScope {
     ContentsRead,
     IssuesRead,
     IssuesWrite,
+    PullRequestsRead,
 }
 
 impl RepoTokenScope {
@@ -1079,6 +1142,7 @@ impl RepoTokenScope {
             Self::ContentsRead => ("contents", "read"),
             Self::IssuesRead => ("issues", "read"),
             Self::IssuesWrite => ("issues", "write"),
+            Self::PullRequestsRead => ("pull_requests", "read"),
         }
     }
 }
@@ -1144,6 +1208,7 @@ pub struct Client {
     issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    pull_request_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
     check_run_locks: std::sync::Arc<
         std::sync::Mutex<
@@ -1190,6 +1255,9 @@ impl Client {
             issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             issue_write_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            pull_request_tokens: std::sync::Arc::new(
+                tokio::sync::Mutex::new(RepoTokenCache::new()),
+            ),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
@@ -1660,6 +1728,7 @@ impl Client {
             RepoTokenScope::ContentsRead => &self.contents_tokens,
             RepoTokenScope::IssuesRead => &self.issue_tokens,
             RepoTokenScope::IssuesWrite => &self.issue_write_tokens,
+            RepoTokenScope::PullRequestsRead => &self.pull_request_tokens,
         }
     }
 
@@ -1915,6 +1984,81 @@ impl Client {
         }
     }
 
+    pub async fn fetch_pull_request(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        pull_number: database::types::PositiveInteger,
+    ) -> Result<PullRequestFetch, GithubError> {
+        tokio::time::timeout(
+            OPERATION_TIMEOUT,
+            self.fetch_pull_request_inner(owner, repo, hint_installation_id, pull_number),
+        )
+        .await
+        .map_err(|_| GithubError::Timeout)?
+    }
+
+    async fn fetch_pull_request_inner(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        pull_number: database::types::PositiveInteger,
+    ) -> Result<PullRequestFetch, GithubError> {
+        let path = format!("/repos/{}/{}/pulls/{}", owner.as_str(), repo.as_str(), *pull_number);
+        let (pull_request, refreshed_installation_id) = self
+            .with_installation_refresh(
+                owner,
+                repo,
+                hint_installation_id,
+                TokenInvalidation::OnInstallationChange,
+                |installation_id| self.get_pull_request_with_token(installation_id, repo, &path),
+            )
+            .await?;
+        Ok(PullRequestFetch { pull_request, refreshed_installation_id })
+    }
+
+    async fn get_pull_request_with_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        path: &str,
+    ) -> Result<PullRequestLookup, GithubError> {
+        assert!(path.starts_with('/'));
+        let (mut token, origin) = self
+            .get_or_mint_repo_scoped_token(
+                installation_id,
+                repository,
+                RepoTokenScope::PullRequestsRead,
+            )
+            .await?;
+        let mut response: Result<PullRequestResponse, GithubError> =
+            self.send_get(path, token.bearer.as_str()).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.pull_request_tokens.lock().await.remove_rejected(&token);
+            (token, _) = self
+                .get_or_mint_repo_scoped_token(
+                    installation_id,
+                    repository,
+                    RepoTokenScope::PullRequestsRead,
+                )
+                .await?;
+            response = self.send_get(path, token.bearer.as_str()).await;
+        }
+        match response {
+            Ok(pr) => Ok(PullRequestLookup::Found(Box::new(parse_pull_request_response(pr)?))),
+            Err(GithubError::HttpStatus { status: 404, .. }) => Ok(PullRequestLookup::NotFound),
+            Err(error @ GithubError::HttpStatus { status: 401, .. }) => {
+                self.pull_request_tokens.lock().await.remove_rejected(&token);
+                Err(error)
+            },
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn create_check_run(
         &self,
         installation_id: Option<database::types::PositiveBigint>,
@@ -2073,6 +2217,11 @@ impl Client {
             .entries
             .retain(|key, _| key.installation_id != installation_id);
         self.contents_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
+        self.pull_request_tokens
             .lock()
             .await
             .entries
@@ -2675,6 +2824,80 @@ fn parse_issue_status_response(
             Err(GithubError::InvalidResponse(format!("unexpected GitHub issue state {other:?}")))
         },
     }
+}
+
+fn parse_pull_request_response(
+    response: PullRequestResponse,
+) -> Result<PullRequestSnapshot, GithubError> {
+    let number_i32 = i32::try_from(response.number).map_err(|_| {
+        GithubError::InvalidResponse(format!(
+            "GitHub pull request number {} out of range",
+            response.number
+        ))
+    })?;
+    let number = database::types::PositiveInteger::try_from(number_i32).map_err(|_| {
+        GithubError::InvalidResponse(format!(
+            "GitHub pull request number {} must be positive",
+            response.number
+        ))
+    })?;
+    let state = match response.state.as_str() {
+        "open" => PullRequestState::Open,
+        "closed" => PullRequestState::Closed,
+        other => {
+            return Err(GithubError::InvalidResponse(format!(
+                "unexpected GitHub pull request state {other:?}"
+            )));
+        },
+    };
+    let head_sha =
+        database::types::Commit::try_from(response.head.sha.as_str()).map_err(|err| {
+            GithubError::InvalidResponse(format!("invalid pull request head.sha: {err}"))
+        })?;
+    let base_sha =
+        database::types::Commit::try_from(response.base.sha.as_str()).map_err(|err| {
+            GithubError::InvalidResponse(format!("invalid pull request base.sha: {err}"))
+        })?;
+    let Some(base_repo) = response.base.repo else {
+        return Err(GithubError::InvalidResponse(
+            "GitHub pull request missing base.repo".to_owned(),
+        ));
+    };
+    let base_repo_id = database::types::PositiveBigint::try_from(base_repo.id).map_err(|_| {
+        GithubError::InvalidResponse(format!(
+            "GitHub pull request base.repo.id {} must be positive",
+            base_repo.id
+        ))
+    })?;
+    let head_repo_id = match response.head.repo {
+        Some(head_repo) => {
+            let id = database::types::PositiveBigint::try_from(head_repo.id).map_err(|_| {
+                GithubError::InvalidResponse(format!(
+                    "GitHub pull request head.repo.id {} must be positive",
+                    head_repo.id
+                ))
+            })?;
+            Some(id)
+        },
+        None => None,
+    };
+    let author_login = match response.user {
+        Some(user) => Some(database::types::GithubActor::try_from(user.login).map_err(|err| {
+            GithubError::InvalidResponse(format!("invalid pull request user.login: {err}"))
+        })?),
+        None => None,
+    };
+    Ok(PullRequestSnapshot {
+        number,
+        state,
+        merged: response.merged,
+        draft: response.draft,
+        author_login,
+        head_sha,
+        base_sha,
+        head_repo_id,
+        base_repo_id,
+    })
 }
 fn load_tls_config(
     ca_cert_file: Option<&std::path::Path>,
@@ -3837,5 +4060,198 @@ fkNCo6xzgu++DC8bJw==
                 "message": "info",
             })
         );
+    }
+
+    #[tokio::test]
+    async fn fetch_pull_request_parses_open_closed_fork_and_not_found() {
+        const TEST_PKCS1_BODY: &str = concat!(
+            "MIIEowIBAAKCAQEAsLlVmiqtgAiSOIzJwUXwnNgXTW7g9ylwlWY9cif/Iws20EJ5",
+            "6uYBxto4b1eq6VjHeb/OHVyk3Aq/LkOqC3zVJ0IvRTIK2xAU4o6OhAoSY1nb0wdd",
+            "kIox2uPp3Zji9WnfuZ6Qr7zsCEKAEvLOE2KMcvp+865SCk/UBC1KjFbgnRDOM5yF",
+            "DAFIIh3Qlg3MwajY5iq+VDFHblDcZXCocbmQFk1Q138tpPYYDN5srXYpzBp+r4TH",
+            "qDyL9iihactCn4I0wgSDWCSZpYMpbXO/6CwqubPwIBoHZneKbqdwgm/z4KvSnjN3",
+            "fXUip0aR2hncJ6Sq2Miz+eY/EkjqQG7InzYNBwIDAQABAoIBABf0x7niVyqn/spT",
+            "q3XbuUZJtL72bOCUaYKXHXVAHsHtXzzUBhrlmxANvOC7DZwcQM4sRhCM4nxBqLDo",
+            "00BDZ9GukyHaKsaPY4VitccIZn25TKdKtFBHq4J0qtszQnDqLT3IVOy9u3FTMnFf",
+            "ILhX/5oGgvcdhlmHgMIgMZ7cmA4yYwz7oa0ogXjtbFYp/edh5kEqcai7pNt8h/M4",
+            "ZmOu0bnwf5ucHxtK5WvkywZzh63bru3M0+XNuJ2tkLb96zvTkqcAqylX3cQu6g3O",
+            "ztClFMcZJoxOD5S4qIpzJ72P4ahwMklS3xKnUQngC2LQksP/ubznaEI+dYTBlyLh",
+            "2sQ7KsECgYEA6wz35Qo9S4nbezstJT+GR7MVWRccF4MPPQElwbSAnP/dJnx7XuCX",
+            "gQ+62ark0ZPnFINkc9MtXxZD1xO+BgFbZBHnFhCPQFPVioAhWOqp64OA/H3ZRsOn",
+            "7yIgPLqzUq2bzvarq9ygtQc4LbDxUcajtzbv3BaqAtIpeRY22YLc7w8CgYEAwHmO",
+            "L/K37Gqlie1Pa6WkTn0thPWyedPu4TbeZF+1gjkRfVeQlM50eCITH2wwzska9Mqe",
+            "1ncSrcGhwN5VGNX5Nve2jLBFRDl0CjdpUl+3V6RzViReJd9RPdiU+IOghyQGXnAr",
+            "sERR1/qfPbIXqqLc0v6Z4EEYvbbBKOGS8dEkAokCgYAh7qRWz0yb/BHQT3Gr/+it",
+            "rx+01c47YrMvdlvyA9HRWGqfpLbWsouMmS27QJ151+UzI+i7g8/3+yneAb6b9VQx",
+            "NRhsKgXUHoYkUWz+/hl7o2dai/xy58n1jrKisb0zgVaN4TRVQit9Fsa4aePcj1WR",
+            "HIAyAJ+Yeqh8D4XpjqfAZwKBgQCR55NxpXznKrDyLYLXB2nWVe37rITu9UlQUFel",
+            "nyfo33nymj5vj1Ga/7mfSFR3bNuSVUazLPBr5yzHF8NKYGna0U0AuV7IqQTd+cNN",
+            "PmGtfmwwEMGN1Aux5kyHVsCJsTViwYVcyW2BW+r6ydZG886R446iALbQmYkzhEvw",
+            "I6o4gQKBgH6mGwLYH0ri8WNrOwlGp1yZKR1Yh49nDcWbgB3vWeqHgpnqm0d2Tme9",
+            "gHMD4cnG+pdSSXpZHVLyuy2tIzPbtzotLfnB739WS+IH/kJvw/3sMSYtsA40q05t",
+            "0XeOVQY63S8dsNCZuRLu5H6f1AquwhM+Ht62I2QyPsaLvSQVFPK4",
+        );
+
+        let token_mints = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token_mints_clone = std::sync::Arc::clone(&token_mints);
+        let head_sha = "1111111111111111111111111111111111111111";
+        let base_sha = "2222222222222222222222222222222222222222";
+        let app = axum::Router::new().fallback(
+            move |method: http::Method, uri: http::Uri, body: bytes::Bytes| {
+                let token_mints = std::sync::Arc::clone(&token_mints_clone);
+                async move {
+                    use axum::response::IntoResponse as _;
+
+                    if method == http::Method::POST
+                        && uri.path() == "/app/installations/777/access_tokens"
+                    {
+                        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(payload["permissions"]["pull_requests"], "read");
+                        assert_eq!(payload["repositories"], serde_json::json!(["elo"]));
+                        token_mints.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return (
+                            http::StatusCode::CREATED,
+                            axum::Json(serde_json::json!({ "token": "ghs_pr_token" })),
+                        )
+                            .into_response();
+                    }
+                    if method == http::Method::GET && uri.path() == "/repos/lorenzolfm/elo/pulls/12"
+                    {
+                        return (
+                            http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "number": 12,
+                                "state": "open",
+                                "merged": false,
+                                "draft": true,
+                                "user": { "login": "lorenzolfm" },
+                                "head": { "sha": head_sha, "repo": { "id": 100 } },
+                                "base": { "sha": base_sha, "repo": { "id": 100 } }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if method == http::Method::GET && uri.path() == "/repos/lorenzolfm/elo/pulls/13"
+                    {
+                        return (
+                            http::StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "number": 13,
+                                "state": "closed",
+                                "merged": true,
+                                "draft": false,
+                                "user": { "login": "contributor" },
+                                "head": { "sha": head_sha, "repo": { "id": 999 } },
+                                "base": { "sha": base_sha, "repo": { "id": 100 } }
+                            })),
+                        )
+                            .into_response();
+                    }
+                    if method == http::Method::GET
+                        && uri.path() == "/repos/lorenzolfm/elo/pulls/404"
+                    {
+                        return (
+                            http::StatusCode::NOT_FOUND,
+                            axum::Json(serde_json::json!({ "message": "Not Found" })),
+                        )
+                            .into_response();
+                    }
+                    if method == http::Method::GET
+                        && uri.path() == "/repos/lorenzolfm/elo/pulls/500"
+                    {
+                        return (
+                            http::StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "message": "boom" })),
+                        )
+                            .into_response();
+                    }
+                    (http::StatusCode::NOT_FOUND, "not found").into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            drop(axum::serve(listener, app).await);
+        });
+        let pem = format!(
+            "-----BEGIN RSA PRIVATE KEY-----\n{TEST_PKCS1_BODY}\n-----END RSA PRIVATE KEY-----\n"
+        );
+        let client = crate::github::client::Client::new(
+            database::types::PositiveBigint::try_from(123_456).unwrap(),
+            crate::github::jwt::AppPrivateKey::from_pem(&pem).unwrap(),
+            format!("http://127.0.0.1:{}", addr.port()).parse().unwrap(),
+            "https://garimpo.example.test".parse().unwrap(),
+            None,
+        )
+        .unwrap();
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("elo").unwrap();
+        let inst = database::types::PositiveBigint::try_from(777).unwrap();
+
+        let open = client
+            .fetch_pull_request(
+                &owner,
+                &repo,
+                Some(inst),
+                database::types::PositiveInteger::try_from(12).unwrap(),
+            )
+            .await
+            .unwrap();
+        let crate::github::client::PullRequestLookup::Found(open_pr) = open.pull_request else {
+            panic!("expected open PR");
+        };
+        assert_eq!(open_pr.state, crate::github::client::PullRequestState::Open);
+        assert!(!open_pr.merged);
+        assert!(open_pr.draft);
+        assert_eq!(open_pr.head_sha.as_str(), head_sha);
+        assert_eq!(open_pr.base_sha.as_str(), base_sha);
+        assert_eq!(open_pr.head_repo_id, Some(open_pr.base_repo_id));
+        assert_eq!(
+            open_pr.author_login.as_ref().map(database::types::GithubActor::as_str),
+            Some("lorenzolfm")
+        );
+
+        let closed = client
+            .fetch_pull_request(
+                &owner,
+                &repo,
+                Some(inst),
+                database::types::PositiveInteger::try_from(13).unwrap(),
+            )
+            .await
+            .unwrap();
+        let crate::github::client::PullRequestLookup::Found(closed_pr) = closed.pull_request else {
+            panic!("expected closed PR");
+        };
+        assert_eq!(closed_pr.state, crate::github::client::PullRequestState::Closed);
+        assert!(closed_pr.merged);
+        assert_ne!(closed_pr.head_repo_id, Some(closed_pr.base_repo_id));
+
+        let missing = client
+            .fetch_pull_request(
+                &owner,
+                &repo,
+                Some(inst),
+                database::types::PositiveInteger::try_from(404).unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.pull_request, crate::github::client::PullRequestLookup::NotFound);
+
+        let transient = client
+            .fetch_pull_request(
+                &owner,
+                &repo,
+                Some(inst),
+                database::types::PositiveInteger::try_from(500).unwrap(),
+            )
+            .await;
+        assert!(matches!(
+            transient,
+            Err(crate::github::client::GithubError::HttpStatus { status: 500, .. })
+        ));
+        assert_eq!(token_mints.load(std::sync::atomic::Ordering::SeqCst), 1);
+        server.abort();
     }
 }

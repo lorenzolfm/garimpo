@@ -70,6 +70,16 @@ pub enum ValidationError {
     InvalidTriggerScheduleBranch { path: String, value: String },
     InvalidTriggerScheduleTimeZone { path: String, value: String },
     DuplicateTriggerSchedule { path: String },
+    EmptyTriggerCommentPrefixes,
+    TooManyTriggerCommentPrefixes { count: usize, max: usize },
+    InvalidTriggerCommentPrefix { path: String, value: String },
+    DuplicateTriggerCommentPrefix { path: String, prefix: String },
+    EmptyTriggerCommentCommands,
+    DuplicateTriggerCommentCommand { path: String, command: &'static str },
+    TooManyTriggerCommentAllowedSteps { count: usize, max: usize },
+    InvalidTriggerCommentAllowedStep { path: String, value: String },
+    DuplicateTriggerCommentAllowedStep { path: String, step: String },
+    TriggerCommentAllowedStepsDisabled,
     NoTargets,
     TooManyTargets { count: usize, max: usize },
     DuplicateTargetName { path: String, name: String },
@@ -188,6 +198,46 @@ impl std::fmt::Display for ValidationError {
             Self::DuplicateTriggerSchedule { path } => write!(
                 formatter,
                 "{path} duplicates an earlier schedule with the same cron, branch, and time_zone",
+            ),
+            Self::EmptyTriggerCommentPrefixes => formatter
+                .write_str("triggers.comments.prefixes must list at least one command prefix"),
+            Self::TooManyTriggerCommentPrefixes { count, max } => write!(
+                formatter,
+                "triggers.comments.prefixes has {count} entries, exceeding maximum {max}",
+            ),
+            Self::InvalidTriggerCommentPrefix { path, value } => write!(
+                formatter,
+                "{path} {:?} must be 1..={} printable ASCII chars starting with '/'",
+                preview_value(value),
+                crate::validate::TRIGGER_COMMENT_PREFIX_MAX_LEN,
+            ),
+            Self::DuplicateTriggerCommentPrefix { path, prefix } => write!(
+                formatter,
+                "{path} duplicates comment command prefix {:?}",
+                preview_value(prefix),
+            ),
+            Self::EmptyTriggerCommentCommands => formatter.write_str(
+                "triggers.comments.commands must list at least one command when enabled",
+            ),
+            Self::DuplicateTriggerCommentCommand { path, command } => {
+                write!(formatter, "{path} duplicates comment command {command:?}")
+            },
+            Self::TooManyTriggerCommentAllowedSteps { count, max } => write!(
+                formatter,
+                "triggers.comments.allowed_steps has {count} entries, exceeding maximum {max}",
+            ),
+            Self::InvalidTriggerCommentAllowedStep { path, value } => write!(
+                formatter,
+                "{path} {:?} must be a valid ci.toml step name",
+                preview_value(value),
+            ),
+            Self::DuplicateTriggerCommentAllowedStep { path, step } => write!(
+                formatter,
+                "{path} duplicates comment allowed step {:?}",
+                preview_value(step),
+            ),
+            Self::TriggerCommentAllowedStepsDisabled => formatter.write_str(
+                "triggers.comments.allowed_steps cannot be set when allow_steps is false",
             ),
             Self::NoTargets => formatter.write_str(
                 "config must declare at least one fuzz_targets or mutation_targets entry",

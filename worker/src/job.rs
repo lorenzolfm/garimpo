@@ -2987,6 +2987,77 @@ fn merge_labels(base: &[String], extra: &[crate::config::Label]) -> Result<Vec<S
     Ok(merged)
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct EvalJobSpec {
+    #[serde(default)]
+    requested_steps: Vec<String>,
+}
+
+struct RequestedStepSelection {
+    selected_steps: std::collections::BTreeSet<String>,
+    needed_external: std::collections::BTreeSet<String>,
+}
+
+fn parse_eval_requested_steps(spec_json: &str) -> Result<Vec<String>, String> {
+    if spec_json.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let spec: EvalJobSpec = serde_json::from_str(spec_json)
+        .map_err(|error| format!("Invalid eval spec_json: {error}."))?;
+    for step in &spec.requested_steps {
+        crate::config::StepName::parse(step)
+            .map_err(|error| format!("Invalid requested_steps entry `{step}`: {error}."))?;
+    }
+    Ok(spec.requested_steps)
+}
+
+fn resolve_requested_step_selection(
+    config: &crate::config::CiConfig,
+    requested_steps: &[String],
+) -> Result<Option<RequestedStepSelection>, String> {
+    if requested_steps.is_empty() {
+        return Ok(None);
+    }
+    let step_by_name: std::collections::BTreeMap<&str, &crate::config::StepConfig> =
+        config.steps.iter().map(|step| (step.name.as_str(), step)).collect();
+    let mut selected_steps = std::collections::BTreeSet::new();
+    let mut queue = std::collections::VecDeque::new();
+    for requested in requested_steps {
+        let mut matched = false;
+        for step in &config.steps {
+            let matches_name = step.name.as_str() == requested.as_str();
+            let matches_group =
+                step.group.as_ref().is_some_and(|group| group.as_str() == requested.as_str());
+            if matches_name || matches_group {
+                matched = true;
+                if selected_steps.insert(step.name.as_str().to_owned()) {
+                    queue.push_back(step.name.as_str());
+                }
+            }
+        }
+        if !matched {
+            return Err(format!("requested opt-in step `{requested}` was not found in ci.toml"));
+        }
+    }
+    let mut needed_external = std::collections::BTreeSet::new();
+    while let Some(step_name) = queue.pop_front() {
+        let Some(step) = step_by_name.get(step_name) else {
+            continue;
+        };
+        for dep in &step.needs {
+            let dep_name = dep.as_str();
+            if step_by_name.contains_key(dep_name) {
+                if selected_steps.insert(dep_name.to_owned()) {
+                    queue.push_back(dep_name);
+                }
+            } else {
+                needed_external.insert(dep_name.to_owned());
+            }
+        }
+    }
+    Ok(Some(RequestedStepSelection { selected_steps, needed_external }))
+}
+
 struct PlannedEvalJobs {
     jobs: Vec<crate::proto::NewJobInput>,
     nix_count: usize,
@@ -3002,12 +3073,15 @@ fn plan_eval_jobs(
     run_context: &crate::config::RunContext,
     changed_files: &crate::changed_files::ChangedFiles,
 ) -> Result<PlannedEvalJobs, String> {
+    let requested_steps = parse_eval_requested_steps(&eval_job.spec_json)?;
+    let requested_selection = resolve_requested_step_selection(config, &requested_steps)?;
     let mut external_names = std::collections::BTreeSet::new();
     let mut nix_aliases: std::collections::BTreeMap<String, String> =
         std::collections::BTreeMap::new();
     let mut planned = Vec::with_capacity(discovered.len() + config.steps.len());
     let mut seen_names = std::collections::BTreeSet::new();
     seen_names.insert(eval_job.name.clone());
+    let mut nix_count = 0_usize;
 
     for nix_job in discovered {
         validate_planned_job_name(&nix_job.job_name, "flake check")?;
@@ -3024,6 +3098,18 @@ fn plan_eval_jobs(
         nix_aliases.insert(nix_job.flake_attr.clone(), nix_job.job_name.clone());
         nix_aliases.entry(nix_job.short_name.clone()).or_insert_with(|| nix_job.job_name.clone());
 
+        let include_nix_job = match &requested_selection {
+            None => true,
+            Some(selection) => {
+                selection.needed_external.contains(&nix_job.job_name)
+                    || selection.needed_external.contains(&nix_job.short_name)
+                    || selection.needed_external.contains(&nix_job.flake_attr)
+            },
+        };
+        if !include_nix_job {
+            continue;
+        }
+
         let report = nix_job
             .to_eval_report(".", &eval_job.required_labels)
             .map_err(|error| format!("failed to build spec for `{}`: {error}", nix_job.job_name))?;
@@ -3038,6 +3124,7 @@ fn plan_eval_jobs(
             spec_json: report.spec_json,
             max_attempts: Some(1),
         });
+        nix_count += 1;
     }
 
     config
@@ -3056,13 +3143,24 @@ fn plan_eval_jobs(
     for index in order {
         let step = &config.steps[index];
         let step_name = step.name.as_str();
-        if !step.matches_context(run_context) {
+        if let Some(selection) = &requested_selection {
+            if !selection.selected_steps.contains(step_name) {
+                skipped_steps.insert(step_name.to_owned());
+                skipped_list.push(step_name.to_owned());
+                continue;
+            }
+            if !step.matches_requested_context(run_context) {
+                skipped_steps.insert(step_name.to_owned());
+                skipped_list.push(step_name.to_owned());
+                continue;
+            }
+        } else if !step.matches_context(run_context) {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
             continue;
         }
-        let path_skipped =
-            step.when.paths.as_ref().is_some_and(|filter| !changed_files.select(filter));
+        let path_skipped = requested_selection.is_none()
+            && step.when.paths.as_ref().is_some_and(|filter| !changed_files.select(filter));
         if !path_skipped && step.needs.iter().any(|dep| skipped_steps.contains(dep.as_str())) {
             skipped_steps.insert(step_name.to_owned());
             skipped_list.push(step_name.to_owned());
@@ -3171,12 +3269,12 @@ fn plan_eval_jobs(
             planned.len() + 1,
         ));
     }
-    assert_eq!(planned.len(), discovered.len() + step_count + path_skipped_steps.len());
+    assert_eq!(planned.len(), nix_count + step_count + path_skipped_steps.len());
     assert!(planned.len() < RUN_JOBS_MAX);
 
     Ok(PlannedEvalJobs {
         jobs: planned,
-        nix_count: discovered.len(),
+        nix_count,
         step_count,
         skipped_steps: skipped_list,
         path_skipped_steps,
@@ -3478,14 +3576,23 @@ async fn execute_nix_eval(
         },
     };
 
+    let requested_steps = match parse_eval_requested_steps(&job.spec_json) {
+        Ok(steps) => steps,
+        Err(reason) => return (failed(None, reason), stats),
+    };
+    let requested_selection = match resolve_requested_step_selection(&config, &requested_steps) {
+        Ok(selection) => selection,
+        Err(reason) => return (failed(None, reason), stats),
+    };
     let run_context = match run_context_from_proto(run) {
         Ok(context) => context,
         Err(reason) => return (failed(None, reason), stats),
     };
-    let changed_files = if config
-        .steps
-        .iter()
-        .any(|step| step.when.paths.is_some() && step.matches_context(&run_context))
+    let changed_files = if requested_selection.is_none()
+        && config
+            .steps
+            .iter()
+            .any(|step| step.when.paths.is_some() && step.matches_context(&run_context))
     {
         let found =
             find_changed_files(context, clone_token, run, project, &source, &env, logs, stopper)
@@ -3506,7 +3613,12 @@ async fn execute_nix_eval(
     if has_flake == Some(false) && run.root_flake_has_x86_64_linux_checks.is_none() {
         stats.flake = FlakeObservation::Known(false);
     }
-    if has_flake == Some(true) && config.nix.should_evaluate_system(host_system) {
+    let needs_flake_eval = match &requested_selection {
+        None => true,
+        Some(selection) => !selection.needed_external.is_empty(),
+    };
+    if has_flake == Some(true) && needs_flake_eval && config.nix.should_evaluate_system(host_system)
+    {
         let eval_limits = match crate::nix::EvalLimits::for_memory_ceiling(
             context.options.memory_ceiling_mib,
             context.host.cpu_cores(),
@@ -3648,7 +3760,9 @@ async fn execute_nix_eval(
         Err(reason) => return (failed(None, reason), stats),
     };
     let mut mutation_diff_planned = false;
-    if let Some(project_cfg) = project_cfg {
+    if requested_selection.is_none()
+        && let Some(project_cfg) = project_cfg
+    {
         match crate::mutation_diff::plan_mutation_diff_job(job, run, project, &project_cfg) {
             Ok(Some(mutation_job)) => {
                 if planned.jobs.iter().any(|existing| existing.name == mutation_job.name)
@@ -11050,5 +11164,69 @@ command = "echo publish"
         assert_eq!(summary(&ending).0, "succeeded", "{log_text}");
         assert!(log_text.contains(&format!("RUN={host}:release")), "{log_text}");
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn plan_eval_jobs_filters_to_requested_opt_in_comment_steps_and_dependencies() {
+        let mut eval_job = crate::proto::Job {
+            id: 1,
+            run_id: 1,
+            name: "nix-eval".to_owned(),
+            kind: i32::from(crate::proto::JobKind::NixEval),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: vec!["homelab-2".to_owned()],
+            spec_json: serde_json::json!({ "requested_steps": ["heavy-e2e"] }).to_string(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 1,
+            max_attempts: 1,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            replaced_by_run_id: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: None,
+        };
+        let toml = r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "unit"
+command = "cargo test"
+
+[[steps]]
+name = "build-bin"
+command = "cargo build"
+when.paths = ["src/**"]
+
+[[steps]]
+name = "heavy-e2e"
+needs = ["build-bin"]
+command = "cargo test --ignored"
+when.event = ["comment"]
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let pr_ctx = crate::config::RunContext::pull_request("refs/pull/7/head");
+        let changed = crate::changed_files::ChangedFiles::Known(vec!["README.md".to_owned()]);
+        let planned =
+            crate::job::plan_eval_jobs(&eval_job, &[], &config, &pr_ctx, &changed).unwrap();
+        let names: Vec<&str> = planned.jobs.iter().map(|job| job.name.as_str()).collect();
+        assert_eq!(names, ["build-bin", "heavy-e2e"]);
+        assert_eq!(planned.step_count, 2);
+        assert_eq!(planned.jobs[1].depends_on, ["build-bin"]);
+
+        eval_job.spec_json = serde_json::json!({ "requested_steps": ["missing"] }).to_string();
+        let Err(error) = crate::job::plan_eval_jobs(&eval_job, &[], &config, &pr_ctx, &changed)
+        else {
+            panic!("expected unknown requested step error");
+        };
+        assert!(error.contains("missing"), "{error}");
     }
 }

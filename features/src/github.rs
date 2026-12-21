@@ -469,6 +469,180 @@ impl crate::outbox::Message for SyncProjectConfig {
     const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CommentTriggerCommand {
+    Retest,
+    TestAll,
+    TestStep { step: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvePullRequestComment {
+    project_id: database::types::ProjectId,
+    pull_request_number: database::types::PositiveInteger,
+    comment_id: database::types::PositiveBigint,
+    sender_login: database::types::GithubActor,
+    sender_is_bot: Option<bool>,
+    command: CommentTriggerCommand,
+    delivery_id: String,
+}
+
+impl ResolvePullRequestComment {
+    #[must_use]
+    pub const fn new(
+        project_id: database::types::ProjectId,
+        pull_request_number: database::types::PositiveInteger,
+        comment_id: database::types::PositiveBigint,
+        sender_login: database::types::GithubActor,
+        sender_is_bot: Option<bool>,
+        command: CommentTriggerCommand,
+        delivery_id: String,
+    ) -> Self {
+        Self {
+            project_id,
+            pull_request_number,
+            comment_id,
+            sender_login,
+            sender_is_bot,
+            command,
+            delivery_id,
+        }
+    }
+
+    #[must_use]
+    pub const fn project_id(&self) -> database::types::ProjectId {
+        self.project_id
+    }
+
+    #[must_use]
+    pub const fn pull_request_number(&self) -> database::types::PositiveInteger {
+        self.pull_request_number
+    }
+
+    #[must_use]
+    pub const fn comment_id(&self) -> database::types::PositiveBigint {
+        self.comment_id
+    }
+
+    #[must_use]
+    pub const fn sender_login(&self) -> &database::types::GithubActor {
+        &self.sender_login
+    }
+
+    #[must_use]
+    pub const fn sender_is_bot(&self) -> Option<bool> {
+        self.sender_is_bot
+    }
+
+    #[must_use]
+    pub const fn command(&self) -> &CommentTriggerCommand {
+        &self.command
+    }
+
+    #[must_use]
+    pub fn delivery_id(&self) -> &str {
+        &self.delivery_id
+    }
+}
+
+impl serde::Serialize for ResolvePullRequestComment {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            project_id: i64,
+            pull_request_number: i32,
+            comment_id: i64,
+            sender_login: &'a str,
+            #[serde(default, skip_serializing_if = "Option::is_none")]
+            sender_is_bot: Option<bool>,
+            command: &'a CommentTriggerCommand,
+            delivery_id: &'a str,
+        }
+        Wire {
+            project_id: *self.project_id,
+            pull_request_number: *self.pull_request_number,
+            comment_id: *self.comment_id,
+            sender_login: self.sender_login.as_str(),
+            sender_is_bot: self.sender_is_bot,
+            command: &self.command,
+            delivery_id: &self.delivery_id,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ResolvePullRequestComment {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Wire {
+            project_id: i64,
+            pull_request_number: i32,
+            comment_id: i64,
+            sender_login: String,
+            #[serde(default)]
+            sender_is_bot: Option<bool>,
+            command: CommentTriggerCommand,
+            delivery_id: String,
+        }
+        let wire = Wire::deserialize(deserializer)?;
+        let project_id =
+            database::types::ProjectId::try_from(wire.project_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid project_id {}: {error}",
+                    wire.project_id
+                ))
+            })?;
+        let pull_request_number = database::types::PositiveInteger::try_from(
+            wire.pull_request_number,
+        )
+        .map_err(|error| {
+            <D::Error as serde::de::Error>::custom(format!(
+                "invalid pull_request_number {}: {error}",
+                wire.pull_request_number
+            ))
+        })?;
+        let comment_id =
+            database::types::PositiveBigint::try_from(wire.comment_id).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!(
+                    "invalid comment_id {}: {error}",
+                    wire.comment_id
+                ))
+            })?;
+        let sender_login =
+            database::types::GithubActor::try_from(wire.sender_login).map_err(|error| {
+                <D::Error as serde::de::Error>::custom(format!("invalid sender_login: {error}"))
+            })?;
+        if let CommentTriggerCommand::TestStep { ref step } = wire.command
+            && (step.is_empty() || step.len() > project_config::TRIGGER_COMMENT_STEP_MAX_LEN)
+        {
+            return Err(<D::Error as serde::de::Error>::custom(format!(
+                "invalid requested step {step:?}"
+            )));
+        }
+        if wire.delivery_id.is_empty() || wire.delivery_id.len() > WEBHOOK_METADATA_BYTES_MAX {
+            return Err(<D::Error as serde::de::Error>::custom("invalid delivery_id"));
+        }
+        Ok(Self {
+            project_id,
+            pull_request_number,
+            comment_id,
+            sender_login,
+            sender_is_bot: wire.sender_is_bot,
+            command: wire.command,
+            delivery_id: wire.delivery_id,
+        })
+    }
+}
+
+impl crate::outbox::Message for ResolvePullRequestComment {
+    const ADDRESS: crate::outbox::Address =
+        crate::outbox::Address::new("github-resolve-pr-comment");
+    const KIND: crate::outbox::Kind = crate::outbox::Kind::Lasting;
+    const CONCURRENCY: crate::outbox::Concurrency = crate::outbox::Concurrency::Serial;
+}
+
 #[derive(Clone, Copy)]
 enum ConfigSyncDedup {
     Unclaimed,
@@ -531,12 +705,17 @@ pub(crate) async fn enqueue_project_config_sync_if_absent(
     enqueue_project_config_sync(connection, project_id, ConfigSyncDedup::AnyLive).await
 }
 
-async fn accepts_additional_push(
+enum TriggerConfigLookup {
+    Loaded(Box<project_config::ProjectConfig>),
+    Missing,
+    Invalid,
+}
+
+async fn load_project_config_for_triggers(
     connection: &mut database::ReadConnection<'_>,
     project: &database::queries::ci_projects::Project,
-    push: &project_config::PushEvent,
-) -> Result<bool, database::Error> {
-    assert_ne!(push.branch(), Some(&*project.default_branch));
+    repo_url: &str,
+) -> Result<TriggerConfigLookup, database::Error> {
     let config = match project.config_override_toml.as_deref() {
         Some(raw) => project_config::parse_project_override(raw),
         None => Ok(None),
@@ -546,7 +725,7 @@ async fn accepts_additional_push(
             let Some(raw) =
                 database::queries::ci_projects::get_synced_config(connection, project.id).await?
             else {
-                return Ok(push.is_tag());
+                return Ok(TriggerConfigLookup::Missing);
             };
             project_config::parse(&raw)
         },
@@ -554,17 +733,30 @@ async fn accepts_additional_push(
         Err(error) => Err(error),
     };
     let Ok(config) = config else {
-        tracing::warn!(project = project.slug.as_str(), "invalid project config for push triggers");
-        return Ok(false);
+        tracing::warn!(project = project.slug.as_str(), "invalid project config for triggers");
+        return Ok(TriggerConfigLookup::Invalid);
     };
-    if !config.project().matches_github_project(project.slug.as_str(), push.repo_url()) {
+    if !config.project().matches_github_project(project.slug.as_str(), repo_url) {
         tracing::warn!(
             project = project.slug.as_str(),
-            "push trigger config belongs to another project"
+            "trigger config belongs to another project"
         );
-        return Ok(false);
+        return Ok(TriggerConfigLookup::Invalid);
     }
-    Ok(push.matches_ci_triggers(config.triggers()))
+    Ok(TriggerConfigLookup::Loaded(Box::new(config)))
+}
+
+async fn accepts_additional_push(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    push: &project_config::PushEvent,
+) -> Result<bool, database::Error> {
+    assert_ne!(push.branch(), Some(&*project.default_branch));
+    match load_project_config_for_triggers(connection, project, push.repo_url()).await? {
+        TriggerConfigLookup::Loaded(config) => Ok(push.matches_ci_triggers(config.triggers())),
+        TriggerConfigLookup::Missing => Ok(push.is_tag()),
+        TriggerConfigLookup::Invalid => Ok(false),
+    }
 }
 
 #[must_use]
@@ -1633,6 +1825,7 @@ pub enum IngestWebhookOutcome {
     Deduplicated { delivery_id: String, run_id: database::types::RunId },
     Ignored { delivery_id: String, reason: String },
     Rejected { delivery_id: String, reason: String },
+    Queued { delivery_id: String },
     Accepted(AcceptedWebhook),
 }
 
@@ -1675,7 +1868,8 @@ type IngestedWebhook = (
     Vec<crate::metrics::TerminalJobEvent>,
 );
 
-pub(crate) fn effective_trusted<'a>(
+#[must_use]
+pub fn effective_trusted<'a>(
     project: &'a database::queries::ci_projects::Project,
     trusted_senders: &TrustedSenders,
 ) -> Vec<&'a database::types::GithubActor> {
@@ -2133,7 +2327,9 @@ fn webhook_metric_result(outcome: &IngestWebhookOutcome) -> crate::metrics::Webh
         IngestWebhookOutcome::Deduplicated { .. } => crate::metrics::WebhookResult::Deduplicated,
         IngestWebhookOutcome::Ignored { .. } => crate::metrics::WebhookResult::Ignored,
         IngestWebhookOutcome::Rejected { .. } => crate::metrics::WebhookResult::Rejected,
-        IngestWebhookOutcome::Accepted(_) => crate::metrics::WebhookResult::Accepted,
+        IngestWebhookOutcome::Queued { .. } | IngestWebhookOutcome::Accepted(_) => {
+            crate::metrics::WebhookResult::Accepted
+        },
     }
 }
 
@@ -2193,7 +2389,7 @@ fn enrich_metadata_from_event(
     {
         metadata.github_repo_id = Some(repo_id);
     }
-    metadata.head_sha = metadata_text(event.commit_sha());
+    metadata.head_sha = event.commit_sha().and_then(metadata_text);
     if let Some(sender) = event.sender_login() {
         metadata.actor = metadata_text(sender);
     }
@@ -2210,6 +2406,9 @@ fn enrich_metadata_from_event(
             }
         },
         project_config::WebhookEvent::CheckRerun(_) => {},
+        project_config::WebhookEvent::IssueComment(comment) => {
+            metadata.ref_name = Some(format!("refs/pull/{}/head", comment.pull_request_number()));
+        },
     }
 }
 
@@ -2228,6 +2427,18 @@ fn build_delivery_outcome_record<'a>(
                 run_id: Some(accepted.run_id),
                 deduplicated_run_id: None,
                 job_id: Some(accepted.job_id),
+                payload,
+            }
+        },
+        IngestWebhookOutcome::Queued { .. } => {
+            database::queries::github_webhook_deliveries::WebhookDeliveryOutcomeRecord {
+                status: database::types::WebhookDeliveryStatus::Accepted,
+                reason: Some("queued for pull request comment resolution"),
+                http_status: 202,
+                metadata,
+                run_id: None,
+                deduplicated_run_id: None,
+                job_id: None,
                 payload,
             }
         },
@@ -2562,7 +2773,8 @@ async fn ingest_github_webhook_inner(
         | IngestWebhookOutcome::BadRequest(_)
         | IngestWebhookOutcome::Duplicate { .. }
         | IngestWebhookOutcome::Ignored { .. }
-        | IngestWebhookOutcome::Rejected { .. } => {},
+        | IngestWebhookOutcome::Rejected { .. }
+        | IngestWebhookOutcome::Queued { .. } => {},
     }
     Ok((outcome, project_slug, superseded_events))
 }
@@ -2753,41 +2965,68 @@ async fn evaluate_parsed_webhook_in_tx(
         .map(database::types::GithubActor::as_str)
         .collect();
     let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
-    let sync_config = if let project_config::WebhookEvent::Push(push) = event {
-        let branch = push.branch();
-        if branch.is_some()
-            && trust == project_config::TrustCheck::Trusted
-            && let Ok(input) = build_push_run_input(&project, push)
-        {
-            database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
-        }
-        let is_default = branch == Some(&*project.default_branch);
-        if !is_default && !accepts_additional_push(connection, &project, push).await? {
-            let reason = if push.is_tag() {
-                "tag excluded by push triggers"
-            } else {
-                "push to a branch other than the default branch"
+    let mut parsed_comment_command: Option<CommentTriggerCommand> = None;
+    let sync_config = match event {
+        project_config::WebhookEvent::Push(push) => {
+            let branch = push.branch();
+            if branch.is_some()
+                && trust == project_config::TrustCheck::Trusted
+                && let Ok(input) = build_push_run_input(&project, push)
+            {
+                database::queries::mcp_actions::remember_push(connection, repo_id, &input).await?;
+            }
+            let is_default = branch == Some(&*project.default_branch);
+            if !is_default && !accepts_additional_push(connection, &project, push).await? {
+                let reason = if push.is_tag() {
+                    "tag excluded by push triggers"
+                } else {
+                    "push to a branch other than the default branch"
+                };
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    ref_name = push.ref_name(),
+                    reason,
+                    "ignored GitHub push"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason: reason.to_owned(),
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
+            }
+            is_default
+        },
+        project_config::WebhookEvent::IssueComment(comment) => {
+            let Some(command) = match_issue_comment_command(connection, &project, comment).await?
+            else {
+                let reason = "comment does not match a configured trigger command".to_owned();
+                tracing::info!(
+                    delivery_id = delivery_id_ref.as_str(),
+                    project = project.slug.as_str(),
+                    pr_number = comment.pull_request_number().get(),
+                    comment_id = comment.comment_id().map(std::num::NonZeroU64::get),
+                    "ignored GitHub pull request comment"
+                );
+                return Ok(EvaluatedWebhook {
+                    outcome: IngestWebhookOutcome::Ignored {
+                        delivery_id: delivery_id_ref.as_str().to_owned(),
+                        reason,
+                    },
+                    project_slug,
+                    superseded_events: Vec::new(),
+                    metadata,
+                });
             };
-            tracing::info!(
-                delivery_id = delivery_id_ref.as_str(),
-                project = project.slug.as_str(),
-                ref_name = push.ref_name(),
-                reason,
-                "ignored GitHub push"
-            );
-            return Ok(EvaluatedWebhook {
-                outcome: IngestWebhookOutcome::Ignored {
-                    delivery_id: delivery_id_ref.as_str().to_owned(),
-                    reason: reason.to_owned(),
-                },
-                project_slug,
-                superseded_events: Vec::new(),
-                metadata,
-            });
-        }
-        is_default
-    } else {
-        false
+            parsed_comment_command = Some(command);
+            false
+        },
+        project_config::WebhookEvent::PullRequest(_)
+        | project_config::WebhookEvent::CheckRerun(_) => false,
     };
 
     if effective_trusted.is_empty() {
@@ -2846,6 +3085,25 @@ async fn evaluate_parsed_webhook_in_tx(
                 metadata,
             });
         },
+        project_config::WebhookEvent::IssueComment(comment) => {
+            let command = parsed_comment_command
+                .unwrap_or_else(|| unreachable!("issue comment command matched above"));
+            let outcome = handle_issue_comment_in_tx(
+                connection,
+                delivery_id_ref.as_str(),
+                event_name_ref.as_str(),
+                &project,
+                comment,
+                command,
+            )
+            .await?;
+            return Ok(EvaluatedWebhook {
+                outcome,
+                project_slug,
+                superseded_events: Vec::new(),
+                metadata,
+            });
+        },
         project_config::WebhookEvent::Push(push) => build_push_run_input(&project, push),
         project_config::WebhookEvent::PullRequest(pull_request) => {
             build_pull_request_run_input(&project, pull_request)
@@ -2887,7 +3145,8 @@ async fn evaluate_parsed_webhook_in_tx(
             });
             (source, before)
         },
-        project_config::WebhookEvent::CheckRerun(_) => unreachable!("handled above"),
+        project_config::WebhookEvent::CheckRerun(_)
+        | project_config::WebhookEvent::IssueComment(_) => unreachable!("handled above"),
     };
     if let Some(original) = original
         && let Some(latest) = database::queries::github_webhook_deliveries::latest_head_after(
@@ -3211,6 +3470,155 @@ async fn handle_check_rerun_in_tx(
     }
 }
 
+async fn match_issue_comment_command(
+    connection: &mut database::ReadConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+    comment: &project_config::IssueCommentEvent,
+) -> Result<Option<CommentTriggerCommand>, database::Error> {
+    let Some(line) = comment.command_line() else {
+        return Ok(None);
+    };
+    let TriggerConfigLookup::Loaded(config) =
+        load_project_config_for_triggers(connection, project, comment.repo_url()).await?
+    else {
+        return Ok(None);
+    };
+    let Some(comments) = config.triggers().comments() else {
+        return Ok(None);
+    };
+    Ok(comments.parse_command(line).map(|parsed| match parsed {
+        project_config::ParsedCommentCommand::Retest => CommentTriggerCommand::Retest,
+        project_config::ParsedCommentCommand::TestAll => CommentTriggerCommand::TestAll,
+        project_config::ParsedCommentCommand::TestStep { step } => {
+            CommentTriggerCommand::TestStep { step }
+        },
+    }))
+}
+
+async fn handle_issue_comment_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &str,
+    event_name: &str,
+    project: &database::queries::ci_projects::Project,
+    comment: &project_config::IssueCommentEvent,
+    command: CommentTriggerCommand,
+) -> Result<IngestWebhookOutcome, database::Error> {
+    assert!(project.enabled);
+    assert!(project.installation_id.is_some());
+
+    let Some(raw_sender) = comment.sender_login() else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "webhook payload is missing sender.login".to_owned(),
+        });
+    };
+    let sender_login = match database::types::GithubActor::try_from(raw_sender.to_owned()) {
+        Ok(actor) => actor,
+        Err(error) => {
+            return Ok(IngestWebhookOutcome::Rejected {
+                delivery_id: delivery_id.to_owned(),
+                reason: format!("invalid sender.login: {error}"),
+            });
+        },
+    };
+    let Ok(raw_pr_number) = i32::try_from(comment.pull_request_number().get()) else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "pull_request number exceeds positive integer range".to_owned(),
+        });
+    };
+    let Ok(pull_request_number) = database::types::PositiveInteger::try_from(raw_pr_number) else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "pull_request number must be positive".to_owned(),
+        });
+    };
+    let Some(comment_id_nonzero) = comment.comment_id() else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "webhook payload is missing comment.id".to_owned(),
+        });
+    };
+    let Ok(raw_comment_id) = i64::try_from(comment_id_nonzero.get()) else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "comment id exceeds positive bigint range".to_owned(),
+        });
+    };
+    let Ok(comment_id) = database::types::PositiveBigint::try_from(raw_comment_id) else {
+        return Ok(IngestWebhookOutcome::Rejected {
+            delivery_id: delivery_id.to_owned(),
+            reason: "comment id must be positive".to_owned(),
+        });
+    };
+
+    let message = ResolvePullRequestComment::new(
+        project.id,
+        pull_request_number,
+        comment_id,
+        sender_login,
+        comment.sender_is_bot(),
+        command,
+        delivery_id.to_owned(),
+    );
+    let outgoing = crate::outbox::Outgoing::new(&message).unwrap_or_else(|error| {
+        unreachable!("ResolvePullRequestComment is a tiny JSON payload: {error}")
+    });
+    let message_id = crate::outbox::send(connection, &outgoing).await?;
+    tracing::info!(
+        delivery_id,
+        event = event_name,
+        project = project.slug.as_str(),
+        project_id = *project.id,
+        pr_number = *pull_request_number,
+        comment_id = *comment_id,
+        outbox_id = *message_id,
+        "queued pull request comment command for outbox resolution"
+    );
+    Ok(IngestWebhookOutcome::Queued { delivery_id: delivery_id.to_owned() })
+}
+
+pub async fn requeue_eligible_jobs_for_run(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<Option<database::types::JobId>, database::Error> {
+    requeue_eligible_jobs(connection, run_id).await
+}
+
+pub async fn enqueue_initial_run_check_reports(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+    job_id: database::types::JobId,
+) -> Result<(), database::Error> {
+    enqueue_run_check_run_report(connection, run_id, CheckRunStage::Queued).await?;
+    enqueue_check_run_report(connection, job_id, CheckRunStage::Queued).await
+}
+
+pub fn build_comment_pull_request_run_input(
+    project: &database::queries::ci_projects::Project,
+    pr_number: database::types::PositiveInteger,
+    head_sha: database::types::Commit,
+    base_sha: database::types::Commit,
+    actor: database::types::GithubActor,
+    sender_is_bot: Option<bool>,
+    requested_step: Option<&str>,
+) -> Result<database::queries::ci_runs::CreateRunInput, String> {
+    let ref_name = database::types::GitRefName::try_from(format!("refs/pull/{}/head", *pr_number))
+        .map_err(|error| format!("invalid ref_name: {error}"))?;
+    let trigger =
+        database::queries::ci_runs::RunTrigger::PullRequest { sender_is_bot, base_sha, pr_number };
+    let mut input = ci_input(project, trigger, ref_name, head_sha, actor);
+    if let Some(step) = requested_step {
+        let raw_spec = serde_json::json!({ "requested_steps": [step] }).to_string();
+        let spec_json = database::types::ci::JobSpecJson::parse_str(&raw_spec)
+            .map_err(|error| format!("invalid eval job spec_json: {error}"))?;
+        if let Some(job) = input.jobs.first_mut() {
+            job.spec_json = spec_json;
+        }
+    }
+    Ok(input)
+}
+
 async fn requeue_eligible_jobs(
     connection: &mut database::WriteConnection<'_>,
     run_id: database::types::RunId,
@@ -3445,6 +3853,61 @@ mod tests {
             serde_json::json!({ "job_id": 1, "run_id": 1, "stage": "queued" }),
         );
         assert!(both_ids.is_err());
+    }
+
+    #[test]
+    fn resolve_pull_request_comment_round_trips_and_rejects_invalid_fields() {
+        let valid = crate::github::ResolvePullRequestComment::new(
+            database::types::ProjectId::try_from(4).unwrap(),
+            database::types::PositiveInteger::try_from(42).unwrap(),
+            database::types::PositiveBigint::try_from(999).unwrap(),
+            database::types::GithubActor::try_from("lorenzolfm".to_owned()).unwrap(),
+            Some(false),
+            crate::github::CommentTriggerCommand::TestStep { step: "heavy-e2e".to_owned() },
+            "delivery-1".to_owned(),
+        );
+        let json = serde_json::to_value(&valid).unwrap();
+        let round_trip: crate::github::ResolvePullRequestComment =
+            serde_json::from_value(json).unwrap();
+        assert_eq!(round_trip, valid);
+
+        let retest = crate::github::ResolvePullRequestComment::new(
+            database::types::ProjectId::try_from(4).unwrap(),
+            database::types::PositiveInteger::try_from(42).unwrap(),
+            database::types::PositiveBigint::try_from(999).unwrap(),
+            database::types::GithubActor::try_from("lorenzolfm".to_owned()).unwrap(),
+            None,
+            crate::github::CommentTriggerCommand::Retest,
+            "delivery-2".to_owned(),
+        );
+        let retest_rt: crate::github::ResolvePullRequestComment =
+            serde_json::from_value(serde_json::to_value(&retest).unwrap()).unwrap();
+        assert_eq!(retest_rt, retest);
+
+        let empty_step =
+            serde_json::from_value::<crate::github::ResolvePullRequestComment>(serde_json::json!({
+                "project_id": 4,
+                "pull_request_number": 42,
+                "comment_id": 999,
+                "sender_login": "lorenzolfm",
+                "sender_is_bot": false,
+                "command": { "kind": "test_step", "step": "" },
+                "delivery_id": "delivery-3"
+            }));
+        assert!(empty_step.is_err());
+
+        let unknown_field =
+            serde_json::from_value::<crate::github::ResolvePullRequestComment>(serde_json::json!({
+                "project_id": 4,
+                "pull_request_number": 42,
+                "comment_id": 999,
+                "sender_login": "lorenzolfm",
+                "sender_is_bot": false,
+                "command": { "kind": "test_all" },
+                "delivery_id": "delivery-4",
+                "extra": true
+            }));
+        assert!(unknown_field.is_err());
     }
 
     #[test]

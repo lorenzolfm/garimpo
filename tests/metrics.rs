@@ -444,6 +444,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let outbox_ctx = garimpo::outbox::Context {
         database: runtime_db.clone(),
         github: Some(github_client),
+        trusted_senders: None,
         sentinel: None,
         notifications: None,
     };

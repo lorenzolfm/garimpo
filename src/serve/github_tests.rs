@@ -652,6 +652,9 @@ impl WalkingHarness {
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
             github: Some(std::sync::Arc::clone(&github_client)),
+            trusted_senders: Some(std::sync::Arc::new(
+                features::github::TrustedSenders::default_owner(),
+            )),
             notifications: None,
             sentinel: None,
         };
@@ -1312,6 +1315,7 @@ async fn deliver_from_another_reporter(
     let other = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(mock_client(harness.mock_addr)),
+        trusted_senders: None,
         notifications: None,
         sentinel: None,
     };
@@ -6975,6 +6979,7 @@ async fn prepare_config_sync(
     let context = garimpo::outbox::Context {
         database: harness.public_db.clone(),
         github: Some(std::sync::Arc::clone(&harness.github_client)),
+        trusted_senders: None,
         notifications: None,
         sentinel: None,
     };

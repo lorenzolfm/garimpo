@@ -75,7 +75,10 @@ pub struct ScopedSecret {
 impl ScopedSecret {
     #[must_use]
     pub fn is_allowed_for(&self, context: &crate::config::RunContext) -> bool {
-        if context.event == crate::config::TriggerEvent::PullRequest {
+        if matches!(
+            context.event,
+            crate::config::TriggerEvent::PullRequest | crate::config::TriggerEvent::Comment
+        ) {
             return false;
         }
         if self.allowed_branches.is_empty() {

@@ -320,8 +320,10 @@ pub(crate) async fn execute_step_with_masker(
         return Ok(skipped_step(step, reason));
     }
 
-    if context.event == crate::config::TriggerEvent::PullRequest
-        && let Some(secret_name) = step.secrets.first()
+    if matches!(
+        context.event,
+        crate::config::TriggerEvent::PullRequest | crate::config::TriggerEvent::Comment
+    ) && let Some(secret_name) = step.secrets.first()
     {
         return Err(StepError::SecretNotAllowedForPullRequest {
             step: step.name.as_str().to_owned(),

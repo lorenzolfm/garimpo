@@ -535,6 +535,7 @@ async fn serve(
         let outbox_context = garimpo::outbox::Context {
             database: databases.outbox.clone(),
             github: github_client.clone(),
+            trusted_senders: Some(std::sync::Arc::clone(&state.webhook_trusted_senders)),
             notifications: notification_delivery,
             sentinel: Some(sentinel_runtime),
         };

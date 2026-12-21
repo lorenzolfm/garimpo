@@ -602,6 +602,7 @@ pub enum TriggerEvent {
     Tag,
     WorkflowDispatch,
     Schedule,
+    Comment,
 }
 
 impl TriggerEvent {
@@ -613,6 +614,7 @@ impl TriggerEvent {
             Self::Tag => "tag",
             Self::WorkflowDispatch => "workflow_dispatch",
             Self::Schedule => "schedule",
+            Self::Comment => "comment",
         }
     }
 
@@ -624,6 +626,7 @@ impl TriggerEvent {
             "tag" => Some(Self::Tag),
             "workflow_dispatch" => Some(Self::WorkflowDispatch),
             "schedule" => Some(Self::Schedule),
+            "comment" => Some(Self::Comment),
             _ => None,
         }
     }
@@ -815,6 +818,16 @@ impl StepCondition {
     #[must_use]
     pub fn matches(&self, context: &RunContext) -> bool {
         let event_ok = self.event.is_empty() || self.event.contains(&context.event);
+        let branch_ok =
+            self.branch.is_empty() || self.branch.iter().any(|p| p.matches(&context.ref_name));
+        event_ok && branch_ok
+    }
+
+    #[must_use]
+    pub fn matches_requested(&self, context: &RunContext) -> bool {
+        let event_ok = self.event.is_empty()
+            || self.event.contains(&context.event)
+            || self.event.contains(&TriggerEvent::Comment);
         let branch_ok =
             self.branch.is_empty() || self.branch.iter().any(|p| p.matches(&context.ref_name));
         event_ok && branch_ok
@@ -1077,6 +1090,11 @@ pub struct StepConfig {
 impl StepConfig {
     pub(crate) fn matches_context(&self, context: &RunContext) -> bool {
         self.when.matches(context)
+            && (self.when.status != StepWhenStatus::OnFailure || !self.needs.is_empty())
+    }
+
+    pub(crate) fn matches_requested_context(&self, context: &RunContext) -> bool {
+        self.when.matches_requested(context)
             && (self.when.status != StepWhenStatus::OnFailure || !self.needs.is_empty())
     }
 }
@@ -3660,5 +3678,32 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn parses_comment_trigger_event_as_opt_in_only() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "unit"
+command = "cargo test"
+
+[[steps]]
+name = "heavy-e2e"
+command = "cargo test --ignored"
+when.event = ["comment"]
+"#,
+        )
+        .unwrap();
+        let pr = crate::config::RunContext::pull_request("refs/pull/42/head");
+        let default_names: Vec<&str> =
+            config.matching_steps(&pr).iter().map(|step| step.name.as_str()).collect();
+        assert_eq!(default_names, ["unit"]);
+
+        let heavy = config.steps.iter().find(|step| step.name.as_str() == "heavy-e2e").unwrap();
+        assert!(!heavy.matches_context(&pr));
+        assert!(heavy.matches_requested_context(&pr));
+        assert_eq!(heavy.when.event, [crate::config::TriggerEvent::Comment]);
+        assert_eq!(crate::config::TriggerEvent::Comment.as_str(), "comment");
     }
 }

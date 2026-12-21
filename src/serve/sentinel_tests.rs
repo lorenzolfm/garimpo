@@ -375,6 +375,7 @@ impl SentinelHarness {
         let outbox_context = garimpo::outbox::Context {
             database: outbox_db,
             github: None,
+            trusted_senders: None,
             notifications: None,
             sentinel: Some(runtime),
         };

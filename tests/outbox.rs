@@ -136,6 +136,7 @@ impl Worker {
             garimpo::outbox::Context {
                 database,
                 github: None,
+                trusted_senders: None,
                 sentinel: None,
                 notifications: None,
             },

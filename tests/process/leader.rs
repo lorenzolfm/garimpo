@@ -401,6 +401,7 @@ async fn the_gauges_come_from_the_leader_alone() {
         ("unhandled", "a-removed-message", 1),
         ("waiting", "deliver-notification", 0),
         ("waiting", "github-check-run", 0),
+        ("waiting", "github-resolve-pr-comment", 0),
         ("waiting", "github-sync-project-config", 0),
         ("waiting", "sentinel-github-write", 0),
         ("waiting", "sentinel-webhook-triage", 0),
