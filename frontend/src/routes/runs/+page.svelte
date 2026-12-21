@@ -29,6 +29,9 @@
     normalizeShaFilter,
     parseRunStateFilter,
     parseRunTriggerFilter,
+    runPriorityBadgeLabel,
+    runPriorityLabel,
+    runPriorityTone,
     runTimes,
     shortSha,
     stateTone,
@@ -46,6 +49,7 @@
   const runColumns: DataTableColumns = [
     { label: "run" },
     { label: "state" },
+    { label: "priority" },
     { label: "project" },
     { label: "ref" },
     { label: "commit" },
@@ -473,6 +477,30 @@
               size="sm"
               live={false}
             />
+          </td>
+          <td class="px-4 py-3">
+            {#if run.priority != null}
+              <span class="inline-flex items-center gap-1.5">
+                <StatusBadge
+                  tone={runPriorityTone(run.priority)}
+                  label={runPriorityBadgeLabel(run.priority)}
+                  title={runPriorityLabel(run)}
+                  size="sm"
+                  live={false}
+                />
+                {#if run.prSenderIsBot}
+                  <span
+                    title="Pull request opened by a bot"
+                    class="rounded-control border border-border-default bg-surface-subtle
+                           px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
+                  >
+                    bot
+                  </span>
+                {/if}
+              </span>
+            {:else}
+              <span class="font-mono text-xs text-fg-muted">—</span>
+            {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             <span class="inline-flex items-center gap-1.5">

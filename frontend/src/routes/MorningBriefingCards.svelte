@@ -8,7 +8,13 @@
     slotStatusTone,
     type BriefingViewState,
   } from "$lib/morning-briefing";
-  import { shortSha, stateTone } from "$lib/runs";
+  import {
+    runPriorityBadgeLabel,
+    runPriorityLabel,
+    runPriorityTone,
+    shortSha,
+    stateTone,
+  } from "$lib/runs";
 
   interface Props {
     state: BriefingViewState;
@@ -251,12 +257,32 @@
                         {run.shortRef} · {shortSha(run.headSha)}
                       </p>
                     </div>
-                    <StatusBadge
-                      size="sm"
-                      live={false}
-                      tone={stateTone(run.state)}
-                      label={runStateLabel(run.state)}
-                    />
+                    <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                      {#if run.priority != null}
+                        <StatusBadge
+                          size="sm"
+                          live={false}
+                          tone={runPriorityTone(run.priority)}
+                          label={runPriorityBadgeLabel(run.priority)}
+                          title={runPriorityLabel(run)}
+                        />
+                        {#if run.prSenderIsBot}
+                          <span
+                            title="Pull request opened by a bot"
+                            class="rounded-control border border-border-default bg-surface-elevated
+                                   px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
+                          >
+                            bot
+                          </span>
+                        {/if}
+                      {/if}
+                      <StatusBadge
+                        size="sm"
+                        live={false}
+                        tone={stateTone(run.state)}
+                        label={runStateLabel(run.state)}
+                      />
+                    </div>
                   </a>
                 </li>
               {/each}

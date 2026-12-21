@@ -8,7 +8,7 @@ import {
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
-import type { RunView } from "$lib/runs";
+import { runPriorityRank, type RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
 export const BRIEFING_WORKERS_MAX = 200;
@@ -109,6 +109,9 @@ export interface ActiveRunItem {
   readonly headSha: string;
   readonly state: "running" | "waiting" | "pending";
   readonly trigger: string;
+  readonly priority: RunView["priority"];
+  readonly prSenderIsBot?: boolean;
+  readonly prPriorHumanPush?: boolean;
   readonly createdAt: string | null;
   readonly startedAt: string | null;
   readonly href: string;
@@ -436,6 +439,27 @@ function deriveCapacity(
   };
 }
 
+function parsePendingCreatedMs(iso: string | null): number {
+  if (iso === null) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.POSITIVE_INFINITY : parsed;
+}
+
+function comparePendingRuns(left: ActiveRunItem, right: ActiveRunItem): number {
+  const priorityDiff = runPriorityRank(right.priority) - runPriorityRank(left.priority);
+  if (priorityDiff !== 0) {
+    return priorityDiff;
+  }
+  const leftCreated = parsePendingCreatedMs(left.createdAt);
+  const rightCreated = parsePendingCreatedMs(right.createdAt);
+  if (leftCreated !== rightCreated) {
+    return leftCreated - rightCreated;
+  }
+  return 0;
+}
+
 function deriveActiveRuns(
   runsSource: BriefingSource<readonly RunView[]>,
   projectsById: ReadonlyMap<string, BriefingProject>,
@@ -463,6 +487,9 @@ function deriveActiveRuns(
       headSha: run.headSha,
       state: run.state,
       trigger: run.trigger,
+      priority: run.priority ?? null,
+      ...(run.prSenderIsBot !== undefined ? { prSenderIsBot: run.prSenderIsBot } : {}),
+      ...(run.prPriorHumanPush !== undefined ? { prPriorHumanPush: run.prPriorHumanPush } : {}),
       createdAt: run.createdAt,
       startedAt: run.startedAt,
       href: `/runs/${encodeURIComponent(run.id)}`,
@@ -473,6 +500,8 @@ function deriveActiveRuns(
       pending.push(item);
     }
   }
+
+  pending.sort(comparePendingRuns);
 
   const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
   assertInvariant(

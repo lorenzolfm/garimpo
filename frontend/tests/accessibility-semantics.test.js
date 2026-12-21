@@ -660,6 +660,7 @@ describe("runs route accessibility", () => {
     assertAccessibleTable(tables[0], "Runs", [
       "run",
       "state",
+      "priority",
       "project",
       "ref",
       "commit",

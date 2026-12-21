@@ -1,5 +1,8 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
+import { jobStateLabel } from "$lib/labels";
+
+export type RunPriority = "high" | "normal" | "low";
 
 export type RunView = {
   id: string;
@@ -8,7 +11,7 @@ export type RunView = {
   trigger: string;
   prSenderIsBot?: boolean;
   prPriorHumanPush?: boolean;
-  priority: "high" | "normal" | "low" | null;
+  priority: RunPriority | null;
   refName: string;
   headSha: string;
   actor: string;
@@ -144,7 +147,12 @@ export function pruneUnsetDispatchInputFormData(
   }
 }
 
-export function runPriorityLabel(run: RunView): string {
+export type RunPriorityContext = Pick<
+  RunView,
+  "priority" | "trigger" | "prSenderIsBot" | "prPriorHumanPush"
+>;
+
+export function runPriorityLabel(run: RunView | RunPriorityContext): string {
   const label = `${run.priority} priority`;
   if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
   if (run.trigger !== "pull_request") return label;
@@ -155,6 +163,58 @@ export function runPriorityLabel(run: RunView): string {
   }
   return `${label} (sender type unavailable)`;
 }
+
+export function runPriorityBadgeLabel(priority: RunPriority): string {
+  switch (priority) {
+    case "high":
+      return "High";
+    case "normal":
+      return "Normal";
+    case "low":
+      return "Low";
+  }
+}
+
+export function runPriorityTone(priority: RunPriority): StatusTone {
+  switch (priority) {
+    case "high":
+      return "warning";
+    case "normal":
+    case "low":
+      return "neutral";
+  }
+}
+
+export function runPriorityRank(priority: RunPriority | null | undefined): number {
+  switch (priority) {
+    case "high":
+      return 3;
+    case "normal":
+      return 2;
+    case "low":
+      return 1;
+    default:
+      return 0;
+  }
+}
+
+export type JobStatusBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+};
+
+export function jobStatusBadge(
+  job: Pick<JobView, "state" | "replacedByRunId" | "waitsForDeployWorker">,
+): JobStatusBadge {
+  if (job.replacedByRunId !== undefined && job.replacedByRunId.trim().length > 0) {
+    return { tone: "neutral", label: "Replaced" };
+  }
+  if (job.waitsForDeployWorker === true) {
+    return { tone: stateTone(job.state), label: "Waiting for a deploy worker" };
+  }
+  return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
+}
+
 export type JobResourceUsageView = {
   peakMemoryMib: number | null;
   cpuTimeMs: string | null;
