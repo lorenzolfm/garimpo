@@ -109,12 +109,12 @@
         </span>
 
         {#if projectControls !== null}
-          <label class="flex items-center gap-2 text-xs text-fg-secondary">
+          <label class="flex min-w-0 max-w-full items-center gap-2 text-xs text-fg-secondary">
             <span class="font-mono uppercase tracking-wider text-fg-muted">project</span>
             <SelectField
               aria-label="Project"
               size="sm"
-              class="w-auto font-mono"
+              class="min-w-0 w-auto font-mono"
               value={projectControls.selectedSlug}
               onchange={(event) => selectProject(event.currentTarget.value)}
             >

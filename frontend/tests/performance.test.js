@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
@@ -1539,7 +1540,7 @@ describe("project observability route and layout", () => {
     assert.match(emptyProjectsHtml, /aria-labelledby="page-title"/);
     assert.match(
       emptyProjectsHtml,
-      /surface-card rounded-card border border-border-subtle[\s\S]*No projects registered yet/,
+      /<section[^>]*surface-card[^>]*>\s*<div[^>]*>\s*<p[^>]*>No projects registered yet/,
     );
     assert.match(
       emptyProjectsHtml,
@@ -1588,19 +1589,14 @@ describe("project observability route and layout", () => {
         },
       },
     });
-    assert.doesNotMatch(emptySectionsBody, /surface-card[^"]*border-border-default/);
+    const emptySectionsHtml = stripComments(emptySectionsBody);
+    assert.doesNotMatch(emptySectionsHtml, /surface-card[^"]*border-border-default/);
+    assert.match(emptySectionsHtml, /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No completed checks/);
     assert.match(
-      emptySectionsBody,
-      /surface-card rounded-card border border-border-subtle[\s\S]*No completed checks/,
+      emptySectionsHtml,
+      /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No enrolled machines found\./,
     );
-    assert.match(
-      emptySectionsBody,
-      /surface-card rounded-card border border-border-subtle[\s\S]*No enrolled machines found\./,
-    );
-    assert.match(
-      emptySectionsBody,
-      /surface-card rounded-card border border-border-subtle[\s\S]*No tracked insights/,
-    );
+    assert.match(emptySectionsHtml, /<div[^>]*surface-card[^>]*>\s*<p[^>]*>\s*No tracked insights/);
 
     const { body: readyBody } = render(performancePage, {
       props: {
@@ -1681,8 +1677,12 @@ describe("project observability route and layout", () => {
     assert.equal(checkRowTags.length, 2);
     for (const tag of checkRowTags) {
       assert.doesNotMatch(tag, /cursor-pointer/);
-      assert.doesNotMatch(tag, /onclick/);
     }
+    const dashboard = new URL(
+      "../src/lib/components/performance/PerformanceDashboard.svelte",
+      import.meta.url,
+    );
+    assert.doesNotMatch(readFileSync(dashboard, "utf8"), /<tr\b[^>]*\bonclick\s*=/);
     assert.match(
       markup,
       new RegExp(
@@ -1737,7 +1737,8 @@ describe("project observability route and layout", () => {
     assert.match(chartHtml, /min-h-9[^>]*>\s*Table\s*<\/button>/);
     assert.match(chartHtml, /min-h-9[^>]*>\s*Track\s*<\/button>/);
     assert.match(chartHtml, /data-annotation="1"[^>]*min-h-9/);
-    assert.match(chartHtml, /h-20[^>]*data-annotation-rail/);
-    assert.match(chartHtml, /top:\s*40px/);
+    assert.match(chartHtml, /grid-cols-1 gap-y-1[^>]*data-annotation-rail/);
+    assert.match(chartHtml, /grid-row:\s*1[^>]*>\s*<button[^>]*data-annotation="1"/);
+    assert.match(chartHtml, /grid-row:\s*2[^>]*>\s*<button[^>]*data-annotation="2"/);
   });
 });

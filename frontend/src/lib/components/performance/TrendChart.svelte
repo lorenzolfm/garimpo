@@ -550,7 +550,7 @@
       <div class="flex flex-col gap-1.5">
         {#if annotationLayout.items.length > 0}
           <div
-            class={`relative ml-14 ${annotationLayout.rowCount > 1 ? "h-20" : "h-10"}`}
+            class="ml-14 grid grid-cols-1 gap-y-1 pb-1"
             bind:clientWidth={railWidth}
             data-annotation-rail
           >
@@ -560,10 +560,10 @@
               {@const extra = item.annotations.length - 1}
               {@const isOpen = item === openAnnotation}
               <div
-                class="absolute flex"
+                class="relative col-start-1 flex"
                 style:left={`${100 * item.leftRatio}%`}
                 style:width={`${100 * annotationLayout.widthRatio}%`}
-                style:top={`${item.row * 40}px`}
+                style:grid-row={item.row + 1}
                 style:justify-content={item.leftRatio === 0
                   ? "start"
                   : item.leftRatio === 1 - annotationLayout.widthRatio
