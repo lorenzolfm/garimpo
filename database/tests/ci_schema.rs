@@ -363,6 +363,51 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
+        "push run with a pull request prior human push",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+           version, created_at, updated_at, pr_prior_human_push
+         )
+         SELECT uuidv7(), project_id, 'push', ref_name, repeat('b', 40), actor, state,
+           version, created_at, updated_at, TRUE
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "human pull request run with a prior human push",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, pr_sender_is_bot, pr_prior_human_push
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', repeat('b', 40),
+           head_sha, 1, actor, state, version, created_at, updated_at, FALSE, TRUE
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "bot pull request run forging pr_prior_human_push without a recorded human push",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, pr_sender_is_bot, pr_prior_human_push
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', repeat('b', 40),
+           head_sha, 1, actor, state, version, created_at, updated_at, TRUE, TRUE
+         FROM runs",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pull request prior human push overwritten after assignment",
+        "INSERT INTO runs (
+           public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+           actor, state, version, created_at, updated_at, pr_sender_is_bot
+         )
+         SELECT uuidv7(), project_id, 'pull_request', 'refs/pull/1/head', repeat('b', 40),
+           head_sha, 1, actor, state, version, created_at, updated_at, TRUE
+         FROM runs;
+         UPDATE runs SET pr_prior_human_push = TRUE WHERE trigger_event = 'pull_request'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "run priority overwritten after assignment",
         "UPDATE runs SET priority = 'low'",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
