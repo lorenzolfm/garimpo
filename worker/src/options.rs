@@ -31,15 +31,13 @@ const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN <= CI_SLOT_MEMORY_MIB_DEFAULT);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_DEFAULT <= CI_SLOT_MEMORY_MIB_MAX);
 const _: () = assert!(BATCH_SLOT_BASELINE_MEMORY_MIB > 0);
 const _: () = assert!(BATCH_MAX_CPU_MILLICORES_MIN > 0);
-const _: () = assert!(
-    BATCH_MAX_CPU_MILLICORES_MIN <= runner::spec::DEFAULT_MAX_CPU_MILLICORES.get()
-        && runner::spec::DEFAULT_MAX_CPU_MILLICORES.get() <= BATCH_MAX_CPU_MILLICORES_MAX
-);
+const _: () =
+    assert!(BATCH_MAX_CPU_MILLICORES_MIN <= runner::spec::DEFAULT_MAX_CPU_MILLICORES.get());
+const _: () =
+    assert!(runner::spec::DEFAULT_MAX_CPU_MILLICORES.get() <= BATCH_MAX_CPU_MILLICORES_MAX);
 const _: () = assert!(BATCH_MAX_MEMORY_MIB_MIN > 0);
-const _: () = assert!(
-    BATCH_MAX_MEMORY_MIB_MIN <= runner::spec::DEFAULT_MAX_MEMORY_MIB.get()
-        && runner::spec::DEFAULT_MAX_MEMORY_MIB.get() <= BATCH_MAX_MEMORY_MIB_MAX
-);
+const _: () = assert!(BATCH_MAX_MEMORY_MIB_MIN <= runner::spec::DEFAULT_MAX_MEMORY_MIB.get());
+const _: () = assert!(runner::spec::DEFAULT_MAX_MEMORY_MIB.get() <= BATCH_MAX_MEMORY_MIB_MAX);
 
 pub const CI_SLOT_MEMORY_DEFAULT: std::num::NonZeroU32 =
     std::num::NonZeroU32::MIN.saturating_add(CI_SLOT_MEMORY_MIB_DEFAULT - 1);

@@ -145,10 +145,12 @@ export interface ShardCycleCoverageView {
   coveredShards: number[];
 }
 
+export type RunStateName = "pending" | "running" | "succeeded" | "failed" | "cancelled";
+
 export interface ScheduleLastRunView {
   runId: string;
   runPublicId: string;
-  state: string;
+  state: RunStateName;
   startedAt: string | null;
   finishedAt: string | null;
   failureReason: string | null;
@@ -170,7 +172,7 @@ export interface ScheduleView {
   shardCount: number | null;
   nextShard: number | null;
   shardCoverage: ShardCycleCoverageView | null;
-  lastRun?: ScheduleLastRunView | null;
+  lastRun: ScheduleLastRunView | null;
 }
 
 export interface SlotView {

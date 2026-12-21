@@ -1482,6 +1482,21 @@ async fn k8s_client_submit_distinguishes_cluster_refusals_from_server_errors() {
             })
             .to_string(),
         },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
+            status: 422,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "status": "Failure",
+                "reason": "Invalid",
+                "message": "é".repeat(5_000),
+            })
+            .to_string(),
+        },
     ];
 
     let (addr, server_task) = spawn_mock_k8s(replies).await.unwrap();
@@ -1523,6 +1538,17 @@ async fn k8s_client_submit_distinguishes_cluster_refusals_from_server_errors() {
         other => panic!("expected KubernetesApi for 500 error, got {other:?}"),
     }
 
+    let oversized = client.submit(&spec).await.unwrap_err();
+    match oversized {
+        runner::RunnerError::JobRefused { status, reason, message } => {
+            assert_eq!(status, 422);
+            assert_eq!(reason, "Invalid");
+            assert!(message.len() <= 4_096);
+            assert_ne!(message, "");
+        },
+        other => panic!("expected bounded JobRefused for oversized message, got {other:?}"),
+    }
+
     let stats = server_task.await.unwrap().unwrap();
-    assert_eq!(stats.recorded.len(), 6);
+    assert_eq!(stats.recorded.len(), 8);
 }

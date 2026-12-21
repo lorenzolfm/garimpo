@@ -41,6 +41,7 @@ import {
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
+  type RunStateName,
   type ScheduleLastRunView,
   type ScheduleView,
   type ShardCycleCoverageView,
@@ -265,6 +266,25 @@ function shardCoverageView(
   };
 }
 
+function runStateName(state: RunState, context: string): RunStateName {
+  switch (state) {
+    case RunState.PENDING:
+      return "pending";
+    case RunState.RUNNING:
+      return "running";
+    case RunState.SUCCEEDED:
+      return "succeeded";
+    case RunState.FAILED:
+      return "failed";
+    case RunState.CANCELLED:
+      return "cancelled";
+    default:
+      throw new InvalidResponseError(
+        `Unexpected RunState enum value in ${context}: ${String(state)}`,
+      );
+  }
+}
+
 function scheduleLastRunView(
   lastRun: ScheduleLastRun | undefined,
   schedulePublicId: string,
@@ -272,15 +292,23 @@ function scheduleLastRunView(
   if (lastRun === undefined) {
     return null;
   }
-  const runId = requirePositiveId(lastRun.runId, `Schedule ${schedulePublicId} last_run`);
+  const context = `Schedule ${schedulePublicId} last_run`;
+  const runId = requirePositiveId(lastRun.runId, context);
+  if (!isValidUuid(lastRun.runPublicId)) {
+    throw new InvalidResponseError(`${context} has invalid run_public_id`);
+  }
+  const state = runStateName(lastRun.state, context);
   const failureReason =
     lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
       ? lastRun.failureReason.trim()
       : null;
+  if (failureReason !== null && state !== "failed") {
+    throw new InvalidResponseError(`${context} has failure_reason on non-failed state '${state}'`);
+  }
   return {
     runId,
     runPublicId: lastRun.runPublicId,
-    state: enumName(RunState, lastRun.state),
+    state,
     startedAt: iso(lastRun.startedAt),
     finishedAt: iso(lastRun.finishedAt),
     failureReason,

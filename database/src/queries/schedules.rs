@@ -448,14 +448,125 @@ pub async fn list_enabled_schedules_for_project(
         .await
 }
 
+pub const SCHEDULE_FAILURE_REASON_BYTES_MAX: usize = 1_024;
+
+const _: () = assert!(SCHEDULE_FAILURE_REASON_BYTES_MAX > 0);
+const _: () =
+    assert!(SCHEDULE_FAILURE_REASON_BYTES_MAX <= crate::types::SUMMARY_MARKDOWN_BYTES_MAX);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScheduleLastRunLifecycle {
+    Pending,
+    Running {
+        started_at: time::OffsetDateTime,
+    },
+    Succeeded {
+        started_at: time::OffsetDateTime,
+        finished_at: time::OffsetDateTime,
+    },
+    Failed {
+        started_at: time::OffsetDateTime,
+        finished_at: time::OffsetDateTime,
+        failure_reason: Option<String>,
+    },
+    Cancelled {
+        started_at: Option<time::OffsetDateTime>,
+        finished_at: time::OffsetDateTime,
+    },
+}
+
+impl ScheduleLastRunLifecycle {
+    #[must_use]
+    pub const fn state(&self) -> crate::types::RunState {
+        match self {
+            Self::Pending => crate::types::RunState::Pending,
+            Self::Running { .. } => crate::types::RunState::Running,
+            Self::Succeeded { .. } => crate::types::RunState::Succeeded,
+            Self::Failed { .. } => crate::types::RunState::Failed,
+            Self::Cancelled { .. } => crate::types::RunState::Cancelled,
+        }
+    }
+
+    #[must_use]
+    pub const fn started_at(&self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Pending => None,
+            Self::Running { started_at }
+            | Self::Succeeded { started_at, .. }
+            | Self::Failed { started_at, .. } => Some(*started_at),
+            Self::Cancelled { started_at, .. } => *started_at,
+        }
+    }
+
+    #[must_use]
+    pub const fn finished_at(&self) -> Option<time::OffsetDateTime> {
+        match self {
+            Self::Pending | Self::Running { .. } => None,
+            Self::Succeeded { finished_at, .. }
+            | Self::Failed { finished_at, .. }
+            | Self::Cancelled { finished_at, .. } => Some(*finished_at),
+        }
+    }
+
+    #[must_use]
+    pub fn failure_reason(&self) -> Option<&str> {
+        match self {
+            Self::Failed { failure_reason, .. } => failure_reason.as_deref(),
+            Self::Pending
+            | Self::Running { .. }
+            | Self::Succeeded { .. }
+            | Self::Cancelled { .. } => None,
+        }
+    }
+
+    fn from_run_row(
+        run: &crate::queries::runs::RunRow,
+        failure_reason: Option<String>,
+    ) -> Result<Self, crate::Error> {
+        match (run.state, run.started_at, run.finished_at) {
+            (crate::types::RunState::Pending, None, None) => Ok(Self::Pending),
+            (crate::types::RunState::Running, Some(started_at), None) => {
+                Ok(Self::Running { started_at })
+            },
+            (crate::types::RunState::Succeeded, Some(started_at), Some(finished_at)) => {
+                Ok(Self::Succeeded { started_at, finished_at })
+            },
+            (crate::types::RunState::Failed, Some(started_at), Some(finished_at)) => {
+                Ok(Self::Failed { started_at, finished_at, failure_reason })
+            },
+            (crate::types::RunState::Cancelled, started_at, Some(finished_at)) => {
+                Ok(Self::Cancelled { started_at, finished_at })
+            },
+            (state, started_at, finished_at) => {
+                Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "run {} violates runs_state: state={state:?} started_at={started_at:?} \
+                         finished_at={finished_at:?}",
+                        *run.id,
+                    )
+                    .into(),
+                )))
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScheduleLastRun {
     pub run_id: crate::types::RunId,
     pub run_public_id: crate::types::Uuidv7,
-    pub state: crate::types::RunState,
-    pub started_at: Option<time::OffsetDateTime>,
-    pub finished_at: Option<time::OffsetDateTime>,
-    pub failure_reason: Option<String>,
+    pub lifecycle: ScheduleLastRunLifecycle,
+}
+
+fn extract_schedule_failure_reason(summary: &crate::types::SummaryMarkdown) -> Option<String> {
+    let first_line = summary.as_str().lines().map(str::trim).find(|line| !line.is_empty())?;
+    let bounded = &first_line[..first_line.floor_char_boundary(SCHEDULE_FAILURE_REASON_BYTES_MAX)];
+    let trimmed = bounded.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    assert!(trimmed.len() <= SCHEDULE_FAILURE_REASON_BYTES_MAX);
+    Some(trimmed.to_owned())
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -545,10 +656,13 @@ pub async fn list_last_runs_for_schedules(
             .load_at_most(connection, failed_count)
             .await?;
         for job in failing_jobs {
-            let reason = match job.summary_markdown {
-                Some(summary) => summary.into_string(),
-                None => format!("{} ended as {}", job.name.as_str(), job.state.as_str()),
-            };
+            let reason = job
+                .summary_markdown
+                .as_ref()
+                .and_then(extract_schedule_failure_reason)
+                .unwrap_or_else(|| {
+                    format!("{} ended as {}", job.name.as_str(), job.state.as_str())
+                });
             failure_reasons.insert(job.run_id, reason);
         }
     }
@@ -557,21 +671,11 @@ pub async fn list_last_runs_for_schedules(
         let Some(run) = runs_by_id.get(&run_id) else {
             unreachable!("slots.run_id references an existing run");
         };
-        let failure_reason = if run.state == crate::types::RunState::Failed {
-            failure_reasons.get(&run_id).cloned()
-        } else {
-            None
-        };
+        let lifecycle =
+            ScheduleLastRunLifecycle::from_run_row(run, failure_reasons.get(&run_id).cloned())?;
         result.insert(
             schedule_id,
-            ScheduleLastRun {
-                run_id: run.id,
-                run_public_id: run.public_id,
-                state: run.state,
-                started_at: run.started_at,
-                finished_at: run.finished_at,
-                failure_reason,
-            },
+            ScheduleLastRun { run_id: run.id, run_public_id: run.public_id, lifecycle },
         );
     }
     assert!(result.len() <= ids.len());
@@ -1525,5 +1629,28 @@ async fn reconcile_terminal_run(
         crate::types::RunState::Succeeded
         | crate::types::RunState::Failed
         | crate::types::RunState::Cancelled => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn extract_schedule_failure_reason_takes_bounded_first_non_empty_line() {
+        let multi = crate::types::SummaryMarkdown::try_from(
+            "\n  first failure line  \nsecond line\nthird line".to_owned(),
+        )
+        .unwrap();
+        assert_eq!(
+            super::extract_schedule_failure_reason(&multi).as_deref(),
+            Some("first failure line"),
+        );
+
+        let long = crate::types::SummaryMarkdown::try_from("é".repeat(2_000)).unwrap();
+        let extracted = super::extract_schedule_failure_reason(&long).unwrap();
+        assert!(extracted.len() <= super::SCHEDULE_FAILURE_REASON_BYTES_MAX);
+        assert_ne!(extracted, "");
+
+        let blank = crate::types::SummaryMarkdown::try_from("   \n  \t  ".to_owned()).unwrap();
+        assert_eq!(super::extract_schedule_failure_reason(&blank), None);
     }
 }

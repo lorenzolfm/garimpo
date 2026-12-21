@@ -62,10 +62,10 @@ fn proto_schedule_last_run(
     crate::proto::ScheduleLastRun {
         run_id: *last_run.run_id,
         run_public_id: last_run.run_public_id.to_string(),
-        state: crate::grpc::domain::proto_run_state(last_run.state),
-        started_at: last_run.started_at.map(crate::grpc::timestamp),
-        finished_at: last_run.finished_at.map(crate::grpc::timestamp),
-        failure_reason: last_run.failure_reason.clone(),
+        state: crate::grpc::domain::proto_run_state(last_run.lifecycle.state()),
+        started_at: last_run.lifecycle.started_at().map(crate::grpc::timestamp),
+        finished_at: last_run.lifecycle.finished_at().map(crate::grpc::timestamp),
+        failure_reason: last_run.lifecycle.failure_reason().map(str::to_owned),
     }
 }
 

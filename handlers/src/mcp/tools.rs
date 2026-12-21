@@ -1462,10 +1462,10 @@ fn map_schedule_last_run(
     McpScheduleLastRunOutput {
         run_id: *last_run.run_id,
         run_public_id: last_run.run_public_id.to_string(),
-        state: last_run.state.as_str().to_owned(),
-        started_at: last_run.started_at.map(format_timestamp),
-        finished_at: last_run.finished_at.map(format_timestamp),
-        failure_reason: last_run.failure_reason.clone(),
+        state: last_run.lifecycle.state().as_str().to_owned(),
+        started_at: last_run.lifecycle.started_at().map(format_timestamp),
+        finished_at: last_run.lifecycle.finished_at().map(format_timestamp),
+        failure_reason: last_run.lifecycle.failure_reason().map(str::to_owned),
     }
 }
 

@@ -86,7 +86,7 @@ pub enum ApplyPreparedConfigOutcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreparedTarget {
     name: database::types::TargetName,
-    kind: database::types::JobKind,
+    kind: database::types::BatchKind,
     image: Option<database::types::NonEmptyText>,
     cpu_millicores: database::types::PositiveInteger,
     memory_mib: database::types::PositiveInteger,
@@ -148,7 +148,7 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
         };
         targets.push(PreparedTarget {
             name,
-            kind: database::types::JobKind::Fuzz,
+            kind: database::types::BatchKind::Fuzz,
             image,
             cpu_millicores,
             memory_mib,
@@ -179,7 +179,7 @@ fn prepare_config_sync(raw_toml: &str) -> Result<PreparedProjectConfig, String> 
         };
         targets.push(PreparedTarget {
             name,
-            kind: database::types::JobKind::Mutation,
+            kind: database::types::BatchKind::Mutation,
             image,
             cpu_millicores,
             memory_mib,
@@ -255,8 +255,10 @@ pub async fn validate_prepared_config_in_tx(
         .map(|target| crate::batch::BatchTargetResources {
             name: target.name.as_str(),
             kind: target.kind,
-            cpu_millicores: target.cpu_millicores,
-            memory_mib: target.memory_mib,
+            resources: crate::batch::BatchResourceRequest {
+                cpu_millicores: target.cpu_millicores,
+                memory_mib: target.memory_mib,
+            },
         })
         .collect();
     match crate::batch::check_config_targets_fit_batch_lanes(connection, project_id, &targets)
@@ -346,7 +348,7 @@ async fn write_synced_config(
         let upsert_target = database::queries::projects::UpsertTarget {
             project_id: project.id,
             name: target.name.clone(),
-            kind: target.kind,
+            kind: target.kind.into_job_kind(),
             image: target.image.clone(),
             cpu_millicores: target.cpu_millicores,
             memory_mib: target.memory_mib,

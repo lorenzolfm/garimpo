@@ -621,6 +621,12 @@ pub struct ActiveBatchLaneWorker {
     pub lane: crate::types::ci::BatchLaneCapacity,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveBatchFleet {
+    pub lane_workers: Vec<ActiveBatchLaneWorker>,
+    pub has_unreported_worker: bool,
+}
+
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
 struct ActiveBatchLaneWorkerRow {
@@ -642,30 +648,44 @@ pub async fn get_active_worker_by_name(
     row.map(Worker::from_row).transpose()
 }
 
-pub async fn list_active_batch_lane_workers(
+pub async fn list_active_batch_fleet(
     connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<ActiveBatchLaneWorker>, crate::Error> {
+) -> Result<ActiveBatchFleet, crate::Error> {
     let rows: Vec<ActiveBatchLaneWorkerRow> = crate::schema::workers::table
         .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
-        .filter(crate::schema::workers::batch_max_cpu_millicores.is_not_null())
-        .filter(crate::schema::workers::batch_max_memory_mib.is_not_null())
+        .filter(crate::schema::workers::cap_fuzz.eq(Some(true)))
         .order(crate::schema::workers::name.asc())
         .select(ActiveBatchLaneWorkerRow::as_select())
         .load_up_to(connection, ACTIVE_BATCH_WORKERS_MAX_NZ)
         .await?;
-    let mut workers = Vec::with_capacity(rows.len());
+    let mut lane_workers = Vec::with_capacity(rows.len());
+    let mut has_unreported_worker = rows.len() == usize::from(ACTIVE_BATCH_WORKERS_MAX);
     for row in rows {
-        let (Some(max_cpu_millicores), Some(max_memory_mib)) =
-            (row.batch_max_cpu_millicores, row.batch_max_memory_mib)
-        else {
-            unreachable!("filtered batch_max_cpu_millicores and batch_max_memory_mib IS NOT NULL");
-        };
-        workers.push(ActiveBatchLaneWorker {
-            name: row.name,
-            lane: crate::types::ci::BatchLaneCapacity { max_cpu_millicores, max_memory_mib },
-        });
+        match (row.batch_max_cpu_millicores, row.batch_max_memory_mib) {
+            (Some(max_cpu_millicores), Some(max_memory_mib)) => {
+                lane_workers.push(ActiveBatchLaneWorker {
+                    name: row.name,
+                    lane: crate::types::ci::BatchLaneCapacity {
+                        max_cpu_millicores,
+                        max_memory_mib,
+                    },
+                });
+            },
+            (None, None) => {
+                has_unreported_worker = true;
+            },
+            (cpu, mem) => {
+                return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                    format!(
+                        "worker {} has unpaired batch_lane cpu={cpu:?} memory={mem:?}",
+                        row.name.as_str(),
+                    )
+                    .into(),
+                )));
+            },
+        }
     }
-    Ok(workers)
+    Ok(ActiveBatchFleet { lane_workers, has_unreported_worker })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1069,7 +1069,7 @@ memory_mib = 1536
     let update_err = schedules
         .update_schedule(with_bearer(
             crate::proto::UpdateScheduleRequest {
-                public_id: disabled.public_id,
+                public_id: disabled.public_id.clone(),
                 kind: Some(mutation_choice()),
                 capacity_unit: "homelab-2".to_owned(),
                 days_of_week: Some(every_day()),
@@ -1086,4 +1086,97 @@ memory_mib = 1536
     assert_eq!(update_err.code(), tonic::Code::FailedPrecondition);
     assert!(update_err.message().contains("garimpo-mutants"), "{}", update_err.message());
     assert!(update_err.message().contains("1536 MiB"), "{}", update_err.message());
+
+    let paused_update = schedules
+        .update_schedule(with_bearer(
+            crate::proto::UpdateScheduleRequest {
+                public_id: disabled.public_id,
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 180,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: false,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+    assert!(!paused_update.enabled);
+
+    let (pg, pg_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(pg_conn);
+    let null_fuzz_err = pg
+        .execute("UPDATE workers SET cap_fuzz = NULL WHERE name = 'homelab-2'", &[])
+        .await
+        .unwrap_err();
+    assert_eq!(
+        null_fuzz_err.as_db_error().and_then(|db| db.constraint()),
+        Some("workers_batch_lane_requires_fuzz"),
+    );
+
+    let legacy_token = pair_batch_worker(&served.grpc_url, "homelab-legacy", None).await;
+    assert_ne!(legacy_token, "");
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "elo".to_owned(),
+            config_toml: oversized_toml.to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let tiny_toml = r#"
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "elo-mutants"
+image = "ghcr.io/lorenzolfm/elo-mutants:latest"
+tool = "cargo_mutants"
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 500
+memory_mib = 512
+"#;
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "elo".to_owned(),
+            config_toml: tiny_toml.to_owned(),
+        })
+        .await
+        .unwrap();
+    schedules
+        .create_schedule(with_bearer(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 240,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: true,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap();
+    let pinned_sync_err = projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "elo".to_owned(),
+            config_toml: oversized_toml.to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(pinned_sync_err.code(), tonic::Code::InvalidArgument);
+    assert!(pinned_sync_err.message().contains("homelab-2"), "{}", pinned_sync_err.message());
 }

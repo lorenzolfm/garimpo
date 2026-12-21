@@ -964,20 +964,30 @@ fn read_k8s_env(name: &'static str) -> Result<String, crate::error::RunnerError>
     Ok(trimmed.to_owned())
 }
 
+fn truncate_utf8(raw: &str, max_bytes: usize) -> String {
+    let end = raw.floor_char_boundary(max_bytes);
+    raw[..end].to_owned()
+}
+
 fn parse_api_error_parts(status: http::StatusCode, body: &[u8]) -> (u16, String, String) {
-    if let Ok(parsed) = serde_json::from_slice::<K8sStatusResponse>(body) {
-        return (
-            status.as_u16(),
-            parsed.reason.unwrap_or_else(|| status.to_string()),
-            parsed.message.unwrap_or_default(),
-        );
-    }
-    let truncated = &body[..body.len().min(API_ERROR_BODY_BYTES_MAX)];
-    (
-        status.as_u16(),
-        status.canonical_reason().unwrap_or("Unknown").to_owned(),
-        String::from_utf8_lossy(truncated).into_owned(),
-    )
+    let (reason, message) = if let Ok(parsed) = serde_json::from_slice::<K8sStatusResponse>(body) {
+        (
+            truncate_utf8(
+                &parsed.reason.unwrap_or_else(|| status.to_string()),
+                API_ERROR_BODY_BYTES_MAX,
+            ),
+            truncate_utf8(&parsed.message.unwrap_or_default(), API_ERROR_BODY_BYTES_MAX),
+        )
+    } else {
+        let truncated = &body[..body.len().min(API_ERROR_BODY_BYTES_MAX)];
+        (
+            status.canonical_reason().unwrap_or("Unknown").to_owned(),
+            truncate_utf8(&String::from_utf8_lossy(truncated), API_ERROR_BODY_BYTES_MAX),
+        )
+    };
+    assert!(reason.len() <= API_ERROR_BODY_BYTES_MAX);
+    assert!(message.len() <= API_ERROR_BODY_BYTES_MAX);
+    (status.as_u16(), reason, message)
 }
 
 fn parse_api_error(status: http::StatusCode, body: &[u8]) -> crate::error::RunnerError {

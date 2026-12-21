@@ -2352,5 +2352,30 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.match(html, /href="\/runs\/404"/);
     assert.match(html, /#404/);
     assert.match(html, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
+
+    assert.throws(
+      () =>
+        serverScheduleLib.scheduleView({
+          ...scheduleProto,
+          lastRun: { ...scheduleProto.lastRun, state: 0 },
+        }),
+      /Unexpected RunState/,
+    );
+    assert.throws(
+      () =>
+        serverScheduleLib.scheduleView({
+          ...scheduleProto,
+          lastRun: { ...scheduleProto.lastRun, runPublicId: "" },
+        }),
+      /invalid run_public_id/,
+    );
+    assert.throws(
+      () =>
+        serverScheduleLib.scheduleView({
+          ...scheduleProto,
+          lastRun: { ...scheduleProto.lastRun, state: 3, failureReason: "stale error" },
+        }),
+      /failure_reason on non-failed state/,
+    );
   });
 });

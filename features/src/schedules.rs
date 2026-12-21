@@ -837,22 +837,24 @@ pub async fn update_schedule(
             else {
                 unreachable!("schedules.project_id references an existing project");
             };
-            if request.enabled && !project.enabled {
-                return Ok(UpdateScheduleOutcome::ProjectDisabled);
-            }
-            let next_kind = match request.kind {
-                ScheduleKindRequest::Fuzz => database::types::BatchKind::Fuzz,
-                ScheduleKindRequest::Mutation { .. } => database::types::BatchKind::Mutation,
-            };
-            if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
-                connection,
-                project.id,
-                next_kind,
-                &request.capacity_unit,
-            )
-            .await?
-            {
-                return Ok(UpdateScheduleOutcome::TargetExceedsBatchLane(reason));
+            if request.enabled {
+                if !project.enabled {
+                    return Ok(UpdateScheduleOutcome::ProjectDisabled);
+                }
+                let next_kind = match request.kind {
+                    ScheduleKindRequest::Fuzz => database::types::BatchKind::Fuzz,
+                    ScheduleKindRequest::Mutation { .. } => database::types::BatchKind::Mutation,
+                };
+                if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+                    connection,
+                    project.id,
+                    next_kind,
+                    &request.capacity_unit,
+                )
+                .await?
+                {
+                    return Ok(UpdateScheduleOutcome::TargetExceedsBatchLane(reason));
+                }
             }
 
             let planned = if request.enabled {

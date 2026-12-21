@@ -378,18 +378,19 @@ impl Context {
     }
 }
 
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "worker capability probe holds independent runtime flags"
-)]
+#[derive(Debug, Clone, Copy)]
+struct BatchLane {
+    max_cpu_millicores: std::num::NonZeroU32,
+    max_memory_mib: std::num::NonZeroU32,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct Probe {
     host: crate::HostInfo,
     nix: bool,
     nix_eval_jobs: bool,
     podman: bool,
-    fuzz: bool,
-    batch_lane: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
+    batch_lane: Option<BatchLane>,
 }
 
 impl Probe {
@@ -414,9 +415,9 @@ impl Probe {
 
     const fn capabilities(self) -> crate::proto::WorkerCapabilities {
         let batch_lane = match self.batch_lane {
-            Some((cpu, mem)) => Some(crate::proto::BatchLaneCapacity {
-                max_cpu_millicores: cpu.get(),
-                max_memory_mib: mem.get(),
+            Some(lane) => Some(crate::proto::BatchLaneCapacity {
+                max_cpu_millicores: lane.max_cpu_millicores.get(),
+                max_memory_mib: lane.max_memory_mib.get(),
             }),
             None => None,
         };
@@ -425,7 +426,7 @@ impl Probe {
             nix_eval_jobs: self.nix_eval_jobs,
             podman: self.podman,
             docker: false,
-            fuzz: self.fuzz,
+            fuzz: self.batch_lane.is_some(),
             batch_lane,
         }
     }
@@ -911,22 +912,24 @@ pub async fn serve_with_runtime(
             let runner = crate::batch::BatchRunner::from_backend(batch_cfg, &local_jobs_dir)
                 .map_err(Error::Batch)?;
             let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
-            Some(BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule })
+            let lane = BatchLane {
+                max_cpu_millicores: batch_cfg.max_cpu_millicores,
+                max_memory_mib: batch_cfg.max_memory_mib,
+            };
+            Some((BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule }, lane))
         } else {
             None
         }
     } else {
         None
     };
+    let (batch, batch_lane) = match batch {
+        Some((runtime, lane)) => (Some(runtime), Some(lane)),
+        None => (None, None),
+    };
     let podman =
         batch.as_ref().is_some_and(|rt| matches!(rt.runner, crate::batch::BatchRunner::Podman(_)));
-    let fuzz = batch.is_some();
-    let batch_lane = if fuzz {
-        options.batch.as_ref().map(|cfg| (cfg.max_cpu_millicores, cfg.max_memory_mib))
-    } else {
-        None
-    };
-    let probe = Probe { host, nix, nix_eval_jobs, podman, fuzz, batch_lane };
+    let probe = Probe { host, nix, nix_eval_jobs, podman, batch_lane };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())
@@ -939,7 +942,7 @@ pub async fn serve_with_runtime(
     let bearer = credential(&options, &channel, probe).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
-    let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, fuzz);
+    let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, batch_lane.is_some());
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
@@ -999,7 +1002,7 @@ pub async fn serve_with_runtime(
         nix = probe.nix,
         nix_eval_jobs = probe.nix_eval_jobs,
         podman = probe.podman,
-        fuzz = probe.fuzz,
+        fuzz = probe.batch_lane.is_some(),
         nix_daemon_socket = ?context.nix_daemon.as_ref().map(crate::nix_daemon::DaemonSocket::path),
         "garimpo-worker is online and leasing jobs"
     );
