@@ -1,46 +1,39 @@
-export type ProjectTabId =
-  "overview" | "fuzzing" | "mutants" | "observability" | "notifications" | "secrets" | "webhooks";
+export const PROJECT_TABS = Object.freeze([
+  { id: "overview", label: "Overview" },
+  { id: "fuzzing", label: "Fuzzing" },
+  { id: "mutants", label: "Mutants" },
+  { id: "observability", label: "Observability" },
+  { id: "notifications", label: "Notifications" },
+  { id: "secrets", label: "Secrets" },
+  { id: "webhooks", label: "Webhooks" },
+] as const);
 
-export interface ProjectTabDefinition {
-  readonly id: ProjectTabId;
-  readonly label: string;
-  readonly pathSuffix: string;
+type ProjectTabDefinition = (typeof PROJECT_TABS)[number];
+type ProjectTabId = ProjectTabDefinition["id"];
+
+function projectTabPath(slug: string, tabId: ProjectTabId): string {
+  const root = `/projects/${slug}`;
+  return tabId === "overview" ? root : `${root}/${tabId}`;
 }
 
-export const PROJECT_TABS: readonly ProjectTabDefinition[] = Object.freeze([
-  { id: "overview", label: "Overview", pathSuffix: "" },
-  { id: "fuzzing", label: "Fuzzing", pathSuffix: "/fuzzing" },
-  { id: "mutants", label: "Mutants", pathSuffix: "/mutants" },
-  { id: "observability", label: "Observability", pathSuffix: "/observability" },
-  { id: "notifications", label: "Notifications", pathSuffix: "/notifications" },
-  { id: "secrets", label: "Secrets", pathSuffix: "/secrets" },
-  { id: "webhooks", label: "Webhooks", pathSuffix: "/webhooks" },
-]);
-
 export function projectTabHref(slug: string, tab: ProjectTabDefinition): string {
-  return `/projects/${slug}${tab.pathSuffix}`;
+  return projectTabPath(slug, tab.id);
 }
 
 export function isProjectTabActive(tabId: ProjectTabId, routeId: string | null): boolean {
-  switch (tabId) {
-    case "overview":
-      return routeId === "/projects/[slug]";
-    case "fuzzing":
-      return (
-        routeId === "/projects/[slug]/fuzzing" ||
-        routeId === "/projects/[slug]/crashes/[artifactId]"
-      );
-    case "mutants":
-      return routeId === "/projects/[slug]/mutants";
-    case "observability":
-      return routeId === "/projects/[slug]/observability";
-    case "notifications":
-      return routeId === "/projects/[slug]/notifications";
-    case "secrets":
-      return routeId === "/projects/[slug]/secrets";
-    case "webhooks":
-      return routeId === "/projects/[slug]/webhooks";
+  if (routeId === "/projects/[slug]/crashes/[artifactId]") {
+    return tabId === "fuzzing";
   }
+  return routeId === projectTabPath("[slug]", tabId);
+}
+
+export function scrollToProjectTab(
+  rail: Pick<HTMLElement, "clientWidth" | "scrollTo">,
+  tab: Pick<HTMLElement, "offsetLeft" | "offsetWidth">,
+  behavior: ScrollBehavior,
+) {
+  const left = tab.offsetLeft + (tab.offsetWidth - rail.clientWidth) / 2;
+  rail.scrollTo({ left, behavior });
 }
 
 export interface HorizontalScrollMetrics {

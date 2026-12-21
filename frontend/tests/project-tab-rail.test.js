@@ -141,6 +141,18 @@ describe("project tab rail helpers", () => {
     );
   });
 
+  it("scrolls only the rail horizontally when revealing the current tab", () => {
+    /** @type {unknown[]} */
+    const calls = [];
+    const rail = {
+      clientWidth: 321,
+      /** @param {unknown} options */
+      scrollTo: (options) => calls.push(options),
+    };
+    projectTabs.scrollToProjectTab(rail, { offsetLeft: 400, offsetWidth: 100 }, "smooth");
+    assert.deepEqual(calls, [{ left: 289.5, behavior: "smooth" }]);
+  });
+
   it("uses auto scroll on initial load or reduced motion and smooth otherwise", () => {
     assert.equal(projectTabs.resolveTabScrollBehavior(false, true), "auto");
     assert.equal(projectTabs.resolveTabScrollBehavior(true, true), "auto");

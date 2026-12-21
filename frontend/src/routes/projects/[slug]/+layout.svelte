@@ -8,6 +8,7 @@
     PROJECT_TABS,
     projectTabHref,
     resolveTabScrollBehavior,
+    scrollToProjectTab,
     type HorizontalScrollFades,
   } from "$lib/project-tabs";
   import type { LayoutProps } from "./$types";
@@ -69,14 +70,14 @@
     }
 
     const activeTab = rail.querySelector<HTMLElement>('[aria-current="page"]');
-    if (activeTab && typeof activeTab.scrollIntoView === "function") {
+    if (activeTab) {
       const prefersReducedMotion =
         typeof window !== "undefined" &&
         typeof window.matchMedia === "function" &&
         window.matchMedia("(prefers-reduced-motion: reduce)").matches;
       const behavior = resolveTabScrollBehavior(prefersReducedMotion, !hasScrolledInitialTab);
       hasScrolledInitialTab = true;
-      activeTab.scrollIntoView({ behavior, block: "nearest", inline: "center" });
+      scrollToProjectTab(rail, activeTab, behavior);
     }
     updateScrollFades();
   });
@@ -158,8 +159,8 @@
       <div
         bind:this={tabRail}
         onscroll={updateScrollFades}
-        class="no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto overscroll-x-contain
-               whitespace-nowrap snap-x snap-proximity scroll-px-10"
+        class="relative no-scrollbar flex flex-nowrap items-center gap-1 overflow-x-auto
+               overscroll-x-contain whitespace-nowrap snap-x snap-proximity scroll-px-10"
       >
         {#each PROJECT_TABS as tab (tab.id)}
           {@const active = isProjectTabActive(tab.id, routeId)}
