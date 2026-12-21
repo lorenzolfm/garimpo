@@ -42,8 +42,9 @@ Garimpo runs CI for trusted pushes to the project's default branch and for non-d
 they open, reopen, receive a new head commit, or are marked ready for review. After changing a PR's
 target branch, push a new commit to get a check against the current target.
 
-Trusted tag pushes also start CI by default. To limit tags or enable additional branches, add a
-`[triggers]` table to the project's `garimpo.toml` on the default branch.
+Trusted tag pushes also start CI by default. To limit tags, enable additional branches, or opt into
+CI runs on draft PRs, add a `[triggers]` table to the project's `garimpo.toml` on the default
+branch.
 
 ```toml
 [triggers]
@@ -51,11 +52,13 @@ on_push = true
 branches = ["release/*"]
 on_tag = true
 tags = ["v*"]
+on_draft_pull_request = true
 ```
 
 Patterns match the whole name without the Git ref prefix. A `*` matches any sequence, including
 slashes. An empty branch list adds no branches. An empty tag list allows all tags. Set
-`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs.
+`on_tag = false` to disable tag runs or `on_push = false` to disable additional branch runs. Set
+`on_draft_pull_request = true` to run CI on draft PRs (draft PRs are skipped by default).
 Default-branch pushes still run CI and sync the manifest. A tag with the same name never syncs it.
 In `ci.toml`, use `when.event = ["tag"]` for tag steps and `when.event = ["push"]` for branch
 steps. To limit a step to particular tags, use a full ref such as `when.branch = ["refs/tags/v*"]`.

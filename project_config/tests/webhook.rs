@@ -493,11 +493,17 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
         assert_eq!(pull_request.repo_url(), "https://github.com/lorenzolfm/elo");
         assert_eq!(pull_request.base_branch(), "main");
         assert_eq!(pull_request.number(), nonzero(42));
+        assert!(!pull_request.is_draft());
         assert_eq!(pull_request.commit_sha(), SAMPLE_SHA);
         assert_eq!(pull_request.action(), expected_action);
     }
 
-    for action_name in ["opened", "synchronize", "reopened", "ready_for_review"] {
+    for (action_name, expected_action) in [
+        ("opened", project_config::PullRequestAction::Opened),
+        ("synchronize", project_config::PullRequestAction::Synchronize),
+        ("reopened", project_config::PullRequestAction::Reopened),
+        ("ready_for_review", project_config::PullRequestAction::ReadyForReview),
+    ] {
         let draft_payload = pull_request_json(
             action_name,
             7,
@@ -506,12 +512,16 @@ fn parses_pull_request_events_and_filters_actions_and_drafts() {
             SAMPLE_SHA,
             "https://github.com/lorenzolfm/elo",
         );
-        assert_eq!(
-            project_config::parse_github_webhook("pull_request", &draft_payload),
-            Ok(project_config::ParsedWebhookEvent::Ignored(
-                project_config::IgnoreReason::PullRequestDraft,
-            )),
-        );
+        let parsed = project_config::parse_github_webhook("pull_request", &draft_payload).unwrap();
+        let project_config::ParsedWebhookEvent::Event(project_config::WebhookEvent::PullRequest(
+            draft_pr,
+        )) = parsed
+        else {
+            panic!("expected draft pull request event for {action_name}");
+        };
+        assert_eq!(draft_pr.number(), nonzero(7));
+        assert!(draft_pr.is_draft());
+        assert_eq!(draft_pr.action(), expected_action);
     }
 
     for ignored_action in ["closed", "labeled", "edited", "assigned", "converted_to_draft"] {
@@ -880,6 +890,89 @@ fn evaluates_trigger_policy_with_empty_branches_fallback_and_allowlist() {
 }
 
 #[test]
+fn evaluates_draft_pull_request_triggers_with_default_skip_and_opt_in() {
+    let draft_pr_bytes = pull_request_json(
+        "opened",
+        51,
+        true,
+        "main",
+        SAMPLE_SHA,
+        "https://github.com/lorenzolfm/sample",
+    );
+    let project_config::ParsedWebhookEvent::Event(draft_pr) =
+        project_config::parse_github_webhook("pull_request", &draft_pr_bytes).unwrap()
+    else {
+        panic!("expected draft PR event");
+    };
+
+    let default_pr_cfg =
+        config_with_triggers("https://github.com/lorenzolfm/sample", "main", false, true, &[])
+            .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&default_pr_cfg, &draft_pr),
+        project_config::TriggerDecision::Skip(project_config::SkipReason::PullRequestDraft),
+    );
+
+    let disabled_pr_cfg = project_config::parse(
+        "[project]\n\
+         slug = \"sample\"\n\
+         repo_url = \"https://github.com/lorenzolfm/sample\"\n\
+         default_branch = \"main\"\n\
+         \n\
+         [triggers]\n\
+         on_pull_request = false\n\
+         on_draft_pull_request = true\n\
+         \n\
+         [[fuzz_targets]]\n\
+         name = \"parser\"\n\
+         image = \"ghcr.io/lorenzolfm/sample:main\"\n\
+         binary = \"/targets/parser\"\n\
+         default_duration_seconds = 300\n\
+         cpu_millicores = 1000\n\
+         memory_mib = 512\n",
+    )
+    .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&disabled_pr_cfg, &draft_pr),
+        project_config::TriggerDecision::Skip(
+            project_config::SkipReason::PullRequestTriggersDisabled,
+        ),
+    );
+
+    let draft_opt_in_cfg = project_config::parse(
+        "[project]\n\
+         slug = \"sample\"\n\
+         repo_url = \"https://github.com/lorenzolfm/sample\"\n\
+         default_branch = \"main\"\n\
+         \n\
+         [triggers]\n\
+         on_pull_request = true\n\
+         on_draft_pull_request = true\n\
+         \n\
+         [[fuzz_targets]]\n\
+         name = \"parser\"\n\
+         image = \"ghcr.io/lorenzolfm/sample:main\"\n\
+         binary = \"/targets/parser\"\n\
+         default_duration_seconds = 300\n\
+         cpu_millicores = 1000\n\
+         memory_mib = 512\n",
+    )
+    .unwrap();
+    assert_eq!(
+        project_config::evaluate_trigger(&draft_opt_in_cfg, &draft_pr),
+        project_config::TriggerDecision::Trigger {
+            commit_sha: SAMPLE_SHA.to_owned(),
+            ref_name: "refs/pull/51/head".to_owned(),
+            reason: project_config::TriggerReason::PullRequest {
+                number: nonzero(51),
+                base_branch: "main".to_owned(),
+                action: project_config::PullRequestAction::Opened,
+            },
+        },
+    );
+}
+
+#[test]
 fn verifies_end_to_end_webhook_flow_against_elo_example_config() {
     let elo_config = project_config::parse(ELO_CONFIG).unwrap();
     let secret = b"homelab-elo-webhook-secret";
@@ -1020,6 +1113,7 @@ fn formats_webhook_enums_and_errors_for_display() {
         project_config::SkipReason::PushTriggersDisabled,
         project_config::SkipReason::TagTriggersDisabled,
         project_config::SkipReason::PullRequestTriggersDisabled,
+        project_config::SkipReason::PullRequestDraft,
         project_config::SkipReason::BranchNotAllowed,
         project_config::SkipReason::TagNotAllowed,
     ] {

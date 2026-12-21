@@ -548,6 +548,7 @@ pub struct PullRequestEvent {
     before_sha: Option<String>,
     base_sha: Option<String>,
     number: std::num::NonZeroU64,
+    draft: bool,
     commit_sha: String,
     action: PullRequestAction,
     sender_login: Option<String>,
@@ -607,6 +608,11 @@ impl PullRequestEvent {
     #[must_use]
     pub const fn number(&self) -> std::num::NonZeroU64 {
         self.number
+    }
+
+    #[must_use]
+    pub const fn is_draft(&self) -> bool {
+        self.draft
     }
 
     #[must_use]
@@ -831,6 +837,7 @@ pub enum SkipReason {
     PushTriggersDisabled,
     TagTriggersDisabled,
     PullRequestTriggersDisabled,
+    PullRequestDraft,
     BranchNotAllowed,
     TagNotAllowed,
     CheckRerun,
@@ -845,6 +852,7 @@ impl std::fmt::Display for SkipReason {
             Self::PullRequestTriggersDisabled => {
                 formatter.write_str("pull request triggers disabled")
             },
+            Self::PullRequestDraft => formatter.write_str("draft pull request"),
             Self::BranchNotAllowed => formatter.write_str("branch not in trigger allowlist"),
             Self::TagNotAllowed => formatter.write_str("tag not in trigger allowlist"),
             Self::CheckRerun => formatter.write_str("check rerun does not trigger a new run"),
@@ -898,6 +906,9 @@ pub fn evaluate_trigger(
         WebhookEvent::PullRequest(pull_request) => {
             if !config.triggers().on_pull_request() {
                 return TriggerDecision::Skip(SkipReason::PullRequestTriggersDisabled);
+            }
+            if pull_request.is_draft() && !config.triggers().on_draft_pull_request() {
+                return TriggerDecision::Skip(SkipReason::PullRequestDraft);
             }
             if !branch_matches_policy(config, pull_request.base_branch()) {
                 return TriggerDecision::Skip(SkipReason::BranchNotAllowed);
@@ -1246,9 +1257,6 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestActionIgnored));
     };
     let pull_request = raw.pull_request.ok_or(WebhookParseError::MissingPullRequest)?;
-    if pull_request.draft {
-        return Ok(ParsedWebhookEvent::Ignored(IgnoreReason::PullRequestDraft));
-    }
     let number = match (raw.number, pull_request.number) {
         (Some(top_level), Some(nested)) if top_level != nested => {
             return Err(WebhookParseError::MismatchedPullRequestNumber { top_level, nested });
@@ -1317,6 +1325,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         before_sha,
         base_sha,
         number,
+        draft: pull_request.draft,
         commit_sha: head.sha,
         action,
         sender_login,
