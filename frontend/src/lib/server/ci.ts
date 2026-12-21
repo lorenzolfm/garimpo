@@ -26,6 +26,7 @@ import type {
   ProjectPerformanceView,
 } from "$lib/performance";
 import {
+  DISPATCH_INPUTS_MAX,
   RUNS_SHOW_MAX,
   parseStepArtifactPath,
   type AnnotationStyle as AnnotationStyleName,
@@ -171,6 +172,8 @@ export function runView(run: Run): RunView {
 
 function dispatchInputTypeName(kind: DispatchInputType): DispatchInputTypeName {
   switch (kind) {
+    case DispatchInputType.STRING:
+      return "string";
     case DispatchInputType.BOOLEAN:
       return "boolean";
     case DispatchInputType.CHOICE:
@@ -178,11 +181,14 @@ function dispatchInputTypeName(kind: DispatchInputType): DispatchInputTypeName {
     case DispatchInputType.NUMBER:
       return "number";
     default:
-      return "string";
+      throw new InvalidResponseError(`Unknown DispatchInputType: ${String(kind)}`);
   }
 }
 
 export function dispatchInputSpecView(spec: DispatchInputSpec): DispatchInputSpecView {
+  if (spec.name.trim().length === 0) {
+    throw new InvalidResponseError("GetDispatchInputs returned a spec with an empty name.");
+  }
   return {
     name: spec.name,
     inputType: dispatchInputTypeName(spec.inputType),
@@ -199,6 +205,11 @@ export async function getDispatchInputs(
 ): Promise<DispatchInputSpecView[]> {
   const client = control();
   const response = await unary(client, client.getDispatchInputs, { projectId, branch });
+  if (response.inputs.length > DISPATCH_INPUTS_MAX) {
+    throw new InvalidResponseError(
+      `GetDispatchInputs returned ${response.inputs.length} inputs, max ${DISPATCH_INPUTS_MAX}.`,
+    );
+  }
   return response.inputs.map(dispatchInputSpecView);
 }
 

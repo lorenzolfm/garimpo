@@ -355,7 +355,11 @@ pub(crate) async fn execute_step_with_masker(
         .keys()
         .filter(|name| project_config::is_valid_dispatch_input_name(name))
         .map(|name| project_config::dispatch_input_env_key(name))
-        .filter(|key| !crate::config::is_reserved_env_key(key) && !secret_keys.contains(key))
+        .filter(|key| {
+            !crate::config::is_reserved_env_key(key)
+                && !secret_keys.contains(key)
+                && !step.env.keys().any(|env_key| env_key.as_str() == key)
+        })
         .collect();
     let forwarded_env_keys: Vec<String> = step
         .env

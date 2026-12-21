@@ -8,6 +8,10 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/runs")} */
 let runsLib;
+/** @type {typeof import("../src/lib/server/ci")} */
+let serverCi;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/control").DispatchInputType} */
+let DispatchInputType;
 /** @type {import("svelte").Component<any>} */
 let DispatchRunModal;
 
@@ -18,7 +22,13 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
-  runsLib = await vite.ssrLoadModule("/src/lib/runs.ts");
+  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
+  );
+  serverCi = /** @type {typeof import("../src/lib/server/ci")} */ (
+    await vite.ssrLoadModule("/src/lib/server/ci.ts")
+  );
+  ({ DispatchInputType } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts"));
   DispatchRunModal = (await vite.ssrLoadModule("/src/lib/components/DispatchRunModal.svelte"))
     .default;
 });
@@ -144,5 +154,147 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /type="checkbox"/);
     assert.match(body, /Cancel/);
     assert.match(body, /Run now/);
+  });
+
+  it("leaves optional choice without default unset and prunes empty unset fields on submit", () => {
+    const specs = [
+      {
+        name: "required_choice",
+        inputType: /** @type {const} */ ("choice"),
+        description: null,
+        defaultValue: null,
+        required: true,
+        options: ["staging", "production"],
+      },
+      {
+        name: "optional_choice",
+        inputType: /** @type {const} */ ("choice"),
+        description: null,
+        defaultValue: null,
+        required: false,
+        options: ["fast", "full"],
+      },
+      {
+        name: "optional_number",
+        inputType: /** @type {const} */ ("number"),
+        description: null,
+        defaultValue: null,
+        required: false,
+        options: [],
+      },
+      {
+        name: "optional_string",
+        inputType: /** @type {const} */ ("string"),
+        description: null,
+        defaultValue: null,
+        required: false,
+        options: [],
+      },
+      {
+        name: "defaulted_string",
+        inputType: /** @type {const} */ ("string"),
+        description: null,
+        defaultValue: "bench",
+        required: false,
+        options: [],
+      },
+      {
+        name: "dry_run",
+        inputType: /** @type {const} */ ("boolean"),
+        description: null,
+        defaultValue: "false",
+        required: false,
+        options: [],
+      },
+    ];
+
+    assert.deepEqual(runsLib.defaultDispatchInputValues(specs), {
+      required_choice: "staging",
+      optional_choice: "",
+      optional_number: "",
+      optional_string: "",
+      defaulted_string: "bench",
+      dry_run: "false",
+    });
+
+    const formData = new FormData();
+    formData.set("input:required_choice", "production");
+    formData.set("input:optional_choice", "");
+    formData.set("input:optional_number", "");
+    formData.set("input:optional_string", "");
+    formData.set("input:defaulted_string", "");
+    formData.set("input:dry_run", "false");
+
+    runsLib.pruneUnsetDispatchInputFormData(formData, specs);
+
+    assert.equal(formData.get("input:required_choice"), "production");
+    assert.equal(formData.has("input:optional_choice"), false);
+    assert.equal(formData.has("input:optional_number"), false);
+    assert.equal(formData.has("input:optional_string"), false);
+    assert.equal(formData.get("input:defaulted_string"), "");
+    assert.equal(formData.get("input:dry_run"), "false");
+  });
+
+  it("resets incompatible values on branch reload and rejects unspecified proto input type", () => {
+    const prevSpecs = [
+      {
+        name: "target",
+        inputType: /** @type {const} */ ("choice"),
+        description: null,
+        defaultValue: "staging",
+        required: true,
+        options: ["staging", "canary"],
+      },
+      {
+        name: "mode",
+        inputType: /** @type {const} */ ("string"),
+        description: null,
+        defaultValue: null,
+        required: false,
+        options: [],
+      },
+    ];
+    const nextSpecs = [
+      {
+        name: "target",
+        inputType: /** @type {const} */ ("choice"),
+        description: null,
+        defaultValue: "staging",
+        required: true,
+        options: ["staging", "production"],
+      },
+      {
+        name: "mode",
+        inputType: /** @type {const} */ ("number"),
+        description: null,
+        defaultValue: "2",
+        required: false,
+        options: [],
+      },
+    ];
+
+    const merged = runsLib.mergeDispatchInputValues(
+      prevSpecs,
+      { target: "canary", mode: "fast" },
+      nextSpecs,
+    );
+    assert.deepEqual(merged, { target: "staging", mode: "2" });
+
+    assert.throws(() =>
+      serverCi.dispatchInputSpecView({
+        name: "env",
+        inputType: DispatchInputType.UNSPECIFIED,
+        required: false,
+        options: [],
+      }),
+    );
+    assert.throws(() =>
+      serverCi.dispatchInputSpecView({
+        name: "",
+        inputType: DispatchInputType.STRING,
+        required: false,
+        options: [],
+      }),
+    );
   });
 });

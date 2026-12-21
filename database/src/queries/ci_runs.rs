@@ -262,26 +262,30 @@ impl RunRecord {
             updated_at,
             inputs_json,
         } = row;
-        let inputs_json = inputs_json.unwrap_or_else(crate::types::ci::RunInputs::empty);
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
-        let trigger = match (trigger_event, pr_number, base_sha) {
-            (crate::types::RunTriggerEvent::Push, None, base_sha) if inputs_json.is_empty() => {
+        let trigger = match (trigger_event, pr_number, base_sha, inputs_json) {
+            (crate::types::RunTriggerEvent::Push, None, base_sha, None) => {
                 RunTrigger::Push { base_sha }
             },
-            (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha))
-                if ref_name.as_str().starts_with("refs/pull/") && inputs_json.is_empty() =>
+            (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha), None)
+                if ref_name.as_str().starts_with("refs/pull/") =>
             {
                 RunTrigger::PullRequest { pr_number, base_sha, sender_is_bot: pr_sender_is_bot }
             },
-            (crate::types::RunTriggerEvent::Manual, None, base_sha) => {
-                RunTrigger::Manual { base_sha, inputs: inputs_json }
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, None) => {
+                RunTrigger::Manual { base_sha, inputs: crate::types::ci::RunInputs::empty() }
             },
-            (crate::types::RunTriggerEvent::Schedule, None, base_sha) if inputs_json.is_empty() => {
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, Some(inputs))
+                if !inputs.is_empty() =>
+            {
+                RunTrigger::Manual { base_sha, inputs }
+            },
+            (crate::types::RunTriggerEvent::Schedule, None, base_sha, None) => {
                 RunTrigger::Schedule { base_sha }
             },
-            (crate::types::RunTriggerEvent::Idle, None, base_sha) if inputs_json.is_empty() => {
+            (crate::types::RunTriggerEvent::Idle, None, base_sha, None) => {
                 RunTrigger::Idle { base_sha }
             },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
@@ -1543,6 +1547,9 @@ async fn insert_run(
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
     let inputs_json = input.trigger.inputs().filter(|inputs| !inputs.is_empty());
+    if let Some(inputs) = inputs_json {
+        assert_ne!(inputs.as_map().len(), 0);
+    }
     let run_row: RunRow = diesel::insert_into(crate::schema::runs::table)
         .values((
             crate::schema::runs::public_id.eq(run_public_id),

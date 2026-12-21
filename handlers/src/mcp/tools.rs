@@ -2797,11 +2797,32 @@ fn parse_write(
                         let map = raw_inputs.as_object().ok_or_else(|| {
                             Some("inputs must be an object mapping strings to strings".to_owned())
                         })?;
+                        if map.len() > project_config::DISPATCH_INPUTS_MAX {
+                            return Err(Some(format!(
+                                "{} dispatch inputs exceed maximum {}",
+                                map.len(),
+                                project_config::DISPATCH_INPUTS_MAX
+                            )));
+                        }
+                        let mut raw_bytes: usize = 0;
                         for (key, value) in map {
                             let Some(text) = value.as_str() else {
                                 return Err(Some(format!("input '{key}' value must be a string")));
                             };
+                            raw_bytes =
+                                raw_bytes.saturating_add(key.len()).saturating_add(text.len());
+                            if raw_bytes > project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
+                                return Err(Some(format!(
+                                    "dispatch inputs payload exceeds maximum {} bytes",
+                                    project_config::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX
+                                )));
+                            }
                             inputs.insert(key.clone(), text.to_owned());
+                        }
+                        if let Err(error) =
+                            project_config::validate_raw_dispatch_input_values(&inputs)
+                        {
+                            return Err(Some(error.to_string()));
                         }
                     }
                     Ok(features::mcp::WriteRequest::Trigger(project, requested, inputs))
@@ -3040,5 +3061,24 @@ mod tests {
             "extra": "nope"
         });
         assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &unknown_key).is_err());
+
+        let reserved_name = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": { "path": "/tmp" }
+        });
+        assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &reserved_name).is_err());
+
+        let mut too_many_map = serde_json::Map::new();
+        for index in 0..=project_config::DISPATCH_INPUTS_MAX {
+            too_many_map
+                .insert(format!("input_{index}"), serde_json::Value::String("x".to_owned()));
+        }
+        let too_many = serde_json::json!({
+            "project": "garimpo",
+            "ref": "main",
+            "inputs": too_many_map
+        });
+        assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &too_many).is_err());
     }
 }

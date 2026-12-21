@@ -20,14 +20,8 @@ export type RunView = {
   inputs?: Record<string, string>;
 };
 
-export function runPriorityLabel(run: RunView): string {
-  const label = `${run.priority} priority`;
-  if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
-  if (run.trigger !== "pull_request") return label;
-  if (run.prSenderIsBot === true) return `${label} (bot sender)`;
-  if (run.prSenderIsBot === false) return `${label} (human sender)`;
-  return `${label} (sender type unavailable)`;
-}
+export const DISPATCH_INPUTS_MAX = 32;
+export const DISPATCH_INPUT_FIELD_PREFIX = "input:";
 
 export type DispatchInputTypeName = "string" | "boolean" | "choice" | "number";
 
@@ -62,7 +56,7 @@ export function defaultDispatchInputValues(
       values[spec.name] = spec.defaultValue;
     } else if (spec.inputType === "boolean") {
       values[spec.name] = "false";
-    } else if (spec.inputType === "choice" && spec.options.length > 0) {
+    } else if (spec.inputType === "choice" && spec.required && spec.options.length > 0) {
       values[spec.name] = spec.options[0];
     } else {
       values[spec.name] = "";
@@ -71,6 +65,81 @@ export function defaultDispatchInputValues(
   return values;
 }
 
+function isCompatibleDispatchValue(spec: DispatchInputSpecView, value: string): boolean {
+  switch (spec.inputType) {
+    case "boolean":
+      return value === "true" || value === "false";
+    case "choice":
+      if (value === "") {
+        return !spec.required && spec.defaultValue === null;
+      }
+      return spec.options.includes(value);
+    case "number":
+      return value === "" || (value.trim() === value && Number.isFinite(Number(value)));
+    case "string":
+      return true;
+  }
+}
+
+export function mergeDispatchInputValues(
+  previousSpecs: readonly DispatchInputSpecView[],
+  previousValues: Readonly<Record<string, string>>,
+  nextSpecs: readonly DispatchInputSpecView[],
+  overrideValues?: Readonly<Record<string, string>> | null,
+): Record<string, string> {
+  const previousByName = new Map(previousSpecs.map((spec) => [spec.name, spec]));
+  const defaults = defaultDispatchInputValues(nextSpecs);
+  const merged: Record<string, string> = {};
+  for (const spec of nextSpecs) {
+    const override = overrideValues?.[spec.name];
+    if (override !== undefined && isCompatibleDispatchValue(spec, override)) {
+      merged[spec.name] = override;
+      continue;
+    }
+    const priorSpec = previousByName.get(spec.name);
+    const priorValue = previousValues[spec.name];
+    if (
+      priorSpec !== undefined &&
+      priorSpec.inputType === spec.inputType &&
+      priorValue !== undefined &&
+      isCompatibleDispatchValue(spec, priorValue)
+    ) {
+      merged[spec.name] = priorValue;
+    } else {
+      merged[spec.name] = defaults[spec.name];
+    }
+  }
+  return merged;
+}
+
+export function pruneUnsetDispatchInputFormData(
+  formData: FormData,
+  specs: readonly DispatchInputSpecView[],
+): void {
+  for (const spec of specs) {
+    const fieldName = `${DISPATCH_INPUT_FIELD_PREFIX}${spec.name}`;
+    const raw = formData.get(fieldName);
+    if (typeof raw !== "string" || raw.length > 0) {
+      continue;
+    }
+    if (
+      spec.inputType === "number" ||
+      spec.inputType === "choice" ||
+      (spec.inputType === "string" && !spec.required && spec.defaultValue === null)
+    ) {
+      formData.delete(fieldName);
+    }
+  }
+}
+
+export function runPriorityLabel(run: RunView): string {
+  const label = `${run.priority} priority`;
+  if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
+  if (run.trigger !== "pull_request") return label;
+  if (run.prSenderIsBot === true) return `${label} (bot sender)`;
+  if (run.prSenderIsBot === false) return `${label} (human sender)`;
+  return `${label} (sender type unavailable)`;
+}
 export type JobView = {
   id: string;
   publicId?: string | null;

@@ -113,19 +113,80 @@ pub struct RawDispatchInput {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchInputKind {
+    String { default: Option<String> },
+    Boolean { default: Option<bool> },
+    Choice { options: Vec<String>, default: Option<String> },
+    Number { default: Option<String> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DispatchInputSpec {
-    pub name: String,
-    pub input_type: DispatchInputType,
-    pub description: Option<String>,
-    pub default_value: Option<String>,
-    pub required: bool,
-    pub options: Vec<String>,
+    name: String,
+    kind: DispatchInputKind,
+    description: Option<String>,
+    required: bool,
 }
 
 impl DispatchInputSpec {
     #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn kind(&self) -> &DispatchInputKind {
+        &self.kind
+    }
+
+    #[must_use]
+    pub const fn input_type(&self) -> DispatchInputType {
+        match &self.kind {
+            DispatchInputKind::String { .. } => DispatchInputType::String,
+            DispatchInputKind::Boolean { .. } => DispatchInputType::Boolean,
+            DispatchInputKind::Choice { .. } => DispatchInputType::Choice,
+            DispatchInputKind::Number { .. } => DispatchInputType::Number,
+        }
+    }
+
+    #[must_use]
+    pub fn description(&self) -> Option<&str> {
+        self.description.as_deref()
+    }
+
+    #[must_use]
+    pub fn default_value(&self) -> Option<&str> {
+        match &self.kind {
+            DispatchInputKind::String { default }
+            | DispatchInputKind::Choice { default, .. }
+            | DispatchInputKind::Number { default } => default.as_deref(),
+            DispatchInputKind::Boolean { default } => {
+                default.map(|value| if value { "true" } else { "false" })
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn required(&self) -> bool {
+        self.required
+    }
+
+    #[must_use]
+    pub fn options(&self) -> &[String] {
+        match &self.kind {
+            DispatchInputKind::Choice { options, .. } => options.as_slice(),
+            DispatchInputKind::String { .. }
+            | DispatchInputKind::Boolean { .. }
+            | DispatchInputKind::Number { .. } => &[],
+        }
+    }
+
+    #[must_use]
     pub fn env_key(&self) -> String {
-        dispatch_input_env_key(&self.name)
+        let key = dispatch_input_env_key(&self.name);
+        assert!(key.starts_with(DISPATCH_INPUT_ENV_PREFIX));
+        assert!(!key.contains('\0'));
+        key
     }
 }
 
@@ -239,66 +300,108 @@ fn validate_name(name: &str) -> Result<(), DispatchInputError> {
     Ok(())
 }
 
-fn validate_default_value(
+fn validate_default_kind(
     name: &str,
     input_type: DispatchInputType,
-    default: toml::Value,
-    options: &[String],
-) -> Result<String, DispatchInputError> {
-    match (input_type, default) {
-        (DispatchInputType::String, toml::Value::String(value)) => {
-            if value.contains('\0') {
-                return Err(DispatchInputError::InvalidDefault {
-                    name: name.to_owned(),
-                    reason: "default value must not contain NUL bytes",
-                });
-            }
-            Ok(value)
+    required: bool,
+    default: Option<toml::Value>,
+    options: Vec<String>,
+) -> Result<DispatchInputKind, DispatchInputError> {
+    match input_type {
+        DispatchInputType::String => {
+            assert_eq!(options.len(), 0);
+            let default = match default {
+                None => None,
+                Some(toml::Value::String(value)) => {
+                    if value.contains('\0') {
+                        return Err(DispatchInputError::InvalidDefault {
+                            name: name.to_owned(),
+                            reason: "default value must not contain NUL bytes",
+                        });
+                    }
+                    if required && value.is_empty() {
+                        return Err(DispatchInputError::InvalidDefault {
+                            name: name.to_owned(),
+                            reason: "required string input default must not be empty",
+                        });
+                    }
+                    Some(value)
+                },
+                Some(_) => {
+                    return Err(DispatchInputError::InvalidDefault {
+                        name: name.to_owned(),
+                        reason: "string input default must be a TOML string",
+                    });
+                },
+            };
+            Ok(DispatchInputKind::String { default })
         },
-        (DispatchInputType::String, _) => Err(DispatchInputError::InvalidDefault {
-            name: name.to_owned(),
-            reason: "string input default must be a TOML string",
-        }),
-        (DispatchInputType::Boolean, toml::Value::Boolean(value)) => {
-            Ok(if value { "true".to_owned() } else { "false".to_owned() })
+        DispatchInputType::Boolean => {
+            assert_eq!(options.len(), 0);
+            let default = match default {
+                None => None,
+                Some(toml::Value::Boolean(value)) => Some(value),
+                Some(_) => {
+                    return Err(DispatchInputError::InvalidDefault {
+                        name: name.to_owned(),
+                        reason: "boolean input default must be a TOML boolean",
+                    });
+                },
+            };
+            Ok(DispatchInputKind::Boolean { default })
         },
-        (DispatchInputType::Boolean, _) => Err(DispatchInputError::InvalidDefault {
-            name: name.to_owned(),
-            reason: "boolean input default must be a TOML boolean",
-        }),
-        (DispatchInputType::Choice, toml::Value::String(value)) => {
-            if value.contains('\0') {
-                return Err(DispatchInputError::InvalidDefault {
-                    name: name.to_owned(),
-                    reason: "default value must not contain NUL bytes",
-                });
-            }
-            if !options.contains(&value) {
-                return Err(DispatchInputError::InvalidDefault {
-                    name: name.to_owned(),
-                    reason: "choice input default must be one of the declared options",
-                });
-            }
-            Ok(value)
+        DispatchInputType::Choice => {
+            assert_ne!(options.len(), 0);
+            assert!(options.len() <= DISPATCH_INPUT_OPTIONS_MAX);
+            let default = match default {
+                None => None,
+                Some(toml::Value::String(value)) => {
+                    if value.contains('\0') {
+                        return Err(DispatchInputError::InvalidDefault {
+                            name: name.to_owned(),
+                            reason: "default value must not contain NUL bytes",
+                        });
+                    }
+                    if !options.contains(&value) {
+                        return Err(DispatchInputError::InvalidDefault {
+                            name: name.to_owned(),
+                            reason: "choice input default must be one of the declared options",
+                        });
+                    }
+                    Some(value)
+                },
+                Some(_) => {
+                    return Err(DispatchInputError::InvalidDefault {
+                        name: name.to_owned(),
+                        reason: "choice input default must be a TOML string matching an option",
+                    });
+                },
+            };
+            Ok(DispatchInputKind::Choice { options, default })
         },
-        (DispatchInputType::Choice, _) => Err(DispatchInputError::InvalidDefault {
-            name: name.to_owned(),
-            reason: "choice input default must be a TOML string matching an option",
-        }),
-        (DispatchInputType::Number, toml::Value::Integer(value)) => Ok(value.to_string()),
-        (DispatchInputType::Number, toml::Value::Float(value)) => {
-            if !value.is_finite() {
-                return Err(DispatchInputError::InvalidDefault {
-                    name: name.to_owned(),
-                    reason: "number input default must be a finite number",
-                });
-            }
-            Ok(value.to_string())
+        DispatchInputType::Number => {
+            assert_eq!(options.len(), 0);
+            let default = match default {
+                None => None,
+                Some(toml::Value::Integer(value)) => Some(value.to_string()),
+                Some(toml::Value::Float(value)) => {
+                    if !value.is_finite() {
+                        return Err(DispatchInputError::InvalidDefault {
+                            name: name.to_owned(),
+                            reason: "number input default must be a finite number",
+                        });
+                    }
+                    Some(value.to_string())
+                },
+                Some(_) => {
+                    return Err(DispatchInputError::InvalidDefault {
+                        name: name.to_owned(),
+                        reason: "number input default must be a TOML integer or float",
+                    });
+                },
+            };
+            Ok(DispatchInputKind::Number { default })
         },
-        (DispatchInputType::Number, _) => Err(DispatchInputError::InvalidDefault {
-            name: name.to_owned(),
-            reason: "number input default must be a TOML integer or float",
-        }),
     }
 }
 
@@ -312,6 +415,7 @@ pub fn validate_dispatch_inputs(
         });
     }
     let mut specs = std::collections::BTreeMap::new();
+    let mut default_values = std::collections::BTreeMap::new();
     for (name, input) in raw {
         validate_name(&name)?;
         if let Some(desc) = &input.description
@@ -344,6 +448,12 @@ pub fn validate_dispatch_inputs(
                             reason: "choice options must be non-empty and contain no NUL bytes",
                         });
                     }
+                    if option.len() > DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
+                        return Err(DispatchInputError::InvalidOptions {
+                            name,
+                            reason: "choice option exceeds maximum payload size",
+                        });
+                    }
                     if !seen.insert(option.as_str()) {
                         return Err(DispatchInputError::InvalidOptions {
                             name,
@@ -363,22 +473,21 @@ pub fn validate_dispatch_inputs(
                 Vec::new()
             },
         };
-        let default_value = input
-            .default
-            .map(|value| validate_default_value(&name, input.input_type, value, &options))
-            .transpose()?;
-        specs.insert(
-            name.clone(),
-            DispatchInputSpec {
-                name,
-                input_type: input.input_type,
-                description: input.description,
-                default_value,
-                required: input.required,
-                options,
-            },
-        );
+        let kind =
+            validate_default_kind(&name, input.input_type, input.required, input.default, options)?;
+        let spec = DispatchInputSpec {
+            name: name.clone(),
+            kind,
+            description: input.description,
+            required: input.required,
+        };
+        if let Some(default_value) = spec.default_value() {
+            default_values.insert(name.clone(), default_value.to_owned());
+        }
+        specs.insert(name, spec);
     }
+    validate_serialized_payload_bounds(&default_values)?;
+    assert!(specs.len() <= DISPATCH_INPUTS_MAX);
     Ok(DispatchInputSpecs { specs })
 }
 
@@ -391,6 +500,12 @@ struct CiTomlInputsEnvelope {
 pub fn parse_ci_toml_dispatch_inputs(
     toml_str: &str,
 ) -> Result<DispatchInputSpecs, DispatchInputError> {
+    if toml_str.len() > crate::validate::CONFIG_BYTES_MAX {
+        return Err(DispatchInputError::PayloadTooLarge {
+            bytes: toml_str.len(),
+            max: crate::validate::CONFIG_BYTES_MAX,
+        });
+    }
     let parsed: CiTomlInputsEnvelope = toml::from_str(toml_str)
         .map_err(|error| DispatchInputError::InvalidToml(error.to_string()))?;
     validate_dispatch_inputs(parsed.inputs)
@@ -405,6 +520,16 @@ pub fn validate_serialized_payload_bounds(
             max: DISPATCH_INPUTS_MAX,
         });
     }
+    let mut raw_bytes: usize = 0;
+    for (key, value) in inputs {
+        raw_bytes = raw_bytes.saturating_add(key.len()).saturating_add(value.len());
+        if raw_bytes > DISPATCH_INPUTS_PAYLOAD_BYTES_MAX {
+            return Err(DispatchInputError::PayloadTooLarge {
+                bytes: raw_bytes,
+                max: DISPATCH_INPUTS_PAYLOAD_BYTES_MAX,
+            });
+        }
+    }
     let bytes = serde_json::to_vec(inputs)
         .map_err(|error| DispatchInputError::InvalidToml(error.to_string()))?
         .len();
@@ -414,6 +539,8 @@ pub fn validate_serialized_payload_bounds(
             max: DISPATCH_INPUTS_PAYLOAD_BYTES_MAX,
         });
     }
+    assert!(inputs.len() <= DISPATCH_INPUTS_MAX);
+    assert!(bytes <= DISPATCH_INPUTS_PAYLOAD_BYTES_MAX);
     Ok(())
 }
 
@@ -440,14 +567,14 @@ fn validate_typed_value(spec: &DispatchInputSpec, value: &str) -> Result<(), Dis
             reason: "value must not contain NUL bytes".to_owned(),
         });
     }
-    match spec.input_type {
-        DispatchInputType::String => {
+    match &spec.kind {
+        DispatchInputKind::String { .. } => {
             if spec.required && value.is_empty() {
                 return Err(DispatchInputError::MissingRequired { name: spec.name.clone() });
             }
             Ok(())
         },
-        DispatchInputType::Boolean => {
+        DispatchInputKind::Boolean { .. } => {
             if matches!(value, "true" | "false") {
                 Ok(())
             } else {
@@ -457,17 +584,17 @@ fn validate_typed_value(spec: &DispatchInputSpec, value: &str) -> Result<(), Dis
                 })
             }
         },
-        DispatchInputType::Choice => {
-            if spec.options.iter().any(|option| option == value) {
+        DispatchInputKind::Choice { options, .. } => {
+            if options.iter().any(|option| option == value) {
                 Ok(())
             } else {
                 Err(DispatchInputError::InvalidValue {
                     name: spec.name.clone(),
-                    reason: format!("must be one of [{}], got `{value}`", spec.options.join(", ")),
+                    reason: format!("must be one of [{}], got `{value}`", options.join(", ")),
                 })
             }
         },
-        DispatchInputType::Number => {
+        DispatchInputKind::Number { .. } => {
             let trimmed = value.trim();
             if trimmed.is_empty() || trimmed != value {
                 return Err(DispatchInputError::InvalidValue {
@@ -499,28 +626,30 @@ pub fn resolve_dispatch_inputs(
     }
     let mut resolved = std::collections::BTreeMap::new();
     for spec in specs.iter() {
-        match provided.get(&spec.name) {
+        match provided.get(spec.name()) {
             Some(value) => {
                 validate_typed_value(spec, value)?;
-                resolved.insert(spec.name.clone(), value.clone());
+                resolved.insert(spec.name().to_owned(), value.clone());
             },
             None => {
-                if let Some(default_value) = &spec.default_value {
-                    resolved.insert(spec.name.clone(), default_value.clone());
-                } else if spec.required {
-                    return Err(DispatchInputError::MissingRequired { name: spec.name.clone() });
+                if let Some(default_value) = spec.default_value() {
+                    validate_typed_value(spec, default_value)?;
+                    resolved.insert(spec.name().to_owned(), default_value.to_owned());
+                } else if spec.required() {
+                    return Err(DispatchInputError::MissingRequired {
+                        name: spec.name().to_owned(),
+                    });
                 }
             },
         }
     }
     validate_serialized_payload_bounds(&resolved)?;
+    assert!(resolved.len() <= specs.len());
     Ok(resolved)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-
     #[test]
     fn parses_all_four_input_types() {
         let toml = r#"
@@ -549,12 +678,15 @@ type = "boolean"
 description = "Skip artifact upload"
 default = true
 "#;
-        let specs = parse_ci_toml_dispatch_inputs(toml).unwrap();
+        let specs = super::parse_ci_toml_dispatch_inputs(toml).unwrap();
         assert_eq!(specs.len(), 4);
-        assert_eq!(specs.get("environment").unwrap().input_type, DispatchInputType::Choice);
-        assert_eq!(specs.get("environment").unwrap().default_value.as_deref(), Some("staging"));
-        assert_eq!(specs.get("concurrency").unwrap().default_value.as_deref(), Some("4"));
-        assert_eq!(specs.get("dry_run").unwrap().default_value.as_deref(), Some("true"));
+        assert_eq!(
+            specs.get("environment").unwrap().input_type(),
+            super::DispatchInputType::Choice
+        );
+        assert_eq!(specs.get("environment").unwrap().default_value(), Some("staging"));
+        assert_eq!(specs.get("concurrency").unwrap().default_value(), Some("4"));
+        assert_eq!(specs.get("dry_run").unwrap().default_value(), Some("true"));
         assert_eq!(specs.get("dry_run").unwrap().env_key(), "GARIMPO_INPUT_DRY_RUN");
     }
 
@@ -565,8 +697,8 @@ default = true
 type = "string"
 bogus = true
 "#;
-        let err = parse_ci_toml_dispatch_inputs(toml).unwrap_err();
-        assert!(matches!(err, DispatchInputError::InvalidToml(_)));
+        let err = super::parse_ci_toml_dispatch_inputs(toml).unwrap_err();
+        assert!(matches!(err, super::DispatchInputError::InvalidToml(_)));
     }
 
     #[test]
@@ -578,8 +710,8 @@ options = ["staging", "production"]
 default = "dev"
 "#;
         assert!(matches!(
-            parse_ci_toml_dispatch_inputs(bad_choice_default),
-            Err(DispatchInputError::InvalidDefault { .. })
+            super::parse_ci_toml_dispatch_inputs(bad_choice_default),
+            Err(super::DispatchInputError::InvalidDefault { .. })
         ));
 
         let bad_bool_default = r#"
@@ -588,8 +720,8 @@ type = "boolean"
 default = "yes"
 "#;
         assert!(matches!(
-            parse_ci_toml_dispatch_inputs(bad_bool_default),
-            Err(DispatchInputError::InvalidDefault { .. })
+            super::parse_ci_toml_dispatch_inputs(bad_bool_default),
+            Err(super::DispatchInputError::InvalidDefault { .. })
         ));
 
         let options_on_string = r#"
@@ -598,20 +730,46 @@ type = "string"
 options = ["a", "b"]
 "#;
         assert!(matches!(
-            parse_ci_toml_dispatch_inputs(options_on_string),
-            Err(DispatchInputError::InvalidOptions { .. })
+            super::parse_ci_toml_dispatch_inputs(options_on_string),
+            Err(super::DispatchInputError::InvalidOptions { .. })
+        ));
+
+        let empty_required_string_default = r#"
+[inputs.tag]
+type = "string"
+required = true
+default = ""
+"#;
+        assert!(matches!(
+            super::parse_ci_toml_dispatch_inputs(empty_required_string_default),
+            Err(super::DispatchInputError::InvalidDefault { .. })
+        ));
+
+        let huge_default = format!(
+            "[inputs.big]\ntype = \"string\"\ndefault = \"{}\"\n",
+            "a".repeat(super::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX)
+        );
+        assert!(matches!(
+            super::parse_ci_toml_dispatch_inputs(&huge_default),
+            Err(super::DispatchInputError::PayloadTooLarge { .. })
+        ));
+
+        let oversized_toml = " ".repeat(crate::validate::CONFIG_BYTES_MAX + 1);
+        assert!(matches!(
+            super::parse_ci_toml_dispatch_inputs(&oversized_toml),
+            Err(super::DispatchInputError::PayloadTooLarge { .. })
         ));
     }
 
     #[test]
     fn rejects_invalid_names_and_reserved_env_keys() {
-        assert!(!is_valid_dispatch_input_name("UpperCase"));
-        assert!(!is_valid_dispatch_input_name("123_abc"));
-        assert!(!is_valid_dispatch_input_name("has-dash"));
-        assert!(!is_valid_dispatch_input_name("path"));
-        assert!(!is_valid_dispatch_input_name("ld_preload"));
-        assert!(is_valid_dispatch_input_name("environment"));
-        assert!(is_valid_dispatch_input_name("dry_run_2"));
+        assert!(!super::is_valid_dispatch_input_name("UpperCase"));
+        assert!(!super::is_valid_dispatch_input_name("123_abc"));
+        assert!(!super::is_valid_dispatch_input_name("has-dash"));
+        assert!(!super::is_valid_dispatch_input_name("path"));
+        assert!(!super::is_valid_dispatch_input_name("ld_preload"));
+        assert!(super::is_valid_dispatch_input_name("environment"));
+        assert!(super::is_valid_dispatch_input_name("dry_run_2"));
     }
 
     #[test]
@@ -630,32 +788,32 @@ default = 4
 type = "boolean"
 default = true
 "#;
-        let specs = parse_ci_toml_dispatch_inputs(toml).unwrap();
+        let specs = super::parse_ci_toml_dispatch_inputs(toml).unwrap();
 
         let empty = std::collections::BTreeMap::new();
         assert!(matches!(
-            resolve_dispatch_inputs(&specs, &empty),
-            Err(DispatchInputError::MissingRequired { name }) if name == "environment"
+            super::resolve_dispatch_inputs(&specs, &empty),
+            Err(super::DispatchInputError::MissingRequired { name }) if name == "environment"
         ));
 
         let mut bad_choice = std::collections::BTreeMap::new();
         bad_choice.insert("environment".to_owned(), "dev".to_owned());
         assert!(matches!(
-            resolve_dispatch_inputs(&specs, &bad_choice),
-            Err(DispatchInputError::InvalidValue { name, .. }) if name == "environment"
+            super::resolve_dispatch_inputs(&specs, &bad_choice),
+            Err(super::DispatchInputError::InvalidValue { name, .. }) if name == "environment"
         ));
 
         let mut unknown = std::collections::BTreeMap::new();
         unknown.insert("environment".to_owned(), "staging".to_owned());
         unknown.insert("extra".to_owned(), "x".to_owned());
         assert!(matches!(
-            resolve_dispatch_inputs(&specs, &unknown),
-            Err(DispatchInputError::UnknownInput { name }) if name == "extra"
+            super::resolve_dispatch_inputs(&specs, &unknown),
+            Err(super::DispatchInputError::UnknownInput { name }) if name == "extra"
         ));
 
         let mut valid = std::collections::BTreeMap::new();
         valid.insert("environment".to_owned(), "production".to_owned());
-        let resolved = resolve_dispatch_inputs(&specs, &valid).unwrap();
+        let resolved = super::resolve_dispatch_inputs(&specs, &valid).unwrap();
         assert_eq!(resolved.get("environment").map(String::as_str), Some("production"));
         assert_eq!(resolved.get("concurrency").map(String::as_str), Some("4"));
         assert_eq!(resolved.get("dry_run").map(String::as_str), Some("true"));
@@ -664,19 +822,19 @@ default = true
     #[test]
     fn enforces_max_inputs_and_payload_size() {
         let mut too_many = std::collections::BTreeMap::new();
-        for index in 0..=DISPATCH_INPUTS_MAX {
+        for index in 0..=super::DISPATCH_INPUTS_MAX {
             too_many.insert(format!("input_{index}"), "v".to_owned());
         }
         assert!(matches!(
-            validate_raw_dispatch_input_values(&too_many),
-            Err(DispatchInputError::TooManyInputs { .. })
+            super::validate_raw_dispatch_input_values(&too_many),
+            Err(super::DispatchInputError::TooManyInputs { .. })
         ));
 
         let mut too_large = std::collections::BTreeMap::new();
-        too_large.insert("big".to_owned(), "a".repeat(DISPATCH_INPUTS_PAYLOAD_BYTES_MAX));
+        too_large.insert("big".to_owned(), "a".repeat(super::DISPATCH_INPUTS_PAYLOAD_BYTES_MAX));
         assert!(matches!(
-            validate_raw_dispatch_input_values(&too_large),
-            Err(DispatchInputError::PayloadTooLarge { .. })
+            super::validate_raw_dispatch_input_values(&too_large),
+            Err(super::DispatchInputError::PayloadTooLarge { .. })
         ));
     }
 }

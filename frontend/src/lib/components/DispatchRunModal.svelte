@@ -13,6 +13,8 @@
   import {
     defaultDispatchInputValues,
     formatDispatchInputLabel,
+    mergeDispatchInputValues,
+    pruneUnsetDispatchInputFormData,
     type DispatchInputSpecView,
   } from "$lib/runs";
 
@@ -84,6 +86,9 @@
       values = initialInputs ? { ...defaults, ...initialInputs } : defaults;
       loadError = null;
       loadingInputs = false;
+      if (branch.trim().length > 0 && branch.trim() !== project.defaultBranch) {
+        void reloadInputsForBranch(branch, initialInputs);
+      }
       if (typeof document !== "undefined") {
         previouslyFocused =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -103,7 +108,10 @@
     wasOpen = open;
   });
 
-  async function reloadInputsForBranch(nextBranch: string) {
+  async function reloadInputsForBranch(
+    nextBranch: string,
+    overrideValues?: Record<string, string> | null,
+  ) {
     if (!project) {
       return;
     }
@@ -122,23 +130,20 @@
       const body = (await response.json()) as {
         inputs?: DispatchInputSpecView[];
         problem?: string;
+        error?: string;
       };
       if (epoch !== fetchEpoch) {
         return;
       }
       if (!response.ok) {
-        loadError = body.problem ?? "Could not load dispatch inputs for this branch.";
+        loadError = body.problem ?? body.error ?? "Could not load dispatch inputs for this branch.";
         return;
       }
       const nextSpecs = body.inputs ?? [];
+      const priorSpecs = specs;
+      const priorValues = values;
       specs = nextSpecs;
-      const defaults = defaultDispatchInputValues(nextSpecs);
-      const merged: Record<string, string> = {};
-      for (const spec of nextSpecs) {
-        merged[spec.name] =
-          values[spec.name] !== undefined ? values[spec.name] : defaults[spec.name];
-      }
-      values = merged;
+      values = mergeDispatchInputValues(priorSpecs, priorValues, nextSpecs, overrideValues);
     } catch {
       if (epoch === fetchEpoch) {
         loadError = "Could not load dispatch inputs for this branch.";
@@ -219,11 +224,12 @@
       <form
         method="POST"
         action="?/run"
-        use:enhance={({ cancel }) => {
+        use:enhance={({ formData, cancel }) => {
           if (!onSubmitStart()) {
             cancel();
             return;
           }
+          pruneUnsetDispatchInputFormData(formData, specs);
           return async ({ update }) => {
             try {
               await update({ navigate: false });

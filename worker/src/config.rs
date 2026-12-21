@@ -37,37 +37,9 @@ const _: () = assert!(MAX_ARTIFACT_PATHS > 0);
 const _: () = assert!(MAX_STEP_ARTIFACT_DOWNLOADS > 0);
 const _: () = assert!(MAX_ARTIFACT_PATH_LEN > 0);
 
-const RESERVED_ENV_KEYS: [&str; 25] = [
-    "GARIMPO_WORKER_TOKEN",
-    "GARIMPO_PAIRING_TOKEN",
-    "GARIMPO_SANDBOX",
-    "GARIMPO_BASE_SHA",
-    "ACTIONS_RUNNER_INPUT_JITCONFIG",
-    "PATH",
-    "HOME",
-    "TMPDIR",
-    "NIX_REMOTE",
-    "NIX_CONFIG",
-    "NIX_USER_CONF_FILES",
-    "NIX_CONF_DIR",
-    "NIX_SSL_CERT_FILE",
-    "SSL_CERT_FILE",
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "LD_DYNAMIC_WEAK",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "XDG_CONFIG_HOME",
-    "XDG_RUNTIME_DIR",
-    "CONTAINERS_CONF",
-    "CONTAINERS_STORAGE_CONF",
-];
-
 #[must_use]
 pub(crate) fn is_reserved_env_key(key: &str) -> bool {
-    RESERVED_ENV_KEYS.contains(&key)
+    project_config::is_reserved_env_key(key)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -304,7 +276,7 @@ impl EnvKey {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         validate_posix_env_name(raw)
             .map_err(|reason| ConfigError::InvalidEnvKey { key: raw.to_owned(), reason })?;
-        if RESERVED_ENV_KEYS.contains(&raw) {
+        if is_reserved_env_key(raw) {
             return Err(ConfigError::InvalidEnvKey {
                 key: raw.to_owned(),
                 reason: "reserved worker environment variable cannot be overridden",
@@ -332,7 +304,7 @@ impl SecretName {
     pub fn parse(raw: &str) -> Result<Self, ConfigError> {
         validate_posix_env_name(raw)
             .map_err(|reason| ConfigError::InvalidSecretName { name: raw.to_owned(), reason })?;
-        if RESERVED_ENV_KEYS.contains(&raw) {
+        if is_reserved_env_key(raw) {
             return Err(ConfigError::InvalidSecretName {
                 name: raw.to_owned(),
                 reason: "reserved worker environment variable cannot be used as a secret name",
@@ -2872,6 +2844,52 @@ command = "echo cleanup"
     }
 
     #[test]
+    fn parses_typed_dispatch_inputs_and_rejects_invalid_definitions() {
+        let valid = r#"
+[nix]
+enabled = false
+
+[inputs.environment]
+type = "choice"
+description = "Target deployment environment"
+options = ["staging", "production"]
+default = "staging"
+required = true
+
+[inputs.benchmark_filter]
+type = "string"
+default = "parser_bench"
+
+[inputs.concurrency]
+type = "number"
+default = 4
+
+[inputs.dry_run]
+type = "boolean"
+default = true
+
+[[steps]]
+name = "run"
+command = "echo ok"
+"#;
+        let parsed = crate::config::CiConfig::parse_toml(valid).unwrap();
+        assert_eq!(parsed.inputs.len(), 4);
+        assert_eq!(parsed.inputs.get("environment").unwrap().default_value(), Some("staging"));
+
+        let unknown_field = "[inputs.env]\ntype = 'string'\nunknown_key = 1\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(unknown_field),
+            Err(crate::config::ConfigError::InvalidToml(_))
+        ));
+
+        let bad_default = "[inputs.env]\ntype = 'choice'\noptions = ['a', 'b']\ndefault = 'c'\n";
+        assert!(matches!(
+            crate::config::CiConfig::parse_toml(bad_default),
+            Err(crate::config::ConfigError::InvalidDispatchInput(_))
+        ));
+    }
+
+    #[test]
     fn parses_step_artifact_uploads_and_downloads() {
         let toml = r#"
 [nix]
@@ -3681,54 +3699,5 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
-    }
-
-    #[test]
-    fn parses_typed_dispatch_inputs_and_rejects_invalid_definitions() {
-        let valid = r#"
-[nix]
-enabled = false
-
-[inputs.environment]
-type = "choice"
-description = "Target deployment environment"
-options = ["staging", "production"]
-default = "staging"
-required = true
-
-[inputs.benchmark_filter]
-type = "string"
-default = "parser_bench"
-
-[inputs.concurrency]
-type = "number"
-default = 4
-
-[inputs.dry_run]
-type = "boolean"
-default = true
-
-[[steps]]
-name = "run"
-command = "echo ok"
-"#;
-        let parsed = crate::config::CiConfig::parse_toml(valid).unwrap();
-        assert_eq!(parsed.inputs.len(), 4);
-        assert_eq!(
-            parsed.inputs.get("environment").unwrap().default_value.as_deref(),
-            Some("staging")
-        );
-
-        let unknown_field = "[inputs.env]\ntype = 'string'\nunknown_key = 1\n";
-        assert!(matches!(
-            crate::config::CiConfig::parse_toml(unknown_field),
-            Err(crate::config::ConfigError::InvalidToml(_))
-        ));
-
-        let bad_default = "[inputs.env]\ntype = 'choice'\noptions = ['a', 'b']\ndefault = 'c'\n";
-        assert!(matches!(
-            crate::config::CiConfig::parse_toml(bad_default),
-            Err(crate::config::ConfigError::InvalidDispatchInput(_))
-        ));
     }
 }

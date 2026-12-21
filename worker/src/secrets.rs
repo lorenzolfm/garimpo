@@ -882,6 +882,7 @@ impl ScrubbedEnv {
         inputs: &std::collections::BTreeMap<String, String>,
         protected_keys: &std::collections::BTreeSet<String>,
     ) {
+        assert!(inputs.len() <= project_config::DISPATCH_INPUTS_MAX);
         for (name, value) in inputs {
             if !project_config::is_valid_dispatch_input_name(name) || value.contains('\0') {
                 continue;
@@ -890,6 +891,7 @@ impl ScrubbedEnv {
             if crate::config::is_reserved_env_key(&env_key) || protected_keys.contains(&env_key) {
                 continue;
             }
+            assert!(!protected_keys.contains(&env_key));
             self.vars.insert(env_key, value.clone());
         }
     }

@@ -315,6 +315,9 @@ async fn resolve(
     token_id: database::types::McpTokenId,
 ) -> Result<Result<Prepared, WriteOutcome>, database::Error> {
     let limit = settings.runs_per_hour;
+    if let Err(error) = project_config::validate_raw_dispatch_input_values(&inputs) {
+        return Ok(Err(WriteOutcome::Invalid(Some(error.to_string()))));
+    }
     let project = pool
         .read(async move |connection| {
             if !database::queries::mcp_actions::budget_available(connection, token_id, limit)
@@ -379,9 +382,6 @@ async fn resolve(
             Err(error) => return Ok(Err(WriteOutcome::Invalid(Some(error.to_string())))),
         }
     } else {
-        if let Err(error) = project_config::validate_raw_dispatch_input_values(&inputs) {
-            return Ok(Err(WriteOutcome::Invalid(Some(error.to_string()))));
-        }
         inputs
     };
     let inputs = match database::types::ci::RunInputs::try_new(resolved_inputs) {

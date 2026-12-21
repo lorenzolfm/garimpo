@@ -18,6 +18,10 @@ pub const JOB_SPEC_JSON_BYTES_MAX: usize = 65_536;
 pub const RUN_INPUTS_COUNT_MAX: usize = 32;
 pub const RUN_INPUTS_JSON_BYTES_MAX: usize = 16_384;
 pub const RUN_INPUT_NAME_LEN_MAX: usize = 64;
+
+const _: () = assert!(RUN_INPUTS_COUNT_MAX > 0);
+const _: () = assert!(RUN_INPUTS_JSON_BYTES_MAX > 0);
+const _: () = assert!(RUN_INPUT_NAME_LEN_MAX > 0);
 pub const PROJECT_SECRET_PLAINTEXT_BYTES_MAX: usize = 65_536;
 pub const CI_TOKEN_TEXT_BYTES_MAX: usize = 256;
 pub const CI_TOKEN_BYTES: usize = 32;
@@ -1168,6 +1172,7 @@ impl RunInputs {
         if entries.len() > RUN_INPUTS_COUNT_MAX {
             return Err(InvalidValue("run inputs must have at most 32 entries"));
         }
+        let mut raw_bytes: usize = 0;
         for (key, value) in &entries {
             let bytes = key.as_bytes();
             if bytes.is_empty()
@@ -1184,12 +1189,18 @@ impl RunInputs {
             if value.contains('\0') {
                 return Err(InvalidValue("run input values must not contain NUL characters"));
             }
+            raw_bytes = raw_bytes.saturating_add(key.len()).saturating_add(value.len());
+            if raw_bytes > RUN_INPUTS_JSON_BYTES_MAX {
+                return Err(InvalidValue("run inputs must be at most 16384 bytes"));
+            }
         }
         let serialized = serde_json::to_vec(&entries)
             .map_err(|_| InvalidValue("run inputs must serialize as JSON"))?;
         if serialized.len() > RUN_INPUTS_JSON_BYTES_MAX {
             return Err(InvalidValue("run inputs must be at most 16384 bytes"));
         }
+        assert!(entries.len() <= RUN_INPUTS_COUNT_MAX);
+        assert!(serialized.len() <= RUN_INPUTS_JSON_BYTES_MAX);
         Ok(Self(entries))
     }
 
@@ -1228,11 +1239,19 @@ impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for 
         let Some(object) = value.as_object() else {
             return Err("an inputs_json that is not a JSON object".into());
         };
+        if object.len() > RUN_INPUTS_COUNT_MAX {
+            return Err("an inputs_json with more than 32 entries".into());
+        }
         let mut entries = std::collections::BTreeMap::new();
+        let mut raw_bytes: usize = 0;
         for (key, val) in object {
             let Some(text) = val.as_str() else {
                 return Err("an inputs_json with a non-string value".into());
             };
+            raw_bytes = raw_bytes.saturating_add(key.len()).saturating_add(text.len());
+            if raw_bytes > RUN_INPUTS_JSON_BYTES_MAX {
+                return Err("an inputs_json that exceeds 16384 bytes".into());
+            }
             entries.insert(key.clone(), text.to_owned());
         }
         Self::try_new(entries).map_err(|error| format!("an inputs_json that {error}").into())

@@ -2874,7 +2874,11 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
             if matches!(run.ref_name.as_str(), "refs/tags/" | "refs/heads/") {
                 return Err("push ref is missing its name".to_owned());
             }
-            return Ok(crate::config::RunContext::push(run.ref_name.clone()));
+            if run.ref_name.starts_with("refs/tags/") {
+                crate::config::TriggerEvent::Tag
+            } else {
+                crate::config::TriggerEvent::Push
+            }
         },
         Ok(crate::proto::RunTriggerEvent::PullRequest) => crate::config::TriggerEvent::PullRequest,
         Ok(crate::proto::RunTriggerEvent::Manual) => crate::config::TriggerEvent::WorkflowDispatch,
@@ -2890,8 +2894,18 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
     };
     let inputs: std::collections::BTreeMap<String, String> =
         if event == crate::config::TriggerEvent::WorkflowDispatch {
+            if run.inputs.len() > project_config::DISPATCH_INPUTS_MAX {
+                return Err(format!(
+                    "run carries {} dispatch inputs, exceeding maximum {}",
+                    run.inputs.len(),
+                    project_config::DISPATCH_INPUTS_MAX
+                ));
+            }
             run.inputs.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
         } else {
+            if !run.inputs.is_empty() {
+                return Err(format!("non-manual run ({event}) must not carry dispatch inputs"));
+            }
             std::collections::BTreeMap::new()
         };
     Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event, inputs })
@@ -3488,6 +3502,12 @@ async fn execute_nix_eval(
         Ok(context) => context,
         Err(reason) => return (failed(None, reason), stats),
     };
+    if run_context.event == crate::config::TriggerEvent::WorkflowDispatch
+        && let Err(error) =
+            project_config::resolve_dispatch_inputs(&config.inputs, &run_context.inputs)
+    {
+        return (failed(None, format!("Invalid dispatch inputs: {error}.")), stats);
+    }
     let changed_files = if config
         .steps
         .iter()
@@ -4531,14 +4551,17 @@ async fn execute_step(
                 let mut forwarded_env_keys: Vec<String> =
                     step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
                 for name in resolved_inputs.keys() {
-                    if project_config::is_valid_dispatch_input_name(name) {
-                        let env_key = project_config::dispatch_input_env_key(name);
-                        if !crate::config::is_reserved_env_key(&env_key)
-                            && !secret_keys.contains(&env_key)
-                        {
-                            forwarded_env_keys.push(env_key);
-                        }
+                    if !project_config::is_valid_dispatch_input_name(name) {
+                        continue;
                     }
+                    let env_key = project_config::dispatch_input_env_key(name);
+                    if crate::config::is_reserved_env_key(&env_key)
+                        || secret_keys.contains(&env_key)
+                        || step_cfg.env.keys().any(|key| key.as_str() == env_key)
+                    {
+                        continue;
+                    }
+                    forwarded_env_keys.push(env_key);
                 }
                 forwarded_env_keys.extend(secrets.iter().map(|(name, _)| name.as_str().to_owned()));
                 if base_sha.is_some() {
@@ -9040,6 +9063,26 @@ command = \"true\"
             inputs: std::collections::HashMap::new(),
         };
         assert!(crate::job::run_context_from_proto(&bad_run).is_err());
+
+        let mut non_manual_inputs = std::collections::HashMap::new();
+        non_manual_inputs.insert("env".to_owned(), "staging".to_owned());
+        let push_with_inputs = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
+            inputs: non_manual_inputs,
+            ..bad_run.clone()
+        };
+        assert!(crate::job::run_context_from_proto(&push_with_inputs).is_err());
+
+        let mut too_many_inputs = std::collections::HashMap::new();
+        for index in 0..=project_config::DISPATCH_INPUTS_MAX {
+            too_many_inputs.insert(format!("input_{index}"), "v".to_owned());
+        }
+        let manual_too_many = crate::proto::Run {
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::Manual),
+            inputs: too_many_inputs,
+            ..bad_run
+        };
+        assert!(crate::job::run_context_from_proto(&manual_too_many).is_err());
 
         assert!(
             crate::job::proto_worker_arch_from_step_arch(

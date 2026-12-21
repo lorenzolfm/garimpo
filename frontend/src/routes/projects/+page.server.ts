@@ -25,7 +25,7 @@ import {
   type DefaultBranchRunSummary,
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import type { DispatchInputSpecView, RunView } from "$lib/runs";
+import { DISPATCH_INPUT_FIELD_PREFIX, type DispatchInputSpecView, type RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -196,23 +196,34 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     problem = grpcProblem(caught);
   }
 
-  const dispatchInputsPromise = Promise.all(
-    projects.map(async (project) => {
-      if (!project.enabled || !project.appVisible) {
-        return [] as DispatchInputSpecView[];
+  const DISPATCH_INPUTS_CONCURRENCY_MAX = 8;
+  const loadDispatchInputsForProjects = async (): Promise<DispatchInputSpecView[][]> => {
+    const results: DispatchInputSpecView[][] = projects.map(() => []);
+    let nextIndex = 0;
+    const workerCount = Math.min(DISPATCH_INPUTS_CONCURRENCY_MAX, projects.length);
+    const workers = Array.from({ length: workerCount }, async () => {
+      while (nextIndex < projects.length) {
+        const index = nextIndex;
+        nextIndex += 1;
+        const project = projects[index];
+        if (!project.enabled || !project.appVisible) {
+          continue;
+        }
+        const parsedId = parseId(project.id);
+        if (parsedId === null) {
+          continue;
+        }
+        try {
+          results[index] = await getDispatchInputs(parsedId, project.defaultBranch);
+        } catch (caught) {
+          console.warn(`GetDispatchInputs failed for project #${project.id}:`, caught);
+        }
       }
-      const parsedId = parseId(project.id);
-      if (parsedId === null) {
-        return [] as DispatchInputSpecView[];
-      }
-      try {
-        return await getDispatchInputs(parsedId, project.defaultBranch);
-      } catch (caught) {
-        console.warn(`GetDispatchInputs failed for project #${project.id}:`, caught);
-        return [] as DispatchInputSpecView[];
-      }
-    }),
-  );
+    });
+    await Promise.all(workers);
+    return results;
+  };
+  const dispatchInputsPromise = loadDispatchInputsForProjects();
 
   const [recentRuns, resolvedDispatchInputs] = await Promise.all([
     recentRunsPromise,
@@ -257,8 +268,6 @@ type RunValues = {
   sha: string;
   inputs?: Record<string, string>;
 };
-
-const DISPATCH_INPUT_FIELD_PREFIX = "input:";
 
 function collectDispatchInputs(form: FormData): Record<string, string> {
   const inputs: Record<string, string> = {};

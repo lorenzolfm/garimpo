@@ -276,6 +276,7 @@ pub trait AccessibleRepoLister: Send + Sync + 'static {
     >;
 }
 
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepoFileOutcome {
     Found(String),
