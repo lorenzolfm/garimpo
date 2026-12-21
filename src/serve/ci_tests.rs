@@ -3381,6 +3381,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
         })
         .to_string(),
         max_attempts: Some(1),
+        matrix_group: None,
+        matrix_fail_fast: None,
+        matrix_max_parallel: None,
     };
 
     control
@@ -3441,6 +3444,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 required_labels: vec!["homelab-2".to_owned()],
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -3818,6 +3824,9 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                 required_labels: Vec::new(),
                 spec_json: r#"{"cmd":"true"}"#.to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -3993,6 +4002,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     required_labels: vec!["nix".to_owned()],
                     spec_json: r#"{"cmd":"true"}"#.to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                 },
                 crate::proto::NewJobInput {
                     name: "job-small".to_owned(),
@@ -4006,6 +4018,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     required_labels: vec!["nix".to_owned()],
                     spec_json: r#"{"cmd":"true"}"#.to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                 },
             ],
         })
@@ -4547,6 +4562,9 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
                 })
                 .to_string(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -4934,6 +4952,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
@@ -5060,6 +5081,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                     required_labels: Vec::new(),
                     spec_json: "{}".to_owned(),
                     max_attempts: Some(1),
+                    matrix_group: None,
+                    matrix_fail_fast: None,
+                    matrix_max_parallel: None,
                 }],
             })
             .await
@@ -5137,6 +5161,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 required_labels: Vec::new(),
                 spec_json: "{}".to_owned(),
                 max_attempts: Some(1),
+                matrix_group: None,
+                matrix_fail_fast: None,
+                matrix_max_parallel: None,
             }],
         })
         .await
