@@ -140,28 +140,56 @@ pkgs.writeShellApplication {
     client_backends="SELECT count(*) FROM pg_stat_activity
       WHERE backend_type = 'client backend' AND pid <> pg_backend_pid()"
 
+    detach() {
+      ${pkgs.python3}/bin/python3 -IS - "$0" "$@" <<'PYTHON'
+    import subprocess
+    import sys
+
+    child = subprocess.Popen(
+        sys.argv[1:],
+        start_new_session=True,
+        pass_fds=(7, 8) if sys.argv[2] == "reap" else (),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    print(child.pid)
+    PYTHON
+    }
+
     reap_when_idle() {
       trap "" HUP
-      cd /
       local directory_identity="$1"
-      local previous_sessions=-1 previous_pg_sessions=-1 previous_datid_sum=-1
-      local was_active=0 backends sessions pg_sessions datid_sum sample current_identity
+      [[ "$directory_identity" = "directory $(id -u) 700 "* ]] || return 1
+      [[ "$idle_timeout" =~ ^[1-9][0-9]{0,8}$ ]] || return 1
+      cd -- "$directory" || return 0
+      [ "$(stat --format='%F %u %a %d:%i' .)" = "$directory_identity" ] || return 0
+
+      local checkpoint=reaper.idle since expected=""
+      local sessions pg_sessions datid_sum sample current_identity
       local delay=1 poll_seconds_max=30 read_status=0
       local sample_query="SELECT ($client_backends), sum(sessions),
         (SELECT sessions FROM pg_stat_database WHERE datname = 'postgres'),
         sum(datid::bigint) FROM pg_stat_database"
       SECONDS=0
+      if [ -f "$checkpoint" ] && read -r since expected < "$checkpoint" \
+        && [[ "$since" =~ ^[1-9][0-9]{0,9}$ ]] && (( since <= EPOCHSECONDS )); then
+        SECONDS=$((EPOCHSECONDS - since))
+      else
+        expected=""
+      fi
       while true; do
         read_status=0
         read -r -t "$delay" -u 8 || read_status=$?
         if (( read_status <= 128 )); then
           return 0
         fi
-        exec 9< "$directory/lock" || exit 0
-        exec 6< "$directory/runs.lock" || exit 0
+        exec 9< lock || exit 0
+        exec 6< runs.lock || exit 0
         if ! flock --nonblock 9 || ! flock --nonblock 6; then
           exec 6>&-
           exec 9>&-
+          rm -f "$checkpoint"
           SECONDS=0
           delay=1
           continue
@@ -171,31 +199,21 @@ pkgs.writeShellApplication {
           return 0
         fi
         pg_ctl status --pgdata="$directory/data" > /dev/null || return 0
-        if sample="$(sql "$sample_query")"; then
-          IFS='|' read -r backends sessions pg_sessions datid_sum <<< "$sample"
-          if [[ ! "$backends" =~ ^[0-9]+$ ]] \
-            || [[ ! "$sessions" =~ ^[0-9]+$ ]] \
-            || [[ ! "$pg_sessions" =~ ^[0-9]+$ ]] \
-            || [[ ! "$datid_sum" =~ ^[0-9]+$ ]]; then
+        if sample="$(sql "$sample_query")" && [[ "$sample" =~ ^0([|][0-9]+){3}$ ]]; then
+          if [ "$sample" != "$expected" ]; then
             SECONDS=0
-          else
-            if (( backends || was_active
-              || sessions != previous_sessions + 1
-              || pg_sessions != previous_pg_sessions + 1
-              || datid_sum != previous_datid_sum )); then
-              SECONDS=0
-            elif (( SECONDS >= idle_timeout )); then
-              if destroy_cluster "$directory"; then
-                return 0
-              fi
-              SECONDS=0
+          elif (( SECONDS >= idle_timeout )); then
+            if destroy_cluster "$directory"; then
+              return 0
             fi
-            previous_sessions=$sessions
-            previous_pg_sessions=$pg_sessions
-            previous_datid_sum=$datid_sum
-            was_active=$backends
+            SECONDS=0
           fi
+          IFS='|' read -r _ sessions pg_sessions datid_sum <<< "$sample"
+          expected="0|$((sessions + 1))|$((pg_sessions + 1))|$datid_sum"
+          printf '%s %s\n' "$((EPOCHSECONDS - SECONDS))" "$expected" > "$checkpoint"
         else
+          expected=""
+          rm -f "$checkpoint"
           SECONDS=0
         fi
         exec 6>&-
@@ -207,6 +225,7 @@ pkgs.writeShellApplication {
     }
 
     ensure_reaper() {
+      rm -f "$directory/reaper.idle"
       if (( idle_timeout == 0 )); then
         stop_reaper "$directory"
         rm -f "$directory/reaper.pid" "$directory/reaper.timeout" "$directory/stop"
@@ -234,12 +253,16 @@ pkgs.writeShellApplication {
           exit 1
         fi
       fi
-      rm -f "$directory/stop"
+      printf '%s\n' "$idle_timeout" > "$directory/reaper.timeout"
+      start_reaper "$directory" "$directory_identity" "$idle_timeout"
+    }
+
+    start_reaper() {
+      local directory="$1" directory_identity="$2" idle_timeout="$3"
+      rm -f "$directory/stop" "$directory/reaper.pid"
       mkfifo "$directory/stop"
       exec 8<> "$directory/stop"
-      printf '%s\n' "$idle_timeout" > "$directory/reaper.timeout"
-      reap_when_idle "$directory_identity" </dev/null >/dev/null 2>&1 6>&- 9>&- &
-      printf '%s\n' "$!" > "$directory/reaper.pid"
+      detach reap "$directory" "$directory_identity" "$idle_timeout" > "$directory/reaper.pid"
       exec 8>&-
       exec 7>&-
     }
@@ -272,37 +295,52 @@ pkgs.writeShellApplication {
     }
 
     ${pkgs.lib.optionalString (worktreeBase != null) ''
-      sweep_sibling() (
+      sweep_sibling() {
         [[ "''${1#"$prefix"}" =~ ^[0-9]+$ ]] || exit 0
         identity="$(stat --format='%F %u %a %d:%i' "$1" 2>/dev/null)" || exit 0
         [[ "$identity" = "directory $(id -u) 700 "* ]] || exit 0
         [ -f "$1/worktree" ] || exit 0
+        [ -f "$1/lock" ] || exit 0
         { exec 9< "$1/lock"; } 2>/dev/null || exit 0
         flock --nonblock 9 || exit 0
         [ "$(stat --format='%F %u %a %d:%i' "$1" 2>/dev/null)" = "$identity" ] || exit 0
         { IFS= read -r -d "" checkout < "$1/worktree"; } 2>/dev/null || exit 0
-        [[ "$checkout" = /* && ! -e "$checkout" ]] || exit 0
+        [[ "$checkout" = /* ]] || exit 0
         [ "$1" = "$(worktree_directory "$checkout")" ] || exit 0
         if [ -f "$1/runs.lock" ]; then
           { exec 6< "$1/runs.lock"; } 2>/dev/null || exit 0
           flock --nonblock 6 || exit 0
         fi
-        stop_reaper "$1" || exit 1
-        destroy_cluster "$1"
-      )
+        if [ ! -e "$checkout" ]; then
+          if [ -p "$1/stop" ]; then
+            printf 'stop\n' | dd of="$1/stop" oflag=nonblock status=none || true
+          fi
+          destroy_cluster "$1"
+          return
+        fi
+        [ -f "$1/runs.lock" ] && [ -f "$1/reaper.timeout" ] || exit 0
+        [ -f "$1/reaper.lock" ] || exit 0
+        if [ -e "$1/reaper.idle" ] && [ ! -f "$1/reaper.idle" ]; then exit 0; fi
+        exec 7< "$1/reaper.lock" || exit 0
+        flock --nonblock 7 || exit 0
+        IFS= read -r sibling_timeout < "$1/reaper.timeout" || exit 0
+        [[ "$sibling_timeout" =~ ^[1-9][0-9]{0,8}$ ]] || exit 0
+        start_reaper "$1" "$identity" "$sibling_timeout"
+      }
 
       sweep_siblings() {
         local swept=0 sweep_siblings_max=64
         for sibling in "$prefix"*; do
           if [[ "$sibling" != "$directory" && ! -L "$sibling" ]] \
             && [ -d "$sibling" ] && [ -O "$sibling" ]; then
-            sweep_sibling "$sibling" || echo "could not clean up $sibling" >&2
+            sweep_sibling "$sibling" &
             swept=$((swept + 1))
             if (( swept >= sweep_siblings_max )); then
               break
             fi
           fi
         done
+        wait
       }
     ''}
 
@@ -315,7 +353,7 @@ pkgs.writeShellApplication {
       take_lock
       ${pkgs.lib.optionalString (worktreeBase != null) ''
         printf '%s\0' "$PWD" > "$directory/worktree"
-        sweep_siblings
+        detach sweep > /dev/null || echo "could not start sibling cleanup" >&2
       ''}
 
       rm -rf "$directory"/data.* "$directory"/migrations.*
@@ -382,6 +420,19 @@ pkgs.writeShellApplication {
 
     case "$#:$*" in
       1:up) up ;;
+      4:reap\ *)
+        directory="$2"
+        TEST_PG_DIRECTORY="$directory"
+        idle_timeout="$4"
+        reap_when_idle "$3"
+        ;;
+      ${pkgs.lib.optionalString (worktreeBase != null) ''
+        1:sweep)
+          directory="$TEST_PG_DIRECTORY"
+          cd /
+          sweep_siblings
+          ;;
+      ''}
       1:run-lock) printf '%s\n' "$TEST_PG_DIRECTORY/runs.lock" ;;
       1:ssi-check) ssi_check ;;
       1:remove) remove ;;

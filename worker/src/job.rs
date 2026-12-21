@@ -2902,23 +2902,51 @@ enum NixBuildPlan {
     FromFlake { flake_attr: String, args: Vec<String> },
 }
 
-fn select_nix_build_plan(spec: &crate::nix::NixBuildJobSpec, drv_exists: bool) -> NixBuildPlan {
+fn select_nix_build_plan(
+    spec: &crate::nix::NixBuildJobSpec,
+    drv_exists: bool,
+    assigned_cores: Option<std::num::NonZeroU32>,
+) -> NixBuildPlan {
     assert_ne!(spec.drv_path, "");
     assert_ne!(spec.flake_attr, "");
     if drv_exists {
         NixBuildPlan::FromDrv {
             drv_path: spec.drv_path.clone(),
-            args: crate::nix::build_nix_build_args(&spec.drv_path, spec.rebuild),
+            args: crate::nix::build_nix_build_args(&spec.drv_path, spec.rebuild, assigned_cores),
         }
     } else {
         let mut args =
             vec!["build".to_owned(), "--no-link".to_owned(), "--print-build-logs".to_owned()];
+        if let Some(cores) = assigned_cores {
+            args.push("--cores".to_owned());
+            args.push(cores.get().to_string());
+        }
         if spec.rebuild {
             args.push("--rebuild".to_owned());
         }
         args.push(format!(".#{}", spec.flake_attr));
         NixBuildPlan::FromFlake { flake_attr: spec.flake_attr.clone(), args }
     }
+}
+
+fn append_nix_config_cores(
+    existing: Option<String>,
+    assigned_cores: Option<std::num::NonZeroU32>,
+) -> Option<String> {
+    let Some(cores) = assigned_cores else {
+        return existing;
+    };
+    let line = format!("cores = {}", cores.get());
+    Some(match existing {
+        Some(mut current) if !current.is_empty() => {
+            if !current.ends_with('\n') {
+                current.push('\n');
+            }
+            current.push_str(&line);
+            current
+        },
+        _ => line,
+    })
 }
 
 fn proto_worker_arch_from_nix_system(system: crate::NixSystem) -> crate::proto::WorkerArchInput {
@@ -4199,7 +4227,7 @@ async fn execute_nix_cached_fetch(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "nix_build execution takes job context, assignment fields, mode, and stopper"
+    reason = "nix_build execution takes job context, assignment fields, mode, cores, and stopper"
 )]
 async fn execute_nix_build(
     context: &crate::agent::Context,
@@ -4210,6 +4238,7 @@ async fn execute_nix_build(
     project: &crate::proto::Project,
     scratch: &std::path::Path,
     mode: BuildSlotMode,
+    assigned_cores: Option<std::num::NonZeroU32>,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
@@ -4327,12 +4356,17 @@ async fn execute_nix_build(
         .await;
     }
 
-    let plan = select_nix_build_plan(&spec, protected.drv_present);
+    let plan = select_nix_build_plan(&spec, protected.drv_present, assigned_cores);
+    let cores_note =
+        assigned_cores.map_or_else(String::new, |cores| format!(" (--cores {})", cores.get()));
     let (argv, cwd) = match plan {
         NixBuildPlan::FromDrv { drv_path, args } => {
             drop(clone_token);
-            logs.system(&format!("building derivation `{drv_path}` for `{}`", spec.flake_attr))
-                .await;
+            logs.system(&format!(
+                "building derivation `{drv_path}` for `{}`{cores_note}",
+                spec.flake_attr
+            ))
+            .await;
             let mut argv = Vec::with_capacity(1 + args.len());
             argv.push(context.options.nix_binary.clone());
             argv.extend(args);
@@ -4346,7 +4380,8 @@ async fn execute_nix_build(
                 );
             }
             logs.system(&format!(
-                "derivation `{}` not present locally; checking out {} to build `.#{flake_attr}`",
+                "derivation `{}` not present locally; checking out {} to build \
+                 `.#{flake_attr}`{cores_note}",
                 spec.drv_path, run.head_sha
             ))
             .await;
@@ -4383,18 +4418,21 @@ async fn execute_nix_build(
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
-    let (end, measured) = crate::process::run_measured(
-        &step,
-        logs,
-        stopper,
-        crate::resources::MeasureTarget::NixBuild {
+    let measure_target = match context.headroom.nix_daemon_observer() {
+        Some(socket) => crate::resources::MeasureTarget::NixBuildObserver(
+            crate::daemon_observer::NixBuildObserverTarget::new(
+                socket.to_path_buf(),
+                spec.drv_path.clone(),
+            ),
+        ),
+        None => crate::resources::MeasureTarget::NixBuild {
             nix_daemon_cgroup: context
                 .headroom
                 .nix_daemon_cgroup()
                 .map(std::path::Path::to_path_buf),
         },
-    )
-    .await;
+    };
+    let (end, measured) = crate::process::run_measured(&step, logs, stopper, measure_target).await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
@@ -5721,11 +5759,16 @@ async fn execute_in_mode(
         run.head_sha
     ))
     .await;
+    let assigned_cores_max = crate::options::BUDGET_CORES_MILLICORES_MAX / 1_000;
+    let assigned_cores = (!context.options.is_deploy_worker())
+        .then_some(assignment.assigned_cores)
+        .flatten()
+        .and_then(|raw| std::num::NonZeroU32::new(raw.min(assigned_cores_max)));
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = if context.options.is_deploy_worker() {
         Some(DEPLOY_NIX_CONFIG.to_owned())
     } else {
-        substituter_config(assignment)
+        append_nix_config_cores(substituter_config(assignment), assigned_cores)
     };
     if runtime_env.nix_config.is_some()
         && !context.options.is_deploy_worker()
@@ -5770,6 +5813,7 @@ async fn execute_in_mode(
                 project,
                 scratch,
                 mode,
+                assigned_cores,
                 logs,
                 stopper,
             )
@@ -8057,7 +8101,9 @@ mod tests {
             gate: None,
             nix_gc: None,
             nix_daemon_cgroup: None,
+            nix_daemon_observer: None,
             owner_active_cmd: None,
+            budget: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
         let host = crate::HostInfo::detect().unwrap();
@@ -8137,7 +8183,9 @@ mod tests {
                 gate: None,
                 nix_gc: None,
                 nix_daemon_cgroup: None,
+                nix_daemon_observer: None,
                 owner_active_cmd: None,
+                budget: None,
             },
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -8264,6 +8312,7 @@ mod tests {
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -9190,6 +9239,7 @@ command = "touch {dir}/late-started"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -9502,7 +9552,7 @@ when.paths = ["docs/**"]
             required_system_features: Vec::new(),
         };
         assert_eq!(
-            crate::job::select_nix_build_plan(&spec, true),
+            crate::job::select_nix_build_plan(&spec, true, None),
             crate::job::NixBuildPlan::FromDrv {
                 drv_path: spec.drv_path.clone(),
                 args: vec![
@@ -9514,13 +9564,19 @@ when.paths = ["docs/**"]
             }
         );
         assert_eq!(
-            crate::job::select_nix_build_plan(&spec, false),
+            crate::job::select_nix_build_plan(
+                &spec,
+                false,
+                Some(std::num::NonZeroU32::new(2).unwrap()),
+            ),
             crate::job::NixBuildPlan::FromFlake {
                 flake_attr: spec.flake_attr.clone(),
                 args: vec![
                     "build".to_owned(),
                     "--no-link".to_owned(),
                     "--print-build-logs".to_owned(),
+                    "--cores".to_owned(),
+                    "2".to_owned(),
                     format!(".#{}", spec.flake_attr),
                 ],
             }
@@ -9640,6 +9696,7 @@ when.paths = ["docs/**"]
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -10459,6 +10516,7 @@ command = \"true\"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -11965,6 +12023,7 @@ command = "echo publish"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -12158,6 +12217,7 @@ command = "echo publish"
                 cache_push_name: None,
                 cache_substituter: None,
                 cache_machines: Vec::new(),
+                assigned_cores: None,
                 cache_upstream_public_keys: Vec::new(),
                 cache_push_branches: Vec::new(),
                 log_positions: true,

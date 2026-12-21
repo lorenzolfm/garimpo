@@ -22,8 +22,11 @@ commands:
   admin worker list       list paired workers
   admin worker update --machine <name> [--pause | --resume] [--drain]
                           [--fallback | --no-fallback] [--max-concurrency <n>]
+                          [--budget-cores-millicores <n> --budget-memory-mib <n>
+                            [--budget-max-jobs <n>] [--budget-memory-floor-mib <n>]]
+                          [--budget | --fixed-slots | --clear-budget]
                           [--label <label>...]
-                          update worker pause, drain, fallback, concurrency, or labels
+                          update worker pause, drain, fallback, budget, concurrency, or labels
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
@@ -631,11 +634,22 @@ fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, Usa
 }
 
 fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BudgetModeFlag {
+        Budget,
+        FixedSlots,
+        ClearBudget,
+    }
     let mut machine: Option<&str> = None;
     let mut paused: Option<bool> = None;
     let mut drain: Option<bool> = None;
     let mut fallback: Option<bool> = None;
     let mut max_concurrency: Option<database::types::ci::MaxConcurrency> = None;
+    let mut budget_cores_millicores: Option<u32> = None;
+    let mut budget_memory_mib: Option<u32> = None;
+    let mut budget_max_jobs: Option<u16> = None;
+    let mut budget_memory_floor_mib: Option<u32> = None;
+    let mut mode_flag: Option<BudgetModeFlag> = None;
     let mut labels_raw: Vec<String> = Vec::new();
     let mut index = 0;
     while index < args.len() {
@@ -706,6 +720,74 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
                     "--max-concurrency must be an integer in 1..=256",
                 ))?;
             max_concurrency = Some(slots);
+        } else if arg == "--budget-cores-millicores"
+            || arg.starts_with("--budget-cores-millicores=")
+        {
+            if budget_cores_millicores.is_some() {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--budget-cores-millicores specified twice",
+                ));
+            }
+            let value = next_flag_value(arg, args, &mut index).ok_or(
+                UsageError::InvalidWorkerArgs("--budget-cores-millicores requires a value"),
+            )?;
+            let millicores = value.parse::<u32>().map_err(|_| {
+                UsageError::InvalidWorkerArgs(
+                    "--budget-cores-millicores must be an integer in 1000..=256000",
+                )
+            })?;
+            budget_cores_millicores = Some(millicores);
+        } else if arg == "--budget-memory-mib" || arg.starts_with("--budget-memory-mib=") {
+            if budget_memory_mib.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--budget-memory-mib specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--budget-memory-mib requires a value"))?;
+            let memory_mib = value.parse::<u32>().map_err(|_| {
+                UsageError::InvalidWorkerArgs(
+                    "--budget-memory-mib must be an integer in 256..=16777216",
+                )
+            })?;
+            budget_memory_mib = Some(memory_mib);
+        } else if arg == "--budget-max-jobs" || arg.starts_with("--budget-max-jobs=") {
+            if budget_max_jobs.is_some() {
+                return Err(UsageError::InvalidWorkerArgs("--budget-max-jobs specified twice"));
+            }
+            let value = next_flag_value(arg, args, &mut index)
+                .ok_or(UsageError::InvalidWorkerArgs("--budget-max-jobs requires a value"))?;
+            let max_jobs = value.parse::<u16>().map_err(|_| {
+                UsageError::InvalidWorkerArgs("--budget-max-jobs must be an integer in 1..=32")
+            })?;
+            budget_max_jobs = Some(max_jobs);
+        } else if arg == "--budget-memory-floor-mib"
+            || arg.starts_with("--budget-memory-floor-mib=")
+        {
+            if budget_memory_floor_mib.is_some() {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--budget-memory-floor-mib specified twice",
+                ));
+            }
+            let value = next_flag_value(arg, args, &mut index).ok_or(
+                UsageError::InvalidWorkerArgs("--budget-memory-floor-mib requires a value"),
+            )?;
+            let floor_mib = value.parse::<u32>().map_err(|_| {
+                UsageError::InvalidWorkerArgs(
+                    "--budget-memory-floor-mib must be an integer in 256..=16777216",
+                )
+            })?;
+            budget_memory_floor_mib = Some(floor_mib);
+        } else if arg == "--budget" || arg == "--fixed-slots" || arg == "--clear-budget" {
+            let flag = match arg {
+                "--budget" => BudgetModeFlag::Budget,
+                "--fixed-slots" => BudgetModeFlag::FixedSlots,
+                _ => BudgetModeFlag::ClearBudget,
+            };
+            if mode_flag.is_some() {
+                return Err(UsageError::InvalidWorkerArgs(
+                    "--budget, --fixed-slots, and --clear-budget cannot be combined",
+                ));
+            }
+            mode_flag = Some(flag);
         } else if arg == "--label" || arg.starts_with("--label=") {
             if labels_raw.len() >= database::types::ci::LABELS_COUNT_MAX {
                 return Err(UsageError::InvalidWorkerArgs(
@@ -734,15 +816,65 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
         })?)
     };
+    let any_budget_param = budget_cores_millicores.is_some()
+        || budget_memory_mib.is_some()
+        || budget_max_jobs.is_some()
+        || budget_memory_floor_mib.is_some();
+    let scheduling = if any_budget_param {
+        if mode_flag == Some(BudgetModeFlag::ClearBudget) {
+            return Err(UsageError::InvalidWorkerArgs(
+                "--clear-budget cannot be combined with budget dimensions",
+            ));
+        }
+        let (Some(cores), Some(memory)) = (budget_cores_millicores, budget_memory_mib) else {
+            return Err(UsageError::InvalidWorkerArgs(
+                "--budget-cores-millicores and --budget-memory-mib must be set together",
+            ));
+        };
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            cores,
+            memory,
+            budget_max_jobs,
+            budget_memory_floor_mib,
+        )
+        .map_err(|_| {
+            UsageError::InvalidWorkerArgs(
+                "budget values out of range (cores 1000..=256000, memory 256..=16777216, \
+                 max_jobs 1..=32, floor 256..=16777216)",
+            )
+        })?;
+        let enable = match mode_flag {
+            Some(BudgetModeFlag::FixedSlots) => Some(false),
+            Some(BudgetModeFlag::Budget) | None => Some(true),
+            Some(BudgetModeFlag::ClearBudget) => {
+                unreachable!("ClearBudget with budget dimensions rejected above")
+            },
+        };
+        database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
+    } else {
+        match mode_flag {
+            Some(BudgetModeFlag::Budget) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
+            },
+            Some(BudgetModeFlag::FixedSlots) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
+            },
+            Some(BudgetModeFlag::ClearBudget) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
+            },
+            None => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
+        }
+    };
     if paused.is_none()
         && drain.is_none()
         && fallback.is_none()
         && max_concurrency.is_none()
         && labels.is_none()
+        && scheduling == database::queries::ci_workers::WorkerSchedulingUpdate::Keep
     {
         return Err(UsageError::InvalidWorkerArgs(
             "at least one of --pause, --resume, --drain, --fallback, --no-fallback, \
-             --max-concurrency, or --label is required",
+             --max-concurrency, --budget, --fixed-slots, --clear-budget, or --label is required",
         ));
     }
     Ok(WorkerUpdateArgs {
@@ -753,6 +885,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             labels,
             drain,
             fallback,
+            scheduling,
         },
     })
 }
@@ -1749,20 +1882,45 @@ async fn worker_update(
         database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => {
             let labels: Vec<&str> =
                 worker.labels.as_slice().iter().map(database::types::ci::Label::as_str).collect();
+            let scheduling = match *worker.scheduling {
+                database::queries::ci_workers::WorkerScheduling::FixedSlots {
+                    saved_budget: None,
+                } => "fixed_slots".to_owned(),
+                database::queries::ci_workers::WorkerScheduling::FixedSlots {
+                    saved_budget: Some(budget),
+                } => format!(
+                    "fixed_slots(saved_budget={}m/{}MiB/max={}/floor={}MiB)",
+                    budget.cores_millicores_u32(),
+                    budget.memory_mib_u32(),
+                    budget.max_jobs_u16(),
+                    budget.memory_floor_mib_u32(),
+                ),
+                database::queries::ci_workers::WorkerScheduling::Budget { budget, .. } => format!(
+                    "budget({}m/{}MiB/max={}/floor={}MiB)",
+                    budget.cores_millicores_u32(),
+                    budget.memory_mib_u32(),
+                    budget.max_jobs_u16(),
+                    budget.memory_floor_mib_u32(),
+                ),
+            };
             writeln!(
                 out,
                 "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
-                 labels={})",
+                 scheduling={}, labels={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
                 worker.lifecycle.paused(),
                 worker.fallback,
                 worker.max_concurrency.get(),
+                scheduling,
                 labels.join(","),
             )
             .and_then(|()| out.flush())
             .map_err(|error| format!("the worker was updated, and it wasn't shown: {error}"))
+        },
+        database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(reason) => {
+            Err(format!("admin worker update: {reason}"))
         },
         database::queries::ci_workers::UpdateWorkerOutcome::Revoked => {
             Err("admin worker update: cannot update a revoked worker".to_owned())
@@ -3156,6 +3314,7 @@ mod tests {
                         ),
                         drain: Some(true),
                         fallback: None,
+                        scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
             )))
@@ -3171,6 +3330,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
             )))
@@ -3186,6 +3346,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(true),
+                        scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
             )))
@@ -3201,9 +3362,100 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(false),
+                        scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
             )))
+        );
+        assert_eq!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine",
+                "homelab-2",
+                "--budget-cores-millicores",
+                "12000",
+                "--budget-memory-mib",
+                "12288",
+                "--budget-max-jobs",
+                "8",
+                "--budget-memory-floor-mib",
+                "2048",
+            ]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: None,
+                        max_concurrency: None,
+                        labels: None,
+                        drain: None,
+                        fallback: None,
+                        scheduling:
+                            database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                                budget: database::queries::ci_workers::WorkerBudget::try_from_raw(
+                                    12_000,
+                                    12_288,
+                                    Some(8),
+                                    Some(2_048),
+                                )
+                                .unwrap(),
+                                enable: Some(true),
+                            },
+                    },
+                }),
+            )))
+        );
+        let fixed_slots = database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots;
+        assert_eq!(
+            parse(&["admin", "worker", "update", "--machine=homelab-2", "--fixed-slots"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                crate::commands::WorkerCommand::Update(crate::commands::WorkerUpdateArgs {
+                    machine: database::types::WorkerName::try_from("homelab-2").unwrap(),
+                    patch: database::queries::ci_workers::WorkerUpdate {
+                        paused: None,
+                        max_concurrency: None,
+                        labels: None,
+                        drain: None,
+                        fallback: None,
+                        scheduling: fixed_slots,
+                    },
+                }),
+            )))
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--budget",
+                "--fixed-slots"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--clear-budget",
+                "--budget-cores-millicores=4000",
+                "--budget-memory-mib=4096",
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "admin",
+                "worker",
+                "update",
+                "--machine=homelab-2",
+                "--budget-cores-millicores=4000",
+            ])
+            .is_err()
         );
 
         for bad in [
@@ -3405,6 +3657,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
             &mut Vec::new(),
@@ -3480,6 +3733,7 @@ mod tests {
                     ),
                     drain: Some(true),
                     fallback: Some(true),
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
             &mut update_out,
@@ -3490,7 +3744,7 @@ mod tests {
         assert!(
             updated_text.contains(
                 "status=draining, paused=true, fallback=true, max_concurrency=4, \
-                 labels=workstation,nix"
+                 scheduling=fixed_slots, labels=workstation,nix"
             ),
             "{updated_text}"
         );
@@ -3513,6 +3767,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: Some(false),
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
             &mut cleared_out,
@@ -3536,6 +3791,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
             &mut Vec::new(),

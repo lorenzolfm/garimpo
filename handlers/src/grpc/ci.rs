@@ -783,6 +783,40 @@ fn parse_worker_headroom_report(
     .map_err(|error| tonic::Status::invalid_argument(format!("headroom: {error}")))
 }
 
+fn parse_worker_budget(
+    budget: Option<crate::grpc::whole::public::WorkerBudget>,
+) -> Result<Option<database::queries::ci_workers::WorkerBudget>, tonic::Status> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let max_jobs = budget
+        .max_jobs
+        .map(|raw| {
+            u16::try_from(raw)
+                .map_err(|_| tonic::Status::invalid_argument("budget max_jobs must be in 1..=32"))
+        })
+        .transpose()?;
+    database::queries::ci_workers::WorkerBudget::try_from_raw(
+        budget.cores_millicores,
+        budget.memory_mib,
+        max_jobs,
+        budget.memory_floor_mib,
+    )
+    .map(Some)
+    .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
+}
+
+fn proto_worker_budget(
+    budget: Option<database::queries::ci_workers::WorkerBudget>,
+) -> Option<crate::proto::WorkerBudget> {
+    budget.map(|budget| crate::proto::WorkerBudget {
+        cores_millicores: budget.cores_millicores_u32(),
+        memory_mib: budget.memory_mib_u32(),
+        max_jobs: Some(u32::from(budget.max_jobs_u16())),
+        memory_floor_mib: Some(budget.memory_floor_mib_u32()),
+    })
+}
+
 fn proto_worker_headroom(
     live: database::queries::ci_workers::LiveWorkerHeadroom,
 ) -> Option<crate::proto::WorkerHeadroom> {
@@ -946,6 +980,9 @@ fn proto_worker(
             .map(|hold| hold.by().as_str().to_owned()),
         gate,
         headroom: proto_worker_headroom(worker.live_headroom(now)),
+        budget_leasing: worker.scheduling.is_budget_enabled(),
+        budget: proto_worker_budget(worker.scheduling.budget()),
+        supports_budget_leasing: worker.supports_budget_leasing,
     }
 }
 
@@ -1649,7 +1686,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .ok()
             .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
             .ok_or_else(|| tonic::Status::invalid_argument("max_concurrency must be in 1..=256"))?;
-        let outcome = features::ci_workers::pair_worker(
+        let budget = parse_worker_budget(request.budget)?;
+        let outcome = features::ci_workers::pair_worker_with_budget(
             &self.state.database,
             &request.pairing_token,
             name,
@@ -1659,6 +1697,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             labels,
             max_concurrency,
             request.accepting_work,
+            budget,
+            request.supports_budget_leasing,
         )
         .await
         .map_err(|error| worker_feature_status(&error))?;
@@ -1684,6 +1724,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             },
             features::ci_workers::PairOutcome::TooManyLabels => {
                 Err(tonic::Status::invalid_argument("merged worker labels exceed 32"))
+            },
+            features::ci_workers::PairOutcome::DeployBudgetUnsupported => {
+                Err(tonic::Status::invalid_argument("deploy workers cannot use budget leasing"))
             },
         }
     }
@@ -1729,7 +1772,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (outcome, release) = features::ci_workers::heartbeat(
+        let (outcome, release) = features::ci_workers::heartbeat_with_budget(
             &self.state.database,
             worker.id,
             hardware,
@@ -1739,6 +1782,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             rooted_runs,
             gate,
             headroom,
+            request.supports_budget_leasing,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -1748,11 +1792,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     worker.lifecycle,
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
                 );
+                let build_concurrency_limit =
+                    u32::from(worker.effective_build_concurrency(worker.last_heartbeat_at));
                 Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
                     release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
                     worker: Some(proto_worker(&worker, worker.last_heartbeat_at)),
                     drain_requested,
                     dedicated_lanes: true,
+                    build_concurrency_limit: Some(build_concurrency_limit),
                 }))
             },
             database::queries::ci_workers::HeartbeatOutcome::NotFound
@@ -1993,6 +2040,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
+                        assigned_cores: leased.assigned_cores.map(std::num::NonZeroU32::get),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -3343,12 +3391,39 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map(|list| database::types::ci::Labels::parse(list.labels))
             .transpose()
             .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let budget = parse_worker_budget(request.budget)?;
+        let scheduling = match (request.clear_budget, budget, request.budget_leasing) {
+            (true, Some(_), _) => {
+                return Err(tonic::Status::invalid_argument(
+                    "cannot set budget and clear_budget together",
+                ));
+            },
+            (true, None, Some(true)) => {
+                return Err(tonic::Status::invalid_argument(
+                    "cannot enable budget_leasing and clear_budget together",
+                ));
+            },
+            (true, None, None | Some(false)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
+            },
+            (false, Some(budget), enable) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
+            },
+            (false, None, Some(true)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
+            },
+            (false, None, Some(false)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
+            },
+            (false, None, None) => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
+        };
         let patch = database::queries::ci_workers::WorkerUpdate {
             paused: request.paused,
             max_concurrency,
             labels,
             drain: request.drain,
             fallback: None,
+            scheduling,
         };
         let (outcome, now) =
             features::ci_workers::update_worker_with_time(&self.state.database, worker_id, &patch)
@@ -3359,6 +3434,9 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 Ok(tonic::Response::new(crate::proto::UpdateWorkerResponse {
                     worker: Some(proto_worker(&worker, now)),
                 }))
+            },
+            database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(reason) => {
+                Err(tonic::Status::invalid_argument(reason))
             },
             database::queries::ci_workers::UpdateWorkerOutcome::NotFound => {
                 Err(tonic::Status::not_found("worker not found"))

@@ -50,5 +50,6 @@ migrations = [
   "2026-12-21-100000-0000_eval_and_cached_build_lanes",
   "2026-12-21-150000-0000_worker_availability_gate",
   "2026-12-21-170000-0000_worker_headroom_and_job_resources",
-  "2026-12-21-180000-0000_control_plane_admin_permissions",
+  "2026-12-21-210000-0000_worker_budget_leasing",
+  "2026-12-21-220000-0000_control_plane_admin_permissions",
 ]

@@ -576,6 +576,8 @@ impl CacheGrpcHarness {
                 labels,
                 max_concurrency: 2,
                 accepting_work: true,
+                budget: None,
+                supports_budget_leasing: false,
             })
             .await
             .unwrap()
@@ -2698,8 +2700,10 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
+        budget: None,
     };
     let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,
@@ -2724,6 +2728,9 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                 max_concurrency: None,
                 labels: Some(crate::proto::LabelList { labels: Vec::new() }),
                 drain: None,
+                budget_leasing: None,
+                budget: None,
+                clear_budget: false,
             },
             &admin_token,
         ))
