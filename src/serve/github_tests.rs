@@ -5347,6 +5347,7 @@ async fn spawn_test_worker(
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let mut runtime_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     runtime_env.nix_remote = Some(format!("unix://{}", sock_path.display()));
@@ -6100,6 +6101,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let mut worker2_env = garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal();
     worker2_env.nix_remote = Some(format!("unix://{}", sock_path.display()));

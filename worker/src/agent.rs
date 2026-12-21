@@ -16,6 +16,7 @@ pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
 pub const GIT_CACHE_DIR: &str = "git";
+pub const STEP_CACHE_DIR: &str = "step-caches";
 const TOKEN_BYTES_MAX: usize = 256;
 const MIB: u64 = 1024 * 1024;
 pub const FLAKE_CACHE_ENTRIES_MAX: usize = 512;
@@ -590,6 +591,7 @@ fn prepare_state_dir(state_dir: &std::path::Path) -> Result<std::path::PathBuf, 
     let cache_dir = state_dir.join(CACHE_DIR);
     private_dir(&cache_dir)?;
     private_dir(&cache_dir.join(GIT_CACHE_DIR))?;
+    private_dir(&cache_dir.join(STEP_CACHE_DIR))?;
     Ok(jobs_dir)
 }
 

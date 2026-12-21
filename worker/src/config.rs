@@ -19,6 +19,11 @@ pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 pub const MAX_WHEN_PATHS: usize = 64;
+pub const MAX_STEP_CACHES: usize = 16;
+pub const MAX_CACHE_PATHS: usize = 32;
+pub const MAX_CACHE_RESTORE_KEYS: usize = 16;
+pub const MAX_CACHE_KEY_TEMPLATE_LEN: usize = 512;
+pub const MAX_CACHE_HASH_FILES_PATTERNS: usize = 16;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -36,6 +41,11 @@ const _: () = assert!(MAX_STEP_ARTIFACTS > 0);
 const _: () = assert!(MAX_ARTIFACT_PATHS > 0);
 const _: () = assert!(MAX_STEP_ARTIFACT_DOWNLOADS > 0);
 const _: () = assert!(MAX_ARTIFACT_PATH_LEN > 0);
+const _: () = assert!(MAX_STEP_CACHES > 0);
+const _: () = assert!(MAX_CACHE_PATHS > 0);
+const _: () = assert!(MAX_CACHE_RESTORE_KEYS > 0);
+const _: () = assert!(MAX_CACHE_KEY_TEMPLATE_LEN > 0);
+const _: () = assert!(MAX_CACHE_HASH_FILES_PATTERNS > 0);
 
 #[must_use]
 pub(crate) fn is_reserved_env_key(key: &str) -> bool {
@@ -76,6 +86,7 @@ pub enum ConfigError {
     TooManyJunitReports { step: String, count: usize, max: usize },
     DuplicateJunitReport { step: String, pattern: String },
     InvalidArtifact { step: String, reason: &'static str },
+    InvalidCache { step: String, reason: &'static str },
     SelfDependency(String),
     DuplicateDependency { step: String, dependency: String },
     UnknownDependency { step: String, dependency: String },
@@ -176,6 +187,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidArtifact { step, reason } => {
                 write!(f, "step {step:?} has invalid artifact configuration: {reason}")
+            },
+            Self::InvalidCache { step, reason } => {
+                write!(f, "step {step:?} has invalid cache configuration: {reason}")
             },
             Self::SelfDependency(step) => write!(f, "step {step:?} cannot depend on itself"),
             Self::DuplicateDependency { step, dependency } => {
@@ -1041,6 +1055,133 @@ pub struct ArtifactDownloadSpec {
     pub path: Option<ArtifactTargetPath>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CachePolicy {
+    #[default]
+    PullPush,
+    Pull,
+    Push,
+}
+
+impl CachePolicy {
+    #[must_use]
+    pub const fn allows_pull(self) -> bool {
+        matches!(self, Self::PullPush | Self::Pull)
+    }
+
+    #[must_use]
+    pub const fn allows_push(self) -> bool {
+        matches!(self, Self::PullPush | Self::Push)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum CachePathRoot {
+    Workspace,
+    Home,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CachePath {
+    root: CachePathRoot,
+    relative: String,
+}
+
+impl CachePath {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+        if raw.trim() != raw {
+            return Err(invalid("cache path must not start or end with whitespace"));
+        }
+        if raw == "~" || raw == "~/" {
+            return Err(invalid("home-relative cache path must name a subpath under ~/"));
+        }
+        let (root, rest) = if let Some(subpath) = raw.strip_prefix("~/") {
+            (CachePathRoot::Home, subpath)
+        } else {
+            if raw.starts_with('~') {
+                return Err(invalid(
+                    "home-relative cache path must start with ~/ without a username",
+                ));
+            }
+            (CachePathRoot::Workspace, raw)
+        };
+        if rest.contains(['*', '?']) {
+            return Err(invalid("cache path must not contain glob wildcards"));
+        }
+        let trimmed = rest.trim_end_matches('/');
+        crate::step_artifacts::check_relative_path(trimmed).map_err(invalid)?;
+        Ok(Self { root, relative: trimmed.to_owned() })
+    }
+
+    #[must_use]
+    pub const fn root(&self) -> CachePathRoot {
+        self.root
+    }
+
+    #[must_use]
+    pub fn relative(&self) -> &str {
+        &self.relative
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheKeySegment {
+    Literal(String),
+    Os,
+    Arch,
+    HashFiles(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheKeyTemplate {
+    raw: String,
+    segments: Vec<CacheKeySegment>,
+}
+
+impl CacheKeyTemplate {
+    pub fn parse(step: &str, raw: &str) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+        if raw.is_empty() || raw.len() > MAX_CACHE_KEY_TEMPLATE_LEN {
+            return Err(invalid("cache key must be 1..=512 bytes"));
+        }
+        if raw.trim() != raw {
+            return Err(invalid("cache key must not start or end with whitespace"));
+        }
+        if raw.bytes().any(|byte| byte == 0 || byte.is_ascii_control()) {
+            return Err(invalid("cache key must not contain NUL or control characters"));
+        }
+        let segments = parse_cache_key_segments(step, raw)?;
+        Ok(Self { raw: raw.to_owned(), segments })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.raw
+    }
+
+    #[must_use]
+    pub fn segments(&self) -> &[CacheKeySegment] {
+        &self.segments
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepCacheSpec {
+    pub paths: Vec<CachePath>,
+    pub key: CacheKeyTemplate,
+    pub restore_keys: Vec<CacheKeyTemplate>,
+    pub policy: CachePolicy,
+}
+
+impl StepCacheSpec {
+    #[must_use]
+    pub fn has_home_paths(&self) -> bool {
+        self.paths.iter().any(|path| path.root() == CachePathRoot::Home)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
@@ -1059,6 +1200,7 @@ pub struct StepConfig {
     pub junit_reports: Vec<JunitReportPattern>,
     pub artifacts: Vec<ArtifactUploadSpec>,
     pub download_artifacts: Vec<ArtifactDownloadSpec>,
+    pub cache: Vec<StepCacheSpec>,
 }
 
 impl StepConfig {
@@ -1809,6 +1951,7 @@ fn parse_step_config(
     }
     let artifacts = parse_step_artifacts(name.as_str(), raw.artifacts)?;
     let download_artifacts = parse_step_download_artifacts(name.as_str(), raw.download_artifacts)?;
+    let cache = parse_step_caches(name.as_str(), raw.cache)?;
 
     Ok(StepConfig {
         name,
@@ -1827,6 +1970,7 @@ fn parse_step_config(
         junit_reports,
         artifacts,
         download_artifacts,
+        cache,
     })
 }
 
@@ -1920,6 +2064,145 @@ fn parse_step_download_artifacts(
         parsed.push(ArtifactDownloadSpec { from, name, path });
     }
     Ok(parsed)
+}
+
+fn parse_step_caches(
+    step: &str,
+    raw: Vec<RawStepCache>,
+) -> Result<Vec<StepCacheSpec>, ConfigError> {
+    let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+    if raw.len() > MAX_STEP_CACHES {
+        return Err(invalid("too many cache entries on step (maximum 16)"));
+    }
+    let mut parsed = Vec::with_capacity(raw.len());
+    for item in raw {
+        if item.paths.is_empty() || item.paths.len() > MAX_CACHE_PATHS {
+            return Err(invalid("cache entry must declare 1..=32 paths"));
+        }
+        if item.restore_keys.len() > MAX_CACHE_RESTORE_KEYS {
+            return Err(invalid("cache entry may declare at most 16 restore_keys"));
+        }
+        let mut paths = Vec::with_capacity(item.paths.len());
+        let mut seen_paths = std::collections::BTreeSet::new();
+        for raw_path in item.paths {
+            let path = CachePath::parse(step, &raw_path)?;
+            if !seen_paths.insert(path.clone()) {
+                return Err(invalid("cache entry repeats a path"));
+            }
+            paths.push(path);
+        }
+        let key = CacheKeyTemplate::parse(step, &item.key)?;
+        let mut restore_keys = Vec::with_capacity(item.restore_keys.len());
+        for raw_restore in item.restore_keys {
+            restore_keys.push(CacheKeyTemplate::parse(step, &raw_restore)?);
+        }
+        parsed.push(StepCacheSpec { paths, key, restore_keys, policy: item.policy });
+    }
+    Ok(parsed)
+}
+
+fn parse_cache_key_segments(step: &str, raw: &str) -> Result<Vec<CacheKeySegment>, ConfigError> {
+    let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+    let mut segments = Vec::new();
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let next_open = rest.find('{');
+        let next_close = rest.find('}');
+        match (next_open, next_close) {
+            (None, None) => {
+                segments.push(CacheKeySegment::Literal(rest.to_owned()));
+                break;
+            },
+            (None, Some(_)) => {
+                return Err(invalid("cache key contains an unmatched '}'"));
+            },
+            (Some(open), Some(close)) if close < open => {
+                return Err(invalid("cache key contains an unmatched '}'"));
+            },
+            (Some(open), _) => {
+                if open > 0 {
+                    segments.push(CacheKeySegment::Literal(rest[..open].to_owned()));
+                }
+                let after_open = &rest[open + 1..];
+                let Some(close) = after_open.find('}') else {
+                    return Err(invalid("cache key contains an unterminated '{' placeholder"));
+                };
+                let expr = after_open[..close].trim();
+                let segment = match expr {
+                    "os" => CacheKeySegment::Os,
+                    "arch" => CacheKeySegment::Arch,
+                    other => {
+                        if let Some(inner) =
+                            other.strip_prefix("hash_files(").and_then(|s| s.strip_suffix(')'))
+                        {
+                            CacheKeySegment::HashFiles(parse_hash_files_args(step, inner)?)
+                        } else {
+                            return Err(invalid(
+                                "cache key placeholder must be {os}, {arch}, or \
+                                 {hash_files(\"...\")}",
+                            ));
+                        }
+                    },
+                };
+                segments.push(segment);
+                rest = &after_open[close + 1..];
+            },
+        }
+    }
+    Ok(segments)
+}
+
+fn parse_hash_files_args(step: &str, inner: &str) -> Result<Vec<String>, ConfigError> {
+    let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+    let mut patterns = Vec::new();
+    let mut rest = inner.trim();
+    if rest.is_empty() {
+        return Err(invalid("hash_files() requires at least one quoted glob pattern"));
+    }
+    while !rest.is_empty() {
+        let Some(quote) = rest.chars().next().filter(|&ch| ch == '"' || ch == '\'') else {
+            return Err(invalid("hash_files() arguments must be quoted strings"));
+        };
+        let after_quote = &rest[1..];
+        let Some(end_quote) = after_quote.find(quote) else {
+            return Err(invalid("hash_files() contains an unterminated quoted string"));
+        };
+        let pattern = &after_quote[..end_quote];
+        validate_hash_files_pattern(step, pattern)?;
+        patterns.push(pattern.to_owned());
+        if patterns.len() > MAX_CACHE_HASH_FILES_PATTERNS {
+            return Err(invalid("hash_files() accepts at most 16 glob patterns"));
+        }
+        rest = after_quote[end_quote + 1..].trim();
+        if rest.is_empty() {
+            break;
+        }
+        let Some(after_comma) = rest.strip_prefix(',') else {
+            return Err(invalid("hash_files() arguments must be separated by commas"));
+        };
+        rest = after_comma.trim();
+        if rest.is_empty() {
+            return Err(invalid("hash_files() has a trailing comma"));
+        }
+    }
+    Ok(patterns)
+}
+
+fn validate_hash_files_pattern(step: &str, pattern: &str) -> Result<(), ConfigError> {
+    let invalid = |reason| ConfigError::InvalidCache { step: step.to_owned(), reason };
+    if pattern.trim() != pattern {
+        return Err(invalid("hash_files() pattern must not start or end with whitespace"));
+    }
+    if pattern.ends_with('/') {
+        return Err(invalid("hash_files() pattern must match files, not a trailing '/'"));
+    }
+    if pattern.contains(['{', '}']) {
+        return Err(invalid("hash_files() pattern must not contain braces"));
+    }
+    if pattern.split('/').any(|segment| segment.contains("**") && segment != "**") {
+        return Err(invalid("hash_files() pattern must use '**' only as a whole path segment"));
+    }
+    crate::step_artifacts::check_relative_path(pattern).map_err(invalid)
 }
 
 fn parse_step_action(
@@ -2142,6 +2425,8 @@ struct RawStepConfig {
     artifacts: Option<RawStepArtifacts>,
     #[serde(default)]
     download_artifacts: Vec<RawArtifactDownload>,
+    #[serde(default)]
+    cache: Vec<RawStepCache>,
 }
 
 impl RawStepConfig {
@@ -2166,6 +2451,7 @@ impl RawStepConfig {
             junit_reports,
             artifacts,
             download_artifacts,
+            cache,
         } = self;
 
         let mut templates = Vec::new();
@@ -2229,6 +2515,11 @@ impl RawStepConfig {
             templates.extend(name);
             templates.extend(path);
         }
+        for RawStepCache { paths, key, restore_keys, policy: _ } in cache {
+            templates.extend(paths);
+            templates.push(key);
+            templates.extend(restore_keys);
+        }
         templates
     }
 }
@@ -2272,6 +2563,17 @@ struct RawArtifactDownload {
     from: String,
     name: Option<String>,
     path: Option<String>,
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStepCache {
+    paths: Vec<String>,
+    key: String,
+    #[serde(default)]
+    restore_keys: Vec<String>,
+    #[serde(default)]
+    policy: CachePolicy,
 }
 
 #[derive(Clone)]
@@ -3699,5 +4001,113 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn parses_step_cache_and_expands_matrix_placeholders() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[nix]
+enabled = false
+
+[[steps]]
+name = "test"
+command = "cargo test"
+
+[steps.matrix]
+target = ["linux", "macos"]
+
+[[steps.cache]]
+paths = ["target/{matrix.target}/", "~/.cargo/registry/cache"]
+key = 'cargo-{matrix.target}-{os}-{arch}-{hash_files("Cargo.lock", "**/Cargo.toml")}'
+restore_keys = ["cargo-{matrix.target}-{os}-{arch}-"]
+policy = "pull_push"
+
+[[steps.cache]]
+paths = ["node_modules"]
+key = "npm-{os}-{hash_files('package-lock.json')}"
+policy = "pull"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.steps.len(), 2);
+        let linux_step = &config.steps[0];
+        assert_eq!(linux_step.name.as_str(), "test/linux");
+        assert_eq!(linux_step.cache.len(), 2);
+        assert_eq!(linux_step.cache[0].paths[0].root(), crate::config::CachePathRoot::Workspace);
+        assert_eq!(linux_step.cache[0].paths[0].relative(), "target/linux");
+        assert_eq!(linux_step.cache[0].paths[1].root(), crate::config::CachePathRoot::Home);
+        assert_eq!(linux_step.cache[0].paths[1].relative(), ".cargo/registry/cache");
+        assert!(linux_step.cache[0].has_home_paths());
+        assert_eq!(linux_step.cache[0].policy, crate::config::CachePolicy::PullPush);
+        assert_eq!(
+            linux_step.cache[0].key.as_str(),
+            r#"cargo-linux-{os}-{arch}-{hash_files("Cargo.lock", "**/Cargo.toml")}"#
+        );
+        assert_eq!(linux_step.cache[0].restore_keys[0].as_str(), "cargo-linux-{os}-{arch}-");
+        assert_eq!(linux_step.cache[1].policy, crate::config::CachePolicy::Pull);
+        assert!(!linux_step.cache[1].has_home_paths());
+    }
+
+    #[test]
+    fn rejects_invalid_step_cache_configs_and_unknown_fields() {
+        let unknown_field = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "build"
+command = "true"
+[[steps.cache]]
+paths = ["target"]
+key = "k"
+bogus = true
+"#,
+        );
+        assert!(matches!(unknown_field, Err(crate::config::ConfigError::InvalidToml(_))));
+
+        for bad_cache in [
+            r#"paths = []
+key = "k""#,
+            r#"paths = ["/etc/passwd"]
+key = "k""#,
+            r#"paths = ["../escape"]
+key = "k""#,
+            r#"paths = [".git/objects"]
+key = "k""#,
+            r#"paths = ["~"]
+key = "k""#,
+            r#"paths = ["~/"]
+key = "k""#,
+            r#"paths = ["~root/.cargo"]
+key = "k""#,
+            r#"paths = ["target/*"]
+key = "k""#,
+            r#"paths = ["target", "target/"]
+key = "k""#,
+            r#"paths = ["target"]
+key = """#,
+            r#"paths = ["target"]
+key = "cargo-{unknown}""#,
+            r#"paths = ["target"]
+key = "cargo-{hash_files()}""#,
+            r#"paths = ["target"]
+key = 'cargo-{hash_files("../Cargo.lock")}'"#,
+            r#"paths = ["target"]
+key = 'cargo-{hash_files(".git/HEAD")}'"#,
+            r#"paths = ["target"]
+key = "cargo-{os""#,
+            r#"paths = ["target"]
+key = "cargo-os}""#,
+        ] {
+            let toml = format!(
+                "[[steps]]\nname = \"build\"\ncommand = \"true\"\n[[steps.cache]]\n{bad_cache}\n"
+            );
+            assert!(
+                matches!(
+                    crate::config::CiConfig::parse_toml(&toml),
+                    Err(crate::config::ConfigError::InvalidCache { .. })
+                ),
+                "expected InvalidCache for:\n{bad_cache}"
+            );
+        }
     }
 }

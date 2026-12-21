@@ -18,6 +18,7 @@ pub mod pipeline;
 pub mod secrets;
 pub mod step;
 pub mod step_artifacts;
+pub mod step_cache;
 pub mod step_summary;
 
 #[expect(
@@ -119,6 +120,9 @@ options (run):
   --nix-daemon-observer <path>
                               Unix socket of observe-nix-daemon for cross-pod headroom and sizing
   --owner-active-cmd <path>   executable owner-activity probe (0 = active, 1 = away)
+  --step-cache-max-mib <mib>  max worker-local step cache size in MiB (default: 10240)
+  --step-cache-idle-ttl-secs <n>
+                              idle seconds before a step cache entry expires (default: 604800)
 
 options (eval-nix / run-local):
   --flake-ref <ref>           override flake reference (default: .)

@@ -194,6 +194,7 @@ async fn start_worker(
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
@@ -2165,6 +2166,7 @@ esac
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
@@ -2843,6 +2845,7 @@ ci_slot_weight = 3
         owner_active_cmd: None,
         nix_gc: None,
         budget: None,
+        step_cache: garimpo_worker::step_cache::StepCacheConfig::default(),
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
