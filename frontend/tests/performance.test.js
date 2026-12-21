@@ -1141,7 +1141,13 @@ describe("project observability route and layout", () => {
       body,
       /href="\/runs\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Runs(?:<!--.*?-->|\s)*<\/a>/,
     );
-    assert.match(body, /href="\/schedule"[^>]*>(?:<!--.*?-->|\s)*Schedule(?:<!--.*?-->|\s)*<\/a>/);
+    assert.match(
+      body,
+      new RegExp(
+        'href="/schedule\\?project=garimpo&amp;book=0"[^>]*>' +
+          "(?:<!--.*?-->|\\s)*Schedule(?:<!--.*?-->|\\s)*</a>",
+      ),
+    );
     assert.match(
       body,
       /href="\/insights\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Insights(?:<!--.*?-->|\s)*<\/a>/,
