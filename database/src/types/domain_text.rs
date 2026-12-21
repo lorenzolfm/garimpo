@@ -6,6 +6,7 @@ pub const GITHUB_LOGIN_MAX_LEN: usize = 39;
 pub const GITHUB_REPO_NAME_MAX_LEN: usize = 100;
 pub const GIT_REF_NAME_MAX_LEN: usize = 255;
 pub const JOB_NAME_MAX_LEN: usize = 128;
+pub const PULL_REQUEST_AUTHOR_MAX_LEN: usize = 128;
 
 const _: () = assert!(CONFIG_TOML_BYTES_MAX == 262_144);
 
@@ -236,8 +237,24 @@ fn check_annotation_markdown(value: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn check_pull_request_author(value: &str) -> Result<(), &'static str> {
+    if value.is_empty() || value.len() > PULL_REQUEST_AUTHOR_MAX_LEN {
+        return Err("must be 1..=128 bytes");
+    }
+    if !value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'[' | b']' | b'-')
+    }) {
+        return Err("contains invalid characters");
+    }
+    Ok(())
+}
+
 validated_text_domain!(GithubLogin as "github_login" over GithubLogin, check: check_github_login);
 validated_text_domain!(GithubActor as "github_actor" over GithubActor, check: check_github_actor);
+validated_text_domain!(
+    PullRequestAuthor as "pull_request_author" over PullRequestAuthor,
+    check: check_pull_request_author
+);
 validated_text_domain!(
     GithubRepoName as "github_repo_name" over GithubRepoName,
     check: check_github_repo_name
