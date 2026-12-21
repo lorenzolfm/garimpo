@@ -72,7 +72,7 @@ homelab() {
   mkdir "$FAKES"
   git init --quiet "$work/homelab"
   cd "$work/homelab"
-  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site
+  mkdir --parents .github/scripts apps/garimpo apps/garimpo-site apps/github-runner
   cp "$image_deploy" .github/scripts/image_deploy.py
   {
     pin '          image' garimpo "$1"
@@ -84,6 +84,7 @@ homelab() {
     pin '            reference' garimpo-worker "$2"
     echo '# see ghcr.io/lorenzolfm/garimpo-worker:main'
   } >apps/garimpo/worker.yaml
+  pin '          image' garimpo-worker "$2" >apps/github-runner/app.yaml
   pin '          image' garimpo-analyst "$3" >apps/garimpo/analyst.yaml
   pin '          image' garimpo-site "$unknown" >apps/garimpo-site/app.yaml
   save
@@ -285,6 +286,18 @@ deploy runner
 expect runner runner old
 expect_merges 1
 
+worker_image="$(git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml | head -1)"
+observer_image="$(git -C "$work/homelab.git" show main:apps/github-runner/app.yaml)"
+[ "$observer_image" = "$worker_image" ] || fail "the observer did not move with the worker"
+
+current="the worker changed before homelab added the observer"
+homelab migration old old
+echo 'image: nix-daemon:latest' >"$work/homelab/apps/github-runner/app.yaml"
+save
+deploy runner LEGACY_HOMELAB=1
+expect runner runner old
+expect_merges 1
+
 current="the analyst changed"
 homelab runner runner old
 deploy analyst
@@ -390,6 +403,14 @@ edit "the worker's pins disagree" worker.yaml "3s/${commits[old]}/${commits[base
 refuse "homelab's pins of garimpo-worker disagree"
 edit "the worker's digests disagree" worker.yaml "2s/$digest/$other_digest/"
 refuse "homelab's pins of garimpo-worker disagree"
+edit "only the observer pins the worker" worker.yaml '1,3d'
+refuse 'apps/garimpo/worker.yaml in homelab does not pin garimpo-worker'
+edit "the observer commit differs" ../github-runner/app.yaml "s/${commits[old]}/${commits[base]}/"
+refuse "homelab's pins of garimpo-worker disagree"
+edit "the observer digest differs" ../github-runner/app.yaml "s/$digest/$other_digest/"
+refuse "homelab's pins of garimpo-worker disagree"
+edit "the observer pins the server" ../github-runner/app.yaml "\$a $(pin image garimpo old)"
+refuse 'homelab pins garimpo outside'
 edit "a pin has no digest" worker.yaml '2s/@.*//'
 refuse 'a pin that is not <commit>@<digest>'
 edit "a pin is a moving tag" app.yaml "1s/${commits[old]}/main/"

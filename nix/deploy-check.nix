@@ -58,6 +58,11 @@ let
     merge = os.environ.get("MERGE", "works")
     commit = arguments[arguments.index("--sha") + 1]
     pins = [arguments[at + 1] for at, name in enumerate(arguments) if name == "--pin"]
+    for pin in pins.copy():
+        manifest, image = pin.split("=", 1)
+        assert manifest.startswith("apps/garimpo/")
+        if manifest == "apps/garimpo/worker.yaml" and not os.environ.get("LEGACY_HOMELAB"):
+            pins.append(f"apps/github-runner/app.yaml={image}")
     if merge == "refused":
         sys.exit("the pull request was refused")
 
