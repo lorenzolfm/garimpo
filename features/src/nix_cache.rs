@@ -382,7 +382,7 @@ pub fn is_trusted_for_cache_push(
     run: &database::queries::ci_runs::RunRecord,
 ) -> bool {
     project.enabled
-        && matches!(run.trigger, database::queries::ci_runs::RunTrigger::Push { .. })
+        && matches!(run.trigger, database::queries::ci_runs::RecordedRunTrigger::Push { .. })
         && run.ref_name.as_str().strip_prefix("refs/heads/").is_some_and(|branch| {
             branch == &*project.default_branch
                 || project.cache_push_branches.as_slice().iter().any(|allowed| allowed == branch)
@@ -1521,7 +1521,7 @@ mod tests {
     }
 
     fn test_run(
-        trigger: database::queries::ci_runs::RunTrigger,
+        trigger: database::queries::ci_runs::RecordedRunTrigger,
         ref_name: &str,
         actor: &str,
     ) -> database::queries::ci_runs::RunRecord {
@@ -1557,15 +1557,17 @@ mod tests {
             allow_forks: true,
         };
         let base_sha = database::types::Commit::try_from("b".repeat(40)).unwrap();
-        let pr_trigger = database::queries::ci_runs::RunTrigger::PullRequest {
-            sender_is_bot: None,
+        let pr_trigger = database::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: database::queries::ci_runs::RecordedPullRequestSender::Unknown {
+                prior_human_push: false,
+            },
             pr_number: database::types::PositiveInteger::try_from(42).unwrap(),
             base_sha,
         };
 
         let project = test_project("main", strict_policy.clone(), Some("main"));
         let push_main = test_run(
-            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             "refs/heads/main",
             "anyone",
         );
@@ -1585,7 +1587,7 @@ mod tests {
         assert_eq!(crate::nix_cache::cache_push_target(&no_cache_project, &push_main), None);
 
         let push_feature = test_run(
-            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             "refs/heads/feature",
             "lorenzolfm",
         );
@@ -1596,7 +1598,7 @@ mod tests {
         assert!(crate::nix_cache::is_trusted_for_cache_push(&configured, &push_feature));
 
         let push_tag = test_run(
-            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             "refs/tags/v1.0.0",
             "lorenzolfm",
         );
@@ -1604,7 +1606,7 @@ mod tests {
 
         let custom_branch_project = test_project("trunk", strict_policy, Some("main"));
         let push_trunk = test_run(
-            database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             "refs/heads/trunk",
             "lorenzolfm",
         );
@@ -1627,7 +1629,7 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&any_author_project, &trusted_pr));
 
         let manual = test_run(
-            database::queries::ci_runs::RunTrigger::Manual {
+            database::queries::ci_runs::RecordedRunTrigger::Manual {
                 base_sha: None,
                 inputs: database::types::ci::RunInputs::empty(),
             },
@@ -1637,7 +1639,7 @@ mod tests {
         assert!(!crate::nix_cache::is_trusted_for_cache_push(&project, &manual));
 
         let schedule = test_run(
-            database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+            database::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: None },
             "refs/heads/main",
             "lorenzolfm",
         );

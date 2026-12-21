@@ -211,8 +211,11 @@ as do runs requested directly through the API.
 Workers take eligible CI jobs from gating projects before those from shadow projects.
 Within each group, pushes get high priority. For pull requests, GitHub's `sender.type`
 decides the priority. A person (`User`) gets normal priority even on a bot's pull request.
-A `Bot` or an unknown sender type gets low priority. The first delivery that creates a shared
-run sets its priority. Later deliveries leave it unchanged.
+Once a person has pushed to an open pull request, later pushes by a `Bot` or an unknown sender
+type to that pull request keep normal priority while the pull request stays open; closing or
+reopening it resets that state. A pull request that only bots have pushed to stays low priority.
+The first delivery that creates a shared run sets its priority. Later deliveries leave it
+unchanged.
 
 Within a priority, older jobs go first. After an hour in the queue, a job can move ahead of
 higher-priority work. Priority never interrupts a running job.

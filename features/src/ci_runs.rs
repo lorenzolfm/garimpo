@@ -134,7 +134,8 @@ pub(crate) async fn conclude_cancelled_run(
         )
         .await?;
     }
-    crate::notifications::enqueue_run_notifications(connection, run.run.id).await?;
+    crate::notifications::enqueue_run_notifications(connection, run.run.id, run.run.project_id)
+        .await?;
     let lookups: Vec<crate::metrics::TerminalJobLookup> = newly_cancelled
         .iter()
         .map(|job| {
@@ -383,6 +384,7 @@ pub async fn lease_job(
                 connection, worker_id, lease_ttl,
             )
             .await?;
+            let mut concluded_run_ids = Vec::new();
             for step in replaced {
                 let reports: Vec<_> = std::iter::once(step.job_id)
                     .chain(step.cascaded.iter().map(|job| job.job_id))
@@ -390,14 +392,15 @@ pub async fn lease_job(
                     .collect();
                 crate::github::enqueue_check_run_reports(connection, &reports).await?;
                 let stage = if step.run.lifecycle.is_terminal() {
-                    crate::notifications::enqueue_run_notifications(connection, step.run.id)
-                        .await?;
+                    concluded_run_ids.push(step.run.id);
                     crate::github::CheckRunStage::Completed
                 } else {
                     crate::github::CheckRunStage::InProgress
                 };
                 crate::github::enqueue_run_check_run_report(connection, step.run.id, stage).await?;
             }
+            crate::notifications::enqueue_runs_notifications(connection, &concluded_run_ids)
+                .await?;
             let outcome = match leased {
                 database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => {
                     let has_check_run = leased.run.github_check_run_id.is_some();
@@ -846,7 +849,12 @@ pub async fn complete_job_with_summary(
                         )
                         .await?;
                     }
-                    crate::notifications::enqueue_run_notifications(connection, run.id).await?;
+                    crate::notifications::enqueue_run_notifications(
+                        connection,
+                        run.id,
+                        run.project_id,
+                    )
+                    .await?;
                 } else {
                     let changed = cascaded.iter().map(|ended| ended.job_name.clone());
                     let changed = changed.chain([job.name.clone()]);
@@ -1111,7 +1119,12 @@ pub async fn release_lease(
                             )
                             .await?;
                         }
-                        crate::notifications::enqueue_run_notifications(connection, run.id).await?;
+                        crate::notifications::enqueue_run_notifications(
+                            connection,
+                            run.id,
+                            run.project_id,
+                        )
+                        .await?;
                     } else {
                         let changed = cascaded.iter().map(|ended| ended.job_name.clone());
                         let changed = changed.chain([job.name.clone()]);
@@ -1217,8 +1230,12 @@ pub async fn release_unstarted_lease(
                             )
                             .await?;
                         }
-                        crate::notifications::enqueue_run_notifications(connection, run_ref.run_id)
-                            .await?;
+                        crate::notifications::enqueue_run_notifications(
+                            connection,
+                            run_ref.run_id,
+                            run_ref.project_id,
+                        )
+                        .await?;
                     }
                     let changed =
                         terminated.iter().map(|ended| (ended.run_id, ended.job_name.clone()));

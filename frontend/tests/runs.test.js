@@ -424,18 +424,47 @@ describe("run detail page", () => {
     finishedAt: "2026-12-13T10:04:20.000Z",
   };
 
-  it("explains pull request priority using the recorded sender type", () => {
-    const label = (/** @type {boolean | undefined} */ prSenderIsBot) =>
+  it("explains pull request priority using sender type and earlier human pushes", () => {
+    const label = (
+      /** @type {boolean | undefined} */ prSenderIsBot,
+      /** @type {boolean | undefined} */ prPriorHumanPush = undefined,
+    ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
         supersededByRunId: null,
         trigger: "pull_request",
-        priority: prSenderIsBot === false ? "normal" : "low",
+        priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
+        prPriorHumanPush,
       });
     assert.equal(label(false), "normal priority (human sender)");
+    assert.equal(label(true, true), "normal priority (earlier push by a person)");
+    assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
     assert.equal(label(true), "low priority (bot sender)");
     assert.equal(label(undefined), "low priority (sender type unavailable)");
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #143",
+          run: {
+            ...baseRun,
+            id: "143",
+            trigger: "pull_request",
+            actor: "google-labs-stitch[bot]",
+            priority: "normal",
+            prSenderIsBot: true,
+            prPriorHumanPush: true,
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+          canOperate: false,
+          canAdmin: false,
+        },
+      },
+    });
+    assert.match(body, /normal priority \(earlier push by a person\)/);
   });
 
   it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {

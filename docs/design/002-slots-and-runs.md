@@ -80,6 +80,13 @@ fuzz run is preempted after one or more targets already crashed, the overall run
 A worker that has a free slot leases one job per request. Gate projects come before shadow
 projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by age.
 
+Run priority is assigned when a run is created and never changes afterward. Pushes get `high`
+priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
+and marks that open pull request as human-touched: later pushes by a `Bot` or an unknown sender
+type to the same pull request keep `normal` priority while it stays open. Closing the pull
+request clears that mark, and reopening it without a `User` sender starts fresh at `low`. Pull
+requests that only bots have pushed to stay `low`.
+
 A job that has been ready for more than one hour is _aged_. Aging can move a job ahead of
 higher-priority work, with these limits:
 

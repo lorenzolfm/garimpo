@@ -5,8 +5,18 @@ use diesel::QueryDsl as _;
 use diesel::SelectableHelper as _;
 
 pub const CHANNELS_PER_PROJECT_MAX: u16 = 20;
+pub const NOTIFICATION_BATCH_RUNS_MAX: u16 = 512;
+pub const NOTIFICATION_BATCH_PROJECTS_MAX: u16 = NOTIFICATION_BATCH_RUNS_MAX;
 
 const _: () = assert!(CHANNELS_PER_PROJECT_MAX >= 1);
+const _: () = assert!(NOTIFICATION_BATCH_RUNS_MAX >= 1);
+const _: () = assert!(NOTIFICATION_BATCH_RUNS_MAX >= crate::queries::ci_runs::RUN_JOBS_MAX);
+const _: () = assert!(NOTIFICATION_BATCH_RUNS_MAX >= crate::queries::runs::BATCH_TICK_LIMIT);
+const _: () =
+    assert!(NOTIFICATION_BATCH_RUNS_MAX >= crate::queries::schedules::SLOT_TICK_LIMIT_MAX);
+const _: () = assert!(NOTIFICATION_BATCH_PROJECTS_MAX <= u16::MAX / CHANNELS_PER_PROJECT_MAX);
+const _: () =
+    assert!(NOTIFICATION_BATCH_PROJECTS_MAX.checked_mul(CHANNELS_PER_PROJECT_MAX).is_some());
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelTargetMeta {
@@ -406,6 +416,46 @@ pub async fn list_enabled_notification_channels_for_project(
         .load_at_most(connection, CHANNELS_PER_PROJECT_MAX)
         .await?;
     assert!(rows.len() <= usize::from(CHANNELS_PER_PROJECT_MAX));
+    assert!(rows.iter().all(|row| row.enabled));
+    Ok(rows.into_iter().map(NotificationChannelMeta::from).collect())
+}
+
+pub async fn list_enabled_notification_channels_for_projects(
+    connection: &mut crate::WriteConnection<'_>,
+    project_ids: &[crate::types::ProjectId],
+) -> Result<Vec<NotificationChannelMeta>, crate::Error> {
+    if project_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    assert!(project_ids.iter().all(|project_id| **project_id > 0));
+    let mut seen = std::collections::HashSet::with_capacity(project_ids.len());
+    let unique_project_ids: Vec<crate::types::ProjectId> =
+        project_ids.iter().copied().filter(|project_id| seen.insert(*project_id)).collect();
+    assert!(
+        unique_project_ids.len() <= usize::from(NOTIFICATION_BATCH_PROJECTS_MAX),
+        "project_ids len {} exceeds NOTIFICATION_BATCH_PROJECTS_MAX \
+         ({NOTIFICATION_BATCH_PROJECTS_MAX})",
+        unique_project_ids.len()
+    );
+    let projects_count = u16::try_from(unique_project_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by NOTIFICATION_BATCH_PROJECTS_MAX"));
+    let channels_max = projects_count
+        .checked_mul(CHANNELS_PER_PROJECT_MAX)
+        .unwrap_or_else(|| unreachable!("NOTIFICATION_BATCH_PROJECTS_MAX * CHANNELS fits u16"));
+    let rows: Vec<NotificationChannelMetaRow> = crate::schema::project_notification_channels::table
+        .filter(
+            crate::schema::project_notification_channels::project_id.eq_any(&unique_project_ids),
+        )
+        .filter(crate::schema::project_notification_channels::enabled.eq(true))
+        .select(NotificationChannelMetaRow::as_select())
+        .order((
+            crate::schema::project_notification_channels::project_id.asc(),
+            crate::schema::project_notification_channels::id.asc(),
+        ))
+        .load_at_most(connection, channels_max)
+        .await?;
+    assert!(rows.len() <= usize::from(channels_max));
+    assert!(rows.iter().all(|row| row.enabled));
     Ok(rows.into_iter().map(NotificationChannelMeta::from).collect())
 }
 
@@ -799,59 +849,283 @@ pub async fn load_run_notification_context(
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RunNotificationEval {
+pub struct RunNotificationMeta {
     pub run_id: crate::types::RunId,
     pub project_id: crate::types::ProjectId,
     pub ref_name: crate::types::GitRefName,
     pub trigger_event: crate::types::RunTriggerEvent,
     pub state: crate::types::RunState,
-    pub has_fuzz_crash: bool,
-    pub previous_concluded_state: Option<crate::types::RunState>,
 }
 
-pub async fn load_run_notification_eval(
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct RunNotificationMetaRow {
+    id: crate::types::RunId,
+    project_id: crate::types::ProjectId,
+    ref_name: crate::types::GitRefName,
+    trigger_event: crate::types::RunTriggerEvent,
+    state: crate::types::RunState,
+}
+
+impl From<RunNotificationMetaRow> for RunNotificationMeta {
+    fn from(row: RunNotificationMetaRow) -> Self {
+        Self {
+            run_id: row.id,
+            project_id: row.project_id,
+            ref_name: row.ref_name,
+            trigger_event: row.trigger_event,
+            state: row.state,
+        }
+    }
+}
+
+pub async fn load_run_notification_meta(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
-) -> Result<Option<RunNotificationEval>, crate::Error> {
+) -> Result<Option<RunNotificationMeta>, crate::Error> {
     assert!(*run_id > 0);
-    let run: Option<RunContextRow> = crate::schema::runs::table
+    let run: Option<RunNotificationMetaRow> = crate::schema::runs::table
         .filter(crate::schema::runs::id.eq(run_id))
-        .select(RunContextRow::as_select())
+        .select(RunNotificationMetaRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    let Some(run) = run else {
-        return Ok(None);
-    };
-    let crashed_jobs: Vec<crate::types::JobId> = crate::schema::jobs::table
+    if let Some(ref row) = run {
+        assert_eq!(row.id, run_id);
+    }
+    Ok(run.map(RunNotificationMeta::from))
+}
+
+fn unique_bounded_run_ids(run_ids: &[crate::types::RunId]) -> Vec<crate::types::RunId> {
+    assert!(run_ids.iter().all(|run_id| **run_id > 0));
+    let mut seen = std::collections::HashSet::with_capacity(run_ids.len());
+    let unique: Vec<crate::types::RunId> =
+        run_ids.iter().copied().filter(|run_id| seen.insert(*run_id)).collect();
+    assert!(
+        unique.len() <= usize::from(NOTIFICATION_BATCH_RUNS_MAX),
+        "run_ids len {} exceeds NOTIFICATION_BATCH_RUNS_MAX ({NOTIFICATION_BATCH_RUNS_MAX})",
+        unique.len()
+    );
+    unique
+}
+
+pub async fn load_runs_notification_meta(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<RunNotificationMeta>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique_run_ids = unique_bounded_run_ids(run_ids);
+    let limit = u16::try_from(unique_run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by NOTIFICATION_BATCH_RUNS_MAX"));
+    let rows: Vec<RunNotificationMetaRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq_any(&unique_run_ids))
+        .select(RunNotificationMetaRow::as_select())
+        .load_at_most(connection, limit)
+        .await?;
+    assert!(rows.len() <= unique_run_ids.len());
+    Ok(rows.into_iter().map(RunNotificationMeta::from).collect())
+}
+
+pub async fn run_has_crashed_job(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<bool, crate::Error> {
+    assert!(*run_id > 0);
+    let crashed: Vec<crate::types::JobId> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(run_id))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
         .select(crate::schema::jobs::id)
         .load_up_to(connection, std::num::NonZeroU16::MIN)
         .await?;
-    let previous_concluded_state = if run.state == crate::types::RunState::Succeeded {
-        crate::schema::runs::table
-            .filter(crate::schema::runs::project_id.eq(run.project_id))
-            .filter(crate::schema::runs::ref_name.eq(&run.ref_name))
-            .filter(crate::schema::runs::id.lt(run.id))
-            .filter(
-                crate::schema::runs::state
-                    .eq_any([crate::types::RunState::Succeeded, crate::types::RunState::Failed]),
-            )
-            .select(crate::schema::runs::state)
-            .order(crate::schema::runs::id.desc())
-            .load_up_to(connection, std::num::NonZeroU16::MIN)
-            .await?
-            .pop()
-    } else {
-        None
-    };
-    Ok(Some(RunNotificationEval {
-        run_id: run.id,
-        project_id: run.project_id,
-        ref_name: run.ref_name,
-        trigger_event: run.trigger_event,
-        state: run.state,
-        has_fuzz_crash: !crashed_jobs.is_empty(),
-        previous_concluded_state,
-    }))
+    assert!(crashed.len() <= 1);
+    Ok(!crashed.is_empty())
+}
+
+pub async fn load_crashed_job_run_ids(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<crate::types::RunId>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique_run_ids = unique_bounded_run_ids(run_ids);
+    let limit = u16::try_from(unique_run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by NOTIFICATION_BATCH_RUNS_MAX"));
+    let rows: Vec<crate::types::RunId> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq_any(&unique_run_ids))
+        .filter(crate::schema::jobs::state.eq(crate::types::JobState::Crashed))
+        .distinct_on(crate::schema::jobs::run_id)
+        .order(crate::schema::jobs::run_id.asc())
+        .select(crate::schema::jobs::run_id)
+        .load_at_most(connection, limit)
+        .await?;
+    assert!(rows.len() <= unique_run_ids.len());
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConcludedRunState {
+    Succeeded,
+    Failed,
+}
+
+impl ConcludedRunState {
+    #[must_use]
+    pub const fn into_run_state(self) -> crate::types::RunState {
+        match self {
+            Self::Succeeded => crate::types::RunState::Succeeded,
+            Self::Failed => crate::types::RunState::Failed,
+        }
+    }
+
+    fn from_run_state(state: crate::types::RunState) -> Self {
+        match state {
+            crate::types::RunState::Succeeded => Self::Succeeded,
+            crate::types::RunState::Failed => Self::Failed,
+            crate::types::RunState::Pending
+            | crate::types::RunState::Running
+            | crate::types::RunState::Cancelled => {
+                unreachable!("previous concluded state query only selects Succeeded or Failed")
+            },
+        }
+    }
+}
+
+pub async fn load_previous_concluded_state(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    ref_name: &crate::types::GitRefName,
+    run_id: crate::types::RunId,
+) -> Result<Option<ConcludedRunState>, crate::Error> {
+    assert!(*project_id > 0);
+    assert!(*run_id > 0);
+    let state: Option<crate::types::RunState> = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::ref_name.eq(ref_name))
+        .filter(crate::schema::runs::id.lt(run_id))
+        .filter(
+            crate::schema::runs::state
+                .eq(crate::types::RunState::Succeeded)
+                .or(crate::schema::runs::state.eq(crate::types::RunState::Failed)),
+        )
+        .select(crate::schema::runs::state)
+        .order(crate::schema::runs::id.desc())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?
+        .pop();
+    Ok(state.map(ConcludedRunState::from_run_state))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreviousConcludedState {
+    pub run_id: crate::types::RunId,
+    pub previous_state: ConcludedRunState,
+}
+
+diesel::alias! {
+    const PREVIOUS_RUNS: Alias<PreviousRunsAlias> = crate::schema::runs as previous_runs;
+}
+
+type PreviousRunField<Column> = diesel::query_source::AliasedField<PreviousRunsAlias, Column>;
+
+type PreviousRunFilter = diesel::dsl::And<
+    diesel::dsl::And<
+        diesel::dsl::And<
+            diesel::dsl::Eq<
+                PreviousRunField<crate::schema::runs::project_id>,
+                crate::schema::runs::project_id,
+            >,
+            diesel::dsl::Eq<
+                PreviousRunField<crate::schema::runs::ref_name>,
+                crate::schema::runs::ref_name,
+            >,
+        >,
+        diesel::dsl::Lt<PreviousRunField<crate::schema::runs::id>, crate::schema::runs::id>,
+    >,
+    diesel::dsl::Or<
+        diesel::dsl::Eq<PreviousRunField<crate::schema::runs::state>, crate::types::RunState>,
+        diesel::dsl::Eq<PreviousRunField<crate::schema::runs::state>, crate::types::RunState>,
+    >,
+>;
+
+type PreviousConcludedStateSubquery = diesel::dsl::SingleValue<
+    diesel::dsl::Limit<
+        diesel::dsl::Order<
+            diesel::dsl::Select<
+                diesel::dsl::Filter<
+                    diesel::query_source::Alias<PreviousRunsAlias>,
+                    PreviousRunFilter,
+                >,
+                PreviousRunField<crate::schema::runs::state>,
+            >,
+            diesel::dsl::Desc<PreviousRunField<crate::schema::runs::id>>,
+        >,
+    >,
+>;
+
+fn previous_concluded_state_subquery() -> PreviousConcludedStateSubquery {
+    PREVIOUS_RUNS
+        .filter(
+            PREVIOUS_RUNS
+                .field(crate::schema::runs::project_id)
+                .eq(crate::schema::runs::project_id)
+                .and(
+                    PREVIOUS_RUNS
+                        .field(crate::schema::runs::ref_name)
+                        .eq(crate::schema::runs::ref_name),
+                )
+                .and(PREVIOUS_RUNS.field(crate::schema::runs::id).lt(crate::schema::runs::id))
+                .and(
+                    PREVIOUS_RUNS
+                        .field(crate::schema::runs::state)
+                        .eq(crate::types::RunState::Succeeded)
+                        .or(PREVIOUS_RUNS
+                            .field(crate::schema::runs::state)
+                            .eq(crate::types::RunState::Failed)),
+                ),
+        )
+        .select(PREVIOUS_RUNS.field(crate::schema::runs::state))
+        .order(PREVIOUS_RUNS.field(crate::schema::runs::id).desc())
+        .limit(1)
+        .single_value()
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+struct PreviousConcludedRunRow {
+    id: crate::types::RunId,
+    #[diesel(select_expression = previous_concluded_state_subquery())]
+    #[diesel(select_expression_type = PreviousConcludedStateSubquery)]
+    previous_state: Option<crate::types::RunState>,
+}
+
+pub async fn load_previous_concluded_states(
+    connection: &mut crate::WriteConnection<'_>,
+    run_ids: &[crate::types::RunId],
+) -> Result<Vec<PreviousConcludedState>, crate::Error> {
+    if run_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let unique_run_ids = unique_bounded_run_ids(run_ids);
+    let limit = u16::try_from(unique_run_ids.len())
+        .unwrap_or_else(|_| unreachable!("bounded by NOTIFICATION_BATCH_RUNS_MAX"));
+    let rows: Vec<PreviousConcludedRunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq_any(&unique_run_ids))
+        .select(PreviousConcludedRunRow::as_select())
+        .order(crate::schema::runs::id.asc())
+        .load_at_most(connection, limit)
+        .await?;
+    assert!(rows.len() <= unique_run_ids.len());
+    let results: Vec<PreviousConcludedState> = rows
+        .into_iter()
+        .filter_map(|row| {
+            row.previous_state.map(|state| PreviousConcludedState {
+                run_id: row.id,
+                previous_state: ConcludedRunState::from_run_state(state),
+            })
+        })
+        .collect();
+    assert!(results.len() <= unique_run_ids.len());
+    Ok(results)
 }

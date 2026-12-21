@@ -633,6 +633,8 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         )
         .await,
     );
+    assert_eq!(run_detail["run"]["priority"], serde_json::json!("high"));
+    assert_eq!(run_detail["run"]["priority_reason"], serde_json::json!("push"));
     assert_eq!(run_detail["jobs"].as_array().unwrap().len(), 2);
     assert_eq!(run_detail["jobs"][0]["worker_name"], serde_json::json!("homelab-2"));
     assert_eq!(run_detail["jobs"][0]["state"], serde_json::json!("running"));

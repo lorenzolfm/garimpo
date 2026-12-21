@@ -7,6 +7,7 @@ export type RunView = {
   projectId: string;
   trigger: string;
   prSenderIsBot?: boolean;
+  prPriorHumanPush?: boolean;
   priority: "high" | "normal" | "low" | null;
   refName: string;
   headSha: string;
@@ -136,8 +137,9 @@ export function runPriorityLabel(run: RunView): string {
   const label = `${run.priority} priority`;
   if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
   if (run.trigger !== "pull_request") return label;
-  if (run.prSenderIsBot === true) return `${label} (bot sender)`;
   if (run.prSenderIsBot === false) return `${label} (human sender)`;
+  if (run.prPriorHumanPush === true) return `${label} (earlier push by a person)`;
+  if (run.prSenderIsBot === true) return `${label} (bot sender)`;
   return `${label} (sender type unavailable)`;
 }
 export type JobView = {

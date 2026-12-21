@@ -4204,17 +4204,8 @@ default_labels = ["homelab-2"]
 
     let mut sync: serde_json::Value = serde_json::from_slice(&pr(REPO_ID)).unwrap();
     sync["action"] = serde_json::json!("synchronize");
-    sync["sender"] = serde_json::json!({"login": "lorenzolfm", "type": "User"});
-    sync["pull_request"]["head"]["sha"] = serde_json::json!("4".repeat(40));
-    let body = serde_json::to_vec(&sync).unwrap();
-    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
-    let run = assert_run_queued(&mut control, run_id).await;
-    assert_eq!(run.actor, "lorenzolfm");
-    assert_eq!(run.priority(), crate::proto::RunPriority::Normal);
-    assert_eq!(run.pr_sender_is_bot, Some(false));
-
     sync["sender"]["type"] = "Bot".into();
-    sync["pull_request"]["head"]["sha"] = "5".repeat(40).into();
+    sync["pull_request"]["head"]["sha"] = "4".repeat(40).into();
     sync["pull_request"]["head"]["ref"] = "main".into();
     sync["pull_request"]["title"] = "high priority".into();
     let body = serde_json::to_vec(&sync).unwrap();
@@ -4222,14 +4213,371 @@ default_labels = ["homelab-2"]
     let run = assert_run_queued(&mut control, run_id).await;
     assert_eq!(run.priority(), crate::proto::RunPriority::Low);
     assert_eq!(run.pr_sender_is_bot, Some(true));
+    assert_eq!(run.pr_prior_human_push, None);
 
     sync["sender"] = serde_json::json!({"login": "lorenzolfm"});
-    sync["pull_request"]["head"]["sha"] = "6".repeat(40).into();
+    sync["pull_request"]["head"]["sha"] = "5".repeat(40).into();
     let body = serde_json::to_vec(&sync).unwrap();
     let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
     let run = assert_run_queued(&mut control, run_id).await;
     assert_eq!(run.priority(), crate::proto::RunPriority::Low);
     assert_eq!(run.pr_sender_is_bot, None);
+    assert_eq!(run.pr_prior_human_push, None);
+
+    sync["sender"] = serde_json::json!({"login": "lorenzolfm", "type": "User"});
+    sync["pull_request"]["head"]["sha"] = serde_json::json!("6".repeat(40));
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.actor, "lorenzolfm");
+    assert_eq!(run.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(run.pr_sender_is_bot, Some(false));
+    assert_eq!(run.pr_prior_human_push, None);
+
+    sync["sender"] = serde_json::json!({"login": bot, "type": "Bot"});
+    sync["pull_request"]["head"]["sha"] = serde_json::json!("7".repeat(40));
+    let body = serde_json::to_vec(&sync).unwrap();
+    let run_id = accepted_run_id(&deliver_webhook(&harness, "pull_request", body).await);
+    let run = assert_run_queued(&mut control, run_id).await;
+    assert_eq!(run.actor, bot);
+    assert_eq!(run.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(run.pr_sender_is_bot, Some(true));
+    assert_eq!(run.pr_prior_human_push, Some(true));
+}
+
+#[tokio::test]
+async fn bot_push_after_human_push_keeps_pr_normal_priority_until_closed_and_reopened() {
+    let bot = "google-labs-stitch[bot]";
+    let person = "lorenzolfm";
+    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let projects = format!(
+        r#"
+[defaults]
+trusted_authors = ["{bot}", "{person}"]
+
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {REPO_ID}
+installation_id = {INSTALLATION_ID}
+default_labels = ["homelab-2"]
+"#
+    );
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_projects_toml(&harness.public_db.pool(), &projects),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
+
+    let mut control = harness.control_client().await;
+    let (mcp_pool, mcp_closer, _mcp_client) =
+        crate::serve::mcp_tests::pool_of(&harness.test_database).await;
+    let grant = database::types::mcp::McpTokenGrant::Read { ttl: "1d".parse().unwrap() };
+    let mcp_token = crate::serve::mcp_tests::mint_token(&mcp_pool, "priority", grant).await;
+    let mcp_router = handlers::mcp::router(handlers::mcp::McpState::new(
+        mcp_pool,
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+
+    let pr_event =
+        |action: &str, pr_number: u64, sender_login: &str, sender_type: &str, head_sha: &str| {
+            let mut payload: serde_json::Value = serde_json::from_slice(&pr_payload(
+                REPO_ID,
+                &serde_json::json!({ "id": REPO_ID, "owner": { "login": person } }),
+                sender_login,
+                bot,
+                pr_number,
+                head_sha,
+                &"b".repeat(40),
+            ))
+            .unwrap();
+            payload["action"] = serde_json::json!(action);
+            payload["sender"] = serde_json::json!({ "login": sender_login, "type": sender_type });
+            serde_json::to_vec(&payload).unwrap()
+        };
+
+    let mcp_get_run = |run_id: i64| {
+        let router = &mcp_router;
+        let token = &mcp_token;
+        async move {
+            let response = crate::serve::mcp_tests::call_tool(
+                router,
+                token,
+                "get_run",
+                serde_json::json!({ "run_id": run_id.to_string() }),
+            )
+            .await;
+            crate::serve::mcp_tests::tool_json(&response)
+        }
+    };
+
+    let bot_only_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("opened", 10, bot, "Bot", &"1".repeat(40)),
+        )
+        .await,
+    );
+    let bot_only = assert_run_queued(&mut control, bot_only_id).await;
+    assert_eq!(bot_only.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_only.pr_sender_is_bot, Some(true));
+    assert_eq!(bot_only.pr_prior_human_push, None);
+    let bot_only_mcp = mcp_get_run(bot_only_id).await;
+    assert_eq!(bot_only_mcp["run"]["priority"], "low");
+    assert_eq!(bot_only_mcp["run"]["priority_reason"], "bot_sender");
+
+    let human_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 10, person, "User", &"2".repeat(40)),
+        )
+        .await,
+    );
+    let human = assert_run_queued(&mut control, human_id).await;
+    assert_eq!(human.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(human.pr_sender_is_bot, Some(false));
+    assert_eq!(human.pr_prior_human_push, None);
+    let human_mcp = mcp_get_run(human_id).await;
+    assert_eq!(human_mcp["run"]["priority"], "normal");
+    assert_eq!(human_mcp["run"]["priority_reason"], "human_sender");
+
+    let bot_after_human_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 10, bot, "Bot", &"3".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_human = assert_run_queued(&mut control, bot_after_human_id).await;
+    assert_eq!(bot_after_human.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(bot_after_human.pr_sender_is_bot, Some(true));
+    assert_eq!(bot_after_human.pr_prior_human_push, Some(true));
+    let bot_after_human_mcp = mcp_get_run(bot_after_human_id).await;
+    assert_eq!(bot_after_human_mcp["run"]["priority"], "normal");
+    assert_eq!(bot_after_human_mcp["run"]["priority_reason"], "earlier_human_push");
+
+    let other_pr_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("opened", 11, bot, "Bot", &"4".repeat(40)),
+        )
+        .await,
+    );
+    let other_pr = assert_run_queued(&mut control, other_pr_id).await;
+    assert_eq!(other_pr.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(other_pr.pr_sender_is_bot, Some(true));
+    assert_eq!(other_pr.pr_prior_human_push, None);
+    let other_pr_mcp = mcp_get_run(other_pr_id).await;
+    assert_eq!(other_pr_mcp["run"]["priority"], "low");
+    assert_eq!(other_pr_mcp["run"]["priority_reason"], "bot_sender");
+
+    let closed = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("closed", 10, person, "User", &"3".repeat(40)),
+    )
+    .await;
+    assert_eq!(closed["status"], "ignored");
+
+    let reopened_bot_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("reopened", 10, bot, "Bot", &"5".repeat(40)),
+        )
+        .await,
+    );
+    let reopened_bot = assert_run_queued(&mut control, reopened_bot_id).await;
+    assert_eq!(reopened_bot.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(reopened_bot.pr_sender_is_bot, Some(true));
+    assert_eq!(reopened_bot.pr_prior_human_push, None);
+    let reopened_bot_mcp = mcp_get_run(reopened_bot_id).await;
+    assert_eq!(reopened_bot_mcp["run"]["priority"], "low");
+    assert_eq!(reopened_bot_mcp["run"]["priority_reason"], "bot_sender");
+
+    let bot_after_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 10, bot, "Bot", &"6".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_reopen = assert_run_queued(&mut control, bot_after_reopen_id).await;
+    assert_eq!(bot_after_reopen.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_reopen.pr_prior_human_push, None);
+
+    let closed_again = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("closed", 10, bot, "Bot", &"6".repeat(40)),
+    )
+    .await;
+    assert_eq!(closed_again["status"], "ignored");
+
+    let reopened_human_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("reopened", 10, person, "User", &"7".repeat(40)),
+        )
+        .await,
+    );
+    let reopened_human = assert_run_queued(&mut control, reopened_human_id).await;
+    assert_eq!(reopened_human.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(reopened_human.pr_sender_is_bot, Some(false));
+    assert_eq!(reopened_human.pr_prior_human_push, None);
+
+    let bot_after_human_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 10, bot, "Bot", &"8".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_human_reopen = assert_run_queued(&mut control, bot_after_human_reopen_id).await;
+    assert_eq!(bot_after_human_reopen.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(bot_after_human_reopen.pr_sender_is_bot, Some(true));
+    assert_eq!(bot_after_human_reopen.pr_prior_human_push, Some(true));
+
+    let shared_sha = "9".repeat(40);
+    let push_id = accepted_run_id(
+        &deliver_webhook(&harness, "push", push_payload(REPO_ID, person, "main", &shared_sha))
+            .await,
+    );
+    let dedup = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("synchronize", 12, person, "User", &shared_sha),
+    )
+    .await;
+    assert_deduplicated(&dedup, push_id);
+
+    let bot_after_dedup_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 12, bot, "Bot", &"a".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_dedup = assert_run_queued(&mut control, bot_after_dedup_id).await;
+    assert_eq!(bot_after_dedup.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(bot_after_dedup.pr_sender_is_bot, Some(true));
+    assert_eq!(bot_after_dedup.pr_prior_human_push, Some(true));
+
+    let replay_senders: features::github::TrustedSenders =
+        "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let shared_replay_sha = "c".repeat(40);
+    let bot_reopen_delivery = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("reopened", 14, bot, "Bot", &shared_replay_sha),
+    )
+    .await;
+    let bot_reopen_id = accepted_run_id(&bot_reopen_delivery);
+    let bot_reopen_delivery_id =
+        database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            bot_reopen_delivery["delivery_id"].as_str().unwrap(),
+        )
+        .unwrap();
+    let human_dedup = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("synchronize", 14, person, "User", &shared_replay_sha),
+    )
+    .await;
+    assert_deduplicated(&human_dedup, bot_reopen_id);
+    let human_dedup_delivery_id =
+        database::queries::github_webhook_deliveries::WebhookDeliveryId::parse(
+            human_dedup["delivery_id"].as_str().unwrap(),
+        )
+        .unwrap();
+
+    let replay_bot_reopen = Box::pin(database::within(
+        database::Budget::of(1),
+        features::github::replay_webhook_delivery(
+            &harness.public_db.pool(),
+            &replay_senders,
+            &bot_reopen_delivery_id,
+        ),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay_bot_reopen,
+        features::github::ReplayWebhookDeliveryOutcome::Replayed(_)
+    ));
+
+    let bot_after_replayed_reopen_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 14, bot, "Bot", &"d".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_replayed_reopen =
+        assert_run_queued(&mut control, bot_after_replayed_reopen_id).await;
+    assert_eq!(bot_after_replayed_reopen.priority(), crate::proto::RunPriority::Normal);
+    assert_eq!(bot_after_replayed_reopen.pr_prior_human_push, Some(true));
+
+    let closed_pr_14 = deliver_webhook(
+        &harness,
+        "pull_request",
+        pr_event("closed", 14, person, "User", &"d".repeat(40)),
+    )
+    .await;
+    assert_eq!(closed_pr_14["status"], "ignored");
+
+    let reopened_pr_14_bot_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("reopened", 14, bot, "Bot", &shared_replay_sha),
+        )
+        .await,
+    );
+    let reopened_pr_14_bot = assert_run_queued(&mut control, reopened_pr_14_bot_id).await;
+    assert_eq!(reopened_pr_14_bot.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(reopened_pr_14_bot.pr_prior_human_push, None);
+
+    let replay_human_dedup = Box::pin(database::within(
+        database::Budget::of(1),
+        features::github::replay_webhook_delivery(
+            &harness.public_db.pool(),
+            &replay_senders,
+            &human_dedup_delivery_id,
+        ),
+    ))
+    .await
+    .unwrap();
+    assert!(matches!(
+        replay_human_dedup,
+        features::github::ReplayWebhookDeliveryOutcome::Replayed(_)
+    ));
+
+    let bot_after_replayed_human_id = accepted_run_id(
+        &deliver_webhook(
+            &harness,
+            "pull_request",
+            pr_event("synchronize", 14, bot, "Bot", &"e".repeat(40)),
+        )
+        .await,
+    );
+    let bot_after_replayed_human =
+        assert_run_queued(&mut control, bot_after_replayed_human_id).await;
+    assert_eq!(bot_after_replayed_human.priority(), crate::proto::RunPriority::Low);
+    assert_eq!(bot_after_replayed_human.pr_prior_human_push, None);
+
+    mcp_closer.close();
 }
 
 async fn deliver_webhook(

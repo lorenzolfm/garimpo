@@ -1444,7 +1444,8 @@ pub(crate) async fn cancel_slot_in_tx(
                 .collect();
             database::queries::schedules::notify_run_changed(connection, run.id).await?;
             if !newly_cancelled.is_empty() {
-                crate::notifications::enqueue_run_notifications(connection, run.id).await?;
+                crate::notifications::enqueue_run_notifications(connection, run.id, run.project_id)
+                    .await?;
             }
             events = crate::metrics::resolve_project_terminal_events(
                 connection,
@@ -2134,6 +2135,7 @@ pub(crate) async fn tick_schedules_in_tx(
     }
 
     let actions = scheduler::plan_tick(now, grace_period, &booked_slots, &active_runs);
+    let mut concluded_run_ids = Vec::new();
 
     for action in actions {
         match action {
@@ -2174,7 +2176,7 @@ pub(crate) async fn tick_schedules_in_tx(
                 )
                 .await?;
                 if outcome.run_concluded {
-                    crate::notifications::enqueue_run_notifications(connection, run_id).await?;
+                    concluded_run_ids.push(run_id);
                 }
                 summary.moved_to_stopping =
                     summary.moved_to_stopping.saturating_add(outcome.moved_to_stopping);
@@ -2197,7 +2199,7 @@ pub(crate) async fn tick_schedules_in_tx(
                     database::queries::schedules::force_kill_run_for_slot(connection, run_id)
                         .await?;
                 if outcome.run_concluded {
-                    crate::notifications::enqueue_run_notifications(connection, run_id).await?;
+                    concluded_run_ids.push(run_id);
                 }
                 summary.preempted = summary.preempted.saturating_add(outcome.preempted_count);
                 summary.preempted_jobs.extend(outcome.preempted_jobs);
@@ -2214,6 +2216,8 @@ pub(crate) async fn tick_schedules_in_tx(
             },
         }
     }
+
+    crate::notifications::enqueue_runs_notifications(connection, &concluded_run_ids).await?;
 
     Ok(summary)
 }
