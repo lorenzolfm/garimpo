@@ -181,7 +181,7 @@ is broken.
 - `publish-batch-images` must never run on a push, and gets only the GHCR secrets. Both steps need
   the one deploy worker, so on a push each deploy would wait for it.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
-  parallelism.
+  parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
 
