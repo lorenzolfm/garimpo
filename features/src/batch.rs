@@ -7,6 +7,177 @@ pub struct PruneOutcome {
 
 pub const BATCH_GRACE_SECONDS: u32 = scheduler::DEFAULT_GRACE_PERIOD_SECONDS;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchTargetResources<'a> {
+    pub name: &'a str,
+    pub kind: database::types::JobKind,
+    pub cpu_millicores: database::types::PositiveInteger,
+    pub memory_mib: database::types::PositiveInteger,
+}
+
+#[must_use]
+pub fn format_exceeds_worker_lane(
+    target_name: &str,
+    target_cpu_millicores: i32,
+    target_memory_mib: i32,
+    worker_name: &str,
+    lane: database::types::ci::BatchLaneCapacity,
+) -> Option<String> {
+    let cpu_over = target_cpu_millicores > *lane.max_cpu_millicores;
+    let mem_over = target_memory_mib > *lane.max_memory_mib;
+    match (cpu_over, mem_over) {
+        (false, false) => None,
+        (true, true) => Some(format!(
+            "target '{target_name}' requests {target_cpu_millicores}m CPU and \
+             {target_memory_mib} MiB memory, exceeding worker '{worker_name}' batch lane \
+             limit of {}m CPU and {} MiB memory",
+            *lane.max_cpu_millicores, *lane.max_memory_mib,
+        )),
+        (true, false) => Some(format!(
+            "target '{target_name}' requests {target_cpu_millicores}m CPU, exceeding worker \
+             '{worker_name}' batch lane limit of {}m CPU",
+            *lane.max_cpu_millicores,
+        )),
+        (false, true) => Some(format!(
+            "target '{target_name}' requests {target_memory_mib} MiB memory, exceeding worker \
+             '{worker_name}' batch lane limit of {} MiB memory",
+            *lane.max_memory_mib,
+        )),
+    }
+}
+
+pub(crate) async fn check_targets_fit_capacity_unit(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    kind: database::types::BatchKind,
+    capacity_unit: &database::types::CapacityUnitId,
+) -> Result<Option<String>, database::Error> {
+    let Ok(worker_name) = database::types::WorkerName::try_from(capacity_unit.as_str().to_owned())
+    else {
+        return Ok(None);
+    };
+    let Some(worker) =
+        database::queries::ci_workers::get_active_worker_by_name(connection, &worker_name).await?
+    else {
+        return Ok(None);
+    };
+    let Some(lane) = worker.capabilities.batch_lane() else {
+        return Ok(None);
+    };
+    let job_kind = kind.into_job_kind();
+    let targets =
+        database::queries::projects::list_targets_for_project(connection, project_id).await?;
+    for target in targets {
+        if !target.enabled || target.kind != job_kind {
+            continue;
+        }
+        if let Some(reason) = format_exceeds_worker_lane(
+            target.name.as_str(),
+            *target.cpu_millicores,
+            *target.memory_mib,
+            worker.name.as_str(),
+            lane,
+        ) {
+            return Ok(Some(reason));
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) async fn check_config_targets_fit_batch_lanes(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    targets: &[BatchTargetResources<'_>],
+) -> Result<Option<String>, database::Error> {
+    if targets.is_empty() {
+        return Ok(None);
+    }
+    let workers = database::queries::ci_workers::list_active_batch_lane_workers(connection).await?;
+    if workers.is_empty() {
+        return Ok(None);
+    }
+    let workers_by_name: std::collections::BTreeMap<&str, database::types::ci::BatchLaneCapacity> =
+        workers.iter().map(|worker| (worker.name.as_str(), worker.lane)).collect();
+    let schedules =
+        database::queries::schedules::list_enabled_schedules_for_project(connection, project_id)
+            .await?;
+    for target in targets {
+        for schedule in &schedules {
+            if schedule.kind.into_job_kind() != target.kind {
+                continue;
+            }
+            if let Some(&lane) = workers_by_name.get(schedule.capacity_unit.as_str())
+                && let Some(reason) = format_exceeds_worker_lane(
+                    target.name,
+                    *target.cpu_millicores,
+                    *target.memory_mib,
+                    schedule.capacity_unit.as_str(),
+                    lane,
+                )
+            {
+                return Ok(Some(reason));
+            }
+        }
+    }
+    for target in targets {
+        let fits_any = workers.iter().any(|worker| {
+            *target.cpu_millicores <= *worker.lane.max_cpu_millicores
+                && *target.memory_mib <= *worker.lane.max_memory_mib
+        });
+        if fits_any {
+            continue;
+        }
+        if workers.len() == 1 {
+            let only = &workers[0];
+            if let Some(reason) = format_exceeds_worker_lane(
+                target.name,
+                *target.cpu_millicores,
+                *target.memory_mib,
+                only.name.as_str(),
+                only.lane,
+            ) {
+                return Ok(Some(reason));
+            }
+        }
+        let max_cpu = workers
+            .iter()
+            .map(|worker| *worker.lane.max_cpu_millicores)
+            .max()
+            .unwrap_or_else(|| unreachable!("workers is non-empty"));
+        let max_mem = workers
+            .iter()
+            .map(|worker| *worker.lane.max_memory_mib)
+            .max()
+            .unwrap_or_else(|| unreachable!("workers is non-empty"));
+        let cpu_over = *target.cpu_millicores > max_cpu;
+        let mem_over = *target.memory_mib > max_mem;
+        let reason = match (cpu_over, mem_over) {
+            (true, true) => format!(
+                "target '{}' requests {}m CPU and {} MiB memory, exceeding every worker batch \
+                 lane limit (largest available: {max_cpu}m CPU, {max_mem} MiB memory)",
+                target.name, *target.cpu_millicores, *target.memory_mib,
+            ),
+            (true, false) => format!(
+                "target '{}' requests {}m CPU, exceeding every worker batch lane limit \
+                 (largest available: {max_cpu}m CPU)",
+                target.name, *target.cpu_millicores,
+            ),
+            (false, true) => format!(
+                "target '{}' requests {} MiB memory, exceeding every worker batch lane limit \
+                 (largest available: {max_mem} MiB memory)",
+                target.name, *target.memory_mib,
+            ),
+            (false, false) => format!(
+                "target '{}' requests {}m CPU and {} MiB memory, which no single worker batch \
+                 lane can fit (largest available: {max_cpu}m CPU, {max_mem} MiB memory)",
+                target.name, *target.cpu_millicores, *target.memory_mib,
+            ),
+        };
+        return Ok(Some(reason));
+    }
+    Ok(None)
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BatchTickSummary {
     pub materialized: usize,

@@ -60,6 +60,12 @@ fn fuzz_choice() -> crate::proto::BatchKindChoice {
     crate::proto::BatchKindChoice { kind: Some(crate::proto::batch_kind_choice::Kind::Fuzz(())) }
 }
 
+fn mutation_choice() -> crate::proto::BatchKindChoice {
+    crate::proto::BatchKindChoice {
+        kind: Some(crate::proto::batch_kind_choice::Kind::Mutation(())),
+    }
+}
+
 fn every_day() -> crate::proto::DaysOfWeek {
     crate::proto::DaysOfWeek {
         monday: true,
@@ -551,4 +557,533 @@ async fn mutation_schedule_grpc_validates_shard_count_and_rotates_slots_with_cov
     let final_coverage = final_schedule.shard_coverage.unwrap();
     assert_eq!(final_coverage.recent_slots_count, 3);
     assert_eq!(final_coverage.covered_shards, vec![0, 1, 2]);
+}
+
+type ControlClient =
+    crate::proto::control_service_client::ControlServiceClient<tonic::transport::Channel>;
+type WorkerClient =
+    crate::proto::worker_service_client::WorkerServiceClient<tonic::transport::Channel>;
+
+async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, u32)>) -> String {
+    let mut control = ControlClient::connect(grpc_url.to_owned()).await.unwrap();
+    let token = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec![name.to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: Some(name.to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token;
+    let mut worker = WorkerClient::connect(grpc_url.to_owned()).await.unwrap();
+    worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: token,
+            name: name.to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 8,
+                memory_mib: 16_384,
+                disk_free_mib: 50_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: true,
+                batch_lane: batch_lane.map(|(cpu, mem)| crate::proto::BatchLaneCapacity {
+                    max_cpu_millicores: cpu,
+                    max_memory_mib: mem,
+                }),
+            }),
+            labels: vec![name.to_owned()],
+            max_concurrency: 2,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .bearer_token
+}
+
+fn with_worker_bearer<T>(message: T, token: &str) -> tonic::Request<T> {
+    let mut request = tonic::Request::new(message);
+    let header = format!("Bearer {token}").parse().unwrap();
+    request.metadata_mut().insert("authorization", header);
+    request
+}
+
+#[tokio::test]
+async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let project = setup_project(&served.grpc_url).await;
+    let (_, admin_token) = create_admin_session(&served).await;
+    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((4_000, 4_096))).await;
+    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
+
+    let created = schedules
+        .create_schedule(with_bearer(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 60,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: true,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let schedule = created.schedule.unwrap();
+    assert!(schedule.last_run.is_none());
+
+    let started_first = schedules
+        .start_slot_now(with_bearer(
+            crate::proto::StartSlotNowRequest {
+                public_id: created.materialized_slots[0].public_id.clone(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let first_run = started_first.run.unwrap();
+
+    let leased = worker
+        .lease_job(with_worker_bearer(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let refusal = concat!(
+        "Mutation target `mut-core` batch Job was refused by the cluster (HTTP 422 Invalid): ",
+        "Batch requests must equal limits and fit the garimpo-batch CPU and memory quota.",
+    );
+    worker
+        .complete_job(with_worker_bearer(
+            crate::proto::CompleteJobRequest {
+                job_id: leased.job.unwrap().id,
+                lease_id: leased.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Failed(
+                    crate::proto::JobFailedInput {
+                        exit_code: None,
+                        summary_markdown: Some(refusal.to_owned()),
+                    },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap();
+
+    let listed = schedules
+        .list_schedules(crate::proto::ListSchedulesRequest {
+            project_public_id: Some(project.public_id.clone()),
+            include_disabled: false,
+            limit: Some(10),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.schedules.len(), 1);
+    let last_run = listed.schedules[0].last_run.as_ref().expect("schedule reports failed last_run");
+    assert_eq!(last_run.run_id, first_run.id);
+    assert_eq!(last_run.run_public_id, first_run.public_id);
+    assert_eq!(last_run.state, i32::from(crate::proto::RunState::Failed));
+    assert_eq!(last_run.failure_reason.as_deref(), Some(refusal));
+
+    let (look, look_conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(look_conn);
+    look.execute(
+        "UPDATE slots
+         SET status = 'cancelled',
+             updated_at = now()
+         WHERE public_id = $1::text::uuid",
+        &[&created.materialized_slots[0].public_id],
+    )
+    .await
+    .unwrap();
+
+    let started_second = schedules
+        .start_slot_now(with_bearer(
+            crate::proto::StartSlotNowRequest {
+                public_id: created.materialized_slots[1].public_id.clone(),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner();
+    let second_run = started_second.run.unwrap();
+    let leased_second = worker
+        .lease_job(with_worker_bearer(
+            crate::proto::LeaseJobRequest {
+                lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    let second_job_id = leased_second.job.unwrap().id;
+    worker
+        .renew_lease(with_worker_bearer(
+            crate::proto::RenewLeaseRequest {
+                job_id: second_job_id,
+                lease_id: leased_second.lease_id,
+                lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                mark_running: true,
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap();
+    worker
+        .complete_job(with_worker_bearer(
+            crate::proto::CompleteJobRequest {
+                job_id: second_job_id,
+                lease_id: leased_second.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: Some("clean".to_owned()) },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap();
+
+    let recovered = schedules
+        .get_schedule(crate::proto::GetScheduleRequest { public_id: schedule.public_id })
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+    let recovered_last = recovered.last_run.expect("schedule reports succeeded last_run");
+    assert_eq!(recovered_last.run_id, second_run.id);
+    assert_eq!(recovered_last.state, i32::from(crate::proto::RunState::Succeeded));
+    assert_eq!(recovered_last.failure_reason, None);
+}
+
+#[tokio::test]
+async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedule_save() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let (_, admin_token) = create_admin_session(&served).await;
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut control = ControlClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut worker = WorkerClient::connect(served.grpc_url.clone()).await.unwrap();
+
+    let invalid_token = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: Vec::new(),
+            ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
+            machine_name: Some("no-fuzz-worker".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .token;
+    let Err(invalid_pair) = worker
+        .pair(crate::proto::PairRequest {
+            pairing_token: invalid_token,
+            name: "no-fuzz-worker".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 4,
+                memory_mib: 8_192,
+                disk_free_mib: 10_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                batch_lane: Some(crate::proto::BatchLaneCapacity {
+                    max_cpu_millicores: 2_000,
+                    max_memory_mib: 2_048,
+                }),
+            }),
+            labels: Vec::new(),
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+    else {
+        panic!("expected pair with batch_lane and fuzz=false to fail");
+    };
+    assert_eq!(invalid_pair.code(), tonic::Code::InvalidArgument);
+
+    let worker_token = pair_batch_worker(&served.grpc_url, "homelab-2", Some((2_000, 2_048))).await;
+    let listed_workers = control
+        .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
+        .await
+        .unwrap()
+        .into_inner();
+    let homelab = listed_workers.workers.iter().find(|item| item.name == "homelab-2").unwrap();
+    let lane = homelab.capabilities.as_ref().unwrap().batch_lane.unwrap();
+    assert_eq!(lane.max_cpu_millicores, 2_000);
+    assert_eq!(lane.max_memory_mib, 2_048);
+
+    let project = projects
+        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
+            slug: "elo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "elo".to_owned(),
+            github_repo_id: 90_999,
+            installation_id: 42,
+            default_branch: "main".to_owned(),
+            visibility: Some(crate::proto::ProjectVisibilityChoice {
+                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
+            }),
+            trust_policy: Some(crate::proto::TrustPolicyChoice {
+                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+            }),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let oversized_toml = r#"
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "elo-mutants"
+image = "ghcr.io/lorenzolfm/elo-mutants:latest"
+tool = "cargo_mutants"
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 4000
+memory_mib = 4096
+"#;
+    let sync_err = projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "elo".to_owned(),
+            config_toml: oversized_toml.to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(sync_err.code(), tonic::Code::InvalidArgument);
+    let sync_msg = sync_err.message();
+    assert!(sync_msg.contains("elo-mutants"), "{sync_msg}");
+    assert!(sync_msg.contains("4000m"), "{sync_msg}");
+    assert!(sync_msg.contains("4096 MiB"), "{sync_msg}");
+    assert!(sync_msg.contains("2000m"), "{sync_msg}");
+    assert!(sync_msg.contains("2048 MiB"), "{sync_msg}");
+
+    let (database, _close) = database_runtime::Database::build_with_budgeting(
+        served.test_database.database_url(),
+        crate::databases::COMMAND,
+        database::Budgeting::WhenScoped,
+    );
+    let pool = database.pool();
+    let repo_sync = features::projects::sync_repo_config_by_id(
+        &pool,
+        database::types::ProjectId::try_from(project.id).unwrap(),
+        Some(database::types::PositiveBigint::try_from(42_i64).unwrap()),
+        None,
+        Some(oversized_toml),
+    )
+    .await
+    .unwrap();
+    match repo_sync {
+        features::projects::SyncRepoConfigOutcome::InvalidConfig { reason, .. } => {
+            assert!(reason.contains("elo-mutants"), "{reason}");
+            assert!(reason.contains("4096 MiB"), "{reason}");
+            assert!(reason.contains("2048 MiB"), "{reason}");
+        },
+        other => panic!("expected InvalidConfig, got {other:?}"),
+    }
+
+    let fitting_toml = r#"
+[project]
+slug = "elo"
+repo_url = "https://github.com/lorenzolfm/elo"
+default_branch = "main"
+
+[[mutation_targets]]
+name = "garimpo-mutants"
+image = "ghcr.io/lorenzolfm/garimpo-mutants:latest"
+tool = "cargo_mutants"
+default_duration_seconds = 3600
+default_overrun_policy = "kill_at_end"
+cpu_millicores = 2000
+memory_mib = 1536
+"#;
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "elo".to_owned(),
+            config_toml: fitting_toml.to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let disabled = schedules
+        .create_schedule(with_bearer(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 120,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: false,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .schedule
+        .unwrap();
+
+    worker
+        .heartbeat(with_worker_bearer(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 8,
+                    memory_mib: 16_384,
+                    disk_free_mib: 50_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: true,
+                    batch_lane: Some(crate::proto::BatchLaneCapacity {
+                        max_cpu_millicores: 1_000,
+                        max_memory_mib: 1_024,
+                    }),
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+            },
+            &worker_token,
+        ))
+        .await
+        .unwrap();
+
+    let sched_err = schedules
+        .create_schedule(with_bearer(
+            crate::proto::CreateScheduleRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 120,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: true,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(sched_err.code(), tonic::Code::FailedPrecondition);
+    let sched_msg = sched_err.message();
+    assert!(sched_msg.contains("garimpo-mutants"), "{sched_msg}");
+    assert!(sched_msg.contains("2000m"), "{sched_msg}");
+    assert!(sched_msg.contains("1536 MiB"), "{sched_msg}");
+    assert!(sched_msg.contains("1000m"), "{sched_msg}");
+    assert!(sched_msg.contains("1024 MiB"), "{sched_msg}");
+
+    let now_secs = database::within(
+        database::Budget::of(1),
+        pool.read(async |connection| Ok(connection.now().get().unix_timestamp())),
+    )
+    .await
+    .unwrap();
+    let book_err = schedules
+        .book_slot(with_bearer(
+            crate::proto::BookSlotRequest {
+                project_public_id: project.public_id.clone(),
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                starts_at: Some(ts(now_secs + 3_600)),
+                ends_at: Some(ts(now_secs + 7_200)),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(book_err.code(), tonic::Code::FailedPrecondition);
+    assert!(book_err.message().contains("garimpo-mutants"), "{}", book_err.message());
+    assert!(book_err.message().contains("1536 MiB"), "{}", book_err.message());
+    assert!(book_err.message().contains("1024 MiB"), "{}", book_err.message());
+
+    let enable_err = schedules
+        .set_schedule_enabled(with_bearer(
+            crate::proto::SetScheduleEnabledRequest {
+                public_id: disabled.public_id.clone(),
+                switch: Some(crate::proto::set_schedule_enabled_request::Switch::On(())),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(enable_err.code(), tonic::Code::FailedPrecondition);
+    assert!(enable_err.message().contains("garimpo-mutants"), "{}", enable_err.message());
+    assert!(enable_err.message().contains("1024 MiB"), "{}", enable_err.message());
+
+    let update_err = schedules
+        .update_schedule(with_bearer(
+            crate::proto::UpdateScheduleRequest {
+                public_id: disabled.public_id,
+                kind: Some(mutation_choice()),
+                capacity_unit: "homelab-2".to_owned(),
+                days_of_week: Some(every_day()),
+                start_minute_of_day: 180,
+                time_zone: "UTC".to_owned(),
+                duration_seconds: 3_600,
+                enabled: true,
+                shard_count: Some(1),
+            },
+            &admin_token,
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(update_err.code(), tonic::Code::FailedPrecondition);
+    assert!(update_err.message().contains("garimpo-mutants"), "{}", update_err.message());
+    assert!(update_err.message().contains("1536 MiB"), "{}", update_err.message());
 }

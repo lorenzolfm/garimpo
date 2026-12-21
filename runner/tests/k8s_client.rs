@@ -131,6 +131,8 @@ fn format_http_response(reply: &MockReply, connection_header: Option<&str>) -> S
         403 => "Forbidden",
         404 => "Not Found",
         406 => "Not Acceptable",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let conn_line = match connection_header {
@@ -1419,4 +1421,108 @@ async fn k8s_client_read_logs_accept_header_passes_server_rejecting_text_plain_w
     assert_eq!(recorded[2].method, "GET");
     assert_eq!(recorded[2].path, log_path);
     assert_eq!(recorded[2].headers.get("accept").map(String::as_str), Some("*/*"));
+}
+
+#[tokio::test]
+async fn k8s_client_submit_distinguishes_cluster_refusals_from_server_errors() {
+    let spec = sample_k8s_spec();
+    let config = runner::K8sRunnerConfig {
+        namespace: "garimpo-jobs".to_owned(),
+        ..runner::K8sRunnerConfig::default()
+    };
+    let denial_message = concat!(
+        "jobs.batch \"garimpo-01a292c95dc872e2a85d6bad210b0ffc\" is forbidden: ",
+        "ValidatingAdmissionPolicy 'garimpo-batch' with binding 'garimpo-batch' denied request: ",
+        "Batch requests must equal limits and fit the garimpo-batch CPU and memory quota.",
+    );
+
+    let replies = vec![
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
+            status: 422,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "status": "Failure",
+                "reason": "Invalid",
+                "message": denial_message,
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
+            status: 403,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "status": "Failure",
+                "reason": "Forbidden",
+                "message": "exceeded quota: garimpo-batch",
+            })
+            .to_string(),
+        },
+        MockReply {
+            status: 200,
+            content_type: "application/json",
+            body: serde_json::json!({ "items": [] }).to_string(),
+        },
+        MockReply {
+            status: 500,
+            content_type: "application/json",
+            body: serde_json::json!({
+                "status": "Failure",
+                "reason": "InternalError",
+                "message": "etcd timeout",
+            })
+            .to_string(),
+        },
+    ];
+
+    let (addr, server_task) = spawn_mock_k8s(replies).await.unwrap();
+    let client = runner::K8sClient::new_http(
+        &addr.ip().to_string(),
+        addr.port(),
+        "sa-jwt".to_owned(),
+        config,
+    )
+    .unwrap();
+
+    let refused_422 = client.submit(&spec).await.unwrap_err();
+    match refused_422 {
+        runner::RunnerError::JobRefused { status, reason, message } => {
+            assert_eq!(status, 422);
+            assert_eq!(reason, "Invalid");
+            assert_eq!(message, denial_message);
+        },
+        other => panic!("expected JobRefused for 422 admission denial, got {other:?}"),
+    }
+
+    let refused_403 = client.submit(&spec).await.unwrap_err();
+    match refused_403 {
+        runner::RunnerError::JobRefused { status, reason, message } => {
+            assert_eq!(status, 403);
+            assert_eq!(reason, "Forbidden");
+            assert_eq!(message, "exceeded quota: garimpo-batch");
+        },
+        other => panic!("expected JobRefused for 403 quota denial, got {other:?}"),
+    }
+
+    let server_err = client.submit(&spec).await.unwrap_err();
+    match server_err {
+        runner::RunnerError::KubernetesApi { status, reason, message } => {
+            assert_eq!(status, 500);
+            assert_eq!(reason, "InternalError");
+            assert_eq!(message, "etcd timeout");
+        },
+        other => panic!("expected KubernetesApi for 500 error, got {other:?}"),
+    }
+
+    let stats = server_task.await.unwrap().unwrap();
+    assert_eq!(stats.recorded.len(), 6);
 }

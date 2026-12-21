@@ -93,25 +93,32 @@ pub enum BatchRunner {
 
 impl BatchRunner {
     pub fn from_backend(
-        backend: &BatchBackend,
-        data_dir: &std::path::Path,
+        batch: &crate::options::BatchConfig,
         local_jobs_dir: &std::path::Path,
     ) -> Result<Self, BatchError> {
-        match backend {
+        let budget = runner::ResourceBudget {
+            max_cpu_millicores: batch.max_cpu_millicores,
+            max_memory_mib: batch.max_memory_mib,
+            ..runner::ResourceBudget::default()
+        };
+        match &batch.backend {
             BatchBackend::Kubernetes { namespace, node_name, pvc_name, image_pull_secrets } => {
-                let config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
+                let mut config = k8s_config(namespace, node_name, pvc_name, image_pull_secrets);
+                config.budget = budget;
                 let client = runner::K8sClient::in_cluster(config).map_err(BatchError::Runner)?;
                 Ok(Self::Kubernetes(client))
             },
             BatchBackend::Podman { binary } => {
-                let mut config = runner::PodmanRunnerConfig::new(data_dir.to_path_buf());
+                let mut config = runner::PodmanRunnerConfig::new(batch.data_dir.clone());
                 config.binary.clone_from(binary);
+                config.budget = budget;
                 let podman = runner::PodmanRunner::new(config).map_err(BatchError::Runner)?;
                 Ok(Self::Podman(podman))
             },
             BatchBackend::Local => {
                 let mut config = runner::LocalRunnerConfig::new(local_jobs_dir.to_path_buf());
-                config.shared_data_dir = Some(data_dir.to_path_buf());
+                config.shared_data_dir = Some(batch.data_dir.clone());
+                config.budget = budget;
                 let local = runner::LocalRunner::new(config).map_err(BatchError::Runner)?;
                 Ok(Self::Local(local))
             },

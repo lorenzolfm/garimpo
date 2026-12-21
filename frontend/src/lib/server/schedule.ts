@@ -11,6 +11,7 @@ import {
   type BatchKindChoice,
   type DaysOfWeek,
   type Schedule,
+  type ScheduleLastRun,
   type ShardCycleCoverage,
   type Slot,
 } from "$lib/proto/garimpo/v1/schedules";
@@ -40,6 +41,7 @@ import {
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
+  type ScheduleLastRunView,
   type ScheduleView,
   type ShardCycleCoverageView,
   type SlotDetailView,
@@ -263,6 +265,28 @@ function shardCoverageView(
   };
 }
 
+function scheduleLastRunView(
+  lastRun: ScheduleLastRun | undefined,
+  schedulePublicId: string,
+): ScheduleLastRunView | null {
+  if (lastRun === undefined) {
+    return null;
+  }
+  const runId = requirePositiveId(lastRun.runId, `Schedule ${schedulePublicId} last_run`);
+  const failureReason =
+    lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
+      ? lastRun.failureReason.trim()
+      : null;
+  return {
+    runId,
+    runPublicId: lastRun.runPublicId,
+    state: enumName(RunState, lastRun.state),
+    startedAt: iso(lastRun.startedAt),
+    finishedAt: iso(lastRun.finishedAt),
+    failureReason,
+  };
+}
+
 export function scheduleView(schedule: Schedule): ScheduleView {
   const daysOfWeek = daysOfWeekView(schedule.daysOfWeek);
   if (!hasAnyDaySelected(daysOfWeek)) {
@@ -335,6 +359,7 @@ export function scheduleView(schedule: Schedule): ScheduleView {
     shardCount,
     nextShard,
     shardCoverage,
+    lastRun: scheduleLastRunView(schedule.lastRun, schedule.publicId),
   };
 }
 

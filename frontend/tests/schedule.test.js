@@ -2297,4 +2297,60 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.equal(res.status, 200);
     assert.doesNotMatch(await res.text(), /Clear filters/);
   });
+
+  it("maps lastRun and renders failed last-run reason on the schedule row", async () => {
+    const nowTs = protoTs(new Date("2026-12-16T04:00:00.000Z"));
+    const refusal =
+      "mutation target `elo-mutants` batch Job was refused by the cluster (HTTP 422 Invalid): " +
+      "memory limit 8Gi exceeds batch-jobs limit 4Gi";
+    const scheduleProto = {
+      publicId: SCHEDULE_ID,
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "elo",
+      kind: 2,
+      capacityUnit: "homelab-1",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 120,
+      timeZone: "UTC",
+      durationSeconds: 3600,
+      enabled: true,
+      createdAt: nowTs,
+      updatedAt: nowTs,
+      shardCount: 7,
+      nextShard: 1,
+      shardCoverage: {
+        shardCount: 7,
+        nextShard: 1,
+        recentSlotsCount: 1,
+        coveredShards: [0],
+      },
+      lastRun: {
+        runId: 404n,
+        runPublicId: RUN_PUBLIC_ID,
+        state: 4,
+        finishedAt: nowTs,
+        failureReason: refusal,
+      },
+    };
+    const mapped = serverScheduleLib.scheduleView(scheduleProto);
+    assert.deepEqual(mapped.lastRun, {
+      runId: "404",
+      runPublicId: RUN_PUBLIC_ID,
+      state: "failed",
+      startedAt: null,
+      finishedAt: "2026-12-16T04:00:00.000Z",
+      failureReason: refusal,
+    });
+
+    mockSchedules = [scheduleProto];
+    const res = await fetch(`${origin}/schedule?book=0`, {
+      headers: { cookie: COOKIE },
+    });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Last run/);
+    assert.match(html, /href="\/runs\/404"/);
+    assert.match(html, /#404/);
+    assert.match(html, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
+  });
 });

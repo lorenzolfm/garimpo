@@ -234,12 +234,47 @@ pub fn prepare_config_for_slug(
     Ok(prepared)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
+pub enum ValidatePreparedConfigOutcome {
+    Valid,
+    Invalid(String),
+}
+
+pub async fn validate_prepared_config_in_tx(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    prepared: &PreparedProjectConfig,
+) -> Result<ValidatePreparedConfigOutcome, database::Error> {
+    if let Some(reason) = validate_schedule_time_zones(connection, &prepared.ci_schedules).await? {
+        return Ok(ValidatePreparedConfigOutcome::Invalid(reason));
+    }
+    let targets: Vec<crate::batch::BatchTargetResources<'_>> = prepared
+        .targets
+        .iter()
+        .map(|target| crate::batch::BatchTargetResources {
+            name: target.name.as_str(),
+            kind: target.kind,
+            cpu_millicores: target.cpu_millicores,
+            memory_mib: target.memory_mib,
+        })
+        .collect();
+    match crate::batch::check_config_targets_fit_batch_lanes(connection, project_id, &targets)
+        .await?
+    {
+        Some(reason) => Ok(ValidatePreparedConfigOutcome::Invalid(reason)),
+        None => Ok(ValidatePreparedConfigOutcome::Valid),
+    }
+}
+
 pub async fn apply_prepared_config_in_tx(
     connection: &mut database::WriteConnection<'_>,
     project_id: database::types::ProjectId,
     prepared: &PreparedProjectConfig,
 ) -> Result<ApplyPreparedConfigOutcome, database::Error> {
-    if let Some(reason) = validate_schedule_time_zones(connection, &prepared.ci_schedules).await? {
+    if let ValidatePreparedConfigOutcome::Invalid(reason) =
+        validate_prepared_config_in_tx(connection, project_id, prepared).await?
+    {
         return Ok(ApplyPreparedConfigOutcome::InvalidConfig(reason));
     }
     let (project, targets) = write_synced_config(connection, project_id, prepared).await?;
@@ -414,8 +449,8 @@ pub async fn sync_config(
         else {
             return Ok(SyncProjectConfigOutcome::NotFound);
         };
-        if let Some(reason) =
-            validate_schedule_time_zones(connection, &prepared.ci_schedules).await?
+        if let ValidatePreparedConfigOutcome::Invalid(reason) =
+            validate_prepared_config_in_tx(connection, existing.id, &prepared).await?
         {
             return Ok(SyncProjectConfigOutcome::InvalidConfig(reason));
         }
@@ -491,8 +526,8 @@ pub async fn sync_repo_config_by_id(
                         installation_updated,
                     });
                 }
-                if let Some(reason) =
-                    validate_schedule_time_zones(connection, &prepared_config.ci_schedules).await?
+                if let ValidatePreparedConfigOutcome::Invalid(reason) =
+                    validate_prepared_config_in_tx(connection, existing.id, prepared_config).await?
                 {
                     database::queries::projects::record_config_sync_error(
                         connection,

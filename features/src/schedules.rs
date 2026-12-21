@@ -24,6 +24,7 @@ pub struct ScheduleView {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub shard_coverage: Option<Box<ShardCycleCoverage>>,
+    pub last_run: Option<Box<database::queries::schedules::ScheduleLastRun>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,6 +148,7 @@ pub enum CreateScheduleOutcome {
     ProjectNotFound,
     ProjectDisabled,
     InvalidTimeZone,
+    TargetExceedsBatchLane(String),
     Conflict(SlotConflict),
 }
 
@@ -169,6 +171,7 @@ pub enum UpdateScheduleOutcome {
     NotFound,
     ProjectDisabled,
     InvalidTimeZone,
+    TargetExceedsBatchLane(String),
     Conflict(SlotConflict),
 }
 
@@ -178,6 +181,7 @@ pub enum SetScheduleEnabledOutcome {
     Updated(ScheduleView),
     NotFound,
     ProjectDisabled,
+    TargetExceedsBatchLane(String),
     Conflict(SlotConflict),
 }
 
@@ -235,6 +239,7 @@ pub enum BookSlotOutcome {
     ProjectDisabled,
     InvalidWindow(scheduler::TimeWindowError),
     WindowInPast,
+    TargetExceedsBatchLane(String),
     Conflict(SlotConflict),
 }
 
@@ -255,6 +260,7 @@ pub enum UpdateSlotOutcome {
     NotScheduled(database::types::SlotStatus),
     InvalidWindow(scheduler::TimeWindowError),
     WindowInPast,
+    TargetExceedsBatchLane(String),
     Conflict(SlotConflict),
 }
 
@@ -603,6 +609,11 @@ async fn enrich_schedule_views(
         &mutation_schedule_ids,
     )
     .await?;
+    let all_schedule_ids: Vec<database::types::ScheduleId> =
+        schedules.iter().map(|item| item.id).collect();
+    let mut last_runs =
+        database::queries::schedules::list_last_runs_for_schedules(connection, &all_schedule_ids)
+            .await?;
     let mut views = Vec::with_capacity(schedules.len());
     for schedule in schedules {
         let Some(project) = projects.get(&schedule.project_id) else {
@@ -610,11 +621,13 @@ async fn enrich_schedule_views(
         };
         let recent = recent_by_schedule.get(&schedule.id).map_or(&[][..], Vec::as_slice);
         let shard_coverage = build_shard_coverage(&schedule, recent);
+        let last_run = last_runs.remove(&schedule.id).map(Box::new);
         views.push(ScheduleView {
             schedule,
             project_public_id: project.public_id,
             project_slug: project.slug.clone(),
             shard_coverage,
+            last_run,
         });
     }
     Ok(views)
@@ -694,6 +707,16 @@ pub(crate) async fn create_schedule_in_tx(
     if !database::queries::schedules::is_valid_time_zone(connection, &request.time_zone).await? {
         return Ok(CreateScheduleOutcome::InvalidTimeZone);
     }
+    if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+        connection,
+        project.id,
+        batch.kind(),
+        &request.capacity_unit,
+    )
+    .await?
+    {
+        return Ok(CreateScheduleOutcome::TargetExceedsBatchLane(reason));
+    }
 
     let planned = if request.enabled {
         let today = database::queries::schedules::local_date_in_time_zone(
@@ -764,6 +787,7 @@ pub(crate) async fn create_schedule_in_tx(
             project_public_id: project.public_id,
             project_slug: project.slug,
             shard_coverage,
+            last_run: None,
         },
         materialized_slots,
     })
@@ -815,6 +839,20 @@ pub async fn update_schedule(
             };
             if request.enabled && !project.enabled {
                 return Ok(UpdateScheduleOutcome::ProjectDisabled);
+            }
+            let next_kind = match request.kind {
+                ScheduleKindRequest::Fuzz => database::types::BatchKind::Fuzz,
+                ScheduleKindRequest::Mutation { .. } => database::types::BatchKind::Mutation,
+            };
+            if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+                connection,
+                project.id,
+                next_kind,
+                &request.capacity_unit,
+            )
+            .await?
+            {
+                return Ok(UpdateScheduleOutcome::TargetExceedsBatchLane(reason));
             }
 
             let planned = if request.enabled {
@@ -960,6 +998,17 @@ pub async fn set_schedule_enabled(
             };
             if enabled && !project.enabled {
                 return Ok(SetScheduleEnabledOutcome::ProjectDisabled);
+            }
+            if enabled
+                && let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+                    connection,
+                    project.id,
+                    existing.kind,
+                    &existing.capacity_unit,
+                )
+                .await?
+            {
+                return Ok(SetScheduleEnabledOutcome::TargetExceedsBatchLane(reason));
             }
 
             let planned = if enabled {
@@ -1146,6 +1195,12 @@ pub(crate) async fn book_slot_in_tx(
     if !project.enabled {
         return Ok(BookSlotOutcome::ProjectDisabled);
     }
+    if let Some(reason) =
+        crate::batch::check_targets_fit_capacity_unit(connection, project.id, kind, capacity_unit)
+            .await?
+    {
+        return Ok(BookSlotOutcome::TargetExceedsBatchLane(reason));
+    }
     let existing: Vec<database::queries::schedules::SlotRow> =
         database::queries::schedules::find_first_overlapping_holding_slot(
             connection,
@@ -1237,6 +1292,16 @@ pub async fn update_slot(
             };
             if existing_slot.status != database::types::SlotStatus::Scheduled {
                 return Ok(UpdateSlotOutcome::NotScheduled(existing_slot.status));
+            }
+            if let Some(reason) = crate::batch::check_targets_fit_capacity_unit(
+                connection,
+                existing_slot.project_id,
+                request.kind,
+                &request.capacity_unit,
+            )
+            .await?
+            {
+                return Ok(UpdateSlotOutcome::TargetExceedsBatchLane(reason));
             }
             let overlapping: Vec<database::queries::schedules::SlotRow> =
                 database::queries::schedules::find_first_overlapping_holding_slot(

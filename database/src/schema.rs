@@ -2035,6 +2035,8 @@ diesel::table! {
         last_ci_lease_promoted -> Nullable<Tautology>,
         last_batch_lease_promoted -> Nullable<Tautology>,
         fallback -> Nullable<Tautology>,
+        batch_max_cpu_millicores -> Nullable<PositiveInteger>,
+        batch_max_memory_mib -> Nullable<PositiveInteger>,
     }
 }
 

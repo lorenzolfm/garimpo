@@ -72,6 +72,7 @@ impl Server {
                     podman: true,
                     docker: false,
                     fuzz: false,
+                    batch_lane: None,
                 }),
                 labels: Vec::new(),
                 max_concurrency: 1,

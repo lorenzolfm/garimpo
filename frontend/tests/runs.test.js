@@ -747,4 +747,48 @@ describe("run detail page", () => {
     assert.equal(runView({ ...baseProto, supersededByRunId: 4824n }).supersededByRunId, "4824");
     assert.equal(runView(baseProto).supersededByRunId, null);
   });
+
+  it("renders a refused batch job summary directly on the run page without opening logs", () => {
+    const refusal =
+      "mutation target `garimpo-mutants` batch Job was refused by the cluster " +
+      "(HTTP 422 Invalid): memory limit 8Gi exceeds batch-jobs limit 4Gi";
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #517",
+          run: {
+            ...baseRun,
+            id: "517",
+            state: "failed",
+            triggerEvent: "schedule",
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 1: "homelab-1" },
+          jobs: [
+            {
+              id: "901",
+              name: "mutation:garimpo-mutants",
+              kind: "mutation",
+              state: "failed",
+              attempt: 1,
+              maxAttempts: 1,
+              workerId: "1",
+              exitCode: null,
+              summary: refusal,
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:00:05.000Z",
+              startedAt: "2026-12-21T03:00:01.000Z",
+              finishedAt: "2026-12-21T03:00:05.000Z",
+              dependsOn: [],
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /1 failing job/);
+    assert.match(body, /mutation:garimpo-mutants/);
+    assert.match(body, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
+  });
 });

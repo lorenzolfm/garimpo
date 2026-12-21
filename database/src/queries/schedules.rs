@@ -432,6 +432,152 @@ pub async fn list_enabled_schedules(
         .await
 }
 
+pub async fn list_enabled_schedules_for_project(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<ScheduleRow>, crate::Error> {
+    crate::schema::schedules::table
+        .filter(
+            crate::schema::schedules::project_id
+                .eq(project_id)
+                .and(crate::schema::schedules::enabled.eq(true)),
+        )
+        .order(crate::schema::schedules::id.asc())
+        .select(ScheduleRow::as_select())
+        .load_up_to(connection, SCHEDULES_LIMIT_MAX_NZ)
+        .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleLastRun {
+    pub run_id: crate::types::RunId,
+    pub run_public_id: crate::types::Uuidv7,
+    pub state: crate::types::RunState,
+    pub started_at: Option<time::OffsetDateTime>,
+    pub finished_at: Option<time::OffsetDateTime>,
+    pub failure_reason: Option<String>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+struct ScheduleLatestSlotRunRow {
+    schedule_id: Option<crate::types::ScheduleId>,
+    run_id: Option<crate::types::RunId>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct RunFailureJobRow {
+    run_id: crate::types::RunId,
+    name: crate::types::JobName,
+    state: crate::types::JobState,
+    summary_markdown: Option<crate::types::SummaryMarkdown>,
+}
+
+pub async fn list_last_runs_for_schedules(
+    connection: &mut crate::ReadConnection<'_>,
+    ids: &[crate::types::ScheduleId],
+) -> Result<std::collections::BTreeMap<crate::types::ScheduleId, ScheduleLastRun>, crate::Error> {
+    if ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    assert!(ids.len() <= usize::from(SCHEDULES_LIMIT_MAX));
+    let count =
+        u16::try_from(ids.len()).unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+    let schedule_opts: Vec<Option<crate::types::ScheduleId>> =
+        ids.iter().copied().map(Some).collect();
+    let latest_slots: Vec<ScheduleLatestSlotRunRow> = crate::schema::slots::table
+        .filter(
+            crate::schema::slots::schedule_id
+                .eq_any(schedule_opts)
+                .and(crate::schema::slots::run_id.is_not_null()),
+        )
+        .distinct_on(crate::schema::slots::schedule_id)
+        .order((
+            crate::schema::slots::schedule_id.asc(),
+            crate::schema::slots::starts_at.desc(),
+            crate::schema::slots::id.desc(),
+        ))
+        .select(ScheduleLatestSlotRunRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    if latest_slots.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let mut schedule_to_run = Vec::with_capacity(latest_slots.len());
+    let mut unique_run_ids = std::collections::BTreeSet::new();
+    for row in latest_slots {
+        let (Some(schedule_id), Some(run_id)) = (row.schedule_id, row.run_id) else {
+            unreachable!("filtered schedule_id = ANY(non-null) AND run_id IS NOT NULL");
+        };
+        unique_run_ids.insert(run_id);
+        schedule_to_run.push((schedule_id, run_id));
+    }
+    let run_ids: Vec<crate::types::RunId> = unique_run_ids.into_iter().collect();
+    let runs = list_runs_by_ids(connection, &run_ids).await?;
+    let runs_by_id: std::collections::BTreeMap<crate::types::RunId, crate::queries::runs::RunRow> =
+        runs.into_iter().map(|run| (run.id, run)).collect();
+    let failed_run_ids: Vec<crate::types::RunId> = runs_by_id
+        .values()
+        .filter(|run| run.state == crate::types::RunState::Failed)
+        .map(|run| run.id)
+        .collect();
+    let mut failure_reasons = std::collections::BTreeMap::new();
+    if !failed_run_ids.is_empty() {
+        let failed_count = u16::try_from(failed_run_ids.len())
+            .unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+        let failing_states = [
+            crate::types::JobState::Failed,
+            crate::types::JobState::WorkerLost,
+            crate::types::JobState::TimedOut,
+            crate::types::JobState::Crashed,
+            crate::types::JobState::Preempted,
+        ];
+        let failing_jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
+            .filter(
+                crate::schema::jobs::run_id
+                    .eq_any(&failed_run_ids)
+                    .and(crate::schema::jobs::state.eq_any(failing_states)),
+            )
+            .distinct_on(crate::schema::jobs::run_id)
+            .order((crate::schema::jobs::run_id.asc(), crate::schema::jobs::id.asc()))
+            .select(RunFailureJobRow::as_select())
+            .load_at_most(connection, failed_count)
+            .await?;
+        for job in failing_jobs {
+            let reason = match job.summary_markdown {
+                Some(summary) => summary.into_string(),
+                None => format!("{} ended as {}", job.name.as_str(), job.state.as_str()),
+            };
+            failure_reasons.insert(job.run_id, reason);
+        }
+    }
+    let mut result = std::collections::BTreeMap::new();
+    for (schedule_id, run_id) in schedule_to_run {
+        let Some(run) = runs_by_id.get(&run_id) else {
+            unreachable!("slots.run_id references an existing run");
+        };
+        let failure_reason = if run.state == crate::types::RunState::Failed {
+            failure_reasons.get(&run_id).cloned()
+        } else {
+            None
+        };
+        result.insert(
+            schedule_id,
+            ScheduleLastRun {
+                run_id: run.id,
+                run_public_id: run.public_id,
+                state: run.state,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                failure_reason,
+            },
+        );
+    }
+    assert!(result.len() <= ids.len());
+    Ok(result)
+}
+
 pub async fn list_schedules_by_ids(
     connection: &mut crate::ReadConnection<'_>,
     ids: &[crate::types::ScheduleId],

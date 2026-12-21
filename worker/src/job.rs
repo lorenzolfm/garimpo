@@ -2146,6 +2146,49 @@ fn is_permanent_batch_spec_error(error: &crate::batch::BatchError) -> bool {
     )
 }
 
+fn batch_job_refused(spec: &runner::RunSpec, status: u16, reason: &str, message: &str) -> Ending {
+    let kind = match spec.kind {
+        runner::RunKind::Fuzz => "Fuzz",
+        runner::RunKind::Mutation => "Mutation",
+    };
+    let target = &spec.target_name;
+    let detail = message.trim();
+    let summary = if detail.is_empty() {
+        format!(
+            "{kind} target `{target}` batch Job was refused by the cluster \
+             (HTTP {status} {reason})."
+        )
+    } else {
+        format!(
+            "{kind} target `{target}` batch Job was refused by the cluster \
+             (HTTP {status} {reason}): {detail}"
+        )
+    };
+    failed(None, summary)
+}
+
+fn classify_batch_error(
+    spec: &runner::RunSpec,
+    elapsed: std::time::Duration,
+    error: &crate::batch::BatchError,
+) -> Ending {
+    if is_permanent_batch_spec_error(error) {
+        return failed(None, format!("invalid batch job spec: {error}"));
+    }
+    if let crate::batch::BatchError::Runner(runner::RunnerError::JobRefused {
+        status,
+        reason,
+        message,
+    }) = error
+    {
+        return batch_job_refused(spec, *status, reason, message);
+    }
+    if let crate::batch::BatchError::NeverStarted(block) = error {
+        return never_started(spec, elapsed, block);
+    }
+    infra_failed(format!("batch job runner failed: {error}"))
+}
+
 fn never_started(
     spec: &runner::RunSpec,
     elapsed: std::time::Duration,
@@ -2622,13 +2665,7 @@ async fn execute_batch(
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
             }
-            if is_permanent_batch_spec_error(&error) {
-                return (failed(None, format!("invalid batch job spec: {error}")), stats);
-            }
-            if let crate::batch::BatchError::NeverStarted(block) = &error {
-                return (never_started(&spec, started.elapsed(), block), stats);
-            }
-            return (infra_failed(format!("batch job runner failed: {error}")), stats);
+            return (classify_batch_error(&spec, started.elapsed(), &error), stats);
         },
     };
     let elapsed = elapsed_text(started.elapsed());
@@ -10568,6 +10605,73 @@ command = \"true\"
                 .to_owned(),
             ),
         );
+    }
+
+    #[test]
+    fn refused_batch_job_ends_as_failed_with_reason_not_infra_failed() {
+        let job = crate::proto::Job {
+            id: 2,
+            kind: i32::from(crate::proto::JobKind::Mutation),
+            spec_json: concat!(
+                r#"{"target":"garimpo-mutants","#,
+                r#""image":"ghcr.io/lorenzolfm/garimpo-mutants:main","#,
+                r#""cpu_millicores":2000,"memory_mib":1536}"#,
+            )
+            .to_owned(),
+            ..Default::default()
+        };
+        let run = crate::proto::Run {
+            id: 2,
+            project_id: 1,
+            head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+            ..Default::default()
+        };
+        let project =
+            crate::proto::Project { id: 1, slug: "garimpo".to_owned(), ..Default::default() };
+        let parsed = crate::job::parse_batch_job_spec(&job, &run, &project, 1).unwrap();
+        let refused = crate::batch::BatchError::Runner(runner::RunnerError::JobRefused {
+            status: 422,
+            reason: "Invalid".to_owned(),
+            message: "Batch requests must equal limits and fit the garimpo-batch CPU and \
+                      memory quota."
+                .to_owned(),
+        });
+
+        let ending = crate::job::classify_batch_error(
+            &parsed.spec,
+            std::time::Duration::from_millis(40),
+            &refused,
+        );
+        assert_eq!(
+            summary(&ending),
+            (
+                "failed",
+                None,
+                concat!(
+                    "Mutation target `garimpo-mutants` batch Job was refused by the cluster ",
+                    "(HTTP 422 Invalid): Batch requests must equal limits and fit the ",
+                    "garimpo-batch CPU and memory quota.",
+                )
+                .to_owned(),
+            ),
+        );
+
+        let transient = crate::batch::BatchError::Runner(runner::RunnerError::KubernetesApi {
+            status: 500,
+            reason: "InternalError".to_owned(),
+            message: "etcd timeout".to_owned(),
+        });
+        let infra = crate::job::classify_batch_error(
+            &parsed.spec,
+            std::time::Duration::from_millis(40),
+            &transient,
+        );
+        assert!(matches!(
+            infra,
+            crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::InfraFailed(
+                _
+            ))
+        ));
     }
 
     #[test]

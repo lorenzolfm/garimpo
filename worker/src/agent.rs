@@ -389,6 +389,7 @@ struct Probe {
     nix_eval_jobs: bool,
     podman: bool,
     fuzz: bool,
+    batch_lane: Option<(std::num::NonZeroU32, std::num::NonZeroU32)>,
 }
 
 impl Probe {
@@ -412,12 +413,20 @@ impl Probe {
     }
 
     const fn capabilities(self) -> crate::proto::WorkerCapabilities {
+        let batch_lane = match self.batch_lane {
+            Some((cpu, mem)) => Some(crate::proto::BatchLaneCapacity {
+                max_cpu_millicores: cpu.get(),
+                max_memory_mib: mem.get(),
+            }),
+            None => None,
+        };
         crate::proto::WorkerCapabilities {
             nix: self.nix,
             nix_eval_jobs: self.nix_eval_jobs,
             podman: self.podman,
             docker: false,
             fuzz: self.fuzz,
+            batch_lane,
         }
     }
 }
@@ -899,12 +908,8 @@ pub async fn serve_with_runtime(
         };
         if podman_available {
             let local_jobs_dir = jobs_dir.join("local-batch");
-            let runner = crate::batch::BatchRunner::from_backend(
-                &batch_cfg.backend,
-                &batch_cfg.data_dir,
-                &local_jobs_dir,
-            )
-            .map_err(Error::Batch)?;
+            let runner = crate::batch::BatchRunner::from_backend(batch_cfg, &local_jobs_dir)
+                .map_err(Error::Batch)?;
             let schedule = crate::batch::PollSchedule::for_backend(&batch_cfg.backend);
             Some(BatchRuntime { runner, data_dir: batch_cfg.data_dir.clone(), schedule })
         } else {
@@ -916,7 +921,12 @@ pub async fn serve_with_runtime(
     let podman =
         batch.as_ref().is_some_and(|rt| matches!(rt.runner, crate::batch::BatchRunner::Podman(_)));
     let fuzz = batch.is_some();
-    let probe = Probe { host, nix, nix_eval_jobs, podman, fuzz };
+    let batch_lane = if fuzz {
+        options.batch.as_ref().map(|cfg| (cfg.max_cpu_millicores, cfg.max_memory_mib))
+    } else {
+        None
+    };
+    let probe = Probe { host, nix, nix_eval_jobs, podman, fuzz, batch_lane };
     let nix_daemon =
         crate::nix_daemon::DaemonSocket::for_worker(probe.nix, runtime_env.nix_remote.as_deref());
     let channel = tonic::transport::Endpoint::from_shared(options.server.clone())

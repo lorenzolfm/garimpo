@@ -1111,6 +1111,16 @@ pub(crate) struct ListCrashesOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpScheduleLastRunOutput {
+    pub(crate) run_id: i64,
+    pub(crate) run_public_id: String,
+    pub(crate) state: String,
+    pub(crate) started_at: Option<String>,
+    pub(crate) finished_at: Option<String>,
+    pub(crate) failure_reason: Option<String>,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpScheduleOutput {
     pub(crate) public_id: String,
     pub(crate) project_public_id: String,
@@ -1124,6 +1134,7 @@ pub(crate) struct McpScheduleOutput {
     pub(crate) time_zone: String,
     pub(crate) duration_seconds: i32,
     pub(crate) enabled: bool,
+    pub(crate) last_run: Option<McpScheduleLastRunOutput>,
     pub(crate) created_at: String,
     pub(crate) updated_at: String,
 }
@@ -1226,6 +1237,7 @@ pub(crate) struct McpMutationRunOutput {
     pub(crate) job_name: String,
     pub(crate) head_sha: String,
     pub(crate) state: String,
+    pub(crate) summary_markdown: Option<String>,
     pub(crate) killed: Option<u64>,
     pub(crate) surviving: Option<u64>,
     pub(crate) timeout: Option<u64>,
@@ -1444,10 +1456,24 @@ fn format_minute_of_day(minute: database::types::MinuteOfDay) -> String {
     format!("{:02}:{:02}", minute.hour(), minute.minute())
 }
 
+fn map_schedule_last_run(
+    last_run: &database::queries::schedules::ScheduleLastRun,
+) -> McpScheduleLastRunOutput {
+    McpScheduleLastRunOutput {
+        run_id: *last_run.run_id,
+        run_public_id: last_run.run_public_id.to_string(),
+        state: last_run.state.as_str().to_owned(),
+        started_at: last_run.started_at.map(format_timestamp),
+        finished_at: last_run.finished_at.map(format_timestamp),
+        failure_reason: last_run.failure_reason.clone(),
+    }
+}
+
 fn map_schedule_row(
     schedule: &database::queries::schedules::ScheduleRow,
     project_public_id: database::types::Uuidv7,
     project_slug: &database::types::ProjectSlug,
+    last_run: Option<&database::queries::schedules::ScheduleLastRun>,
 ) -> McpScheduleOutput {
     McpScheduleOutput {
         public_id: schedule.public_id.to_string(),
@@ -1462,6 +1488,7 @@ fn map_schedule_row(
         time_zone: schedule.time_zone.as_str().to_owned(),
         duration_seconds: schedule.duration_seconds.get(),
         enabled: schedule.enabled,
+        last_run: last_run.map(map_schedule_last_run),
         created_at: format_timestamp(schedule.created_at),
         updated_at: format_timestamp(schedule.updated_at),
     }
@@ -2197,6 +2224,7 @@ pub(crate) async fn execute(
                                     &item.schedule,
                                     item.project_public_id,
                                     &item.project_slug,
+                                    item.last_run.as_ref(),
                                 )
                             })
                             .collect(),
@@ -2352,6 +2380,10 @@ pub(crate) async fn execute(
                                 job_name: row.job.name.into_string(),
                                 head_sha: row.head_sha.to_string(),
                                 state: row.job.state.as_str().to_owned(),
+                                summary_markdown: row
+                                    .job
+                                    .summary_markdown
+                                    .map(database::types::SummaryMarkdown::into_string),
                                 killed: row.killed,
                                 surviving: row.surviving,
                                 timeout: row.timeout,
@@ -2901,6 +2933,7 @@ async fn execute_write(
                     &schedule.schedule,
                     schedule.project_public_id,
                     &schedule.project_slug,
+                    schedule.last_run.as_deref(),
                 ),
                 materialized_slots_count,
                 materialized_slots: slots,
