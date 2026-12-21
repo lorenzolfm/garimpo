@@ -182,8 +182,17 @@
   );
 
   function openInsightDrawer(cluster: MutantClusterView, target: string): void {
+    if (!data.project) {
+      return;
+    }
     insightDraft = buildClusterInsightDraft(cluster, target);
   }
+
+  $effect(() => {
+    if (!data.project) {
+      insightDraft = null;
+    }
+  });
 
   const deployWait = $derived(deployWaitText(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
@@ -328,6 +337,7 @@
       userSelectedJobId = null;
       jobFilter = "all";
       mobileJobsOpen = false;
+      insightDraft = null;
     };
   });
 
@@ -783,13 +793,14 @@
   }
 
   afterNavigate(({ from, to, type, shallow }) => {
-    if (from?.params?.id !== to?.params?.id) {
-      insightDraft = null;
-    }
-    if (type === "enter" || (type === "goto" && shallow) || to === null) {
+    if (type === "enter" || (type === "goto" && shallow)) {
+      if (from?.params?.id !== to?.params?.id) {
+        insightDraft = null;
+      }
       return;
     }
-    if (from?.params?.id !== to.params?.id) {
+    insightDraft = null;
+    if (to === null || from?.params?.id !== to?.params?.id) {
       return;
     }
     applyJobSelectionFromUrl(to.url.search, to.url.hash, { announce: false });
@@ -836,7 +847,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented) {
+    if (event.defaultPrevented || insightDraft !== null) {
       return;
     }
     if (event.key === "Escape") {
@@ -1155,15 +1166,19 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
+  {#snippet createdInsightAction()}
+    {#if createdInsightHref}
+      <Button href={createdInsightHref} variant="secondary" size="sm">
+        {createdInsightLinkLabel}
+      </Button>
+    {/if}
+  {/snippet}
   {#if createdInsight}
-    <AlertBanner tone="ok" title="Insight added to Stitch-Loop">
-      {#snippet action()}
-        {#if createdInsightHref}
-          <Button href={createdInsightHref} variant="secondary" size="sm">
-            {createdInsightLinkLabel}
-          </Button>
-        {/if}
-      {/snippet}
+    <AlertBanner
+      tone="ok"
+      title="Insight added to Stitch-Loop"
+      action={createdInsightHref ? createdInsightAction : undefined}
+    >
       <p class="text-xs text-fg-secondary">
         Created <span class="font-mono text-fg-primary">{createdInsight.title}</span
         >{#if data.project}

@@ -248,13 +248,15 @@ export const actions: Actions = {
         problem: "No such run.",
       });
     }
+    let pinnedProjectSlug: string;
     try {
       const client = control();
       const [response, projects] = await Promise.all([
         unary(client, client.getRun, { runId }),
         listProjects(),
       ]);
-      if (response.run === undefined) {
+      const run = response.run;
+      if (run === undefined) {
         console.error("GetRun returned no run in response");
         return fail(502, {
           action: "createInsight" as const,
@@ -264,7 +266,8 @@ export const actions: Actions = {
             "an incomplete response. Please try again.",
         });
       }
-      const project = projects.find((candidate) => candidate.id === response.run?.projectId);
+      invariant(run.id === runId, `GetRun returned run #${run.id}, expected #${runId}`);
+      const project = projects.find((candidate) => candidate.id === run.projectId);
       if (project === undefined) {
         return fail(404, {
           action: "createInsight" as const,
@@ -272,7 +275,17 @@ export const actions: Actions = {
           problem: "Project not found for this run.",
         });
       }
-      return handleCreateInsightAction(request, { pinnedProjectSlug: project.slug });
+      pinnedProjectSlug = project.slug.trim();
+      if (pinnedProjectSlug.length === 0) {
+        console.error(`ListProjects returned empty slug for project #${project.id}`);
+        return fail(502, {
+          action: "createInsight" as const,
+          fieldErrors: {} as CreateInsightFieldErrors,
+          problem:
+            "Could not load this run's project because the control plane returned " +
+            "an incomplete response. Please try again.",
+        });
+      }
     } catch (caught) {
       const code = grpcCode(caught);
       if (code === GrpcStatus.NOT_FOUND) {
@@ -282,12 +295,13 @@ export const actions: Actions = {
           problem: "No such run.",
         });
       }
-      console.error("GetRun failed during createInsight:", caught);
+      console.error("Loading run project failed during createInsight:", caught);
       return fail(502, {
         action: "createInsight" as const,
         fieldErrors: {} as CreateInsightFieldErrors,
         problem: grpcProblem(caught),
       });
     }
+    return handleCreateInsightAction(request, { pinnedProjectSlug });
   },
 };

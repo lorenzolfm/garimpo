@@ -144,7 +144,7 @@
           Runs
         </Button>
         <Button
-          href={`/schedule?project=${encodeURIComponent(slug)}`}
+          href={`/schedule?project=${encodeURIComponent(slug)}&book=0`}
           variant="secondary"
           size="sm"
           class="min-h-9"

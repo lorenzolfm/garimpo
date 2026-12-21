@@ -620,7 +620,10 @@ describe("MutationReport and project mutants page SSR", () => {
 
     assert.match(
       body,
-      /href="\/schedule\?project=garimpo&amp;kind=mutation"[^>]*>\s*Manage schedule →\s*<\/a>/,
+      new RegExp(
+        'href="/schedule\\?project=garimpo&amp;kind=mutation&amp;book=0"[^>]*>' +
+          "\\s*Manage schedule →\\s*</a>",
+      ),
     );
     assert.match(
       body,
@@ -709,23 +712,70 @@ describe("MutationReport and project mutants page SSR", () => {
       },
     }).body;
     assert.doesNotMatch(withoutProject, /Create insight/);
+
+    const createdWithoutProject = render(runDetailPage, {
+      props: {
+        data: { ...baseData, project: null },
+        form: {
+          action: "createInsight",
+          created: {
+            id: "504",
+            projectId: "1",
+            metric: "mutation_cluster_survivors",
+            scope: { kind: "project" },
+            title: "Kill 2 survivors in auth/src/verify.rs::verify_token",
+            action: "Add regression tests.",
+            baselineValue: 2,
+            baselineWindowStart: null,
+            baselineWindowEnd: null,
+            baselineSampleCount: 1,
+            thresholdRatio: 0.1,
+            reflectWindowDays: 7,
+            reflectMinRuns: 50,
+            createdAt: "2026-12-17T00:00:00.000Z",
+            updatedAt: "2026-12-17T00:00:00.000Z",
+            state: "open",
+            githubIssueNumber: null,
+          },
+        },
+      },
+    }).body;
+    assert.match(createdWithoutProject, /Insight added to Stitch-Loop/);
+    assert.doesNotMatch(createdWithoutProject, /Open mutation insights →/);
+    assert.doesNotMatch(createdWithoutProject, /shrink-0 self-start sm:self-auto/);
   });
 
-  it("pins /runs/[id] createInsight to run project and rejects missing project", async (t) => {
+  it("pins /runs/[id] createInsight to run project and rejects invalid responses", async (t) => {
     const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
-    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { control, GrpcStatus } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
     const { Insight, InsightMetric } = await vite.ssrLoadModule(
       "/src/lib/proto/garimpo/v1/types.ts",
     );
 
-    let returnProject = true;
+    /** @type {"ok" | "missing_run" | "wrong_run" | "not_found"} */
+    let runMode = "ok";
+    /** @type {"ok" | "missing" | "blank_slug"} */
+    let projectMode = "ok";
     t.mock.method(
       control(),
       "getRun",
       /** @param {unknown[]} args */ (...args) => {
         const reply = args.at(-1);
         assert.ok(typeof reply === "function");
-        reply(null, { run: { id: 99n, projectId: 7n }, jobs: [], mcpActions: [] });
+        if (runMode === "not_found") {
+          const err = Object.assign(new Error("run not found"), {
+            code: GrpcStatus.NOT_FOUND,
+            details: "run not found",
+          });
+          reply(err);
+          return;
+        }
+        if (runMode === "missing_run") {
+          reply(null, { jobs: [], mcpActions: [] });
+          return;
+        }
+        const id = runMode === "wrong_run" ? 100n : 99n;
+        reply(null, { run: { id, projectId: 7n }, jobs: [], mcpActions: [] });
       },
     );
     t.mock.method(
@@ -734,9 +784,13 @@ describe("MutationReport and project mutants page SSR", () => {
       /** @param {unknown[]} args */ (...args) => {
         const reply = args.at(-1);
         assert.ok(typeof reply === "function");
-        reply(null, {
-          projects: returnProject ? [{ id: 7n, slug: "garimpo" }] : [],
-        });
+        const projects =
+          projectMode === "ok"
+            ? [{ id: 7n, slug: "garimpo" }]
+            : projectMode === "blank_slug"
+              ? [{ id: 7n, slug: "   " }]
+              : [];
+        reply(null, { projects });
       },
     );
     const createRpc = t.mock.method(
@@ -795,12 +849,45 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.equal(createRpc.mock.callCount(), 1);
     assert.equal(createRpc.mock.calls[0].arguments[0].projectSlug, "garimpo");
 
-    returnProject = false;
+    projectMode = "missing";
     const deletedProject = await actions.createInsight({
       params: { id: "99" },
       request: buildRequest("garimpo"),
     });
     assert.equal(deletedProject.status, 404);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    projectMode = "blank_slug";
+    const blankSlug = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("attacker-project"),
+    });
+    assert.equal(blankSlug.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    projectMode = "ok";
+    runMode = "wrong_run";
+    const wrongRun = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(wrongRun.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    runMode = "missing_run";
+    const missingRun = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(missingRun.status, 502);
+    assert.equal(createRpc.mock.callCount(), 1);
+
+    runMode = "not_found";
+    const notFound = await actions.createInsight({
+      params: { id: "99" },
+      request: buildRequest("garimpo"),
+    });
+    assert.equal(notFound.status, 404);
     assert.equal(createRpc.mock.callCount(), 1);
   });
 });
