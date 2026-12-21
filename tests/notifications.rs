@@ -546,3 +546,552 @@ async fn a_webhook_rotates_its_url_and_secret_and_records_each_delivery() {
         assert_eq!(listed[0].last_delivery.as_ref().map(|last| &last.outcome), Some(&outcome));
     }
 }
+
+#[derive(Debug)]
+struct RecordedQuery {
+    operation: String,
+    file: String,
+}
+
+async fn capture_queries<F, T>(future: F) -> (T, Vec<RecordedQuery>)
+where
+    F: std::future::Future<Output = T>,
+{
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing::Instrument as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let exporter = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_max_events_per_span(u32::MAX)
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let tracer = provider.tracer("notifications-test");
+    let subscriber =
+        tracing_subscriber::registry().with(tracing_opentelemetry::layer().with_tracer(tracer));
+    let dispatch = tracing::Dispatch::new(subscriber);
+
+    let output = tracing::instrument::WithSubscriber::with_subscriber(
+        async move {
+            let span = tracing::info_span!("capture_queries");
+            future.instrument(span).await
+        },
+        dispatch,
+    )
+    .await;
+    provider.force_flush().unwrap();
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let mut queries = Vec::new();
+    for span in spans {
+        for event in span.events.events {
+            let file = event
+                .attributes
+                .iter()
+                .find(|kv| kv.key.as_str() == "code.file.path")
+                .map(|kv| kv.value.as_str().into_owned());
+            if let Some(file) = file {
+                queries.push(RecordedQuery { operation: event.name.into_owned(), file });
+            }
+        }
+    }
+    (output, queries)
+}
+
+fn notification_queries(queries: &[RecordedQuery]) -> Vec<&RecordedQuery> {
+    queries.iter().filter(|query| query.file.ends_with("queries/notifications.rs")).collect()
+}
+
+fn outbox_inserts(queries: &[RecordedQuery]) -> Vec<&RecordedQuery> {
+    queries
+        .iter()
+        .filter(|query| query.file.ends_with("queries/outbox.rs") && query.operation == "INSERT")
+        .collect()
+}
+
+impl Harness {
+    async fn create_channel(
+        &self,
+        name: &str,
+        notify_on_failure: bool,
+        notify_on_recovery: bool,
+        notify_on_fuzz_crash: bool,
+        branch_pattern: Option<&str>,
+        trigger_events: Vec<database::types::RunTriggerEvent>,
+    ) -> database::types::NotificationChannelId {
+        let outcome = features::notifications::create_project_notification_channel(
+            &self.pool,
+            &self.cipher,
+            None,
+            features::notifications::CreateChannelRequest {
+                project_id: self.project_id,
+                name: database::types::notifications::NotificationChannelName::parse(name).unwrap(),
+                target: features::notifications::CreateChannelTarget::Telegram {
+                    bot_token: zeroize::Zeroizing::new(BOT_TOKEN.to_owned()),
+                    chat_id: database::types::notifications::TelegramChatId::parse("-1001")
+                        .unwrap(),
+                },
+                enabled: true,
+                notify_on_failure,
+                notify_on_recovery,
+                notify_on_fuzz_crash,
+                branch_pattern: branch_pattern
+                    .map(|raw| database::types::ci::BranchPattern::parse(raw).unwrap()),
+                trigger_events,
+            },
+        )
+        .await
+        .unwrap();
+        let database::queries::notifications::CreateNotificationChannelOutcome::Created(channel) =
+            outcome
+        else {
+            panic!("the channel is created: {outcome:?}");
+        };
+        channel.id
+    }
+
+    async fn lease_one_job(&self) -> database::queries::ci_runs::LeasedJob {
+        let lease_ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+                .unwrap();
+        let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } =
+            features::ci_runs::lease_job(
+                &self.pool,
+                std::sync::Arc::clone(&self.cipher),
+                self.worker_id,
+                lease_ttl,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the job is leased");
+        };
+        let renewed = features::ci_runs::renew_lease(
+            &self.pool,
+            self.worker_id,
+            leased.job.id,
+            leased.lease_id,
+            lease_ttl,
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+        *leased
+    }
+
+    async fn insert_expired_running_run(&self, index: usize) -> database::types::RunId {
+        let row = self
+            .client
+            .query_one(
+                "INSERT INTO runs (
+                   public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+                   version, created_at, started_at, updated_at
+                 ) VALUES (
+                   uuidv7(), $1, 'manual', 'refs/heads/main', $2::text, 'lorenzolfm', 'running',
+                   1, now() - interval '10 minutes', now() - interval '10 minutes', now()
+                 ) RETURNING id::bigint",
+                &[&*self.project_id, &HEAD_SHA],
+            )
+            .await
+            .unwrap();
+        let run_id: i64 = row.get(0);
+        self.client
+            .batch_execute(&format!(
+                "INSERT INTO jobs (
+                   public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+                   spec_json, state, attempt, max_attempts, worker_id, lease_id,
+                   summary_json, created_at, updated_at,
+                   started_at, lease_expires_at
+                 ) VALUES (
+                   uuidv7(), {run_id}, 'step-{index}', 'step', '{{}}', 'x86_64', '{{}}',
+                   '{{}}', 'running', 100, 100, {worker_id}, 100,
+                   '{{}}', now() - interval '10 minutes', now(),
+                   now() - interval '9 minutes', now() - interval '5 minutes'
+                 );",
+                worker_id = *self.worker_id,
+            ))
+            .await
+            .unwrap();
+        database::types::RunId::try_from(run_id).unwrap()
+    }
+
+    async fn insert_concluded_run(
+        &self,
+        ref_name: &str,
+        trigger_event: &str,
+        state: &str,
+    ) -> database::types::RunId {
+        let row = self
+            .client
+            .query_one(
+                "INSERT INTO runs (
+                   public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+                   version, created_at, started_at, finished_at, updated_at
+                 ) VALUES (
+                   uuidv7(), $1, $2::text::run_trigger_event, $3::text, $4::text, 'lorenzolfm',
+                   $5::text::run_state, 1, now() - interval '5 minutes',
+                   now() - interval '4 minutes', now(), now()
+                 ) RETURNING id::bigint",
+                &[&*self.project_id, &trigger_event, &ref_name, &HEAD_SHA, &state],
+            )
+            .await
+            .unwrap();
+        let run_id: i64 = row.get(0);
+        database::types::RunId::try_from(run_id).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn single_run_with_no_enabled_channels_executes_one_notification_query() {
+    let harness = Harness::start().await;
+    harness.trigger_run().await;
+    let leased = harness.lease_one_job().await;
+
+    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+        &harness.pool,
+        harness.worker_id,
+        leased.job.id,
+        leased.lease_id,
+        &failed(),
+        None,
+        None,
+    ))
+    .await;
+    assert!(matches!(
+        completed.unwrap(),
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 1, "expected 1 notification query, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 0);
+    assert_eq!(harness.queued().await, []);
+}
+
+#[tokio::test]
+async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_not_need_them() {
+    let harness = Harness::start().await;
+    harness.create_channel("failure-only", true, false, false, None, Vec::new()).await;
+
+    harness.trigger_run().await;
+    let leased = harness.lease_one_job().await;
+    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+        &harness.pool,
+        harness.worker_id,
+        leased.job.id,
+        leased.lease_id,
+        &failed(),
+        None,
+        None,
+    ))
+    .await;
+    assert!(matches!(
+        completed.unwrap(),
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 2, "expected channel + run meta queries only, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 1);
+
+    harness.trigger_run().await;
+    let leased_ok = harness.lease_one_job().await;
+    let (completed_ok, queries_ok) = capture_queries(features::ci_runs::complete_job(
+        &harness.pool,
+        harness.worker_id,
+        leased_ok.job.id,
+        leased_ok.lease_id,
+        &succeeded(),
+        None,
+        None,
+    ))
+    .await;
+    assert!(matches!(
+        completed_ok.unwrap(),
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let notif_ok = notification_queries(&queries_ok);
+    assert_eq!(notif_ok.len(), 2, "succeeded run without recovery channel skips prior-run query");
+    assert_eq!(outbox_inserts(&queries_ok).len(), 0);
+}
+
+#[tokio::test]
+async fn bulk_reap_of_32_runs_executes_constant_notification_queries() {
+    let harness_zero = Harness::start().await;
+    for index in 0..32 {
+        harness_zero.insert_expired_running_run(index).await;
+    }
+    let (reaped_zero, queries_zero) =
+        capture_queries(features::ci_runs::reap_stale(&harness_zero.pool)).await;
+    let reaped_zero = reaped_zero.unwrap();
+    assert_eq!(reaped_zero.expired_leases, 32);
+    let notif_zero = notification_queries(&queries_zero);
+    assert_eq!(notif_zero.len(), 2, "32-run zero-channel batch must run 2 queries: {notif_zero:?}");
+    assert_eq!(outbox_inserts(&queries_zero).len(), 0);
+
+    let harness_active = Harness::start().await;
+    harness_active.telegram_channel().await;
+    let mut expected_run_ids = Vec::with_capacity(32);
+    for index in 0..32 {
+        expected_run_ids.push(*harness_active.insert_expired_running_run(index).await);
+    }
+    let (reaped_active, queries_active) =
+        capture_queries(features::ci_runs::reap_stale(&harness_active.pool)).await;
+    let reaped_active = reaped_active.unwrap();
+    assert_eq!(reaped_active.expired_leases, 32);
+    let notif_active = notification_queries(&queries_active);
+    assert!(
+        notif_active.len() <= 4,
+        "32-run active batch must run at most 4 notification reads, got {}: {notif_active:?}",
+        notif_active.len()
+    );
+    assert_eq!(outbox_inserts(&queries_active).len(), 1);
+    let queued = harness_active.queued().await;
+    assert_eq!(queued.len(), 32);
+    assert!(queued.iter().all(|(_, event)| event == "run_failed"));
+    let mut queued_ids: Vec<i64> = queued.iter().map(|(id, _)| *id).collect();
+    queued_ids.sort_unstable();
+    expected_run_ids.sort_unstable();
+    assert_eq!(queued_ids, expected_run_ids);
+}
+
+#[tokio::test]
+async fn bulk_tick_batch_scheduler_and_revoke_worker_use_constant_notification_queries() {
+    let harness = Harness::start().await;
+    harness.telegram_channel().await;
+
+    let mut fuzz_ids = Vec::new();
+    for _ in 0..6 {
+        fuzz_ids.push(*harness.insert_fuzz_run(&["crashed", "stopping"]).await);
+    }
+    let (tick, tick_queries) =
+        capture_queries(features::batch::tick_batch_scheduler(&harness.pool)).await;
+    let tick = tick.unwrap();
+    assert_eq!(tick.preempted, 6);
+    let tick_notif = notification_queries(&tick_queries);
+    assert!(
+        (2..=4).contains(&tick_notif.len()),
+        "batch tick must run O(1) notification queries, got {}: {tick_notif:?}",
+        tick_notif.len()
+    );
+    assert_eq!(outbox_inserts(&tick_queries).len(), 1);
+
+    let mut revoke_ids = Vec::new();
+    for index in 0..6 {
+        revoke_ids.push(*harness.insert_expired_running_run(index).await);
+    }
+    let (revoked, revoke_queries) =
+        capture_queries(features::ci_workers::revoke_worker(&harness.pool, harness.worker_id))
+            .await;
+    assert!(matches!(
+        revoked.unwrap(),
+        database::queries::ci_workers::RevokeWorkerOutcome::Revoked(_)
+    ));
+    let revoke_notif = notification_queries(&revoke_queries);
+    assert!(
+        (2..=4).contains(&revoke_notif.len()),
+        "worker revoke must run O(1) notification queries, got {}: {revoke_notif:?}",
+        revoke_notif.len()
+    );
+    assert_eq!(outbox_inserts(&revoke_queries).len(), 1);
+
+    let queued = harness.queued().await;
+    assert_eq!(queued.len(), 12);
+    assert_eq!(queued.iter().filter(|(_, event)| event == "fuzz_crash").count(), 6);
+    assert_eq!(queued.iter().filter(|(_, event)| event == "run_failed").count(), 6);
+}
+
+#[tokio::test]
+async fn regression_filtering_branch_trigger_cancelled_and_batch_recovery_precedence() {
+    let harness = Harness::start().await;
+    harness
+        .create_channel(
+            "release-push-only",
+            true,
+            true,
+            true,
+            Some("refs/heads/release/*"),
+            vec![database::types::RunTriggerEvent::Push],
+        )
+        .await;
+    harness
+        .create_channel(
+            "main-manual-only",
+            true,
+            true,
+            false,
+            Some("refs/heads/main"),
+            vec![database::types::RunTriggerEvent::Manual],
+        )
+        .await;
+
+    let failed_main = harness.finish_run(&failed()).await;
+    let cancelled_main = harness.trigger_run().await;
+    cancel_run(&harness, cancelled_main).await;
+    let recovered_main = harness.finish_run(&succeeded()).await;
+
+    assert_eq!(
+        harness.queued().await,
+        [(failed_main, "run_failed".to_owned()), (recovered_main, "run_recovered".to_owned())]
+    );
+
+    let prior_failed =
+        harness.insert_concluded_run("refs/heads/release/v1", "push", "failed").await;
+    let first_ok = harness.insert_concluded_run("refs/heads/release/v1", "push", "succeeded").await;
+    let second_ok =
+        harness.insert_concluded_run("refs/heads/release/v1", "push", "succeeded").await;
+    assert!(*prior_failed < *first_ok && *first_ok < *second_ok);
+
+    let states = harness
+        .pool
+        .write(async move |connection| {
+            database::queries::notifications::load_previous_concluded_states(
+                connection,
+                &[first_ok, second_ok],
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    let by_id: std::collections::HashMap<_, _> =
+        states.into_iter().map(|entry| (entry.run_id, entry.previous_state)).collect();
+    assert_eq!(
+        by_id.get(&first_ok),
+        Some(&database::queries::notifications::ConcludedRunState::Failed)
+    );
+    assert_eq!(
+        by_id.get(&second_ok),
+        Some(&database::queries::notifications::ConcludedRunState::Succeeded)
+    );
+}
+
+#[tokio::test]
+async fn release_unstarted_lease_with_no_channels_executes_one_notification_query() {
+    let harness = Harness::start().await;
+    let run_row = harness
+        .client
+        .query_one(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, actor, state,
+               version, created_at, started_at, updated_at
+             ) VALUES (
+               uuidv7(), $1, 'manual', 'refs/heads/main', $2::text, 'lorenzolfm', 'running',
+               1, now() - interval '2 minutes', now() - interval '2 minutes', now()
+             ) RETURNING id::bigint",
+            &[&*harness.project_id, &HEAD_SHA],
+        )
+        .await
+        .unwrap();
+    let run_id: i64 = run_row.get(0);
+    let job_row = harness
+        .client
+        .query_one(
+            "INSERT INTO jobs (
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels,
+               spec_json, state, attempt, max_attempts, worker_id, lease_id,
+               summary_json, created_at, updated_at, lease_expires_at
+             ) VALUES (
+               uuidv7(), $1, 'unit', 'step', '{}', 'x86_64', '{}',
+               '{}', 'leased', 100, 100, $2, 1,
+               '{}', now() - interval '2 minutes', now(), now() + interval '5 minutes'
+             ) RETURNING id::bigint",
+            &[&run_id, &*harness.worker_id],
+        )
+        .await
+        .unwrap();
+    let job_id = database::types::JobId::try_from(job_row.get::<_, i64>(0)).unwrap();
+    let lease_id = database::types::LeaseId::try_from(1_i64).unwrap();
+
+    let (released, queries) = capture_queries(features::ci_runs::release_unstarted_lease(
+        &harness.pool,
+        harness.worker_id,
+        job_id,
+        lease_id,
+    ))
+    .await;
+    assert!(matches!(
+        released.unwrap(),
+        database::queries::ci_runs::ReleaseUnstartedLeaseOutcome::WorkerLost { .. }
+    ));
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 1, "expected 1 notification query, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 0);
+}
+
+#[tokio::test]
+async fn succeeded_run_skips_crash_query_even_when_channel_watches_fuzz_crashes() {
+    let harness = Harness::start().await;
+    harness.create_channel("failure-and-fuzz", true, false, true, None, Vec::new()).await;
+
+    harness.trigger_run().await;
+    let leased = harness.lease_one_job().await;
+    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+        &harness.pool,
+        harness.worker_id,
+        leased.job.id,
+        leased.lease_id,
+        &succeeded(),
+        None,
+        None,
+    ))
+    .await;
+    assert!(matches!(
+        completed.unwrap(),
+        database::queries::ci_runs::CompleteJobOutcome::Completed { .. }
+    ));
+    let notif = notification_queries(&queries);
+    assert_eq!(notif.len(), 2, "succeeded run must skip crash and recovery queries, got {notif:?}");
+    assert_eq!(outbox_inserts(&queries).len(), 0);
+}
+
+#[tokio::test]
+async fn batch_queries_deduplicate_inputs_and_use_bounded_subquery_for_previous_state() {
+    let harness = Harness::start().await;
+    harness.telegram_channel().await;
+
+    let first_failed = harness.insert_concluded_run("refs/heads/main", "push", "failed").await;
+    let first_ok = harness.insert_concluded_run("refs/heads/main", "push", "succeeded").await;
+    let second_ok = harness.insert_concluded_run("refs/heads/main", "push", "succeeded").await;
+    let no_prior = harness.insert_concluded_run("refs/heads/other", "push", "succeeded").await;
+    assert!(*first_failed < *first_ok && *first_ok < *second_ok);
+
+    let (channels, runs, states) = harness
+        .pool
+        .write(async move |connection| {
+            let channels =
+                database::queries::notifications::list_enabled_notification_channels_for_projects(
+                    connection,
+                    &[harness.project_id, harness.project_id],
+                )
+                .await?;
+            let runs = database::queries::notifications::load_runs_notification_meta(
+                connection,
+                &[first_ok, first_ok, second_ok],
+            )
+            .await?;
+            let states = database::queries::notifications::load_previous_concluded_states(
+                connection,
+                &[first_ok, first_ok, second_ok, no_prior],
+            )
+            .await?;
+            Ok((channels, runs, states))
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(channels.len(), 1);
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        states,
+        vec![
+            database::queries::notifications::PreviousConcludedState {
+                run_id: first_ok,
+                previous_state: database::queries::notifications::ConcludedRunState::Failed,
+            },
+            database::queries::notifications::PreviousConcludedState {
+                run_id: second_ok,
+                previous_state: database::queries::notifications::ConcludedRunState::Succeeded,
+            },
+        ]
+    );
+}
