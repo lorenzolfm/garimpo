@@ -214,7 +214,8 @@ fn stopped(cause: crate::process::StopCause, timeout: std::time::Duration) -> En
         ),
         crate::process::StopCause::Cancelled
         | crate::process::StopCause::LeaseLost
-        | crate::process::StopCause::Shutdown => Ending::Abandon(cause),
+        | crate::process::StopCause::Shutdown
+        | crate::process::StopCause::GateVetoed => Ending::Abandon(cause),
     }
 }
 
@@ -2345,7 +2346,9 @@ async fn finish_mutation(
     checkout_duration: Option<std::time::Duration>,
 ) -> (Ending, ExecutionStats) {
     if let Some(
-        cause @ (crate::process::StopCause::Shutdown | crate::process::StopCause::LeaseLost),
+        cause @ (crate::process::StopCause::Shutdown
+        | crate::process::StopCause::GateVetoed
+        | crate::process::StopCause::LeaseLost),
     ) = batch.stopped_by
     {
         return (Ending::Abandon(cause), ExecutionStats::default());
@@ -2705,6 +2708,9 @@ async fn execute_batch(
             let stats = ExecutionStats { checkout_duration, ..ExecutionStats::default() };
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
+            }
+            if stopper.is_gate_vetoed() {
+                return (Ending::Abandon(crate::process::StopCause::GateVetoed), stats);
             }
             return (classify_batch_error(&spec, started.elapsed(), &error), stats);
         },
@@ -5792,7 +5798,12 @@ async fn execute_in_mode(
     }
 }
 
+#[cfg(test)]
 fn ending_line(ending: &Ending) -> String {
+    ending_line_with_gate(ending, None)
+}
+
+fn ending_line_with_gate(ending: &Ending, gate_reason: Option<&str>) -> String {
     match ending {
         Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(input)) => {
             format!("succeeded: {}", input.summary_markdown.as_deref().unwrap_or_default())
@@ -5826,6 +5837,12 @@ fn ending_line(ending: &Ending) -> String {
         },
         Ending::Abandon(crate::process::StopCause::Shutdown) => {
             "stopped (Shutdown); releasing lease back to queue".to_owned()
+        },
+        Ending::Abandon(crate::process::StopCause::GateVetoed) => match gate_reason {
+            Some(reason) => {
+                format!("stopped (availability gate: {reason}); releasing lease back to queue")
+            },
+            None => "stopped (availability gate); releasing lease back to queue".to_owned(),
         },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
@@ -6242,6 +6259,19 @@ fn resolve_ending_for_shutdown(ending: Ending, shutdown_cancelled: bool) -> Endi
     }
 }
 
+fn resolve_ending_for_gate(ending: Ending, gate_cancelled: bool) -> Ending {
+    if !gate_cancelled {
+        return ending;
+    }
+    match ending {
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Failed(_)
+            | crate::proto::complete_job_request::Outcome::InfraFailed(_),
+        ) => Ending::Abandon(crate::process::StopCause::GateVetoed),
+        other => other,
+    }
+}
+
 fn mask_ending(ending: Ending, masker: &crate::secrets::SecretMasker) -> Ending {
     if masker.is_empty() {
         return ending;
@@ -6320,6 +6350,8 @@ pub async fn refuse(
             job.id,
             assignment.lease_id,
             ReleaseLeaseMode::ConsumeAttempt,
+            None,
+            None,
         )
         .await;
     }
@@ -6330,6 +6362,8 @@ async fn release_lease<B: JobBackend>(
     job_id: i64,
     lease_id: i64,
     mode: ReleaseLeaseMode,
+    gate_release: Option<crate::proto::WorkerGateState>,
+    disk_free_mib: Option<u64>,
 ) {
     assert!(job_id > 0);
     assert!(lease_id > 0);
@@ -6338,11 +6372,17 @@ async fn release_lease<B: JobBackend>(
         ReleaseLeaseMode::RefundAttempt => (true, false),
         ReleaseLeaseMode::DemoteToBuildSlot => (true, true),
     };
-    let message =
-        crate::proto::ReleaseLeaseRequest { job_id, lease_id, refund_attempt, require_build_slot };
+    let message = crate::proto::ReleaseLeaseRequest {
+        job_id,
+        lease_id,
+        refund_attempt,
+        require_build_slot,
+        gate_release,
+        disk_free_mib,
+    };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
-        match backend.send_release_lease(message).await {
+        match backend.send_release_lease(message.clone()).await {
             Ok(response) => {
                 let job_state = response.job.map(|job| job.state);
                 let run_state = response.run.map(|run| run.state);
@@ -6522,7 +6562,15 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         {
             if cause == crate::process::StopCause::Shutdown {
                 tracing::info!("job stopped before starting; releasing lease back to queue");
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    None,
+                    None,
+                )
+                .await;
             } else {
                 tracing::info!(?cause, "job stopped before starting");
             }
@@ -6532,11 +6580,13 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
         let keeper = backend.start_lease_keeper(job.id, lease_id, context.options.lease_ttl);
+        let gate_cancel = context.gate.job_cancel_token();
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
-        );
+        )
+        .with_gate_cancel(gate_cancel.clone());
         let (raw_ending, exec_stats) = execute_in_mode(
             context,
             &assignment,
@@ -6572,11 +6622,16 @@ async fn run_with_backend_in_mode<B: JobBackend>(
             },
             _ => (raw_ending, None),
         };
-        let ending = mask_ending(
+        let resolved = resolve_ending_for_gate(
             resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled()),
-            &logs.masker(),
+            gate_cancel.is_cancelled(),
         );
-        let line = ending_line(&ending);
+        let ending = mask_ending(resolved, &logs.masker());
+        let gate_veto = (ending == Ending::Abandon(crate::process::StopCause::GateVetoed))
+            .then(|| context.gate.current_veto())
+            .flatten();
+        let line =
+            ending_line_with_gate(&ending, gate_veto.as_ref().map(|veto| veto.reason.as_str()));
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
         let succeeded = matches!(
@@ -6640,7 +6695,12 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         }
         drop(turn);
         drop(logs);
-        let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
+        let logs_wait = if matches!(
+            ending,
+            Ending::Abandon(
+                crate::process::StopCause::Shutdown | crate::process::StopCause::GateVetoed
+            )
+        ) {
             SHUTDOWN_LOGS_WAIT
         } else {
             LOGS_WAIT
@@ -6706,16 +6766,54 @@ async fn run_with_backend_in_mode<B: JobBackend>(
                 (reported, RunOutcome::Finished)
             },
             Ending::RequeueNoNixRoots => {
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::RefundAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::RefundAttempt,
+                    None,
+                    None,
+                )
+                .await;
                 (false, RunOutcome::RequeuedNoNixRoots)
             },
             Ending::RequeueNeedsBuildSlot => {
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::DemoteToBuildSlot)
-                    .await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::DemoteToBuildSlot,
+                    None,
+                    None,
+                )
+                .await;
                 (false, RunOutcome::RequeuedNeedsBuildSlot)
             },
             Ending::Abandon(crate::process::StopCause::Shutdown) => {
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    None,
+                    None,
+                )
+                .await;
+                (false, RunOutcome::Finished)
+            },
+            Ending::Abandon(crate::process::StopCause::GateVetoed) => {
+                remove_scratch(scratch.clone()).await;
+                let gate_release = gate_veto.as_ref().map(crate::gate::GateVeto::to_proto);
+                let disk_free_mib = crate::agent::disk_free_mib(&context.options.state_dir).ok();
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    gate_release,
+                    disk_free_mib,
+                )
+                .await;
                 (false, RunOutcome::Finished)
             },
             Ending::Abandon(_) => (false, RunOutcome::Finished),
@@ -7915,6 +8013,8 @@ mod tests {
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
+            gate: None,
+            nix_gc: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
         std::sync::Arc::new(crate::agent::Context {
@@ -7944,6 +8044,9 @@ mod tests {
             dedicated_lanes_wake: tokio::sync::Notify::new(),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots,
+            gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            nix_gc: crate::nix_gc::NixGc::new(None),
+            has_nix: false,
         })
     }
 
@@ -7984,6 +8087,8 @@ mod tests {
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
+                gate: None,
+                nix_gc: None,
             },
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -8009,6 +8114,9 @@ mod tests {
             dedicated_lanes_wake: tokio::sync::Notify::new(),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots: crate::slots::SlotPool::new(std::num::NonZeroU16::MIN, false),
+            gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            nix_gc: crate::nix_gc::NixGc::new(None),
+            has_nix: false,
         }
     }
 
@@ -8037,6 +8145,7 @@ mod tests {
                 lease_expires_at: None,
                 exit_code: None,
                 replaced_by_run_id: None,
+                wait_reason: None,
                 summary_markdown: None,
                 created_at: None,
                 started_at: None,
@@ -8999,6 +9108,7 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9118,6 +9228,7 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9446,6 +9557,7 @@ when.paths = ["docs/**"]
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9685,6 +9797,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -10259,6 +10372,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11565,6 +11679,7 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11759,6 +11874,7 @@ command = "echo publish"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11949,6 +12065,7 @@ command = "echo publish"
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                wait_reason: None,
                 summary_markdown: None,
                 exit_code: None,
                 created_at: None,
@@ -11991,6 +12108,8 @@ command = "echo publish"
                 lease_id: 7,
                 refund_attempt: true,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             }]
         );
         assert!(!started_marker.exists());
@@ -12040,6 +12159,8 @@ command = "echo publish"
                 lease_id: 8,
                 refund_attempt: true,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             }]
         );
 
@@ -12227,6 +12348,8 @@ command = "echo publish"
                     lease_id,
                     refund_attempt: true,
                     require_build_slot: true,
+                    gate_release: None,
+                    disk_free_mib: None,
                 }]
             );
         }

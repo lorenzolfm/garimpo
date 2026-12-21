@@ -134,6 +134,30 @@ impl JobRow {
             self.replaced_by_run_id,
         ))
     }
+
+    #[must_use]
+    pub fn to_wait_target(&self) -> Option<crate::queries::ci_runs::JobWaitTarget> {
+        if self.state != crate::types::JobState::Queued {
+            return None;
+        }
+        let raw_labels: Vec<String> = self.required_labels.iter().flatten().cloned().collect();
+        let required_labels = crate::types::ci::Labels::parse(raw_labels).ok()?;
+        let is_deploy = self.kind == crate::types::JobKind::Step
+            && self.spec_json.get("source").and_then(serde_json::Value::as_str) == Some("ci.toml")
+            && self
+                .spec_json
+                .get("secrets")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|items| !items.is_empty());
+        Some(crate::queries::ci_runs::JobWaitTarget {
+            id: self.id,
+            kind: self.kind,
+            state: self.state,
+            required_arch: self.required_arch,
+            required_labels,
+            is_deploy,
+        })
+    }
 }
 
 #[derive(

@@ -131,6 +131,7 @@ pub enum ListRunsOutcome {
 pub struct JobWithWorker {
     pub job: database::queries::runs::JobRow,
     pub worker_name: Option<database::types::WorkerName>,
+    pub wait_reason: Option<String>,
 }
 
 #[must_use]
@@ -604,12 +605,17 @@ pub async fn get_run(
             .into_iter()
             .map(|row| (row.id, row.name))
             .collect();
+        let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> =
+            job_rows.iter().filter_map(database::queries::runs::JobRow::to_wait_target).collect();
+        let mut wait_reasons =
+            database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets).await?;
         let jobs = job_rows
             .into_iter()
             .map(|job| {
                 let worker_name =
                     job.worker_id.and_then(|worker_id| worker_names.get(&worker_id).cloned());
-                JobWithWorker { job, worker_name }
+                let wait_reason = wait_reasons.remove(&job.id);
+                JobWithWorker { job, worker_name, wait_reason }
             })
             .collect();
         let artifacts =

@@ -22,35 +22,39 @@ let
 
   builtinGateScript = common.mkBuiltinGateScript {
     inherit pkgs customGateExecutable;
-    inherit (gate) inhibitFile maxRootDiskPercent;
+    inherit (gate) inhibitFile maxRootDiskPercent leaseMaxRootDiskPercent;
     name = "garimpo-darwin-availability-gate";
     checksBeforeDisk = ''
       ${lib.optionalString gate.requireAcPower ''
         pmset_bin=${lib.escapeShellArg gate.pmsetPath}
         if [ ! -x "$pmset_bin" ]; then
-          exit 1
+          veto power "AC power status unavailable"
         fi
-        batt="$("$pmset_bin" -g batt)" || exit 1
+        batt="$("$pmset_bin" -g batt)" || veto power "AC power status unavailable"
         if ! grep -qF -- "Now drawing from 'AC Power'" <<<"$batt"; then
-          exit 1
+          veto power "on battery power"
         fi
       ''}
 
       ${lib.optionalString (gate.minIdleSeconds != null) ''
         ioreg_bin=${lib.escapeShellArg gate.ioregPath}
         if [ ! -x "$ioreg_bin" ]; then
-          exit 1
+          veto idle "user idle time unavailable"
         fi
-        ioreg_out="$("$ioreg_bin" -c IOHIDSystem)" || exit 1
+        ioreg_out="$("$ioreg_bin" -c IOHIDSystem)" || veto idle "user idle time unavailable"
         idle_secs="$(awk '
           match($0, /"HIDIdleTime"[[:space:]]*=[[:space:]]*([0-9]+)[[:space:]]*$/, m) {
             print int(m[1] / 1000000000)
             exit
           }
         ' <<<"$ioreg_out")"
-        if [[ ! "$idle_secs" =~ ^[0-9]+$ ]] \
-          || [ "$idle_secs" -lt ${toString gate.minIdleSeconds} ]; then
-          exit 1
+        if [[ ! "$idle_secs" =~ ^[0-9]+$ ]]; then
+          veto idle "user idle time unavailable"
+        fi
+        if [ "$idle_secs" -lt ${toString gate.minIdleSeconds} ]; then
+          idle_msg="user active (idle ''${idle_secs}s,"
+          idle_msg="$idle_msg minimum ${toString gate.minIdleSeconds}s)"
+          veto idle "$idle_msg"
         fi
       ''}
     '';
@@ -109,12 +113,6 @@ let
     tokenMode = "direct-file";
     preLaunch = ''
       umask 077
-
-      ${lib.optionalString (gatePath != null) ''
-        if ! ${lib.escapeShellArg gatePath}; then
-          exit 0
-        fi
-      ''}
 
       ${
         if cfg.stateDir != null then
@@ -428,9 +426,18 @@ in
     };
 
   config = lib.mkIf cfg.enable {
-    nix.settings = common.cacheSettings cfg;
+    nix.settings = lib.mkMerge [
+      (common.cacheSettings cfg)
+      (common.nixGcSettings cfg)
+    ];
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
+      (common.sharedNixGcDefaults cfg)
+      {
+        availabilityGate.leaseMaxRootDiskPercent = lib.mkIf (gate.maxRootDiskPercent != null) (
+          lib.mkDefault (common.defaultLeaseDiskPercent gate.maxRootDiskPercent)
+        );
+      }
       (lib.mkIf (cfg.preset == "dedicated") {
         mode = lib.mkDefault "daemon";
         alwaysOn = lib.mkDefault true;

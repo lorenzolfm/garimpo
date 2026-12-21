@@ -981,6 +981,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) summary_markdown: Option<String>,
+    pub(crate) wait_reason: Option<String>,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) stopping_at: Option<String>,
@@ -1063,11 +1064,19 @@ pub(crate) struct McpWorkerCapabilitiesOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerGateOutput {
+    pub(crate) kind: String,
+    pub(crate) reason: String,
+    pub(crate) since: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpWorkerOutput {
     pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) online: bool,
     pub(crate) status: String,
+    pub(crate) gate: Option<McpWorkerGateOutput>,
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) cpu_cores: i32,
@@ -2021,6 +2030,7 @@ pub(crate) async fn execute(
                                             .summary_markdown
                                             .map(database::types::SummaryMarkdown::into_string)
                                     }),
+                                wait_reason: item.wait_reason,
                                 created_at: format_timestamp(item.job.created_at),
                                 started_at: item.job.started_at.map(format_timestamp),
                                 stopping_at: item.job.stopping_at.map(format_timestamp),
@@ -2107,41 +2117,56 @@ pub(crate) async fn execute(
                 workers: page
                     .workers
                     .into_iter()
-                    .map(|item| McpWorkerOutput {
-                        id: *item.worker.id,
-                        name: item.worker.name.into_string(),
-                        online: item.worker.status == database::types::WorkerStatus::Online,
-                        status: item.worker.status.as_str().to_owned(),
-                        os: item.worker.os.as_str().to_owned(),
-                        arch: item.worker.arch.as_str().to_owned(),
-                        cpu_cores: *item.worker.cpu_cores,
-                        memory_mib: *item.worker.memory_mib,
-                        disk_free_mib: *item.worker.disk_free_mib,
-                        capabilities: McpWorkerCapabilitiesOutput {
-                            nix: item.worker.cap_nix,
-                            nix_eval_jobs: item.worker.cap_nix_eval_jobs,
-                            podman: item.worker.cap_podman,
-                            docker: item.worker.cap_docker,
-                        },
-                        labels: item.worker.labels.to_strings(),
-                        max_concurrency: item.worker.max_concurrency.get(),
-                        paused: item.worker.paused,
-                        accepting_work: item.worker.accepting_work,
-                        current_jobs: item
-                            .current_jobs
-                            .into_iter()
-                            .map(|active| McpWorkerJobOutput {
-                                job_id: *active.job.id,
-                                job_public_id: active.job.public_id.to_string(),
-                                run_public_id: active.run_public_id.to_string(),
-                                name: active.job.name.into_string(),
-                                kind: active.job.kind.as_str().to_owned(),
-                                state: active.job.state.as_str().to_owned(),
-                                started_at: active.job.started_at.map(format_timestamp),
-                            })
-                            .collect(),
-                        created_at: format_timestamp(item.worker.created_at),
-                        last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
+                    .map(|item| {
+                        let gate = match (
+                            item.worker.gate_kind,
+                            item.worker.gate_reason,
+                            item.worker.gated_since,
+                        ) {
+                            (Some(kind), Some(reason), Some(since)) => Some(McpWorkerGateOutput {
+                                kind: kind.as_str().to_owned(),
+                                reason: reason.into_string(),
+                                since: format_timestamp(since),
+                            }),
+                            _ => None,
+                        };
+                        McpWorkerOutput {
+                            id: *item.worker.id,
+                            name: item.worker.name.into_string(),
+                            online: item.worker.status == database::types::WorkerStatus::Online,
+                            status: item.worker.status.as_str().to_owned(),
+                            gate,
+                            os: item.worker.os.as_str().to_owned(),
+                            arch: item.worker.arch.as_str().to_owned(),
+                            cpu_cores: *item.worker.cpu_cores,
+                            memory_mib: *item.worker.memory_mib,
+                            disk_free_mib: *item.worker.disk_free_mib,
+                            capabilities: McpWorkerCapabilitiesOutput {
+                                nix: item.worker.cap_nix,
+                                nix_eval_jobs: item.worker.cap_nix_eval_jobs,
+                                podman: item.worker.cap_podman,
+                                docker: item.worker.cap_docker,
+                            },
+                            labels: item.worker.labels.to_strings(),
+                            max_concurrency: item.worker.max_concurrency.get(),
+                            paused: item.worker.paused,
+                            accepting_work: item.worker.accepting_work,
+                            current_jobs: item
+                                .current_jobs
+                                .into_iter()
+                                .map(|active| McpWorkerJobOutput {
+                                    job_id: *active.job.id,
+                                    job_public_id: active.job.public_id.to_string(),
+                                    run_public_id: active.run_public_id.to_string(),
+                                    name: active.job.name.into_string(),
+                                    kind: active.job.kind.as_str().to_owned(),
+                                    state: active.job.state.as_str().to_owned(),
+                                    started_at: active.job.started_at.map(format_timestamp),
+                                })
+                                .collect(),
+                            created_at: format_timestamp(item.worker.created_at),
+                            last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
+                        }
                     })
                     .collect(),
                 next_after_id: page.next_after_id.map(|id| *id),

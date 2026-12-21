@@ -41,15 +41,16 @@ let
       tz=${lib.escapeShellArg gate.timeWindow.timezone}
       tzdir=${lib.escapeShellArg "${pkgs.tzdata}/share/zoneinfo"}
       if [ ! -f "$tzdir/$tz" ]; then
-        exit 1
+        veto time_window "time window check failed ($tz)"
       fi
-      hhmm="$(TZ=":$tzdir/$tz" date +%H%M)" || exit 1
+      hhmm="$(TZ=":$tzdir/$tz" date +%H%M)" || veto time_window "time window check failed ($tz)"
       if [[ ! "$hhmm" =~ ^[0-9]{4}$ ]]; then
-        exit 1
+        veto time_window "time window check failed ($tz)"
       fi
       now_min=$((10#''${hhmm:0:2} * 60 + 10#''${hhmm:2:2}))
       if ${outsideCondition}; then
-        exit 1
+        tw_msg="outside time window ${gate.timeWindow.start}-${gate.timeWindow.end} $tz"
+        veto time_window "$tw_msg"
       fi
     '';
 
@@ -59,7 +60,7 @@ let
 
   builtinGateScript = common.mkBuiltinGateScript {
     inherit pkgs customGateExecutable;
-    inherit (gate) inhibitFile maxRootDiskPercent;
+    inherit (gate) inhibitFile maxRootDiskPercent leaseMaxRootDiskPercent;
     name = "garimpo-availability-gate";
     extraRuntimeInputs =
       lib.optionals (gate.checkSystemdInhibit || gate.conflictUnits != [ ]) [ pkgs.systemd ]
@@ -68,20 +69,22 @@ let
       ];
     checksBeforeDisk = ''
       ${lib.optionalString gate.checkSystemdInhibit ''
-        inhibitors="$(systemd-inhibit --list --no-legend)" || exit 1
+        inhibitors="$(systemd-inhibit --list --no-legend)" \
+          || veto inhibit "systemd-inhibit check failed"
         grep_status=0
         grep -qiF -- ${lib.escapeShellArg gate.inhibitPattern} <<<"$inhibitors" || grep_status=$?
         if [ "$grep_status" -ne 1 ]; then
-          exit 1
+          veto inhibit ${lib.escapeShellArg "systemd inhibit lock matching ${gate.inhibitPattern}"}
         fi
       ''}
 
       ${lib.concatMapStringsSep "\n" (unit: ''
         unit_state="$(systemctl show --property=ActiveState --value \
-          -- ${lib.escapeShellArg unit})" || exit 1
+          -- ${lib.escapeShellArg unit})" \
+          || veto conflict_unit ${lib.escapeShellArg "conflict unit status unavailable: ${unit}"}
         case "$unit_state" in
           inactive | failed) ;;
-          *) exit 1 ;;
+          *) veto conflict_unit ${lib.escapeShellArg "conflict unit active: ${unit}"} ;;
         esac
       '') gate.conflictUnits}
 
@@ -91,7 +94,7 @@ let
         pgrep_status=0
         pgrep -xi -- ${lib.escapeShellArg exactProcessRegex} >/dev/null || pgrep_status=$?
         if [ "$pgrep_status" -ne 1 ]; then
-          exit 1
+          veto process "veto process active"
         fi
       ''}
 
@@ -99,35 +102,39 @@ let
         pgrep_status=0
         pgrep -fi -- ${lib.escapeShellArg patternProcessRegex} >/dev/null || pgrep_status=$?
         if [ "$pgrep_status" -ne 1 ]; then
-          exit 1
+          veto process "veto process active"
         fi
       ''}
 
       ${lib.optionalString gate.nvidia.enable ''
         nvidia_smi=${lib.escapeShellArg gate.nvidia.nvidiaSmiPath}
         if [ ! -x "$nvidia_smi" ]; then
-          exit 1
+          veto gpu "NVIDIA GPU status unavailable"
         fi
         gpu_utils="$("$nvidia_smi" --query-gpu=utilization.gpu \
-          --format=csv,noheader,nounits)" || exit 1
+          --format=csv,noheader,nounits)" || veto gpu "NVIDIA GPU status unavailable"
         if [ -z "$gpu_utils" ]; then
-          exit 1
+          veto gpu "NVIDIA GPU status unavailable"
         fi
         while IFS= read -r util; do
           util="$(printf '%s' "$util" | tr -d '[:space:]')"
-          if [[ ! "$util" =~ ^[0-9]+$ ]] \
-            || [ "$util" -gt ${toString gate.nvidia.maxUtilizationPercent} ]; then
-            exit 1
+          if [[ ! "$util" =~ ^[0-9]+$ ]]; then
+            veto gpu "NVIDIA GPU status unavailable"
+          fi
+          if [ "$util" -gt ${toString gate.nvidia.maxUtilizationPercent} ]; then
+            gpu_msg="NVIDIA GPU busy (''${util}%,"
+            gpu_msg="$gpu_msg limit ${toString gate.nvidia.maxUtilizationPercent}%)"
+            veto gpu "$gpu_msg"
           fi
         done <<<"$gpu_utils"
 
         compute_apps="$("$nvidia_smi" --query-compute-apps=pid \
-          --format=csv,noheader | tr -d '[:space:]')" || exit 1
+          --format=csv,noheader | tr -d '[:space:]')" || veto gpu "NVIDIA GPU status unavailable"
         if [ -n "$compute_apps" ]; then
-          exit 1
+          veto gpu "NVIDIA GPU compute workload active"
         fi
 
-        pmon_out="$("$nvidia_smi" pmon -c 1)" || exit 1
+        pmon_out="$("$nvidia_smi" pmon -c 1)" || veto gpu "NVIDIA GPU status unavailable"
         GARIMPO_IGNORED_GPU_CLIENTS=${lib.escapeShellArg ignoredClientsList} awk '
           BEGIN {
             n = split(ENVIRON["GARIMPO_IGNORED_GPU_CLIENTS"], items, "\n")
@@ -160,14 +167,20 @@ let
             if (cmd_col == 0) exit 2
             exit 0
           }
-        ' <<<"$pmon_out" || exit 1
+        ' <<<"$pmon_out" || veto gpu "NVIDIA GPU client active"
       ''}
     '';
     checksAfterDisk = lib.optionalString (gate.minAvailableMemoryGiB != null) ''
       mem_avail_kib="$(awk '/^MemAvailable:/ { print $2; exit }' /proc/meminfo)"
       min_kib=$((${toString gate.minAvailableMemoryGiB} * 1024 * 1024))
-      if [[ ! "$mem_avail_kib" =~ ^[0-9]+$ ]] || [ "$mem_avail_kib" -lt "$min_kib" ]; then
-        exit 1
+      if [[ ! "$mem_avail_kib" =~ ^[0-9]+$ ]]; then
+        veto memory "available memory unavailable"
+      fi
+      if [ "$mem_avail_kib" -lt "$min_kib" ]; then
+        mem_avail_gib=$((mem_avail_kib / 1024 / 1024))
+        mem_msg="available memory ''${mem_avail_gib} GiB,"
+        mem_msg="$mem_msg minimum ${toString gate.minAvailableMemoryGiB} GiB"
+        veto memory "$mem_msg"
       fi
     '';
   };
@@ -210,11 +223,15 @@ let
           echo "garimpo-worker inhibit cleared"
           ;;
         check)
-          if ${lib.escapeShellArg gatePath}; then
+          if reason="$(${lib.escapeShellArg gatePath} 2>&1)"; then
             echo "available"
             exit 0
           else
-            echo "vetoed"
+            if [ -n "$reason" ]; then
+              echo "vetoed: $reason"
+            else
+              echo "vetoed"
+            fi
             exit 1
           fi
           ;;
@@ -616,9 +633,18 @@ in
     };
 
   config = lib.mkIf cfg.enable {
-    nix.settings = common.cacheSettings cfg;
+    nix.settings = lib.mkMerge [
+      (common.cacheSettings cfg)
+      (common.nixGcSettings cfg)
+    ];
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
+      (common.sharedNixGcDefaults cfg)
+      {
+        availabilityGate.leaseMaxRootDiskPercent = lib.mkIf (gate.maxRootDiskPercent != null) (
+          lib.mkDefault (common.defaultLeaseDiskPercent gate.maxRootDiskPercent)
+        );
+      }
       (lib.mkIf (cfg.preset == "dedicated") {
         schedule.enable = lib.mkDefault false;
       })
@@ -1003,7 +1029,7 @@ in
         // lib.optionalAttrs (loadCredentials != [ ]) {
           LoadCredential = loadCredentials;
         }
-        // lib.optionalAttrs (gatePath != null) {
+        // lib.optionalAttrs (gatePath != null && sched.enable) {
           ExecCondition = gatePath;
         }
         // lib.optionalAttrs (!sched.enable) {

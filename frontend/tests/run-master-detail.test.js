@@ -427,6 +427,17 @@ describe("run detail master-detail SSR layout", () => {
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);
     assert.match(queued, /Waiting for a worker…/);
+
+    const gated = page([
+      build,
+      {
+        ...deploy,
+        name: "ios-build",
+        waitReason: "waiting for macbook: root disk at 85%, limit 85%",
+      },
+    ]);
+    assert.match(gated, /waiting for macbook: root disk at 85%, limit 85%/);
+    assert.match(gated, /Job ios-build is waiting for a gated worker/);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {

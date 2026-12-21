@@ -13,7 +13,7 @@ diesel::allow_columns_to_appear_in_same_group_by_clause!(
 pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const OVERDUE_AFTER_MAX: std::time::Duration = std::time::Duration::from_hours(24);
-const WORKER_STATUS_COUNT_MAX: u16 = 4;
+const WORKER_STATUS_COUNT_MAX: u16 = 5;
 pub const COUNTED_WORKERS_MAX: u16 = 256;
 const LOOKUP_IDS_MAX: u16 = 512;
 
@@ -257,7 +257,9 @@ pub async fn list_worker_blocked_ci_slots(
                             .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
                     })
                     .min(max_blocked),
-                crate::types::WorkerStatus::Offline | crate::types::WorkerStatus::Revoked => 0,
+                crate::types::WorkerStatus::Gated
+                | crate::types::WorkerStatus::Offline
+                | crate::types::WorkerStatus::Revoked => 0,
             };
             WorkerBlockedCiSlots { worker_name: row.name, blocked_ci_slots }
         })

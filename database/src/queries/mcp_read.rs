@@ -149,6 +149,9 @@ pub struct WorkerSummaryRow {
     pub accepting_work: bool,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
+    pub gate_kind: Option<crate::types::WorkerGateKind>,
+    pub gate_reason: Option<crate::types::ci::GateReason>,
+    pub gated_since: Option<time::OffsetDateTime>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

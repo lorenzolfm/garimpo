@@ -70,6 +70,8 @@ pub struct RunOptions {
     pub memory_ceiling_mib: std::num::NonZeroU32,
     pub ci_slot_memory_mib: std::num::NonZeroU32,
     pub batch: Option<BatchConfig>,
+    pub gate: Option<crate::gate::GateConfig>,
+    pub nix_gc: Option<crate::nix_gc::NixGcConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +123,11 @@ struct Given {
     batch_max_cpu_millicores: Option<String>,
     batch_max_memory_mib: Option<String>,
     podman_bin: Option<String>,
+    gate_cmd: Option<String>,
+    gate_interval_secs: Option<String>,
+    hysteresis_secs: Option<String>,
+    nix_gc_trigger_disk_percent: Option<String>,
+    nix_gc_target_disk_percent: Option<String>,
 }
 
 fn set_once(
@@ -193,6 +200,11 @@ impl RunOptions {
                 "--batch-max-cpu-millicores" => "--batch-max-cpu-millicores",
                 "--batch-max-memory-mib" => "--batch-max-memory-mib",
                 "--podman-bin" => "--podman-bin",
+                "--gate-cmd" => "--gate-cmd",
+                "--gate-interval-secs" => "--gate-interval-secs",
+                "--hysteresis-secs" => "--hysteresis-secs",
+                "--nix-gc-trigger-disk-percent" => "--nix-gc-trigger-disk-percent",
+                "--nix-gc-target-disk-percent" => "--nix-gc-target-disk-percent",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -225,6 +237,15 @@ impl RunOptions {
                     set_once(&mut given.batch_max_memory_mib, name, value)?;
                 },
                 "--podman-bin" => set_once(&mut given.podman_bin, name, value)?,
+                "--gate-cmd" => set_once(&mut given.gate_cmd, name, value)?,
+                "--gate-interval-secs" => set_once(&mut given.gate_interval_secs, name, value)?,
+                "--hysteresis-secs" => set_once(&mut given.hysteresis_secs, name, value)?,
+                "--nix-gc-trigger-disk-percent" => {
+                    set_once(&mut given.nix_gc_trigger_disk_percent, name, value)?;
+                },
+                "--nix-gc-target-disk-percent" => {
+                    set_once(&mut given.nix_gc_target_disk_percent, name, value)?;
+                },
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -374,6 +395,15 @@ impl RunOptions {
                     reason: "must be whole MiB in 64..=1048576",
                 })?,
         };
+        let gate = parse_gate_config(
+            given.gate_cmd,
+            given.gate_interval_secs.as_deref(),
+            given.hysteresis_secs.as_deref(),
+        )?;
+        let nix_gc = parse_nix_gc_config(
+            given.nix_gc_trigger_disk_percent.as_deref(),
+            given.nix_gc_target_disk_percent.as_deref(),
+        )?;
         Ok(Self {
             server,
             name,
@@ -391,7 +421,91 @@ impl RunOptions {
             memory_ceiling_mib,
             ci_slot_memory_mib,
             batch,
+            gate,
+            nix_gc,
         })
+    }
+}
+
+fn parse_gate_config(
+    gate_cmd: Option<String>,
+    gate_interval_secs: Option<&str>,
+    hysteresis_secs: Option<&str>,
+) -> Result<Option<crate::gate::GateConfig>, OptionError> {
+    let Some(raw_cmd) = gate_cmd else {
+        if gate_interval_secs.is_some() {
+            return Err(OptionError::Invalid {
+                flag: "--gate-interval-secs",
+                reason: "requires --gate-cmd",
+            });
+        }
+        if hysteresis_secs.is_some() {
+            return Err(OptionError::Invalid {
+                flag: "--hysteresis-secs",
+                reason: "requires --gate-cmd",
+            });
+        }
+        return Ok(None);
+    };
+    let command = absolute_path("--gate-cmd", raw_cmd)?;
+    let interval = match gate_interval_secs {
+        None => crate::gate::GATE_INTERVAL_DEFAULT,
+        Some(raw) => seconds(
+            "--gate-interval-secs",
+            raw,
+            crate::gate::GATE_INTERVAL_MIN,
+            crate::gate::GATE_INTERVAL_MAX,
+            "must be whole seconds in 1..=3600",
+        )?,
+    };
+    let hysteresis = match hysteresis_secs {
+        None => crate::gate::GATE_HYSTERESIS_DEFAULT,
+        Some(raw) => seconds(
+            "--hysteresis-secs",
+            raw,
+            std::time::Duration::ZERO,
+            crate::gate::GATE_HYSTERESIS_MAX,
+            "must be whole seconds in 0..=86400",
+        )?,
+    };
+    Ok(Some(crate::gate::GateConfig { command, interval, hysteresis }))
+}
+
+fn parse_nix_gc_config(
+    trigger_raw: Option<&str>,
+    target_raw: Option<&str>,
+) -> Result<Option<crate::nix_gc::NixGcConfig>, OptionError> {
+    match (trigger_raw, target_raw) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(OptionError::Invalid {
+            flag: "--nix-gc-target-disk-percent",
+            reason: "requires --nix-gc-trigger-disk-percent",
+        }),
+        (Some(trigger_str), target_opt) => {
+            let trigger: u8 = trigger_str.parse().map_err(|_| OptionError::Invalid {
+                flag: "--nix-gc-trigger-disk-percent",
+                reason: "must be an integer in 2..=99",
+            })?;
+            if !(2..=99).contains(&trigger) {
+                return Err(OptionError::Invalid {
+                    flag: "--nix-gc-trigger-disk-percent",
+                    reason: "must be an integer in 2..=99",
+                });
+            }
+            let target: u8 = match target_opt {
+                None => trigger.saturating_sub(5).max(1),
+                Some(raw) => raw.parse().map_err(|_| OptionError::Invalid {
+                    flag: "--nix-gc-target-disk-percent",
+                    reason: "must be an integer in 1..<trigger>",
+                })?,
+            };
+            crate::nix_gc::NixGcConfig::try_new(trigger, target).map(Some).ok_or(
+                OptionError::Invalid {
+                    flag: "--nix-gc-target-disk-percent",
+                    reason: "must be an integer in 1..<trigger>",
+                },
+            )
+        },
     }
 }
 
@@ -789,6 +903,71 @@ mod tests {
             assert!(
                 matches!(refused(extra), crate::options::OptionError::Invalid { .. }),
                 "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_and_nix_gc_flags_parse_and_reject_invalid_combinations() {
+        let mut args = REQUIRED.to_vec();
+        args.extend([
+            "--gate-cmd",
+            "/nix/store/abc-gate/bin/gate",
+            "--gate-interval-secs",
+            "5",
+            "--hysteresis-secs",
+            "120",
+            "--nix-gc-trigger-disk-percent",
+            "75",
+            "--nix-gc-target-disk-percent",
+            "70",
+        ]);
+        let parsed = parse(&args).unwrap();
+        assert_eq!(
+            parsed.gate,
+            Some(crate::gate::GateConfig {
+                command: std::path::PathBuf::from("/nix/store/abc-gate/bin/gate"),
+                interval: std::time::Duration::from_secs(5),
+                hysteresis: std::time::Duration::from_secs(120),
+            })
+        );
+        assert_eq!(parsed.nix_gc, crate::nix_gc::NixGcConfig::try_new(75, 70));
+
+        let mut default_args = REQUIRED.to_vec();
+        default_args.extend([
+            "--gate-cmd",
+            "/usr/local/bin/gate",
+            "--nix-gc-trigger-disk-percent",
+            "75",
+        ]);
+        let defaults = parse(&default_args).unwrap();
+        assert_eq!(
+            defaults.gate,
+            Some(crate::gate::GateConfig {
+                command: std::path::PathBuf::from("/usr/local/bin/gate"),
+                interval: crate::gate::GATE_INTERVAL_DEFAULT,
+                hysteresis: crate::gate::GATE_HYSTERESIS_DEFAULT,
+            })
+        );
+        assert_eq!(defaults.nix_gc, crate::nix_gc::NixGcConfig::try_new(75, 70));
+
+        for invalid in [
+            &["--gate-cmd", "relative/gate.sh"][..],
+            &["--gate-interval-secs", "10"][..],
+            &["--hysteresis-secs", "30"][..],
+            &["--gate-cmd", "/bin/true", "--gate-interval-secs", "0"][..],
+            &["--gate-cmd", "/bin/true", "--hysteresis-secs", "86401"][..],
+            &["--nix-gc-target-disk-percent", "70"][..],
+            &["--nix-gc-trigger-disk-percent", "1"][..],
+            &["--nix-gc-trigger-disk-percent", "100"][..],
+            &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "75"][..],
+            &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "80"][..],
+        ] {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(invalid);
+            assert!(
+                matches!(parse(&arguments), Err(crate::options::OptionError::Invalid { .. })),
+                "{invalid:?}"
             );
         }
     }

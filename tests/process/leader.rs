@@ -400,6 +400,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     let each = [
         ("unhandled", "a-removed-message", 1),
         ("waiting", "deliver-notification", 0),
+        ("waiting", "deliver-worker-gate-alert", 0),
         ("waiting", "github-check-run", 0),
         ("waiting", "github-sync-project-config", 0),
         ("waiting", "sentinel-github-write", 0),
@@ -415,7 +416,7 @@ async fn the_gauges_come_from_the_leader_alone() {
     );
 
     let workers = last_points("garimpo.workers", &["worker.status"]);
-    let statuses = [("draining", 0), ("offline", 0), ("online", 0), ("revoked", 0)]
+    let statuses = [("draining", 0), ("gated", 0), ("offline", 0), ("online", 0), ("revoked", 0)]
         .map(|(status, count)| (vec![status.to_owned()], count));
     assert_eq!(workers, statuses);
 

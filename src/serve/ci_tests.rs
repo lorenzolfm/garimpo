@@ -85,6 +85,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             blocked_ci_slots: 0,
             blocked_ci_slots_by: None,
             rooted_run_ids: Vec::new(),
+            gate: None,
         })
         .await
         .unwrap_err();
@@ -111,6 +112,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
+                gate: None,
             },
             &bearer,
         ))
@@ -539,6 +541,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
+                gate: None,
             },
             &bearer,
         ))
@@ -2668,6 +2671,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 blocked_ci_slots,
                 blocked_ci_slots_by: blocked_ci_slots_by.map(str::to_owned),
                 rooted_run_ids: Vec::new(),
+                gate: None,
             },
             &bearer,
         )
@@ -2847,6 +2851,8 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 lease_id: batch_lease.lease_id,
                 refund_attempt: false,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &bearer,
         ))
@@ -3130,6 +3136,8 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                 lease_id: first_lease.lease_id,
                 refund_attempt: true,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &bearer,
         ))
@@ -3177,6 +3185,8 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                 lease_id: step_assignment.1,
                 refund_attempt: true,
                 require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &bearer,
         ))
@@ -3283,6 +3293,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
+                gate: None,
             },
             &bearer,
         ))
@@ -3485,6 +3496,8 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 lease_id: second_cached.lease_id,
                 refund_attempt: false,
                 require_build_slot: true,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &bearer,
         ))
@@ -3499,6 +3512,8 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 lease_id: second_cached.lease_id,
                 refund_attempt: true,
                 require_build_slot: true,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &bearer,
         ))
@@ -3568,4 +3583,966 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let demote_state = fetched.jobs.iter().find(|job| job.name == "demote-me").unwrap().state;
     assert_eq!(hit_state, i32::from(crate::proto::JobState::Succeeded));
     assert_eq!(demote_state, i32::from(crate::proto::JobState::Queued));
+}
+
+#[tokio::test]
+async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["macbook".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("macbook".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let paired = worker_client
+        .pair(crate::proto::PairRequest {
+            pairing_token: pairing.token,
+            name: "macbook".to_owned(),
+            target: Some(crate::proto::WorkerTargetInput {
+                target: Some(crate::proto::worker_target_input::Target::Aarch64Darwin(())),
+            }),
+            hardware: Some(crate::proto::WorkerHardware {
+                cpu_cores: 12,
+                memory_mib: 32_768,
+                disk_free_mib: 68_000,
+            }),
+            capabilities: Some(crate::proto::WorkerCapabilities {
+                nix: true,
+                nix_eval_jobs: true,
+                podman: false,
+                docker: false,
+                fuzz: false,
+                batch_lane: None,
+            }),
+            labels: vec!["nix".to_owned()],
+            max_concurrency: 1,
+            accepting_work: true,
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let bearer = paired.bearer_token;
+
+    worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 12,
+                    memory_mib: 32_768,
+                    disk_free_mib: 68_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: false,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                    reason: "root disk at 85%, limit 85%".to_owned(),
+                    since: None,
+                }),
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let listed = control
+        .list_workers(crate::proto::ListWorkersRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.workers.len(), 1);
+    let macbook = &listed.workers[0];
+    assert_eq!(macbook.status, i32::from(crate::proto::WorkerStatus::Gated));
+    assert!(!macbook.accepting_work);
+    let gate = macbook.gate.as_ref().expect("gated worker must include gate details");
+    assert_eq!(gate.kind, i32::from(crate::proto::WorkerGateKind::Disk));
+    assert_eq!(gate.reason, "root disk at 85%, limit 85%");
+    assert!(gate.since.is_some());
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "ios-app".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ios-app".to_owned(),
+            github_repo_id: 4242,
+            installation_id: 2002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "c".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "ios-build".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::Aarch64(())),
+                }),
+                required_labels: Vec::new(),
+                spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let fetched =
+        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    assert_eq!(
+        fetched.jobs[0].wait_reason.as_deref(),
+        Some("waiting for macbook: root disk at 85%, limit 85%")
+    );
+
+    worker_client
+        .heartbeat(bearer_request(
+            crate::proto::HeartbeatRequest {
+                hardware: Some(crate::proto::WorkerHardware {
+                    cpu_cores: 12,
+                    memory_mib: 32_768,
+                    disk_free_mib: 95_000,
+                }),
+                capabilities: Some(crate::proto::WorkerCapabilities {
+                    nix: true,
+                    nix_eval_jobs: true,
+                    podman: false,
+                    docker: false,
+                    fuzz: false,
+                    batch_lane: None,
+                }),
+                accepting_work: true,
+                active_jobs: 0,
+                blocked_ci_slots: 0,
+                blocked_ci_slots_by: None,
+                rooted_run_ids: Vec::new(),
+                gate: None,
+            },
+            &bearer,
+        ))
+        .await
+        .unwrap();
+
+    let listed_online = control
+        .list_workers(crate::proto::ListWorkersRequest::default())
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed_online.workers[0].status, i32::from(crate::proto::WorkerStatus::Online));
+    assert!(listed_online.workers[0].gate.is_none());
+
+    let fetched_ready =
+        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    assert_eq!(fetched_ready.jobs[0].wait_reason, None);
+}
+
+#[tokio::test]
+async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel.clone());
+    let mut worker_client = WorkerClient::new(channel);
+
+    let pair_worker = |name: &str, labels: Vec<String>| {
+        let mut control = control.clone();
+        let mut worker_client = worker_client.clone();
+        let name = name.to_owned();
+        async move {
+            let pairing = control
+                .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+                    labels,
+                    ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+                    machine_name: Some(name.clone()),
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            let paired = worker_client
+                .pair(crate::proto::PairRequest {
+                    pairing_token: pairing.token,
+                    name,
+                    target: Some(crate::proto::WorkerTargetInput {
+                        target: Some(crate::proto::worker_target_input::Target::X8664Linux(())),
+                    }),
+                    hardware: Some(crate::proto::WorkerHardware {
+                        cpu_cores: 8,
+                        memory_mib: 16_384,
+                        disk_free_mib: 60_000,
+                    }),
+                    capabilities: Some(crate::proto::WorkerCapabilities {
+                        nix: true,
+                        nix_eval_jobs: true,
+                        podman: false,
+                        docker: false,
+                        fuzz: false,
+                        batch_lane: None,
+                    }),
+                    labels: Vec::new(),
+                    max_concurrency: 1,
+                    accepting_work: true,
+                })
+                .await
+                .unwrap()
+                .into_inner();
+            (paired.worker.unwrap(), paired.bearer_token)
+        }
+    };
+
+    let (_macbook, macbook_bearer) = pair_worker("macbook", vec!["nix".to_owned()]).await;
+    let (homelab, homelab_bearer) = pair_worker("homelab", vec!["nix".to_owned()]).await;
+
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: homelab.id,
+            max_concurrency: None,
+            labels: None,
+            paused: Some(true),
+            drain: None,
+        })
+        .await
+        .unwrap();
+
+    let project = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "loop-guard".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "loop-guard".to_owned(),
+            github_repo_id: 5151,
+            installation_id: 2002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["nix".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha: "d".repeat(40),
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![
+                crate::proto::NewJobInput {
+                    name: "job-big".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["nix".to_owned()],
+                    spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                    max_attempts: Some(1),
+                },
+                crate::proto::NewJobInput {
+                    name: "job-small".to_owned(),
+                    kind: Some(crate::proto::JobKindInput {
+                        kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                    }),
+                    depends_on: Vec::new(),
+                    required_arch: Some(crate::proto::WorkerArchInput {
+                        arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                    }),
+                    required_labels: vec!["nix".to_owned()],
+                    spec_json: r#"{"cmd":"true"}"#.to_owned(),
+                    max_attempts: Some(1),
+                },
+            ],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    for release_round in 0..database::queries::ci_runs::GATE_RELEASE_HOLD_AFTER {
+        let leased = worker_client
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                &macbook_bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner()
+            .assignment
+            .expect("macbook must lease job-big before reaching hold limit");
+        let job = leased.job.unwrap();
+        assert_eq!(job.name, "job-big", "round {release_round}");
+        worker_client
+            .renew_lease(bearer_request(
+                crate::proto::RenewLeaseRequest {
+                    job_id: job.id,
+                    lease_id: leased.lease_id,
+                    lease_ttl: None,
+                    mark_running: true,
+                },
+                &macbook_bearer,
+            ))
+            .await
+            .unwrap();
+        let released = worker_client
+            .release_lease(bearer_request(
+                crate::proto::ReleaseLeaseRequest {
+                    job_id: job.id,
+                    lease_id: leased.lease_id,
+                    refund_attempt: false,
+                    require_build_slot: false,
+                    gate_release: Some(crate::proto::WorkerGateState {
+                        kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                        reason: "root disk at 85%, limit 85%".to_owned(),
+                        since: None,
+                    }),
+                    disk_free_mib: Some(60_000),
+                },
+                &macbook_bearer,
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(released.job.unwrap().state, i32::from(crate::proto::JobState::Queued));
+    }
+
+    let fetched_held =
+        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    let big_job = fetched_held.jobs.iter().find(|j| j.name == "job-big").unwrap();
+    assert_eq!(
+        big_job.wait_reason.as_deref(),
+        Some("held from macbook after 2 gate releases (root disk at 85%, limit 85%)")
+    );
+
+    let next_for_macbook = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("macbook must still lease other jobs");
+    let small_job = next_for_macbook.job.unwrap();
+    assert_eq!(small_job.name, "job-small");
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: small_job.id,
+                lease_id: next_for_macbook.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .complete_job(bearer_request(
+            crate::proto::CompleteJobRequest {
+                job_id: small_job.id,
+                lease_id: next_for_macbook.lease_id,
+                outcome: Some(crate::proto::complete_job_request::Outcome::Succeeded(
+                    crate::proto::JobSucceededInput { summary_markdown: None },
+                )),
+                stats: None,
+                summary_json: None,
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+
+    let blocked = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(blocked.is_none(), "held job must not loop back onto macbook");
+
+    let hb_client = worker_client.clone();
+    let send_macbook_hb = |disk_free_mib: u64| {
+        let mut worker_client = hb_client.clone();
+        let bearer = macbook_bearer.clone();
+        async move {
+            worker_client
+                .heartbeat(bearer_request(
+                    crate::proto::HeartbeatRequest {
+                        hardware: Some(crate::proto::WorkerHardware {
+                            cpu_cores: 8,
+                            memory_mib: 16_384,
+                            disk_free_mib,
+                        }),
+                        capabilities: Some(crate::proto::WorkerCapabilities {
+                            nix: true,
+                            nix_eval_jobs: true,
+                            podman: false,
+                            docker: false,
+                            fuzz: false,
+                            batch_lane: None,
+                        }),
+                        accepting_work: true,
+                        active_jobs: 0,
+                        blocked_ci_slots: 0,
+                        blocked_ci_slots_by: None,
+                        rooted_run_ids: Vec::new(),
+                        gate: None,
+                    },
+                    &bearer,
+                ))
+                .await
+                .unwrap();
+        }
+    };
+
+    send_macbook_hb(62_000).await;
+    let still_held = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment;
+    assert!(still_held.is_none(), "+2 GiB is below the +5 GiB clear headroom");
+
+    send_macbook_hb(66_000).await;
+    let resumed = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("hold must clear once +5 GiB of disk is free");
+    let resumed_job = resumed.job.unwrap();
+    assert_eq!(resumed_job.name, "job-big");
+
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: resumed.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: resumed.lease_id,
+                refund_attempt: false,
+                require_build_slot: false,
+                gate_release: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                    reason: "root disk at 85%, limit 85%".to_owned(),
+                    since: None,
+                }),
+                disk_free_mib: Some(60_000),
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+    let leased_second = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .unwrap();
+    worker_client
+        .renew_lease(bearer_request(
+            crate::proto::RenewLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: leased_second.lease_id,
+                lease_ttl: None,
+                mark_running: true,
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+    worker_client
+        .release_lease(bearer_request(
+            crate::proto::ReleaseLeaseRequest {
+                job_id: resumed_job.id,
+                lease_id: leased_second.lease_id,
+                refund_attempt: false,
+                require_build_slot: false,
+                gate_release: Some(crate::proto::WorkerGateState {
+                    kind: i32::from(crate::proto::WorkerGateKind::Disk),
+                    reason: "root disk at 85%, limit 85%".to_owned(),
+                    since: None,
+                }),
+                disk_free_mib: Some(60_000),
+            },
+            &macbook_bearer,
+        ))
+        .await
+        .unwrap();
+
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: homelab.id,
+            max_concurrency: None,
+            labels: None,
+            paused: Some(false),
+            drain: None,
+        })
+        .await
+        .unwrap();
+    let other_worker_leased = worker_client
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &homelab_bearer,
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .assignment
+        .expect("another worker must be able to lease a job held from macbook");
+    assert_eq!(other_worker_leased.job.unwrap().name, "job-big");
+}
+
+#[tokio::test]
+async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let channel = tonic::transport::Endpoint::from_shared(served.grpc_url.clone())
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut control = ControlClient::new(channel);
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "garimpo-gate-e2e-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4()
+    ));
+    let git_root = temp_root.join("git");
+    let author = git_root.join("author");
+    let bare = git_root.join("lorenzolfm").join("gatedemo.git");
+    std::fs::create_dir_all(&author).unwrap();
+    std::fs::create_dir_all(git_root.join("lorenzolfm")).unwrap();
+    let run_git = |cwd: &std::path::Path, args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(cwd)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    };
+    run_git(&author, &["init", "--quiet", "--initial-branch=main"]);
+    std::fs::write(author.join("README.md"), "gatedemo\n").unwrap();
+    run_git(&author, &["add", "README.md"]);
+    run_git(&author, &["commit", "--quiet", "-m", "initial"]);
+    let head_sha = run_git(&author, &["rev-parse", "HEAD"]);
+    run_git(
+        &git_root,
+        &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+    );
+    run_git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+    let project_one = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "gatedemo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "gatedemo".to_owned(),
+            github_repo_id: 6262,
+            installation_id: 2002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["gate-test".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let project_two = control
+        .upsert_project(crate::proto::UpsertProjectRequest {
+            slug: "gatedemo-two".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "gatedemo-two".to_owned(),
+            github_repo_id: 6263,
+            installation_id: 2002,
+            visibility: Some(crate::proto::upsert_project_request::Visibility::Private(())),
+            trust_policy: Some(crate::proto::upsert_project_request::TrustPolicy::AnyAuthor(())),
+            default_labels: vec!["gate-test".to_owned()],
+            config_override_toml: None,
+            enabled: true,
+            cache_name: None,
+            create_only: false,
+            mode: None,
+            default_branch: None,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let starts_log = temp_root.join("starts.log");
+    let gate_mode_file = temp_root.join("gate-mode");
+    std::fs::write(&gate_mode_file, "running_only").unwrap();
+    let gate_script = temp_root.join("gate.sh");
+    std::fs::write(
+        &gate_script,
+        format!(
+            concat!(
+                "#!/bin/sh\n",
+                "set -eu\n",
+                "mode=$(cat '{}')\n",
+                "if [ \"$mode\" = both ] || [ \"$GARIMPO_GATE_MODE\" = running ]; then\n",
+                "  printf 'disk\\troot disk at 85%%, limit 85%%\\n' >&2\n",
+                "  exit 1\n",
+                "fi\n",
+                "exit 0\n",
+            ),
+            gate_mode_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gate_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let state_dir = temp_root.join("worker-state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let pairing = control
+        .create_pairing_token(crate::proto::CreatePairingTokenRequest {
+            labels: vec!["gate-test".to_owned()],
+            ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            machine_name: Some("gate-worker".to_owned()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    let token_file = state_dir.join("token");
+    std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
+
+    let options = garimpo_worker::options::RunOptions {
+        server: served.grpc_url.clone(),
+        name: "gate-worker".to_owned(),
+        state_dir,
+        token_file: Some(token_file),
+        github_token_file: None,
+        max_concurrency: std::num::NonZeroU16::MIN,
+        labels: Vec::new(),
+        command: vec!["true".to_owned()],
+        git_base_url: format!("file://{}", git_root.display()),
+        lease_ttl: std::time::Duration::from_secs(10),
+        job_timeout: std::time::Duration::from_secs(30),
+        nix_binary: "/nonexistent/garimpo-no-nix".to_owned(),
+        nix_eval_jobs_binary: "/nonexistent/garimpo-no-nix-eval-jobs".to_owned(),
+        memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
+        ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
+        batch: None,
+        gate: Some(garimpo_worker::gate::GateConfig {
+            command: gate_script,
+            interval: std::time::Duration::from_millis(50),
+            hysteresis: std::time::Duration::from_millis(100),
+        }),
+        nix_gc: None,
+    };
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
+        options,
+        garimpo_worker::secrets::WorkerRuntimeEnv::from_host_minimal(),
+        std::time::Duration::from_millis(50),
+        shutdown.clone(),
+    ));
+
+    let run = control
+        .trigger_run(crate::proto::TriggerRunRequest {
+            project_id: project_one.id,
+            trigger: Some(crate::proto::trigger_run_request::Trigger::Manual(
+                crate::proto::ManualTriggerInput {
+                    base_sha: None,
+                    inputs: std::collections::HashMap::new(),
+                },
+            )),
+            ref_name: "refs/heads/main".to_owned(),
+            head_sha,
+            actor: "lorenzolfm".to_owned(),
+            jobs: vec![crate::proto::NewJobInput {
+                name: "slow-build".to_owned(),
+                kind: Some(crate::proto::JobKindInput {
+                    kind: Some(crate::proto::job_kind_input::Kind::Step(())),
+                }),
+                depends_on: Vec::new(),
+                required_arch: Some(crate::proto::WorkerArchInput {
+                    arch: Some(crate::proto::worker_arch_input::Arch::X8664(())),
+                }),
+                required_labels: vec!["gate-test".to_owned()],
+                spec_json: serde_json::json!({
+                    "command": [
+                        "sh",
+                        "-c",
+                        format!("echo started >> '{}' && sleep 30", starts_log.display()),
+                    ],
+                })
+                .to_string(),
+                max_attempts: Some(1),
+            }],
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .run
+        .unwrap();
+
+    let (pg, conn) =
+        tokio_postgres::connect(served.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    let pg_task = tokio::spawn(conn);
+
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        let held_count: i64 = pg
+            .query_one(
+                "SELECT count(*) FROM job_worker_gate_releases WHERE held_at IS NOT NULL \
+                 AND release_count >= 2",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        if held_count == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected job to be held after 2 running-gate vetoes"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let release_count: i16 = pg
+        .query_one(
+            "SELECT release_count FROM job_worker_gate_releases WHERE held_at IS NOT NULL",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(release_count, 2, "must not loop past 2 gate releases");
+    let starts = std::fs::read_to_string(&starts_log).unwrap_or_default();
+    assert!(starts.lines().count() <= 2, "must not start job more than twice: {starts:?}");
+
+    let fetched =
+        control.get_run(crate::proto::GetRunRequest { run_id: run.id }).await.unwrap().into_inner();
+    assert_eq!(fetched.jobs[0].state, i32::from(crate::proto::JobState::Queued));
+    assert_eq!(
+        fetched.jobs[0].wait_reason.as_deref(),
+        Some("held from gate-worker after 2 gate releases (root disk at 85%, limit 85%)")
+    );
+
+    std::fs::write(&gate_mode_file, "both").unwrap();
+    let gate_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let workers = control
+            .list_workers(crate::proto::ListWorkersRequest::default())
+            .await
+            .unwrap()
+            .into_inner()
+            .workers;
+        if let Some(worker) = workers.first()
+            && worker.status == i32::from(crate::proto::WorkerStatus::Gated)
+        {
+            let gate = worker.gate.as_ref().unwrap();
+            assert_eq!(gate.kind, i32::from(crate::proto::WorkerGateKind::Disk));
+            assert_eq!(gate.reason, "root disk at 85%, limit 85%");
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < gate_deadline,
+            "expected worker to report gated state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    shutdown.cancel();
+    worker_task.await.unwrap().unwrap();
+
+    let pool_options = database_runtime::PoolOptions::new(
+        "ci-gate-test",
+        std::num::NonZeroU16::new(4).unwrap(),
+        database::WaitTimeout::new(std::time::Duration::from_secs(5)).unwrap(),
+    );
+    let (db, db_closer) =
+        database_runtime::Database::build(served.test_database.database_url(), pool_options);
+    let pool = db.pool();
+    let cipher = seal::testing::cipher();
+    for project_id in [project_one.id, project_two.id] {
+        let created = database::within(
+            database::Budget::of(1),
+            features::notifications::create_project_notification_channel(
+                &pool,
+                &cipher,
+                None,
+                features::notifications::CreateChannelRequest {
+                    project_id: database::types::ProjectId::try_from(project_id).unwrap(),
+                    name: database::types::notifications::NotificationChannelName::parse(
+                        "ops-webhook",
+                    )
+                    .unwrap(),
+                    target: features::notifications::CreateChannelTarget::Webhook {
+                        url: "https://hooks.example.com/garimpo".to_owned().into(),
+                        signing_secret: None,
+                    },
+                    enabled: true,
+                    notify_on_failure: true,
+                    notify_on_recovery: false,
+                    notify_on_fuzz_crash: false,
+                    branch_pattern: None,
+                    trigger_events: vec![database::types::RunTriggerEvent::Push],
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            created,
+            database::queries::notifications::CreateNotificationChannelOutcome::Created(_)
+        ));
+    }
+
+    let too_early = database::within(
+        database::Budget::of(1),
+        features::notifications::alert_long_disk_gated_workers_after(
+            &pool,
+            database::queries::ci_workers::WORKER_DISK_GATE_ALERT_AFTER_DEFAULT,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(too_early, 0, "must not alert before the 15-minute threshold");
+
+    let first_enqueued = database::within(
+        database::Budget::of(1),
+        features::notifications::alert_long_disk_gated_workers_after(
+            &pool,
+            std::time::Duration::ZERO,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(first_enqueued, 1, "shared channel across two projects must receive one alert");
+
+    let second_enqueued = database::within(
+        database::Budget::of(1),
+        features::notifications::alert_long_disk_gated_workers_after(
+            &pool,
+            std::time::Duration::ZERO,
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(second_enqueued, 0, "must alert only once per disk-gating episode");
+    db_closer.close();
+
+    let outbox_rows: i64 = pg
+        .query_one("SELECT count(*) FROM outbox WHERE address = 'deliver-worker-gate-alert'", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(outbox_rows, 1);
+
+    pg_task.abort();
+    drop(std::fs::remove_dir_all(&temp_root));
 }

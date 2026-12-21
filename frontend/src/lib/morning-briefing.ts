@@ -398,6 +398,7 @@ function deriveCapacity(
           onlineSlots += slots;
         }
         break;
+      case "gated":
       case "draining":
         draining += 1;
         totalSlots += slots;
