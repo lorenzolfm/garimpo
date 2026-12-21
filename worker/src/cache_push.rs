@@ -3,7 +3,9 @@ use sha2::Digest as _;
 use std::io::Write as _;
 use tokio::io::AsyncReadExt as _;
 
-pub use nix_cache_core::{ParsedPathInfo as LocalPathInfo, parse_path_info_json};
+pub type LocalPathInfo = nix_cache_core::ParsedPathInfo;
+
+pub use nix_cache_core::parse_path_info_json;
 
 pub const QUERY_MISSING_PATHS_BATCH_MAX: usize = 1_024;
 pub const CACHE_PUSH_ROOT_PATHS_MAX: usize = 4_096;
@@ -667,7 +669,7 @@ pub async fn discover_output_paths(
                         "nix path-info on build outputs failed ({status}): {stderr}"
                     ));
                 }
-                for entry in parse_path_info_json(&stdout)? {
+                for entry in nix_cache_core::parse_path_info_json(&stdout)? {
                     if paths.len() >= CACHE_PUSH_ROOT_PATHS_MAX {
                         break;
                     }
@@ -732,7 +734,7 @@ pub async fn query_closure_info(
         if !status.success() {
             return Err(format!("nix path-info --recursive exited with {status}: {stderr}"));
         }
-        for entry in parse_path_info_json(&stdout)? {
+        for entry in nix_cache_core::parse_path_info_json(&stdout)? {
             if !merged.contains_key(&entry.store_path)
                 && merged.len() >= CACHE_PUSH_CLOSURE_PATHS_MAX
             {
@@ -1000,7 +1002,7 @@ fn compress_nar_blocking(
     assert!(expected_nar_size <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
     let (file_guard, temp_file) = TempFileGuard::create(tmp_dir)
         .map_err(|error| format!("{store_path}: creating temporary upload file: {error}"))?;
-    let writer = nix_cache_core::HashingFileWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
+    let writer = nix_cache_core::HashingWriter::new(temp_file, CACHE_NAR_BYTES_MAX);
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
         .map_err(|error| format!("{store_path}: initializing zstd encoder: {error}"))?;
     let mut nar_hasher = sha2::Sha256::new();
@@ -1034,8 +1036,8 @@ fn compress_nar_blocking(
     let hashing_writer = encoder
         .finish()
         .map_err(|error| format!("{store_path}: finalizing zstd stream: {error}"))?;
-    let (file_sha256, file_size) = hashing_writer
-        .finish_without_sync()
+    let (_file, file_sha256, file_size) = hashing_writer
+        .finish()
         .map_err(|error| format!("{store_path}: flushing compressed NAR: {error}"))?;
     let computed_nar_sha256: [u8; nix_cache_core::SHA256_BYTES] = nar_hasher.finalize().into();
     if computed_nar_sha256 != expected_nar_sha256 || nar_size != expected_nar_size {

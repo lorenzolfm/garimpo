@@ -424,33 +424,27 @@ pub fn parse_path_info_json(bytes: &[u8]) -> Result<Vec<ParsedPathInfo>, String>
     Ok(entries)
 }
 
-pub struct HashingFileWriter {
-    file: std::fs::File,
+pub struct HashingWriter<W> {
+    inner: W,
     hasher: sha2::Sha256,
     written: u64,
     max_bytes: u64,
 }
 
-impl HashingFileWriter {
+impl<W: std::io::Write> HashingWriter<W> {
     #[must_use]
-    pub fn new(file: std::fs::File, max_bytes: u64) -> Self {
-        Self { file, hasher: sha2::Sha256::new(), written: 0, max_bytes }
+    pub fn new(inner: W, max_bytes: u64) -> Self {
+        Self { inner, hasher: sha2::Sha256::new(), written: 0, max_bytes }
     }
 
-    pub fn finish(self) -> Result<([u8; SHA256_BYTES], u64), std::io::Error> {
-        assert!(self.written <= self.max_bytes);
-        self.file.sync_all()?;
-        Ok((self.hasher.finalize().into(), self.written))
-    }
-
-    pub fn finish_without_sync(mut self) -> Result<([u8; SHA256_BYTES], u64), std::io::Error> {
+    pub fn finish(mut self) -> Result<(W, [u8; SHA256_BYTES], u64), std::io::Error> {
         assert!(self.written <= self.max_bytes);
         std::io::Write::flush(&mut self)?;
-        Ok((self.hasher.finalize().into(), self.written))
+        Ok((self.inner, self.hasher.finalize().into(), self.written))
     }
 }
 
-impl std::io::Write for HashingFileWriter {
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
         let next = self.written.saturating_add(count);
@@ -460,14 +454,14 @@ impl std::io::Write for HashingFileWriter {
                 "compressed NAR exceeds maximum allowed size",
             ));
         }
-        self.file.write_all(buf)?;
+        self.inner.write_all(buf)?;
         self.hasher.update(buf);
         self.written = next;
         Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
+        self.inner.flush()
     }
 }
 
@@ -570,42 +564,17 @@ mod tests {
     }
 
     #[test]
-    fn hashing_file_writer_hashes_and_enforces_max_bytes() {
-        let path =
-            std::env::temp_dir().join(format!("nix-cache-core-writer-{}.bin", std::process::id()));
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&path)
-            .unwrap();
-        let mut writer = crate::HashingFileWriter::new(file, 10);
+    fn hashing_writer_hashes_and_enforces_max_bytes() {
+        let mut writer = crate::HashingWriter::new(Vec::new(), 10);
         writer.write_all(b"hello").unwrap();
         writer.write_all(b"world").unwrap();
         let err = writer.write(b"!").unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         writer.flush().unwrap();
-        let (digest, written) = writer.finish().unwrap();
+        let (written_bytes, digest, written) = writer.finish().unwrap();
         assert_eq!(written, 10);
         let expected: [u8; 32] = sha2::Sha256::digest(b"helloworld").into();
         assert_eq!(digest, expected);
-        assert_eq!(std::fs::read(&path).unwrap(), b"helloworld");
-        drop(std::fs::remove_file(&path));
-
-        let no_sync_path = std::env::temp_dir()
-            .join(format!("nix-cache-core-writer-nosync-{}.bin", std::process::id()));
-        let no_sync_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&no_sync_path)
-            .unwrap();
-        let mut no_sync_writer = crate::HashingFileWriter::new(no_sync_file, 10);
-        no_sync_writer.write_all(b"helloworld").unwrap();
-        let (digest, written) = no_sync_writer.finish_without_sync().unwrap();
-        assert_eq!(written, 10);
-        assert_eq!(digest, expected);
-        assert_eq!(std::fs::read(&no_sync_path).unwrap(), b"helloworld");
-        drop(std::fs::remove_file(&no_sync_path));
+        assert_eq!(written_bytes, b"helloworld");
     }
 }

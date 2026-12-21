@@ -1,12 +1,21 @@
 use std::io::Write as _;
 
-pub use nix_cache_core::{
-    NIX_BASE32_SHA256_LEN, NIX_CA_SIZE_MAX, NIX_DERIVER_NAME_SIZE_MAX, NIX_HEX_SHA256_LEN,
-    NIX_REFERENCES_COUNT_MAX, NIX_SIGNATURE_SIZE_MAX, NIX_SIGNATURES_COUNT_MAX,
-    NIX_STORE_BASENAME_SIZE_MAX, NIX_STORE_DIR, NIX_STORE_HASH_LEN, NIX_STORE_PATH_SIZE_MAX,
-    NIX_STORE_PREFIX, NIX_UPSTREAM_KEYS_COUNT_MAX, NixCacheValueError, decode_nixbase32_digit,
-    is_nixbase32_byte,
-};
+pub use nix_cache_core::NIX_BASE32_SHA256_LEN;
+pub use nix_cache_core::NIX_CA_SIZE_MAX;
+pub use nix_cache_core::NIX_DERIVER_NAME_SIZE_MAX;
+pub use nix_cache_core::NIX_HEX_SHA256_LEN;
+pub use nix_cache_core::NIX_REFERENCES_COUNT_MAX;
+pub use nix_cache_core::NIX_SIGNATURE_SIZE_MAX;
+pub use nix_cache_core::NIX_SIGNATURES_COUNT_MAX;
+pub use nix_cache_core::NIX_STORE_BASENAME_SIZE_MAX;
+pub use nix_cache_core::NIX_STORE_DIR;
+pub use nix_cache_core::NIX_STORE_HASH_LEN;
+pub use nix_cache_core::NIX_STORE_PATH_SIZE_MAX;
+pub use nix_cache_core::NIX_STORE_PREFIX;
+pub use nix_cache_core::NIX_UPSTREAM_KEYS_COUNT_MAX;
+pub use nix_cache_core::NixCacheValueError;
+pub use nix_cache_core::decode_nixbase32_digit;
+pub use nix_cache_core::is_nixbase32_byte;
 
 pub const NIX_CACHE_NAME_SIZE_MAX: usize = 64;
 pub const NIX_PUBLIC_KEY_NAME_SIZE_MAX: usize = 128;
@@ -25,7 +34,7 @@ pub fn encode_nixbase32_sha256(digest: &crate::types::Sha256Digest) -> String {
 
 pub fn decode_nixbase32_sha256(
     text: &str,
-) -> Result<crate::types::Sha256Digest, NixCacheValueError> {
+) -> Result<crate::types::Sha256Digest, nix_cache_core::NixCacheValueError> {
     nix_cache_core::decode_nixbase32_sha256(text).map(crate::types::Sha256Digest::from)
 }
 
@@ -34,7 +43,9 @@ pub fn encode_hex_sha256(digest: &crate::types::Sha256Digest) -> String {
     nix_cache_core::encode_hex_sha256(digest.as_bytes())
 }
 
-pub fn decode_hex_sha256(text: &str) -> Result<crate::types::Sha256Digest, NixCacheValueError> {
+pub fn decode_hex_sha256(
+    text: &str,
+) -> Result<crate::types::Sha256Digest, nix_cache_core::NixCacheValueError> {
     nix_cache_core::decode_hex_sha256(text).map(crate::types::Sha256Digest::from)
 }
 
@@ -152,10 +163,10 @@ fn is_public_key_text(text: &str) -> bool {
 pub struct NixCacheName(String);
 
 impl NixCacheName {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !is_cache_name(&text) {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "cache name must be lowercase alphanumeric words joined by '.', '_' or '-', \
                  at most 64 bytes",
             ));
@@ -184,7 +195,7 @@ impl std::fmt::Display for NixCacheName {
 }
 
 impl std::str::FromStr for NixCacheName {
-    type Err = NixCacheValueError;
+    type Err = nix_cache_core::NixCacheValueError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text)
@@ -232,10 +243,12 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::NixCacheName, diesel
 pub struct NixStoreHash(String);
 
 impl NixStoreHash {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_store_hash(&text) {
-            return Err(NixCacheValueError::new("store hash must be 32 Nix base32 characters"));
+            return Err(nix_cache_core::NixCacheValueError::new(
+                "store hash must be 32 Nix base32 characters",
+            ));
         }
         Ok(Self(text))
     }
@@ -261,7 +274,7 @@ impl std::fmt::Display for NixStoreHash {
 }
 
 impl std::str::FromStr for NixStoreHash {
-    type Err = NixCacheValueError;
+    type Err = nix_cache_core::NixCacheValueError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text)
@@ -309,10 +322,10 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::NixStoreHash, diesel
 pub struct NixStorePath(String);
 
 impl NixStorePath {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_store_path(&text) {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "store path must be /nix/store/<32-char hash>-<name>, at most 512 bytes",
             ));
         }
@@ -332,13 +345,13 @@ impl NixStorePath {
     #[must_use]
     pub fn basename(&self) -> &str {
         self.0
-            .strip_prefix(NIX_STORE_PREFIX)
+            .strip_prefix(nix_cache_core::NIX_STORE_PREFIX)
             .unwrap_or_else(|| unreachable!("validated NixStorePath starts with /nix/store/"))
     }
 
     #[must_use]
     pub fn store_hash(&self) -> NixStoreHash {
-        let hash = &self.basename()[..NIX_STORE_HASH_LEN];
+        let hash = &self.basename()[..nix_cache_core::NIX_STORE_HASH_LEN];
         NixStoreHash::parse(hash)
             .unwrap_or_else(|_| unreachable!("validated NixStorePath starts with valid store hash"))
     }
@@ -359,7 +372,7 @@ impl std::fmt::Display for NixStorePath {
 }
 
 impl std::str::FromStr for NixStorePath {
-    type Err = NixCacheValueError;
+    type Err = nix_cache_core::NixCacheValueError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Self::parse(text)
@@ -396,16 +409,20 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::NixStorePath, diesel
 pub struct NixStoreBasename(String);
 
 impl NixStoreBasename {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_store_basename(&text) {
-            return Err(NixCacheValueError::new("store basename must be <32-char hash>-<name>"));
+            return Err(nix_cache_core::NixCacheValueError::new(
+                "store basename must be <32-char hash>-<name>",
+            ));
         }
         Ok(Self(text))
     }
 
-    pub fn from_store_path_or_basename(text: &str) -> Result<Self, NixCacheValueError> {
-        let stripped = text.strip_prefix(NIX_STORE_PREFIX).unwrap_or(text);
+    pub fn from_store_path_or_basename(
+        text: &str,
+    ) -> Result<Self, nix_cache_core::NixCacheValueError> {
+        let stripped = text.strip_prefix(nix_cache_core::NIX_STORE_PREFIX).unwrap_or(text);
         Self::parse(stripped)
     }
 
@@ -444,16 +461,20 @@ impl std::fmt::Display for NixStoreBasename {
 pub struct NixDeriverName(String);
 
 impl NixDeriverName {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_deriver_name(&text) {
-            return Err(NixCacheValueError::new("deriver name must be <32-char hash>-<name>.drv"));
+            return Err(nix_cache_core::NixCacheValueError::new(
+                "deriver name must be <32-char hash>-<name>.drv",
+            ));
         }
         Ok(Self(text))
     }
 
-    pub fn from_store_path_or_basename(text: &str) -> Result<Self, NixCacheValueError> {
-        let stripped = text.strip_prefix(NIX_STORE_PREFIX).unwrap_or(text);
+    pub fn from_store_path_or_basename(
+        text: &str,
+    ) -> Result<Self, nix_cache_core::NixCacheValueError> {
+        let stripped = text.strip_prefix(nix_cache_core::NIX_STORE_PREFIX).unwrap_or(text);
         Self::parse(stripped)
     }
 
@@ -515,9 +536,11 @@ impl NixReferences {
         Self(Vec::new())
     }
 
-    pub fn parse_and_sort(items: Vec<String>) -> Result<Self, NixCacheValueError> {
-        if items.len() > NIX_REFERENCES_COUNT_MAX {
-            return Err(NixCacheValueError::new("at most 4096 references are allowed"));
+    pub fn parse_and_sort(items: Vec<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
+        if items.len() > nix_cache_core::NIX_REFERENCES_COUNT_MAX {
+            return Err(nix_cache_core::NixCacheValueError::new(
+                "at most 4096 references are allowed",
+            ));
         }
         let mut unique = std::collections::BTreeSet::new();
         for item in items {
@@ -563,7 +586,7 @@ impl
             diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
             diesel::pg::Pg,
         >::from_sql(bytes)?;
-        if items.len() > NIX_REFERENCES_COUNT_MAX {
+        if items.len() > nix_cache_core::NIX_REFERENCES_COUNT_MAX {
             return Err("a references_basenames array exceeding 4096 entries".into());
         }
         let mut unique = std::collections::BTreeSet::new();
@@ -594,10 +617,10 @@ impl
 pub struct NixSignature(String);
 
 impl NixSignature {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_signature_text(&text) {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "signature must be printable non-whitespace <key-name>:<signature>, \
                  at most 512 bytes",
             ));
@@ -629,9 +652,11 @@ impl NixSignatures {
         Self(Vec::new())
     }
 
-    pub fn parse(items: Vec<String>) -> Result<Self, NixCacheValueError> {
-        if items.len() > NIX_SIGNATURES_COUNT_MAX {
-            return Err(NixCacheValueError::new("at most 64 signatures are allowed"));
+    pub fn parse(items: Vec<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
+        if items.len() > nix_cache_core::NIX_SIGNATURES_COUNT_MAX {
+            return Err(nix_cache_core::NixCacheValueError::new(
+                "at most 64 signatures are allowed",
+            ));
         }
         let mut parsed = Vec::with_capacity(items.len());
         let mut seen = std::collections::BTreeSet::new();
@@ -679,7 +704,7 @@ impl
             diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
             diesel::pg::Pg,
         >::from_sql(bytes)?;
-        if items.len() > NIX_SIGNATURES_COUNT_MAX {
+        if items.len() > nix_cache_core::NIX_SIGNATURES_COUNT_MAX {
             return Err("a signatures array exceeding 64 entries".into());
         }
         let mut parsed = Vec::with_capacity(items.len());
@@ -733,14 +758,14 @@ plain_text!(NixMachineKey);
 pub struct NixMachineKey(NixPublicKey);
 
 impl NixMachineKey {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let key = NixPublicKey::parse(text)?;
         if !key
             .name()
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "the name of a machine's key holds only letters, digits, '.', '_' and '-'",
             ));
         }
@@ -774,10 +799,10 @@ impl std::fmt::Display for NixMachineKey {
 pub struct NixPublicKey(String);
 
 impl NixPublicKey {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !is_public_key_text(&text) {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "public key must be <name>:<base64 Ed25519 key>, with a printable name of at \
                  most 128 bytes",
             ));
@@ -825,19 +850,23 @@ impl NixUpstreamKeys {
 
     pub fn parse<Item: Into<String>>(
         items: impl IntoIterator<Item = Item>,
-    ) -> Result<Self, NixCacheValueError> {
+    ) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let mut parsed: Vec<NixPublicKey> = Vec::new();
         for item in items {
-            if parsed.len() == NIX_UPSTREAM_KEYS_COUNT_MAX {
-                return Err(NixCacheValueError::new("at most 8 upstream keys are allowed"));
+            if parsed.len() == nix_cache_core::NIX_UPSTREAM_KEYS_COUNT_MAX {
+                return Err(nix_cache_core::NixCacheValueError::new(
+                    "at most 8 upstream keys are allowed",
+                ));
             }
             let key = NixPublicKey::parse(item)?;
             if parsed.iter().any(|known| known.name() == key.name()) {
-                return Err(NixCacheValueError::new("upstream keys must have distinct names"));
+                return Err(nix_cache_core::NixCacheValueError::new(
+                    "upstream keys must have distinct names",
+                ));
             }
             parsed.push(key);
         }
-        assert!(parsed.len() <= NIX_UPSTREAM_KEYS_COUNT_MAX);
+        assert!(parsed.len() <= nix_cache_core::NIX_UPSTREAM_KEYS_COUNT_MAX);
         Ok(Self(parsed))
     }
 
@@ -899,10 +928,10 @@ impl
 pub struct NixCa(String);
 
 impl NixCa {
-    pub fn parse(text: impl Into<String>) -> Result<Self, NixCacheValueError> {
+    pub fn parse(text: impl Into<String>) -> Result<Self, nix_cache_core::NixCacheValueError> {
         let text = text.into();
         if !nix_cache_core::is_ca_text(&text) {
-            return Err(NixCacheValueError::new(
+            return Err(nix_cache_core::NixCacheValueError::new(
                 "CA field must be 1..=256 printable non-whitespace ASCII bytes",
             ));
         }
@@ -969,12 +998,12 @@ impl Ed25519PublicKey {
 }
 
 impl TryFrom<&[u8]> for Ed25519PublicKey {
-    type Error = NixCacheValueError;
+    type Error = nix_cache_core::NixCacheValueError;
 
     fn try_from(bytes: &[u8]) -> Result<Self, Self::Error> {
-        let array: [u8; ED25519_PUBLIC_KEY_BYTES] = bytes
-            .try_into()
-            .map_err(|_| NixCacheValueError::new("Ed25519 public key must be 32 bytes"))?;
+        let array: [u8; ED25519_PUBLIC_KEY_BYTES] = bytes.try_into().map_err(|_| {
+            nix_cache_core::NixCacheValueError::new("Ed25519 public key must be 32 bytes")
+        })?;
         Ok(Self(array))
     }
 }

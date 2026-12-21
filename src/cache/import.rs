@@ -215,7 +215,7 @@ fn dump_and_compress_into_file(
     let guard = SubprocessGuard::new(child, stderr_thread);
 
     let writer =
-        nix_cache_core::HashingFileWriter::new(temp_file, features::nix_cache::CACHE_NAR_BYTES_MAX);
+        nix_cache_core::HashingWriter::new(temp_file, features::nix_cache::CACHE_NAR_BYTES_MAX);
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
         .map_err(|error| format!("{}: initializing zstd encoder: {error}", info.store_path))?;
 
@@ -263,8 +263,10 @@ fn dump_and_compress_into_file(
     let hashing_writer = encoder
         .finish()
         .map_err(|error| format!("{}: finalizing zstd stream: {error}", info.store_path))?;
-    let (file_digest, compressed_bytes) = hashing_writer
+    let (file, file_digest, compressed_bytes) = hashing_writer
         .finish()
+        .map_err(|error| format!("{}: flushing compressed NAR: {error}", info.store_path))?;
+    file.sync_all()
         .map_err(|error| format!("{}: syncing compressed NAR: {error}", info.store_path))?;
     let file_sha256 = database::types::Sha256Digest::from(file_digest);
 
