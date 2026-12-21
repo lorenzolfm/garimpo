@@ -2,6 +2,7 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
+  import { tick } from "svelte";
   import {
     AlertBanner,
     Button,
@@ -31,6 +32,8 @@
   let filterError = $state<string | null>(null);
   let muting = $state<Record<string, boolean>>({});
   let muteReasons = $state<Record<string, string>>({});
+  let openMuteFingerprint = $state<string | null>(null);
+  let muteReasonInput = $state<HTMLInputElement | undefined>(undefined);
 
   let stateInput = $derived(data.state);
   let severityInput = $derived(data.severity);
@@ -45,6 +48,41 @@
 
   const filterQuery = $derived(pageQuery(data.after));
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+
+  async function openMute(fingerprint: string) {
+    openMuteFingerprint = fingerprint;
+    await tick();
+    muteReasonInput?.focus();
+  }
+
+  async function closeMute(restoreFocus = true) {
+    const previous = openMuteFingerprint;
+    openMuteFingerprint = null;
+    if (!restoreFocus || previous === null) {
+      return;
+    }
+    await tick();
+    document.getElementById(`mute-finding-trigger-${previous}`)?.focus();
+  }
+
+  async function toggleMute(fingerprint: string) {
+    if (openMuteFingerprint === fingerprint) {
+      await closeMute(true);
+      return;
+    }
+    await openMute(fingerprint);
+  }
+
+  function handleMuteKeydown(event: KeyboardEvent) {
+    if (event.key !== "Escape") {
+      return;
+    }
+    if (openMuteFingerprint !== null && muting[openMuteFingerprint]) {
+      return;
+    }
+    event.preventDefault();
+    void closeMute(true);
+  }
 
   async function applyFilters(next: { state?: string; severity?: string }) {
     if (applyingFilters) {
@@ -101,7 +139,9 @@
   {#if form?.problem}
     <AlertBanner>{form.problem}</AlertBanner>
   {:else if form?.muted}
-    <AlertBanner tone="ok">Muted finding <code>{form.muted}</code>.</AlertBanner>
+    <AlertBanner id="sentinel-status-banner" tabindex={-1} tone="ok">
+      Muted finding <code>{form.muted}</code>.
+    </AlertBanner>
   {:else if form?.plan}
     {@const plan = form.plan}
     <SurfaceCard as="section" ariaLabelledby="sweep-plan" class="space-y-3">
@@ -182,7 +222,9 @@
         </noscript>
       </div>
       {#if data.state || data.severity}
-        <a href="/sentinel" class={[link, "py-2 text-sm"]}>Clear filters</a>
+        <Button href="/sentinel" variant="secondary" size="sm" class="min-h-9">
+          Clear filters
+        </Button>
       {/if}
     </form>
 
@@ -200,13 +242,17 @@
           { label: "State" },
           { label: "Last seen" },
           { label: "Issue" },
-          { label: "Actions" },
+          { label: "Actions", align: "right" },
         ]}
       >
         {#each data.findings as finding (finding.fingerprint)}
           {@const severity = severityBadge(finding.severity)}
           {@const state = stateBadge(finding.state)}
           {@const isMuting = Boolean(muting[finding.fingerprint])}
+          {@const isMuteOpen =
+            openMuteFingerprint === finding.fingerprint && finding.state !== "muted"}
+          {@const mutePanelId = `mute-finding-panel-${finding.fingerprint}`}
+          {@const reasonInputId = `mute-reason-${finding.fingerprint}`}
           {@const reasonDraft = muteReasons[finding.fingerprint] ?? ""}
           {@const reasonLength = countCodePoints(reasonDraft.trim())}
           {@const reasonTooLong = reasonLength > MUTE_REASON_MAX_LENGTH}
@@ -216,9 +262,17 @@
             </td>
             <td class="px-4 py-3 font-mono">{finding.subject}</td>
             <td class="min-w-52 px-4 py-3">
-              <a class={link} href={`/sentinel/${finding.fingerprint}`}>{finding.title}</a>
+              <a
+                id={`finding-title-${finding.fingerprint}`}
+                class={link}
+                href={`/sentinel/${finding.fingerprint}`}
+              >
+                {finding.title}
+              </a>
               <details class="mt-2 text-sm text-fg-secondary">
-                <summary class="cursor-pointer">Evidence</summary>
+                <summary class="cursor-pointer" aria-label={`Evidence for ${finding.title}`}>
+                  Evidence
+                </summary>
                 <pre class="my-2 whitespace-pre-wrap wrap-anywhere">{finding.evidence}</pre>
                 {#each finding.links as item}
                   <a class={[link, "block"]} href={item.href}>{item.label}</a>
@@ -241,96 +295,164 @@
                 —
               {/if}
             </td>
-            <td class="space-y-2 px-4 py-3">
-              {#if finding.state === "held"}
-                <a
-                  class={[link, "whitespace-nowrap"]}
-                  href={`/sentinel/${finding.fingerprint}#file-issue`}
-                  aria-label={`File issue for ${finding.title}`}
-                  ><span aria-hidden="true">▶</span> File issue</a
-                >
-              {/if}
-              {#if finding.state !== "muted"}
-                <details>
-                  <summary
-                    class="cursor-pointer text-sm text-fg-secondary hover:text-fg-primary"
-                    aria-label={`Mute ${finding.title}`}
+            <td class="px-4 py-3 text-right whitespace-nowrap">
+              <div class="inline-flex items-center justify-end gap-2">
+                {#if finding.state === "held"}
+                  <Button
+                    href={`/sentinel/${finding.fingerprint}#file-issue`}
+                    variant="primary"
+                    size="sm"
+                    class="whitespace-nowrap"
+                    aria-label={`File issue for ${finding.title}`}
                   >
-                    Mute
-                  </summary>
-                  <form
-                    method="POST"
-                    action={`?/mute&${filterQuery}`}
-                    use:enhance={({ cancel }) => {
-                      if (muting[finding.fingerprint]) {
-                        cancel();
-                        return;
-                      }
-                      muting[finding.fingerprint] = true;
-                      return async ({ result, update }) => {
-                        try {
-                          await update();
-                          if (result.type === "success") {
-                            delete muteReasons[finding.fingerprint];
+                    <span aria-hidden="true" class="mr-1.5">▶</span>File issue
+                  </Button>
+                {/if}
+                {#if finding.state !== "muted"}
+                  <Button
+                    id={`mute-finding-trigger-${finding.fingerprint}`}
+                    type="button"
+                    variant="secondary"
+                    size="sm"
+                    class="min-w-18"
+                    aria-expanded={isMuteOpen}
+                    aria-controls={mutePanelId}
+                    aria-label={isMuteOpen
+                      ? `Cancel muting ${finding.title}`
+                      : `Mute ${finding.title}`}
+                    disabled={isMuting}
+                    onclick={() => void toggleMute(finding.fingerprint)}
+                  >
+                    {isMuteOpen ? "Cancel" : "Mute"}
+                  </Button>
+                {/if}
+              </div>
+            </td>
+          </tr>
+          {#if isMuteOpen}
+            <tr id={mutePanelId} class="bg-surface-elevated/60" onkeydown={handleMuteKeydown}>
+              <td colspan="7" class="px-4 py-3">
+                <form
+                  method="POST"
+                  action={`?/mute&${filterQuery}`}
+                  use:enhance={({ cancel }) => {
+                    const targetFingerprint = finding.fingerprint;
+                    if (muting[targetFingerprint]) {
+                      cancel();
+                      return;
+                    }
+                    muting[targetFingerprint] = true;
+                    return async ({ result, update }) => {
+                      try {
+                        await update();
+                        if (result.type === "success") {
+                          delete muteReasons[targetFingerprint];
+                          const wasOpen = openMuteFingerprint === targetFingerprint;
+                          if (wasOpen) {
+                            openMuteFingerprint = null;
                           }
-                        } finally {
-                          delete muting[finding.fingerprint];
+                          if (wasOpen) {
+                            await tick();
+                            const titleLink = document.getElementById(
+                              `finding-title-${targetFingerprint}`,
+                            );
+                            if (titleLink) {
+                              titleLink.focus();
+                            } else {
+                              document.getElementById("sentinel-status-banner")?.focus();
+                            }
+                          }
                         }
-                      };
-                    }}
-                    class="mt-2 grid min-w-56 gap-2 rounded-control border border-border-default
-                           bg-surface-elevated p-3"
-                  >
-                    <HiddenInput name="fingerprint" value={finding.fingerprint} />
-                    <TextInput
-                      name="reason"
-                      label="Mute reason"
-                      size="sm"
-                      required
-                      maxlength={MUTE_REASON_MAX_LENGTH * 2}
-                      aria-invalid={reasonTooLong}
-                      disabled={isMuting}
-                      placeholder="Enter reason..."
-                      value={reasonDraft}
-                      oninput={(event) => {
-                        muteReasons[finding.fingerprint] = event.currentTarget.value;
-                      }}
-                    />
+                      } finally {
+                        delete muting[targetFingerprint];
+                      }
+                    };
+                  }}
+                  class="flex flex-wrap items-center justify-between gap-3"
+                >
+                  <HiddenInput name="fingerprint" value={finding.fingerprint} />
+                  <div class="flex min-w-0 flex-1 flex-wrap items-center gap-3">
+                    <span class="text-xs text-fg-secondary">
+                      Mute finding:
+                      <span class="font-medium text-fg-primary">{finding.title}</span>
+                    </span>
+                    <div class="min-w-56 flex-1 max-w-xl">
+                      <label for={reasonInputId} class="sr-only">Mute reason</label>
+                      <TextInput
+                        id={reasonInputId}
+                        name="reason"
+                        size="sm"
+                        required
+                        maxlength={MUTE_REASON_MAX_LENGTH * 2}
+                        aria-invalid={reasonTooLong}
+                        disabled={isMuting}
+                        placeholder="Enter reason..."
+                        bind:element={muteReasonInput}
+                        value={reasonDraft}
+                        oninput={(event) => {
+                          muteReasons[finding.fingerprint] = event.currentTarget.value;
+                        }}
+                      />
+                    </div>
                     <span
                       class={[
-                        "font-mono text-[11px]",
+                        "font-mono text-[11px] whitespace-nowrap",
                         reasonTooLong ? "text-status-error-text" : "text-fg-secondary",
                       ]}
                     >
                       {reasonLength} / {MUTE_REASON_MAX_LENGTH} characters
                     </span>
-                    <div class="flex justify-end">
-                      <Button
-                        type="submit"
-                        variant="secondary"
-                        size="sm"
-                        disabled={isMuting || reasonTooLong}
-                      >
-                        {isMuting ? "Muting…" : "Mute finding"}
-                      </Button>
-                    </div>
-                  </form>
-                </details>
-              {/if}
-            </td>
-          </tr>
+                  </div>
+                  <div class="flex shrink-0 items-center gap-2">
+                    <Button
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      disabled={isMuting}
+                      onclick={() => void closeMute(true)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      size="sm"
+                      disabled={isMuting || reasonTooLong}
+                    >
+                      {isMuting ? "Muting…" : "Mute finding"}
+                    </Button>
+                  </div>
+                </form>
+              </td>
+            </tr>
+          {/if}
         {/each}
       </DataTable>
-      {#if data.next}
-        <a class={link} href={`/sentinel?${pageQuery(data.next)}`}>Older findings</a>
-      {/if}
     {:else}
-      <p class="rounded-card border border-border-subtle p-6 text-fg-secondary">
-        {data.state || data.severity ? "No findings match these filters." : "No findings yet."}
-      </p>
+      <SurfaceCard as="div" padding="sm" class="flex flex-wrap items-center justify-between gap-3">
+        <p class="text-sm text-fg-secondary">
+          {data.state || data.severity ? "No findings match these filters." : "No findings yet."}
+        </p>
+        {#if data.state || data.severity}
+          <Button href="/sentinel" variant="secondary" size="sm">Clear filters</Button>
+        {/if}
+      </SurfaceCard>
     {/if}
-    {#if data.after}
-      <a class={link} href={`/sentinel?${pageQuery()}`}>Most recent findings</a>
+    {#if (data.findings.length > 0 && data.next) || data.after}
+      <div class="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          {#if data.findings.length > 0 && data.next}
+            <Button href={`/sentinel?${pageQuery(data.next)}`} variant="secondary" size="sm">
+              Older findings
+            </Button>
+          {/if}
+        </div>
+        {#if data.after}
+          <Button href={`/sentinel?${pageQuery()}`} variant="secondary" size="sm">
+            Most recent findings
+          </Button>
+        {/if}
+      </div>
     {/if}
   </section>
 </div>

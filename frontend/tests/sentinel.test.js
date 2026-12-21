@@ -27,6 +27,7 @@ let action;
 let listed;
 const pageToken = "1700000000000000:1234567890abcdef";
 let moreFindings = false;
+let emptyFindings = false;
 let adminDown = false;
 let passkeyListMode = "empty";
 let verified = 0;
@@ -125,6 +126,9 @@ before(async () => {
   register(SentinelService, {
     ListFindings: ({ request }) => {
       listed = request;
+      if (emptyFindings) {
+        return { findings: [] };
+      }
       if (request.pageToken) {
         assert.equal(request.pageToken, pageToken);
         return { findings: [{ ...finding, title: "Older incident" }] };
@@ -178,7 +182,7 @@ before(async () => {
 });
 
 beforeEach(() => {
-  moreFindings = adminDown = false;
+  moreFindings = emptyFindings = adminDown = false;
   passkeyListMode = "empty";
   verified = filed = 0;
   finding = {
@@ -254,15 +258,22 @@ describe("Sentinel inbox", () => {
     moreFindings = true;
     const filters = "state=held&severity=warning";
     const first = await (await visit(`/sentinel?${filters}`)).text();
-    const older = first.match(/href="([^"]+)">Older findings/);
+    const older = first.match(/href="([^"]+)"[^>]*>(?:<!--[^>]*-->|\s)*Older findings/);
     assert.ok(older);
     const next = older[1].replaceAll("&amp;", "&");
     assert.equal(next, `/sentinel?${filters}&after=${encodeURIComponent(pageToken)}`);
     const second = await (await visit(next)).text();
     assert.match(second, /Older incident/);
-    assert.doesNotMatch(second, />Older findings<|Missed jobs/);
+    assert.doesNotMatch(second, /Older findings|Missed jobs/);
     assert.ok(
-      second.includes(`action="?/mute&amp;${next.split("?")[1].replaceAll("&", "&amp;")}"`),
+      second.includes(`action="?/sweep&amp;${next.split("?")[1].replaceAll("&", "&amp;")}"`),
+    );
+    assert.match(
+      second,
+      new RegExp(
+        `href="/sentinel\\?${filters.replaceAll("&", "&amp;")}"[^>]*>(?:<!--[^>]*-->|\\s)*` +
+          `Most recent findings`,
+      ),
     );
     assert.deepEqual(listed?.state?.state, { oneofKind: "held", held: {} });
     assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
@@ -360,10 +371,25 @@ describe("Sentinel inbox", () => {
   });
 
   it("renders StatusBadge chips, accessible mute triggers, and CopyButton on detail", async () => {
-    const inbox = await (await visit("/sentinel")).text();
+    const inbox = await (await visit("/sentinel?state=held")).text();
     assert.match(inbox, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
     assert.match(inbox, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
-    assert.match(inbox, /aria-label="Mute Missed jobs"/);
+    assert.match(inbox, /aria-label="Evidence for Missed jobs"/);
+    assert.match(
+      inbox,
+      new RegExp(
+        `id="mute-finding-trigger-${fingerprint}"[^>]*` +
+          `aria-expanded="false"[^>]*` +
+          `aria-controls="mute-finding-panel-${fingerprint}"[^>]*` +
+          `aria-label="Mute Missed jobs"`,
+      ),
+    );
+    assert.match(inbox, /href="\/sentinel\/1234567890abcdef#file-issue"[^>]*bg-accent/);
+    assert.match(
+      inbox,
+      /href="\/sentinel"[^>]*border-border-default[^>]*>(?:<!--[^>]*-->|\s)*Clear filters/,
+    );
+    assert.doesNotMatch(inbox, new RegExp(`id="mute-finding-panel-${fingerprint}"`));
 
     const detail = await (await visit(findingPath)).text();
     assert.match(detail, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
@@ -371,6 +397,20 @@ describe("Sentinel inbox", () => {
     assert.match(detail, /Copy evidence/);
     assert.match(detail, /role="status"[^>]*aria-live="polite"/);
     assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
+  });
+
+  it("renders empty states inside SurfaceCard with inline Clear filters", async () => {
+    emptyFindings = true;
+    const unfiltered = await (await visit("/sentinel")).text();
+    assert.match(unfiltered, /class="surface-card[^>]*>[\s\S]*No findings yet\./);
+    assert.doesNotMatch(unfiltered, /Clear filters/);
+
+    const filtered = await (await visit("/sentinel?state=held&severity=warning")).text();
+    assert.match(filtered, /class="surface-card[^>]*>[\s\S]*No findings match these filters\./);
+    const clearButtons = filtered.match(
+      /href="\/sentinel"[^>]*border-border-default[^>]*>(?:<!--[^>]*-->|\s)*Clear filters/g,
+    );
+    assert.equal(clearButtons?.length, 2);
   });
 
   it("requires a mute reason and shows the updated finding", async () => {
@@ -383,8 +423,6 @@ describe("Sentinel inbox", () => {
 
   it("accepts 256 Unicode characters in a mute reason", async () => {
     const reason = "🛠".repeat(256);
-    const inbox = await (await visit("/sentinel")).text();
-    assert.match(inbox, /name="reason"[^>]*maxlength="512"/);
     assert.equal(
       (await visit("/sentinel?/mute", { fingerprint, reason: reason + "x" })).status,
       400,
