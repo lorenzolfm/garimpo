@@ -148,8 +148,13 @@ describe("responsive header layout", () => {
           '<button[^>]*id="desktop-more-menu-button"',
           '[^>]*aria-haspopup="menu"',
           '[^>]*aria-expanded="false"',
+          "[^>]*>\\s*<span>More</span>",
         ].join(""),
       ),
+    );
+    assert.doesNotMatch(
+      primaryNavMatch[1],
+      /<button[^>]*id="desktop-more-menu-button"[^>]*data-active="true"/,
     );
     assert.doesNotMatch(body, /(?:id|aria-controls)="desktop-more-menu"/);
 
@@ -212,7 +217,17 @@ describe("responsive header layout", () => {
     assert.match(body, /<h1\b[^>]*>\s*Change Password\s*<\/h1>/);
     assert.equal(body.match(/aria-label="Admin sections"/g)?.length, 1);
     assert.match(body, /<a[^>]*href="\/admin\/password"[^>]*aria-current="page"/);
-    assert.match(body, /<button[^>]*id="desktop-more-menu-button"[^>]*data-active="true"/);
+    assert.match(
+      body,
+      new RegExp(
+        [
+          '<button[^>]*id="desktop-more-menu-button"',
+          '[^>]*aria-label="Admin, more sections"',
+          '[^>]*data-active="true"',
+          "[^>]*>\\s*<span>Admin</span>",
+        ].join(""),
+      ),
+    );
   });
 
   it("shows Password change required in mobile sub-bar with Sign out on top", async () => {
@@ -245,7 +260,8 @@ describe("responsive header layout", () => {
         [
           '<button[^>]*type="submit"',
           '[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>',
-          "\\s*Sign out\\s*</button>",
+          "(?:<!---->)?\\s*Sign out\\s*(?:<!---->)?",
+          "</button>",
         ].join(""),
       ),
     );
