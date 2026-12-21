@@ -1,16 +1,16 @@
-const MIB: u64 = 1024 * 1024;
-const PEAK_MEMORY_MIB_MAX: u32 = 1_048_576;
-const CPU_TIME_MS_MAX: u64 = 5_529_600_000;
+pub(crate) const MIB: u64 = 1024 * 1024;
+pub(crate) const PEAK_MEMORY_MIB_MAX: u32 = 1_048_576;
+pub(crate) const CPU_TIME_MS_MAX: u64 = 5_529_600_000;
 const CPU_CORES_MILLICORES_MAX: u32 = 256_000;
 const WALL_TIME_MS_MAX: u64 = 172_800_000;
 
 const FIRST_SAMPLE_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
 const LINUX_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(150);
 const MACOS_SAMPLE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
-const TRACKED_PIDS_MAX: usize = 4_096;
+pub(crate) const TRACKED_PIDS_MAX: usize = 4_096;
 const TRACKED_TASKS_PER_PID_MAX: usize = 4_096;
 const TRACKED_CGROUPS_MAX: usize = 256;
-const PROC_SCAN_ENTRIES_MAX: usize = 65_536;
+pub(crate) const PROC_SCAN_ENTRIES_MAX: usize = 65_536;
 const MACOS_PS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 const _: () = assert!(PEAK_MEMORY_MIB_MAX > 0);
@@ -84,10 +84,32 @@ impl MeasuredResources {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum MeasureTarget {
     ProcessTree,
-    NixBuild { nix_daemon_cgroup: Option<std::path::PathBuf> },
+    NixBuild {
+        nix_daemon_cgroup: Option<std::path::PathBuf>,
+        nix_daemon_observer: Option<crate::daemon_observer::NixBuildObserverTarget>,
+    },
+}
+
+impl MeasureTarget {
+    #[must_use]
+    pub(crate) fn observed_drvs(
+        &self,
+    ) -> Option<std::sync::Arc<std::sync::Mutex<crate::daemon_observer::ObservedDrvSet>>> {
+        match self {
+            Self::NixBuild { nix_daemon_observer: Some(obs), .. } => {
+                Some(std::sync::Arc::clone(&obs.observed_drvs))
+            },
+            Self::ProcessTree | Self::NixBuild { nix_daemon_observer: None, .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn uses_remote_observer(&self) -> bool {
+        matches!(self, Self::NixBuild { nix_daemon_observer: Some(_), .. })
+    }
 }
 
 pub struct ResourceSampler {
@@ -174,7 +196,7 @@ impl LinuxAccumulator {
     ) {
         let roots: Vec<u32> = match target {
             MeasureTarget::ProcessTree => vec![root_pid],
-            MeasureTarget::NixBuild { nix_daemon_cgroup } => {
+            MeasureTarget::NixBuild { nix_daemon_cgroup, .. } => {
                 if self.handler_pid.is_none() {
                     self.handler_pid = find_nix_daemon_handler_pid(
                         proc_root,
@@ -324,6 +346,9 @@ async fn run_linux_sampler(
     target: MeasureTarget,
     stop: tokio_util::sync::CancellationToken,
 ) -> SampleTotals {
+    if let MeasureTarget::NixBuild { nix_daemon_observer: Some(obs), .. } = target {
+        return run_observer_nix_sampler(obs, stop).await;
+    }
     let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096);
     let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
     let mut acc = LinuxAccumulator::default();
@@ -345,28 +370,97 @@ async fn run_linux_sampler(
     acc.totals(ticks_per_sec)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct LinuxProcStat {
-    utime: u64,
-    stime: u64,
-    cutime: u64,
-    cstime: u64,
-    starttime: u64,
-    rss_pages: u64,
+async fn run_observer_nix_sampler(
+    obs: crate::daemon_observer::NixBuildObserverTarget,
+    stop: tokio_util::sync::CancellationToken,
+) -> SampleTotals {
+    let mut session = crate::daemon_observer::NixBuildObserverSession::default();
+
+    let baseline = tokio::select! {
+        biased;
+        () = stop.cancelled() => None,
+        result = crate::daemon_observer::fetch_snapshot(
+            &obs.socket_path,
+            crate::daemon_observer::OBSERVER_QUERY_TIMEOUT,
+        ) => Some(result),
+    };
+    match baseline {
+        Some(Ok(snapshot)) => {
+            session.record_baseline(&snapshot);
+            session.record_poll(snapshot);
+        },
+        Some(Err(error)) => session.record_poll_error(error),
+        None => {},
+    }
+
+    if !stop.is_cancelled() {
+        let mut interval = tokio::time::interval(crate::daemon_observer::OBSERVER_POLL_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        interval.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                () = stop.cancelled() => break,
+                _ = interval.tick() => {
+                    let polled = tokio::select! {
+                        biased;
+                        () = stop.cancelled() => break,
+                        result = crate::daemon_observer::fetch_snapshot(
+                            &obs.socket_path,
+                            crate::daemon_observer::OBSERVER_QUERY_TIMEOUT,
+                        ) => result,
+                    };
+                    match polled {
+                        Ok(snapshot) => session.record_poll(snapshot),
+                        Err(error) => session.record_poll_error(error),
+                    }
+                },
+            }
+        }
+    }
+
+    if !session.last_poll_timed_out()
+        && let Ok(snapshot) = crate::daemon_observer::fetch_snapshot(
+            &obs.socket_path,
+            crate::daemon_observer::OBSERVER_FAST_QUERY_TIMEOUT,
+        )
+        .await
+    {
+        session.record_poll(snapshot);
+    }
+
+    let observed_drvs = {
+        let guard = obs.observed_drvs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.snapshot()
+    };
+    let (peak_memory_bytes, cpu_time_usec) = session.match_totals(&obs.primary_drv, &observed_drvs);
+    SampleTotals { peak_memory_bytes, cpu_time_usec }
 }
 
-fn read_linux_proc_stat(proc_root: &std::path::Path, pid: u32) -> Option<LinuxProcStat> {
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct LinuxProcStat {
+    pub(crate) ppid: u32,
+    pub(crate) utime: u64,
+    pub(crate) stime: u64,
+    pub(crate) cutime: u64,
+    pub(crate) cstime: u64,
+    pub(crate) starttime: u64,
+    pub(crate) rss_pages: u64,
+}
+
+pub(crate) fn read_linux_proc_stat(proc_root: &std::path::Path, pid: u32) -> Option<LinuxProcStat> {
     let text = std::fs::read_to_string(proc_root.join(pid.to_string()).join("stat")).ok()?;
     parse_linux_proc_stat(&text)
 }
 
-fn parse_linux_proc_stat(text: &str) -> Option<LinuxProcStat> {
+pub(crate) fn parse_linux_proc_stat(text: &str) -> Option<LinuxProcStat> {
     let close = text.rfind(')')?;
     let after = text.get(close + 1..)?.trim_start();
     let fields: Vec<&str> = after.split_ascii_whitespace().collect();
     if fields.len() < 22 {
         return None;
     }
+    let ppid = fields[1].parse::<u32>().ok()?;
     let user_ticks = fields[11].parse::<u64>().ok()?;
     let system_ticks = fields[12].parse::<u64>().ok()?;
     let child_user_ticks =
@@ -376,6 +470,7 @@ fn parse_linux_proc_stat(text: &str) -> Option<LinuxProcStat> {
     let starttime = fields[19].parse::<u64>().ok()?;
     let rss_pages = fields[21].parse::<i64>().ok().and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
     Some(LinuxProcStat {
+        ppid,
         utime: user_ticks,
         stime: system_ticks,
         cutime: child_user_ticks,
@@ -385,7 +480,10 @@ fn parse_linux_proc_stat(text: &str) -> Option<LinuxProcStat> {
     })
 }
 
-fn read_linux_proc_status_mem(proc_root: &std::path::Path, pid: u32) -> (Option<u64>, Option<u64>) {
+pub(crate) fn read_linux_proc_status_mem(
+    proc_root: &std::path::Path,
+    pid: u32,
+) -> (Option<u64>, Option<u64>) {
     let Ok(text) = std::fs::read_to_string(proc_root.join(pid.to_string()).join("status")) else {
         return (None, None);
     };
@@ -412,7 +510,7 @@ fn read_linux_proc_status_mem(proc_root: &std::path::Path, pid: u32) -> (Option<
     (vm_rss, vm_hwm)
 }
 
-fn collect_linux_descendants(proc_root: &std::path::Path, roots: &[u32]) -> Vec<u32> {
+pub(crate) fn collect_linux_descendants(proc_root: &std::path::Path, roots: &[u32]) -> Vec<u32> {
     let mut visited = std::collections::BTreeSet::new();
     let mut queue = std::collections::VecDeque::new();
     for &root in roots {
@@ -810,7 +908,10 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: Some(nix_cg) },
+            &super::MeasureTarget::NixBuild {
+                nix_daemon_cgroup: Some(nix_cg),
+                nix_daemon_observer: None,
+            },
             &proc_root,
             &cgroup_root,
             4096,
@@ -845,7 +946,7 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: None },
+            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: None, nix_daemon_observer: None },
             &proc_root,
             &cgroup_root,
             4096,
@@ -926,7 +1027,10 @@ mod tests {
         let mut acc = super::LinuxAccumulator::default();
         acc.sample_once(
             100,
-            &super::MeasureTarget::NixBuild { nix_daemon_cgroup: Some(nix_cg) },
+            &super::MeasureTarget::NixBuild {
+                nix_daemon_cgroup: Some(nix_cg),
+                nix_daemon_observer: None,
+            },
             &proc_root,
             &cgroup_root,
             4096,

@@ -1,8 +1,8 @@
 const MIB: u64 = 1024 * 1024;
 const CGROUP_ANCESTOR_DEPTH_MAX: usize = 32;
 const CGROUP_CPU_STATE_ENTRIES_MAX: usize = (CGROUP_ANCESTOR_DEPTH_MAX * 2) + 2;
-const CORES_MILLICORES_MAX: u32 = 256_000;
-const MEMORY_MIB_MAX: u32 = 16_777_216;
+pub(crate) const CORES_MILLICORES_MAX: u32 = 256_000;
+pub(crate) const MEMORY_MIB_MAX: u32 = 16_777_216;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
 const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
@@ -35,6 +35,7 @@ struct SamplerState {
 pub struct HeadroomSampler {
     host_cores: u32,
     nix_daemon_cgroup: Option<std::path::PathBuf>,
+    nix_daemon_observer: Option<std::path::PathBuf>,
     owner_active_cmd: Option<std::path::PathBuf>,
     state: std::sync::Arc<std::sync::Mutex<SamplerState>>,
 }
@@ -65,14 +66,26 @@ impl HeadroomSampler {
         Self {
             host_cores,
             nix_daemon_cgroup: resolved_nix_cgroup,
+            nix_daemon_observer: None,
             owner_active_cmd,
             state: std::sync::Arc::new(std::sync::Mutex::new(SamplerState::default())),
         }
     }
 
     #[must_use]
+    pub fn with_nix_daemon_observer(mut self, socket: Option<std::path::PathBuf>) -> Self {
+        self.nix_daemon_observer = socket;
+        self
+    }
+
+    #[must_use]
     pub fn nix_daemon_cgroup(&self) -> Option<&std::path::Path> {
         self.nix_daemon_cgroup.as_deref()
+    }
+
+    #[must_use]
+    pub fn nix_daemon_observer(&self) -> Option<&std::path::Path> {
+        self.nix_daemon_observer.as_deref()
     }
 
     pub async fn sample(
@@ -86,7 +99,7 @@ impl HeadroomSampler {
         let gate_idle =
             gate_veto.is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Idle);
 
-        let report = if cfg!(target_os = "macos") {
+        let mut report = if cfg!(target_os = "macos") {
             sample_macos(self.host_cores, owner_override, gate_idle).await
         } else {
             let host_cores = self.host_cores;
@@ -115,6 +128,16 @@ impl HeadroomSampler {
                 },
             }
         };
+
+        if let Some(observer_socket) = self.nix_daemon_observer.as_deref()
+            && let Ok(snapshot) = crate::daemon_observer::fetch_snapshot(
+                observer_socket,
+                crate::daemon_observer::OBSERVER_QUERY_TIMEOUT,
+            )
+            .await
+        {
+            apply_remote_daemon_headroom(&mut report, snapshot.headroom);
+        }
 
         if report.cores_free_millicores.is_none()
             && report.memory_available_mib.is_none()
@@ -218,6 +241,21 @@ fn min_option_u64<const N: usize>(values: [Option<u64>; N]) -> Option<u64> {
 
 fn min_option_u32<const N: usize>(values: [Option<u32>; N]) -> Option<u32> {
     values.into_iter().flatten().min()
+}
+
+pub(crate) fn apply_remote_daemon_headroom(
+    report: &mut crate::proto::WorkerHeadroomReport,
+    daemon: crate::daemon_observer::DaemonHeadroomSnapshot,
+) {
+    if let Some(daemon_mem) = daemon.memory_available_mib {
+        let bounded = daemon_mem.min(MEMORY_MIB_MAX);
+        report.memory_available_mib = min_option_u32([report.memory_available_mib, Some(bounded)]);
+    }
+    if let Some(daemon_cpu) = daemon.cores_free_millicores {
+        let bounded = daemon_cpu.min(CORES_MILLICORES_MAX);
+        report.cores_free_millicores =
+            min_option_u32([report.cores_free_millicores, Some(bounded)]);
+    }
 }
 
 fn join_within_root(
@@ -338,7 +376,7 @@ fn read_self_cgroup_v2_relpath(proc_root: &std::path::Path) -> Option<std::path:
     Some(std::path::PathBuf::from(rel.trim()))
 }
 
-fn parse_cgroup_u64_limit(path: &std::path::Path) -> Option<u64> {
+pub(crate) fn parse_cgroup_u64_limit(path: &std::path::Path) -> Option<u64> {
     let text = std::fs::read_to_string(path).ok()?;
     let trimmed = text.trim();
     if trimmed == "max" {
@@ -347,7 +385,7 @@ fn parse_cgroup_u64_limit(path: &std::path::Path) -> Option<u64> {
     trimmed.parse::<u64>().ok()
 }
 
-fn parse_cgroup_inactive_file_bytes(dir: &std::path::Path) -> u64 {
+pub(crate) fn parse_cgroup_inactive_file_bytes(dir: &std::path::Path) -> u64 {
     let Ok(text) = std::fs::read_to_string(dir.join("memory.stat")) else {
         return 0;
     };
@@ -359,7 +397,7 @@ fn parse_cgroup_inactive_file_bytes(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
-fn read_cgroup_memory_available_bytes(
+pub(crate) fn read_cgroup_memory_available_bytes(
     cgroup_root: &std::path::Path,
     cgroup_dir: &std::path::Path,
 ) -> Option<u64> {
@@ -391,7 +429,7 @@ fn read_cgroup_memory_available_bytes(
     min_avail
 }
 
-fn parse_cgroup_cpu_max_millicores(cgroup_dir: &std::path::Path) -> Option<u32> {
+pub(crate) fn parse_cgroup_cpu_max_millicores(cgroup_dir: &std::path::Path) -> Option<u32> {
     let text = std::fs::read_to_string(cgroup_dir.join("cpu.max")).ok()?;
     let mut parts = text.split_ascii_whitespace();
     let (Some(quota_str), Some(period_str)) = (parts.next(), parts.next()) else {
@@ -409,7 +447,7 @@ fn parse_cgroup_cpu_max_millicores(cgroup_dir: &std::path::Path) -> Option<u32> 
     Some(u32::try_from(limit_mc).unwrap_or(CORES_MILLICORES_MAX).min(CORES_MILLICORES_MAX))
 }
 
-fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
+pub(crate) fn read_cgroup_cpu_usage_usec(cgroup_dir: &std::path::Path) -> Option<u64> {
     let text = std::fs::read_to_string(cgroup_dir.join("cpu.stat")).ok()?;
     text.lines().find_map(|line| {
         let rest = line.strip_prefix("usage_usec ")?;
@@ -891,5 +929,85 @@ Pages speculative:                         2768.
         std::fs::create_dir_all(root.join("systemd/seats/seat0")).unwrap();
         assert_eq!(super::detect_linux_owner_active(&root), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn remote_daemon_headroom_clamps_to_tightest_of_node_worker_and_daemon() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let mut report = crate::proto::WorkerHeadroomReport {
+            cores_free_millicores: Some(8_000),
+            memory_available_mib: Some(12_288),
+            root_disk_free_mib: Some(10_000),
+            nix_store_disk_free_mib: None,
+            owner_active: Some(false),
+        };
+        super::apply_remote_daemon_headroom(
+            &mut report,
+            crate::daemon_observer::DaemonHeadroomSnapshot {
+                memory_limit_mib: Some(16_384),
+                memory_used_mib: Some(13_312),
+                memory_available_mib: Some(3_072),
+                cpu_limit_millicores: Some(18_000),
+                cpu_used_millicores: Some(15_000),
+                cores_free_millicores: Some(3_000),
+            },
+        );
+        assert_eq!(report.memory_available_mib, Some(3_072));
+        assert_eq!(report.cores_free_millicores, Some(3_000));
+
+        let mut tighter_worker = crate::proto::WorkerHeadroomReport {
+            cores_free_millicores: Some(6_000),
+            memory_available_mib: Some(10_240),
+            root_disk_free_mib: Some(10_000),
+            nix_store_disk_free_mib: None,
+            owner_active: Some(false),
+        };
+        super::apply_remote_daemon_headroom(
+            &mut tighter_worker,
+            crate::daemon_observer::DaemonHeadroomSnapshot {
+                memory_limit_mib: Some(16_384),
+                memory_used_mib: Some(1_024),
+                memory_available_mib: Some(15_360),
+                cpu_limit_millicores: Some(18_000),
+                cpu_used_millicores: Some(2_000),
+                cores_free_millicores: Some(16_000),
+            },
+        );
+        assert_eq!(tighter_worker.memory_available_mib, Some(10_240));
+        assert_eq!(tighter_worker.cores_free_millicores, Some(6_000));
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("hr-obs-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("obs.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        let payload = serde_json::to_vec(&crate::daemon_observer::ObserverSnapshot {
+            version: crate::daemon_observer::PROTOCOL_VERSION,
+            now_ms: 500,
+            headroom: crate::daemon_observer::DaemonHeadroomSnapshot {
+                memory_limit_mib: Some(16_384),
+                memory_used_mib: Some(16_000),
+                memory_available_mib: Some(384),
+                cpu_limit_millicores: Some(18_000),
+                cpu_used_millicores: Some(17_500),
+                cores_free_millicores: Some(500),
+            },
+            handlers: Vec::new(),
+        })
+        .unwrap();
+        let server = tokio::spawn(async move {
+            if let Ok((mut conn, _)) = listener.accept().await {
+                let _ = conn.write_all(&payload).await;
+            }
+        });
+        let sampler =
+            super::HeadroomSampler::new(8, true, None, None).with_nix_daemon_observer(Some(sock));
+        let result = sampler.sample(None).await.unwrap();
+        server.await.unwrap();
+        assert!(result.memory_available_mib.unwrap() <= 384);
+        assert!(result.cores_free_millicores.unwrap() <= 500);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

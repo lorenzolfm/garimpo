@@ -2,6 +2,7 @@ pub mod annotations;
 pub mod batch;
 pub mod changed_files;
 pub mod config;
+pub mod daemon_observer;
 pub mod gate;
 pub mod headroom;
 pub mod init;
@@ -69,6 +70,8 @@ commands:
   publish [options] [<installable>...]
                               upload Nix builds this machine's daemon signed, for CI to use
   run-batch [options]         execute a batch RunSpec via k8s, podman (--network=none), or local
+  observe-nix-daemon [options]
+                              serve read-only Nix daemon headroom and build sizes on a Unix socket
   --version                   print garimpo-worker version
   --help                      show this help message
 
@@ -113,6 +116,8 @@ options (run):
   --nix-gc-target-disk-percent <n>
                               disk usage percent targeted by Nix store GC (1..<trigger>)
   --nix-daemon-cgroup <path>  cgroup v2 directory of nix-daemon for headroom and build sizing
+  --nix-daemon-observer <path>
+                              Unix socket of observe-nix-daemon for cross-pod headroom and sizing
   --owner-active-cmd <path>   executable owner-activity probe (0 = active, 1 = away)
 
 options (eval-nix / run-local):
@@ -151,7 +156,17 @@ options (run-batch):
   --node-name <node>            Kubernetes node name (--backend k8s)
   --pvc-name <pvc>              Kubernetes PVC name (--backend k8s)
   --image-pull-secret <secret>  Kubernetes Secret for private images (--backend k8s, repeatable)
-  --podman-bin <path>           path to podman binary (--backend podman)";
+  --podman-bin <path>           path to podman binary (--backend podman)
+
+options (observe-nix-daemon):
+  --socket <path>               Unix socket path to bind (required, absolute path)
+  --socket-mode <octal>         socket file mode: 0600 (default), 0660, or 0666
+  --daemon-memory-limit-bytes <n>
+                                daemon container memory limit in bytes for headroom reporting
+  --daemon-cpu-limit-millicores <n>
+                                daemon container CPU limit in millicores for headroom reporting
+  --daemon-cgroup <path>        optional cgroup v2 directory of nix-daemon
+  --sample-interval-ms <n>      procfs sampling interval in ms, 50..=5000 (default: 150)";
 
 const CLI_ARGS_MAX: usize = 64;
 const RUN_LOCAL_ARGS_MAX: usize = 512;
@@ -203,6 +218,7 @@ pub enum Command {
         spec_path: std::path::PathBuf,
         data_dir: std::path::PathBuf,
     },
+    ObserveNixDaemon(crate::daemon_observer::ObserverConfig),
     Publish {
         args: crate::publish::PublishArgs,
         words: Vec<String>,
@@ -279,6 +295,7 @@ impl Command {
             "eval-nix" => parse_eval_nix(iter),
             "run-local" => parse_run_local(iter),
             "run-batch" => parse_run_batch(iter),
+            "observe-nix-daemon" => parse_observe_nix_daemon(iter),
             "publish" => {
                 let words = utf8_words(iter)?;
                 let args = crate::publish::PublishArgs::parse(&words)?;
@@ -769,6 +786,136 @@ where
     Ok(Command::RunBatch { backend, spec_path, data_dir })
 }
 
+fn parse_observe_nix_daemon<I, S>(mut iter: I) -> Result<Command, UsageError>
+where
+    I: Iterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut socket_path: Option<std::path::PathBuf> = None;
+    let mut socket_mode: Option<u32> = None;
+    let mut daemon_memory_limit_bytes: Option<u64> = None;
+    let mut daemon_cpu_limit_millicores: Option<u32> = None;
+    let mut daemon_cgroup: Option<std::path::PathBuf> = None;
+    let mut sample_interval_ms: Option<u64> = None;
+
+    let mut seen_args = 0_usize;
+    while let Some(arg) = iter.next() {
+        seen_args = seen_args.saturating_add(1);
+        if seen_args > CLI_ARGS_MAX {
+            return Err(UsageError::InvalidOption(format!(
+                "too many arguments (maximum {CLI_ARGS_MAX})"
+            )));
+        }
+        let Some(flag) = arg.as_ref().to_str() else {
+            return Err(UsageError::NonUtf8Argument);
+        };
+        match flag {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--socket" => {
+                let raw = next_utf8(&mut iter, "--socket")?;
+                let path = std::path::PathBuf::from(&raw);
+                if !path.is_absolute() {
+                    return Err(UsageError::InvalidOptionValue { option: "--socket", value: raw });
+                }
+                set_unique_option(&mut socket_path, "--socket", path)?;
+            },
+            "--socket-mode" => {
+                let raw = next_utf8(&mut iter, "--socket-mode")?;
+                let mode = match raw.as_str() {
+                    "600" | "0600" => 0o600,
+                    "660" | "0660" => 0o660,
+                    "666" | "0666" => 0o666,
+                    _ => {
+                        return Err(UsageError::InvalidOptionValue {
+                            option: "--socket-mode",
+                            value: raw,
+                        });
+                    },
+                };
+                set_unique_option(&mut socket_mode, "--socket-mode", mode)?;
+            },
+            "--daemon-memory-limit-bytes" => {
+                let raw = next_utf8(&mut iter, "--daemon-memory-limit-bytes")?;
+                let bytes = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| {
+                        (crate::daemon_observer::DAEMON_MEMORY_LIMIT_BYTES_MIN
+                            ..=crate::daemon_observer::DAEMON_MEMORY_LIMIT_BYTES_MAX)
+                            .contains(&v)
+                    })
+                    .ok_or(UsageError::InvalidOptionValue {
+                        option: "--daemon-memory-limit-bytes",
+                        value: raw,
+                    })?;
+                set_unique_option(
+                    &mut daemon_memory_limit_bytes,
+                    "--daemon-memory-limit-bytes",
+                    bytes,
+                )?;
+            },
+            "--daemon-cpu-limit-millicores" => {
+                let raw = next_utf8(&mut iter, "--daemon-cpu-limit-millicores")?;
+                let mc = raw
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&v| v > 0 && v <= crate::headroom::CORES_MILLICORES_MAX)
+                    .ok_or(UsageError::InvalidOptionValue {
+                        option: "--daemon-cpu-limit-millicores",
+                        value: raw,
+                    })?;
+                set_unique_option(
+                    &mut daemon_cpu_limit_millicores,
+                    "--daemon-cpu-limit-millicores",
+                    mc,
+                )?;
+            },
+            "--daemon-cgroup" => {
+                let raw = next_utf8(&mut iter, "--daemon-cgroup")?;
+                let path = std::path::PathBuf::from(&raw);
+                if !path.is_absolute() {
+                    return Err(UsageError::InvalidOptionValue {
+                        option: "--daemon-cgroup",
+                        value: raw,
+                    });
+                }
+                set_unique_option(&mut daemon_cgroup, "--daemon-cgroup", path)?;
+            },
+            "--sample-interval-ms" => {
+                let raw = next_utf8(&mut iter, "--sample-interval-ms")?;
+                let ms = raw
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&v| {
+                        (crate::daemon_observer::SAMPLE_INTERVAL_MS_MIN
+                            ..=crate::daemon_observer::SAMPLE_INTERVAL_MS_MAX)
+                            .contains(&v)
+                    })
+                    .ok_or(UsageError::InvalidOptionValue {
+                        option: "--sample-interval-ms",
+                        value: raw,
+                    })?;
+                set_unique_option(&mut sample_interval_ms, "--sample-interval-ms", ms)?;
+            },
+            other => return Err(UsageError::UnexpectedArgument(other.to_owned())),
+        }
+    }
+
+    let Some(socket_path) = socket_path else {
+        return Err(UsageError::InvalidOption("observe-nix-daemon requires --socket".to_owned()));
+    };
+    Ok(Command::ObserveNixDaemon(crate::daemon_observer::ObserverConfig {
+        socket_path,
+        socket_mode: socket_mode.unwrap_or(crate::daemon_observer::DEFAULT_SOCKET_MODE),
+        daemon_memory_limit_bytes,
+        daemon_cpu_limit_millicores,
+        daemon_cgroup,
+        sample_interval: std::time::Duration::from_millis(
+            sample_interval_ms.unwrap_or(crate::daemon_observer::DEFAULT_SAMPLE_INTERVAL_MS),
+        ),
+    }))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NixSystem {
     X86_64Linux,
@@ -937,6 +1084,7 @@ pub enum RunError {
     Runtime(std::io::Error),
     PipelineFailed,
     Agent(crate::agent::Error),
+    Observer(crate::daemon_observer::ObserverError),
 }
 
 impl std::fmt::Display for RunError {
@@ -956,6 +1104,7 @@ impl std::fmt::Display for RunError {
             Self::Runtime(error) => write!(f, "failed to initialize async runtime: {error}"),
             Self::PipelineFailed => f.write_str("one or more checks or steps failed"),
             Self::Agent(error) => std::fmt::Display::fmt(error, f),
+            Self::Observer(error) => std::fmt::Display::fmt(error, f),
         }
     }
 }
@@ -975,6 +1124,7 @@ impl std::error::Error for RunError {
             Self::Nix(error) => Some(error),
             Self::Pipeline(error) => Some(error),
             Self::Agent(error) => Some(error),
+            Self::Observer(error) => Some(error),
         }
     }
 }
@@ -1090,6 +1240,15 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
                 .map_err(RunError::Batch)?;
             let encoded = serde_json::to_string_pretty(&report).map_err(RunError::Serialize)?;
             writeln!(out, "{encoded}").map_err(RunError::Write)?;
+        },
+        Command::ObserveNixDaemon(config) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+            runtime
+                .block_on(crate::daemon_observer::run_observer_until_signal(config.clone()))
+                .map_err(RunError::Observer)?;
         },
         Command::Publish { args, words } => {
             crate::publish::run(args, words, out).map_err(RunError::Publish)?;
@@ -2148,5 +2307,59 @@ command = "echo PUBLISH"
         assert!(rendered.contains("--template rust"));
         assert!(rendered.contains("ci.toml"));
         assert!(rendered.contains("garimpo.toml"));
+    }
+
+    #[test]
+    fn parse_observe_nix_daemon_command() {
+        let parsed = crate::Command::parse([
+            "observe-nix-daemon",
+            "--socket",
+            "/nix/var/nix/daemon-socket/observer.sock",
+            "--socket-mode",
+            "0660",
+            "--daemon-memory-limit-bytes",
+            "17179869184",
+            "--daemon-cpu-limit-millicores",
+            "18000",
+            "--sample-interval-ms",
+            "200",
+        ])
+        .unwrap();
+        assert_eq!(
+            parsed,
+            crate::Command::ObserveNixDaemon(crate::daemon_observer::ObserverConfig {
+                socket_path: std::path::PathBuf::from("/nix/var/nix/daemon-socket/observer.sock"),
+                socket_mode: 0o660,
+                daemon_memory_limit_bytes: Some(17_179_869_184),
+                daemon_cpu_limit_millicores: Some(18_000),
+                daemon_cgroup: None,
+                sample_interval: std::time::Duration::from_millis(200),
+            })
+        );
+
+        assert!(crate::Command::parse(["observe-nix-daemon"]).is_err());
+        assert!(
+            crate::Command::parse(["observe-nix-daemon", "--socket", "relative.sock"]).is_err()
+        );
+        assert!(
+            crate::Command::parse([
+                "observe-nix-daemon",
+                "--socket",
+                "/tmp/a.sock",
+                "--socket-mode",
+                "0777",
+            ])
+            .is_err()
+        );
+        assert!(
+            crate::Command::parse([
+                "observe-nix-daemon",
+                "--socket",
+                "/tmp/a.sock",
+                "--sample-interval-ms",
+                "10",
+            ])
+            .is_err()
+        );
     }
 }

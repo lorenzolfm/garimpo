@@ -2635,6 +2635,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };

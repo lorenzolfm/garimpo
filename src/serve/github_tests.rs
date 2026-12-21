@@ -5327,6 +5327,7 @@ async fn spawn_test_worker(
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };
@@ -6078,6 +6079,7 @@ async fn stopping_worker_mid_job_on_final_attempt_requeues_and_reports_real_chec
         batch: None,
         gate: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
         nix_gc: None,
     };

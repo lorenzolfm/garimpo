@@ -73,6 +73,7 @@ pub struct RunOptions {
     pub gate: Option<crate::gate::GateConfig>,
     pub nix_gc: Option<crate::nix_gc::NixGcConfig>,
     pub nix_daemon_cgroup: Option<std::path::PathBuf>,
+    pub nix_daemon_observer: Option<std::path::PathBuf>,
     pub owner_active_cmd: Option<std::path::PathBuf>,
 }
 
@@ -131,6 +132,7 @@ struct Given {
     nix_gc_trigger_disk_percent: Option<String>,
     nix_gc_target_disk_percent: Option<String>,
     nix_daemon_cgroup: Option<String>,
+    nix_daemon_observer: Option<String>,
     owner_active_cmd: Option<String>,
 }
 
@@ -210,6 +212,7 @@ impl RunOptions {
                 "--nix-gc-trigger-disk-percent" => "--nix-gc-trigger-disk-percent",
                 "--nix-gc-target-disk-percent" => "--nix-gc-target-disk-percent",
                 "--nix-daemon-cgroup" => "--nix-daemon-cgroup",
+                "--nix-daemon-observer" => "--nix-daemon-observer",
                 "--owner-active-cmd" => "--owner-active-cmd",
                 _ => return Err(OptionError::Unknown(flag)),
             };
@@ -253,6 +256,9 @@ impl RunOptions {
                     set_once(&mut given.nix_gc_target_disk_percent, name, value)?;
                 },
                 "--nix-daemon-cgroup" => set_once(&mut given.nix_daemon_cgroup, name, value)?,
+                "--nix-daemon-observer" => {
+                    set_once(&mut given.nix_daemon_observer, name, value)?;
+                },
                 "--owner-active-cmd" => set_once(&mut given.owner_active_cmd, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
@@ -416,6 +422,10 @@ impl RunOptions {
             .nix_daemon_cgroup
             .map(|raw| absolute_path("--nix-daemon-cgroup", raw))
             .transpose()?;
+        let nix_daemon_observer = given
+            .nix_daemon_observer
+            .map(|raw| absolute_path("--nix-daemon-observer", raw))
+            .transpose()?;
         let owner_active_cmd = given
             .owner_active_cmd
             .map(|raw| absolute_path("--owner-active-cmd", raw))
@@ -440,6 +450,7 @@ impl RunOptions {
             gate,
             nix_gc,
             nix_daemon_cgroup,
+            nix_daemon_observer,
             owner_active_cmd,
         })
     }
@@ -980,6 +991,7 @@ mod tests {
             &["--nix-gc-trigger-disk-percent", "100"][..],
             &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "75"][..],
             &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "80"][..],
+            &["--nix-daemon-observer", "relative/observer.sock"][..],
         ] {
             let mut arguments = REQUIRED.to_vec();
             arguments.extend(invalid);
@@ -988,5 +1000,13 @@ mod tests {
                 "{invalid:?}"
             );
         }
+
+        let mut obs_args = REQUIRED.to_vec();
+        obs_args.extend(["--nix-daemon-observer", "/nix/var/nix/daemon-socket/observer.sock"]);
+        let obs_parsed = parse(&obs_args).unwrap();
+        assert_eq!(
+            obs_parsed.nix_daemon_observer,
+            Some(std::path::PathBuf::from("/nix/var/nix/daemon-socket/observer.sock"))
+        );
     }
 }

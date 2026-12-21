@@ -4455,6 +4455,7 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
         }),
         nix_gc: None,
         nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
         owner_active_cmd: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();

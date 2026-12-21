@@ -303,12 +303,14 @@ async fn read_into(
     logs: crate::upload::Sender,
     masker: std::sync::Arc<crate::secrets::SecretMasker>,
     tail_cap: Option<std::num::NonZeroUsize>,
+    observed_drvs: Option<std::sync::Arc<std::sync::Mutex<crate::daemon_observer::ObservedDrvSet>>>,
 ) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
     let mut times = ReadTimes::default();
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
     let mut tail =
         tail_cap.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.get().min(READ_BYTES)));
+    let mut drv_scanner = observed_drvs.map(crate::daemon_observer::StderrDrvLineScanner::new);
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) => break,
@@ -316,6 +318,9 @@ async fn read_into(
                 times.pending.push_back((read, crate::upload::receipt_time()));
                 let redacted = stream_masker
                     .push_tracking(&buffer[..read], |offset, len| times.replaced(offset, len));
+                if let Some(scanner) = drv_scanner.as_mut() {
+                    scanner.push(&redacted);
+                }
                 if let Some(cap) = tail_cap {
                     push_bounded_tail(&mut tail, &redacted, cap);
                 }
@@ -328,6 +333,10 @@ async fn read_into(
         }
     }
     let final_bytes = stream_masker.finish_tracking(|offset, len| times.replaced(offset, len));
+    if let Some(scanner) = drv_scanner.as_mut() {
+        scanner.push(&final_bytes);
+        scanner.finish();
+    }
     if let Some(cap) = tail_cap {
         push_bounded_tail(&mut tail, &final_bytes, cap);
     }
@@ -435,6 +444,9 @@ async fn run_inner(
             None,
         );
     };
+    let observed_drvs = measure.as_ref().and_then(crate::resources::MeasureTarget::observed_drvs);
+    let uses_remote_observer =
+        measure.as_ref().is_some_and(crate::resources::MeasureTarget::uses_remote_observer);
     let sampler = measure
         .zip(child_pid)
         .map(|(target, pid)| crate::resources::ResourceSampler::start(pid, target));
@@ -445,6 +457,7 @@ async fn run_inner(
             logs.clone(),
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
+            None,
         ))
     });
     let stderr_reader = child.stderr.take().map(|stderr| {
@@ -454,6 +467,7 @@ async fn run_inner(
             logs.clone(),
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
+            observed_drvs,
         ))
     });
     let attempt_deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
@@ -483,13 +497,25 @@ async fn run_inner(
             Err(error) => RawEnd::WaitFailed(error),
         },
     };
-    let measured = match sampler {
-        Some(sampler) => Some(sampler.finish().await),
-        None => None,
+    let (stdout_tail, stderr_tail, measured) = if uses_remote_observer {
+        signal_group(group, rustix::process::Signal::KILL);
+        let (stdout_tail, stderr_tail) =
+            drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+        let measured = match sampler {
+            Some(sampler) => Some(sampler.finish().await),
+            None => None,
+        };
+        (stdout_tail, stderr_tail, measured)
+    } else {
+        let measured = match sampler {
+            Some(sampler) => Some(sampler.finish().await),
+            None => None,
+        };
+        signal_group(group, rustix::process::Signal::KILL);
+        let (stdout_tail, stderr_tail) =
+            drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+        (stdout_tail, stderr_tail, measured)
     };
-    signal_group(group, rustix::process::Signal::KILL);
-    let (stdout_tail, stderr_tail) =
-        drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
     let end = match raw_end {
         RawEnd::Exited(status) => {
             TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail })
@@ -875,5 +901,152 @@ mod tests {
                 crate::process::StopCause::Shutdown
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn run_measured_with_absent_stalled_or_garbage_observer_leaves_job_unaffected() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("pm-obs-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let drv = "/nix/store/11111111111111111111111111111111-fault-test.drv";
+        let script = format!("printf \"building '{drv}'...\\n\" >&2; exit 0");
+        let argv = ["sh".to_owned(), "-c".to_owned(), script];
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+
+        let missing_sock = dir.join("missing.sock");
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuild {
+                nix_daemon_cgroup: None,
+                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
+                    missing_sock,
+                    drv.to_owned(),
+                )),
+            },
+        )
+        .await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+
+        let garbage_sock = dir.join("garbage.sock");
+        let garbage_listener = tokio::net::UnixListener::bind(&garbage_sock).unwrap();
+        let garbage_stop = tokio_util::sync::CancellationToken::new();
+        let garbage_stop_bg = garbage_stop.clone();
+        let garbage_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = garbage_stop_bg.cancelled() => break,
+                    accepted = garbage_listener.accept() => {
+                        if let Ok((mut conn, _)) = accepted {
+                            let _ = conn.write_all(b"{{{nonsense\n").await;
+                        }
+                    },
+                }
+            }
+        });
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuild {
+                nix_daemon_cgroup: None,
+                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
+                    garbage_sock,
+                    drv.to_owned(),
+                )),
+            },
+        )
+        .await;
+        garbage_stop.cancel();
+        let _ = garbage_task.await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+
+        let stall_sock = dir.join("stall.sock");
+        let stall_listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+        let stall_stop = tokio_util::sync::CancellationToken::new();
+        let stall_stop_bg = stall_stop.clone();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    () = stall_stop_bg.cancelled() => break,
+                    accepted = stall_listener.accept() => {
+                        if let Ok((conn, _)) = accepted {
+                            held.push(conn);
+                        }
+                    },
+                }
+            }
+            drop(held);
+        });
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let started = std::time::Instant::now();
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuild {
+                nix_daemon_cgroup: None,
+                nix_daemon_observer: Some(crate::daemon_observer::NixBuildObserverTarget::new(
+                    stall_sock,
+                    drv.to_owned(),
+                )),
+            },
+        )
+        .await;
+        let elapsed = started.elapsed();
+        stall_stop.cancel();
+        let _ = stall_task.await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "stalled observer must not delay a fast build; elapsed={elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

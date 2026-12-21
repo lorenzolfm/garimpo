@@ -4392,6 +4392,12 @@ async fn execute_nix_build(
                 .headroom
                 .nix_daemon_cgroup()
                 .map(std::path::Path::to_path_buf),
+            nix_daemon_observer: context.headroom.nix_daemon_observer().map(|socket| {
+                crate::daemon_observer::NixBuildObserverTarget::new(
+                    socket.to_path_buf(),
+                    spec.drv_path.clone(),
+                )
+            }),
         },
     )
     .await;
@@ -8057,6 +8063,7 @@ mod tests {
             gate: None,
             nix_gc: None,
             nix_daemon_cgroup: None,
+            nix_daemon_observer: None,
             owner_active_cmd: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
@@ -8137,6 +8144,7 @@ mod tests {
                 gate: None,
                 nix_gc: None,
                 nix_daemon_cgroup: None,
+                nix_daemon_observer: None,
                 owner_active_cmd: None,
             },
             host: crate::HostInfo::detect().unwrap(),

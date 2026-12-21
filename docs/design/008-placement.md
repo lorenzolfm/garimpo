@@ -56,13 +56,14 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | Step | Issue | Scope | Status |
 | --- | --- | --- | --- |
 | 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
+| 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | Planned |
 | 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | Planned |
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
 | 5 | #533 | Mutation runs on the desktop batch lane | Planned |
 
-After Step 1 (#529), **lease order, lanes, fixed slot counts, and labels behave identically
-to before**. Only observation, persistence, visibility, and metrics are active.
+After Steps 1 and 1b (#529, #536), **lease order, lanes, fixed slot counts, and labels behave
+identically to before**. Only observation, persistence, visibility, and metrics are active.
 
 ---
 
@@ -87,9 +88,16 @@ An older worker that omits `headroom` continues to work; its headroom reads as u
   3. The Nix daemon cgroup's effective available memory (checked at `--nix-daemon-cgroup`
      when set, or auto-probed at `/sys/fs/cgroup/system.slice/nix-daemon.service` when Nix
      is enabled).
+  4. When `--nix-daemon-observer <socket>` is configured (Step 1b / #536), the remote Nix
+     daemon pod's available memory reported by `garimpo-worker observe-nix-daemon`
+     (`daemon_memory_limit - sum(Pss)` across the daemon and all its descendants, including
+     non-Garimpo builds such as GitHub runner jobs, with `VmRSS` fallback or cgroup v2 when
+     `--daemon-cgroup` is set). The daemon container's memory limit is supplied via the
+     Kubernetes Downward API (`resourceFieldRef` targeting `nix-daemon`), requiring no host
+     `/sys` or cgroup mounts.
   Reporting against the tightest limit ensures containerized workers such as `homelab-2`
-  (Kubernetes pod `resources.limits.memory`) and cgroup-limited Nix daemons never report
-  the host node's unreserved total as free.
+  (Kubernetes pod `resources.limits.memory` for both the worker and the Nix daemon pod) and
+  cgroup-limited Nix daemons never report the host node's unreserved total as free.
 - **macOS:** Reads `vm_stat` and computes
   `(Pages free + Pages inactive + Pages speculative) * page_size`, avoiding double-counting
   purgeable pages that overlap inactive pages.
@@ -112,6 +120,11 @@ Reported in millicores (`1000` = 1.0 core), matching `BatchLaneCapacity` and `ga
   - *Cgroup accounting:* When the worker cgroup or Nix daemon cgroup has a finite `cpu.max`
     (`quota / period`), free millicores equal
     `limit_millicores - (delta_usage_usec * 1000 / elapsed_usec)` from `cpu.stat`.
+  - *Remote Nix daemon observer (`--nix-daemon-observer`):* When configured, also takes the
+    minimum with the daemon pod's free millicores (`daemon_cpu_limit_millicores - used`,
+    where `used` is computed over a 10-second sliding window of monotonic inclusive ticks
+    across the daemon tree, counting GitHub runner builds as well). If the observer is
+    absent, slow (> 500 ms), or invalid, the worker falls back to local bounds cleanly.
 - **macOS:** Computes `max(0, host_cores - load1)` from `sysctl -n vm.loadavg`.
 
 #### Disk Free, Owner Presence, and Gate Refusal
@@ -190,11 +203,46 @@ strategy:
      macOS); single-process spikes are exact via `VmHWM` on Linux, while multi-process
      spikes shorter than one sample tick can be under-counted. CPU time is within one
      sample tick (**<= 150 ms** Linux, **<= 500 ms** macOS; **< 2%** on builds >= 10 s).
-3. **Tier 3 — Isolated daemon without visibility (e.g. containerized `homelab-2`):**
-   When the worker runs in a separate PID namespace from `nix-daemon` without a mounted
-   daemon cgroup, neither a handler process nor a `nix-build-*` cgroup is visible. Peak
-   memory, CPU time, and cores are recorded as **unknown (`NULL`)**, never as zero and
-   never as the tiny `nix` CLI client's RSS.
+3. **Tier 3 — Cross-pod Nix daemon observer (`--nix-daemon-observer <socket>`, Step 1b /
+   #536, e.g. `homelab-2`):**
+   When the worker and `nix-daemon` run in separate Kubernetes pods (sibling PID
+   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon, so every cross-pod
+   handler appears as `nix-daemon 0` and cannot be matched by peer PID. Instead, a small
+   read-only sidecar (`garimpo-worker observe-nix-daemon`, reusing the `garimpo-worker`
+   image) runs beside `nix-daemon` in the daemon's pod (which already enables
+   `shareProcessNamespace: true` as user 1001 with no added capabilities or host mounts):
+   - Every 150 ms, the observer scans `/proc` for `nix-daemon` / `nix daemon` handler
+     processes, measures each handler's builder descendants (`VmRSS`/`VmHWM` and
+     `utime + stime + cutime + cstime` with reaped-child roll-up from the handler's own
+     `cutime + cstime`, excluding the idle handler's own RSS), and reads the derivation
+     paths currently built by that handler from `/proc/<handler>/fd` build log targets
+     (`.../drvs/<2>/<30>-<name>.drv(.bz2)?`, relying on Nix's default
+     `keep-build-log = true`). Completed handlers stay in a bounded 5-minute buffer.
+   - While `nix build --no-link --print-build-logs` runs, the worker captures validated
+     top-level `building '/nix/store/....drv'...` and
+     `checking outputs of '/nix/store/....drv'...` lines from stderr (rejecting
+     `<drv>> `-prefixed builder output) and matches them against the observer's handler
+     snapshots taken during the build window.
+   - **Concurrent and shared derivations (lock-owner attribution):** Two builds running at
+     once on the same daemon have separate handler processes and are measured independently.
+     Each derivation is counted solely on the handler that acquired its output lock and
+     actually built it (emitting `building '<drv>'`):
+     - *Shared dependency:* counted on the job whose handler built the dependency; a
+       concurrent job that waits on the lock records only the derivations its own handler
+       built.
+     - *Shared top-level derivation:* counted on the job whose handler built it; a
+       concurrent waiter emits no `building` line and records unknown (`NULL`) for memory,
+       CPU time, and cores rather than double-counting.
+     - *GitHub runner builds:* counted in the daemon pod's headroom use, and never matched
+       to a Garimpo job's size (even if both request the same derivation concurrently).
+   - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
+     lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
+     within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
+   - **Fail-open fallback:** When `--nix-daemon-observer` is unset, or the observer socket
+     is missing, incompatible (version mismatch), stalled (> 500 ms), or returns malformed
+     or out-of-bounds data, peak memory, CPU time, and cores are recorded as **unknown
+     (`NULL`)** (never zero, never the tiny `nix` CLI client's RSS) and the job runs
+     unaffected and undelayed.
 
 Direct child jobs (`step` and `nix_eval`) run in the worker's own process group and are
 always measured via `/proc/<pid>/task/*/children` (Linux) or `ps` (macOS) with the Tier 2
@@ -206,8 +254,18 @@ Step 5.
 
 No command lines, file paths, or environment variables ever leave the worker or are logged
 by the measurer. `/proc/<pid>/cmdline` (and macOS `ps` `args`) is only matched in-memory
-against the literal `"nix-daemon <client-pid>"` prefix to identify the handler PID and is
-immediately discarded.
+against the literal `"nix-daemon <client-pid>"` prefix (or `"nix daemon"` in the observer)
+to identify the daemon/handler PID and is immediately discarded.
+
+The cross-pod observer (`observe-nix-daemon`) binds its Unix socket with mode `0600` by
+default and is strictly read-only at the protocol level: it never reads input bytes from
+clients, writes a bounded JSON snapshot containing only protocol version, monotonic
+timestamps, resource numbers, and validated `/nix/store/<hash>-<name>.drv` derivation
+paths, and closes the connection. No command lines, environment variables, PIDs, or build
+logs leave the daemon pod. Because pull-request builds run as the same user under
+`sandbox = false`, the worker validates and bounds every field from the observer, rejects
+forged builder-prefixed stderr lines, and keeps Step 1's rule that only default-branch
+attempts set expected sizes.
 
 ### 3. Expected Job Size Rule and Anti-Gaming
 
@@ -245,6 +303,12 @@ Every job has a computed expected size for its `(project_id, job_name, required_
   - Linux: `O(job_processes)` via `/proc/<pid>/task/*/children` every 150 ms (~0.15 ms per
     tick, **< 0.1% of one core**; ~0.03 ms per tick when reading cgroups).
   - macOS: `ps` every 500 ms (~2–3 ms per tick, **~0.5% of one core**).
+- **Cross-pod Nix daemon observer sidecar (`observe-nix-daemon`):**
+  - Runs on a single-threaded Tokio runtime (`1` thread): measured **~7.5 MiB VmRSS**
+    (**~5.3 MiB PSS**, **~0.6 MiB private anonymous**) and **< 10 millicores** CPU
+    (`16 MiB` / `10m` Kubernetes request, `64 MiB` / `100m` limit).
+  - Worker polls the observer over Unix domain socket once per heartbeat and every 1 s
+    during a Nix build (< 0.5 ms per read, 500 ms hard timeout).
 
 ### 5. Visibility and Bounded-Cardinality Metrics
 
