@@ -490,6 +490,9 @@ async fn apply(
                 database::queries::ci_runs::RerunJobOutcome::BlockedByDependency => {
                     WriteOutcome::Refused("job blocked by dependency".to_owned())
                 },
+                database::queries::ci_runs::RerunJobOutcome::ActiveDependent => {
+                    WriteOutcome::Refused("dependent job is still active".to_owned())
+                },
                 database::queries::ci_runs::RerunJobOutcome::MaxAttemptsReached => {
                     WriteOutcome::Refused("job reached maximum attempts".to_owned())
                 },
