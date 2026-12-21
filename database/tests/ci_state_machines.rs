@@ -4101,6 +4101,136 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
     Ok(())
 }
 
+#[tokio::test]
+async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) =
+        pair_named_worker(pool, "pr-priority-worker", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let pr = |number, bot| database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: Some(bot),
+        pr_number: database::types::PositiveInteger::try_from(number).unwrap(),
+        base_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+    };
+
+    let untouched_bot = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(10, true),
+        "refs/pull/10/head",
+        1,
+        "google-labs-stitch[bot]",
+    )
+    .await?;
+    assert_eq!(untouched_bot.run.priority, database::types::ci::RunPriority::Low);
+    assert!(!untouched_bot.run.trigger.pr_prior_human_push());
+
+    setup.advance(std::time::Duration::from_secs(1));
+    let human = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(11, false),
+        "refs/pull/11/head",
+        2,
+        "lorenzolfm",
+    )
+    .await?;
+    assert_eq!(human.run.priority, database::types::ci::RunPriority::Normal);
+    assert!(!human.run.trigger.pr_prior_human_push());
+
+    setup.advance(std::time::Duration::from_secs(1));
+    let bot_after_human = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(11, true),
+        "refs/pull/11/head",
+        3,
+        "google-labs-stitch[bot]",
+    )
+    .await?;
+    assert_eq!(bot_after_human.run.priority, database::types::ci::RunPriority::Normal);
+    assert!(bot_after_human.run.trigger.pr_prior_human_push());
+
+    setup.advance(std::time::Duration::from_secs(1));
+    let second_pr_bot = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(12, true),
+        "refs/pull/12/head",
+        4,
+        "google-labs-stitch[bot]",
+    )
+    .await?;
+    assert_eq!(second_pr_bot.run.priority, database::types::ci::RunPriority::Low);
+    assert!(!second_pr_bot.run.trigger.pr_prior_human_push());
+
+    let first_leased = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(first_leased.job.run_id, human.run.id);
+    let second_leased = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(second_leased.job.run_id, bot_after_human.run.id);
+    let third_leased = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(third_leased.job.run_id, untouched_bot.run.id);
+    let fourth_leased = lease_ready_job(pool, worker.id, ttl).await?;
+    assert_eq!(fourth_leased.job.run_id, second_pr_bot.run.id);
+
+    let pr_eleven = database::types::PositiveInteger::try_from(11)?;
+    database::within(
+        database::Budget::of(1),
+        pool.write(async move |connection| {
+            database::queries::ci_runs::clear_pr_human_push(connection, project.id, pr_eleven).await
+        }),
+    )
+    .await?;
+
+    let bot_after_clear = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(11, true),
+        "refs/pull/11/head",
+        5,
+        "google-labs-stitch[bot]",
+    )
+    .await?;
+    assert_eq!(bot_after_clear.run.priority, database::types::ci::RunPriority::Low);
+    assert!(!bot_after_clear.run.trigger.pr_prior_human_push());
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    let connection_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    client
+        .execute(
+            "INSERT INTO runs (
+               public_id, project_id, trigger_event, ref_name, head_sha, base_sha, pr_number,
+               actor, state, version, created_at, updated_at, pr_sender_is_bot
+             )
+             VALUES (
+               uuidv7(), $1, 'pull_request', 'refs/pull/13/head', repeat('d', 40),
+               repeat('a', 40), 13, 'lorenzolfm', 'pending', 1, NOW(), NOW(), FALSE
+             )",
+            &[&*project.id],
+        )
+        .await?;
+    drop(client);
+    connection_task.await?;
+    let bot_after_sql_human = create_triggered_run_as(
+        pool,
+        project.id,
+        pr(13, true),
+        "refs/pull/13/head",
+        6,
+        "google-labs-stitch[bot]",
+    )
+    .await?;
+    assert_eq!(bot_after_sql_human.run.priority, database::types::ci::RunPriority::Normal);
+    assert!(bot_after_sql_human.run.trigger.pr_prior_human_push());
+    Ok(())
+}
+
 enum NixEvalWebhook<'a> {
     Push { branch: &'a str, actor: &'a str },
     PullRequest { number: database::types::PositiveInteger, sender_is_bot: bool, actor: &'a str },

@@ -11,6 +11,7 @@ import {
   type BatchKindChoice,
   type DaysOfWeek,
   type Schedule,
+  type ScheduleLastRun,
   type ShardCycleCoverage,
   type Slot,
 } from "$lib/proto/garimpo/v1/schedules";
@@ -40,6 +41,8 @@ import {
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
+  type RunStateName,
+  type ScheduleLastRunView,
   type ScheduleView,
   type ShardCycleCoverageView,
   type SlotDetailView,
@@ -263,6 +266,55 @@ function shardCoverageView(
   };
 }
 
+function runStateName(state: RunState, context: string): RunStateName {
+  switch (state) {
+    case RunState.PENDING:
+      return "pending";
+    case RunState.RUNNING:
+      return "running";
+    case RunState.SUCCEEDED:
+      return "succeeded";
+    case RunState.FAILED:
+      return "failed";
+    case RunState.CANCELLED:
+      return "cancelled";
+    default:
+      throw new InvalidResponseError(
+        `Unexpected RunState enum value in ${context}: ${String(state)}`,
+      );
+  }
+}
+
+function scheduleLastRunView(
+  lastRun: ScheduleLastRun | undefined,
+  schedulePublicId: string,
+): ScheduleLastRunView | null {
+  if (lastRun === undefined) {
+    return null;
+  }
+  const context = `Schedule ${schedulePublicId} last_run`;
+  const runId = requirePositiveId(lastRun.runId, context);
+  if (!isValidUuid(lastRun.runPublicId)) {
+    throw new InvalidResponseError(`${context} has invalid run_public_id`);
+  }
+  const state = runStateName(lastRun.state, context);
+  const failureReason =
+    lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
+      ? lastRun.failureReason.trim()
+      : null;
+  if (failureReason !== null && state !== "failed") {
+    throw new InvalidResponseError(`${context} has failure_reason on non-failed state '${state}'`);
+  }
+  return {
+    runId,
+    runPublicId: lastRun.runPublicId,
+    state,
+    startedAt: iso(lastRun.startedAt),
+    finishedAt: iso(lastRun.finishedAt),
+    failureReason,
+  };
+}
+
 export function scheduleView(schedule: Schedule): ScheduleView {
   const daysOfWeek = daysOfWeekView(schedule.daysOfWeek);
   if (!hasAnyDaySelected(daysOfWeek)) {
@@ -335,6 +387,7 @@ export function scheduleView(schedule: Schedule): ScheduleView {
     shardCount,
     nextShard,
     shardCoverage,
+    lastRun: scheduleLastRunView(schedule.lastRun, schedule.publicId),
   };
 }
 

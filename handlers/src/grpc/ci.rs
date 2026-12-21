@@ -506,8 +506,36 @@ fn parse_capabilities(
         capabilities.nix_eval_jobs,
     )
     .map_err(|error| tonic::Status::invalid_argument(format!("capabilities: {error}")))?;
+    let batch_lane = capabilities
+        .batch_lane
+        .as_ref()
+        .map(|lane| {
+            let max_cpu_millicores = i32::try_from(lane.max_cpu_millicores)
+                .ok()
+                .and_then(|value| database::types::PositiveInteger::try_from(value).ok())
+                .ok_or_else(|| {
+                    tonic::Status::invalid_argument(
+                        "capabilities.batch_lane.max_cpu_millicores must be positive",
+                    )
+                })?;
+            let max_memory_mib = i32::try_from(lane.max_memory_mib)
+                .ok()
+                .and_then(|value| database::types::PositiveInteger::try_from(value).ok())
+                .ok_or_else(|| {
+                    tonic::Status::invalid_argument(
+                        "capabilities.batch_lane.max_memory_mib must be positive",
+                    )
+                })?;
+            Ok::<_, tonic::Status>(database::types::ci::BatchLaneCapacity {
+                max_cpu_millicores,
+                max_memory_mib,
+            })
+        })
+        .transpose()?;
+    let batch = database::types::ci::BatchCapability::from_parts(capabilities.fuzz, batch_lane)
+        .map_err(|error| tonic::Status::invalid_argument(format!("capabilities: {error}")))?;
     Ok(database::types::ci::WorkerCapabilities::new(nix, capabilities.podman, capabilities.docker)
-        .with_fuzz(capabilities.fuzz))
+        .with_batch(batch))
 }
 
 fn parse_blocked_ci_slots(
@@ -724,6 +752,14 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
             podman: worker.capabilities.podman(),
             docker: worker.capabilities.docker(),
             fuzz: worker.capabilities.fuzz(),
+            batch_lane: worker.capabilities.batch_lane().map(|lane| {
+                crate::proto::BatchLaneCapacity {
+                    max_cpu_millicores: u32::try_from(*lane.max_cpu_millicores)
+                        .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+                    max_memory_mib: u32::try_from(*lane.max_memory_mib)
+                        .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+                }
+            }),
         }),
         labels: worker.labels.to_strings(),
         max_concurrency: u32::try_from(worker.max_concurrency.get())
@@ -1006,6 +1042,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         }),
         actor: run.actor.as_str().to_owned(),
         pr_sender_is_bot: run.trigger.pr_sender_is_bot(),
+        pr_prior_human_push: run.trigger.pr_prior_human_push().then_some(true),
         priority: match run.priority {
             database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
             database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
@@ -5615,7 +5652,7 @@ mod tests {
                 .parse::<database::types::Uuidv7>()
                 .unwrap(),
             project_id: database::types::ProjectId::try_from(7).unwrap(),
-            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            trigger: database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),

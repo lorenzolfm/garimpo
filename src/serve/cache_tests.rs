@@ -532,6 +532,7 @@ impl CacheGrpcHarness {
                     podman: false,
                     docker: false,
                     fuzz: false,
+                    batch_lane: None,
                 }),
                 labels,
                 max_concurrency: 2,

@@ -2224,6 +2224,7 @@ async fn apply_payload_in_tx(
                 delivery_id,
                 event_name,
                 &parsed,
+                payload,
                 trusted_senders,
                 metadata,
                 Some(original),
@@ -2924,6 +2925,7 @@ async fn ingest_github_webhook_inner(
                 delivery_id_ref,
                 event_name_ref,
                 parsed_ref,
+                payload_bytes.as_slice(),
                 trusted_senders,
                 base_metadata.clone(),
                 None,
@@ -2978,6 +2980,7 @@ async fn evaluate_parsed_webhook_in_tx(
     delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
     event_name_ref: &database::queries::github_webhook_deliveries::WebhookEventName,
     parsed_ref: &project_config::ParsedWebhookEvent,
+    payload: &[u8],
     trusted_senders: &TrustedSenders,
     mut metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
     original: Option<OriginalDelivery>,
@@ -2992,6 +2995,43 @@ async fn evaluate_parsed_webhook_in_tx(
                     .await?
             {
                 metadata.project_id = Some(project.id);
+                if original.is_none()
+                    && let Some(reset) = project_config::parse_pull_request_priority_reset(
+                        event_name_ref.as_str(),
+                        payload,
+                    )
+                {
+                    let expected_repo_url = format!(
+                        "https://github.com/{}/{}",
+                        project.github_owner.as_str(),
+                        project.github_repo.as_str()
+                    );
+                    let repo_matches = u64::try_from(*repo_id) == Ok(reset.repository_id.get())
+                        && reset.repo_url.eq_ignore_ascii_case(&expected_repo_url);
+                    if !repo_matches {
+                        tracing::warn!(
+                            delivery_id = delivery_id_ref.as_str(),
+                            project_id = *project.id,
+                            webhook_url = reset.repo_url.as_str(),
+                            "skipped pull request priority reset: repository mismatch"
+                        );
+                    } else if let Ok(raw_number) = i32::try_from(reset.number.get())
+                        && let Ok(pr_number) =
+                            database::types::PositiveInteger::try_from(raw_number)
+                    {
+                        database::queries::ci_runs::clear_pr_human_push(
+                            connection, project.id, pr_number,
+                        )
+                        .await?;
+                    } else {
+                        tracing::warn!(
+                            delivery_id = delivery_id_ref.as_str(),
+                            project_id = *project.id,
+                            pr_number = reset.number.get(),
+                            "skipped pull request priority reset: invalid pull request number"
+                        );
+                    }
+                }
             }
             tracing::info!(
                 delivery_id = delivery_id_ref.as_str(),
@@ -3396,9 +3436,32 @@ async fn evaluate_parsed_webhook_in_tx(
         });
     };
 
+    if original.is_none()
+        && let project_config::WebhookEvent::PullRequest(pull_request) = event
+        && pull_request.action() == project_config::PullRequestAction::Reopened
+        && pull_request.sender_is_bot() != Some(false)
+    {
+        let pr_number = create_input
+            .trigger
+            .pr_number()
+            .unwrap_or_else(|| unreachable!("pull_request trigger carries pr_number"));
+        database::queries::ci_runs::clear_pr_human_push(connection, project.id, pr_number).await?;
+    }
+
     if let Some(existing_run_id) =
         database::queries::ci_runs::find_matching_webhook_run(connection, &create_input).await?
     {
+        if original.is_none()
+            && let project_config::WebhookEvent::PullRequest(pull_request) = event
+            && pull_request.sender_is_bot() == Some(false)
+        {
+            let pr_number = create_input
+                .trigger
+                .pr_number()
+                .unwrap_or_else(|| unreachable!("pull_request trigger carries pr_number"));
+            database::queries::ci_runs::record_pr_human_push(connection, project.id, pr_number)
+                .await?;
+        }
         tracing::info!(
             delivery_id = delivery_id_ref.as_str(),
             event = event_name_ref.as_str(),
@@ -4288,7 +4351,9 @@ mod tests {
                     id: database::types::RunId::try_from(42).unwrap(),
                     public_id: "01950000-0000-7000-8000-000000000042".parse().unwrap(),
                     project_id: project.id,
-                    trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+                    trigger: database::queries::ci_runs::RecordedRunTrigger::Push {
+                        base_sha: None,
+                    },
                     ref_name: database::types::GitRefName::try_from("refs/heads/main".to_owned())
                         .unwrap(),
                     head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
@@ -4648,7 +4713,7 @@ mod tests {
             id: database::types::RunId::try_from(7).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000007".parse().unwrap(),
             project_id: project.id,
-            trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+            trigger: database::queries::ci_runs::RecordedRunTrigger::Push { base_sha: None },
             ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
             head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
             priority: database::types::ci::RunPriority::High,

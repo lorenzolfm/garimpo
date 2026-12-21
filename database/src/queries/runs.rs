@@ -60,7 +60,10 @@ pub struct RunRow {
     pub head_sha: crate::types::Commit,
     pub base_sha: Option<crate::types::Commit>,
     pub pr_number: Option<crate::types::PositiveInteger>,
+    pub pr_sender_is_bot: Option<bool>,
+    pub pr_prior_human_push: Option<crate::types::Tautology>,
     pub actor: crate::types::GithubActor,
+    pub priority: crate::types::ci::RunPriority,
     pub state: crate::types::RunState,
     pub cancel_reason: Option<crate::types::RunCancelReason>,
     pub version: crate::types::PositiveBigint,
@@ -68,6 +71,18 @@ pub struct RunRow {
     pub started_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
+}
+
+impl RunRow {
+    #[must_use]
+    pub const fn priority_reason(&self) -> crate::types::ci::RunPriorityReason {
+        crate::types::ci::RunPriorityReason::for_run(
+            self.trigger_event,
+            self.priority,
+            self.pr_sender_is_bot,
+            self.pr_prior_human_push.is_some(),
+        )
+    }
 }
 
 #[derive(

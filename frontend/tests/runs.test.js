@@ -424,18 +424,47 @@ describe("run detail page", () => {
     finishedAt: "2026-12-13T10:04:20.000Z",
   };
 
-  it("explains pull request priority using the recorded sender type", () => {
-    const label = (/** @type {boolean | undefined} */ prSenderIsBot) =>
+  it("explains pull request priority using sender type and earlier human pushes", () => {
+    const label = (
+      /** @type {boolean | undefined} */ prSenderIsBot,
+      /** @type {boolean | undefined} */ prPriorHumanPush = undefined,
+    ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
         supersededByRunId: null,
         trigger: "pull_request",
-        priority: prSenderIsBot === false ? "normal" : "low",
+        priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
+        prPriorHumanPush,
       });
     assert.equal(label(false), "normal priority (human sender)");
+    assert.equal(label(true, true), "normal priority (earlier push by a person)");
+    assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
     assert.equal(label(true), "low priority (bot sender)");
     assert.equal(label(undefined), "low priority (sender type unavailable)");
+
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #143",
+          run: {
+            ...baseRun,
+            id: "143",
+            trigger: "pull_request",
+            actor: "google-labs-stitch[bot]",
+            priority: "normal",
+            prSenderIsBot: true,
+            prPriorHumanPush: true,
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: {},
+          jobs: [],
+          canOperate: false,
+          canAdmin: false,
+        },
+      },
+    });
+    assert.match(body, /normal priority \(earlier push by a person\)/);
   });
 
   it("renders worker names, rerun action, escaped markdown summary, and log toolbar", () => {
@@ -746,5 +775,49 @@ describe("run detail page", () => {
     };
     assert.equal(runView({ ...baseProto, supersededByRunId: 4824n }).supersededByRunId, "4824");
     assert.equal(runView(baseProto).supersededByRunId, null);
+  });
+
+  it("renders a refused batch job summary directly on the run page without opening logs", () => {
+    const refusal =
+      "mutation target `garimpo-mutants` batch Job was refused by the cluster " +
+      "(HTTP 422 Invalid): memory limit 8Gi exceeds batch-jobs limit 4Gi";
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #517",
+          run: {
+            ...baseRun,
+            id: "517",
+            state: "failed",
+            triggerEvent: "schedule",
+          },
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 1: "homelab-1" },
+          jobs: [
+            {
+              id: "901",
+              name: "mutation:garimpo-mutants",
+              kind: "mutation",
+              state: "failed",
+              attempt: 1,
+              maxAttempts: 1,
+              workerId: "1",
+              exitCode: null,
+              summary: refusal,
+              leaseExpiresAt: null,
+              createdAt: "2026-12-21T03:00:00.000Z",
+              updatedAt: "2026-12-21T03:00:05.000Z",
+              startedAt: "2026-12-21T03:00:01.000Z",
+              finishedAt: "2026-12-21T03:00:05.000Z",
+              dependsOn: [],
+            },
+          ],
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /1 failing job/);
+    assert.match(body, /mutation:garimpo-mutants/);
+    assert.match(body, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
   });
 });

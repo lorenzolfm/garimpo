@@ -1013,8 +1013,29 @@ impl crate::outbox::Prepared for features::github::SyncProjectConfig {
                     persist_refreshed_installation_id(connection, *project_id, update).await?;
                 }
                 if current.synced_config_toml.as_ref() == Some(prepared.config_toml()) {
-                    database::queries::projects::clear_config_sync_error(connection, *project_id)
-                        .await?;
+                    match features::projects::validate_prepared_config_in_tx(
+                        connection,
+                        *project_id,
+                        prepared,
+                    )
+                    .await?
+                    {
+                        features::projects::ValidatePreparedConfigOutcome::Invalid(reason) => {
+                            database::queries::projects::record_config_sync_error(
+                                connection,
+                                *project_id,
+                                &reason,
+                            )
+                            .await?;
+                        },
+                        features::projects::ValidatePreparedConfigOutcome::Valid => {
+                            database::queries::projects::clear_config_sync_error(
+                                connection,
+                                *project_id,
+                            )
+                            .await?;
+                        },
+                    }
                     return Ok(());
                 }
                 if current.synced_config_toml != *expected_previous_config {

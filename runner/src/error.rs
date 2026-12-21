@@ -8,6 +8,7 @@ pub enum RunnerError {
     NotFound { handle: String },
     Io { context: &'static str, source: std::io::Error },
     Http { context: &'static str, message: String },
+    JobRefused { status: u16, reason: String, message: String },
     KubernetesApi { status: u16, reason: String, message: String },
     Tls { message: String },
     Parse { context: &'static str, message: String },
@@ -40,6 +41,9 @@ impl std::fmt::Display for RunnerError {
             Self::Http { context, message } => {
                 write!(formatter, "{context}: {message}")
             },
+            Self::JobRefused { status, reason, message } => {
+                write!(formatter, "kubernetes refused batch job ({status} {reason}): {message}")
+            },
             Self::KubernetesApi { status, reason, message } => {
                 write!(formatter, "kubernetes api error {status} ({reason}): {message}")
             },
@@ -64,6 +68,7 @@ impl std::error::Error for RunnerError {
             | Self::AlreadyExists { .. }
             | Self::NotFound { .. }
             | Self::Http { .. }
+            | Self::JobRefused { .. }
             | Self::KubernetesApi { .. }
             | Self::Tls { .. }
             | Self::Parse { .. } => None,

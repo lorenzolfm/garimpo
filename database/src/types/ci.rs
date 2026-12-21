@@ -110,6 +110,81 @@ sql_enum! {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RunPriorityReason {
+    Push,
+    HumanSender,
+    EarlierHumanPush,
+    BotSender,
+    SenderTypeUnavailable,
+    BotActor,
+    Default,
+}
+
+impl RunPriorityReason {
+    #[must_use]
+    pub const fn for_run(
+        trigger_event: crate::types::RunTriggerEvent,
+        priority: RunPriority,
+        pr_sender_is_bot: Option<bool>,
+        pr_prior_human_push: bool,
+    ) -> Self {
+        match trigger_event {
+            crate::types::RunTriggerEvent::Push => {
+                assert!(pr_sender_is_bot.is_none());
+                assert!(!pr_prior_human_push);
+                match priority {
+                    RunPriority::High => Self::Push,
+                    RunPriority::Low => Self::BotActor,
+                    RunPriority::Normal => Self::Default,
+                }
+            },
+            crate::types::RunTriggerEvent::PullRequest => {
+                if pr_prior_human_push {
+                    assert!(!matches!(pr_sender_is_bot, Some(false)));
+                    assert!(matches!(priority, RunPriority::Normal));
+                    Self::EarlierHumanPush
+                } else {
+                    match pr_sender_is_bot {
+                        Some(false) => {
+                            assert!(matches!(priority, RunPriority::Normal));
+                            Self::HumanSender
+                        },
+                        Some(true) => {
+                            assert!(matches!(priority, RunPriority::Low));
+                            Self::BotSender
+                        },
+                        None => Self::SenderTypeUnavailable,
+                    }
+                }
+            },
+            crate::types::RunTriggerEvent::Manual
+            | crate::types::RunTriggerEvent::Schedule
+            | crate::types::RunTriggerEvent::Idle => {
+                assert!(pr_sender_is_bot.is_none());
+                assert!(!pr_prior_human_push);
+                match priority {
+                    RunPriority::Low => Self::BotActor,
+                    RunPriority::Normal | RunPriority::High => Self::Default,
+                }
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Push => "push",
+            Self::HumanSender => "human_sender",
+            Self::EarlierHumanPush => "earlier_human_push",
+            Self::BotSender => "bot_sender",
+            Self::SenderTypeUnavailable => "sender_type_unavailable",
+            Self::BotActor => "bot_actor",
+            Self::Default => "default",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WorkerTarget {
     X86_64Linux,
     Aarch64Linux,
@@ -184,11 +259,46 @@ pub enum NixCapability {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLaneCapacity {
+    pub max_cpu_millicores: crate::types::PositiveInteger,
+    pub max_memory_mib: crate::types::PositiveInteger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BatchCapability {
+    Absent,
+    Available { lane: Option<BatchLaneCapacity> },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLaneRequiresFuzz;
+
+impl std::fmt::Display for BatchLaneRequiresFuzz {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("batch_lane requires fuzz capability")
+    }
+}
+
+impl std::error::Error for BatchLaneRequiresFuzz {}
+
+impl BatchCapability {
+    pub const fn from_parts(
+        fuzz: bool,
+        lane: Option<BatchLaneCapacity>,
+    ) -> Result<Self, BatchLaneRequiresFuzz> {
+        if lane.is_some() && !fuzz {
+            return Err(BatchLaneRequiresFuzz);
+        }
+        if fuzz { Ok(Self::Available { lane }) } else { Ok(Self::Absent) }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkerCapabilities {
     nix: NixCapability,
     podman: bool,
     docker: bool,
-    fuzz: bool,
+    batch: BatchCapability,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -214,12 +324,31 @@ impl NixCapability {
 impl WorkerCapabilities {
     #[must_use]
     pub const fn new(nix: NixCapability, podman: bool, docker: bool) -> Self {
-        Self { nix, podman, docker, fuzz: false }
+        Self { nix, podman, docker, batch: BatchCapability::Absent }
     }
 
     #[must_use]
     pub const fn with_fuzz(mut self, fuzz: bool) -> Self {
-        self.fuzz = fuzz;
+        self.batch = if fuzz {
+            match self.batch {
+                BatchCapability::Available { lane } => BatchCapability::Available { lane },
+                BatchCapability::Absent => BatchCapability::Available { lane: None },
+            }
+        } else {
+            BatchCapability::Absent
+        };
+        self
+    }
+
+    #[must_use]
+    pub const fn with_batch(mut self, batch: BatchCapability) -> Self {
+        self.batch = batch;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_batch_lane(mut self, lane: BatchLaneCapacity) -> Self {
+        self.batch = BatchCapability::Available { lane: Some(lane) };
         self
     }
 
@@ -245,7 +374,15 @@ impl WorkerCapabilities {
 
     #[must_use]
     pub const fn fuzz(self) -> bool {
-        self.fuzz
+        matches!(self.batch, BatchCapability::Available { .. })
+    }
+
+    #[must_use]
+    pub const fn batch_lane(self) -> Option<BatchLaneCapacity> {
+        match self.batch {
+            BatchCapability::Absent => None,
+            BatchCapability::Available { lane } => lane,
+        }
     }
 }
 
@@ -1456,5 +1593,85 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(self_dep_error.to_string(), "a job cannot depend on itself");
+    }
+
+    #[test]
+    fn run_priority_reason_classifies_valid_combinations() {
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::Push,
+                crate::types::ci::RunPriority::High,
+                None,
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::Push,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                Some(false),
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::HumanSender,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                Some(true),
+                true,
+            ),
+            crate::types::ci::RunPriorityReason::EarlierHumanPush,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                None,
+                true,
+            ),
+            crate::types::ci::RunPriorityReason::EarlierHumanPush,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Low,
+                Some(true),
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::BotSender,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Low,
+                None,
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::SenderTypeUnavailable,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn run_priority_reason_rejects_human_pr_with_prior_human_push() {
+        let _ = crate::types::ci::RunPriorityReason::for_run(
+            crate::types::RunTriggerEvent::PullRequest,
+            crate::types::ci::RunPriority::Normal,
+            Some(false),
+            true,
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "assertion failed")]
+    fn run_priority_reason_rejects_push_with_prior_human_push() {
+        let _ = crate::types::ci::RunPriorityReason::for_run(
+            crate::types::RunTriggerEvent::Push,
+            crate::types::ci::RunPriority::High,
+            None,
+            true,
+        );
     }
 }

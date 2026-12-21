@@ -191,12 +191,116 @@ impl RunLifecycle {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordedPullRequestSender {
+    Human,
+    Bot { prior_human_push: bool },
+    Unknown { prior_human_push: bool },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecordedRunTrigger {
+    Push {
+        base_sha: Option<crate::types::Commit>,
+    },
+    PullRequest {
+        sender: RecordedPullRequestSender,
+        pr_number: crate::types::PositiveInteger,
+        base_sha: crate::types::Commit,
+    },
+    Manual {
+        base_sha: Option<crate::types::Commit>,
+        inputs: crate::types::ci::RunInputs,
+    },
+    Schedule {
+        base_sha: Option<crate::types::Commit>,
+    },
+    Idle {
+        base_sha: Option<crate::types::Commit>,
+    },
+}
+
+impl RecordedRunTrigger {
+    #[must_use]
+    pub const fn event(&self) -> crate::types::RunTriggerEvent {
+        match self {
+            Self::Push { .. } => crate::types::RunTriggerEvent::Push,
+            Self::PullRequest { .. } => crate::types::RunTriggerEvent::PullRequest,
+            Self::Manual { .. } => crate::types::RunTriggerEvent::Manual,
+            Self::Schedule { .. } => crate::types::RunTriggerEvent::Schedule,
+            Self::Idle { .. } => crate::types::RunTriggerEvent::Idle,
+        }
+    }
+
+    #[must_use]
+    pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
+        match self {
+            Self::Push { base_sha }
+            | Self::Manual { base_sha, .. }
+            | Self::Schedule { base_sha }
+            | Self::Idle { base_sha } => base_sha.as_ref(),
+            Self::PullRequest { base_sha, .. } => Some(base_sha),
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_sender_is_bot(&self) -> Option<bool> {
+        match self {
+            Self::PullRequest { sender: RecordedPullRequestSender::Human, .. } => Some(false),
+            Self::PullRequest { sender: RecordedPullRequestSender::Bot { .. }, .. } => Some(true),
+            Self::PullRequest { sender: RecordedPullRequestSender::Unknown { .. }, .. }
+            | Self::Push { .. }
+            | Self::Manual { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_prior_human_push(&self) -> bool {
+        match self {
+            Self::PullRequest {
+                sender:
+                    RecordedPullRequestSender::Bot { prior_human_push }
+                    | RecordedPullRequestSender::Unknown { prior_human_push },
+                ..
+            } => *prior_human_push,
+            Self::PullRequest { sender: RecordedPullRequestSender::Human, .. }
+            | Self::Push { .. }
+            | Self::Manual { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => false,
+        }
+    }
+
+    #[must_use]
+    pub const fn pr_number(&self) -> Option<crate::types::PositiveInteger> {
+        match self {
+            Self::PullRequest { pr_number, .. } => Some(*pr_number),
+            Self::Push { .. } | Self::Manual { .. } | Self::Schedule { .. } | Self::Idle { .. } => {
+                None
+            },
+        }
+    }
+
+    #[must_use]
+    pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
+        match self {
+            Self::Manual { inputs, .. } => Some(inputs),
+            Self::Push { .. }
+            | Self::PullRequest { .. }
+            | Self::Schedule { .. }
+            | Self::Idle { .. } => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
     pub project_id: crate::types::ProjectId,
-    pub trigger: RunTrigger,
+    pub trigger: RecordedRunTrigger,
     pub ref_name: crate::types::GitRefName,
     pub head_sha: crate::types::Commit,
     pub actor: crate::types::GithubActor,
@@ -221,6 +325,7 @@ struct RunRow {
     base_sha: Option<crate::types::Commit>,
     pr_number: Option<crate::types::PositiveInteger>,
     pr_sender_is_bot: Option<bool>,
+    pr_prior_human_push: Option<crate::types::Tautology>,
     actor: crate::types::GithubActor,
     priority: crate::types::ci::RunPriority,
     state: crate::types::RunState,
@@ -248,6 +353,7 @@ impl RunRecord {
             base_sha,
             pr_number,
             pr_sender_is_bot,
+            pr_prior_human_push,
             actor,
             priority,
             state,
@@ -265,28 +371,82 @@ impl RunRecord {
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
         };
-        let trigger = match (trigger_event, pr_number, base_sha, inputs_json) {
-            (crate::types::RunTriggerEvent::Push, None, base_sha, None) => {
-                RunTrigger::Push { base_sha }
+        let pr_prior_human_push = pr_prior_human_push.is_some();
+        let trigger = match (
+            trigger_event,
+            pr_number,
+            base_sha,
+            inputs_json,
+            pr_sender_is_bot,
+            pr_prior_human_push,
+        ) {
+            (crate::types::RunTriggerEvent::Push, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Push { base_sha }
             },
-            (crate::types::RunTriggerEvent::PullRequest, Some(pr_number), Some(base_sha), None)
-                if ref_name.as_str().starts_with("refs/pull/") =>
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                Some(false),
+                false,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && priority == crate::types::ci::RunPriority::Normal =>
             {
-                RunTrigger::PullRequest { pr_number, base_sha, sender_is_bot: pr_sender_is_bot }
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Human,
+                }
             },
-            (crate::types::RunTriggerEvent::Manual, None, base_sha, None) => {
-                RunTrigger::Manual { base_sha, inputs: crate::types::ci::RunInputs::empty() }
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                Some(true),
+                prior_human_push,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+            {
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Bot { prior_human_push },
+                }
             },
-            (crate::types::RunTriggerEvent::Manual, None, base_sha, Some(inputs))
+            (
+                crate::types::RunTriggerEvent::PullRequest,
+                Some(pr_number),
+                Some(base_sha),
+                None,
+                None,
+                prior_human_push,
+            ) if ref_name.as_str().starts_with("refs/pull/")
+                && (!prior_human_push || priority == crate::types::ci::RunPriority::Normal) =>
+            {
+                RecordedRunTrigger::PullRequest {
+                    pr_number,
+                    base_sha,
+                    sender: RecordedPullRequestSender::Unknown { prior_human_push },
+                }
+            },
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Manual {
+                    base_sha,
+                    inputs: crate::types::ci::RunInputs::empty(),
+                }
+            },
+            (crate::types::RunTriggerEvent::Manual, None, base_sha, Some(inputs), None, false)
                 if !inputs.is_empty() =>
             {
-                RunTrigger::Manual { base_sha, inputs }
+                RecordedRunTrigger::Manual { base_sha, inputs }
             },
-            (crate::types::RunTriggerEvent::Schedule, None, base_sha, None) => {
-                RunTrigger::Schedule { base_sha }
+            (crate::types::RunTriggerEvent::Schedule, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Schedule { base_sha }
             },
-            (crate::types::RunTriggerEvent::Idle, None, base_sha, None) => {
-                RunTrigger::Idle { base_sha }
+            (crate::types::RunTriggerEvent::Idle, None, base_sha, None, None, false) => {
+                RecordedRunTrigger::Idle { base_sha }
             },
             _ => return Err(corrupt(format!("run {} has inconsistent trigger fields", *id))),
         };
@@ -1578,6 +1738,16 @@ async fn insert_run(
     let run = RunRecord::from_row(run_row)?;
     assert_eq!(run.project_id, input.project_id);
     assert_eq!(run.head_sha, input.head_sha);
+    if matches!(
+        run.trigger,
+        RecordedRunTrigger::PullRequest { sender: RecordedPullRequestSender::Human, .. }
+    ) {
+        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
+        assert!(!run.trigger.pr_prior_human_push());
+    }
+    if run.trigger.pr_prior_human_push() {
+        assert_eq!(run.priority, crate::types::ci::RunPriority::Normal);
+    }
     let jobs = insert_jobs(connection, run.id, &input.jobs).await?;
     let deploy_waits = steps_waiting_for_deploy_worker(connection, &jobs).await?;
     notify_run_changed(connection, run.id).await?;
@@ -2006,6 +2176,39 @@ pub struct WebhookRefUpdate {
     head_sha: crate::types::Commit,
     previous_sha: Option<crate::types::Commit>,
     follows_tip: bool,
+}
+
+pub async fn record_pr_human_push(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<(), crate::Error> {
+    let inserted = diesel::insert_into(crate::schema::github_pr_human_pushes::table)
+        .values((
+            crate::schema::github_pr_human_pushes::project_id.eq(project_id),
+            crate::schema::github_pr_human_pushes::pr_number.eq(pr_number),
+        ))
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, 1)
+        .await?;
+    assert!(inserted <= 1);
+    Ok(())
+}
+
+pub async fn clear_pr_human_push(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    pr_number: crate::types::PositiveInteger,
+) -> Result<(), crate::Error> {
+    let deleted = diesel::delete(
+        crate::schema::github_pr_human_pushes::table
+            .filter(crate::schema::github_pr_human_pushes::project_id.eq(project_id))
+            .filter(crate::schema::github_pr_human_pushes::pr_number.eq(pr_number)),
+    )
+    .execute_at_most(connection, 1)
+    .await?;
+    assert!(deleted <= 1);
+    Ok(())
 }
 
 pub async fn prepare_webhook_ref(
@@ -3414,6 +3617,7 @@ pub struct TerminatedJobWorker {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TerminatedRunRef {
     pub run_id: crate::types::RunId,
+    pub project_id: crate::types::ProjectId,
     pub trigger_event: crate::types::RunTriggerEvent,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
 }
@@ -4146,6 +4350,7 @@ pub async fn release_unstarted_lease(
             reconcile_run_state_locked(connection, run_row, None).await?;
         let terminated_run = reconciled_run.lifecycle.is_terminal().then_some(TerminatedRunRef {
             run_id: reconciled_run.id,
+            project_id: reconciled_run.project_id,
             trigger_event: reconciled_run.trigger.event(),
             github_check_run_id: reconciled_run.github_check_run_id,
         });
@@ -4435,6 +4640,7 @@ pub async fn expire_stale_leases_detailed(
             if reconciled_run.lifecycle.is_terminal() {
                 terminated_runs.push(TerminatedRunRef {
                     run_id: reconciled_run.id,
+                    project_id: reconciled_run.project_id,
                     trigger_event: reconciled_run.trigger.event(),
                     github_check_run_id: reconciled_run.github_check_run_id,
                 });
@@ -4721,6 +4927,7 @@ pub(crate) async fn release_worker_leases(
             if reconciled_run.lifecycle.is_terminal() {
                 terminated_runs.push(TerminatedRunRef {
                     run_id: reconciled_run.id,
+                    project_id: reconciled_run.project_id,
                     trigger_event: reconciled_run.trigger.event(),
                     github_check_run_id: reconciled_run.github_check_run_id,
                 });

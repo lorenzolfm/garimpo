@@ -1017,6 +1017,16 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveInteger;
+
+    github_pr_human_pushes (project_id, pr_number) {
+        project_id -> Int8,
+        pr_number -> PositiveInteger,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::GitCommit;
 
     github_ref_heads (project_id, ref_name) {
@@ -1779,6 +1789,7 @@ diesel::table! {
     use super::sql_types::PositiveBigint;
     use super::sql_types::RunPriority;
     use super::sql_types::WebhookRole;
+    use super::sql_types::Tautology;
 
     runs (id) {
         id -> Int8,
@@ -1804,6 +1815,7 @@ diesel::table! {
         superseded_by_run_id -> Nullable<Int8>,
         pr_sender_is_bot -> Nullable<Bool>,
         inputs_json -> Nullable<Jsonb>,
+        pr_prior_human_push -> Nullable<Tautology>,
     }
 }
 
@@ -2035,6 +2047,8 @@ diesel::table! {
         last_ci_lease_promoted -> Nullable<Tautology>,
         last_batch_lease_promoted -> Nullable<Tautology>,
         fallback -> Nullable<Tautology>,
+        batch_max_cpu_millicores -> Nullable<PositiveInteger>,
+        batch_max_memory_mib -> Nullable<PositiveInteger>,
     }
 }
 
@@ -2058,6 +2072,7 @@ diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
+diesel::joinable!(github_pr_human_pushes -> projects (project_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(github_webhook_deliveries -> jobs (job_id));

@@ -1974,3 +1974,83 @@ memory_mib = 256
     };
     assert_eq!(c.command_line(), None);
 }
+
+#[test]
+fn parses_pull_request_priority_reset_only_for_closed_and_draft_reopened() {
+    let payload = |action: &str, draft: bool, top: u64, nested: u64| {
+        serde_json::json!({
+            "action": action,
+            "number": top,
+            "pull_request": { "number": nested, "draft": draft },
+            "repository": { "id": 77, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        })
+        .to_string()
+        .into_bytes()
+    };
+
+    let expected = project_config::PullRequestPriorityReset {
+        repository_id: std::num::NonZeroU64::new(77).unwrap(),
+        repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
+        number: std::num::NonZeroU64::new(37).unwrap(),
+    };
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset(
+            "pull_request",
+            &payload("closed", false, 37, 37),
+        ),
+        Some(expected.clone()),
+    );
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset(
+            "pull_request",
+            &payload("closed", true, 37, 37),
+        ),
+        Some(expected.clone()),
+    );
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset(
+            "pull_request",
+            &payload("reopened", true, 37, 37),
+        ),
+        Some(expected),
+    );
+    for (event, action, draft) in [
+        ("pull_request", "reopened", false),
+        ("pull_request", "opened", false),
+        ("pull_request", "synchronize", false),
+        ("pull_request", "labeled", false),
+        ("push", "closed", false),
+    ] {
+        assert_eq!(
+            project_config::parse_pull_request_priority_reset(
+                event,
+                &payload(action, draft, 37, 37),
+            ),
+            None,
+            "{event} {action} draft={draft}",
+        );
+    }
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset(
+            "pull_request",
+            &payload("closed", false, 37, 38),
+        ),
+        None,
+    );
+    let mismatched_base_repo = serde_json::json!({
+        "action": "closed",
+        "number": 37,
+        "pull_request": {
+            "number": 37,
+            "draft": false,
+            "base": { "ref": "main", "repo": { "id": 99 } },
+        },
+        "repository": { "id": 77, "html_url": "https://github.com/lorenzolfm/garimpo" },
+    })
+    .to_string()
+    .into_bytes();
+    assert_eq!(
+        project_config::parse_pull_request_priority_reset("pull_request", &mismatched_base_repo),
+        None,
+    );
+}
