@@ -207,13 +207,15 @@ strategy:
 3. **Tier 3 — Cross-pod Nix daemon observer (`--nix-daemon-observer <socket>`, Step 1b /
    #536, e.g. `homelab-2`):**
    When the worker and `nix-daemon` run in separate Kubernetes pods (sibling PID
-   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon, so every cross-pod
-   handler appears as `nix-daemon 0` and cannot be matched by peer PID. Instead, a small
+   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon. Older handlers can
+   appear as `nix-daemon 0`, so the worker cannot match by peer PID. A small
    read-only sidecar (`garimpo-worker observe-nix-daemon`, reusing the `garimpo-worker`
    image) runs beside `nix-daemon` in the daemon's pod (which already enables
    `shareProcessNamespace: true` as user 1001 with no added capabilities or host mounts):
-   - Every 150 ms, the observer scans `/proc` for `nix-daemon` / `nix daemon` handler
-     processes, measures each handler's builder descendants (`VmRSS`/`VmHWM` and
+   - Every 150 ms, the observer scans `/proc` for direct children of `nix-daemon` or
+     `nix daemon`. On Nix 2.36 a handler can have `comm` equal to `exe` and run as
+     `nix-daemon.worker-0 --stdio --force-trusted --log-format raw --process-ops`.
+     The observer measures each handler's builder descendants (`VmRSS`/`VmHWM` and
      `utime + stime + cutime + cstime` with reaped-child roll-up from the handler's own
      `cutime + cstime`, excluding the idle handler's own RSS), and reads the derivation
      paths currently built by that handler from `/proc/<handler>/fd` build log targets
@@ -236,6 +238,15 @@ strategy:
        CPU time, and cores rather than double-counting.
      - *GitHub runner builds:* counted in the daemon pod's headroom use, and never matched
        to a Garimpo job's size (even if both request the same derivation concurrently).
+   - If a builder such as Postgres becomes a child of the pod's PID 1, prior samples
+     still contribute to the job's peak and CPU totals. Later usage falls outside the
+     handler tree and the daemon tree used for headroom. Cgroup headroom still includes
+     that usage if the process stays in the measured cgroup.
+   - The observer reports gaps on socket reads, including idle periods with no active
+     handler and handlers without a build log. Only the worker knows which build it
+     tried to match. It logs the reason when measurement fails. Both limit each reason
+     to once per minute. After 10 seconds without snapshot progress (twice the maximum
+     sample interval), the worker discards the stale measurement.
    - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
      lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
      within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
@@ -255,8 +266,8 @@ Step 5.
 
 No command lines, file paths, or environment variables ever leave the worker or are logged
 by the measurer. `/proc/<pid>/cmdline` (and macOS `ps` `args`) is only matched in-memory
-against the literal `"nix-daemon <client-pid>"` prefix (or `"nix daemon"` in the observer)
-to identify the daemon/handler PID and is immediately discarded.
+to identify daemon and handler PIDs, including the numbered Nix 2.36 worker command
+above, and is immediately discarded.
 
 The cross-pod observer (`observe-nix-daemon`) binds its Unix socket with mode `0600` by
 default and is strictly read-only at the protocol level: it never reads input bytes from
