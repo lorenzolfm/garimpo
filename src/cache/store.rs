@@ -482,7 +482,7 @@ impl Drop for TempFileGuard {
 struct StreamingZstdVerifier {
     decoder: zstd::stream::raw::Decoder<'static>,
     hasher: sha2::Sha256,
-    buffer: Vec<u8>,
+    buffer: Box<[u8]>,
     total_uncompressed: u64,
     expected_nar_size: u64,
     max_uncompressed_bytes: u64,
@@ -502,7 +502,7 @@ impl StreamingZstdVerifier {
         Ok(Self {
             decoder,
             hasher: sha2::Sha256::new(),
-            buffer: vec![0_u8; HASH_READ_BUFFER_BYTES],
+            buffer: vec![0_u8; HASH_READ_BUFFER_BYTES].into_boxed_slice(),
             total_uncompressed: 0,
             expected_nar_size,
             max_uncompressed_bytes,
@@ -512,26 +512,25 @@ impl StreamingZstdVerifier {
 
     fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), features::nix_cache::NarWriteError> {
         assert_ne!(chunk, b"");
-        let mut offset: usize = 0;
+        assert!(chunk.len() <= features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX);
+        let mut input = zstd::stream::raw::InBuffer::around(chunk);
         loop {
-            if self.finished_frame && offset < chunk.len() {
+            if self.finished_frame {
                 self.decoder.reinit().map_err(|error| {
                     features::nix_cache::NarWriteError::InvalidData(format!(
                         "decompressing uploaded NAR: {error}"
                     ))
                 })?;
-                self.finished_frame = false;
             }
-            let mut input = zstd::stream::raw::InBuffer::around(&chunk[offset..]);
-            let mut output = zstd::stream::raw::OutBuffer::around(&mut self.buffer);
+            let previous = input.pos();
+            let mut output = zstd::stream::raw::OutBuffer::around(&mut self.buffer[..]);
             let hint = self.decoder.run(&mut input, &mut output).map_err(|error| {
                 features::nix_cache::NarWriteError::InvalidData(format!(
                     "decompressing uploaded NAR: {error}"
                 ))
             })?;
-            let read = input.pos();
             let written = output.pos();
-            offset += read;
+            assert!(input.pos() >= previous);
             if written > 0 {
                 assert!(written <= self.buffer.len());
                 let written_u64 = u64::try_from(written).unwrap_or(u64::MAX);
@@ -549,13 +548,12 @@ impl StreamingZstdVerifier {
                 }
                 self.hasher.update(&self.buffer[..written]);
             }
-            if hint == 0 {
-                self.finished_frame = true;
-            }
-            if offset == chunk.len() && (written == 0 || self.finished_frame) {
-                break;
-            }
-            if read == 0 && written == 0 && hint != 0 {
+            self.finished_frame = hint == 0;
+            if input.pos() == chunk.len() {
+                if self.finished_frame || written < self.buffer.len() {
+                    break;
+                }
+            } else if input.pos() == previous && written == 0 {
                 return Err(features::nix_cache::NarWriteError::InvalidData(
                     "zstd decoder made no progress".to_owned(),
                 ));
@@ -806,22 +804,12 @@ mod tests {
             state ^= state << 17;
             *chunk = state.to_le_bytes();
         }
-        let mut compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
-        while compressed.len() < target_compressed_bytes {
-            let extra = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
-            compressed.extend_from_slice(&extra);
-            raw.extend_from_slice(&raw.clone());
-        }
-        let nar_digest: [u8; database::types::SHA256_BYTES] = sha2::Sha256::digest(&raw).into();
-        let file_digest: [u8; database::types::SHA256_BYTES] =
-            sha2::Sha256::digest(&compressed).into();
-        let nar_sha256 = database::types::Sha256Digest::from(nar_digest);
-        let file_sha256 = database::types::Sha256Digest::from(file_digest);
-        let expected_nar_size =
-            database::types::PositiveBigint::try_from(i64::try_from(raw.len()).unwrap()).unwrap();
-        let expected_file_size =
-            database::types::PositiveBigint::try_from(i64::try_from(compressed.len()).unwrap())
-                .unwrap();
+        let compressed = zstd::stream::encode_all(raw.as_slice(), 1).unwrap();
+        assert!(compressed.len() >= target_compressed_bytes);
+        let nar_sha256 = sha256_digest(&raw);
+        let file_sha256 = sha256_digest(&compressed);
+        let expected_nar_size = positive_len(raw.len());
+        let expected_file_size = positive_len(compressed.len());
 
         let root = std::env::temp_dir().join(format!("cache-bench-{}", uuid::Uuid::new_v4()));
         let store = crate::cache::store::LocalNarStore::new(root.clone());
@@ -842,7 +830,7 @@ mod tests {
             )
         });
 
-        let chunk_size = 256 * 1024;
+        let chunk_size = features::nix_cache::UPLOAD_NAR_CHUNK_BYTES_MAX;
         for slice in compressed.chunks(chunk_size) {
             tx.send(features::nix_cache::NarUploadChunk::Data(slice.to_vec())).await.unwrap();
             tokio::time::sleep(std::time::Duration::from_micros(500)).await;
@@ -936,8 +924,12 @@ mod tests {
         multi_frame.extend_from_slice(&frame_a);
         multi_frame.extend_from_slice(&frame_b);
 
-        for (raw, compressed) in [(&raw_a, &frame_a), (&combined_raw, &multi_frame)] {
-            let chunks: Vec<Vec<u8>> = compressed.chunks(64).map(<[u8]>::to_vec).collect();
+        for (raw, compressed, chunk_size) in [
+            (&raw_a, &frame_a, 1),
+            (&combined_raw, &multi_frame, frame_a.len()),
+            (&combined_raw, &multi_frame, multi_frame.len()),
+        ] {
+            let chunks: Vec<Vec<u8>> = compressed.chunks(chunk_size).map(<[u8]>::to_vec).collect();
             let (guard, timings) = run_receive(
                 &store,
                 sha256_digest(raw),
@@ -956,50 +948,28 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    #[test]
-    fn receive_verified_nar_rejects_corrupt_stream_before_finish_and_cleans_temp() {
+    #[tokio::test]
+    async fn receive_verified_nar_rejects_corrupt_stream_before_finish_and_cleans_temp() {
         let root = std::env::temp_dir().join(format!("cache-corrupt-{}", uuid::Uuid::new_v4()));
         let store = crate::cache::store::LocalNarStore::new(root.clone());
         store.ensure_ready().unwrap();
 
         let bad_payload = b"not a valid zstd stream at all";
-        let extra_chunk = b"more bytes that should never be accepted";
-        let total_len = bad_payload.len() + extra_chunk.len();
-        let mut full = Vec::with_capacity(total_len);
-        full.extend_from_slice(bad_payload);
-        full.extend_from_slice(extra_chunk);
-
         let (tx, rx) = tokio::sync::mpsc::channel(1);
-        let store_clone = store.clone();
-        let file_sha = sha256_digest(&full);
-        let nar_sha = sha256_digest(b"expected-nar");
-        let handle = std::thread::spawn(move || {
+        let writer = tokio::task::spawn_blocking(move || {
             super::receive_verified_nar(
-                &store_clone,
-                nar_sha,
+                &store,
+                sha256_digest(b"expected-nar"),
                 positive_len(12),
-                file_sha,
-                positive_len(total_len),
+                sha256_digest(bad_payload),
+                positive_len(bad_payload.len()),
                 rx,
             )
         });
 
-        tx.blocking_send(features::nix_cache::NarUploadChunk::Data(bad_payload.to_vec())).unwrap();
-        let mut channel_closed_early = false;
-        for _ in 0..16 {
-            if tx
-                .blocking_send(features::nix_cache::NarUploadChunk::Data(extra_chunk.to_vec()))
-                .is_err()
-            {
-                channel_closed_early = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        assert!(channel_closed_early, "writer should drop receiver before Finish on corrupt chunk");
-        drop(tx);
-
-        let result = handle.join().unwrap();
+        tx.send(features::nix_cache::NarUploadChunk::Data(bad_payload.to_vec())).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), tx.closed()).await.unwrap();
+        let result = writer.await.unwrap();
         assert!(matches!(result, Err(features::nix_cache::NarWriteError::InvalidData(_))));
         assert_tmp_dir_empty(&root);
 
