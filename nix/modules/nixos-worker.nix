@@ -1235,7 +1235,7 @@ in
             WorkingDirectory = cfg.stateDir;
             ExecStart = lib.getExe launcherScript;
             TimeoutStopSec = "${toString cfg.timeoutStopSec}s";
-            KillMode = "control-group";
+            KillMode = "mixed";
             UMask = "0077";
 
             Nice = res.nice;

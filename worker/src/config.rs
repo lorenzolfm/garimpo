@@ -22,6 +22,7 @@ pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 pub const MAX_WHEN_PATHS: usize = 64;
+pub const MAX_EXEMPT_REASON_LEN: usize = 256;
 pub const MAX_STEP_CACHES: usize = 16;
 pub const MAX_CACHE_PATHS: usize = 32;
 pub const MAX_CACHE_RESTORE_KEYS: usize = 16;
@@ -40,6 +41,7 @@ const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_NIX_TIMEOUTS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
+const _: () = assert!(MAX_EXEMPT_REASON_LEN > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
 const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
@@ -85,6 +87,7 @@ pub enum ConfigError {
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
     InvalidNixTimeout { output: String, secs: u32, max_secs: u32 },
+    InvalidExemptReason { job: String, reason: &'static str },
     InvalidRetries { step: String, retries: u32 },
     ConflictingRetries { step: String },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
@@ -167,6 +170,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::InvalidNixTimeout { output, secs, max_secs } => {
                 write!(f, "nix.timeout_secs.{output:?}={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidExemptReason { job, reason } => {
+                write!(f, "deploy_gate_exempt of {job:?} {reason}")
             },
             Self::InvalidRetries { step, retries } => {
                 write!(f, "step {step:?} retries={retries} must be within 0..=3")
@@ -922,12 +928,35 @@ pub enum SandboxMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExemptReason(String);
+
+impl ExemptReason {
+    pub fn parse(job: &str, raw: &str) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidExemptReason { job: job.to_owned(), reason };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_EXEMPT_REASON_LEN {
+            return Err(invalid("must give a reason of 1..=256 bytes"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(invalid("must be one line without control characters"));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixConfig {
     pub enabled: bool,
     pub systems: Vec<crate::NixSystem>,
     pub extra_outputs: Vec<FlakeAttr>,
     pub rebuild_outputs: Vec<FlakeAttr>,
     pub timeout_secs: std::collections::BTreeMap<FlakeAttr, JobTimeout>,
+    pub deploy_gate_exempt: std::collections::BTreeMap<FlakeAttr, ExemptReason>,
     pub eval_workers: Option<std::num::NonZeroU16>,
     pub max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -940,6 +969,7 @@ impl Default for NixConfig {
             extra_outputs: Vec::new(),
             rebuild_outputs: Vec::new(),
             timeout_secs: std::collections::BTreeMap::new(),
+            deploy_gate_exempt: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         }
@@ -959,14 +989,31 @@ impl NixConfig {
 
     #[must_use]
     pub fn timeout_secs_for(&self, attr: &str, system: crate::NixSystem) -> Option<JobTimeout> {
-        self.timeout_secs
-            .iter()
-            .filter(|(configured, _)| configured.names_output(attr, system))
-            .max_by_key(|(configured, _)| {
-                (configured.expand_for_system(system) == attr, configured.as_str() == attr)
-            })
-            .map(|(_, &secs)| secs)
+        most_specific(&self.timeout_secs, attr, system).copied()
     }
+
+    #[must_use]
+    pub fn deploy_gate_exemption(
+        &self,
+        attr: &str,
+        system: crate::NixSystem,
+    ) -> Option<&ExemptReason> {
+        most_specific(&self.deploy_gate_exempt, attr, system)
+    }
+}
+
+fn most_specific<'a, T>(
+    outputs: &'a std::collections::BTreeMap<FlakeAttr, T>,
+    attr: &str,
+    system: crate::NixSystem,
+) -> Option<&'a T> {
+    outputs
+        .iter()
+        .filter(|(configured, _)| configured.names_output(attr, system))
+        .max_by_key(|(configured, _)| {
+            (configured.expand_for_system(system) == attr, configured.as_str() == attr)
+        })
+        .map(|(_, value)| value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1240,6 +1287,7 @@ pub struct StepConfig {
     pub timeout: JobTimeout,
     pub max_attempts: StepMaxAttempts,
     pub allow_failure: bool,
+    pub deploy_gate_exempt: Option<ExemptReason>,
     pub env: std::collections::BTreeMap<EnvKey, String>,
     pub secrets: Vec<SecretName>,
     pub action: StepAction,
@@ -1636,12 +1684,19 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         timeout_secs.insert(output, timeout);
     }
 
+    let mut deploy_gate_exempt = std::collections::BTreeMap::new();
+    for (attr, reason) in raw.deploy_gate_exempt {
+        let reason = ExemptReason::parse(&attr, &reason)?;
+        deploy_gate_exempt.insert(FlakeAttr::parse(&attr)?, reason);
+    }
+
     Ok(NixConfig {
         enabled: raw.enabled,
         systems,
         extra_outputs,
         rebuild_outputs,
         timeout_secs,
+        deploy_gate_exempt,
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
@@ -1992,6 +2047,11 @@ fn parse_step_config(
         secrets.push(secret);
     }
 
+    let deploy_gate_exempt = match raw.deploy_gate_exempt {
+        Some(reason) => Some(ExemptReason::parse(name.as_str(), &reason)?),
+        None => None,
+    };
+
     let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
     let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
     let raw_junit = match raw.junit_reports {
@@ -2032,6 +2092,7 @@ fn parse_step_config(
         timeout,
         max_attempts,
         allow_failure: raw.allow_failure,
+        deploy_gate_exempt,
         env,
         secrets,
         action,
@@ -2464,6 +2525,8 @@ struct RawNixConfig {
     rebuild_outputs: Vec<String>,
     #[serde(default)]
     timeout_secs: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    deploy_gate_exempt: std::collections::BTreeMap<String, String>,
     eval_workers: Option<std::num::NonZeroU16>,
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -2483,6 +2546,7 @@ struct RawStepConfig {
     retries: Option<u32>,
     #[serde(default)]
     allow_failure: bool,
+    deploy_gate_exempt: Option<String>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -2512,6 +2576,7 @@ impl RawStepConfig {
             max_attempts: _,
             retries: _,
             allow_failure: _,
+            deploy_gate_exempt: _,
             env,
             secrets: _,
             command,
@@ -2866,6 +2931,44 @@ read_only_workspace = true
         let push_steps: Vec<&str> =
             config.matching_steps(&push_main).iter().map(|s| s.name.as_str()).collect();
         assert!(push_steps.contains(&"publish-ghcr"));
+    }
+
+    #[test]
+    fn a_deploy_gate_exemption_needs_a_short_reason() {
+        let step = |reason: &str| {
+            format!("[[steps]]\nname = 'a'\ncommand = 'true'\ndeploy_gate_exempt = {reason}\n")
+        };
+        let output = |reason: &str| format!("[nix.deploy_gate_exempt]\nimage = {reason}\n");
+        let long = format!("'{}'", "x".repeat(crate::config::MAX_EXEMPT_REASON_LEN + 1));
+        let raws: [&dyn Fn(&str) -> String; 2] = [&step, &output];
+        for raw in raws {
+            assert!(crate::config::CiConfig::parse_toml(&raw("'only advice'")).is_ok());
+            for reason in ["''", "'  '", r#""two\nlines""#, long.as_str()] {
+                assert!(
+                    matches!(
+                        crate::config::CiConfig::parse_toml(&raw(reason)),
+                        Err(crate::config::ConfigError::InvalidExemptReason { .. })
+                    ),
+                    "{reason}"
+                );
+            }
+            assert!(crate::config::CiConfig::parse_toml(&raw("true")).is_err());
+        }
+    }
+
+    #[test]
+    fn the_exemption_of_the_full_attribute_wins() {
+        let config = crate::config::CiConfig::parse_toml(
+            "[nix.deploy_gate_exempt]\nimage = 'short'\n'packages.{system}.image' = 'full'\n",
+        )
+        .unwrap();
+        let reason = |attr: &str| {
+            let system = crate::NixSystem::X86_64Linux;
+            config.nix.deploy_gate_exemption(attr, system).map(crate::config::ExemptReason::as_str)
+        };
+        assert_eq!(reason("packages.x86_64-linux.image"), Some("full"));
+        assert_eq!(reason("checks.x86_64-linux.image"), Some("short"));
+        assert_eq!(reason("checks.x86_64-linux.test"), None);
     }
 
     #[test]

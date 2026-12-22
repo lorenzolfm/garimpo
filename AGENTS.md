@@ -178,6 +178,8 @@ is broken.
 
 - Add each new check, extra output and ordinary step to both `needs` lists. Add a package to
   `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
+  garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix` also
+  rejects unknown names and covers `publish-batch-images`, which never runs on a push.
   `deploy` references all four service images, `serviceClosures` references the service binaries
   and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
   `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path

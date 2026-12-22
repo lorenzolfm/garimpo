@@ -3,6 +3,7 @@ pub mod batch;
 pub mod changed_files;
 pub mod config;
 pub mod daemon_observer;
+pub mod deploy_gates;
 pub mod gate;
 pub mod headroom;
 pub mod init;

@@ -1022,6 +1022,17 @@ pub fn parse_eval_job_line(
     }))
 }
 
+#[must_use]
+pub fn job_aliases(discovered: &[DiscoveredNixJob]) -> std::collections::BTreeMap<&str, &str> {
+    let mut aliases = std::collections::BTreeMap::new();
+    for job in discovered {
+        aliases.insert(job.job_name.as_str(), job.job_name.as_str());
+        aliases.insert(job.flake_attr.as_str(), job.job_name.as_str());
+        aliases.entry(job.short_name.as_str()).or_insert(job.job_name.as_str());
+    }
+    aliases
+}
+
 const EVAL_TARGET_CONCURRENCY_MAX: u16 = 4;
 
 const _: () = assert!(EVAL_TARGET_CONCURRENCY_MAX > 0);
@@ -1724,6 +1735,7 @@ mod tests {
                 crate::config::FlakeAttr::parse("default").unwrap(),
                 crate::config::JobTimeout::try_from(5_400).unwrap(),
             )]),
+            deploy_gate_exempt: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         };
