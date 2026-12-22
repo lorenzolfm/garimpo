@@ -1022,6 +1022,17 @@ pub fn parse_eval_job_line(
     }))
 }
 
+#[must_use]
+pub fn job_aliases(discovered: &[DiscoveredNixJob]) -> std::collections::BTreeMap<&str, &str> {
+    let mut aliases = std::collections::BTreeMap::new();
+    for job in discovered {
+        aliases.insert(job.job_name.as_str(), job.job_name.as_str());
+        aliases.insert(job.flake_attr.as_str(), job.job_name.as_str());
+        aliases.entry(job.short_name.as_str()).or_insert(job.job_name.as_str());
+    }
+    aliases
+}
+
 const EVAL_TARGET_CONCURRENCY_MAX: u16 = 4;
 
 const _: () = assert!(EVAL_TARGET_CONCURRENCY_MAX > 0);

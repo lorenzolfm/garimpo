@@ -37,18 +37,28 @@ fn steps_of_push<'a>(
     Ok(steps)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Gate<'a> {
+    Step(&'a str),
+    Output(&'a str),
+}
+
 fn waits_for<'a>(
     deploy: &'a crate::config::StepConfig,
     steps: &std::collections::BTreeMap<&'a str, &'a crate::config::StepConfig>,
-) -> std::collections::BTreeSet<&'a str> {
+    aliases: &std::collections::BTreeMap<&'a str, &'a str>,
+) -> std::collections::BTreeSet<Gate<'a>> {
     let mut waited = std::collections::BTreeSet::new();
     let mut pending = vec![deploy];
     while let Some(step) = pending.pop() {
         for need in &step.needs {
-            if !waited.insert(need.as_str()) {
+            let Some(&needed) = steps.get(need.as_str()) else {
+                if let Some(&output) = aliases.get(need.as_str()) {
+                    waited.insert(Gate::Output(output));
+                }
                 continue;
-            }
-            if let Some(&needed) = steps.get(need.as_str())
+            };
+            if waited.insert(Gate::Step(needed.name.as_str()))
                 && needed.when.status == crate::config::StepWhenStatus::OnSuccess
                 && !needed.allow_failure
             {
@@ -56,7 +66,10 @@ fn waits_for<'a>(
             }
         }
     }
-    assert!(!waited.contains(deploy.name.as_str()), "ci.toml steps have no dependency cycle");
+    assert!(
+        !waited.contains(&Gate::Step(deploy.name.as_str())),
+        "ci.toml steps have no dependency cycle"
+    );
     waited
 }
 
@@ -85,15 +98,16 @@ pub fn check(
     let ordered = steps_of_push(config, default_branch)?;
     let steps: std::collections::BTreeMap<&str, &crate::config::StepConfig> =
         ordered.iter().map(|&step| (step.name.as_str(), step)).collect();
-    let mut short_names = std::collections::BTreeMap::new();
-    for job in discovered {
-        short_names.entry(job.short_name.as_str()).or_insert(job.job_name.as_str());
-    }
+    let aliases = crate::nix::job_aliases(discovered);
+    let runs_after_success = |step: &&&crate::config::StepConfig| {
+        step.when.status != crate::config::StepWhenStatus::OnFailure
+    };
 
     let mut exemptions = Vec::new();
     let mut problems = Vec::new();
-    for deploy in ordered.iter().filter(|step| !step.secrets.is_empty()) {
-        let waited = waits_for(deploy, &steps);
+    for deploy in ordered.iter().filter(runs_after_success).filter(|step| !step.secrets.is_empty())
+    {
+        let waited = waits_for(deploy, &steps, &aliases);
         let after = run_after(deploy, &ordered);
         let mut missing = Vec::new();
         let mut judge = |job: &str, exempt: Option<&crate::config::ExemptReason>| match exempt {
@@ -106,16 +120,13 @@ pub fn check(
         };
         for job in discovered {
             let name = job.job_name.as_str();
-            let by_short_name = short_names.get(job.short_name.as_str()) == Some(&name)
-                && waited.contains(job.short_name.as_str());
-            if !by_short_name && !waited.contains(name) && !waited.contains(job.flake_attr.as_str())
-            {
+            if !waited.contains(&Gate::Output(name)) {
                 judge(name, config.nix.deploy_gate_exemption(&job.flake_attr, job.system));
             }
         }
-        for step in &ordered {
+        for step in ordered.iter().filter(runs_after_success) {
             let name = step.name.as_str();
-            if !waited.contains(name) && !after.contains(name) {
+            if !waited.contains(&Gate::Step(name)) && !after.contains(name) {
                 judge(name, step.deploy_gate_exempt.as_ref());
             }
         }
@@ -292,5 +303,27 @@ mod tests {
         ] {
             assert_eq!(check_in(&context, &broken).is_err(), rejected, "{context:?}");
         }
+    }
+
+    #[test]
+    fn a_need_names_the_step_before_the_output_with_the_same_last_name() {
+        let image = "[[steps]]\nname = \"image\"\ncommand = \"true\"\n";
+        let error = check(&deploy(r#""clippy", "test", "image""#, image)).unwrap_err();
+        assert!(error.contains("does not need `packages.x86_64-linux.image`."), "{error}");
+        let both = r#""clippy", "test", "image", "packages.x86_64-linux.image""#;
+        assert_eq!(check(&deploy(both, image)), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn leaves_out_steps_that_run_only_after_a_failure() {
+        let report = |secrets: &str| {
+            format!(
+                "{LINT}[[steps]]\nname = \"report\"\ncommand = \"true\"\nneeds = [\"test\"]\n\
+                 when.status = \"on_failure\"\n{secrets}\n"
+            )
+        };
+        assert_eq!(check(&deploy(ALL, &report(""))), Ok(Vec::new()));
+        assert_eq!(check(&deploy(ALL, &report("secrets = [\"TOKEN\"]"))), Ok(Vec::new()));
+        assert!(check(&deploy(r#""clippy", "image", "lint""#, &report(""))).is_err());
     }
 }

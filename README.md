@@ -161,6 +161,10 @@ of the job, no other job of the run starts, and `garimpo / all` fails.
   another `when.status` than `"on_success"`. One step can thus collect more than 64 jobs.
 - A step with `when.paths` counts even if no file matches. A deploy that needs it is skipped with it,
   so exempt it or remove `when.paths`.
+- A step with `when.status = "on_failure"` is left out, also if it has secrets. A deploy that needs it
+  is skipped whenever everything passes.
+- A deploy with `when.status = "always"` waits for its needs but also runs after one of them fails, so
+  this rule can't protect it.
 - Two deploys must also be in order, or one needs a reason. A step that needs the deploy is left out.
 - The mutation run of `[mutation_diff]` is left out, because no step can need it.
 - A name under `nix.deploy_gate_exempt` matches like one under `nix.timeout_secs`. A reason has up to

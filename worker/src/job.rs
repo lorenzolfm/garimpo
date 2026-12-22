@@ -3200,8 +3200,7 @@ fn plan_eval_jobs(
     changed_files: &crate::changed_files::ChangedFiles,
 ) -> Result<PlannedEvalJobs, String> {
     let mut external_names = std::collections::BTreeSet::new();
-    let mut nix_aliases: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+    let nix_aliases = crate::nix::job_aliases(discovered);
     let mut planned = Vec::with_capacity(discovered.len() + config.steps.len());
     let mut seen_names = std::collections::BTreeSet::new();
     seen_names.insert(eval_job.name.clone());
@@ -3217,9 +3216,6 @@ fn plan_eval_jobs(
         external_names.insert(nix_job.job_name.clone());
         external_names.insert(nix_job.short_name.clone());
         external_names.insert(nix_job.flake_attr.clone());
-        nix_aliases.insert(nix_job.job_name.clone(), nix_job.job_name.clone());
-        nix_aliases.insert(nix_job.flake_attr.clone(), nix_job.job_name.clone());
-        nix_aliases.entry(nix_job.short_name.clone()).or_insert_with(|| nix_job.job_name.clone());
 
         let report = nix_job
             .to_eval_report(".", &eval_job.required_labels)
@@ -3307,7 +3303,7 @@ fn plan_eval_jobs(
             let resolved = if included_steps.contains(dep_str) {
                 dep_str.to_owned()
             } else if let Some(canonical) = nix_aliases.get(dep_str) {
-                canonical.clone()
+                (*canonical).to_owned()
             } else {
                 return Err(format!(
                     "ci.toml step `{step_name}` depends on unknown job `{dep_str}`"

@@ -975,13 +975,7 @@ impl NixConfig {
 
     #[must_use]
     pub fn timeout_secs_for(&self, attr: &str, system: crate::NixSystem) -> Option<JobTimeout> {
-        self.timeout_secs
-            .iter()
-            .filter(|(configured, _)| configured.names_output(attr, system))
-            .max_by_key(|(configured, _)| {
-                (configured.expand_for_system(system) == attr, configured.as_str() == attr)
-            })
-            .map(|(_, &secs)| secs)
+        most_specific(&self.timeout_secs, attr, system).copied()
     }
 
     #[must_use]
@@ -990,11 +984,22 @@ impl NixConfig {
         attr: &str,
         system: crate::NixSystem,
     ) -> Option<&ExemptReason> {
-        self.deploy_gate_exempt
-            .iter()
-            .find(|(configured, _)| configured.names_output(attr, system))
-            .map(|(_, reason)| reason)
+        most_specific(&self.deploy_gate_exempt, attr, system)
     }
+}
+
+fn most_specific<'a, T>(
+    outputs: &'a std::collections::BTreeMap<FlakeAttr, T>,
+    attr: &str,
+    system: crate::NixSystem,
+) -> Option<&'a T> {
+    outputs
+        .iter()
+        .filter(|(configured, _)| configured.names_output(attr, system))
+        .max_by_key(|(configured, _)| {
+            (configured.expand_for_system(system) == attr, configured.as_str() == attr)
+        })
+        .map(|(_, value)| value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -2647,6 +2652,21 @@ read_only_workspace = true
             }
             assert!(crate::config::CiConfig::parse_toml(&raw("true")).is_err());
         }
+    }
+
+    #[test]
+    fn the_exemption_of_the_full_attribute_wins() {
+        let config = crate::config::CiConfig::parse_toml(
+            "[nix.deploy_gate_exempt]\nimage = 'short'\n'packages.{system}.image' = 'full'\n",
+        )
+        .unwrap();
+        let reason = |attr: &str| {
+            let system = crate::NixSystem::X86_64Linux;
+            config.nix.deploy_gate_exemption(attr, system).map(crate::config::ExemptReason::as_str)
+        };
+        assert_eq!(reason("packages.x86_64-linux.image"), Some("full"));
+        assert_eq!(reason("checks.x86_64-linux.image"), Some("short"));
+        assert_eq!(reason("checks.x86_64-linux.test"), None);
     }
 
     #[test]
