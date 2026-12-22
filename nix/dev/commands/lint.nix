@@ -40,6 +40,8 @@ let
       ".gitkeep"
       ".prettierignore"
       ".prettierrc"
+      "LICENSE"
+      "NOTICE"
       "llms.txt"
     ];
     directories = [
