@@ -67,7 +67,10 @@ Who may receive a project secret, and where, is the server's decision:
   fails without reaching a worker.
 - The worker has the label `deploy`. It gets no other job, whatever labels the job asks for, so no
   code from a pull request reaches its Nix store. The worker checks this again for each lease.
-- A deploy neither reads from nor uploads to a Garimpo cache.
+- A deploy can't upload to a Garimpo cache, and reads only its flake inputs from one. The server
+  sends just content-addressed paths without references, and the deploy worker accepts one only if it
+  has the hash in the commit's `flake.lock`. See
+  [what crosses over](worker.md#flake-inputs-of-a-deploy).
 
 Anyone who can push to a matching branch or tag can use its secrets, so protect those refs. See
 [how to run a deploy worker](worker.md#steps-with-secrets).

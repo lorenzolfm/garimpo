@@ -689,6 +689,7 @@ pub enum JobLifecycle {
 pub enum WorkerLostReason {
     LeaseLost { summary_markdown: Option<crate::types::SummaryMarkdown> },
     InfraFailed { summary_markdown: crate::types::SummaryMarkdown },
+    NetworkFailed { summary_markdown: crate::types::SummaryMarkdown },
 }
 
 impl WorkerLostReason {
@@ -696,7 +697,9 @@ impl WorkerLostReason {
     pub const fn summary_markdown(&self) -> Option<&crate::types::SummaryMarkdown> {
         match self {
             Self::LeaseLost { summary_markdown } => summary_markdown.as_ref(),
-            Self::InfraFailed { summary_markdown } => Some(summary_markdown),
+            Self::InfraFailed { summary_markdown } | Self::NetworkFailed { summary_markdown } => {
+                Some(summary_markdown)
+            },
         }
     }
 }
@@ -838,6 +841,14 @@ impl JobRecord {
     }
 
     #[must_use]
+    pub const fn failed_on_the_network(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            JobLifecycle::WorkerLost { reason: WorkerLostReason::NetworkFailed { .. }, .. }
+        )
+    }
+
+    #[must_use]
     pub fn mutation_diff_spec(&self) -> Option<MutationDiffSpec> {
         if self.kind != crate::types::JobKind::Mutation {
             return None;
@@ -874,6 +885,7 @@ struct JobRow {
     max_attempts: crate::types::ci::MaxAttempts,
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
     lost_lease_terminal: Option<crate::types::Tautology>,
+    network_failure: Option<crate::types::Tautology>,
     worker_id: Option<crate::types::WorkerId>,
     lease_lane: Option<crate::types::JobLeaseLane>,
     require_build_slot: Option<crate::types::Tautology>,
@@ -914,6 +926,7 @@ impl JobRecord {
             max_attempts,
             lost_on_workers,
             lost_lease_terminal,
+            network_failure,
             worker_id,
             lease_lane,
             require_build_slot,
@@ -972,6 +985,13 @@ impl JobRecord {
                 || summary_markdown.is_none())
         {
             return Err(corrupt(format!("job {} has invalid lost_lease_terminal fields", *id)));
+        }
+        if network_failure.is_some()
+            && (state != crate::types::JobState::WorkerLost
+                || lost_lease_terminal.is_some()
+                || summary_markdown.is_none())
+        {
+            return Err(corrupt(format!("job {} has invalid network_failure fields", *id)));
         }
         if let Some(ref lost) = lost_on_workers {
             if kind.is_batch() {
@@ -1244,7 +1264,11 @@ impl JobRecord {
                 let reason = if lost_lease_terminal.is_some() {
                     WorkerLostReason::LeaseLost { summary_markdown }
                 } else if let Some(summary) = summary_markdown {
-                    WorkerLostReason::InfraFailed { summary_markdown: summary }
+                    if network_failure.is_some() {
+                        WorkerLostReason::NetworkFailed { summary_markdown: summary }
+                    } else {
+                        WorkerLostReason::InfraFailed { summary_markdown: summary }
+                    }
                 } else {
                     WorkerLostReason::LeaseLost { summary_markdown: None }
                 };
@@ -5628,6 +5652,9 @@ pub enum JobCompletion {
     InfraFailed {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+    NetworkFailed {
+        summary_markdown: crate::types::SummaryMarkdown,
+    },
     Incomplete {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
@@ -5635,6 +5662,12 @@ pub enum JobCompletion {
         exit_code: Option<i32>,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+}
+
+impl JobCompletion {
+    const fn is_infrastructure(&self) -> bool {
+        matches!(self, Self::InfraFailed { .. } | Self::NetworkFailed { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5749,7 +5782,7 @@ async fn try_requeue_job(
     resources: Option<&JobAttemptResourceReport>,
 ) -> Result<Option<CompleteJobOutcome>, crate::Error> {
     let now = connection.now();
-    let infrastructure = matches!(completion, JobCompletion::InfraFailed { .. });
+    let infrastructure = completion.is_infrastructure();
     let prior_started_at: Option<time::OffsetDateTime> = if !infrastructure
         && resources.is_none_or(|report| report.usage.wall_time_ms().is_none())
     {
@@ -5925,18 +5958,20 @@ pub async fn complete_job_with_summary(
         JobCompletion::Failed { .. }
             | JobCompletion::TimedOut { .. }
             | JobCompletion::InfraFailed { .. }
+            | JobCompletion::NetworkFailed { .. }
     ) && let Some(requeued) =
         try_requeue_job(connection, &run_row, worker_id, job_id, lease_id, completion, resources)
             .await?
     {
         return Ok(requeued);
     }
-    let (summary_json, root_flake_has_x86_64_linux_checks) =
-        if matches!(completion, JobCompletion::InfraFailed { .. }) {
-            (None, None)
-        } else {
-            (summary_json, root_flake_has_x86_64_linux_checks)
-        };
+    let (summary_json, root_flake_has_x86_64_linux_checks) = if completion.is_infrastructure() {
+        (None, None)
+    } else {
+        (summary_json, root_flake_has_x86_64_linux_checks)
+    };
+    let network_failure = matches!(completion, JobCompletion::NetworkFailed { .. })
+        .then_some(crate::types::Tautology);
     let infra_summary;
     let (target_state, exit_code, summary_markdown, allowed_states, required_kind): (
         crate::types::JobState,
@@ -5962,6 +5997,17 @@ pub async fn complete_job_with_summary(
                 None,
             )
         },
+        JobCompletion::NetworkFailed { summary_markdown } => (
+            crate::types::JobState::WorkerLost,
+            None,
+            Some(summary_markdown),
+            &[
+                crate::types::JobState::Leased,
+                crate::types::JobState::Running,
+                crate::types::JobState::Stopping,
+            ],
+            None,
+        ),
         JobCompletion::Succeeded { summary_markdown } => (
             crate::types::JobState::Succeeded,
             Some(0),
@@ -6042,6 +6088,7 @@ pub async fn complete_job_with_summary(
         crate::schema::jobs::exit_code.eq(exit_code),
         crate::schema::jobs::summary_markdown.eq(summary_markdown),
         summary_json.map(|value| crate::schema::jobs::summary_json.eq(value)),
+        crate::schema::jobs::network_failure.eq(network_failure),
         crate::schema::jobs::updated_at.eq(now),
     ))
     .returning(JobRow::as_select())
@@ -7390,6 +7437,7 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::max_attempts.eq(next_max),
                 crate::schema::jobs::lost_on_workers.eq(None::<crate::types::ci::LostWorkers>),
                 crate::schema::jobs::lost_lease_terminal.eq(None::<crate::types::Tautology>),
+                crate::schema::jobs::network_failure.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),

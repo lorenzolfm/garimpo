@@ -142,7 +142,12 @@ impl Drop for Stopper {
 
 #[derive(Debug)]
 pub enum StepEnd {
-    Exited { status: std::process::ExitStatus, stdout_tail: Vec<u8>, stderr_tail: Vec<u8> },
+    Exited {
+        status: std::process::ExitStatus,
+        stdout_tail: Vec<u8>,
+        stderr_tail: Vec<u8>,
+        fetch_failure: Option<crate::network_fetch::FetchFailure>,
+    },
     SpawnFailed(std::io::Error),
     WaitFailed(std::io::Error),
     Stopped(StopCause),
@@ -297,6 +302,18 @@ impl ReadTimes {
     }
 }
 
+type SharedFetchScanner =
+    std::sync::Arc<std::sync::Mutex<Option<crate::network_fetch::StderrScanner>>>;
+
+fn push_to_fetch_scanner(scanner: Option<&SharedFetchScanner>, bytes: &[u8]) {
+    if let Some(shared) = scanner
+        && let Some(scanner) =
+            shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_mut()
+    {
+        scanner.push(bytes);
+    }
+}
+
 async fn read_into(
     mut reader: impl tokio::io::AsyncRead + Unpin,
     stream: crate::upload::Stream,
@@ -304,6 +321,7 @@ async fn read_into(
     masker: std::sync::Arc<crate::secrets::SecretMasker>,
     tail_cap: Option<std::num::NonZeroUsize>,
     observed_drvs: Option<std::sync::Arc<std::sync::Mutex<crate::daemon_observer::ObservedDrvSet>>>,
+    fetch_scanner: Option<SharedFetchScanner>,
 ) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
     let mut times = ReadTimes::default();
@@ -321,6 +339,7 @@ async fn read_into(
                 if let Some(scanner) = drv_scanner.as_mut() {
                     scanner.push(&redacted);
                 }
+                push_to_fetch_scanner(fetch_scanner.as_ref(), &redacted);
                 if let Some(cap) = tail_cap {
                     push_bounded_tail(&mut tail, &redacted, cap);
                 }
@@ -337,6 +356,7 @@ async fn read_into(
         scanner.push(&final_bytes);
         scanner.finish();
     }
+    push_to_fetch_scanner(fetch_scanner.as_ref(), &final_bytes);
     if let Some(cap) = tail_cap {
         push_bounded_tail(&mut tail, &final_bytes, cap);
     }
@@ -450,6 +470,9 @@ async fn run_inner(
     let sampler = measure
         .zip(child_pid)
         .map(|(target, pid)| crate::resources::ResourceSampler::start(pid, target));
+    let fetch_scanner: SharedFetchScanner = std::sync::Arc::new(std::sync::Mutex::new(Some(
+        crate::network_fetch::StderrScanner::new(),
+    )));
     let stdout_reader = child.stdout.take().map(|stdout| {
         tokio::spawn(read_into(
             stdout,
@@ -457,6 +480,7 @@ async fn run_inner(
             logs.clone(),
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
+            None,
             None,
         ))
     });
@@ -468,6 +492,7 @@ async fn run_inner(
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
             observed_drvs,
+            Some(std::sync::Arc::clone(&fetch_scanner)),
         ))
     });
     let attempt_deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
@@ -518,7 +543,12 @@ async fn run_inner(
     };
     let end = match raw_end {
         RawEnd::Exited(status) => {
-            TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail })
+            let scanner =
+                fetch_scanner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            let fetch_failure = scanner
+                .filter(|_| status.code().is_some_and(|code| code != 0))
+                .and_then(crate::network_fetch::StderrScanner::finish);
+            TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail, fetch_failure })
         },
         RawEnd::WaitFailed(error) => TimedStepEnd::Step(StepEnd::WaitFailed(error)),
         RawEnd::Stopped(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),

@@ -1361,6 +1361,7 @@ diesel::table! {
         offered_at -> Nullable<Timestamptz>,
         offered_to_worker_id -> Nullable<Int8>,
         placement -> Nullable<NonEmptyText>,
+        network_failure -> Nullable<Tautology>,
         matrix_group -> Nullable<JobName>,
         matrix_fail_fast -> Nullable<Bool>,
         matrix_max_parallel -> Nullable<PositiveSmallint>,

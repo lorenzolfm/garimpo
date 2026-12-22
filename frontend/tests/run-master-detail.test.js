@@ -454,6 +454,10 @@ describe("run detail master-detail SSR layout", () => {
 
     const placement = "best score: 11.2 job slots; next is desktop with 3.4 job slots";
     assert.match(page([{ ...build, placement }]), /placement:[^]*best score: 11\.2 job slots/);
+
+    const networkNote = /This job failed only on a network fetch/;
+    assert.match(page([{ ...build, state: "worker_lost", networkFailure: true }]), networkNote);
+    assert.doesNotMatch(page([{ ...build, state: "worker_lost" }]), networkNote);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {
