@@ -1414,6 +1414,17 @@ pub async fn notify_run_changed(
     crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
 }
 
+fn slot_end_summary(
+    attempt: crate::types::NonNegativeSmallint,
+    reason: &str,
+) -> crate::types::SummaryMarkdown {
+    let ended = if *attempt > 0 { "finished" } else { "started" };
+    let mut text = format!("Not {ended} before its slot ended: {reason}");
+    text.truncate(text.floor_char_boundary(SCHEDULE_FAILURE_REASON_BYTES_MAX));
+    crate::types::SummaryMarkdown::try_from(text)
+        .unwrap_or_else(|error| unreachable!("the text is bounded and not empty: {error}"))
+}
+
 async fn load_slot_end_summaries(
     connection: &mut crate::ReadConnection<'_>,
     jobs: &[crate::queries::runs::JobRow],
@@ -1430,12 +1441,8 @@ async fn load_slot_end_summaries(
         .iter()
         .filter(|job| job.state == crate::types::JobState::Queued)
         .map(|job| {
-            let ended = if *job.attempt > 0 { "finished" } else { "started" };
             let reason = reasons.get(&job.id).map_or("no worker took it", String::as_str);
-            let text = format!("Not {ended} before its slot ended: {reason}");
-            let summary = crate::types::SummaryMarkdown::try_from(text)
-                .unwrap_or_else(|error| unreachable!("a wait reason is a short line: {error}"));
-            (job.id, summary)
+            (job.id, slot_end_summary(job.attempt, reason))
         })
         .collect())
 }
@@ -1713,6 +1720,19 @@ async fn reconcile_terminal_run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slot_end_summary_stays_bounded_when_many_workers_explain_the_wait() {
+        let attempt = |raw: i16| crate::types::NonNegativeSmallint::try_from(raw).unwrap();
+        assert_eq!(
+            super::slot_end_summary(attempt(0), "desktop is draining").as_str(),
+            "Not started before its slot ended: desktop is draining",
+        );
+        let reasons = "é: veto; ".repeat(crate::types::SUMMARY_MARKDOWN_BYTES_MAX);
+        let summary = super::slot_end_summary(attempt(1), &reasons);
+        assert!(summary.as_str().starts_with("Not finished before its slot ended: é: veto; "));
+        assert!(summary.as_str().len() <= super::SCHEDULE_FAILURE_REASON_BYTES_MAX);
+    }
+
     #[test]
     fn extract_schedule_failure_reason_takes_bounded_first_non_empty_line() {
         let multi = crate::types::SummaryMarkdown::try_from(

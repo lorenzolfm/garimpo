@@ -23,10 +23,10 @@ A **capacity unit** is one exclusive schedulable execution slice identified by a
 - **Scale-invariant:** on a single-box setup with one worker, a capacity unit represents the
   whole machine; if `garimpo` later scales across multiple machines or isolated workers per
   machine, the booking and scheduling semantics stay unchanged.
-- **A workstation's capacity unit is its worker's name.** Nothing else declares it: a slot on
-  `desktop` runs only on the worker `desktop`, whatever labels the project asks for. While that
-  worker is off, paused or vetoed, the job waits for it until the slot ends. Any other capacity unit,
-  such as `homelab-2`, still names no worker, and its slots go by labels.
+- **A worker's name is a capacity unit.** Nothing else declares it: a slot on `desktop` runs only on
+  the worker `desktop`, whatever labels the project asks for. While that worker is off, paused or
+  vetoed, the job waits for it until the slot ends. The same holds for a slot on the worker
+  `homelab-2`. A capacity unit that names no worker, such as `homelab-2-slot-1`, goes by labels.
 
 ### Slot
 
