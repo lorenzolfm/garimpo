@@ -1645,11 +1645,15 @@ async fn start_slot_run_in_tx(
     let actor = SCHEDULED_ACTOR
         .parse::<database::types::GithubActor>()
         .unwrap_or_else(|_| unreachable!("static actor is valid"));
-    let required_arch =
+    let slot_worker_arch =
         database::queries::schedules::find_worker_arch_by_name(connection, &slot.capacity_unit)
-            .await?
-            .unwrap_or(database::types::WorkerArch::X86_64);
-    let required_labels: Vec<String> = project.default_labels.iter().flatten().cloned().collect();
+            .await?;
+    let required_arch = slot_worker_arch.unwrap_or(database::types::WorkerArch::X86_64);
+    let required_labels: Vec<String> = if slot_worker_arch.is_some() {
+        Vec::new()
+    } else {
+        project.default_labels.iter().flatten().cloned().collect()
+    };
     let max_attempts = database::types::PositiveSmallint::try_from(1_i16)
         .unwrap_or_else(|_| unreachable!("1 is positive"));
 
@@ -4177,6 +4181,259 @@ memory_mib = 4096
         })
         .await
         .unwrap()
+    }
+
+    async fn lease_with_budget(
+        pool: &database::Pool,
+        worker_id: database::types::WorkerId,
+    ) -> database::queries::ci_runs::LeaseJobOutcome {
+        let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))
+            .unwrap();
+        pool.write(async move |connection| {
+            database::queries::ci_runs::lease_next_job_in_lane(
+                connection,
+                worker_id,
+                ttl,
+                database::queries::ci_runs::LeaseRequestLane::Build,
+            )
+            .await
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn owner_heartbeat(
+        pool: &database::Pool,
+        worker_id: database::types::WorkerId,
+        applies: database::types::WorkerOwnerBudget,
+        (cores, memory_gib): (u32, u32),
+        gate: Option<&database::queries::ci_workers::WorkerGateReport>,
+    ) {
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            cores * 1_000,
+            memory_gib * 1_024,
+            Some(2),
+            Some(256),
+        )
+        .unwrap();
+        let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+            Some(30_000),
+            Some(50_000),
+            None,
+            None,
+            Some(false),
+        )
+        .unwrap();
+        let hardware = database::queries::ci_workers::WorkerHardware {
+            cpu_cores: database::types::PositiveInteger::try_from(32).unwrap(),
+            memory_mib: database::types::PositiveInteger::try_from(61_824).unwrap(),
+            disk_free_mib: database::types::NonNegativeBigint::try_from(250_000).unwrap(),
+        };
+        let capabilities = database::types::ci::WorkerCapabilities::new(
+            database::types::ci::NixCapability::Absent,
+            true,
+            false,
+        )
+        .with_fuzz(true);
+        let report = database::queries::ci_workers::WorkerBudgetReport::SetByOwner(
+            database::queries::ci_workers::OwnerBudget { applies, budget },
+        );
+        let recorded = pool
+            .write(async |connection| {
+                database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                    connection,
+                    worker_id,
+                    hardware,
+                    capabilities,
+                    gate.is_none(),
+                    None,
+                    gate,
+                    headroom.as_ref(),
+                    report,
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert!(matches!(recorded, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+    }
+
+    async fn nightly_mutation_on(
+        harness: &Harness,
+        worker: &str,
+    ) -> database::queries::schedules::SlotRow {
+        harness
+            .client
+            .batch_execute("UPDATE projects SET default_labels = '{homelab-2}'")
+            .await
+            .unwrap();
+        let created = crate::schedules::create_schedule(
+            &harness.pool,
+            crate::schedules::CreateScheduleRequest {
+                project_public_id: harness.project_public_id,
+                kind: crate::schedules::ScheduleKindRequest::Mutation { shard_count: None },
+                capacity_unit: worker.parse().unwrap(),
+                days_of_week: database::types::DaysOfWeekMask::EVERY_DAY,
+                start_minute_of_day: database::types::MinuteOfDay::from_hour_minute(2, 0).unwrap(),
+                time_zone: "UTC".parse().unwrap(),
+                duration_seconds: database::types::ScheduleDurationSeconds::new(3_600).unwrap(),
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+        let crate::schedules::CreateScheduleOutcome::Created { materialized_slots, .. } = created
+        else {
+            panic!("expected schedule creation, got {created:?}");
+        };
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 0, 0));
+        assert_eq!(harness.tick().await.slots_started, 1);
+        materialized_slots.into_iter().next().unwrap().slot
+    }
+
+    async fn last_run(
+        harness: &Harness,
+        slot: &database::queries::schedules::SlotRow,
+    ) -> database::queries::schedules::ScheduleLastRunLifecycle {
+        let schedule = slot.schedule_id.unwrap();
+        let mut runs = harness
+            .pool
+            .read(async |connection| {
+                database::queries::schedules::list_last_runs_for_schedules(connection, &[schedule])
+                    .await
+            })
+            .await
+            .unwrap();
+        runs.remove(&schedule).unwrap().lifecycle
+    }
+
+    #[tokio::test]
+    async fn a_slot_waits_for_the_machine_it_names_and_says_that_it_was_off() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_allow_overrun_mutation_config(&harness).await;
+        pair_fuzz_worker(&harness.pool, "desktop", 4).await;
+        let server = pair_fuzz_worker(&harness.pool, "server", 4).await;
+        let slot = nightly_mutation_on(&harness, "desktop").await;
+
+        assert!(matches!(
+            lease_fuzz_job(&harness.pool, server).await,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob,
+        ));
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 59, 30));
+        let stale = harness
+            .pool
+            .write(async |connection| {
+                database::queries::ci_workers::mark_stale_workers_offline(
+                    connection,
+                    std::time::Duration::from_secs(120),
+                    std::num::NonZeroU16::new(8).unwrap(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(stale, 2);
+        assert_eq!(harness.tick().await.slots_completed, 1);
+        let lifecycle = last_run(&harness, &slot).await;
+        assert_eq!(lifecycle.state(), database::types::RunState::Cancelled);
+        assert_eq!(
+            lifecycle.failure_reason(),
+            Some(
+                "Not started before its slot ended: desktop is offline since \
+                 2026-12-17 01:00 UTC"
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_batch_job_waits_for_the_budget_that_the_owner_leaves_it() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_allow_overrun_mutation_config(&harness).await;
+        let desktop = pair_fuzz_worker(&harness.pool, "desktop", 4).await;
+        let slot = nightly_mutation_on(&harness, "desktop").await;
+
+        let present = database::types::WorkerOwnerBudget::Present;
+        owner_heartbeat(&harness.pool, desktop, present, (8, 3), None).await;
+        assert!(matches!(
+            lease_with_budget(&harness.pool, desktop).await,
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob,
+        ));
+
+        let away = database::types::WorkerOwnerBudget::Away;
+        owner_heartbeat(&harness.pool, desktop, away, (24, 40), None).await;
+        let leased = lease_with_budget(&harness.pool, desktop).await;
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = leased else {
+            panic!("the away budget holds the run, got {leased:?}");
+        };
+        let size = leased.budget_footprint.unwrap();
+        assert_eq!((*size.expected_memory_mib, *size.expected_cores_millicores), (4_096, 2_000));
+
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 30, 0));
+        let expired = harness
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::expire_stale_leases_detailed(
+                    connection,
+                    std::num::NonZeroU16::new(8).unwrap(),
+                )
+                .await
+            })
+            .await
+            .unwrap();
+        assert_eq!(expired.total(), 1);
+        assert_eq!(
+            last_run(&harness, &slot).await.failure_reason(),
+            Some(
+                "`desktop` did not report this run's results; it last reported at \
+                 2026-12-17 02:00 UTC."
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slot_says_that_the_owners_budget_was_too_small() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_allow_overrun_mutation_config(&harness).await;
+        let desktop = pair_fuzz_worker(&harness.pool, "desktop", 4).await;
+        let slot = nightly_mutation_on(&harness, "desktop").await;
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 59, 30));
+        let present = database::types::WorkerOwnerBudget::Present;
+        owner_heartbeat(&harness.pool, desktop, present, (8, 3), None).await;
+        assert_eq!(harness.tick().await.slots_completed, 1);
+        assert_eq!(
+            last_run(&harness, &slot).await.failure_reason(),
+            Some(
+                "Not started before its slot ended: desktop: its budget with its owner present \
+                 is below 4.0 GiB and 2.0 cores"
+            ),
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slot_says_what_the_owners_machine_was_busy_with() {
+        let harness = Harness::new(utc(2026, time::Month::December, 17, 1, 0, 0)).await;
+        sync_allow_overrun_mutation_config(&harness).await;
+        let desktop = pair_fuzz_worker(&harness.pool, "desktop", 4).await;
+        let slot = nightly_mutation_on(&harness, "desktop").await;
+        harness.set_now(utc(2026, time::Month::December, 17, 2, 59, 30));
+        let gate = database::queries::ci_workers::WorkerGateReport {
+            kind: database::types::WorkerGateKind::Process,
+            reason: database::types::ci::GateReason::parse("veto process active").unwrap(),
+        };
+        let away = database::types::WorkerOwnerBudget::Away;
+        owner_heartbeat(&harness.pool, desktop, away, (24, 40), Some(&gate)).await;
+        assert!(matches!(
+            lease_with_budget(&harness.pool, desktop).await,
+            database::queries::ci_runs::LeaseJobOutcome::WorkerNotEligible,
+        ));
+        assert_eq!(harness.tick().await.slots_completed, 1);
+        let lifecycle = last_run(&harness, &slot).await;
+        assert_eq!(lifecycle.state(), database::types::RunState::Cancelled);
+        assert_eq!(
+            lifecycle.failure_reason(),
+            Some("Not started before its slot ended: waiting for desktop: veto process active"),
+        );
     }
 
     async fn mark_running_and_complete(

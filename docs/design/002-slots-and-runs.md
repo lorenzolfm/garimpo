@@ -23,6 +23,10 @@ A **capacity unit** is one exclusive schedulable execution slice identified by a
 - **Scale-invariant:** on a single-box setup with one worker, a capacity unit represents the
   whole machine; if `garimpo` later scales across multiple machines or isolated workers per
   machine, the booking and scheduling semantics stay unchanged.
+- **A worker's name is a capacity unit.** Nothing else declares it: a slot on `desktop` runs only on
+  the worker `desktop`, whatever labels the project asks for. While that worker is off, paused or
+  vetoed, the job waits for it until the slot ends. The same holds for a slot on the worker
+  `homelab-2`. A capacity unit that names no worker, such as `homelab-2-slot-1`, goes by labels.
 
 ### Slot
 
@@ -218,6 +222,9 @@ long builds:
     `cached_build`, so it runs once in a regular build slot and cannot loop.
 - **Batch lane (`batch`, concurrency 1):** runs `fuzz` and `mutation` jobs, yielding to ready build
   slots when CI build capacity is free and holding CI build slots during heavy batch jobs as before.
+  On a workstation with owner budgets a batch job counts against the budget by its `cpu_millicores`
+  and `memory_mib` instead, and holds no build slots
+  ([008-placement.md](008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)).
 
 Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
 poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
@@ -268,6 +275,19 @@ Whenever an active run must stop early (slot end, manual preemption, or idle pre
 - **Mutation testing:** does **not** push back the next booking and does **not** auto-resume in
   v1. At `ends_at - grace_period` it enters `stopping`, flushes completed mutant outcomes, and
   ends as `incomplete` (`slot_ended`) preserving `tested / total` progress counts.
+
+### A Slot Whose Worker Doesn't Run It
+
+A run that no worker started before its slot ended is `cancelled`, and says why the worker didn't
+take it, for example:
+
+- `Not started before its slot ended: desktop is offline since 2026-12-17 01:00 UTC`
+- `Not started before its slot ended: waiting for desktop: veto process active`
+- `Not started before its slot ended: desktop: its budget with its owner present is below 4.0 GiB and
+  8.0 cores`
+
+`worker_lost` is only for a run that started on a worker that then went silent. It names the worker
+and when it last reported.
 
 ### Being Preempted
 
@@ -323,6 +343,9 @@ Out of scope for v1, kept compatible with the types and protocols above:
   windows (e.g. overnight) using `IdleCandidate` and the same `preempted` graceful-stop protocol
   whenever a booked slot arrives.
 - **Mutation checkpoint and resume:** resuming an `incomplete` mutation run in a later slot by
-  skipping already-evaluated mutants.
+  skipping already-evaluated mutants. A nightly run doesn't need it: each night takes the next shard,
+  and a shard fits its slot
+  ([measured](008-placement.md#sizes-and-times-measured-on-the-desktop)). It would help a target
+  whose smallest shard, 1 of 31, is longer than its slot, or a machine that stops most nights.
 - **Per-target tuning and booking:** weighting budgets across targets or booking individual
   targets directly on top of the existing per-target breakdown.

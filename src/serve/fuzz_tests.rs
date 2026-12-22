@@ -1717,7 +1717,7 @@ esac
         }
         let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
         assert!(args.contains("--network=none"));
-        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2048m"));
+        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=2560m"));
         assert!(args.contains("CARGO_NET_OFFLINE=true"));
         let mutants = "elo-mutants:main cargo mutants --package elo";
         assert!(args.contains(&format!("{mutants} --jobs 1 -- --test-threads=2")), "{args}");
@@ -2519,7 +2519,7 @@ esac
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary },
             data_dir: temp.path().join("data"),
-            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_cpu_millicores: std::num::NonZeroU32::new(8_000).unwrap(),
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
