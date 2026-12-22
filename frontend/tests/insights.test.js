@@ -32,7 +32,7 @@ after(async () => {
   await vite.close();
 });
 
-/** @returns {import("../src/lib/insights").StitchInsightView[]} */
+/** @returns {import("../src/lib/insights").InsightCardView[]} */
 function sampleInsights() {
   return [
     {
@@ -327,13 +327,13 @@ describe("insights domain helpers", () => {
     );
   });
 
-  it("derives stitch stages, default recommended options, reflect pills, and safe links", () => {
+  it("derives insight stages, default recommended options, reflect pills, and safe links", () => {
     const [openCard, trackingCard, improvedCard, , dismissedCard] = sampleInsights();
-    assert.equal(insightsLib.stitchStage(openCard), "open");
-    assert.equal(insightsLib.stitchStage({ ...openCard, githubIssueNumber: 77 }), "issue_filed");
-    assert.equal(insightsLib.stitchStage(trackingCard), "tracking");
-    assert.equal(insightsLib.stitchStage(improvedCard), "improved");
-    assert.equal(insightsLib.stitchStage(dismissedCard), "dismissed");
+    assert.equal(insightsLib.insightStage(openCard), "open");
+    assert.equal(insightsLib.insightStage({ ...openCard, githubIssueNumber: 77 }), "issue_filed");
+    assert.equal(insightsLib.insightStage(trackingCard), "tracking");
+    assert.equal(insightsLib.insightStage(improvedCard), "improved");
+    assert.equal(insightsLib.insightStage(dismissedCard), "dismissed");
 
     assert.equal(insightsLib.defaultOptionIndex(openCard.options), 0);
     assert.match(
@@ -355,16 +355,16 @@ describe("insights domain helpers", () => {
     assert.equal(insightsLib.safeEvidenceHref("//evil.example/path"), null);
   });
 
-  it("parses, counts, and filters insights by Stitch stage while preserving ranking", () => {
+  it("parses, counts, and filters insights by stage while preserving ranking", () => {
     const base = sampleInsights();
     const issueFiled = { ...base[0], id: "106", rankScore: 90, githubIssueNumber: 55 };
-    const noChange = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+    const noChange = /** @type {import("../src/lib/insights").InsightCardView} */ ({
       ...base[2],
       id: "107",
       rankScore: 70,
       state: "no_change",
     });
-    const worse = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+    const worse = /** @type {import("../src/lib/insights").InsightCardView} */ ({
       ...base[2],
       id: "108",
       rankScore: 65,
@@ -469,7 +469,7 @@ describe("insights domain helpers", () => {
       kind: "none",
     });
 
-    const dismissedSameId = /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+    const dismissedSameId = /** @type {import("../src/lib/insights").InsightCardView} */ ({
       ...openCard,
       state: "dismissed",
       githubIssueNumber: null,
@@ -504,7 +504,7 @@ describe("insights domain helpers", () => {
   });
 });
 
-describe("/insights Stitch-Loop page rendering", () => {
+describe("/insights page rendering", () => {
   it("renders signal filter tabs, cards, options, hand-off, dismiss, and Reflect outcomes", () => {
     const items = sampleInsights();
     const { body } = render(insightsPage, {
@@ -631,7 +631,7 @@ describe("/insights Stitch-Loop page rendering", () => {
 
     assert.match(body, /<select[^>]*id="insights-project"/);
     assert.doesNotMatch(body, />Apply</);
-    assert.match(body, /aria-label="Stitch stages"/);
+    assert.match(body, /aria-label="Insight stages"/);
     for (const stageLabel of [
       "All stages",
       "Open",

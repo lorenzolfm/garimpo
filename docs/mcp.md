@@ -1,6 +1,6 @@
 # Garimpo MCP Server
 
-`garimpo` exposes a scoped Model Context Protocol (MCP) server over HTTP (`POST /mcp` or `POST /` on `MCP_SOCKET`) so coding agents and operational tools can inspect CI runs, job logs, workers, fuzzing/mutation results, recurring schedules, and Stitch-Loop insights — and, when granted `write` scope, trigger/manage runs, acknowledge crashes, and schedule fuzz/mutation capacity.
+`garimpo` exposes a scoped Model Context Protocol (MCP) server over HTTP (`POST /mcp` or `POST /` on `MCP_SOCKET`) so coding agents and operational tools can inspect CI runs, job logs, workers, fuzzing/mutation results, recurring schedules, and CI performance insights — and, when granted `write` scope, trigger/manage runs, acknowledge crashes, and schedule fuzz/mutation capacity.
 
 ## Transport & Protocol
 
@@ -218,7 +218,7 @@ Summarize recent mutation runs newest-first with killed vs surviving mutant coun
 
 ### `list_insights`
 
-List tracked Stitch-Loop CI performance insights with lifecycle status, baseline and evaluated metric values, and linked GitHub issues.
+List tracked CI performance insights with lifecycle status, baseline and evaluated metric values, and linked GitHub issues.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |

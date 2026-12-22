@@ -90,10 +90,10 @@ function makeRun(overrides = {}) {
 
 /**
  * @param {Record<string, unknown>} overrides
- * @returns {import("../src/lib/insights").StitchInsightView}
+ * @returns {import("../src/lib/insights").InsightCardView}
  */
 function makeInsight(overrides = {}) {
-  return /** @type {import("../src/lib/insights").StitchInsightView} */ ({
+  return /** @type {import("../src/lib/insights").InsightCardView} */ ({
     id: "10",
     projectId: "1",
     signalKind: "fuzz",
@@ -668,7 +668,7 @@ describe("MorningBriefingCards SSR", () => {
         `expected 36px target height classes on empty-state link "${label}"`,
       );
     }
-    assert.match(body, /No open Stitch-Loop insights/);
+    assert.match(body, /No open insights/);
     assert.match(body, /Sentinel is temporarily unavailable\./);
     assert.match(body, /aria-label="Retry loading Sentinel findings"/);
     assert.match(body, /Retrying…/);

@@ -579,7 +579,7 @@ describe("MutationReport and project mutants page SSR", () => {
 
     assert.match(body, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
     assert.match(body, /Mutation insights →/);
-    assert.match(body, /Insight added to Stitch-Loop/);
+    assert.match(body, /Insight added/);
     assert.match(body, /Open mutation insights →/);
     assert.match(body, /Create insight/);
   });
@@ -704,7 +704,7 @@ describe("MutationReport and project mutants page SSR", () => {
       },
     }).body;
     assert.match(withProject, /Create insight/);
-    assert.match(withProject, /Insight added to Stitch-Loop/);
+    assert.match(withProject, /Insight added/);
     assert.match(withProject, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
 
     const withoutProject = render(runDetailPage, {
@@ -742,7 +742,7 @@ describe("MutationReport and project mutants page SSR", () => {
         },
       },
     }).body;
-    assert.match(createdWithoutProject, /Insight added to Stitch-Loop/);
+    assert.match(createdWithoutProject, /Insight added/);
     assert.doesNotMatch(createdWithoutProject, /Open mutation insights →/);
     assert.doesNotMatch(createdWithoutProject, /shrink-0 self-start sm:self-auto/);
   });

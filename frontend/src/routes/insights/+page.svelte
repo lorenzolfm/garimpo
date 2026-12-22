@@ -16,7 +16,7 @@
     SIGNAL_FILTER_TABS,
     STAGE_FILTER_PILLS,
     stepCardSelection,
-    stitchStage,
+    insightStage,
     type CardSelection,
     type InsightsProjectOption,
     type SignalFilterId,
@@ -170,7 +170,7 @@
     const focusedInsight = data.insights.find((item) => item.id === effectiveSelection.insightId);
     if (!focusedInsight) return;
 
-    const stage = stitchStage(focusedInsight);
+    const stage = insightStage(focusedInsight);
 
     if (event.key === "f") {
       if (canHandoffStage(stage)) {
@@ -200,7 +200,7 @@
   <PageHeader title="Insights">
     {#snippet eyebrow()}
       <span class="font-mono text-xs font-medium uppercase tracking-widest text-accent">
-        Stitch Loop · Suggest → Options → Hand-off → Reflect
+        Suggest → Options → Hand-off → Reflect
       </span>
     {/snippet}
     CI suggestions are ranked by estimated minutes lost per week.
@@ -347,7 +347,7 @@
     <div
       class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
     >
-      <nav aria-label="Stitch stages" class="flex flex-wrap items-center gap-1.5">
+      <nav aria-label="Insight stages" class="flex flex-wrap items-center gap-1.5">
         {#each STAGE_FILTER_PILLS as pill (pill.id)}
           {@const active = data.selectedStage === pill.id}
           {@const count = data.stageCounts[pill.id]}
