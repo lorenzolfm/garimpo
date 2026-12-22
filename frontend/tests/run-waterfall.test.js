@@ -53,6 +53,13 @@ const sampleRun = {
   createdAt: "2026-12-15T10:00:00.000Z",
   startedAt: "2026-12-15T10:00:10.000Z",
   finishedAt: "2026-12-15T10:01:40.000Z",
+  activity: {
+    heldSeconds: 0,
+    waitingSeconds: 10,
+    runningSeconds: 90,
+    stateSince: "2026-12-15T10:01:40.000Z",
+    releasedAt: null,
+  },
 };
 
 /**
@@ -386,8 +393,8 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
         form: null,
       },
     });
-    assert.match(body, /wait 10s/);
-    assert.match(body, /exec 1m 30s/);
+    assert.match(body, /waiting 10s/);
+    assert.match(body, /running 1m 30s/);
     assert.match(body, /wall 1m 40s/);
     assert.match(body, /Pipeline and timeline \(5\)/);
     assert.match(body, /Jump to first failure/);

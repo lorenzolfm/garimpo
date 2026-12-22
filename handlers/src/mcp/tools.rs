@@ -469,8 +469,11 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 },
                 "state": {
                     "type": "string",
-                    "enum": ["pending", "running", "succeeded", "failed", "cancelled"],
-                    "description": "Filter by run state."
+                    "enum": [
+                        "held", "pending", "waiting", "running", "succeeded", "failed", "cancelled"
+                    ],
+                    "description": "Filter by run state. A held run waits for a person to start \
+                                    it. A waiting run has started, but only has queued jobs."
                 },
                 "before_id": {
                     "type": "integer",
@@ -958,6 +961,11 @@ pub(crate) struct McpRunOutput {
     pub(crate) started_at: Option<String>,
     pub(crate) finished_at: Option<String>,
     pub(crate) updated_at: String,
+    pub(crate) held_ms: u64,
+    pub(crate) waiting_ms: u64,
+    pub(crate) running_ms: u64,
+    pub(crate) state_since: String,
+    pub(crate) released_at: Option<String>,
 }
 
 #[derive(Debug, serde::Serialize)]
@@ -1840,7 +1848,13 @@ fn map_run(
     project_public_id: database::types::Uuidv7,
     project_slug: &database::types::ProjectSlug,
     run: &database::queries::runs::RunRow,
+    now: time::OffsetDateTime,
 ) -> McpRunOutput {
+    let activity = run.activity().measured_at(run.state, now);
+    let millis = |duration: std::time::Duration| {
+        u64::try_from(duration.as_millis())
+            .unwrap_or_else(|_| unreachable!("a run's duration in milliseconds fits in u64"))
+    };
     McpRunOutput {
         id: *run.id,
         public_id: run.public_id.to_string(),
@@ -1860,6 +1874,11 @@ fn map_run(
         started_at: run.started_at.map(format_timestamp),
         finished_at: run.finished_at.map(format_timestamp),
         updated_at: format_timestamp(run.updated_at),
+        held_ms: millis(activity.held),
+        waiting_ms: millis(activity.waiting),
+        running_ms: millis(activity.running),
+        state_since: format_timestamp(run.state_since),
+        released_at: activity.released_at.map(format_timestamp),
     }
 }
 
@@ -2009,11 +2028,12 @@ pub(crate) async fn execute(
                     Err(ToolCallError::NotFound("project not found".to_owned()))
                 },
                 features::mcp::ListRunsOutcome::Listed { runs, next_before_id } => {
+                    let now = pool.now().get();
                     let output = ListRunsOutput {
                         runs: runs
                             .iter()
                             .map(|item| {
-                                map_run(item.project_public_id, &item.project_slug, &item.run)
+                                map_run(item.project_public_id, &item.project_slug, &item.run, now)
                             })
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
@@ -2048,7 +2068,7 @@ pub(crate) async fn execute(
                             .map(|item| (item.job.id, item.job.public_id.to_string()))
                             .collect();
                     let output = GetRunOutput {
-                        run: map_run(project_public_id, &project_slug, &run),
+                        run: map_run(project_public_id, &project_slug, &run, pool.now().get()),
                         jobs: jobs
                             .into_iter()
                             .map(|item| (item.job.skip_reason(), item))

@@ -228,7 +228,9 @@ fn parse_list_runs_filters(
     let state = request
         .state
         .map(|raw| match raw {
+            crate::proto::RunState::Held => Ok(database::types::RunState::Held),
             crate::proto::RunState::Pending => Ok(database::types::RunState::Pending),
+            crate::proto::RunState::Waiting => Ok(database::types::RunState::Waiting),
             crate::proto::RunState::Running => Ok(database::types::RunState::Running),
             crate::proto::RunState::Succeeded => Ok(database::types::RunState::Succeeded),
             crate::proto::RunState::Failed => Ok(database::types::RunState::Failed),
@@ -1269,9 +1271,19 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     };
     let (state, cancel_reason, superseded_by_run_id, started_at, finished_at) = match run.lifecycle
     {
+        database::queries::ci_runs::RunLifecycle::Held => {
+            (crate::proto::RunState::Held, None, None, None, None)
+        },
         database::queries::ci_runs::RunLifecycle::Pending => {
             (crate::proto::RunState::Pending, None, None, None, None)
         },
+        database::queries::ci_runs::RunLifecycle::Waiting { started_at } => (
+            crate::proto::RunState::Waiting,
+            None,
+            None,
+            Some(crate::grpc::timestamp(started_at)),
+            None,
+        ),
         database::queries::ci_runs::RunLifecycle::Running { started_at } => (
             crate::proto::RunState::Running,
             None,
@@ -1330,6 +1342,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         actor: run.actor.as_str().to_owned(),
         pr_sender_is_bot: run.trigger.pr_sender_is_bot(),
         pr_prior_human_push: run.trigger.pr_prior_human_push().then_some(true),
+        activity: Some(crate::grpc::proto_run_activity(run.activity)),
         priority: match run.priority {
             database::types::ci::RunPriority::High => crate::proto::RunPriority::High,
             database::types::ci::RunPriority::Normal => crate::proto::RunPriority::Normal,
@@ -4221,6 +4234,27 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                         manual.inputs.into_iter().collect();
                     project_config::validate_raw_dispatch_input_values(&raw_inputs)
                         .map_err(|error| tonic::Status::invalid_argument(error.to_string()))?;
+                    let evaluates_ci_toml = matches!(
+                        jobs.as_slice(),
+                        [job] if job.kind == database::types::JobKind::NixEval
+                            && job.depends_on.as_slice().is_empty()
+                    );
+                    if raw_inputs.is_empty()
+                        && evaluates_ci_toml
+                        && let features::ci_runs::ReleaseRunOutcome::Released(released) =
+                            features::ci_runs::release_run_for_commit(
+                                &self.state.database,
+                                project_id,
+                                head_sha,
+                            )
+                            .await
+                            .map_err(|error| crate::grpc::database_status(&error))?
+                    {
+                        return Ok(tonic::Response::new(crate::proto::TriggerRunResponse {
+                            run: Some(proto_run(&released.run)),
+                            jobs: released.jobs.iter().map(proto_job).collect(),
+                        }));
+                    }
                     let resolved = if self.state.repo_file_fetcher.is_some() {
                         let project = self
                             .state
@@ -5650,6 +5684,29 @@ fn proto_project_performance(
             flaky_rate: perf.summary.flaky_rate,
         }),
         run_duration_daily: perf.run_duration_daily.iter().map(proto_daily_duration).collect(),
+        push_to_result: perf
+            .push_to_result
+            .iter()
+            .map(|series| crate::proto::RunTimeSeries {
+                sender: match series.sender {
+                    features::performance::RunSender::Person => crate::proto::RunSender::Person,
+                    features::performance::RunSender::Bot => crate::proto::RunSender::Bot,
+                }
+                .into(),
+                daily: series
+                    .daily
+                    .iter()
+                    .map(|point| crate::proto::DailyRunTimePoint {
+                        date: format_date_iso(point.date),
+                        sample_count: point.sample_count,
+                        result_p50_seconds: point.result_p50_seconds,
+                        result_p95_seconds: point.result_p95_seconds,
+                        waiting_p50_seconds: point.waiting_p50_seconds,
+                        running_p50_seconds: point.running_p50_seconds,
+                    })
+                    .collect(),
+            })
+            .collect(),
         check_duration_series: perf
             .check_duration_series
             .iter()
@@ -6097,6 +6154,7 @@ mod tests {
             actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
             priority: database::types::ci::RunPriority::Normal,
             lifecycle,
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
             root_flake_has_x86_64_linux_checks: Some(true),
             github_check_run_id: None,
@@ -6180,6 +6238,7 @@ mod tests {
             cache_push_branches: database::types::ci::CachePushBranches::default(),
             enabled: true,
             managed_in_git: true,
+            hold_bot_pull_requests: false,
             created_at: now,
             updated_at: now,
         };

@@ -35,6 +35,7 @@ import {
   type JobView,
   type LogChunkView,
   type LogStreamName,
+  type RunActivityView,
   type RunAnnotationView,
   type RunView,
   type StepArtifactView,
@@ -65,10 +66,12 @@ import type {
   InsightScope,
   Job,
   JobLogChunk,
+  NewJobInput,
   Project,
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  RunActivity,
   RunAnnotation,
   WebhookDelivery,
   Worker,
@@ -87,6 +90,7 @@ import {
   ProjectMode,
   RunCancelReason,
   RunPriority,
+  RunSender,
   RunState,
   RunTriggerEvent,
   WebhookDeliveryStatus,
@@ -95,6 +99,7 @@ import {
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
+import type { Duration } from "$lib/proto/google/protobuf/duration";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   InvalidResponseError,
@@ -110,7 +115,7 @@ import {
 } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 
-export const MANUAL_JOB_NAME = "nix-eval";
+const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
 export const RUNS_FETCH_MAX = 250;
 export const RUNS_LOAD_TIMEOUT_MS = 30_000;
@@ -149,6 +154,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function durationSeconds(duration: Duration | undefined): number {
+  return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
+}
+
+function runActivityView(activity: RunActivity): RunActivityView {
+  return {
+    heldSeconds: durationSeconds(activity.held),
+    waitingSeconds: durationSeconds(activity.waiting),
+    runningSeconds: durationSeconds(activity.running),
+    stateSince: iso(activity.stateSince),
+    releasedAt: iso(activity.releasedAt),
+  };
+}
+
+function runSenderName(sender: RunSender): "person" | "bot" {
+  switch (sender) {
+    case RunSender.PERSON:
+      return "person";
+    case RunSender.BOT:
+      return "bot";
+    default:
+      throw new InvalidResponseError(`Unknown RunSender: ${String(sender)}`);
+  }
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -169,6 +199,7 @@ export function runView(run: Run): RunView {
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
+    activity: run.activity === undefined ? null : runActivityView(run.activity),
     inputs: { ...(run.inputs ?? {}) },
   };
 }
@@ -372,6 +403,20 @@ export function grpcProblem(caught: unknown): string {
 const RUN_ACTOR_USER_MESSAGE =
   "Manual runs are not configured on this server. " +
   "Ask an administrator to check the server configuration, then try again.";
+
+export function manualRunJobs(project: Project): NewJobInput[] {
+  return [
+    {
+      name: MANUAL_JOB_NAME,
+      kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
+      dependsOn: [],
+      requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
+      requiredLabels: project.defaultLabels,
+      specJson: "{}",
+      maxAttempts: 1,
+    },
+  ];
+}
 
 export function runActor(): string {
   const raw = env.GARIMPO_RUN_ACTOR;
@@ -1111,6 +1156,17 @@ export function projectPerformanceView(
       sampleCount: d.sampleCount,
       p50Seconds: d.p50Seconds ?? null,
       p95Seconds: d.p95Seconds ?? null,
+    })),
+    pushToResult: response.pushToResult.map((series) => ({
+      sender: runSenderName(series.sender),
+      daily: series.daily.map((d) => ({
+        date: d.date,
+        sampleCount: d.sampleCount,
+        resultP50Seconds: d.resultP50Seconds ?? null,
+        resultP95Seconds: d.resultP95Seconds ?? null,
+        waitingP50Seconds: d.waitingP50Seconds ?? null,
+        runningP50Seconds: d.runningP50Seconds ?? null,
+      })),
     })),
     checkDurationSeries: response.checkDurationSeries.map((c) => ({
       checkName: c.checkName,
