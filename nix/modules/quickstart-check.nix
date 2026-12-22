@@ -82,7 +82,7 @@ let
     tar --sort=name --mtime=@1 --owner=0 --group=0 -czf "$out/nixpkgs.tar.gz" -C "$out" nixpkgs
   '';
 
-  demo = lib.mapAttrs (_: file) {
+  demo = lib.mapAttrs (_: title: lib.replaceStrings [ "x86_64-linux" ] [ system ] (file title)) {
     "flake.nix" = "demo/flake.nix";
     "ci.toml" = "demo/ci.toml";
     "deploy-step.toml" = "demo/ci.toml, new step";

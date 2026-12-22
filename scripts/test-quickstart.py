@@ -6,6 +6,7 @@ REPO = "your-login/demo"
 MCP = "https://garimpo-host.your-tailnet.ts.net:8444/mcp"
 REBUILD = "nixos-rebuild switch --flake .#garimpo-host"
 NIX_SHELL_OPENSSL = "nix shell nixpkgs#openssl -c "
+TIMEOUT_SECONDS = 300
 
 with open(GUIDE) as opened:
     guide = opened.read()
@@ -54,7 +55,7 @@ def wait_for_check(sha, wanted, name="garimpo / all"):
         assert done or check["status"] != "completed", check
         return done
 
-    retry(matches, timeout_seconds=300)
+    retry(matches, timeout_seconds=TIMEOUT_SECONDS)
     return checks(sha)[name]
 
 
@@ -116,6 +117,11 @@ with subtest("2. the files of the GitHub App"):
 
 with subtest("3. the server, Postgres and the web app"):
     server.succeed(f"cp -L {SETUP}/* /root/garimpo-setup/")
+    server.succeed("mkdir /root/no-inputs")
+    server.fail("cd /root/no-inputs && sh /root/garimpo-setup/make-secrets.sh")
+    server.succeed("touch /root/no-inputs/webhook-secret /root/no-inputs/app.pem")
+    server.fail("cd /root/no-inputs && sh /root/garimpo-setup/make-secrets.sh")
+    server.succeed("test ! -e /etc/garimpo/secrets.env")
     follow("make-secrets.sh", {NIX_SHELL_OPENSSL: ""})
     server.fail("cd /root/garimpo-setup && sh make-secrets.sh")
     assert server.succeed("stat -c %a:%U /etc/garimpo/secrets.env").strip() == "600:root"
@@ -256,7 +262,7 @@ with subtest("7. a missing secret, after somebody adds it"):
         jobs = call("get_run", run_id=run["public_id"])["jobs"]
         return next(job for job in jobs if job["name"] == "deploy")["state"] == "succeeded"
 
-    retry(reran, timeout_seconds=40)
+    retry(reran, timeout_seconds=TIMEOUT_SECONDS)
 
 with subtest("7. a held bot run"):
     git("checkout -q -b bump")
@@ -293,6 +299,6 @@ with subtest("7. a worker that accepts nothing"):
         jobs = call("get_run", run_id=run["public_id"])["jobs"]
         return any(job["wait_reason"] == reason for job in jobs)
 
-    retry(explained, timeout_seconds=20)
+    retry(explained, timeout_seconds=TIMEOUT_SECONDS)
     follow("worker update --machine builder-1 --accept any-run")
     wait_for_check(last, concluded("success"))

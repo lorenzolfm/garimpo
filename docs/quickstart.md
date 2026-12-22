@@ -179,14 +179,20 @@ if [ -e "$target" ]; then
   echo "$target exists: keep it" >&2
   exit 1
 fi
+webhook_secret=$(cat webhook-secret)
+private_key=$(base64 -w 0 app.pem)
+: "${webhook_secret:?webhook-secret is empty}"
+: "${private_key:?app.pem is empty}"
 mkdir -p -m 755 /etc/garimpo
 {
   for key in SENSITIVE REGULAR TOTP ADMIN_LOG; do
-    echo "CIPHER_KEY_$key=$(openssl rand -base64 32)"
+    value=$(openssl rand -base64 32)
+    echo "CIPHER_KEY_$key=$value"
   done
-  echo "BLIND_INDEX_KEY=$(openssl rand -base64 64 | tr -d '\n')"
-  echo "GITHUB_WEBHOOK_SECRET=$(cat webhook-secret)"
-  echo "GITHUB_APP_PRIVATE_KEY=$(base64 -w 0 app.pem)"
+  value=$(openssl rand -base64 64)
+  echo "BLIND_INDEX_KEY=$(echo "$value" | tr -d '\n')"
+  echo "GITHUB_WEBHOOK_SECRET=$webhook_secret"
+  echo "GITHUB_APP_PRIVATE_KEY=$private_key"
 } > "$target.new"
 mv "$target.new" "$target"
 ```
@@ -564,6 +570,9 @@ one:
 }
 ```
 
+If the worker is an `aarch64` Linux machine, write `aarch64-linux` in place of `x86_64-linux` in this
+file and in `ci.toml`. Otherwise the jobs wait for a worker that doesn't exist.
+
 garimpo builds every check. Put tests, linters and builds there, because Nix caches them. `ci.toml` is
 optional. It chooses the systems and adds steps for work that Nix can't do in its sandbox:
 
@@ -650,7 +659,8 @@ sudo garimpo admin pairing-token create --machine deployer-1 --label deploy \
   --accept-project demo --ttl 24h
 ```
 
-Save the token on that machine as `/etc/garimpo-worker/token`, and use this module:
+Save the token on that machine as `/etc/garimpo-worker/token`, with the same directory and file modes
+as in step 4, and use this module:
 
 ```nix title="garimpo-worker-deploy.nix"
 { garimpo, ... }:
@@ -669,8 +679,8 @@ Save the token on that machine as `/etc/garimpo-worker/token`, and use this modu
 ```
 
 **Ask the person** to open the project in the web app, then **Secrets** and **Add secret**. They enter
-the name `DEPLOY_TOKEN`, its value and the branch pattern `refs/heads/main`. Never ask them to paste a secret in
-the chat. Then add the step to `ci.toml`:
+the name `DEPLOY_TOKEN`, its value and the branch pattern `refs/heads/main`. Never ask them to paste
+a secret in the chat. Then add the step to `ci.toml`:
 
 ```toml title="demo/ci.toml, new step"
 [[steps]]
@@ -787,7 +797,7 @@ of `garimpo / all` says why a job failed. Only `get_run` says why a queued job f
 
 - **You see:** a job waits, and `wait_reason` or `list_workers` says
   `root disk at 83%, lease limit 80% (stop limit 85%)`. With `ownerBudgets`, it says
-  `disk 91% full, limit 90%`. Without a gate, builds fail with `No space left on device`.
+  `disk 83% full, limit 80%`. Without a gate, builds fail with `No space left on device`.
 - **Why:** old builds fill `/nix/store`. The presets start to collect garbage at 75%.
 - **Fix:** on the worker machine, run `nix-collect-garbage --delete-older-than 7d` as root. If it frees
   too little, look for other large files with `du -xh --max-depth=2 / | sort -h | tail`. The worker

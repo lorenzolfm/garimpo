@@ -52,8 +52,12 @@ class Checks:
 
     def save(self, check_id, repo, fields):
         with self.lock:
-            check_id = check_id or len(self.runs) + 1
-            run = self.runs.setdefault(check_id, {"id": check_id, "repo": repo})
+            if check_id is None:
+                check_id = len(self.runs) + 1
+                self.runs[check_id] = {"id": check_id, "repo": repo}
+            run = self.runs.get(check_id)
+            if run is None or run["repo"] != repo:
+                return None
             run.update(fields)
             CHECKS.with_suffix(".new").write_text(json.dumps(list(self.runs.values())))
             CHECKS.with_suffix(".new").rename(CHECKS)
@@ -222,7 +226,7 @@ def deliver(event, payload):
         },
     )
     try:
-        with urllib.request.urlopen(request) as response:
+        with urllib.request.urlopen(request, timeout=60) as response:
             print(response.status, response.read().decode())
     except urllib.error.HTTPError as error:
         sys.exit(f"{error.code} {error.read().decode()}")
