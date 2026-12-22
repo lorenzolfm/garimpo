@@ -9,6 +9,7 @@ from garimpo.v1 import types_pb2, worker_pb2
 
 QUEUE = pathlib.Path("/srv/queue")
 EVENTS = pathlib.Path("/srv/events.jsonl")
+LOGS = pathlib.Path("/srv/logs")
 LEASE_SECS = 60
 JOB_CORES = 1
 JOB_MEMORY_MIB = 256
@@ -93,16 +94,49 @@ class ControlPlane:
     def complete(self, request, _context):
         with self.lock:
             self.running.pop(request.job_id, None)
+            outcome = request.WhichOneof("outcome")
             self.record(
-                "completed", job=request.job_id, outcome=request.WhichOneof("outcome")
+                "completed",
+                job=request.job_id,
+                outcome=outcome,
+                summary=getattr(request, outcome).summary_markdown,
             )
         return worker_pb2.CompleteJobResponse()
 
     def stream_logs(self, requests, _context):
         chunks = 0
-        for _request in requests:
+        for request in requests:
             chunks += 1
+            with (LOGS / str(request.job_id)).open("ab") as log:
+                log.write(request.data)
         return worker_pb2.StreamLogsResponse(chunks_accepted=chunks)
+
+
+    def upload_artifact(self, requests, _context):
+        metadata = next(requests).metadata
+        payload = b"".join(request.chunk for request in requests)
+        self.record(
+            "artifact",
+            job=metadata.job_id,
+            name=metadata.relative_path.rsplit("/", 1)[-1],
+            metadata=json.loads(metadata.metadata_json),
+            text=payload.decode(),
+        )
+        return worker_pb2.UploadJobArtifactResponse(artifact_public_id="a")
+
+
+def nix_build(job_id, spec):
+    return {
+        "flake_ref": ".",
+        "flake_attr": f"checks.{spec['system']}.job-{job_id}",
+        "drv_path": spec["drv"],
+        "derivation_name": f"job-{job_id}",
+        "system": spec["system"],
+        "outputs": {"out": spec["out"]},
+        "cache_status": "not_built",
+        "rebuild": False,
+        "required_system_features": [],
+    }
 
 
 def assignment(job_id, spec):
@@ -112,23 +146,15 @@ def assignment(job_id, spec):
     leased.job.run_id = 1
     leased.job.lease_id = job_id
     leased.job.name = f"job-{job_id}"
-    leased.job.kind = types_pb2.JOB_KIND_NIX_BUILD
     leased.job.state = types_pb2.JOB_STATE_LEASED
     leased.job.attempt = 1
     leased.job.max_attempts = 1
-    leased.job.spec_json = json.dumps(
-        {
-            "flake_ref": ".",
-            "flake_attr": f"checks.{spec['system']}.job-{job_id}",
-            "drv_path": spec["drv"],
-            "derivation_name": f"job-{job_id}",
-            "system": spec["system"],
-            "outputs": {"out": spec["out"]},
-            "cache_status": "not_built",
-            "rebuild": False,
-            "required_system_features": [],
-        }
-    )
+    if "mutation" in spec:
+        leased.job.kind = types_pb2.JOB_KIND_MUTATION
+        leased.job.spec_json = json.dumps(spec["mutation"])
+    else:
+        leased.job.kind = types_pb2.JOB_KIND_NIX_BUILD
+        leased.job.spec_json = json.dumps(nix_build(job_id, spec))
     leased.run.id = 1
     leased.run.project_id = 1
     leased.run.ref_name = "refs/heads/main"
@@ -154,6 +180,7 @@ def unary(handler, request):
 
 def main():
     QUEUE.mkdir(parents=True, exist_ok=True)
+    LOGS.mkdir(exist_ok=True)
     EVENTS.touch()
     control = ControlPlane()
     methods = {
@@ -166,6 +193,11 @@ def main():
         "StreamLogs": grpc.stream_unary_rpc_method_handler(
             control.stream_logs,
             request_deserializer=worker_pb2.StreamLogsRequest.FromString,
+            response_serializer=lambda response: response.SerializeToString(),
+        ),
+        "UploadJobArtifact": grpc.stream_unary_rpc_method_handler(
+            control.upload_artifact,
+            request_deserializer=worker_pb2.UploadJobArtifactRequest.FromString,
             response_serializer=lambda response: response.SerializeToString(),
         ),
     }

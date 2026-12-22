@@ -2,6 +2,7 @@
   self,
   nixpkgs,
   pkgs,
+  runnerEntrypoint,
 }:
 let
   inherit (pkgs) lib;
@@ -1641,11 +1642,59 @@ let
         })
       ) badBudgets;
 
+      nixosBatchSettings = {
+        enable = true;
+        package = fakeWorker;
+        preset = "workstation";
+        serverUrl = "http://garimpo.test:50051";
+        ownerBudgets.away = smallAway;
+        batch = {
+          enable = true;
+          images = [ "ghcr.io/lorenzolfm/garimpo-mutants:main" ];
+          registryAuthFile = "/run/secrets/registry-auth";
+        };
+      };
+      nixosBatchCfg =
+        (assertAllPassed "nixos-batch" (evalNixos {
+          services.garimpo-worker = nixosBatchSettings;
+        })).config;
+      nixosBatchPodman = nixosBatchCfg.systemd.services.garimpo-batch.serviceConfig;
+      nixosBatchImages = nixosBatchCfg.systemd.services.garimpo-batch-images.serviceConfig;
+
+      nixosBatchFailures =
+        map
+          (
+            settings:
+            assertSomeFailed "nixos-bad-batch" (evalNixos {
+              services.garimpo-worker = lib.recursiveUpdate nixosBatchSettings settings;
+            })
+          )
+          [
+            { ownerBudgets.away = null; }
+            { rootlessPodman.enable = true; }
+            { batch.maxMemoryMiB = 8193; }
+            { batch.maxCpuMillicores = 4001; }
+            { batch.stateDir = "/home/alice/batch"; }
+            { batch.stateDir = "/var/lib/garimpo-worker/batch"; }
+            { batch.images = [ "ghcr.io/lorenzolfm/garimpo-mutants" ]; }
+            { batch.registryAuthFile = "/nix/store/auth.json"; }
+          ];
+
       nixosDefaultPkgName = nixosDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
       nixosStaticAssertions =
         assert hasCache nixosAlwaysOnCfg;
         assert lib.all lib.id nixosBudgetFailures;
+        assert lib.all lib.id nixosBatchFailures;
+        assert lib.assertMsg (
+          nixosBatchPodman.PrivateNetwork
+          && nixosBatchPodman.ProtectHome
+          && nixosBatchPodman.Slice == "garimpo-worker.slice"
+          && nixosBatchPodman.CPUSchedulingPolicy == "idle"
+          && lib.elem "-/run/secrets/registry-auth" nixosBatchPodman.InaccessiblePaths
+          && nixosBatchImages.LoadCredential == [ "registry-auth:/run/secrets/registry-auth" ]
+          && !(nixosBudgetedCfg.systemd.services ? garimpo-batch)
+        ) "batch runs must get no network, no home and no registry credential";
         assert lib.assertMsg (
           nixosBudgetedSlices.garimpo.sliceConfig.CPUWeight == "idle"
           && nixosBudgetedSlices.garimpo.sliceConfig.IOWeight == 10
@@ -2177,7 +2226,7 @@ let
       };
     }
     // import ./workstation-check.nix {
-      inherit self pkgs;
+      inherit self pkgs runnerEntrypoint;
       logindOwnerActive = lib.getExe nixosBudgetedCfg.services.garimpo-worker.ownerActiveCommand;
     };
 in

@@ -1022,6 +1022,8 @@ pub async fn tick_expired_batch_jobs(
                 moved_to_stopping = moved_to_stopping.saturating_add(updated);
             },
             crate::types::JobState::Stopping => {
+                let summary =
+                    crate::queries::ci_runs::lost_batch_summary(connection, job.worker_id).await?;
                 let updated = diesel::update(
                     crate::schema::jobs::table.filter(
                         crate::schema::jobs::id
@@ -1032,6 +1034,7 @@ pub async fn tick_expired_batch_jobs(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::summary_markdown.eq(Some(summary)),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
                     crate::schema::jobs::updated_at.eq(now),

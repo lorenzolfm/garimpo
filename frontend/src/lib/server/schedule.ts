@@ -308,8 +308,8 @@ function scheduleLastRunView(
     lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
       ? lastRun.failureReason.trim()
       : null;
-  if (failureReason !== null && state !== "failed") {
-    throw new InvalidResponseError(`${context} has failure_reason on non-failed state '${state}'`);
+  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
+    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
   }
   return {
     runId,

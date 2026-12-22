@@ -115,6 +115,8 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   the CPU, build priority, memory limit and confinement; slower without `/dev/kvm`)
 - `nixosWorkstationSteps` (Linux): `nix build .#checks.<sys>.nixosWorkstationSteps` (the same VM:
   the two budgets, shedding, a hard veto and `garimpo-worker-ctl`)
+- `nixosWorkstationBatch` (Linux): `nix build .#checks.<sys>.nixosWorkstationBatch` (a VM with the
+  real worker, its Podman and a private registry: confinement, limits and results of mutation runs)
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
