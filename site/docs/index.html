@@ -23,7 +23,7 @@
           <a href="/">Home</a>
           <a href="/#config">Configuration</a>
           <a href="https://github.com/lorenzolfm/garimpo"
-            aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
+            aria-label="Garimpo on GitHub">GitHub</a>
         </nav>
       </div>
     </header>
@@ -57,9 +57,10 @@
           <ul>
             <li>Install the GitHub App on <code>your-org/parser</code>. Give it read access
               to contents and pull requests and write access to checks. Configure the server
-              with the App ID and private key. Send signed push and pull request events as
-              <code>application/json</code> to <code>/webhooks/github</code> with the same
-              webhook secret on both ends.</li>
+              with the App ID and the contents of the App’s <code>.pem</code> key file.
+              Send signed push and pull request events as <code>application/json</code>
+              to <code>/webhooks/github</code> with the same webhook secret on both
+              ends.</li>
             <li>Pair an <code>x86_64-linux</code> worker with the server. Give it Git
               and access to clone the repository. Install Nix and <code>nix-eval-jobs</code>
               for the initial job, even for projects without a flake. Give the test job
@@ -252,8 +253,8 @@ memory_mib = 4096</code></pre>
         </section>
         <section id="contributing">
           <h2>Contribute to Garimpo</h2>
-          <p>If you have access to Garimpo’s private repository, clone it and run
-            these commands from its root with Nix and flakes enabled.</p>
+          <p>Clone <a href="https://github.com/lorenzolfm/garimpo">Garimpo’s repository</a>
+            and run these commands from its root with Nix and flakes enabled.</p>
           <pre translate="no"><code>nix develop
 dev fmt --check
 dev lint
@@ -273,7 +274,7 @@ dev test</code></pre>
           <img src="/favicon.svg" width="34" height="34" alt="" />garimpo
         </a>
         <a href="https://github.com/lorenzolfm/garimpo"
-          aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
+          aria-label="Garimpo on GitHub">GitHub</a>
         <a href="#top">Back to top ↑</a>
       </div>
     </footer>

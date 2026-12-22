@@ -25,18 +25,20 @@ pub enum StopCause {
 pub struct Stopper {
     shutdown: tokio_util::sync::CancellationToken,
     gate_cancel: Option<tokio_util::sync::CancellationToken>,
+    limit: std::time::Duration,
     deadline: tokio::time::Instant,
     keeper: Option<tokio::task::JoinHandle<StopCause>>,
     cause: Option<StopCause>,
 }
 
 impl Stopper {
-    pub const fn new(
+    pub fn new(
         shutdown: tokio_util::sync::CancellationToken,
-        deadline: tokio::time::Instant,
+        limit: std::time::Duration,
         keeper: tokio::task::JoinHandle<StopCause>,
     ) -> Self {
-        Self { shutdown, gate_cancel: None, deadline, keeper: Some(keeper), cause: None }
+        let deadline = tokio::time::Instant::now() + limit;
+        Self { shutdown, gate_cancel: None, limit, deadline, keeper: Some(keeper), cause: None }
     }
 
     #[must_use]
@@ -45,16 +47,23 @@ impl Stopper {
         self
     }
 
-    pub fn tighten_deadline(&mut self, deadline: tokio::time::Instant) {
-        let previous = self.deadline;
-        if deadline < self.deadline {
-            self.deadline = deadline;
-        }
-        assert!(self.deadline <= previous);
+    #[must_use]
+    pub const fn limit(&self) -> std::time::Duration {
+        self.limit
     }
 
-    pub fn extend_deadline(&mut self, deadline: tokio::time::Instant) {
+    pub fn tighten_limit(&mut self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
+        if deadline < self.deadline {
+            self.limit = limit;
+            self.deadline = deadline;
+        }
+    }
+
+    pub fn restart_limit(&mut self, limit: std::time::Duration) {
+        let deadline = tokio::time::Instant::now() + limit;
         assert!(deadline >= self.deadline);
+        self.limit = limit;
         self.deadline = deadline;
     }
 
@@ -212,7 +221,7 @@ impl Drop for ProcessGroupGuard {
     }
 }
 
-fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsize) {
+pub(crate) fn push_bounded_tail(tail: &mut Vec<u8>, bytes: &[u8], cap: std::num::NonZeroUsize) {
     let limit = cap.get();
     assert!(tail.len() <= limit, "tail buffer exceeded its bound before push");
     if bytes.is_empty() {
@@ -670,7 +679,7 @@ mod tests {
         let (logs, mut receiver) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let end = crate::process::run(&step, &logs, &mut stopper).await;
@@ -826,7 +835,7 @@ mod tests {
         shutdown.cancel();
         let mut stopper = crate::process::Stopper::new(
             shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let end = crate::process::run(&step, &logs, &mut stopper).await;
@@ -852,7 +861,7 @@ mod tests {
         let (logs, _receiver) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let started = tokio::time::Instant::now();
@@ -870,7 +879,7 @@ mod tests {
         shutdown.cancel();
         let mut cancelled_stopper = crate::process::Stopper::new(
             shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let cancelled_end = crate::process::run_with_timeout(
@@ -910,7 +919,7 @@ mod tests {
         let shutdown_trigger = shutdown.clone();
         let mut stopper = crate::process::Stopper::new(
             shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let trigger = tokio::spawn(async move {
@@ -958,7 +967,7 @@ mod tests {
         let (logs, _rx) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let (end, measured) = crate::process::run_measured(
@@ -996,7 +1005,7 @@ mod tests {
         let (logs, _rx) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let (end, measured) = crate::process::run_measured(
@@ -1038,7 +1047,7 @@ mod tests {
         let (logs, _rx) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let started = std::time::Instant::now();

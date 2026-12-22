@@ -291,6 +291,8 @@ pre {
 .split > div { min-width: 0; }
 .split > div:first-child p { font-size: 18px; max-width: 41ch; }
 .split p + p { margin-top: 18px; }
+.split p a { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
+.split p a:hover { color: #855405; }
 details, .plans article { border-top: 1px solid #cfcdc2; }
 details:last-child, .plans article:last-child { border-bottom: 1px solid #cfcdc2; }
 summary {
