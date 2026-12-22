@@ -1724,6 +1724,7 @@ mod tests {
                 crate::config::FlakeAttr::parse("default").unwrap(),
                 crate::config::JobTimeout::try_from(5_400).unwrap(),
             )]),
+            deploy_gate_exempt: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         };

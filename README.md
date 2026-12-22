@@ -121,7 +121,7 @@ To give a step project secrets, add them on the project's Secrets tab and list t
 ```toml
 [[steps]]
 name = "deploy"
-needs = ["test"]
+needs = ["lint", "test"]
 command = "./scripts/deploy.sh"
 secrets = ["DEPLOY_TOKEN"]
 when.event = ["push"]
@@ -138,6 +138,36 @@ fails before it starts. Otherwise it runs on a worker with the reserved label `d
 only such steps. Until one is free, the step stays queued and the run says that it waits for a
 deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
 [Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
+
+A step with secrets that runs on a push to the default branch counts as a deploy, and it must need
+every other job of that run: the flake checks, the `extra_outputs` and the steps. Otherwise a check
+that somebody adds later wouldn't hold back the deploy. If a job must not hold it back, say why:
+
+```toml
+[nix.deploy_gate_exempt]
+"packages.{system}.fuzzImage" = "Only the fuzz runs use this image."
+
+[[steps]]
+name = "benchmark"
+command = "./scripts/benchmark.sh"
+deploy_gate_exempt = "The results are only advice."
+```
+
+The evaluation of each pull request and of each push to the default branch checks this, because only
+it knows the flake checks. If a job is missing, the evaluation fails with the names of the deploy and
+of the job, no other job of the run starts, and `garimpo / all` fails.
+
+- A deploy also waits for what its needs wait for, except behind a step with `allow_failure` or with
+  another `when.status` than `"on_success"`. One step can thus collect more than 64 jobs.
+- A step with `when.paths` counts even if no file matches. A deploy that needs it is skipped with it,
+  so exempt it or remove `when.paths`.
+- Two deploys must also be in order, or one needs a reason. A step that needs the deploy is left out.
+- The mutation run of `[mutation_diff]` is left out, because no step can need it.
+- A name under `nix.deploy_gate_exempt` matches like one under `nix.timeout_secs`. A reason has up to
+  256 bytes. The log of the evaluation lists the jobs that a deploy doesn't wait for.
+
+Upgrade every worker before using `deploy_gate_exempt`, because older workers reject the key.
+`garimpo-worker validate-config` and `run-local` don't check this rule.
 
 Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are

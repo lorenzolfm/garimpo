@@ -3858,15 +3858,18 @@ async fn execute_nix_eval(
             });
         }
         if eval_result.eval_errors.is_empty() {
-            let unused = config.nix.timeout_secs.keys().filter(|output| {
+            let limited = config.nix.timeout_secs.keys().map(|output| ("timeout_secs", output));
+            let exempt =
+                config.nix.deploy_gate_exempt.keys().map(|output| ("deploy_gate_exempt", output));
+            let unused = limited.chain(exempt).filter(|(_, output)| {
                 !eval_result
                     .discovered
                     .iter()
                     .any(|found| output.names_output(&found.flake_attr, found.system))
             });
-            for output in unused {
+            for (key, output) in unused {
                 logs.system(&format!(
-                    "nix.timeout_secs limits `{output}`, which matches no {host_system} job"
+                    "nix.{key} names `{output}`, which matches no {host_system} job"
                 ))
                 .await;
             }
@@ -3906,6 +3909,14 @@ async fn execute_nix_eval(
         Ok(planned) => planned,
         Err(reason) => return (failed(None, reason), stats),
     };
+    match crate::deploy_gates::check(&config, &discovered, &run_context, &project.default_branch) {
+        Ok(exemptions) => {
+            for crate::deploy_gates::Exemption { deploy, job, reason } in exemptions {
+                logs.system(&format!("step `{deploy}` does not wait for `{job}`: {reason}")).await;
+            }
+        },
+        Err(reason) => return (failed(None, reason), stats),
+    }
     let project_cfg = match crate::mutation_diff::load_project_config(&source) {
         Ok(cfg) => cfg,
         Err(reason) => return (failed(None, reason), stats),
@@ -8943,6 +8954,39 @@ printf 'Deployed with %s\n' "$TOKEN" > "$GARIMPO_ANNOTATIONS_DIR/success.deploy.
         assert!(!summary.contains("top-secret-deploy-token"), "{summary}");
 
         drop(std::fs::remove_dir_all(&root));
+    }
+
+    #[tokio::test]
+    async fn an_evaluation_fails_when_the_deploy_misses_a_step() {
+        let ci_toml = r#"
+[nix]
+enabled = false
+[[steps]]
+name = "lint"
+command = "true"
+[[steps]]
+name = "deploy"
+command = "true"
+secrets = ["TOKEN"]
+when = { event = ["push"], branch = ["main"] }
+"#;
+        let root = crate::nix::TempDirGuard::create("garimpo-deploy-gates").unwrap();
+        let (context, sha) = context_for_steps(root.path(), ci_toml);
+        for (job_id, event, ref_name) in [
+            (1, crate::proto::RunTriggerEvent::Push, "refs/heads/main"),
+            (2, crate::proto::RunTriggerEvent::PullRequest, "refs/pull/7/head"),
+        ] {
+            let mut assignment = test_assignment(job_id, 1, 100 + job_id, &sha, None);
+            assignment.job.as_mut().unwrap().kind = i32::from(crate::proto::JobKind::NixEval);
+            let run = assignment.run.as_mut().unwrap();
+            run.trigger_event = i32::from(event);
+            ref_name.clone_into(&mut run.ref_name);
+            let (ending, _, log) = execute_assignment(&context, &assignment).await;
+            let (kind, _, text) = summary(&ending);
+            assert_eq!(kind, "failed", "{log}");
+            assert!(text.contains("step `deploy` has secrets"), "{text}");
+            assert!(text.contains("does not need `lint`."), "{text}");
+        }
     }
 
     async fn execute_assignment(

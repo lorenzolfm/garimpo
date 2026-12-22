@@ -693,9 +693,9 @@ command = ["/bin/sh", "deploy.sh"]
 timeout_secs = 900
 ```
 
-`needs` names the checks and steps that must pass first. Name all of them. garimpo sets the secret as
-an environment variable of the step. This `deploy.sh` only proves that it works. Replace its last line
-with the real deploy:
+`needs` names the checks and steps that must pass first. Name all of them, or the evaluation fails and
+names the missing ones. garimpo sets the secret as an environment variable of the step. This
+`deploy.sh` only proves that it works. Replace its last line with the real deploy:
 
 ```sh title="demo/deploy.sh"
 set -eu
