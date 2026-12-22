@@ -80,6 +80,24 @@ let
     time.sleep(600)
   '';
 
+  freezePodmanClient = pkgs.writeShellScript "garimpo-workstation-freeze-podman-client" ''
+    set -u
+    unit=/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice/garimpo-worker.service
+    while :; do
+      for pid in $(cat "$unit/cgroup.procs"); do
+        case "$(cat "/proc/$pid/comm" 2> /dev/null)" in
+          *podman*)
+            kill -STOP "$pid" 2> /dev/null || continue
+            if grep -q '^State:.T' "/proc/$pid/status" 2> /dev/null; then
+              echo "$pid"
+              exit 0
+            fi
+            ;;
+        esac
+      done
+    done
+  '';
+
   mutantsCargo = pkgs.writeShellScriptBin "cargo" ''
     set -eu
     out="$3/mutants.out"
@@ -597,7 +615,10 @@ in
     with subtest("no container outlives the worker"):
         last = queue_mutation("last")
         wait_for("the last run", lambda: tested_two(last))
-        machine.succeed("systemctl stop garimpo-worker.service")
+        client = machine.succeed("${freezePodmanClient}", timeout=120).strip()
+        machine.succeed("systemctl stop --no-block garimpo-worker.service")
+        time.sleep(2)
+        machine.succeed(f"kill -CONT {client}")
         batch_state = "systemctl show --value -p ActiveState garimpo-batch.service"
         wait_for("the end of Podman", lambda: machine.succeed(batch_state) == "inactive\n", 60)
         machine.fail("pgrep --list-name 'conmon|podman|garimpo-job-run' >&2")
