@@ -625,11 +625,10 @@
   }
 
   async function copyLogs(job: JobView) {
-    const text = joinJobLogText(logs[job.id], {
-      includeTimes: showTimes,
-      startedAt: job.startedAt,
-      zone: $viewerZone,
-    });
+    const text = joinJobLogText(
+      logs[job.id],
+      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
+    );
     if (text.length === 0) {
       return;
     }
@@ -2032,7 +2031,7 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
-              {showTimes}
+              bind:showTimes
               selectedLines={lineTarget?.jobId === selectedJob.id
                 ? {
                     jobId: lineTarget.jobId,
@@ -2044,7 +2043,6 @@
                 ? lineTarget.startLine
                 : null}
               onPinnedPageChange={(index) => setPinnedPage(selectedJob, index)}
-              onShowTimesChange={(next) => (showTimes = next)}
               onSelectLines={selectLines}
               onLineRevealed={(line) => clearRevealedLine(selectedJob.id, line)}
             />

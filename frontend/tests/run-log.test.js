@@ -215,7 +215,7 @@ describe("hasJobLogOutput and joinJobLogText", () => {
     assert.equal(runLog.joinJobLogText(multiSegmentLog), "line 1\nwarn\ndone");
   });
 
-  it("formats timed lines, untimed lines, and partial tails when includeTimes is true", () => {
+  it("formats timed lines, untimed lines, and partial tails when times are given", () => {
     const startedAt = "2026-12-20T12:00:00.000Z";
     const t1 = "2026-12-20T12:00:01.250Z";
     const t2 = "2026-12-20T12:00:02.500Z";
@@ -232,18 +232,17 @@ describe("hasJobLogOutput and joinJobLogText", () => {
 
     assert.equal(runLog.joinJobLogText(log), "hello\nwarn\npartial tail");
     assert.equal(
-      runLog.joinJobLogText(log, { includeTimes: true, startedAt }),
+      runLog.joinJobLogText(log, { startedAt, zone: "UTC" }),
       ["12:00:01.250 UTC +1.250s hello\n", "warn\n", "12:00:02.500 UTC +2.500s partial tail"].join(
         "",
       ),
     );
     assert.equal(
-      runLog.joinJobLogText(log, { includeTimes: true, startedAt: null }),
+      runLog.joinJobLogText(log, { startedAt: null, zone: "UTC" }),
       ["12:00:01.250 UTC hello\n", "warn\n", "12:00:02.500 UTC partial tail"].join(""),
     );
     assert.equal(
       runLog.joinJobLogText(log, {
-        includeTimes: true,
         startedAt,
         zone: "America/Sao_Paulo",
       }),
@@ -253,6 +252,45 @@ describe("hasJobLogOutput and joinJobLogText", () => {
         "09:00:02.500 GMT-3 +2.500s partial tail",
       ].join(""),
     );
+  });
+
+  it("starts a new line for a timestamp when another stream interrupts a line", () => {
+    const at = "2026-12-20T12:00:01.250Z";
+    /** @type {import("../src/lib/run-log").JobLog} */
+    const log = {
+      segments: [
+        { stream: "stdout", text: "one\n\npar", receivedAt: at },
+        { stream: "stdout", text: "tial", receivedAt: "2026-12-20T12:00:02.000Z" },
+        { stream: "stderr", text: "warn\n", receivedAt: at },
+        { stream: "stdout", text: "rest\n", receivedAt: at },
+      ],
+      bytes: 22,
+    };
+    const lines = ["one", "", "partial", "warn", "rest"];
+
+    assert.deepEqual(
+      runLog.indexLogLines(log.segments).map((line) => line.text),
+      lines,
+    );
+    assert.equal(
+      runLog.joinJobLogText(log, { startedAt: null, zone: "UTC" }),
+      lines.map((line) => `12:00:01.250 UTC ${line}\n`).join(""),
+    );
+  });
+
+  it("exports an untimed log unchanged when times are given", () => {
+    /** @type {import("../src/lib/run-log").JobLog} */
+    const log = {
+      segments: [
+        { stream: "stdout", text: "one\r\npar" },
+        { stream: "stderr", text: "warn\n" },
+      ],
+      bytes: 13,
+    };
+    const text = runLog.joinJobLogText(log, { startedAt: null, zone: "UTC" });
+
+    assert.equal(text, "one\r\nparwarn\n");
+    assert.equal(text, runLog.joinJobLogText(log));
   });
 
   it("rejects negative byte counts", () => {
