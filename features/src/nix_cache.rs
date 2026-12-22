@@ -1146,6 +1146,106 @@ fn verify_job_cache_access(
     Ok(())
 }
 
+const FLAKE_INPUT_CA_PREFIX: &str = "fixed:r:sha256:";
+
+#[must_use]
+pub enum FlakeInputOutcome {
+    Found {
+        nar_size: u64,
+        file_size: u64,
+        chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+        guard: StoreGuard,
+    },
+    NotFound,
+    StaleLease,
+    NotADeploy,
+}
+
+enum FlakeInputLookup {
+    Found(database::queries::nix_cache::NixCacheNarRow),
+    NotFound,
+    StaleLease,
+    NotADeploy,
+}
+
+fn is_flake_input(
+    narinfo: &database::queries::nix_cache::NixCacheNarinfoRow,
+    store_path: &database::types::nix_cache::NixStorePath,
+) -> bool {
+    narinfo.store_path == *store_path
+        && narinfo.references_basenames.as_slice().is_empty()
+        && narinfo.ca.as_ref().is_some_and(|ca| ca.as_str().starts_with(FLAKE_INPUT_CA_PREFIX))
+}
+
+pub async fn open_flake_input_for_deploy(
+    pool: &database::Pool,
+    reader: &dyn NarReader,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    store_path: database::types::nix_cache::NixStorePath,
+) -> Result<FlakeInputOutcome, Error> {
+    let store_guard = reader.read_guard().await?;
+    let lookup = pool
+        .write(async move |connection| {
+            let Some(context) =
+                database::queries::ci_runs::get_job_check_context(connection, job_id).await?
+            else {
+                return Ok(FlakeInputLookup::StaleLease);
+            };
+            let database::queries::ci_runs::JobLifecycle::Running {
+                worker_id: owner,
+                lease_id: current,
+                lease_expires_at,
+                ..
+            } = context.job.lifecycle
+            else {
+                return Ok(FlakeInputLookup::StaleLease);
+            };
+            if owner != worker_id
+                || lease_id != current
+                || lease_expires_at <= connection.now().get()
+            {
+                return Ok(FlakeInputLookup::StaleLease);
+            }
+            if !context.job.is_deploy() {
+                return Ok(FlakeInputLookup::NotADeploy);
+            }
+            let Some(cache_name) = &context.project.cache_name else {
+                return Ok(FlakeInputLookup::NotFound);
+            };
+            let record = database::queries::nix_cache::find_narinfo(
+                connection,
+                cache_name,
+                &store_path.store_hash(),
+            )
+            .await?;
+            let Some(record) = record.filter(|found| is_flake_input(&found.narinfo, &store_path))
+            else {
+                return Ok(FlakeInputLookup::NotFound);
+            };
+            database::queries::nix_cache::touch_nar(connection, record.nar.id).await?;
+            Ok(FlakeInputLookup::Found(record.nar))
+        })
+        .await?;
+    let nar = match lookup {
+        FlakeInputLookup::Found(nar) => nar,
+        FlakeInputLookup::NotFound => return Ok(FlakeInputOutcome::NotFound),
+        FlakeInputLookup::StaleLease => return Ok(FlakeInputOutcome::StaleLease),
+        FlakeInputLookup::NotADeploy => return Ok(FlakeInputOutcome::NotADeploy),
+    };
+    let nar_size = u64::try_from(*nar.nar_size)
+        .unwrap_or_else(|_| unreachable!("PositiveBigint is strictly positive"));
+    match open_found_nar(reader, store_guard, Some(nar), NarReadMode::Get).await? {
+        NarDownloadOutcome::Found(OpenedNar {
+            size_bytes,
+            body: NarBody::Stream { chunks, guard },
+        }) => Ok(FlakeInputOutcome::Found { nar_size, file_size: size_bytes, chunks, guard }),
+        NarDownloadOutcome::Found(OpenedNar { body: NarBody::Empty, .. })
+        | NarDownloadOutcome::NotFound => Ok(FlakeInputOutcome::NotFound),
+    }
+}
+
 pub async fn query_missing_paths_for_job(
     pool: &database::Pool,
     limiter: &std::sync::Arc<RunUploadLimiter>,

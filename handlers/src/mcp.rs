@@ -1019,6 +1019,7 @@ mod tests {
                         max_attempts: 2,
                         worker_name: Some("homelab-2".to_owned()),
                         exit_code: Some(1),
+                        network_failure: false,
                         summary_markdown: Some("failed".to_owned()),
                         wait_reason: Some(
                             "waiting for macbook: root disk at 85%, limit 85%".to_owned(),
@@ -1088,6 +1089,7 @@ mod tests {
                     ("jobs[].measured_size.peak_memory_mib", "Option<u32>"),
                     ("jobs[].measured_size.wall_time_ms", "Option<u64>"),
                     ("jobs[].name", "String"),
+                    ("jobs[].network_failure", "bool"),
                     ("jobs[].placement", "Option<String>"),
                     ("jobs[].public_id", "String"),
                     ("jobs[].required_arch", "String"),

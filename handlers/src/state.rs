@@ -14,6 +14,7 @@ pub struct AppState {
     pub signal_reader: Option<std::sync::Arc<dyn features::signals::SignalReader>>,
     pub cache_url: Option<String>,
     pub nar_writer: Option<std::sync::Arc<dyn features::nix_cache::NarWriter>>,
+    pub nar_reader: Option<std::sync::Arc<dyn features::nix_cache::NarReader>>,
     pub cache_upload_limiter: std::sync::Arc<features::nix_cache::RunUploadLimiter>,
     pub cache_machine_max_bytes: i64,
     pub grafana_webhook_secret: Option<std::sync::Arc<features::github::WebhookSecret>>,

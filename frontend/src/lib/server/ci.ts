@@ -299,6 +299,7 @@ export function jobView(job: Job): JobView {
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
+    networkFailure: job.networkFailure,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),

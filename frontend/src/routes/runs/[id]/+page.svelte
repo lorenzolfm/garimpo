@@ -1946,6 +1946,14 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.networkFailure}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              This job failed only on a network fetch.
+            </p>
+          {/if}
           {#if selectedJob.placement}
             <p
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono

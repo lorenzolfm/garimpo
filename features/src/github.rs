@@ -1473,6 +1473,26 @@ pub fn check_run_output_header(
                 );
                 (title, summary)
             },
+            database::queries::ci_runs::WorkerLostReason::NetworkFailed { summary_markdown } => {
+                let title = match mode {
+                    database::types::ProjectMode::Gate => format!("{name}: network failure"),
+                    database::types::ProjectMode::Shadow => {
+                        format!("{name}: shadow network failure")
+                    },
+                };
+                let summary = format_terminal_summary(
+                    mode,
+                    Some(summary_markdown),
+                    || format!("Run #{run_id} failed on the network on `{ref_name}`."),
+                    || {
+                        format!(
+                            "Shadow run #{run_id} failed on the network on `{ref_name}` \
+                             (not gating)."
+                        )
+                    },
+                );
+                (title, summary)
+            },
             database::queries::ci_runs::WorkerLostReason::LeaseLost { summary_markdown } => {
                 let title = match mode {
                     database::types::ProjectMode::Gate => format!("{name}: worker lost"),
@@ -4021,6 +4041,8 @@ mod tests {
         let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400);
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
+        let network_summary =
+            database::types::SummaryMarkdown::try_from("custom detail".to_owned()).unwrap();
         let custom_summary =
             database::types::SummaryMarkdown::try_from("custom detail".to_owned()).unwrap();
         let make_context =
@@ -4207,6 +4229,20 @@ mod tests {
                 },
                 ": infrastructure failure",
                 ": shadow infrastructure failure",
+                "Shadow run (not gating): custom detail",
+            ),
+            (
+                database::queries::ci_runs::JobLifecycle::WorkerLost {
+                    worker_id,
+                    lease_id,
+                    started_at: Some(now),
+                    finished_at: now + time::Duration::seconds(5),
+                    reason: database::queries::ci_runs::WorkerLostReason::NetworkFailed {
+                        summary_markdown: network_summary,
+                    },
+                },
+                ": network failure",
+                ": shadow network failure",
                 "Shadow run (not gating): custom detail",
             ),
         ];

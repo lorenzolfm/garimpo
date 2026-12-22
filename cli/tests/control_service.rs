@@ -99,6 +99,7 @@ fn sample_job(
         public_id: Some("job_public_1".to_owned()),
         wait_reason: None,
         placement: None,
+        network_failure: false,
         measured_size: None,
         expected_size: None,
         concurrency_group: None,
