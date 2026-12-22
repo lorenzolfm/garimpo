@@ -270,14 +270,14 @@ let
     next_job = 0
 
 
-    def queue(script=BUSY):
+    def queue(script=BUSY, **limits):
         global next_job
         next_job += 1
         drv = machine.succeed(
             f"nix-instantiate ${jobs} --argstr name job-{next_job} --argstr script '{script}'"
         ).strip()
         out = machine.succeed(f"nix-store --query --outputs {drv}").strip()
-        spec = json.dumps({"drv": drv, "out": out, "system": "${system}"})
+        spec = json.dumps({"drv": drv, "out": out, "system": "${system}", **limits})
         machine.succeed(f"echo '{spec}' > /srv/{next_job} && mv /srv/{next_job} "
                         f"/srv/queue/{next_job}.json")
         return next_job
@@ -366,7 +366,25 @@ in
         kills = machine.succeed(f"grep '^oom_kill ' {SLICE}/memory.events").split()[1]
         assert int(kills) >= 1, kills
 
-    second, third = queue(), queue()
+    with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
+        before = builds()
+        stuck = queue("echo waiting; while :; do :; done", timeout_secs=20)
+        filler = queue()
+        wait_for("a full worker", lambda: running() == [first, stuck, filler])
+        wait_for("the stuck build", lambda: len(builds()) > len(before) + 1)
+        waiting = queue(timeout_secs=20)
+        wait_for("the end of the stuck job", lambda: stuck not in running())
+        done = next(event for event in events("completed") if event["job"] == stuck)
+        print(done)
+        assert done["outcome"] == "timed_out", done
+        assert "time limit of 20.0s" in done["summary"], done
+        assert "waiting" in done["summary"], done
+        wait_for("the next job in its slot", lambda: waiting in running())
+        wait_for("the end of the next job", lambda: waiting not in running())
+        wait_for("no orphaned build", lambda: len(builds()) == 2, 30)
+        assert running() == [first, filler], running()
+
+    second, third = filler, queue()
     wait_for("three builds", lambda: len(running()) == 3 and len(builds()) >= 3)
 
     with subtest("builds run at idle priority, inside the worker's memory limit"):

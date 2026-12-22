@@ -2,6 +2,8 @@ pub const CONFIG_FILE_NAME: &str = "ci.toml";
 pub const FLAKE_FILE_NAME: &str = "flake.nix";
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 pub const DEFAULT_STEP_TIMEOUT_SECS: u32 = 1_800;
+pub const DEFAULT_CHECK_TIMEOUT_SECS: u32 = 2_700;
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u32 = 2_700;
 pub const MAX_STEP_TIMEOUT_SECS: u32 = 14_400;
 pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
 pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
@@ -23,6 +25,10 @@ pub const MAX_WHEN_PATHS: usize = 64;
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_CHECK_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_CHECK_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_BUILD_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_BUILD_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
@@ -65,6 +71,7 @@ pub enum ConfigError {
     InvalidWhenPath { step: String, value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
+    InvalidNixTimeout { output: String, secs: u32, max_secs: u32 },
     InvalidRetries { step: String, retries: u32 },
     ConflictingRetries { step: String },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
@@ -140,6 +147,9 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
                 write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidNixTimeout { output, secs, max_secs } => {
+                write!(f, "nix.timeout_secs.{output:?}={secs} must be within 1..={max_secs}")
             },
             Self::InvalidRetries { step, retries } => {
                 write!(f, "step {step:?} retries={retries} must be within 0..=3")
@@ -403,6 +413,16 @@ impl FlakeAttr {
     #[must_use]
     pub fn expand_for_system(&self, system: crate::NixSystem) -> String {
         self.0.replace("{system}", system.as_str())
+    }
+
+    #[must_use]
+    pub fn names_output(&self, attr: &str, system: crate::NixSystem) -> bool {
+        let expanded = self.expand_for_system(system);
+        expanded == attr
+            || ["checks", "packages"].iter().any(|root| {
+                attr.strip_prefix(&format!("{root}.{}.", system.as_str()))
+                    .is_some_and(|short| short == expanded)
+            })
     }
 }
 
@@ -870,6 +890,7 @@ pub struct NixConfig {
     pub systems: Vec<crate::NixSystem>,
     pub extra_outputs: Vec<FlakeAttr>,
     pub rebuild_outputs: Vec<FlakeAttr>,
+    pub timeout_secs: std::collections::BTreeMap<FlakeAttr, std::num::NonZeroU32>,
     pub eval_workers: Option<std::num::NonZeroU16>,
     pub max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -881,6 +902,7 @@ impl Default for NixConfig {
             systems: Vec::new(),
             extra_outputs: Vec::new(),
             rebuild_outputs: Vec::new(),
+            timeout_secs: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         }
@@ -895,16 +917,20 @@ impl NixConfig {
 
     #[must_use]
     pub fn should_rebuild(&self, attr: &str, system: crate::NixSystem) -> bool {
-        self.rebuild_outputs.iter().any(|configured| {
-            let expanded = configured.expand_for_system(system);
-            expanded == attr
-                || attr
-                    .strip_prefix(&format!("checks.{}.", system.as_str()))
-                    .is_some_and(|short| short == expanded)
-                || attr
-                    .strip_prefix(&format!("packages.{}.", system.as_str()))
-                    .is_some_and(|short| short == expanded)
-        })
+        self.rebuild_outputs.iter().any(|configured| configured.names_output(attr, system))
+    }
+
+    #[must_use]
+    pub fn timeout_secs_for(
+        &self,
+        attr: &str,
+        system: crate::NixSystem,
+    ) -> Option<std::num::NonZeroU32> {
+        self.timeout_secs
+            .iter()
+            .filter(|(configured, _)| configured.names_output(attr, system))
+            .max_by_key(|(configured, _)| configured.expand_for_system(system) == attr)
+            .map(|(_, &secs)| secs)
     }
 }
 
@@ -1430,11 +1456,24 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         rebuild_outputs.push(FlakeAttr::parse(&attr)?);
     }
 
+    let mut timeout_secs = std::collections::BTreeMap::new();
+    for (attr, secs) in raw.timeout_secs {
+        let valid = std::num::NonZeroU32::new(secs)
+            .filter(|secs| secs.get() <= MAX_STEP_TIMEOUT_SECS)
+            .ok_or_else(|| ConfigError::InvalidNixTimeout {
+                output: attr.clone(),
+                secs,
+                max_secs: MAX_STEP_TIMEOUT_SECS,
+            })?;
+        timeout_secs.insert(FlakeAttr::parse(&attr)?, valid);
+    }
+
     Ok(NixConfig {
         enabled: raw.enabled,
         systems,
         extra_outputs,
         rebuild_outputs,
+        timeout_secs,
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
@@ -2110,6 +2149,8 @@ struct RawNixConfig {
     extra_outputs: Vec<String>,
     #[serde(default)]
     rebuild_outputs: Vec<String>,
+    #[serde(default)]
+    timeout_secs: std::collections::BTreeMap<String, u32>,
     eval_workers: Option<std::num::NonZeroU16>,
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -2493,6 +2534,35 @@ read_only_workspace = true
         let push_steps: Vec<&str> =
             config.matching_steps(&push_main).iter().map(|s| s.name.as_str()).collect();
         assert!(push_steps.contains(&"publish-ghcr"));
+    }
+
+    #[test]
+    fn sets_a_time_limit_per_flake_output() {
+        let system = crate::NixSystem::X86_64Linux;
+        let config = crate::config::CiConfig::parse_toml(
+            "[nix.timeout_secs]\nboot = 600\n\"packages.{system}.boot\" = 5400\n",
+        )
+        .unwrap();
+        let limit = |attr: &str| {
+            crate::nix::build_time_limit(attr, config.nix.timeout_secs_for(attr, system)).as_secs()
+        };
+        assert_eq!(limit("checks.x86_64-linux.boot"), 600);
+        assert_eq!(limit("packages.x86_64-linux.boot"), 5_400);
+        assert_eq!(
+            limit("checks.x86_64-linux.other"),
+            u64::from(crate::config::DEFAULT_CHECK_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            limit("packages.x86_64-linux.other"),
+            u64::from(crate::config::DEFAULT_BUILD_TIMEOUT_SECS)
+        );
+        for secs in [0, crate::config::MAX_STEP_TIMEOUT_SECS + 1] {
+            let raw = format!("[nix.timeout_secs]\nboot = {secs}\n");
+            assert!(matches!(
+                crate::config::CiConfig::parse_toml(&raw),
+                Err(crate::config::ConfigError::InvalidNixTimeout { .. })
+            ));
+        }
     }
 
     #[test]

@@ -1830,7 +1830,7 @@ mod tests {
     fn test_stopper() -> crate::process::Stopper {
         crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
             tokio::spawn(std::future::pending()),
         )
     }

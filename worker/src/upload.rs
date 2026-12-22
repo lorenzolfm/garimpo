@@ -8,6 +8,8 @@ pub const UPLOAD_BYTES_MAX: usize = 1024 * 1024;
 pub const BUFFER_BYTES_MAX: usize = 4 * 1024 * 1024;
 pub const BUFFER_CHUNKS_MAX: usize = 8192;
 const QUEUE_PIECES: usize = 64;
+const TAIL_BYTES: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8 * 1024).unwrap();
+const TAIL_LINES: usize = 40;
 const UPLOAD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const _: () = assert!(FLUSH_BYTES.div_ceil(CHUNK_BYTES_MAX) + 2 <= CHUNKS_PER_UPLOAD_MAX);
@@ -214,6 +216,7 @@ pub(crate) fn receipt_time() -> std::time::SystemTime {
 pub struct Sender {
     queue: tokio::sync::mpsc::Sender<(Stream, Vec<u8>, std::time::SystemTime)>,
     masker: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::secrets::SecretMasker>>>,
+    tail: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
 impl Sender {
@@ -237,9 +240,26 @@ impl Sender {
         if bytes.is_empty() {
             return;
         }
+        crate::process::push_bounded_tail(
+            &mut self.tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            &bytes,
+            TAIL_BYTES,
+        );
         if self.queue.send((stream, bytes, at)).await.is_err() {
             tracing::warn!("the log upload ended before the job's output did");
         }
+    }
+
+    #[must_use]
+    pub fn last_lines(&self) -> String {
+        let tail = self.tail.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        let text = crate::secrets::strip_ansi(&String::from_utf8_lossy(&tail));
+        let mut lines: Vec<&str> = text.lines().collect();
+        if tail.len() == TAIL_BYTES.get() && lines.len() > 1 {
+            lines.remove(0);
+        }
+        let last = &lines[lines.len().saturating_sub(TAIL_LINES)..];
+        last.join("\n").replace(|c: char| c.is_control() && !matches!(c, '\n' | '\t'), "")
     }
 
     pub async fn system(&self, line: &str) {
@@ -273,7 +293,12 @@ pub type Answer = Result<crate::proto::StreamLogsResponse, tonic::Status>;
 #[must_use]
 pub fn channel() -> (Sender, Receiver) {
     let (sender, receiver) = tokio::sync::mpsc::channel(QUEUE_PIECES);
-    (Sender { queue: sender, masker: std::sync::Arc::default() }, receiver)
+    let sender = Sender {
+        queue: sender,
+        masker: std::sync::Arc::default(),
+        tail: std::sync::Arc::default(),
+    };
+    (sender, receiver)
 }
 
 pub fn start(
@@ -502,6 +527,25 @@ pub async fn pump(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn keeps_the_last_whole_lines_of_the_log() {
+        let (logs, mut receiver) = crate::upload::channel();
+        let drain = tokio::spawn(async move { while receiver.recv().await.is_some() {} });
+        assert_eq!(logs.last_lines(), "");
+        logs.send(crate::upload::Stream::Stderr, b"\x1b[31mone\x1b[0m\0\n".to_vec()).await;
+        logs.system("two").await;
+        assert_eq!(logs.last_lines(), "one\n[garimpo-worker] two");
+        let long = format!("{}\n", "x".repeat(1_000));
+        for _ in 0..20 {
+            logs.send(crate::upload::Stream::Stdout, long.clone().into_bytes()).await;
+        }
+        let kept = logs.last_lines();
+        assert_eq!(kept.lines().count(), 8);
+        assert!(kept.lines().all(|line| line.len() == 1_000));
+        drop(logs);
+        drain.await.unwrap();
+    }
+
     const RETRIES: crate::upload::Retries = crate::upload::Retries::DEFAULT;
 
     fn chunks(batch: Option<Vec<crate::upload::Chunk>>) -> Vec<(crate::upload::Stream, Vec<u8>)> {
