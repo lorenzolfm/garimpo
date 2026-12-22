@@ -12,6 +12,44 @@ let
   common = import ./common.nix { inherit lib; };
   workstationMode = common.resolveWorkstationMode cfg.preset (cfg.mode == "agent" || gate.enable);
 
+  budgeted = common.isBudgeted cfg;
+  nixDaemon = cfg.nixDaemon.enable;
+  nixDaemonSocket = "/var/run/garimpo-nix-daemon/socket";
+  nixPackage = config.nix.package or pkgs.nix;
+  pauseDir = "/var/run/garimpo-worker";
+  pauseFileExpr =
+    if cfg.mode == "daemon" then
+      lib.escapeShellArg "${pauseDir}/pause"
+    else if cfg.stateDir != null then
+      lib.escapeShellArg "${cfg.stateDir}/pause"
+    else
+      ''"$HOME/Library/Application Support/garimpo-worker/pause"'';
+
+  nixDaemonScript = pkgs.writeShellApplication {
+    name = "garimpo-nix-daemon";
+    runtimeInputs = [ pkgs.coreutils ];
+    text = ''
+      mkdir -p ${lib.escapeShellArg (builtins.dirOf nixDaemonSocket)}
+      export NIX_DAEMON_SOCKET_PATH=${lib.escapeShellArg nixDaemonSocket}
+      exec ${lib.escapeShellArg "${nixPackage}/bin/nix-daemon"}
+    '';
+  };
+
+  launchdDomain = if cfg.mode == "daemon" then "system" else "gui/$(id -u)";
+  launchdTarget = "${launchdDomain}/${cfg.label}";
+
+  ctlScript = common.mkCtlScript {
+    inherit pkgs pauseFileExpr;
+    inherit (gate) inhibitFile;
+    gatePath = if gate.enable then gatePath else null;
+    startIfStopped = ''
+      /bin/launchctl kickstart "${launchdTarget}"
+    '';
+    showService = ''
+      /bin/launchctl print "${launchdTarget}" || true
+    '';
+  };
+
   customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
   hasBuiltinGateChecks =
@@ -73,7 +111,7 @@ let
 
   pathEntries =
     lib.optionals cfg.enableNix [
-      (config.nix.package or pkgs.nix)
+      nixPackage
       pkgs.nix-eval-jobs
       pkgs.git
       pkgs.coreutils
@@ -141,6 +179,7 @@ let
       fi
       "$caffeinate_bin" -s -i -w "$$" </dev/null >/dev/null &
     '';
+    inherit pauseFileExpr;
     extraExports =
       lib.optionalAttrs (res.nixCores != null) {
         GARIMPO_WORKER_NIX_CORES = toString res.nixCores;
@@ -174,6 +213,9 @@ let
     // lib.optionalAttrs (nixConfigValue != "") {
       NIX_CONFIG = nixConfigValue;
     }
+    // lib.optionalAttrs nixDaemon {
+      NIX_REMOTE = "unix://${nixDaemonSocket}";
+    }
     // cfg.environment;
   }
   // lib.optionalAttrs gate.enable {
@@ -201,8 +243,20 @@ in
 {
   options.services.garimpo-worker =
     (common.sharedOptions {
-      inherit self pkgs;
+      inherit self pkgs cfg;
       defaultName = config.networking.hostName or "darwin-worker";
+      defaultOwnerActiveText = ''
+        null, which counts the owner as present for 5 minutes after each key press or
+        mouse move (`HIDIdleTime` of `ioreg`).
+      '';
+      nixDaemonDescription = ''
+        Run a second Nix daemon with launchd, so that CI builds run at the
+        worker's nice value and background IO priority. The host's own daemon
+        keeps its settings. Both daemons use the same store. macOS has no
+        cgroups, so nothing caps the memory of builds: resources.nixCores,
+        resources.nixMaxJobs, ownerBudgets and the memory limits in pressure
+        bound it instead.
+      '';
     })
     // {
       mode = lib.mkOption {
@@ -361,7 +415,7 @@ in
           commandDescription = ''
             Optional custom executable hook (exit 0 = available, non-zero = veto).
           '';
-          maxRootDiskPercentDefault = 85;
+          maxRootDiskPercentDefault = if budgeted then null else 85;
           maxRootDiskPercentDescription = "Maximum root volume usage percent before vetoing.";
           intervalSecondsDefault = 15;
         })
@@ -401,7 +455,8 @@ in
 
           minIdleSeconds = lib.mkOption {
             type = lib.types.nullOr lib.types.ints.positive;
-            default = 600;
+            default = if budgeted then null else 600;
+            defaultText = lib.literalExpression "if ownerBudgets.away != null then null else 600";
             description = ''
               Minimum HID user idle time in seconds (ioreg IOHIDSystem) before
               allowing jobs. Set to null on headless Macs.
@@ -412,6 +467,15 @@ in
             type = lib.types.str;
             default = "/usr/sbin/ioreg";
             description = "Absolute path to ioreg used for HID idle detection.";
+          };
+
+          installCtl = lib.mkOption {
+            type = lib.types.bool;
+            default = true;
+            description = ''
+              Install garimpo-worker-ctl, which pauses and resumes the worker, when
+              the gate or ownerBudgets.away is set.
+            '';
           };
 
           startInterval = lib.mkOption {
@@ -447,7 +511,7 @@ in
         alwaysOn = lib.mkDefault false;
         availabilityGate = {
           requireAcPower = lib.mkDefault true;
-          minIdleSeconds = lib.mkDefault 600;
+          minIdleSeconds = lib.mkIf (!budgeted) (lib.mkDefault 600);
         };
       })
     ];
@@ -568,9 +632,16 @@ in
       }
     ];
 
+    environment.systemPackages = lib.mkIf (gate.installCtl && (gate.enable || budgeted)) [
+      ctlScript
+    ];
+
     system.activationScripts.postActivation.text =
       lib.mkIf (cfg.mode == "daemon" && cfg.user != null)
         ''
+          mkdir -p ${pauseDir}
+          chown ${if cfg.owner == null then "root" else lib.escapeShellArg cfg.owner} ${pauseDir}
+          chmod 0755 ${pauseDir}
           mkdir -p ${lib.escapeShellArg daemonStateDir}
           chown ${lib.escapeShellArg daemonOwner} ${lib.escapeShellArg daemonStateDir}
           chmod 0700 ${lib.escapeShellArg daemonStateDir}
@@ -582,10 +653,31 @@ in
       };
     };
 
-    launchd.daemons = lib.mkIf (cfg.mode == "daemon") {
-      garimpo-worker = {
-        serviceConfig = launchdServiceConfig;
-      };
-    };
+    launchd.daemons = lib.mkMerge [
+      (lib.mkIf (cfg.mode == "daemon") {
+        garimpo-worker = {
+          serviceConfig = launchdServiceConfig;
+        };
+      })
+      (lib.mkIf nixDaemon {
+        garimpo-nix-daemon = {
+          serviceConfig = {
+            Label = "org.garimpo.nix-daemon";
+            ProgramArguments = [
+              "/bin/sh"
+              "-c"
+              "/bin/wait4path /nix/store && exec ${lib.getExe nixDaemonScript}"
+            ];
+            RunAtLoad = true;
+            KeepAlive = true;
+            ProcessType = res.processType;
+            Nice = res.nice;
+            LowPriorityIO = res.lowPriorityIO;
+            LowPriorityBackgroundIO = res.lowPriorityBackgroundIO;
+            SoftResourceLimits.NumberOfFiles = 1048576;
+          };
+        };
+      })
+    ];
   };
 }

@@ -20,6 +20,7 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
 | macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
+| With `ownerBudgets.away` | not needed | `CPUWeight = "idle"`, own Nix daemon, no disk or idle gate |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
 Any option set by a preset can be overridden directly in your host config.
@@ -87,6 +88,37 @@ stops a running job. To keep the Nix store bounded without removing profiles or 
 `nixGc` configures `nix.settings.min-free` (`16 GiB`) and `max-free` (`48 GiB`) and runs
 `nix-store --gc --max-freed` when disk usage hits `75%` down to `70%`.
 
+#### Work beside the owner
+
+By default a workstation is on or off. With `ownerBudgets` it takes less work while its owner uses
+it, and sheds one job at a time under pressure
+([how it works](design/008-placement.md#step-4-532--implemented-workstations)):
+
+```nix
+services.garimpo-worker = {
+  enable = true;
+  preset = "workstation";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  tokenFile = config.sops.secrets.garimpo-worker-token.path;
+  owner = "alice";
+  ownerBudgets = {
+    away = { cores = 24; memoryMiB = 40960; maxJobs = 6; };
+    present = { cores = 8; memoryMiB = 12288; maxJobs = 2; };
+  };
+  availabilityGate = {
+    conflictUnits = [ "borgmatic.service" ];
+    vetoProcesses.exact = [ "obs" ];
+  };
+};
+```
+
+- Leave out `present` to take no jobs while the owner is there.
+- `pressure.<signal> = { hold = …; shed = …; }` changes a limit.
+- Builds go through `garimpo-nix-daemon.service`, at idle priority and inside `resources.memoryMax`.
+- The compositor must tell logind when the session is idle. GNOME does. For Hyprland or Sway, run
+  `swayidle -w idlehint 600`. Without it, the owner always counts as present.
+- `garimpo-worker-ctl pause [2h]`, `resume` and `status` work without `sudo` for `owner`.
+
 Optional workstation overrides: `schedule.enable = true` (off-hours timer with systemd
 `ExecCondition`), `availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`,
 or `availabilityGate.vetoProcesses`.
@@ -146,6 +178,10 @@ services.garimpo-worker = {
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
+
+`ownerBudgets`, `pressure`, `owner` and `garimpo-worker-ctl` work as on NixOS. The gate then keeps
+only the AC power check. Builds go through a second `nix-daemon` that launchd runs at background
+priority. macOS can't cap the memory of builds, so keep the budgets well below the Mac's memory.
 
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 

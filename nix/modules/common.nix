@@ -150,11 +150,56 @@ let
     else
       throw "resolveWorkstationMode: unsupported preset ${toString preset}";
 
+  pressureSignals = {
+    memoryAvailableMiB = {
+      flag = "memory-available-mib";
+      hold = 4096;
+      shed = 2048;
+      description = "Memory available on the machine in MiB.";
+    };
+    diskUsedPercent = {
+      flag = "disk-used-percent";
+      hold = 80;
+      shed = 85;
+      description = "Used percent of the fuller disk of the Nix store and the state directory.";
+    };
+    cpuStallPercent = {
+      flag = "cpu-stall-percent";
+      hold = 50;
+      shed = 80;
+      description = "Percent of 10 s in which a program outside CI waited for the CPU (Linux).";
+    };
+    memoryStallPercent = {
+      flag = "memory-stall-percent";
+      hold = 5;
+      shed = 10;
+      description = "Percent of 10 s in which every task waited for memory (Linux).";
+    };
+    ioStallPercent = {
+      flag = "io-stall-percent";
+      hold = 20;
+      shed = 40;
+      description = "Percent of 10 s in which every task waited for IO (Linux).";
+    };
+    loadPercent = {
+      flag = "load-percent";
+      hold = 150;
+      shed = 250;
+      description = "Load average of 1 minute as a percent of the cores (macOS).";
+    };
+  };
+
+  isBudgeted = cfg: cfg.ownerBudgets.away != null;
+
   sharedOptions =
     {
       self,
       pkgs,
+      cfg,
       defaultName,
+      defaultOwnerActiveCommand ? null,
+      defaultOwnerActiveText,
+      nixDaemonDescription,
     }:
     {
       enable = lib.mkEnableOption "garimpo-worker CI and fuzzing agent";
@@ -168,7 +213,9 @@ let
           always-on build and fuzz machine: no availability gate, maxConcurrency 2,
           and uncapped resource priority. "workstation" is a daily-driver desktop
           or laptop: low CPU and IO priority behind the availability gate with a
-          root disk ceiling. null keeps every option at its plain default.
+          root disk ceiling. Set ownerBudgets on a workstation so that it takes
+          less work while its owner uses it, instead of none. null keeps every
+          option at its plain default.
         '';
       };
 
@@ -277,6 +324,124 @@ let
         description = "Additional environment variables passed to garimpo-worker.";
       };
 
+      ownerBudgets = {
+        away = lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                cores = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  description = "Cores that builds can use.";
+                };
+                memoryMiB = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  description = "Memory in MiB that builds can use.";
+                };
+                maxJobs = lib.mkOption {
+                  type = lib.types.nullOr lib.types.ints.positive;
+                  default = null;
+                  description = "Most builds at a time. null keeps the worker's default.";
+                };
+              };
+            }
+          );
+          default = null;
+          example = {
+            cores = 24;
+            memoryMiB = 40960;
+            maxJobs = 4;
+          };
+          description = ''
+            What builds can use while the owner is away. null keeps the worker's
+            on-or-off gate. With a budget, the availability gate keeps only the
+            hard vetoes by default (a pause, a process, a unit, the GPU), and
+            ownerBudgets.present and pressure replace the checks for the disk
+            and for the owner's idle time. You can still set those checks.
+          '';
+        };
+
+        present = {
+          cores = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 0;
+            description = ''
+              Cores that builds can use while the owner is present. 0, with
+              memoryMiB = 0, takes no jobs then.
+            '';
+          };
+
+          memoryMiB = lib.mkOption {
+            type = lib.types.ints.unsigned;
+            default = 0;
+            description = "Memory in MiB that builds can use while the owner is present.";
+          };
+
+          maxJobs = lib.mkOption {
+            type = lib.types.nullOr lib.types.ints.positive;
+            default = null;
+            description = ''
+              Most builds at a time while the owner is present. null uses the
+              limit of the away budget.
+            '';
+          };
+        };
+      };
+
+      pressure = lib.mapAttrs (
+        _: signal:
+        lib.mkOption {
+          type = lib.types.nullOr (
+            lib.types.submodule {
+              options = {
+                hold = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  description = "The worker takes no new job from this value.";
+                };
+                shed = lib.mkOption {
+                  type = lib.types.ints.positive;
+                  description = "The worker gives back one job at a time from this value.";
+                };
+              };
+            }
+          );
+          default = null;
+          description = ''
+            ${signal.description} null keeps the worker's limits, which are
+            ${toString signal.hold} to hold and ${toString signal.shed} to shed.
+            Needs ownerBudgets.away.
+          '';
+        }
+      ) pressureSignals;
+
+      ownerActiveCommand = lib.mkOption {
+        type = lib.types.nullOr (
+          lib.types.either lib.types.package (lib.types.either lib.types.path lib.types.str)
+        );
+        default = defaultOwnerActiveCommand;
+        defaultText = lib.literalMD defaultOwnerActiveText;
+        description = ''
+          Program that says if the owner uses the machine: exit 0 when they do,
+          1 when they are away. Any other result counts as present.
+        '';
+      };
+
+      owner = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "alice";
+        description = ''
+          User who can pause and resume the worker with garimpo-worker-ctl
+          without root. null leaves that to root.
+        '';
+      };
+
+      nixDaemon.enable = lib.mkOption {
+        type = lib.types.bool;
+        default = isBudgeted cfg && cfg.enableNix;
+        defaultText = lib.literalExpression "ownerBudgets.away != null && enableNix";
+        description = nixDaemonDescription;
+      };
+
       nixGc = {
         enable = lib.mkOption {
           type = lib.types.bool;
@@ -358,8 +523,15 @@ let
       null;
 
   defaultNixGcTriggerPercent =
-    gate:
-    if gate.enable && gate.leaseMaxRootDiskPercent != null then
+    cfg:
+    let
+      gate = cfg.availabilityGate;
+      limits = cfg.pressure.diskUsedPercent;
+      diskHold = if limits == null then null else limits.hold;
+    in
+    if isBudgeted cfg && diskHold != null then
+      if diskHold > 6 then diskHold - 5 else null
+    else if gate.enable && gate.leaseMaxRootDiskPercent != null then
       if gate.leaseMaxRootDiskPercent > 5 then
         gate.leaseMaxRootDiskPercent - 5
       else if gate.leaseMaxRootDiskPercent > 2 then
@@ -383,7 +555,7 @@ let
   sharedNixGcDefaults =
     cfg:
     let
-      trigger = defaultNixGcTriggerPercent cfg.availabilityGate;
+      trigger = defaultNixGcTriggerPercent cfg;
       target = defaultNixGcTargetPercent cfg.nixGc.triggerDiskPercent;
     in
     {
@@ -413,7 +585,7 @@ let
         maxConcurrency = lib.mkDefault 1;
         availabilityGate = {
           enable = lib.mkDefault true;
-          maxRootDiskPercent = lib.mkDefault 85;
+          maxRootDiskPercent = lib.mkIf (!isBudgeted cfg) (lib.mkDefault 85);
         };
       })
     ];
@@ -484,6 +656,57 @@ let
         message = ''
           services.garimpo-worker.environment must not override module-managed
           variables (RUST_LOG or GARIMPO_WORKER_*): ${lib.concatStringsSep ", " reservedEnvNames}.
+        '';
+      }
+      {
+        assertion =
+          let
+            inherit (cfg.ownerBudgets) away present;
+            isZero = present.cores == 0 && present.memoryMiB == 0;
+            isShare = present.cores > 0 && present.memoryMiB > 0;
+            fits = present.cores <= away.cores && present.memoryMiB <= away.memoryMiB;
+          in
+          if away == null then isZero else fits && (isShare || (isZero && present.maxJobs == null));
+        message = ''
+          services.garimpo-worker.ownerBudgets.present must set both cores and
+          memoryMiB or neither, and must not be larger than ownerBudgets.away.
+        '';
+      }
+      {
+        assertion = lib.all (
+          name:
+          let
+            limits = cfg.pressure.${name};
+            worseWhenLow = name == "memoryAvailableMiB";
+            ordered = if worseWhenLow then limits.shed < limits.hold else limits.hold < limits.shed;
+          in
+          limits == null || (isBudgeted cfg && ordered)
+        ) (builtins.attrNames pressureSignals);
+        message = ''
+          services.garimpo-worker.pressure needs ownerBudgets.away, and each
+          signal must reach its hold limit before its shed limit.
+        '';
+      }
+      {
+        assertion = cfg.owner == null || isUnixName cfg.owner;
+        message = "services.garimpo-worker.owner must be a valid Unix user name.";
+      }
+      {
+        assertion =
+          let
+            command = resolveCustomGateExecutable cfg.ownerActiveCommand;
+          in
+          command == null || isNonRootHostPath command;
+        message = ''
+          services.garimpo-worker.ownerActiveCommand must resolve to a non-root
+          absolute path.
+        '';
+      }
+      {
+        assertion = !cfg.nixDaemon.enable || (cfg.enableNix && !(cfg.environment ? NIX_REMOTE));
+        message = ''
+          services.garimpo-worker.nixDaemon.enable needs enableNix, and sets
+          NIX_REMOTE itself.
         '';
       }
       {
@@ -792,6 +1015,152 @@ let
       '';
     };
 
+  budgetArgs =
+    cfg:
+    let
+      inherit (cfg.ownerBudgets) away present;
+      flag = name: value: [
+        name
+        (toString value)
+      ];
+      optionalFlag = name: value: lib.optionals (value != null) (flag name value);
+      pressureFlag =
+        name: signal:
+        let
+          limits = cfg.pressure.${name};
+        in
+        lib.optionals (limits != null) (
+          flag "--pressure" "${signal.flag}=${toString limits.hold}:${toString limits.shed}"
+        );
+    in
+    assert lib.assertMsg (away != null) "budgetArgs: ownerBudgets.away must be set";
+    flag "--budget-cores-millicores" (away.cores * 1000)
+    ++ flag "--budget-memory-mib" away.memoryMiB
+    ++ optionalFlag "--budget-max-jobs" away.maxJobs
+    ++ flag "--present-budget-cores-millicores" (present.cores * 1000)
+    ++ flag "--present-budget-memory-mib" present.memoryMiB
+    ++ optionalFlag "--present-budget-max-jobs" present.maxJobs
+    ++ lib.concatLists (lib.mapAttrsToList pressureFlag pressureSignals);
+
+  mkCtlScript =
+    {
+      pkgs,
+      runtimeInputs ? [ ],
+      pauseFileExpr,
+      inhibitFile,
+      gatePath,
+      startIfStopped,
+      showService,
+    }:
+    pkgs.writeShellApplication {
+      name = "garimpo-worker-ctl";
+      runtimeInputs = [ pkgs.coreutils ] ++ runtimeInputs;
+      text = ''
+        usage() {
+          echo "usage: garimpo-worker-ctl [status|check|resume|pause [<number>s|m|h|d]]" >&2
+          exit 2
+        }
+
+        pause_file=${pauseFileExpr}
+        inhibit=${lib.escapeShellArg (if inhibitFile == null then "" else inhibitFile)}
+
+        write_pause() {
+          mkdir -p "$(dirname "$pause_file")"
+          printf '%s' "$1" > "$pause_file.new"
+          chmod 0644 "$pause_file.new"
+          mv -f "$pause_file.new" "$pause_file"
+        }
+
+        pause() {
+          if [ "$#" -eq 0 ]; then
+            write_pause ""
+            echo "garimpo-worker paused until you run: garimpo-worker-ctl resume"
+            return
+          fi
+          if [[ ! "$1" =~ ^([1-9][0-9]{0,5})([smhd])$ ]]; then
+            usage
+          fi
+          local secs="''${BASH_REMATCH[1]}"
+          case "''${BASH_REMATCH[2]}" in
+            s) ;;
+            m) secs=$((secs * 60)) ;;
+            h) secs=$((secs * 3600)) ;;
+            d) secs=$((secs * 86400)) ;;
+          esac
+          local until=$(($(date +%s) + secs))
+          write_pause "$until"
+          echo "garimpo-worker paused until $(date -d "@$until")"
+        }
+
+        show_pause() {
+          if [ ! -e "$pause_file" ]; then
+            echo "pause: none"
+            return
+          fi
+          local until
+          until="$(cat "$pause_file")"
+          if [[ ! "$until" =~ ^[0-9]+$ ]]; then
+            echo "pause: until resumed"
+          elif [ "$until" -gt "$(date +%s)" ]; then
+            echo "pause: until $(date -d "@$until")"
+          else
+            echo "pause: none"
+          fi
+        }
+
+        command="''${1:-status}"
+        if [ "$#" -gt 0 ]; then
+          shift
+        fi
+        if [ "$#" -gt 1 ] || { [ "$#" -eq 1 ] && [ "$command" != "pause" ]; }; then
+          usage
+        fi
+        case "$command" in
+          pause)
+            pause "$@"
+            ;;
+          resume)
+            rm -f "$pause_file"
+            if [ -n "$inhibit" ]; then
+              rm -f "$inhibit"
+            fi
+            ${startIfStopped}
+            echo "garimpo-worker resumed"
+            ;;
+          check)
+            ${
+              if gatePath == null then
+                ''echo "available"''
+              else
+                ''
+                  if reason="$(${lib.escapeShellArg gatePath} 2>&1)"; then
+                    echo "available"
+                  elif [ -n "$reason" ]; then
+                    echo "vetoed: $reason"
+                    exit 1
+                  else
+                    echo "vetoed"
+                    exit 1
+                  fi
+                ''
+            }
+            ;;
+          status)
+            ${showService}
+            show_pause
+            if [ -n "$inhibit" ] && [ -e "$inhibit" ]; then
+              echo "inhibit: active ($inhibit)"
+            else
+              echo "inhibit: none"
+            fi
+            ;;
+          *)
+            usage
+            ;;
+        esac
+      '';
+    };
+
   mkLauncherScript =
     {
       pkgs,
@@ -804,6 +1173,8 @@ let
       preLaunch ? "",
       preExec ? "",
       extraExports ? { },
+      pauseFileExpr,
+      extraWorkerArgs ? [ ],
     }:
     assert lib.assertMsg (isSafeIdentifier name)
       "mkLauncherScript: invalid script name ${toString name}";
@@ -830,6 +1201,15 @@ let
 
       formatExport = envName: value: "export ${envName}=${lib.escapeShellArg value}";
       extraExportLines = lib.concatStringsSep "\n" (lib.mapAttrsToList formatExport extraExports);
+
+      ownerActiveExecutable = resolveCustomGateExecutable cfg.ownerActiveCommand;
+      workstationArgs =
+        extraWorkerArgs
+        ++ lib.optionals (ownerActiveExecutable != null) [
+          "--owner-active-cmd"
+          ownerActiveExecutable
+        ]
+        ++ lib.optionals (isBudgeted cfg) (budgetArgs cfg);
 
       tokenBlock =
         assert lib.assertMsg (
@@ -916,6 +1296,9 @@ let
 
         ${tokenBlock}
 
+        args+=(--pause-file ${pauseFileExpr})
+        ${lib.concatMapStringsSep "\n" (arg: "args+=(${lib.escapeShellArg arg})") workstationArgs}
+
         ${lib.optionalString (gatePath != null) ''
           export GARIMPO_WORKER_GATE_CMD=${lib.escapeShellArg gatePath}
           export GARIMPO_WORKER_GATE_INTERVAL_SECS=${gateIntervalArg}
@@ -970,6 +1353,8 @@ in
     systemdSizeLeq
     isCpuQuota
     escapeEre
+    isBudgeted
+    mkCtlScript
     sharedOptions
     sharedPresetConfig
     cacheSettings
