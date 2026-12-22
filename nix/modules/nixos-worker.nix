@@ -14,6 +14,10 @@ let
   common = import ./common.nix { inherit lib; };
   workstationMode = common.resolveWorkstationMode cfg.preset (sched.enable || gate.enable);
 
+  cgroupsFeature = "extra-experimental-features = cgroups";
+  nixOptionLines = lib.splitString "\n" (lib.trim config.nix.extraOptions);
+  cgroupsFeatureIsLast = lib.last nixOptionLines == cgroupsFeature;
+
   customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
   hasBuiltinGateChecks =
@@ -197,69 +201,86 @@ let
       literal = cfg.stateDir;
     };
     tokenMode = "systemd-credentials";
+    pauseFileExpr = lib.escapeShellArg pauseFile;
+    extraWorkerArgs =
+      lib.optionals nixDaemon [
+        "--nix-daemon-cgroup"
+        nixDaemonCgroup
+      ]
+      ++ lib.optionals batch.enable batchUnits.workerArgs;
   };
 
-  ctlScript = pkgs.writeShellApplication {
-    name = "garimpo-worker-ctl";
+  inherit (cfg) batch;
+  authFile = batch.registryAuthFile;
+  awayMillicores = cfg.ownerBudgets.away.cores * 1000;
+  fitsAwayBudget = batch.maxMemoryMiB <= awayMemoryMiB && batch.maxCpuMillicores <= awayMillicores;
+  batchUnits = import ./nixos-batch.nix { inherit lib pkgs cfg; };
+  hasSubIds = podman.enable || batch.enable;
+
+  budgeted = common.isBudgeted cfg;
+  nixDaemon = cfg.nixDaemon.enable;
+  nixDaemonSocket = "/run/garimpo-nix-daemon/socket";
+  nixDaemonCgroup = "/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice/garimpo-nix-daemon.service";
+  awayMemoryMiB = cfg.ownerBudgets.away.memoryMiB;
+  pauseDir = "/run/garimpo-worker";
+  pauseFile = "${pauseDir}/pause";
+
+  logindOwnerActive = pkgs.writeShellApplication {
+    name = "garimpo-owner-active";
     runtimeInputs = [
-      pkgs.coreutils
+      pkgs.jq
       pkgs.systemd
     ];
     text = ''
-      if [ "$#" -gt 1 ]; then
-        echo "usage: garimpo-worker-ctl [pause|resume|check|status]" >&2
-        exit 2
-      fi
-      inhibit=${lib.escapeShellArg gate.inhibitFile}
-      case "''${1:-status}" in
-        pause)
-          mkdir -p "$(dirname "$inhibit")"
-          touch "$inhibit"
-          systemctl stop garimpo-worker.service
-          echo "garimpo-worker inhibited at $inhibit"
-          ;;
-        resume)
-          rm -f "$inhibit"
-          echo "garimpo-worker inhibit cleared"
-          ;;
-        check)
-          if reason="$(${lib.escapeShellArg gatePath} 2>&1)"; then
-            echo "available"
-            exit 0
-          else
-            if [ -n "$reason" ]; then
-              echo "vetoed: $reason"
-            else
-              echo "vetoed"
-            fi
-            exit 1
-          fi
-          ;;
-        status)
-          systemctl status garimpo-worker.service --no-pager || true
-          if [ -e "$inhibit" ]; then
-            echo "inhibit: active ($inhibit)"
-          else
-            echo "inhibit: none"
-          fi
-          ;;
-        *)
-          echo "usage: garimpo-worker-ctl [pause|resume|check|status]" >&2
-          exit 2
-          ;;
-      esac
+      list="$(loginctl list-sessions --json=short)" || exit 2
+      sessions="$(jq -r '.[].session' <<<"$list")" || exit 2
+      while IFS= read -r session; do
+        [ -n "$session" ] || continue
+        class="" seat="" tty="" state="" idle="" locked=""
+        properties="$(loginctl show-session "$session" --property=Class --property=Seat \
+          --property=TTY --property=State --property=IdleHint --property=LockedHint)" || exit 2
+        while IFS='=' read -r key value; do
+          case "$key" in
+            Class) class="$value" ;;
+            Seat) seat="$value" ;;
+            TTY) tty="$value" ;;
+            State) state="$value" ;;
+            IdleHint) idle="$value" ;;
+            LockedHint) locked="$value" ;;
+          esac
+        done <<<"$properties"
+        case "$class" in
+          user | user-early | user-light | user-early-light) ;;
+          *) continue ;;
+        esac
+        if [ "$state" = "closing" ] || [ -z "$seat$tty" ]; then
+          continue
+        fi
+        if [ "$idle" != "yes" ] && [ "$locked" != "yes" ]; then
+          exit 0
+        fi
+      done <<<"$sessions"
+      exit 1
     '';
+  };
+
+  ctlScript = common.mkCtlScript {
+    inherit pkgs;
+    inherit (gate) inhibitFile;
+    gatePath = if gate.enable then gatePath else null;
+    runtimeInputs = [ pkgs.systemd ];
+    pauseFileExpr = lib.escapeShellArg pauseFile;
+    startIfStopped = lib.optionalString (!sched.enable) ''
+      if ! systemctl is-active --quiet garimpo-worker.service; then
+        systemctl start garimpo-worker.service
+      fi
+    '';
+    showService = "systemctl status garimpo-worker.service --no-pager || true";
   };
 
   tasksMaxType = lib.types.nullOr (
     lib.types.either lib.types.ints.positive (lib.types.enum [ "infinity" ])
   );
-
-  usesDefaultInhibitDir =
-    let
-      path = gate.inhibitFile;
-    in
-    gate.enable && path != null && lib.hasPrefix "/run/garimpo-worker/" path;
 
   loadCredentials = lib.optional (cfg.tokenFile != null) "token:${cfg.tokenFile}";
 
@@ -292,8 +313,19 @@ in
 {
   options.services.garimpo-worker =
     (common.sharedOptions {
-      inherit self pkgs;
+      inherit self pkgs cfg;
       defaultName = config.networking.hostName;
+      defaultOwnerActiveCommand = if budgeted then logindOwnerActive else null;
+      defaultOwnerActiveText = ''
+        With `ownerBudgets.away`, a script that asks logind: the owner is away when every
+        session with a seat or a terminal is idle or locked.
+      '';
+      nixDaemonDescription = ''
+        Run a second Nix daemon, garimpo-nix-daemon.service, that only the worker
+        can use. Its builds run at the worker's CPU and IO priority and inside the
+        limits of garimpo-worker.slice. The host's own daemon keeps its settings,
+        and the worker can't reach it. Both daemons use the same store.
+      '';
     })
     // {
       user = lib.mkOption {
@@ -325,6 +357,9 @@ in
         default = true;
         description = ''
           Provide Nix and Git on PATH and grant access to the host nix-daemon socket.
+          Also turn on the cgroups experimental feature and run each Nix build in
+          its own cgroup. Set nix.settings.use-cgroups to false to turn off the
+          per-build cgroups.
         '';
       };
 
@@ -356,15 +391,82 @@ in
         };
       };
 
+      batch = {
+        enable = lib.mkEnableOption ''
+          a batch lane for fuzz and mutation runs. Each run is a rootless Podman
+          container of garimpo-batch.service, with no network. The name of the
+          worker is the capacity unit that a schedule or a slot names. The run
+          counts against the budget that applies, like a build
+        '';
+
+        images = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "ghcr.io/lorenzolfm/garimpo-mutants:main" ];
+          description = ''
+            Images, with a tag, that garimpo-batch-images.service keeps up to date.
+            A run only uses an image that is already here.
+          '';
+        };
+
+        imagesCalendar = lib.mkOption {
+          type = lib.types.str;
+          default = "hourly";
+          description = ''
+            Systemd OnCalendar expression that looks for new images. The images are
+            also looked up each time the worker starts.
+          '';
+        };
+
+        registryAuthFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "/run/secrets/garimpo-registry-auth";
+          description = ''
+            Host path of a containers auth.json that can pull `images`. Only
+            garimpo-batch-images.service gets it. The worker and the runs don't.
+          '';
+        };
+
+        stateDir = lib.mkOption {
+          type = lib.types.str;
+          default = "/var/lib/garimpo-batch";
+          description = "Directory for the images, corpora and reports of batch runs.";
+        };
+
+        maxCpuMillicores = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = if budgeted then cfg.ownerBudgets.away.cores * 1000 else 1000;
+          defaultText = lib.literalExpression "ownerBudgets.away.cores * 1000";
+          description = "Largest CPU request of one batch run.";
+        };
+
+        maxMemoryMiB = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = if budgeted then awayMemoryMiB else 1024;
+          defaultText = lib.literalExpression "ownerBudgets.away.memoryMiB";
+          description = "Largest memory request of one batch run.";
+        };
+      };
+
       resources = {
         cpuWeight = lib.mkOption {
-          type = lib.types.ints.between 1 10000;
-          default = if workstationMode then 10 else 100;
-          defaultText = lib.literalExpression "if workstationMode then 10 else 100";
+          type = lib.types.either (lib.types.ints.between 1 10000) (lib.types.enum [ "idle" ]);
+          default =
+            if budgeted then
+              "idle"
+            else if workstationMode then
+              10
+            else
+              100;
+          defaultText = lib.literalExpression ''
+            if ownerBudgets.away != null then "idle" else if workstationMode then 10 else 100
+          '';
           description = ''
-            cgroup v2 CPUWeight for garimpo-worker.slice (100 for dedicated hosts,
-            10 when schedule or availabilityGate is enabled). workstationMode
-            follows preset when set.
+            cgroup v2 CPUWeight for garimpo.slice and garimpo-worker.slice (100 for
+            dedicated hosts, 10 when schedule or availabilityGate is enabled).
+            "idle" gives CI a weight of 3 against 100 for the owner's programs, and
+            they preempt it at once. workstationMode follows preset when set.
           '';
         };
 
@@ -380,8 +482,9 @@ in
           default = if workstationMode then 10 else 100;
           defaultText = lib.literalExpression "if workstationMode then 10 else 100";
           description = ''
-            cgroup v2 IOWeight for garimpo-worker.slice (100 for dedicated hosts,
-            10 when schedule or availabilityGate is enabled). workstationMode
+            cgroup v2 IOWeight for garimpo.slice and garimpo-worker.slice (100 for
+            dedicated hosts, 10 when schedule or availabilityGate is enabled). The
+            kernel uses it only with the bfq scheduler or with io.cost. workstationMode
             follows preset when set.
           '';
         };
@@ -418,14 +521,20 @@ in
 
         memoryHigh = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
-          default = "8G";
+          default = if budgeted then "${toString awayMemoryMiB}M" else "8G";
+          defaultText = lib.literalExpression ''
+            if ownerBudgets.away != null then "''${ownerBudgets.away.memoryMiB}M" else "8G"
+          '';
           example = "24G";
           description = "cgroup v2 MemoryHigh soft throttling threshold.";
         };
 
         memoryMax = lib.mkOption {
           type = lib.types.nullOr lib.types.str;
-          default = "12G";
+          default = if budgeted then "${toString (awayMemoryMiB * 5 / 4)}M" else "12G";
+          defaultText = lib.literalExpression ''
+            if ownerBudgets.away != null then "5/4 of ownerBudgets.away.memoryMiB" else "12G"
+          '';
           example = "32G";
           description = "cgroup v2 MemoryMax hard ceiling.";
         };
@@ -447,7 +556,8 @@ in
 
         tasksMax = lib.mkOption {
           type = tasksMaxType;
-          default = 4096;
+          default = if nixDaemon then 32768 else 4096;
+          defaultText = lib.literalExpression "if nixDaemon.enable then 32768 else 4096";
           description = "cgroup v2 TasksMax ceiling for garimpo-worker.slice.";
         };
       };
@@ -587,8 +697,8 @@ in
             type = lib.types.bool;
             default = true;
             description = ''
-              Install the garimpo-worker-ctl helper when the gate and inhibitFile
-              are enabled.
+              Install garimpo-worker-ctl, which pauses and resumes the worker, when
+              the gate or ownerBudgets.away is set.
             '';
           };
 
@@ -637,9 +747,10 @@ in
       (common.cacheSettings cfg)
       (common.nixGcSettings cfg)
       (lib.mkIf cfg.enableNix {
-        use-cgroups = lib.mkDefault true;
+        use-cgroups = lib.mkDefault cgroupsFeatureIsLast;
       })
     ];
+    nix.extraOptions = lib.mkIf cfg.enableNix (lib.mkOrder 2000 cgroupsFeature);
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
       (common.sharedNixGcDefaults cfg)
@@ -713,6 +824,24 @@ in
         '';
       }
       {
+        assertion =
+          let
+            budget = "${toString awayMemoryMiB}M";
+          in
+          !(budgeted && nixDaemon)
+          || res.memoryMax == null
+          || !common.isSystemdSize res.memoryMax
+          || common.systemdSizeLeq budget res.memoryMax;
+        message = ''
+          services.garimpo-worker.resources.memoryMax must hold
+          ownerBudgets.away.memoryMiB, because builds run inside it.
+        '';
+      }
+      {
+        assertion = !nixDaemon || config.nix.enable;
+        message = "services.garimpo-worker.nixDaemon.enable needs nix.enable.";
+      }
+      {
         assertion = res.memorySwapMax == null || common.isSystemdSize res.memorySwapMax;
         message = ''
           services.garimpo-worker.resources.memorySwapMax must be a valid
@@ -720,8 +849,61 @@ in
         '';
       }
       {
+        assertion = !batch.enable || budgeted;
+        message = ''
+          services.garimpo-worker.batch.enable needs ownerBudgets.away, which
+          limits what batch runs can take.
+        '';
+      }
+      {
+        assertion = !(batch.enable && podman.enable);
+        message = ''
+          services.garimpo-worker.batch.enable runs Podman in its own unit.
+          Turn off rootlessPodman.enable, which relaxes the worker's unit.
+        '';
+      }
+      {
+        assertion = !batch.enable || !budgeted || fitsAwayBudget;
+        message = ''
+          services.garimpo-worker.batch.maxMemoryMiB and maxCpuMillicores must
+          fit ownerBudgets.away. A larger run would never start.
+        '';
+      }
+      {
         assertion =
-          !podman.enable
+          !batch.enable
+          || (
+            common.isNonRootHostPath batch.stateDir
+            && !isSandboxHiddenPath batch.stateDir
+            && !common.isUnderDir cfg.stateDir batch.stateDir
+            && !common.isUnderDir batch.stateDir cfg.stateDir
+          );
+        message = ''
+          services.garimpo-worker.batch.stateDir must be an absolute host path
+          outside stateDir, /home, /root, /tmp, and /var/tmp.
+        '';
+      }
+      {
+        assertion =
+          !batch.enable
+          || lib.all (
+            image: builtins.match "[a-z0-9][A-Za-z0-9._:/-]*:[A-Za-z0-9._-]+" image != null
+          ) batch.images;
+        message = ''
+          services.garimpo-worker.batch.images must hold image names with a tag,
+          like "ghcr.io/lorenzolfm/garimpo-mutants:main".
+        '';
+      }
+      {
+        assertion = !batch.enable || authFile == null || common.isSecretPath authFile;
+        message = ''
+          services.garimpo-worker.batch.registryAuthFile must be a host path
+          outside /nix/store.
+        '';
+      }
+      {
+        assertion =
+          !hasSubIds
           || (
             podman.subUidStart >= 65536
             && podman.subUidCount >= 65536
@@ -734,7 +916,7 @@ in
       }
       {
         assertion =
-          !podman.enable
+          !hasSubIds
           || (
             podman.subGidStart >= 65536
             && podman.subGidCount >= 65536
@@ -893,9 +1075,10 @@ in
       }
     ];
 
-    users.groups = lib.mkIf (cfg.createUser && isNonRootUser cfg.group) {
-      ${cfg.group} = { };
-    };
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.createUser && isNonRootUser cfg.group) { ${cfg.group} = { }; })
+      (lib.mkIf batch.enable batchUnits.groups)
+    ];
 
     users.users = lib.mkIf (cfg.createUser && isNonRootUser cfg.user) {
       ${cfg.user} = {
@@ -905,7 +1088,7 @@ in
         createHome = true;
         description = "garimpo CI and fuzzing worker";
       }
-      // lib.optionalAttrs podman.enable {
+      // lib.optionalAttrs hasSubIds {
         subUidRanges = [
           {
             startUid = podman.subUidStart;
@@ -922,6 +1105,14 @@ in
     };
 
     systemd = {
+      slices.garimpo = {
+        description = "Slice for everything garimpo runs";
+        sliceConfig = {
+          CPUWeight = res.cpuWeight;
+          IOWeight = res.ioWeight;
+        };
+      };
+
       slices.garimpo-worker = {
         description = "Resource-contained slice for garimpo-worker";
         sliceConfig = {
@@ -941,145 +1132,217 @@ in
       tmpfiles.rules = [
         "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
       ]
-      ++ lib.optional usesDefaultInhibitDir "d /run/garimpo-worker 0755 root root -";
+      ++ [ "d ${pauseDir} 0755 ${if cfg.owner == null then "root" else cfg.owner} root -" ]
+      ++ lib.optionals batch.enable batchUnits.tmpfilesRules;
 
-      services.garimpo-worker = {
-        description = "garimpo CI and fuzzing worker";
-        after = [
-          "network-online.target"
-        ]
-        ++ lib.optional (config.services.tailscale.enable or false) "tailscaled.service";
-        wants = [ "network-online.target" ];
-        wantedBy = lib.optionals (!sched.enable) [ "multi-user.target" ];
-        restartIfChanged = !sched.enable;
+      sockets.garimpo-batch = lib.mkIf batch.enable batchUnits.sockets.garimpo-batch;
 
-        path =
-          podmanPathWithCapabilityWrappersBeforeShadowTools
-          ++ lib.optionals cfg.enableNix [
+      sockets.garimpo-nix-daemon = lib.mkIf nixDaemon {
+        description = "Socket of the Nix daemon that builds for garimpo-worker";
+        wantedBy = [ "sockets.target" ];
+        listenStreams = [ nixDaemonSocket ];
+        socketConfig = {
+          SocketUser = cfg.user;
+          SocketGroup = cfg.group;
+          SocketMode = "0600";
+          FileDescriptorName = "nix-daemon.socket";
+          DirectoryMode = "0755";
+        };
+      };
+
+      services = {
+        garimpo-batch = lib.mkIf batch.enable batchUnits.services.garimpo-batch;
+        garimpo-batch-images = lib.mkIf batch.enable batchUnits.services.garimpo-batch-images;
+
+        garimpo-nix-daemon = lib.mkIf nixDaemon {
+          description = "Nix daemon that builds for garimpo-worker";
+          requires = [ "garimpo-nix-daemon.socket" ];
+          after = [ "garimpo-nix-daemon.socket" ];
+          path = [
             config.nix.package
-            pkgs.nix-eval-jobs
-            pkgs.git
-            pkgs.coreutils
-          ]
-          ++ lib.optional (
-            gate.enable && (customGateExecutable == null || hasBuiltinGateChecks)
-          ) builtinGateScript
-          ++ cfg.extraPackages;
-
-        environment = {
-          RUST_LOG = cfg.logLevel;
-        }
-        // lib.optionalAttrs podman.enable {
-          XDG_RUNTIME_DIR = "/run/garimpo-worker-runtime";
-        }
-        // cfg.environment;
-
-        serviceConfig = {
-          Type = "simple";
-          User = cfg.user;
-          Group = cfg.group;
-          Slice = "garimpo-worker.slice";
-          WorkingDirectory = cfg.stateDir;
-          ExecStart = lib.getExe launcherScript;
-          TimeoutStopSec = "${toString cfg.timeoutStopSec}s";
-          KillMode = "control-group";
-          UMask = "0077";
-
-          Nice = res.nice;
-          CPUSchedulingPolicy = res.cpuSchedulingPolicy;
-          IOSchedulingClass = res.ioSchedulingClass;
-          OOMScoreAdjust = res.oomScoreAdjust;
-
-          PrivateTmp = true;
-          ProtectHome = true;
-          ProtectSystem = "strict";
-          PrivateDevices = !(gate.enable && gate.nvidia.enable);
-          DevicePolicy = "closed";
-          ProtectKernelTunables = true;
-          ProtectKernelModules = true;
-          ProtectKernelLogs = true;
-          ProtectControlGroups = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
-          ProtectClock = true;
-          ProtectHostname = true;
-          LockPersonality = true;
-          RestrictRealtime = true;
-          RestrictSUIDSGID = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
-          NoNewPrivileges = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
-          SystemCallArchitectures = "native";
-          RestrictAddressFamilies = [
-            "AF_UNIX"
-            "AF_INET"
-            "AF_INET6"
-          ]
-          ++ lib.optional podman.enable "AF_NETLINK";
-          ReadWritePaths = [
-            cfg.stateDir
-          ]
-          ++ lib.optional cfg.enableNix "-/nix/var/nix/daemon-socket";
-          InaccessiblePaths = [
-            "-/var/lib/sops-nix"
-            "-/run/docker.sock"
+            config.programs.ssh.package
           ];
-        }
-        // lib.optionalAttrs (gate.enable && gate.nvidia.enable) {
-          DeviceAllow = map (dev: "${dev} rw") gate.nvidia.devices;
-        }
-        // lib.optionalAttrs podman.enable {
-          Delegate = true;
-          RuntimeDirectory = "garimpo-worker-runtime";
-          RuntimeDirectoryMode = "0700";
-        }
-        // lib.optionalAttrs (loadCredentials != [ ]) {
-          LoadCredential = loadCredentials;
-        }
-        // lib.optionalAttrs (gatePath != null && sched.enable) {
-          ExecCondition = gatePath;
-        }
-        // lib.optionalAttrs (!sched.enable) {
-          Restart = "on-failure";
-          RestartSec = "10s";
-        }
-        // lib.optionalAttrs (sched.enable && sched.runtimeMaxSec != null) {
-          RuntimeMaxSec = sched.runtimeMaxSec;
+          environment = {
+            CURL_CA_BUNDLE = config.security.pki.caBundle;
+          }
+          // config.networking.proxy.envVars;
+          restartTriggers = [ config.environment.etc."nix/nix.conf".source ];
+          unitConfig.RequiresMountsFor = [
+            "/nix/store"
+            "/nix/var/nix/db"
+          ];
+          serviceConfig = {
+            ExecStart = "@${config.nix.package}/bin/nix-daemon nix-daemon --daemon";
+            Slice = "garimpo-worker.slice";
+            Delegate = true;
+            KillMode = "process";
+            OOMPolicy = "continue";
+            OOMScoreAdjust = res.oomScoreAdjust;
+            LimitNOFILE = 1048576;
+            TasksMax = "infinity";
+            Nice = res.nice;
+            CPUSchedulingPolicy = res.cpuSchedulingPolicy;
+            IOSchedulingClass = res.ioSchedulingClass;
+          };
+        };
+
+        garimpo-worker = {
+          description = "garimpo CI and fuzzing worker";
+          after = [
+            "network-online.target"
+          ]
+          ++ lib.optional nixDaemon "garimpo-nix-daemon.socket"
+          ++ lib.optional batch.enable "garimpo-batch.socket"
+          ++ lib.optional (config.services.tailscale.enable or false) "tailscaled.service";
+          wants = [
+            "network-online.target"
+          ]
+          ++ lib.optional nixDaemon "garimpo-nix-daemon.socket"
+          ++ lib.optional batch.enable "garimpo-batch.socket"
+          ++ lib.optional (batch.enable && batch.images != [ ]) "garimpo-batch-images.service";
+          wantedBy = lib.optionals (!sched.enable) [ "multi-user.target" ];
+          restartIfChanged = !sched.enable;
+
+          path =
+            podmanPathWithCapabilityWrappersBeforeShadowTools
+            ++ lib.optionals cfg.enableNix [
+              config.nix.package
+              pkgs.nix-eval-jobs
+              pkgs.git
+              pkgs.coreutils
+            ]
+            ++ lib.optional (
+              gate.enable && (customGateExecutable == null || hasBuiltinGateChecks)
+            ) builtinGateScript
+            ++ cfg.extraPackages;
+
+          environment = {
+            RUST_LOG = cfg.logLevel;
+          }
+          // lib.optionalAttrs podman.enable {
+            XDG_RUNTIME_DIR = "/run/garimpo-worker-runtime";
+          }
+          // lib.optionalAttrs nixDaemon {
+            NIX_REMOTE = "unix://${nixDaemonSocket}";
+          }
+          // cfg.environment;
+
+          serviceConfig = {
+            Type = "simple";
+            User = cfg.user;
+            Group = cfg.group;
+            Slice = "garimpo-worker.slice";
+            WorkingDirectory = cfg.stateDir;
+            ExecStart = lib.getExe launcherScript;
+            TimeoutStopSec = "${toString cfg.timeoutStopSec}s";
+            KillMode = "mixed";
+            UMask = "0077";
+
+            Nice = res.nice;
+            CPUSchedulingPolicy = res.cpuSchedulingPolicy;
+            IOSchedulingClass = res.ioSchedulingClass;
+            OOMScoreAdjust = res.oomScoreAdjust;
+
+            PrivateTmp = true;
+            ProtectHome = true;
+            ProtectSystem = "strict";
+            PrivateDevices = !(gate.enable && gate.nvidia.enable);
+            DevicePolicy = "closed";
+            ProtectKernelTunables = true;
+            ProtectKernelModules = true;
+            ProtectKernelLogs = true;
+            ProtectControlGroups = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+            ProtectClock = true;
+            ProtectHostname = true;
+            LockPersonality = true;
+            RestrictRealtime = true;
+            RestrictSUIDSGID = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+            NoNewPrivileges = !outerUnitRelaxedForSetuidWrappersAndDelegatedCgroups;
+            SystemCallArchitectures = "native";
+            RestrictAddressFamilies = [
+              "AF_UNIX"
+              "AF_INET"
+              "AF_INET6"
+            ]
+            ++ lib.optional podman.enable "AF_NETLINK";
+            ReadWritePaths = [
+              cfg.stateDir
+            ]
+            ++ lib.optional batch.enable batchUnits.dataDir
+            ++ lib.optional (cfg.enableNix && !nixDaemon) "-/nix/var/nix/daemon-socket";
+            InaccessiblePaths = [
+              "-/var/lib/sops-nix"
+              "-/run/docker.sock"
+            ]
+            ++ lib.optional nixDaemon "-/nix/var/nix/daemon-socket";
+          }
+          // lib.optionalAttrs budgeted {
+            OOMPolicy = "continue";
+          }
+          // lib.optionalAttrs (gate.enable && gate.nvidia.enable) {
+            DeviceAllow = map (dev: "${dev} rw") gate.nvidia.devices;
+          }
+          // lib.optionalAttrs podman.enable {
+            Delegate = true;
+            RuntimeDirectory = "garimpo-worker-runtime";
+            RuntimeDirectoryMode = "0700";
+          }
+          // lib.optionalAttrs (loadCredentials != [ ]) {
+            LoadCredential = loadCredentials;
+          }
+          // lib.optionalAttrs (gatePath != null && sched.enable) {
+            ExecCondition = gatePath;
+          }
+          // lib.optionalAttrs (!sched.enable) {
+            Restart = "on-failure";
+            RestartSec = "10s";
+          }
+          // lib.optionalAttrs (sched.enable && sched.runtimeMaxSec != null) {
+            RuntimeMaxSec = sched.runtimeMaxSec;
+          };
+        };
+
+        garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
+          description = "Hard wall-clock stop safety net for garimpo-worker";
+          serviceConfig = {
+            Type = "oneshot";
+            ExecStart = "${pkgs.systemd}/bin/systemctl stop garimpo-worker.service";
+          };
         };
       };
 
-      timers.garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
-        description =
-          if sched.enable then
-            "Scheduled trigger for garimpo-worker"
-          else
-            "Availability-gate retry trigger for garimpo-worker";
-        wantedBy = [ "timers.target" ];
-        timerConfig = {
-          OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
-          Persistent = false;
-          Unit = "garimpo-worker.service";
-        };
-      };
+      timers = {
+        garimpo-batch-images = lib.mkIf batch.enable batchUnits.timers.garimpo-batch-images;
 
-      services.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
-        description = "Hard wall-clock stop safety net for garimpo-worker";
-        serviceConfig = {
-          Type = "oneshot";
-          ExecStart = "${pkgs.systemd}/bin/systemctl stop garimpo-worker.service";
+        garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
+          description =
+            if sched.enable then
+              "Scheduled trigger for garimpo-worker"
+            else
+              "Availability-gate retry trigger for garimpo-worker";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
+            Persistent = false;
+            Unit = "garimpo-worker.service";
+          };
         };
-      };
 
-      timers.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
-        description = "Hard wall-clock stop timer for garimpo-worker";
-        wantedBy = [ "timers.target" ];
-        timerConfig = {
-          OnCalendar = sched.stopAt;
-          AccuracySec = "1s";
-          Persistent = false;
-          Unit = "garimpo-worker-stop.service";
+        garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
+          description = "Hard wall-clock stop timer for garimpo-worker";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = sched.stopAt;
+            AccuracySec = "1s";
+            Persistent = false;
+            Unit = "garimpo-worker-stop.service";
+          };
         };
       };
     };
 
-    environment.systemPackages = lib.optional (
-      gate.enable && gate.installCtl && gate.inhibitFile != null
-    ) ctlScript;
+    environment.systemPackages = lib.mkIf (gate.installCtl && (gate.enable || budgeted)) [
+      ctlScript
+    ];
   };
 }

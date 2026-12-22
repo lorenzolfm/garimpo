@@ -2375,7 +2375,7 @@ describe("schedule end-to-end HTTP flow", () => {
           ...scheduleProto,
           lastRun: { ...scheduleProto.lastRun, state: 3, failureReason: "stale error" },
         }),
-      /failure_reason on non-failed state/,
+      /failure_reason on state/,
     );
   });
 });

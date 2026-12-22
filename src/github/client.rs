@@ -4610,7 +4610,7 @@ fkNCo6xzgu++DC8bJw==
                                         "state": "open",
                                         "merged_at": null,
                                         "updated_at": "2026-12-21T07:18:00Z",
-                                        "user": { "login": "google-labs-stitch[bot]" }
+                                        "user": { "login": "example-bot[bot]" }
                                     },
                                     {
                                         "number": 9,
@@ -4688,7 +4688,7 @@ fkNCo6xzgu++DC8bJw==
         assert!(page1.has_next);
         assert_eq!(page1.pull_requests.len(), 2);
         assert_eq!(*page1.pull_requests[0].number, 10);
-        assert_eq!(page1.pull_requests[0].author.as_str(), "google-labs-stitch[bot]");
+        assert_eq!(page1.pull_requests[0].author.as_str(), "example-bot[bot]");
         assert_eq!(page1.pull_requests[0].state, database::types::PullRequestState::Open);
         assert_eq!(*page1.pull_requests[1].number, 9);
         assert_eq!(page1.pull_requests[1].author.as_str(), "lorenzolfm");

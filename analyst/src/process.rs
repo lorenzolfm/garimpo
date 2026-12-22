@@ -103,34 +103,3 @@ pub(crate) async fn run(
         },
     }
 }
-
-pub(crate) struct WorkDir(std::path::PathBuf);
-
-impl WorkDir {
-    pub(crate) fn new() -> std::io::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt as _;
-        static MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let count = MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let name = format!("garimpo-analyst-{}-{count}", std::process::id());
-        let path = std::env::temp_dir().join(name);
-        match std::fs::remove_dir_all(&path) {
-            Ok(()) => {},
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {},
-            Err(error) => return Err(error),
-        }
-        std::fs::DirBuilder::new().mode(0o700).create(&path)?;
-        Ok(Self(path))
-    }
-
-    pub(crate) fn path(&self) -> &std::path::Path {
-        &self.0
-    }
-}
-
-impl Drop for WorkDir {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            tracing::warn!(path = %self.0.display(), %error, "failed to remove a work folder");
-        }
-    }
-}

@@ -2,6 +2,7 @@
 name = "garimpo-worker"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Standalone black-box worker agent for the garimpo compute platform"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
@@ -19,6 +20,7 @@ rustix = { workspace = true, features = ["fs", "param", "process", "system"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",

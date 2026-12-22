@@ -41,6 +41,7 @@ impl Fake {
             self.0.join("claude").to_str().unwrap().to_owned(),
             Some("sonnet".to_owned()),
             environment.unwrap(),
+            garimpo_analyst::work_dir::WorkRoot::open(self.0.join("work")).unwrap(),
         )
     }
 
@@ -177,4 +178,34 @@ async fn cancelling_stops_claude_and_what_it_started() {
         }
     };
     tokio::time::timeout(std::time::Duration::from_secs(10), gone).await.unwrap();
+}
+
+struct PredictedFile(std::path::PathBuf);
+
+impl Drop for PredictedFile {
+    fn drop(&mut self) {
+        drop(std::fs::remove_file(&self.0));
+    }
+}
+
+#[tokio::test]
+async fn claude_uses_private_work_root_and_ignores_predicted_temp_path() {
+    let predicted = std::env::temp_dir().join(format!("garimpo-analyst-{}-0", std::process::id()));
+    std::fs::write(&predicted, b"keep").unwrap();
+    let _guard = PredictedFile(predicted.clone());
+
+    let record = format!("pwd > \"$HOME/cwd\"\ncat <<'END'\n{ANSWERED}\nEND");
+    let fake = Fake::new("claude-work-root", SIGNED_IN, &record);
+    let outcome = run(&fake, tokio_util::sync::CancellationToken::new()).await;
+    let garimpo_analyst::harness::Outcome::Answered { result_json, .. } = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert_eq!(result_json, r#"{"summary":"ok"}"#);
+
+    let work_root = fake.0.join("work").canonicalize().unwrap();
+    assert_eq!(std::fs::metadata(&work_root).unwrap().permissions().mode() & 0o777, 0o700);
+    let cwd = std::path::PathBuf::from(fake.wrote("cwd").trim());
+    assert_eq!(cwd.parent(), Some(work_root.as_path()));
+    assert!(!cwd.exists());
+    assert_eq!(std::fs::read(&predicted).unwrap(), b"keep");
 }

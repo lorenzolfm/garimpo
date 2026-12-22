@@ -424,7 +424,7 @@ impl CacheGrpcHarness {
         let watches = watches.build();
         let indexes = std::sync::Arc::new(blind_index::testing::indexes());
 
-        let (cache_dir, nar_writer, cache_router) = if enable_store {
+        let (cache_dir, nar_writer, nar_reader, cache_router) = if enable_store {
             let dir = temp_cache_dir(name);
             let store = std::sync::Arc::new(garimpo::cache::store::LocalNarStore::new(dir.clone()));
             store.ensure_ready().unwrap();
@@ -433,11 +433,11 @@ impl CacheGrpcHarness {
             let router = handlers::rest::cache::router(handlers::rest::cache::CacheState {
                 database: pool.clone(),
                 cipher: std::sync::Arc::clone(&cipher),
-                nar_reader: reader,
+                nar_reader: std::sync::Arc::clone(&reader),
             });
-            (Some(dir), Some(writer), Some(router))
+            (Some(dir), Some(writer), Some(reader), Some(router))
         } else {
-            (None, None, None)
+            (None, None, None, None)
         };
 
         let state = handlers::state::AppState {
@@ -459,6 +459,7 @@ impl CacheGrpcHarness {
             signal_reader: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
+            nar_reader,
             cache_upload_limiter: std::sync::Arc::new(limiter),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
             grafana_webhook_secret: None,
@@ -2488,6 +2489,121 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
     assert_eq!(refused.code(), tonic::Code::PermissionDenied);
 }
 
+async fn flake_input(
+    worker: &mut WorkerClient,
+    bearer: &str,
+    job_id: i64,
+    lease_id: i64,
+    store_path: &str,
+) -> Result<(crate::proto::FlakeInputNar, Vec<u8>), tonic::Code> {
+    let request =
+        crate::proto::GetFlakeInputRequest { job_id, lease_id, store_path: store_path.to_owned() };
+    let mut stream = worker
+        .get_flake_input(bearer_request(request, bearer))
+        .await
+        .map_err(|status| status.code())?
+        .into_inner();
+    let first = stream.message().await.unwrap().unwrap().payload;
+    let Some(crate::proto::get_flake_input_response::Payload::Nar(nar)) = first else {
+        panic!("the stream must start with the sizes, got {first:?}");
+    };
+    let mut bytes = Vec::new();
+    while let Some(frame) = stream.message().await.unwrap() {
+        let Some(crate::proto::get_flake_input_response::Payload::Chunk(chunk)) = frame.payload
+        else {
+            panic!("expected a chunk");
+        };
+        bytes.extend(chunk);
+    }
+    Ok((nar, bytes))
+}
+
+#[tokio::test]
+async fn a_deploy_gets_content_addressed_flake_inputs_and_nothing_else_from_the_cache() {
+    const INPUT: &str = "/nix/store/a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-source";
+    const BUILD: &str = "/nix/store/b0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-build";
+    const REFERRER: &str = "/nix/store/c0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-source";
+    let limiter = features::nix_cache::RunUploadLimiter::new();
+    let mut harness = CacheGrpcHarness::start("grpc-flake-inputs", true, limiter).await;
+    let ordinary = harness.pair_worker("ordinary").await;
+    let project = harness.upsert_project("deployed-app", 5102, Some("main")).await;
+    harness
+        .control
+        .upsert_project_secret(crate::proto::UpsertProjectSecretRequest {
+            project_id: project.id,
+            name: "DEPLOY_TOKEN".to_owned(),
+            branch_pattern: "refs/heads/main".to_owned(),
+            plaintext_value: b"fake-token".to_vec(),
+        })
+        .await
+        .unwrap();
+
+    let (ci_job, ci_lease) = harness.running_push(project.id, &ordinary, "main").await;
+    let raw = b"the source of a flake input".to_vec();
+    let compressed = zstd::stream::encode_all(raw.as_slice(), 3).unwrap();
+    let hash = database::types::nix_cache::encode_nixbase32_sha256(&sha256(&raw));
+    let ca = format!("fixed:r:sha256:{hash}");
+    let input = INPUT.strip_prefix("/nix/store/").unwrap().to_owned();
+    for (path, ca, references) in [
+        (INPUT, Some(ca.clone()), Vec::new()),
+        (BUILD, None, Vec::new()),
+        (REFERRER, Some(ca), vec![input]),
+    ] {
+        let meta = upload_metadata("main", ci_job, ci_lease, path, &raw, &compressed, references);
+        let meta = crate::proto::UploadNarMetadata { ca, ..meta };
+        let messages = upload_stream_messages(meta, &compressed, 64);
+        let uploads = bearer_request(tokio_stream::iter(messages), &ordinary);
+        harness.worker.upload_nar(uploads).await.unwrap();
+    }
+    assert_eq!(
+        flake_input(&mut harness.worker, &ordinary, ci_job, ci_lease, INPUT).await,
+        Err(tonic::Code::PermissionDenied)
+    );
+    harness.finish_job(&ordinary, ci_job, ci_lease, true).await;
+
+    let deployer = harness.pair_labelled_worker("deployer", &["nix", "deploy"]).await;
+    let push = crate::proto::PushTriggerInput { base_sha: None };
+    harness
+        .trigger_step(
+            project.id,
+            crate::proto::trigger_run_request::Trigger::Push(push),
+            "refs/heads/main",
+            "lorenzolfm",
+            r#"{"ci_toml_step":"check","secrets":["DEPLOY_TOKEN"]}"#,
+            1,
+        )
+        .await;
+    let assignment = harness.lease_job(&deployer).await;
+    let (job_id, lease_id) = (assignment.job.unwrap().id, assignment.lease_id);
+    assert_eq!(
+        flake_input(&mut harness.worker, &deployer, job_id, lease_id, INPUT).await,
+        Err(tonic::Code::FailedPrecondition)
+    );
+    harness.start_job(&deployer, job_id, lease_id).await;
+
+    let (nar, bytes) =
+        flake_input(&mut harness.worker, &deployer, job_id, lease_id, INPUT).await.unwrap();
+    assert_eq!(bytes, compressed);
+    assert_eq!(nar.nar_size, u64::try_from(raw.len()).unwrap());
+    assert_eq!(nar.file_size, u64::try_from(compressed.len()).unwrap());
+    for (bearer, lease_id, path, expected) in [
+        (&deployer, lease_id, BUILD, tonic::Code::NotFound),
+        (&deployer, lease_id, REFERRER, tonic::Code::NotFound),
+        (
+            &deployer,
+            lease_id,
+            "/nix/store/a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-other",
+            tonic::Code::NotFound,
+        ),
+        (&deployer, lease_id + 1, INPUT, tonic::Code::FailedPrecondition),
+        (&ordinary, lease_id, INPUT, tonic::Code::FailedPrecondition),
+        (&deployer, lease_id, "/etc/passwd", tonic::Code::InvalidArgument),
+    ] {
+        let got = flake_input(&mut harness.worker, bearer, job_id, lease_id, path).await;
+        assert_eq!(got, Err(expected), "{path}");
+    }
+}
+
 #[tokio::test]
 async fn check_runs_learn_when_a_step_waits_for_a_deploy_worker_or_gets_no_secrets() {
     let mut harness =
@@ -2625,6 +2741,8 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     let token_file = dir.join("pairing-token");
     std::fs::write(&token_file, pairing.token).unwrap();
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "deployer".to_owned(),
         state_dir: dir.join("state"),

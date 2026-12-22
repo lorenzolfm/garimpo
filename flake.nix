@@ -290,6 +290,7 @@
               meta = {
                 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform";
                 homepage = "https://github.com/lorenzolfm/garimpo";
+                license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo";
                 platforms = systems;
               };
@@ -307,6 +308,7 @@
               meta = {
                 description = "Standalone black-box worker agent for the garimpo compute platform";
                 homepage = "https://github.com/lorenzolfm/garimpo";
+                license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo-worker";
                 platforms = systems;
               };
@@ -324,6 +326,7 @@
               meta = {
                 description = "Pull-based runner that analyzes projects for garimpo";
                 homepage = "https://github.com/lorenzolfm/garimpo";
+                license = pkgs.lib.licenses.asl20;
                 mainProgram = "garimpo-analyst";
                 platforms = systems;
               };
@@ -1220,7 +1223,7 @@
             ];
           };
 
-          webDepsHash = "sha256-mT+xCStKNtiDIieKjyGb1ZZjy0zMYk6zZwU3q9QhmN8=";
+          webDepsHash = "sha256-JjlANCiUqy4NAE+VaWWquMN0yIAx1MXbHEKMiI8DoxE=";
 
           webDepsSrc = pkgs.lib.fileset.toSource {
             root = ./frontend;
@@ -1336,6 +1339,7 @@
             meta = {
               description = "Web control plane for garimpo";
               homepage = "https://github.com/lorenzolfm/garimpo";
+              license = pkgs.lib.licenses.asl20;
               platforms = systems;
             };
           };
@@ -1435,6 +1439,7 @@
 
           moduleChecks = import ./nix/modules/checks.nix {
             inherit self nixpkgs pkgs;
+            runnerEntrypoint = runnerEntrypointBundle.package;
           };
 
           sharedCiChecks =

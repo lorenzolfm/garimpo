@@ -363,6 +363,67 @@ Each lease says whether the server stores chunks by offset. Against an older ser
 the worker sends no offsets and tries each upload once. An older worker sends no
 offsets, and garimpo appends its chunks as they arrive.
 
+## Time limits
+
+The worker limits the wall time of each attempt. At the limit it stops the job's processes, so the
+Nix daemon drops the build, and reports the job as `timed_out`. That frees the slot.
+
+| Job | Default limit | p99 of 30 days | Slower than 30 minutes |
+| --- | --- | --- | --- |
+| Flake check | 45 minutes | 12.0 minutes | 0 of about 14,400 |
+| Other flake output | 45 minutes | 10.6 minutes | 2 of about 2,000 |
+| Step in `ci.toml` | 30 minutes | 9.3 minutes | 0 of about 5,100 |
+| Evaluation | 30 minutes | 1.3 minutes | 0 of about 3,100 |
+
+A default is three times the p99, rounded up to 15 minutes, and at least 30 minutes. The numbers
+are from `garimpo_job_run_duration_seconds` on 2026-12-22, interpolated within its buckets. They
+leave out jobs that ended within a second, which are mostly cached, and the retired
+`nix-flake-check` step, which built a whole flake. Two outputs took between 30 and 60 minutes, so
+give an output that may take that long its own limit.
+
+- `nix.timeout_secs` and a step's `timeout_secs` [set a limit per job](../README.md). The limit of
+  an evaluation is fixed, and each `nix-eval-jobs` call in it also stops after 10 minutes.
+- The limit of a build covers its checkout and the tries after a network failure. The limit of a
+  step starts after its checkout. Uploads of a finished job's outputs have their own limits.
+- `--job-timeout-secs`, 3 hours by default, caps every limit. It is the only limit of the worker's
+  own command, which runs for a project without `ci.toml` and may build a whole flake.
+- Fuzz and mutation runs use the duration of their slot instead.
+
+## Network failures
+
+A job that fails only because Nix couldn't download something, or because `cargo deny` couldn't fetch
+its advisory database, is tried again in place. This covers steps without secrets, flake evaluations
+and flake checks. Connection failures, timeouts, HTTP 429 and HTTP 5xx count. Other HTTP errors and
+any other error in the output don't.
+
+- The waits are 5, 10, 20 and 40 seconds, then one minute each, for at most 8 tries.
+- No try starts later than 10 minutes after the first failure. The step's own timeout still applies
+  to all tries together.
+- The log says why each try failed and when the next one starts.
+- A step with secrets isn't run again in place, because it may already have changed something. Only
+  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits.
+
+A job that still fails ends as `worker_lost`. Its summary starts with `Network failure:`, its Check
+Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
+after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
+included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
+fails inside a Nix build, like a crate or a source tarball, isn't recognised.
+
+### Measure how often deploys need the network
+
+Count one night's deploys in the deploy worker's logs. Each deploy with a `flake.lock` logs one
+`got a deploy's flake inputs` event, with the fields `locked`, `in_store`, `from_garimpo`,
+`from_binary_cache`, `from_source` and `missing`:
+
+- Deploys that fetched from github.com or another source: `from_source` or `missing` above 0.
+- Deploys that failed on the network, from the database:
+
+```sql
+SELECT count(*) FILTER (WHERE network_failure) AS network_failures, count(*) AS deploys
+FROM jobs
+WHERE spec_json ? 'secrets' AND finished_at >= now() - interval '12 hours';
+```
+
 ## Steps with secrets
 
 Steps that list `secrets` in `ci.toml` run only on a deploy worker, and a deploy worker runs nothing
@@ -394,14 +455,47 @@ No pull request may write to the Nix store that a deploy builds from:
   worker that runs other jobs.
 - Don't add a Garimpo cache to its `nix.conf`. The NixOS and nix-darwin modules reject `caches`
   together with the label `deploy`. The server sends a deploy no cache to read from and refuses
-  uploads from it, and the worker sets `substituters` to `https://cache.nixos.org/` alone. Anything
-  else that the step needs is built from the commit.
+  uploads from it, and the worker sets `substituters` to `https://cache.nixos.org/` alone. Only
+  [flake inputs](#flake-inputs-of-a-deploy) come from Garimpo. Anything else that the step needs is
+  built from the commit.
 
 Artifacts that a deploy fetches from a step in its `needs` come from an ordinary worker. Build in the
 deploy step whatever it must be able to trust.
 
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
+
+### Flake inputs of a deploy
+
+A deploy doesn't need github.com for the flake inputs that CI already fetched for the same commit:
+
+1. After the evaluation of a push that may [publish to the cache](#binary-cache-uploads), if any step
+   in `ci.toml` lists secrets, the worker uploads the inputs in `flake.lock` to the project's cache.
+2. Before a step with secrets, the deploy worker works out each input's store path from its
+   `narHash` in the checked-out `flake.lock`. It asks the server for the paths that its store lacks,
+   over the same gRPC connection as its leases.
+3. It imports them with signatures required and no trusted key, so Nix accepts a path only if its
+   content has the hash in `flake.lock`.
+4. It looks for the rest on `cache.nixos.org`, then fetches what is still missing from its source
+   with [retries](#network-failures). If that fails too, the step still starts, and Nix tries again.
+
+The download from garimpo, the import and the lookup on `cache.nixos.org` each stop after 5 minutes
+and leave the remaining inputs to the next source. An input that garimpo can't send doesn't stop the
+others.
+
+Only the bytes of an input cross over from CI. The server answers only the worker that runs the
+deploy, and only for a path that is content-addressed and has no references. It never sends a build
+output. The deploy worker writes the path's name, hash and metadata itself, from the commit. A CI
+worker or a cache that changes an input can therefore make Nix refuse it, but can't make a deploy use
+it. A deploy step itself gets no access to the cache.
+
+The log of each deploy says where its inputs came from:
+
+```text
+flake inputs: 9 locked, 7 already in the store, 2 from garimpo, 0 from a public binary cache, 0 from their source, 0 not fetched
+```
+
+A project without a cache, or a branch that may not publish, gets its inputs from their source.
 
 ### Isolation between steps
 
@@ -511,6 +605,24 @@ slots** rollback control. For freshly paired workers, `garimpo-worker run` accep
 and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
 active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
 deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+
+### Budgets of a workstation
+
+On a machine that its owner also works on, `--present-budget-cores-millicores` and
+`--present-budget-memory-mib` add a second budget for when they are there (both `0` for no jobs), and
+`--budget-*` applies while they are away. The worker reports which one applies, so an operator can't
+edit them. More flags:
+
+- `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
+- `--pressure <signal>=<hold>:<shed>`: repeatable. The signals are `memory-available-mib`,
+  `disk-used-percent`, `cpu-stall-percent`, `memory-stall-percent`, `io-stall-percent` and
+  `load-percent`.
+- `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
+- `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
+  it ends the pause.
+
+[008-placement.md](design/008-placement.md#step-4-532--implemented-workstations) has the limits and
+the order in which jobs are shed.
 
 ## Garbage collection during CI
 
@@ -723,7 +835,8 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$empty_store:/nix/store:ro" \
   garimpo-worker:local --version
 
-# For private repos (lorenzolfm/garimpo), pass a token via GIT_CONFIG_* just as garimpo-worker does:
+# lorenzolfm/garimpo is public and needs no token. To check access to a private repository, use its
+# URL and pass a token via GIT_CONFIG_* just as garimpo-worker does:
 basic="$(printf 'x-access-token:%s' "$(gh auth token)" | base64 -w0)"
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -e GIT_TERMINAL_PROMPT=0 \

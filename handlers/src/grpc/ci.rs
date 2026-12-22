@@ -736,6 +736,7 @@ fn proto_worker_gate_kind(kind: database::types::WorkerGateKind) -> crate::proto
         database::types::WorkerGateKind::Memory => crate::proto::WorkerGateKind::Memory,
         database::types::WorkerGateKind::ConflictUnit => crate::proto::WorkerGateKind::ConflictUnit,
         database::types::WorkerGateKind::Custom => crate::proto::WorkerGateKind::Custom,
+        database::types::WorkerGateKind::Pressure => crate::proto::WorkerGateKind::Pressure,
     }
 }
 
@@ -755,6 +756,7 @@ fn parse_worker_gate_kind(
             Ok(database::types::WorkerGateKind::ConflictUnit)
         },
         crate::proto::WorkerGateKind::Custom => Ok(database::types::WorkerGateKind::Custom),
+        crate::proto::WorkerGateKind::Pressure => Ok(database::types::WorkerGateKind::Pressure),
         crate::proto::WorkerGateKind::Unspecified => {
             Err(tonic::Status::invalid_argument("gate.kind must be a known WorkerGateKind"))
         },
@@ -817,6 +819,50 @@ fn parse_worker_budget(
     )
     .map(Some)
     .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
+}
+
+fn parse_budget_report(
+    supports_budget_leasing: bool,
+    owner_budget: Option<crate::grpc::whole::public::OwnerBudgetReport>,
+) -> Result<database::queries::ci_workers::WorkerBudgetReport, tonic::Status> {
+    let Some(report) = owner_budget else {
+        return Ok(if supports_budget_leasing {
+            database::queries::ci_workers::WorkerBudgetReport::Supported
+        } else {
+            database::queries::ci_workers::WorkerBudgetReport::Unsupported
+        });
+    };
+    if !supports_budget_leasing {
+        return Err(tonic::Status::invalid_argument(
+            "owner_budget requires supports_budget_leasing",
+        ));
+    }
+    let (applies, budget) = match report.applies {
+        crate::grpc::whole::public::owner_budget_report::Applies::Away(budget) => {
+            (database::types::WorkerOwnerBudget::Away, budget)
+        },
+        crate::grpc::whole::public::owner_budget_report::Applies::Present(budget) => {
+            (database::types::WorkerOwnerBudget::Present, budget)
+        },
+        crate::grpc::whole::public::owner_budget_report::Applies::Suspended(budget) => {
+            (database::types::WorkerOwnerBudget::Suspended, budget)
+        },
+    };
+    let budget = parse_worker_budget(Some(budget))?
+        .unwrap_or_else(|| unreachable!("a given budget parses to a budget or an error"));
+    Ok(database::queries::ci_workers::WorkerBudgetReport::SetByOwner(
+        database::queries::ci_workers::OwnerBudget { applies, budget },
+    ))
+}
+
+const fn proto_owner_budget(
+    applies: database::types::WorkerOwnerBudget,
+) -> crate::proto::WorkerOwnerBudget {
+    match applies {
+        database::types::WorkerOwnerBudget::Away => crate::proto::WorkerOwnerBudget::Away,
+        database::types::WorkerOwnerBudget::Present => crate::proto::WorkerOwnerBudget::Present,
+        database::types::WorkerOwnerBudget::Suspended => crate::proto::WorkerOwnerBudget::Suspended,
+    }
 }
 
 fn proto_worker_budget(
@@ -997,6 +1043,18 @@ fn proto_worker(
         budget: proto_worker_budget(worker.scheduling.budget()),
         supports_budget_leasing: worker.supports_budget_leasing,
         code_rule: Some(proto_code_rule(&worker.code_rule)),
+        owner_budget: worker.owner_budget.map(|applies| i32::from(proto_owner_budget(applies))),
+    }
+}
+
+fn proto_leased_job_size(
+    footprint: database::queries::ci_runs::LeasedFootprint,
+) -> crate::proto::LeasedJobSize {
+    crate::proto::LeasedJobSize {
+        memory_mib: u32::try_from(*footprint.expected_memory_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+        cores_millicores: u32::try_from(*footprint.expected_cores_millicores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
     }
 }
 
@@ -1606,6 +1664,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         placement: job.placement.as_deref().map(str::to_owned),
         measured_size: None,
         expected_size: None,
+        network_failure: job.failed_on_the_network(),
     }
 }
 
@@ -1721,9 +1780,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
     const UPLOAD_JOB_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const LIST_UPSTREAM_ARTIFACTS_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_UPSTREAM_ARTIFACT_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_FLAKE_INPUT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const UPSERT_RUN_ANNOTATIONS_TRANSACTIONS: database::Budget = database::Budget::of(2);
 
     type GetUpstreamArtifactStream = UpstreamArtifactPayloadStream;
+    type GetFlakeInputStream = FlakeInputStream;
 
     async fn pair(
         &self,
@@ -1816,6 +1877,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let capabilities = parse_capabilities(&request.capabilities)?;
         let gate = parse_worker_gate_report(request.gate)?;
         let headroom = parse_worker_headroom_report(request.headroom)?;
+        let budget_report =
+            parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
         if gate.is_some() && request.accepting_work {
             return Err(tonic::Status::invalid_argument(
                 "gated worker must not report accepting_work = true",
@@ -1842,7 +1905,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             rooted_runs,
             gate,
             headroom,
-            request.supports_budget_leasing,
+            budget_report,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -2100,7 +2163,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
-                        assigned_cores: leased.assigned_cores.map(std::num::NonZeroU32::get),
+                        assigned_cores: leased
+                            .budget_footprint
+                            .map(|footprint| footprint.assigned_cores.get()),
+                        expected_size: leased.budget_footprint.map(proto_leased_job_size),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -2233,6 +2299,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         })
                 })
                 .transpose()?;
+            if gate_report.is_none() && request.shed {
+                return Err(tonic::Status::invalid_argument("shed requires a gate_release"));
+            }
+            let stop = if request.shed {
+                database::queries::ci_runs::GateStop::Shed
+            } else {
+                database::queries::ci_runs::GateStop::Everything
+            };
             if gate_report.is_none() && disk_free_mib.is_some() {
                 return Err(tonic::Status::invalid_argument(
                     "disk_free_mib requires a disk gate_release",
@@ -2248,6 +2322,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let gate_release = gate_report
                 .map(|report| {
                     database::queries::ci_runs::GateReleaseInput::try_new(
+                        stop,
                         report.kind,
                         report.reason,
                         disk_free_mib,
@@ -2540,8 +2615,25 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 },
                 crate::grpc::whole::public::complete_job_request::Outcome::InfraFailed(
                     infra_failed,
-                ) => database::queries::ci_runs::JobCompletion::InfraFailed {
-                    summary_markdown: parse_summary(infra_failed.summary_markdown)?,
+                ) => {
+                    let network_failure = infra_failed.network_failure;
+                    match parse_summary(infra_failed.summary_markdown)? {
+                        Some(summary_markdown) if network_failure => {
+                            database::queries::ci_runs::JobCompletion::NetworkFailed {
+                                summary_markdown,
+                            }
+                        },
+                        None if network_failure => {
+                            return Err(tonic::Status::invalid_argument(
+                                "a network failure needs a summary_markdown",
+                            ));
+                        },
+                        summary_markdown => {
+                            database::queries::ci_runs::JobCompletion::InfraFailed {
+                                summary_markdown,
+                            }
+                        },
+                    }
                 },
                 crate::grpc::whole::public::complete_job_request::Outcome::Incomplete(input) => {
                     database::queries::ci_runs::JobCompletion::Incomplete {
@@ -3173,6 +3265,67 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         }
     }
 
+    async fn get_flake_input(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetFlakeInputRequest>,
+    ) -> Result<tonic::Response<Self::GetFlakeInputStream>, tonic::Status> {
+        let worker = authenticate_worker(
+            &self.state.database,
+            request.metadata(),
+            crate::grpc::retried_database_status,
+        )
+        .await?;
+        let request = request.into_inner();
+        let job_id = database::types::JobId::try_from(request.job_id)
+            .map_err(|_| tonic::Status::invalid_argument("job_id must be positive"))?;
+        let lease_id = database::types::LeaseId::try_from(request.lease_id)
+            .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
+        let store_path = database::types::nix_cache::NixStorePath::parse(request.store_path)
+            .map_err(|error| tonic::Status::invalid_argument(format!("store_path: {error}")))?;
+        let Some(reader) = self.state.nar_reader.as_ref() else {
+            return Err(tonic::Status::not_found("this server stores no Nix paths"));
+        };
+        let outcome = features::nix_cache::open_flake_input_for_deploy(
+            &self.state.database,
+            &**reader,
+            worker.id,
+            job_id,
+            lease_id,
+            store_path,
+        )
+        .await
+        .map_err(|error| match error {
+            features::nix_cache::Error::Database(error) => {
+                crate::grpc::retried_database_status(&error)
+            },
+            error => {
+                tracing::error!(%error, "could not open a flake input");
+                tonic::Status::internal("could not open the flake input")
+            },
+        })?;
+        match outcome {
+            features::nix_cache::FlakeInputOutcome::Found {
+                nar_size,
+                file_size,
+                chunks,
+                guard,
+            } => Ok(tonic::Response::new(FlakeInputStream {
+                nar: Some(crate::proto::FlakeInputNar { nar_size, file_size }),
+                chunks,
+                _guard: guard,
+            })),
+            features::nix_cache::FlakeInputOutcome::NotFound => {
+                Err(tonic::Status::not_found("the cache has no such flake input"))
+            },
+            features::nix_cache::FlakeInputOutcome::StaleLease => {
+                Err(tonic::Status::failed_precondition("stale or inactive job lease"))
+            },
+            features::nix_cache::FlakeInputOutcome::NotADeploy => Err(
+                tonic::Status::permission_denied("only a step with secrets gets its flake inputs"),
+            ),
+        }
+    }
+
     async fn upsert_run_annotations(
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpsertRunAnnotationsRequest>,
@@ -3332,6 +3485,40 @@ impl tonic::codegen::tokio_stream::Stream for UpstreamArtifactPayloadStream {
         this.offset = end;
         std::task::Poll::Ready(Some(Ok(crate::proto::GetUpstreamArtifactResponse {
             payload: Some(crate::proto::get_upstream_artifact_response::Payload::Chunk(chunk)),
+        })))
+    }
+}
+
+pub(crate) struct FlakeInputStream {
+    nar: Option<crate::proto::FlakeInputNar>,
+    chunks: tokio::sync::mpsc::Receiver<Result<Vec<u8>, std::io::Error>>,
+    _guard: features::nix_cache::StoreGuard,
+}
+
+impl tonic::codegen::tokio_stream::Stream for FlakeInputStream {
+    type Item = Result<crate::proto::GetFlakeInputResponse, tonic::Status>;
+
+    fn poll_next(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        let payload = if let Some(nar) = this.nar.take() {
+            crate::proto::get_flake_input_response::Payload::Nar(nar)
+        } else {
+            match std::task::ready!(this.chunks.poll_recv(cx)) {
+                None => return std::task::Poll::Ready(None),
+                Some(Ok(chunk)) => crate::proto::get_flake_input_response::Payload::Chunk(chunk),
+                Some(Err(error)) => {
+                    tracing::error!(%error, "could not read a flake input");
+                    return std::task::Poll::Ready(Some(Err(tonic::Status::internal(
+                        "could not read the flake input",
+                    ))));
+                },
+            }
+        };
+        std::task::Poll::Ready(Some(Ok(crate::proto::GetFlakeInputResponse {
+            payload: Some(payload),
         })))
     }
 }

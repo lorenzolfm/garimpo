@@ -1006,6 +1006,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) max_attempts: i16,
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) network_failure: bool,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -1134,6 +1135,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget_leasing: bool,
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
+    pub(crate) owner_budget: Option<String>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -2094,6 +2096,7 @@ pub(crate) async fn execute(
                                     .worker_name
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
+                                network_failure: item.job.network_failure.is_some(),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {
@@ -2303,6 +2306,10 @@ pub(crate) async fn execute(
                         budget_leasing: item.worker.budget_leasing_enabled.is_some(),
                         budget,
                         supports_budget_leasing: item.worker.supports_budget_leasing.is_some(),
+                        owner_budget: item
+                            .worker
+                            .owner_budget
+                            .map(|applies| applies.as_str().to_owned()),
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

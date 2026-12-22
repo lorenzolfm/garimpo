@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import { viewerZone } from "$lib/viewer-zone";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -161,6 +162,7 @@
   let paused = $state(false);
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
+  let showTimes = $state(false);
   let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyRequestId = 0;
@@ -623,7 +625,10 @@
   }
 
   async function copyLogs(job: JobView) {
-    const text = joinJobLogText(logs[job.id]);
+    const text = joinJobLogText(
+      logs[job.id],
+      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
+    );
     if (text.length === 0) {
       return;
     }
@@ -1292,7 +1297,7 @@
   {#if createdInsight}
     <AlertBanner
       tone="ok"
-      title="Insight added to Stitch-Loop"
+      title="Insight added"
       action={createdInsightHref ? createdInsightAction : undefined}
     >
       <p class="text-xs text-fg-secondary">
@@ -1946,6 +1951,14 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.networkFailure}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              This job failed only on a network fetch.
+            </p>
+          {/if}
           {#if selectedJob.placement}
             <p
               class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
@@ -2018,6 +2031,7 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
+              bind:showTimes
               selectedLines={lineTarget?.jobId === selectedJob.id
                 ? {
                     jobId: lineTarget.jobId,

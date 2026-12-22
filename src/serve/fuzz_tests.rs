@@ -175,6 +175,8 @@ async fn start_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
         state_dir: state_dir.to_path_buf(),
@@ -952,6 +954,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
@@ -1714,7 +1717,7 @@ esac
         }
         let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
         assert!(args.contains("--network=none"));
-        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2048m"));
+        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=2560m"));
         assert!(args.contains("CARGO_NET_OFFLINE=true"));
         let mutants = "elo-mutants:main cargo mutants --package elo";
         assert!(args.contains(&format!("{mutants} --jobs 1 -- --test-threads=2")), "{args}");
@@ -2158,6 +2161,8 @@ esac
     let token_file = state_dir.join("pairing-token");
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "mut-diff-worker".to_owned(),
         state_dir,
@@ -2514,7 +2519,7 @@ esac
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary },
             data_dir: temp.path().join("data"),
-            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_cpu_millicores: std::num::NonZeroU32::new(8_000).unwrap(),
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
@@ -2839,6 +2844,8 @@ ci_slot_weight = 3
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "slot-weight-worker".to_owned(),
         state_dir,

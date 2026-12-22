@@ -59,8 +59,8 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
 | 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
-| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
-| 5 | #533 | Mutation runs on the desktop batch lane | Planned |
+| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
+| 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
@@ -184,7 +184,9 @@ client process would grossly under-report build size. The worker uses a three-ti
 strategy:
 
 1. **Tier 1 — Per-build cgroup v2 (`nix.settings.use-cgroups = true`, Linux):**
-   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups = lib.mkDefault true`.
+   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups` by default, with the
+   `cgroups` experimental feature that `nix-daemon` needs to start with it (Nix 2.12 or
+   later; still experimental in 2.36). See [machines.md](../machines.md#cgroups-for-nix-builds).
    While `nix build` runs, the worker locates the forked `nix-daemon <client-pid>` handler
    process (checking `nix-daemon`'s `cgroup.procs` first, then `/proc`), walks its
    descendants via `/proc/<pid>/task/*/children`, and follows any `nix-build-*` path from
@@ -632,21 +634,170 @@ It is paid again after garbage collection.
 
 ---
 
-## Planned Steps (Steps 4–5)
+## Step 4 (#532 — Implemented): Workstations
 
-### Step 4 (#532 — Planned): Stepped Workstation Host Behaviour
+A workstation is a worker whose owner also works on the machine. It takes less work while they do,
+gives work back in steps when the machine is under pressure, and builds at a priority that loses to
+the owner's programs. [machines.md](../machines.md#daily-driver-workstation) shows how to set one up.
 
-- Workstations define two budgets (`owner_away` and `owner_present`, which may be zero) and
-  apply the active budget based on `owner_active`.
-- Under resource pressure (available memory, disk, and kernel CPU/memory/IO PSI with
-  hysteresis), the worker first stops leasing new jobs, then sheds the single cheapest-to-
-  redo job (returning it to the queue without consuming an attempt and holding it off that
-  worker briefly), stopping everything at once only on hard owner vetoes.
-- CI builds through the host Nix daemon run inside low CPU/IO priority and memory bounds
-  (via cgroups on NixOS; QoS/nice/`nixCores` on macOS), and the desktop joins as a worker.
+### 1. Two Budgets, Set by the Owner
 
-### Step 5 (#533 — Planned): Mutation Runs on the Desktop Batch Lane
+The owner sets both budgets in the configuration of the machine, with
+`services.garimpo-worker.ownerBudgets` (or `--budget-*` and `--present-budget-*`):
 
-- The desktop NixOS worker offers a confined batch lane (rootless Podman) respecting
-  workstation budgets, low priority, and hard vetoes, preserving partial mutant counts when
-  stopped, and taking over the daily mutation schedules from `homelab-2`.
+- **away** applies after the owner has been away for 1 minute.
+- **present** applies as soon as they are back, and whenever the worker can't tell. Zero cores and
+  zero memory mean no jobs. It can't be larger than the away budget.
+
+The worker says in each heartbeat which budget applies (`away`, `present`, or `suspended` when the
+owner is present and that budget is zero), and the server leases by that budget with the rules
+of Step 2. An operator can't change a budget that the owner sets, but can still choose
+`--fixed-slots`, pause the worker, or change its code rule. While the owner is present, a job larger
+than the budget never starts, not even alone.
+
+When the owner comes back and the running builds don't fit the present budget, the worker first gives
+back each build that is larger than that budget by itself. Then it gives back one after the other, in
+the order of the next section, until the rest fits. What fits goes on. Batch jobs count too
+([Step 5](#step-5-533--implemented-mutation-runs-on-the-desktop)).
+
+**Who is there.** On NixOS, the module asks logind: the owner is away when every user session with a
+seat or a terminal is idle or locked. The compositor must report idleness, as GNOME and
+`swayidle idlehint` do. On macOS, the owner is present for 5 minutes after each key press or mouse
+move. `ownerActiveCommand` replaces either.
+
+### 2. Steps Under Pressure
+
+The worker reads these signals every 5 seconds:
+
+| Signal (`pressure.<name>`) | Hold from | Shed from | Clear below | Read from |
+| --- | --- | --- | --- | --- |
+| `memoryAvailableMiB` | 4096 | 2048 | above 5120 | `MemAvailable`; `vm_stat` on macOS |
+| `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
+| `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
+| `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
+
+1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. It takes jobs
+   again once every signal has stayed clear for 1 minute.
+2. **Shed:** after two checks in a row at the second limit, it gives back the job that is cheapest to
+   redo, then looks again after 20 seconds. Builds go first, then batch jobs, downloads and
+   evaluations, and among builds the one that started last goes first, because it loses the least work.
+3. **Stop everything:** only for the owner's hard vetoes, which are the availability gate's checks (a
+   game, a recording, a backup, `systemd-inhibit`, the GPU, battery power) and a pause. The gate is
+   checked every 5 seconds, 15 with the GPU check and on macOS.
+
+With budgets, the gate no longer checks the disk or the owner's idle time by default. Each check is
+still there for a host that sets it, and then stops everything as before.
+
+### 3. A Shed Job
+
+It goes back to the queue and keeps all its retries: its attempt number grows, and so does its limit.
+Any other able worker can take it at once. The machine that shed it can't for 10 minutes, then 20, 40,
+80 and 160 minutes each further time. The run page and MCP `get_run` say so, for example
+`held from desktop for 10 more min after it was shed (435 MiB of memory available, limit 600 MiB)`.
+A hold ends early only by a rerun.
+
+### 4. Builds at Low Priority, Inside the Worker's Limit
+
+A build runs in the process tree of the Nix daemon and not of the worker, so limits on the worker
+alone don't reach it. With budgets, the NixOS module runs a **second Nix daemon**,
+`garimpo-nix-daemon.service`, that only the worker's user can connect to:
+
+- It runs in `garimpo-worker.slice`, so its builds count against the slice's `MemoryHigh` (the away
+  budget) and `MemoryMax` (5/4 of it). A build that outgrows the limit is killed without touching the
+  owner's programs, the other builds or the daemon.
+- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=idle`, a weight of 3 against 100, and
+  the daemon runs with `SCHED_IDLE`, `Nice=19` and the idle IO class. The weight has to be on
+  `garimpo.slice` too, because it is that slice which competes with `user.slice`.
+- The host's own daemon keeps its priority, and the worker can't reach its socket. Both daemons use
+  the same store and database, which Nix supports: each connection already has its own process.
+
+**The owner's share is at least 90% of the CPU** when CI and the owner both want every core. The
+check `nixosWorkstationShare` measures it: the owner got 98.7% and their program ran at 97% of its
+speed alone, with three builds on three cores. The share covers CPU time. Builds also compete for
+CPU caches, memory bandwidth and boost clocks, which no priority controls. The IO class counts only
+with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only with `bfq` or `io.cost`; on an NVMe
+disk with the scheduler `none`, `ioStallPercent` is the protection.
+
+**macOS** has no cgroups. The module runs the second daemon with launchd at `Nice=19`, with
+`ProcessType=Background` and low-priority IO, which its builds inherit. Nothing caps their memory:
+`nixCores`, `nixMaxJobs`, the budgets, and shedding by `memoryAvailableMiB` and the kernel's memory
+pressure level bound it instead. Any local user can connect to that daemon, as to the host's own.
+
+### 5. The Owner Stays in Control
+
+`garimpo-worker-ctl` works on the machine, also when the server is away:
+
+```sh
+garimpo-worker-ctl pause        # until resumed, or until a reboot on NixOS
+garimpo-worker-ctl pause 2h     # s, m, h or d
+garimpo-worker-ctl resume
+garimpo-worker-ctl status
+```
+
+A pause stops every job within seconds and gives it back. The worker stays connected, so `/machines`
+shows that its owner paused it and until when. With `owner = "alice"`, Alice needs no `sudo`.
+
+### 6. Older Workers
+
+A worker without `ownerBudgets`, or a version from before this step, keeps its on-or-off gate, the
+host's Nix daemon and its operator's budget.
+
+### 7. Tests
+
+`nixosWorkstationShare` and `nixosWorkstationSteps` boot a VM with the real worker, real Nix builds
+and a fake control plane. They cover the CPU share, priorities, the memory limit, confinement, both
+budgets, one shed job under memory pressure, a game that stops every job within 20 seconds, and
+pauses. The macOS module is evaluated and its scripts run on Linux; its launchd daemon needs a Mac.
+
+---
+
+## Step 5 (#533 — Implemented): Mutation Runs on the Desktop
+
+With `services.garimpo-worker.batch.enable`, a workstation also takes fuzz and mutation runs, one at
+a time, in rootless Podman
+([why Podman, and what confines a run](005-runner-and-isolation.md#workstations-rootless-podman-in-its-own-unit)).
+
+### Rules for a Batch Run
+
+- **Budget:** a run counts against the budget that applies, by its target's `cpu_millicores` and
+  `memory_mib`, next to the builds and as one job of `maxJobs`. It starts only if that size is free,
+  also when the machine is idle, and holds no build slots. If the owner comes back and the run doesn't
+  fit the present budget, the worker stops it.
+- **Priority:** Podman runs in `garimpo-worker.slice` with the same idle CPU and IO priority as
+  builds.
+- **Stops:** a hard veto or a pause stops a run within seconds, like every job. Under pressure, builds
+  go first.
+- **Which code:** the worker's code rule applies. Schedules run the default branch.
+- **Which machine:** the slot names the worker
+  ([capacity unit](002-slots-and-runs.md#capacity-unit)). While the worker can't take the run, the run
+  page says why.
+
+### A Run That Is Stopped Keeps Its Results
+
+A run that has tested at least one mutant ends as `incomplete`, with its counts and missed mutants and
+the reason, for example `Stopped early by the worker: veto process active.` A run that has tested
+none goes back to the queue, and starts again if its slot still lasts. A run that dies because it needs
+more than its memory fails with that reason, and keeps its results too: the entrypoint copies the
+report out [while the run goes on](006-job-entrypoint.md).
+
+### Sizes and Times, Measured on the Desktop
+
+On 2026-12-22, with 32 threads, 60 GB, and other work running beside it:
+
+| Target | Mutants | Shard measured | Time | Peak memory | New size |
+| --- | --- | --- | --- | --- | --- |
+| `garimpo-mutants` | 6,307 | 1 of 7 (901) | 19 to 21 min | 3.3 GiB | `--jobs 4`, 8 CPUs, 4 GiB |
+| `elo-mutants` | 15,940 | 1 of 31 (515) | 1 h 42 min | 10.4 GiB | `--jobs 4`, 12 CPUs, 14 GiB |
+
+From these, a whole pass takes about 2 h 20 min for garimpo and 52 h for elo. Neither has to fit one
+night: each run takes the next shard, so garimpo is covered every 7 runs and elo every 31. A slot of
+1 hour holds a garimpo shard and one of 3 hours an elo shard. A nightly run therefore doesn't need to
+resume. The shard of a night that is stopped or missed waits for the next pass.
+
+### Tests
+
+`nixosWorkstationBatch` boots a VM with the real worker, a private registry and a fake control plane.
+It covers the confinement, the image download, the limits, the budget, a game that stops a run which
+keeps its results, a run out of memory, and that no container outlives the worker.

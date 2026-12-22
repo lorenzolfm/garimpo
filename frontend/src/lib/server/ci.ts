@@ -4,11 +4,17 @@ import type {
   InsightOptionView,
   InsightSignalKindName,
   OptionEffortName,
-  StitchInsightLifecycleView,
-  StitchInsightView,
+  InsightCardLifecycleView,
+  InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { CodeRuleView, PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type {
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerStatusName,
+  WorkerView,
+} from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -96,6 +102,7 @@ import {
   WebhookDeliveryStatus,
   WorkerArch,
   WorkerGateKind,
+  WorkerOwnerBudget,
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
@@ -299,6 +306,7 @@ export function jobView(job: Job): JobView {
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
+    networkFailure: job.networkFailure,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -811,6 +819,19 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   }
 }
 
+function ownerBudgetName(applies: WorkerOwnerBudget | undefined): OwnerBudgetName | null {
+  switch (applies) {
+    case WorkerOwnerBudget.AWAY:
+      return "away";
+    case WorkerOwnerBudget.PRESENT:
+      return "present";
+    case WorkerOwnerBudget.SUSPENDED:
+      return "suspended";
+    default:
+      return null;
+  }
+}
+
 export function workerView(worker: Worker): WorkerView {
   return {
     id: worker.id.toString(),
@@ -853,6 +874,7 @@ export function workerView(worker: Worker): WorkerView {
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    ownerBudget: ownerBudgetName(worker.ownerBudget),
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
@@ -1039,7 +1061,7 @@ function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName 
   }
 }
 
-function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsightLifecycleView {
+function insightCardLifecycleView(lifecycle: Insight["lifecycle"]): InsightCardLifecycleView {
   if (lifecycle.oneofKind === "dismissed") {
     return {
       state: "dismissed",
@@ -1049,8 +1071,8 @@ function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsi
   return insightLifecycleView(lifecycle);
 }
 
-export function stitchInsightView(insight: Insight): StitchInsightView {
-  const lifecycle = stitchInsightLifecycleView(insight.lifecycle);
+export function insightCardView(insight: Insight): InsightCardView {
+  const lifecycle = insightCardLifecycleView(insight.lifecycle);
   const evidence: InsightEvidenceView = {
     summary: insight.evidence?.summary ?? "",
     metricName: insight.evidence?.metricName ?? null,
@@ -1319,7 +1341,7 @@ export type ListInsightsParams = {
   limit?: number;
 };
 
-export async function listInsights(params: ListInsightsParams = {}): Promise<StitchInsightView[]> {
+export async function listInsights(params: ListInsightsParams = {}): Promise<InsightCardView[]> {
   const client = control();
   const response = await unary(client, client.listInsights, {
     projectId: params.projectId,
@@ -1327,7 +1349,7 @@ export async function listInsights(params: ListInsightsParams = {}): Promise<Sti
     focusId: params.focusId,
     limit: params.limit ?? 200,
   });
-  return response.insights.map(stitchInsightView);
+  return response.insights.map(insightCardView);
 }
 
 export async function sweepInsights(
@@ -1353,7 +1375,7 @@ export async function sweepInsights(
 export async function handoffInsight(params: {
   insightId: bigint;
   optionIndex?: number;
-}): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
+}): Promise<{ insight: InsightCardView; githubIssueNumber: number; issueUrl: string }> {
   const client = control();
   const response = await unary(client, client.handoffInsight, {
     insightId: params.insightId,
@@ -1363,19 +1385,19 @@ export async function handoffInsight(params: {
     throw new Error("HandoffInsight response missing insight payload");
   }
   return {
-    insight: stitchInsightView(response.insight),
+    insight: insightCardView(response.insight),
     githubIssueNumber: response.githubIssueNumber,
     issueUrl: response.issueUrl,
   };
 }
 
-export async function dismissInsight(insightId: bigint): Promise<StitchInsightView> {
+export async function dismissInsight(insightId: bigint): Promise<InsightCardView> {
   const client = control();
   const response = await unary(client, client.dismissInsight, { insightId });
   if (!response.insight) {
     throw new Error("DismissInsight response missing insight payload");
   }
-  return stitchInsightView(response.insight);
+  return insightCardView(response.insight);
 }
 
 function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {
