@@ -615,6 +615,9 @@ async fn pair_batch_worker(
                 labels: vec![name.to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
                 machine_name: Some(name.to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             control_token,
         ))
@@ -866,6 +869,9 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
                 machine_name: Some("no-fuzz-worker".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &control_token,
         ))

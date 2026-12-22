@@ -48,6 +48,7 @@ message CreatePairingTokenRequest {
   repeated string labels = 1;
   optional google.protobuf.Duration ttl = 2;
   optional string machine_name = 3;
+  optional WorkerCodeRule code_rule = 4;
 }
 
 message CreatePairingTokenResponse {
@@ -77,6 +78,7 @@ message UpdateWorkerRequest {
   optional bool budget_leasing = 6;
   optional WorkerBudget budget = 7;
   bool clear_budget = 8;
+  optional WorkerCodeRule code_rule = 9;
 }
 
 message UpdateWorkerResponse {

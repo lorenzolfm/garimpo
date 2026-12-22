@@ -65,6 +65,9 @@ impl Server {
                     labels: Vec::new(),
                     ttl: None,
                     machine_name: None,
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
                 },
                 &admin_bearer,
             ))

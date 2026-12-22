@@ -46,6 +46,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
                 labels: vec!["homelab-2".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -768,6 +771,9 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -1051,6 +1057,9 @@ default_labels = [\"nix\"]
                 labels: vec!["nix".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
                 machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -1141,6 +1150,9 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -1406,6 +1418,9 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .err()
@@ -1455,6 +1470,9 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .err()
@@ -1587,6 +1605,9 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
                     labels: Vec::new(),
                     ttl: None,
                     machine_name: None,
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
                 },
                 &operator_token,
             ))
@@ -1686,6 +1707,9 @@ async fn control_plane_services_require_admin_listener_session_and_rbac_grants()
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 60, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &operator_token,
         ))
@@ -1754,6 +1778,9 @@ async fn control_grpc_returns_project_performance_and_insights() {
                 labels: vec![],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some("homelab-2".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -2155,6 +2182,9 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -2931,6 +2961,9 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
             labels: vec!["nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3272,6 +3305,9 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 labels: vec!["homelab".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -3497,6 +3533,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 budget_leasing: None,
                 budget: None,
                 clear_budget: false,
+                code_rule: None,
             },
             &admin_token,
         ))
@@ -3519,6 +3556,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                 budget_leasing: None,
                 budget: None,
                 clear_budget: false,
+                code_rule: None,
             },
             &admin_token,
         ))
@@ -3695,6 +3733,9 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
                 labels: vec!["homelab-2".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -3926,6 +3967,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
                 labels: vec!["homelab-2".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -4333,6 +4377,9 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
                 labels: vec!["macbook".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some("macbook".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -4595,6 +4642,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                         labels,
                         ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                         machine_name: Some(name.clone()),
+                        code_rule: Some(crate::proto::WorkerCodeRule {
+                            rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                        }),
                     },
                     &admin_token,
                 ))
@@ -4648,6 +4698,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                 budget_leasing: None,
                 budget: None,
                 clear_budget: false,
+                code_rule: None,
             },
             &admin_token,
         ))
@@ -5060,6 +5111,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                 budget_leasing: None,
                 budget: None,
                 clear_budget: false,
+                code_rule: None,
             },
             &admin_token,
         ))
@@ -5208,6 +5260,9 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
                 labels: vec!["gate-test".to_owned()],
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some("gate-worker".to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -5515,6 +5570,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some(name.to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .unwrap()
@@ -6030,6 +6088,9 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             labels: Vec::new(),
             ttl: None,
             machine_name: Some("budget-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -6070,6 +6131,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let zero_max_jobs_err = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -6090,6 +6152,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let zero_floor_err = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -6110,6 +6173,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let defaulted = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -6134,6 +6198,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let updated = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -6378,6 +6443,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             budget_leasing: Some(false),
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap()

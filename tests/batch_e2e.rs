@@ -275,6 +275,7 @@ async fn pair_nix_worker(
     let issued = features::ci_workers::create_pairing_token(
         pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,

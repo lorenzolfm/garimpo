@@ -546,6 +546,9 @@ impl CacheGrpcHarness {
                     labels: labels.clone(),
                     ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                     machine_name: Some(name.to_owned()),
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
                 },
                 &self.admin_token,
             ))
@@ -2673,6 +2676,9 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             },
             &admin_token,
         ))
@@ -2731,6 +2737,7 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
                 budget_leasing: None,
                 budget: None,
                 clear_budget: false,
+                code_rule: None,
             },
             &admin_token,
         ))

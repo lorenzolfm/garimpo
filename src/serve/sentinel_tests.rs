@@ -1470,13 +1470,16 @@ min_active_minutes = 0
          INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, memory_mib,
             default_duration_seconds, enabled, created_at, updated_at)
          SELECT uuidv7(), id, 'reader', 'fuzz', 1000, 512, 300, true, now(), now() FROM projects;
-         INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
-         VALUES (decode(repeat('aa', 32), 'hex'), '{ci}', now(), now() + interval '1 hour', now());
-         INSERT INTO workers (name, paired_from_token_id, token_sha256, status, os, arch,
+         INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+         consumed_at)
+         VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{ci}', now(),
+         now() + interval '1 hour', now());
+         INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
             cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
             cap_docker, labels, max_concurrency, paused, accepting_work,
             created_at, last_heartbeat_at)
-         SELECT 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
+         SELECT 'any_run', 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
+         'x86_64',
             4, 8192, 16384, true, true, true, false, '{ci}', 1, false, true,
             now(), now() FROM pairing_tokens;",
     )

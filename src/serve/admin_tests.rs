@@ -1522,6 +1522,8 @@ fn the_response_oneofs_match_the_service_descriptors() {
     assert_eq!(
         public,
         [
+            ("/garimpo.v1.WorkerService/Pair".to_owned(), "worker.code_rule.rule".to_owned()),
+            ("/garimpo.v1.WorkerService/Heartbeat".to_owned(), "worker.code_rule.rule".to_owned()),
             (
                 "/garimpo.v1.WorkerService/LeaseJob".to_owned(),
                 "assignment.cache_machines.access".to_owned(),
@@ -1536,6 +1538,18 @@ fn the_response_oneofs_match_the_service_descriptors() {
     assert_eq!(
         control,
         [
+            (
+                "/garimpo.v1.ControlService/ListWorkers".to_owned(),
+                "workers.code_rule.rule".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/UpdateWorker".to_owned(),
+                "worker.code_rule.rule".to_owned(),
+            ),
+            (
+                "/garimpo.v1.ControlService/RevokeWorker".to_owned(),
+                "worker.code_rule.rule".to_owned(),
+            ),
             ("/garimpo.v1.ControlService/ListUndeclaredRepos".to_owned(), "outcome".to_owned()),
             (
                 "/garimpo.v1.ControlService/GetProjectPerformance".to_owned(),
