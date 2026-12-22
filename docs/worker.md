@@ -453,6 +453,10 @@ A deploy doesn't need github.com for the flake inputs that CI already fetched fo
 4. It looks for the rest on `cache.nixos.org`, then fetches what is still missing from its source
    with [retries](#network-failures). If that fails too, the step still starts, and Nix tries again.
 
+The download from garimpo, the import and the lookup on `cache.nixos.org` each stop after 5 minutes
+and leave the remaining inputs to the next source. An input that garimpo can't send doesn't stop the
+others.
+
 Only the bytes of an input cross over from CI. The server answers only the worker that runs the
 deploy, and only for a path that is content-addressed and has no references. It never sends a build
 output. The deploy worker writes the path's name, hash and metadata itself, from the commit. A CI

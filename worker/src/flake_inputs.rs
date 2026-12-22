@@ -15,11 +15,14 @@ const DOWNLOAD_TRIES_MAX: u32 = 4;
 const DOWNLOAD_BACKOFF: std::time::Duration = std::time::Duration::from_secs(2);
 const SHARE_ARCHIVE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 const ARCHIVE_TRY_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
+pub(crate) const STAGE_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
 const STORE_HASH_BYTES: usize = 20;
 
 const _: () = assert!(INPUTS_MAX <= crate::cache_push::CACHE_PUSH_ROOT_PATHS_MAX);
 const _: () = assert!(FILE_BYTES_MAX <= NAR_BYTES_MAX);
 const _: () = assert!(DOWNLOAD_TRIES_MAX >= 2);
+const _: () = assert!(STORE_COMMAND_TIMEOUT.as_secs() <= STAGE_TIMEOUT.as_secs());
+const _: () = assert!(DOWNLOAD_TIMEOUT.as_secs() <= STAGE_TIMEOUT.as_secs());
 const _: () =
     assert!(ARCHIVE_TRY_TIMEOUT.as_secs() <= crate::network_fetch::RETRY_WINDOW.as_secs());
 
@@ -289,6 +292,10 @@ const fn may_pass(code: tonic::Code) -> bool {
     )
 }
 
+const fn concerns_one_input(code: tonic::Code) -> bool {
+    matches!(code, tonic::Code::OutOfRange | tonic::Code::Internal | tonic::Code::DataLoss)
+}
+
 impl NarSource for GarimpoNars<'_> {
     async fn fetch(
         &self,
@@ -318,6 +325,7 @@ pub(crate) struct Prefetch<'a, S> {
     pub(crate) source: &'a std::path::Path,
     pub(crate) scratch: &'a std::path::Path,
     pub(crate) env: &'a [(String, String)],
+    pub(crate) stage_timeout: std::time::Duration,
     pub(crate) shutdown: &'a tokio_util::sync::CancellationToken,
 }
 
@@ -405,10 +413,19 @@ impl<S: NarSource> Prefetch<'_, S> {
         let cache = self.scratch.join("flake-inputs");
         tokio::fs::create_dir_all(cache.join("nar")).await?;
         tokio::fs::write(cache.join("nix-cache-info"), "StoreDir: /nix/store\n").await?;
+        let deadline = tokio::time::Instant::now() + self.stage_timeout;
         for input in absent {
             let hash = store_hash(&input.store_path);
             let file = format!("nar/{hash}.nar.zst");
-            match self.nars.fetch(&input.store_path, &cache.join(&file)).await {
+            let target = cache.join(&file);
+            let fetch = self.nars.fetch(&input.store_path, &target);
+            let Ok(fetched) = tokio::time::timeout_at(deadline, fetch).await else {
+                let limit = crate::job::backoff_text(self.stage_timeout);
+                logs.system(&format!("garimpo did not send every flake input within {limit}"))
+                    .await;
+                break;
+            };
+            match fetched {
                 Ok(nar_size) => {
                     let info = narinfo(input, &file, nar_size);
                     tokio::fs::write(cache.join(format!("{hash}.narinfo")), info).await?;
@@ -416,12 +433,15 @@ impl<S: NarSource> Prefetch<'_, S> {
                 Err(status) if status.code() == tonic::Code::NotFound => {},
                 Err(status) => {
                     logs.system(&format!(
-                        "garimpo could not send flake inputs: {} ({:?})",
+                        "garimpo could not send flake input {}: {} ({:?})",
+                        input.store_path,
                         status.message(),
                         status.code()
                     ))
                     .await;
-                    break;
+                    if !concerns_one_input(status.code()) {
+                        break;
+                    }
                 },
             }
         }
@@ -451,8 +471,14 @@ impl<S: NarSource> Prefetch<'_, S> {
                 options.extend(["--option", name, value].map(str::to_owned));
             }
         }
+        let deadline = tokio::time::Instant::now() + self.stage_timeout;
         let mut left = Vec::new();
         for input in inputs {
+            let time_left = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if time_left.is_zero() {
+                left.push(input.clone());
+                continue;
+            }
             let hash = store_hash(&input.store_path);
             if let Origin::Garimpo(cache) = origin
                 && !cache.join(format!("{hash}.narinfo")).is_file()
@@ -473,7 +499,7 @@ impl<S: NarSource> Prefetch<'_, S> {
                 self.source,
                 self.env,
                 STORE_OUTPUT_BYTES_MAX,
-                STORE_COMMAND_TIMEOUT,
+                STORE_COMMAND_TIMEOUT.min(time_left),
                 self.shutdown,
             )
             .await;
@@ -684,6 +710,7 @@ fi
             source: root,
             scratch: &scratch,
             env: &[("PATH".to_owned(), path)],
+            stage_timeout: crate::flake_inputs::STAGE_TIMEOUT,
             shutdown: &shutdown,
         };
         let inputs = crate::flake_inputs::parse_lock(LOCK.as_bytes()).unwrap();
@@ -744,6 +771,54 @@ fi
             assert_eq!((counts.from_garimpo, counts.from_source), (0, 1), "{answer:?}: {log}");
             assert_eq!(counts.missing, 0, "{answer:?}: {log}");
         }
+    }
+
+    #[tokio::test]
+    async fn garimpo_still_sends_the_inputs_after_one_that_it_cannot_send() {
+        for code in [tonic::Code::OutOfRange, tonic::Code::Internal, tonic::Code::DataLoss] {
+            let content = Ok(format!("content of {CRANE}\n"));
+            let nars = FakeNars([(SYSTEMS, Err(code)), (CRANE, content)].into());
+            let (counts, log) = prefetch("", &format!("{SYSTEMS}\n"), nars, NEVER).await;
+            assert_eq!((counts.from_garimpo, counts.from_binary_cache), (1, 1), "{code}: {log}");
+            assert!(log.contains(&format!("could not send flake input {SYSTEMS}")), "{log}");
+        }
+    }
+
+    struct StalledNars;
+
+    impl crate::flake_inputs::NarSource for StalledNars {
+        fn fetch(
+            &self,
+            _store_path: &str,
+            _target: &std::path::Path,
+        ) -> impl Future<Output = Result<u64, tonic::Status>> {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stage_that_ran_out_of_time_leaves_the_rest_to_the_next_one() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-flake-stage").unwrap();
+        let nix_binary = temp.path().join("nix").to_string_lossy().into_owned();
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let prefetch = crate::flake_inputs::Prefetch {
+            nars: StalledNars,
+            nix_binary: &nix_binary,
+            source: temp.path(),
+            scratch: temp.path(),
+            env: &[],
+            stage_timeout: std::time::Duration::ZERO,
+            shutdown: &shutdown,
+        };
+        let inputs = crate::flake_inputs::parse_lock(LOCK.as_bytes()).unwrap();
+        let (logs, mut receiver) = crate::upload::channel();
+        let cache = prefetch.download(&inputs, &logs).await.unwrap();
+        assert!(!cache.join("3wgddllhk35g2vr8ybjczx2lkqnrsjw5.narinfo").exists());
+        let (_, bytes, _) = receiver.recv().await.unwrap();
+        let log = String::from_utf8(bytes).unwrap();
+        assert!(log.contains("did not send every flake input within"), "{log}");
+        let left = prefetch.keep(&inputs, crate::flake_inputs::Origin::BinaryCaches).await;
+        assert_eq!(left, inputs);
     }
 
     #[tokio::test]

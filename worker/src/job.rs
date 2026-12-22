@@ -4992,6 +4992,7 @@ async fn prefetch_flake_inputs(
         source,
         scratch,
         env: &env,
+        stage_timeout: crate::flake_inputs::STAGE_TIMEOUT,
         shutdown: &context.shutdown,
     };
     prefetch.run(&inputs, logs, stopper).await.map(drop)
