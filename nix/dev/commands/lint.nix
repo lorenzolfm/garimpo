@@ -40,6 +40,7 @@ let
       ".gitkeep"
       ".prettierignore"
       ".prettierrc"
+      "llms.txt"
     ];
     directories = [
       "fuzz/corpus"
