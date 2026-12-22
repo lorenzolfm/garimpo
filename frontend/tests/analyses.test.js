@@ -232,7 +232,7 @@ describe("analysis panel", () => {
     assert.match(body, /garimpo didn't answer\./);
   });
 
-  it("renders probe prefill, query copy, Stitch-Loop hand-off, and project insights links", () => {
+  it("renders probe prefill, query copy, insight hand-off, and project insights links", () => {
     const body = panel(
       {
         analyses: [
@@ -274,7 +274,7 @@ describe("analysis panel", () => {
     assert.match(body, /Project insights →/);
     assert.match(body, /Load into probe editor/);
     assert.match(body, /Copy query/);
-    assert.match(body, /Track in Stitch-Loop/);
+    assert.match(body, /Track in Insights/);
     assert.match(body, /View project insights →/);
 
     const busyBody = panel(
@@ -307,7 +307,7 @@ describe("analysis panel", () => {
     assert.match(button(busyBody, "Load into probe editor"), DISABLED);
   });
 
-  it("sanitizes and truncates long UTF-8 analyst insight drafts to Stitch-Loop limits", () => {
+  it("sanitizes and truncates long UTF-8 analyst insight drafts to the insight limits", () => {
     const encoder = new TextEncoder();
     const longTitle = `${"é".repeat(120)}\n\twith\u0007control`;
     const longAction = `${"€".repeat(450)}\r\nnext\u0007line\tkept`;

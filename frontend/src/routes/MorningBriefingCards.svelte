@@ -408,13 +408,13 @@
               <h3
                 class="font-mono text-xs font-semibold tracking-wider text-fg-secondary uppercase"
               >
-                Stitch-Loop Insights
+                Open Insights
               </h3>
               <a href="/insights" class={linkClass}>Insights</a>
             </div>
 
             {#if alerts.insights.status === "error"}
-              {@render inlineError(alerts.insights.problem, "Retry loading Stitch-Loop insights")}
+              {@render inlineError(alerts.insights.problem, "Retry loading insights")}
             {:else}
               {@const insights = alerts.insights.data}
               <StatusBadge
@@ -425,7 +425,7 @@
               />
               {#if insights.items.length === 0}
                 <p class="text-sm leading-relaxed text-fg-secondary">
-                  No open Stitch-Loop insights waiting for triage.
+                  No open insights waiting for triage.
                 </p>
               {:else}
                 <ul class="space-y-2">

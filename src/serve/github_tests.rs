@@ -4107,8 +4107,8 @@ async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner()
 
 #[tokio::test]
 async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
-    let bot = "google-labs-stitch[bot]";
-    let senders = "google-labs-stitch[bot],github-actions,lorenzolfm".parse().unwrap();
+    let bot = "example-bot[bot]";
+    let senders = "example-bot[bot],github-actions,lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4144,7 +4144,7 @@ default_labels = ["homelab-2"]
     };
     let (status, _) = post_webhook(&harness, "pull_request", pr(999_999)).await;
     assert_eq!(status, http::StatusCode::FORBIDDEN);
-    for sender in ["google-labs-stitch", "github-actions", "github-actions[bot]"] {
+    for sender in ["example-bot", "github-actions", "github-actions[bot]"] {
         let push = push_payload(REPO_ID, sender, "main", &"1".repeat(40));
         let (status, _) = post_webhook(&harness, "push", push).await;
         assert_eq!(status, http::StatusCode::FORBIDDEN, "{sender}");
@@ -4208,9 +4208,9 @@ default_labels = ["homelab-2"]
 
 #[tokio::test]
 async fn the_first_push_of_a_commit_says_whether_a_person_or_a_bot_pushed_it() {
-    let bot = "google-labs-stitch[bot]";
+    let bot = "example-bot[bot]";
     let person = "lorenzolfm";
-    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let senders = "example-bot[bot],lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4285,9 +4285,9 @@ trusted_authors = ["{bot}", "{person}"]
 
 #[tokio::test]
 async fn bot_push_after_human_push_keeps_pr_normal_priority_until_closed_and_reopened() {
-    let bot = "google-labs-stitch[bot]";
+    let bot = "example-bot[bot]";
     let person = "lorenzolfm";
-    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let senders = "example-bot[bot],lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4512,7 +4512,7 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_dedup.pr_prior_human_push, Some(true));
 
     let replay_senders: features::github::TrustedSenders =
-        "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+        "example-bot[bot],lorenzolfm".parse().unwrap();
     let shared_replay_sha = "c".repeat(40);
     let bot_reopen_delivery = deliver_webhook(
         &harness,
@@ -8470,7 +8470,7 @@ async fn completed_job_check_run_is_reported_without_annotations_github_rejects(
     .expect("the completed check run was reported without annotations");
 }
 
-const HELD_BOT: &str = "google-labs-stitch[bot]";
+const HELD_BOT: &str = "example-bot[bot]";
 const HELD_PERSON: &str = "lorenzolfm";
 
 async fn declare_held_project(harness: &WalkingHarness, mode: &str, hold: bool) {

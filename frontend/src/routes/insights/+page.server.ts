@@ -5,11 +5,11 @@ import {
   matchesStageFilter,
   parseSignalFilter,
   parseStageFilter,
-  stitchStage,
+  insightStage,
   type InsightsProjectOption,
   type SignalFilterId,
   type StageFilterId,
-  type StitchInsightView,
+  type InsightCardView,
   type SweepInsightsResult,
 } from "$lib/insights";
 import {
@@ -35,7 +35,7 @@ export type InsightsPageData = {
   focusId: string | null;
   tabCounts: Record<SignalFilterId, number>;
   stageCounts: Record<StageFilterId, number>;
-  insights: StitchInsightView[];
+  insights: InsightCardView[];
   problem: string | null;
 };
 
@@ -144,7 +144,7 @@ export const load: PageServerLoad = async ({ url, depends }): Promise<InsightsPa
       selectedStage === "all"
         ? signalInsights
         : signalInsights.filter((insight) =>
-            matchesStageFilter(stitchStage(insight), selectedStage),
+            matchesStageFilter(insightStage(insight), selectedStage),
           );
     return {
       projects,

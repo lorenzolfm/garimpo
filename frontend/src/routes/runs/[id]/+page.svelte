@@ -1297,7 +1297,7 @@
   {#if createdInsight}
     <AlertBanner
       tone="ok"
-      title="Insight added to Stitch-Loop"
+      title="Insight added"
       action={createdInsightHref ? createdInsightAction : undefined}
     >
       <p class="text-xs text-fg-secondary">
