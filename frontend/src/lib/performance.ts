@@ -277,12 +277,27 @@ export type PerformancePageState =
       performance: ProjectPerformanceView;
     };
 
+export type DailyRunTimeView = {
+  date: string;
+  sampleCount: number;
+  resultP50Seconds: number | null;
+  resultP95Seconds: number | null;
+  waitingP50Seconds: number | null;
+  runningP50Seconds: number | null;
+};
+
+export type RunTimeSeriesView = {
+  sender: "person" | "bot";
+  daily: DailyRunTimeView[];
+};
+
 export type ProjectPerformanceView = {
   project: PerformanceProjectOption;
   windowStart: string | null;
   windowEnd: string | null;
   summary: PerformanceSummaryView;
   runDurationDaily: DailyDurationView[];
+  pushToResult?: RunTimeSeriesView[];
   checkDurationSeries: CheckDurationView[];
   queueWaitDaily: DailyDurationView[];
   workerUtilisation: WorkerUtilisationView[];

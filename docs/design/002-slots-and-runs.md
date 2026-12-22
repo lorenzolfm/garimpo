@@ -77,6 +77,12 @@ Inside a fuzz run, each target tracks its own state (`pending`, `running`, `comp
 fuzz run is preempted after one or more targets already crashed, the overall run ends as
 `preempted` while the per-target breakdown still surfaces every crash found.
 
+A CI run has its own states: `pending`, `waiting`, `running`, then `succeeded`, `failed` or
+`cancelled`. It is `running` while at least one job is on a worker, and `waiting` when it has started
+but all of its unfinished jobs are queued. It can move between the two many times. A project can also
+[hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests): such a run is `held` until a
+person asks for it, and no worker leases its jobs.
+
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow

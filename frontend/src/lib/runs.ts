@@ -18,8 +18,19 @@ export type RunView = {
   createdAt: string | null;
   startedAt: string | null;
   finishedAt: string | null;
+  activity?: RunActivityView | null;
   inputs?: Record<string, string>;
 };
+
+export type RunActivityView = {
+  heldSeconds: number;
+  waitingSeconds: number;
+  runningSeconds: number;
+  stateSince: string | null;
+  releasedAt: string | null;
+};
+
+export type RunTimes = { held: number; waiting: number; running: number };
 
 export const DISPATCH_INPUTS_MAX = 32;
 export const DISPATCH_INPUT_FIELD_PREFIX = "input:";
@@ -372,7 +383,15 @@ export type RunSnapshot = {
 const TERMINAL_RUN_STATES = new Set(["succeeded", "failed", "cancelled"]);
 const RERUNNABLE_JOB_STATES = new Set(["failed", "cancelled", "timed_out", "worker_lost"]);
 
-export const RUN_STATES = ["pending", "running", "succeeded", "failed", "cancelled"] as const;
+export const RUN_STATES = [
+  "held",
+  "pending",
+  "waiting",
+  "running",
+  "succeeded",
+  "failed",
+  "cancelled",
+] as const;
 export type RunStateFilter = (typeof RUN_STATES)[number];
 
 export const RUN_TRIGGERS = ["push", "pull_request", "manual", "schedule", "idle"] as const;
@@ -428,6 +447,27 @@ export function runsPaging(show: number, hasOlder: boolean): RunsPaging {
 
 export function isTerminalRun(state: string): boolean {
   return TERMINAL_RUN_STATES.has(state);
+}
+
+export function runTimes(run: RunView, now: Date): RunTimes | null {
+  const activity = run.activity;
+  if (activity === undefined || activity === null) {
+    return null;
+  }
+  const sinceMs = activity.stateSince === null ? Number.NaN : Date.parse(activity.stateSince);
+  const elapsed = Number.isNaN(sinceMs) ? 0 : Math.max(0, (now.getTime() - sinceMs) / 1000);
+  return {
+    held: activity.heldSeconds + (run.state === "held" ? elapsed : 0),
+    waiting:
+      activity.waitingSeconds + (run.state === "pending" || run.state === "waiting" ? elapsed : 0),
+    running: activity.runningSeconds + (run.state === "running" ? elapsed : 0),
+  };
+}
+
+export function formatRunSeconds(seconds: number | null | undefined): string {
+  return seconds === null || seconds === undefined
+    ? "—"
+    : formatDurationSeconds(Math.floor(seconds));
 }
 
 export function isRerunnableJob(state: string): boolean {
@@ -564,6 +604,7 @@ export function stateTone(state: string): StatusTone {
     case "cancelled":
     case "preempted":
     case "skipped":
+    case "held":
       return "neutral";
     case "running":
     case "leased":

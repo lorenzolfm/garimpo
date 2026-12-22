@@ -152,7 +152,11 @@ pub enum RunCancellation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunLifecycle {
+    Held,
     Pending,
+    Waiting {
+        started_at: time::OffsetDateTime,
+    },
     Running {
         started_at: time::OffsetDateTime,
     },
@@ -183,7 +187,9 @@ impl RunLifecycle {
     #[must_use]
     pub const fn state(self) -> crate::types::RunState {
         match self {
+            Self::Held => crate::types::RunState::Held,
             Self::Pending => crate::types::RunState::Pending,
+            Self::Waiting { .. } => crate::types::RunState::Waiting,
             Self::Running { .. } => crate::types::RunState::Running,
             Self::Succeeded { .. } => crate::types::RunState::Succeeded,
             Self::Failed { .. } => crate::types::RunState::Failed,
@@ -301,6 +307,68 @@ impl RecordedRunTrigger {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunActivity {
+    pub held: std::time::Duration,
+    pub waiting: std::time::Duration,
+    pub running: std::time::Duration,
+    pub since: time::OffsetDateTime,
+    pub released_at: Option<time::OffsetDateTime>,
+}
+
+impl RunActivity {
+    #[must_use]
+    pub const fn starting_at(since: time::OffsetDateTime) -> Self {
+        Self {
+            held: std::time::Duration::ZERO,
+            waiting: std::time::Duration::ZERO,
+            running: std::time::Duration::ZERO,
+            since,
+            released_at: None,
+        }
+    }
+
+    pub(crate) fn from_columns(
+        held: crate::types::NonNegativeBigint,
+        waiting: crate::types::NonNegativeBigint,
+        running: crate::types::NonNegativeBigint,
+        since: time::OffsetDateTime,
+        released_at: Option<time::OffsetDateTime>,
+    ) -> Self {
+        let duration = |micros: crate::types::NonNegativeBigint| {
+            std::time::Duration::from_micros(
+                u64::try_from(*micros)
+                    .unwrap_or_else(|_| unreachable!("a non-negative bigint fits in u64")),
+            )
+        };
+        Self {
+            held: duration(held),
+            waiting: duration(waiting),
+            running: duration(running),
+            since,
+            released_at,
+        }
+    }
+
+    #[must_use]
+    pub fn measured_at(self, state: crate::types::RunState, now: time::OffsetDateTime) -> Self {
+        let elapsed = std::time::Duration::try_from(now - self.since).unwrap_or_default();
+        let mut measured = self;
+        match state {
+            crate::types::RunState::Held => measured.held += elapsed,
+            crate::types::RunState::Pending | crate::types::RunState::Waiting => {
+                measured.waiting += elapsed;
+            },
+            crate::types::RunState::Running => measured.running += elapsed,
+            crate::types::RunState::Succeeded
+            | crate::types::RunState::Failed
+            | crate::types::RunState::Cancelled => return self,
+        }
+        measured.since = self.since.max(now);
+        measured
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
@@ -312,6 +380,7 @@ pub struct RunRecord {
     pub actor: crate::types::GithubActor,
     pub priority: crate::types::ci::RunPriority,
     pub lifecycle: RunLifecycle,
+    pub activity: RunActivity,
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -345,6 +414,11 @@ struct RunRow {
     finished_at: Option<time::OffsetDateTime>,
     updated_at: time::OffsetDateTime,
     inputs_json: Option<crate::types::ci::RunInputs>,
+    held_micros: crate::types::NonNegativeBigint,
+    waiting_micros: crate::types::NonNegativeBigint,
+    running_micros: crate::types::NonNegativeBigint,
+    state_since: time::OffsetDateTime,
+    released_at: Option<time::OffsetDateTime>,
 }
 
 impl RunRecord {
@@ -373,6 +447,11 @@ impl RunRecord {
             finished_at,
             updated_at,
             inputs_json,
+            held_micros,
+            waiting_micros,
+            running_micros,
+            state_since,
+            released_at,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -471,7 +550,11 @@ impl RunRecord {
             _ => return Err(corrupt(format!("run {} has an invalid replacement", *id))),
         };
         let lifecycle = match (state, started_at, finished_at, cancellation) {
+            (crate::types::RunState::Held, None, None, None) => RunLifecycle::Held,
             (crate::types::RunState::Pending, None, None, None) => RunLifecycle::Pending,
+            (crate::types::RunState::Waiting, Some(started_at), None, None) => {
+                RunLifecycle::Waiting { started_at }
+            },
             (crate::types::RunState::Running, Some(started_at), None, None) => {
                 RunLifecycle::Running { started_at }
             },
@@ -496,6 +579,13 @@ impl RunRecord {
             actor,
             priority,
             lifecycle,
+            activity: RunActivity::from_columns(
+                held_micros,
+                waiting_micros,
+                running_micros,
+                state_since,
+                released_at,
+            ),
             version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
@@ -1544,7 +1634,7 @@ pub async fn load_job_wait_reasons(
             )
             .filter(crate::schema::jobs::id.eq_any(chunk))
             .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-            .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
             .filter(job_ready(connection.now().get()))
             .filter(declares_no_secrets())
             .select(ReadyJobRow::as_select())
@@ -2127,6 +2217,7 @@ struct ProjectRunEligibilityRow {
     enabled: bool,
     github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
+    hold_bot_pull_requests: Option<crate::types::Tautology>,
 }
 
 pub async fn create_run(
@@ -2175,7 +2266,7 @@ async fn insert_run(
         .select(ProjectRunEligibilityRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    match project_state {
+    let hold = match project_state {
         None => return Ok(CreateRunOutcome::ProjectNotFound),
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
             return Ok(CreateRunOutcome::ProjectDisabled);
@@ -2190,8 +2281,17 @@ async fn insert_run(
             enabled: true,
             github_repo_id: Some(_),
             installation_id: Some(_),
-        }) => {},
-    }
+            hold_bot_pull_requests,
+        }) => hold_bot_pull_requests.is_some(),
+    };
+    let state = if hold
+        && webhook_role == crate::types::WebhookRole::Primary
+        && input.trigger.pr_sender_is_bot() == Some(true)
+    {
+        crate::types::RunState::Held
+    } else {
+        crate::types::RunState::Pending
+    };
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
@@ -2211,7 +2311,7 @@ async fn insert_run(
             crate::schema::runs::pr_number.eq(input.trigger.pr_number()),
             crate::schema::runs::pr_sender_is_bot.eq(input.trigger.pr_sender_is_bot()),
             crate::schema::runs::actor.eq(&input.actor),
-            crate::schema::runs::state.eq(crate::types::RunState::Pending),
+            crate::schema::runs::state.eq(state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one),
             crate::schema::runs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
@@ -2280,6 +2380,143 @@ pub async fn find_matching_webhook_run(
         .into_iter()
         .next();
     Ok(run_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRunLookup {
+    Commit(crate::types::Commit),
+    PullRequest(crate::types::PositiveInteger),
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+pub struct HeldRun {
+    pub id: crate::types::RunId,
+    pub created_at: time::OffsetDateTime,
+}
+
+pub async fn find_held_run(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    lookup: HeldRunLookup,
+) -> Result<Option<HeldRun>, crate::Error> {
+    let mut query = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::state.eq(crate::types::RunState::Held))
+        .select(HeldRun::as_select())
+        .order(crate::schema::runs::id.desc())
+        .into_boxed();
+    query = match lookup {
+        HeldRunLookup::Commit(head_sha) => query.filter(crate::schema::runs::head_sha.eq(head_sha)),
+        HeldRunLookup::PullRequest(pr_number) => {
+            query.filter(crate::schema::runs::pr_number.eq(Some(pr_number)))
+        },
+    };
+    Ok(query.load_up_to(connection, std::num::NonZeroU16::MIN).await?.into_iter().next())
+}
+
+async fn move_unstarted_run(
+    connection: &mut crate::WriteConnection<'_>,
+    row: &RunRow,
+    from: crate::types::RunState,
+    to: crate::types::RunState,
+) -> Result<(), crate::Error> {
+    assert_eq!(row.state, from);
+    let now = connection.now();
+    let next_version = next_run_version(row.version)?;
+    diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(row.id))
+            .filter(crate::schema::runs::state.eq(from))
+            .filter(crate::schema::runs::version.eq(row.version)),
+    )
+    .set((
+        crate::schema::runs::state.eq(to),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .execute_exact(connection, 1)
+    .await?;
+    notify_run_changed(connection, row.id).await
+}
+
+pub async fn release_held_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<Option<RunWithJobs>, crate::Error> {
+    let row: Option<RunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .filter(crate::schema::runs::state.eq(crate::types::RunState::Held))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    move_unstarted_run(
+        connection,
+        &row,
+        crate::types::RunState::Held,
+        crate::types::RunState::Pending,
+    )
+    .await?;
+    let released = get_run(connection, run_id)
+        .await?
+        .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *run_id));
+    assert_eq!(released.run.lifecycle, RunLifecycle::Pending);
+    assert_eq!(released.run.priority, crate::types::ci::RunPriority::Normal);
+    assert!(released.run.activity.released_at.is_some());
+    Ok(Some(released))
+}
+
+const HOLD_RUNS_PAGE: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+pub async fn hold_pending_bot_runs(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<RunWithJobs>, crate::Error> {
+    let mut held = Vec::new();
+    loop {
+        let rows: Vec<RunRow> = crate::schema::runs::table
+            .filter(crate::schema::runs::project_id.eq(project_id))
+            .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending))
+            .filter(
+                crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest),
+            )
+            .filter(crate::schema::runs::pr_sender_is_bot.eq(Some(true)))
+            .filter(crate::schema::runs::released_at.is_null())
+            .select(RunRow::as_select())
+            .order(crate::schema::runs::id.asc())
+            .for_update()
+            .load_up_to(connection, HOLD_RUNS_PAGE)
+            .await?;
+        for row in &rows {
+            move_unstarted_run(
+                connection,
+                row,
+                crate::types::RunState::Pending,
+                crate::types::RunState::Held,
+            )
+            .await?;
+            let run = get_run(connection, row.id)
+                .await?
+                .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *row.id));
+            assert_eq!(run.run.lifecycle, RunLifecycle::Held);
+            held.push(run);
+        }
+        if rows.len() < usize::from(HOLD_RUNS_PAGE.get()) {
+            return Ok(held);
+        }
+    }
 }
 
 pub async fn find_job_by_github_check_run_id(
@@ -2653,10 +2890,9 @@ async fn apply_cancellation(
     }
     let next_version = next_run_version(run.version)?;
     let updated_run_row: RunRow = diesel::update(
-        crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)).filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
-        ),
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED)),
     )
     .set((
         crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
@@ -3015,7 +3251,8 @@ async fn superseded_run_ids(
             source_head
                 .field(crate::schema::github_ref_heads::ref_name)
                 .ne(default_ref)
-                .or(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
+                .or(crate::schema::runs::state
+                    .eq_any([crate::types::RunState::Held, crate::types::RunState::Pending])),
         );
     let protected_refs = crate::schema::github_run_refs::table
         .filter(crate::schema::github_run_refs::run_id.eq(crate::schema::runs::id))
@@ -3039,10 +3276,7 @@ async fn superseded_run_ids(
             crate::schema::runs::webhook_role
                 .is_distinct_from(Some(crate::types::WebhookRole::Independent)),
         )
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
-        )
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED))
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
         .load_page(connection, SUPERSEDED_RUNS_PAGE)
@@ -3162,9 +3396,6 @@ fn run_may_receive_secrets() -> RunMayReceiveSecrets {
     )
 }
 
-const ACTIVE_RUN_STATES: [crate::types::RunState; 2] =
-    [crate::types::RunState::Pending, crate::types::RunState::Running];
-
 fn declares_secrets() -> diesel::dsl::NotEq<JobSecretNames, Vec<String>> {
     job_secret_names().ne(Vec::new())
 }
@@ -3193,7 +3424,7 @@ async fn steps_waiting_for_deploy_worker(
         )
         .filter(crate::schema::jobs::id.eq_any(&queued))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(job_ready(connection.now().get()))
         .filter(run_may_receive_secrets())
         .select(crate::schema::jobs::id)
@@ -3225,7 +3456,7 @@ pub async fn deploy_waits_begun_by(
             crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::runs::id.eq(run_id))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
         .filter(
             crate::schema::jobs::name
@@ -3703,7 +3934,7 @@ async fn find_eligible_jobs(
             .filter(crate::schema::jobs::required_arch.eq(worker.arch))
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
-            .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
             .filter(crate::queries::sql_functions::worker_accepts_commit(
                 worker.code_rule,
                 worker.code_projects.as_ref(),
@@ -3910,7 +4141,7 @@ async fn lock_candidate(
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
         .filter(crate::schema::jobs::lease_id.eq(candidate.lease_id))
         .filter(crate::schema::jobs::attempt.eq(candidate.attempt))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .select(EligibleJob::as_select())
         .for_update()
         .skip_locked()
@@ -4807,10 +5038,7 @@ async fn lease_job_inner(
     };
 
     let run_row = candidate.run;
-    assert!(matches!(
-        run_row.state,
-        crate::types::RunState::Pending | crate::types::RunState::Running
-    ));
+    assert!(crate::types::RunState::ACTIVE.contains(&run_row.state));
     let leased_spec = if candidate.kind == crate::types::JobKind::Fuzz {
         let active_slot: Option<ActiveFuzzSlotWindow> = crate::schema::slots::table
             .filter(crate::schema::slots::run_id.eq(Some(run_row.id)))
@@ -5512,7 +5740,7 @@ async fn try_requeue_job(
     let job = JobRecord::from_row(requeued)?;
     assert_eq!(job.id, job_id);
     assert_eq!(job.run_id, run_row.id);
-    assert_eq!(run_row.state, crate::types::RunState::Running);
+    assert!(run_row.state.is_started());
     assert!(*job.attempt > 0);
     assert!(*job.attempt < job.max_attempts.get());
     assert!(infrastructure || is_ci_toml_step(job.kind, job.spec_json.as_value()));
@@ -6064,10 +6292,9 @@ pub async fn release_lease_with_gate(
     let active_lease_lane = active_row.lease_lane;
     let active_require_build_slot = active_row.require_build_slot;
     let active = JobRecord::from_row(active_row)?;
-    assert_eq!(
-        run_row.state,
-        crate::types::RunState::Running,
-        "active lease for job {} must belong to a running run",
+    assert!(
+        run_row.state.is_started(),
+        "active lease for job {} must belong to a started run",
         *job_id,
     );
     assert!(*active.attempt > 0, "active lease must have positive attempt");
@@ -6337,7 +6564,7 @@ pub async fn expire_lease(
         .for_update()
         .load_one(connection)
         .await?;
-    if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+    if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
         return Ok(ExpireLeaseOutcome::NotExpiredOrStale);
     }
     let row: Option<JobRow> = crate::schema::jobs::table
@@ -6456,7 +6683,7 @@ pub async fn expire_stale_leases_detailed(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let job_ids: Vec<crate::types::JobId> = expected_leases.keys().copied().collect();
@@ -6612,7 +6839,7 @@ pub async fn refuse_steps_without_secrets(
             crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(declares_secrets())
         .filter(diesel::dsl::not(run_may_receive_secrets()))
         .filter(job_ready(connection.now().get()))
@@ -6637,7 +6864,7 @@ pub async fn refuse_steps_without_secrets(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let rows: Vec<JobRow> = crate::schema::jobs::table
@@ -6800,7 +7027,7 @@ pub(crate) async fn release_worker_leases(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let jobs: Vec<WorkerActiveJobRow> = crate::schema::jobs::table
@@ -7126,7 +7353,7 @@ async fn reopen_terminal_run_locked(
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
     let reopened_state = if run_row.started_at.is_some() {
-        crate::types::RunState::Running
+        crate::types::RunState::Waiting
     } else {
         crate::types::RunState::Pending
     };
@@ -7640,7 +7867,7 @@ async fn reconcile_run_state_locked(
     let trigger_event = run_row.trigger_event;
     let next_version = next_run_version(run_row.version)?;
     let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
-    if run_row.state != crate::types::RunState::Running {
+    if !run_row.state.is_started() {
         assert_ne!(
             run_row.state,
             crate::types::RunState::Succeeded,
@@ -7746,7 +7973,7 @@ async fn reconcile_run_state_locked(
         let updated: RunRow = diesel::update(
             crate::schema::runs::table
                 .filter(crate::schema::runs::id.eq(run_id))
-                .filter(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
                 .filter(crate::schema::runs::version.eq(run_row.version)),
         )
         .set((
@@ -7765,7 +7992,7 @@ async fn reconcile_run_state_locked(
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
             .filter(crate::schema::runs::id.eq(run_id))
-            .filter(crate::schema::runs::state.eq(crate::types::RunState::Running))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
             .filter(crate::schema::runs::version.eq(run_row.version)),
     )
     .set((

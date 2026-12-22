@@ -12,7 +12,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Recorded Where |
 | --- | --- | --- | --- | --- | --- |
-| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). |
+| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). Leaves out the jobs of held runs. |
+| `garimpo.runs` | `garimpo_runs` | Gauge (`u64`) | `{run}` | `project.slug`, `run.state` | Leader-only periodic DB query (`10s`) over unfinished runs; a series is zeroed when its count drops to `0`. |
 | `garimpo.jobs.leases.overdue` | `garimpo_jobs_leases_overdue` | Gauge (`u64`) | `{job}` | *(none)* | Leader-only periodic DB query (`10s`); active jobs (`leased`, `running`, `stopping`) whose lease is more than `60s` past expiry. Also emits a `WARN` log while non-zero. |
 | `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`10s`); always emits all five statuses (`online`, `gated`, `offline`, `draining`, `revoked`). Workers disk-gated for more than `15m` also emit a `WARN` log and one fleet alert per episode on configured notification channels. |
 | `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job transitions into a terminal state (`complete_job`, `cancel_run`, `ingest_github_webhook` when a newer commit supersedes a queued run, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
@@ -41,7 +42,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | Label | Bounded Values / Source | Present On |
 | --- | --- | --- |
-| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.runs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `run.state` | Unfinished run state (`runs.state`): `held`, `pending`, `waiting`, `running`. | `garimpo.runs` |
 | `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures` |
 | `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
@@ -56,6 +58,40 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
 | `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
 | `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
+
+#### Time Held, Waiting and Running
+
+Postgres keeps three totals for each run and updates them when the run changes state:
+
+- `runs.held_micros`: time waiting for a person.
+- `runs.waiting_micros`: time in `pending` or `waiting`, with no job on a worker.
+- `runs.running_micros`: time with at least one job leased, running or stopping.
+
+An unfinished run is also in its current state since `runs.state_since`, which the totals don't
+include yet. The time between a run's end and its rerun counts nowhere.
+
+`/performance` shows push to result per day, with waiting and running apart, and people apart from
+bots. It leaves out held time. A dashboard that reads Postgres, such as Metabase, can use:
+
+```sql
+SELECT
+  date_trunc('day', r.created_at) AS day,
+  r.released_at IS NULL
+    AND (r.pr_sender_is_bot IS TRUE OR r.actor LIKE '%[bot]') AS bot,
+  count(*) AS runs,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY r.waiting_micros / 1e6) AS waiting_p50_seconds,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY r.running_micros / 1e6) AS running_p50_seconds,
+  percentile_cont(0.95) WITHIN GROUP (
+    ORDER BY (r.waiting_micros + r.running_micros) / 1e6
+  ) AS result_p95_seconds
+FROM runs AS r
+WHERE r.trigger_event IN ('push', 'pull_request')
+  AND r.state IN ('succeeded', 'failed')
+GROUP BY 1, 2
+ORDER BY 1, 2;
+```
+
+A run that a person started counts as a person's run.
 
 #### Pull Request Gauge Sync and GitHub API Budget
 

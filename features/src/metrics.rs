@@ -3,6 +3,7 @@ pub const NAR_UPLOAD_THROUGHPUT: &str = "garimpo.nar.upload.throughput";
 pub const ATTR_UPLOAD_PHASE: &str = "upload.phase";
 
 pub const JOBS: &str = "garimpo.jobs";
+pub const RUNS: &str = "garimpo.runs";
 pub const JOBS_LEASES_OVERDUE: &str = "garimpo.jobs.leases.overdue";
 pub const WORKERS: &str = "garimpo.workers";
 pub const JOBS_COMPLETED: &str = "garimpo.jobs.completed";
@@ -30,6 +31,7 @@ pub const ATTR_PROJECT_SLUG: &str = "project.slug";
 pub const ATTR_CHECK_NAME: &str = "check.name";
 pub const ATTR_WORKER_NAME: &str = "worker.name";
 pub const ATTR_JOB_STATE: &str = "job.state";
+pub const ATTR_RUN_STATE: &str = "run.state";
 pub const ATTR_JOB_KIND: &str = "job.kind";
 pub const ATTR_WORKER_ARCH: &str = "worker.arch";
 pub const ATTR_WORKER_STATUS: &str = "worker.status";
@@ -1103,8 +1105,29 @@ pub fn pull_request_gauge_points(
     points
 }
 
+pub type RunGaugePoint = (database::types::ProjectSlug, database::types::RunState);
+
+#[must_use]
+pub fn run_gauge_points(
+    counts: &[database::queries::metrics::RunStateCount],
+    shown: &std::collections::BTreeSet<RunGaugePoint>,
+) -> std::collections::BTreeMap<RunGaugePoint, u64> {
+    let groups_max = usize::from(database::queries::metrics::COUNTED_RUN_GROUPS_MAX.get());
+    assert!(counts.len() <= groups_max);
+    assert!(shown.len() <= groups_max);
+    let mut points: std::collections::BTreeMap<RunGaugePoint, u64> =
+        shown.iter().map(|point| (point.clone(), 0)).collect();
+    for entry in counts {
+        assert!(!entry.state.is_terminal());
+        let runs = u64::try_from(entry.runs).unwrap_or_else(|_| unreachable!("{}", entry.runs));
+        points.insert((entry.project_slug.clone(), entry.state), runs);
+    }
+    points
+}
+
 pub struct DomainGauges {
     jobs: opentelemetry::metrics::Gauge<u64>,
+    runs: opentelemetry::metrics::Gauge<u64>,
     leases_overdue: opentelemetry::metrics::Gauge<u64>,
     workers: opentelemetry::metrics::Gauge<u64>,
     worker_ci_slots_blocked: opentelemetry::metrics::Gauge<u64>,
@@ -1117,6 +1140,7 @@ pub struct DomainGauges {
     _headroom_owner_active: opentelemetry::metrics::ObservableGauge<u64>,
     _headroom_age: opentelemetry::metrics::ObservableGauge<u64>,
     shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
+    shown_runs: std::collections::BTreeSet<RunGaugePoint>,
     shown_workers: std::collections::BTreeSet<database::types::WorkerName>,
     shown_pull_requests: std::collections::BTreeSet<PullRequestGaugePoint>,
 }
@@ -1143,6 +1167,13 @@ impl DomainGauges {
             .with_description(
                 "Jobs currently stored in the database, by project, check, and state, \
                  from the leader alone",
+            )
+            .build();
+        let runs = meter
+            .u64_gauge(RUNS)
+            .with_unit("{run}")
+            .with_description(
+                "Runs that have not finished, by project and state, from the leader alone",
             )
             .build();
         let leases_overdue = meter
@@ -1337,6 +1368,7 @@ impl DomainGauges {
             .build();
         Self {
             jobs,
+            runs,
             leases_overdue,
             workers,
             worker_ci_slots_blocked,
@@ -1348,6 +1380,7 @@ impl DomainGauges {
             _headroom_owner_active: headroom_owner_active,
             _headroom_age: headroom_age,
             shown_jobs: std::collections::BTreeSet::new(),
+            shown_runs: std::collections::BTreeSet::new(),
             shown_workers: std::collections::BTreeSet::new(),
             shown_pull_requests: std::collections::BTreeSet::new(),
         }
@@ -1356,6 +1389,7 @@ impl DomainGauges {
     pub fn record(
         &mut self,
         jobs: database::queries::metrics::JobCounts,
+        runs: &[database::queries::metrics::RunStateCount],
         workers: &[database::queries::metrics::WorkerStatusCount],
         blocked_slots: &[database::queries::metrics::WorkerBlockedCiSlots],
         headroom: &[database::queries::metrics::WorkerHeadroomMetric],
@@ -1375,6 +1409,16 @@ impl DomainGauges {
             self.jobs.record(*count, &attributes);
         }
         self.shown_jobs = job_gauge_held(&job_points, &self.shown_jobs);
+
+        for ((project_slug, state), count) in run_gauge_points(runs, &self.shown_runs) {
+            let attributes = [
+                opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (*project_slug).to_owned()),
+                opentelemetry::KeyValue::new(ATTR_RUN_STATE, state.as_str()),
+            ];
+            self.runs.record(count, &attributes);
+        }
+        self.shown_runs =
+            runs.iter().map(|entry| (entry.project_slug.clone(), entry.state)).collect();
 
         self.leases_overdue.record(overdue_leases.count(), &[]);
         match overdue_leases {
@@ -1440,9 +1484,10 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, workers, blocked_slots, headroom, overdue_leases, pull_requests) = pool
+    let (jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
+            let runs = database::queries::metrics::count_unfinished_runs(connection).await?;
             let workers = database::queries::metrics::count_workers_by_status(connection).await?;
             let blocked_slots =
                 database::queries::metrics::list_worker_blocked_ci_slots(connection).await?;
@@ -1454,15 +1499,30 @@ pub async fn sample_domain_gauges(
             .await?;
             let pull_requests =
                 database::queries::pull_requests::count_pull_requests_by_author(connection).await?;
-            Ok((jobs, workers, blocked_slots, headroom, overdue_leases, pull_requests))
+            Ok((jobs, runs, workers, blocked_slots, headroom, overdue_leases, pull_requests))
         })
         .await?;
-    gauges.record(jobs, &workers, &blocked_slots, &headroom, overdue_leases, &pull_requests);
+    gauges.record(jobs, &runs, &workers, &blocked_slots, &headroom, overdue_leases, &pull_requests);
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_run_gauge_keeps_held_runs_apart_and_zeroes_what_left() {
+        let count = |state, runs| database::queries::metrics::RunStateCount {
+            project_slug: slug("garimpo"),
+            state,
+            runs,
+        };
+        let held = (slug("garimpo"), database::types::RunState::Held);
+        let waiting = (slug("garimpo"), database::types::RunState::Waiting);
+        let shown = std::collections::BTreeSet::from([waiting.clone()]);
+        let points =
+            crate::metrics::run_gauge_points(&[count(database::types::RunState::Held, 3)], &shown);
+        assert_eq!(points, std::collections::BTreeMap::from([(held, 3), (waiting, 0)]));
+    }
+
     fn slug(value: &str) -> database::types::ProjectSlug {
         value.parse().unwrap()
     }

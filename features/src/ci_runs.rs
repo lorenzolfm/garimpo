@@ -41,6 +41,67 @@ pub async fn trigger_run(
     Ok(outcome)
 }
 
+pub(crate) async fn release_run_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    run_id: database::types::RunId,
+) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
+    let Some(released) = database::queries::ci_runs::release_held_run(connection, run_id).await?
+    else {
+        return Ok(None);
+    };
+    crate::github::enqueue_rerun_reports(connection, &released.run, released.jobs.iter()).await?;
+    tracing::info!(
+        run_id = *run_id,
+        project_id = *released.run.project_id,
+        head_sha = released.run.head_sha.as_str(),
+        "released a held run"
+    );
+    Ok(Some(released))
+}
+
+pub(crate) async fn release_run_for_commit_in_tx(
+    connection: &mut database::WriteConnection<'_>,
+    project_id: database::types::ProjectId,
+    head_sha: database::types::Commit,
+) -> Result<Option<database::queries::ci_runs::RunWithJobs>, database::Error> {
+    let lookup = database::queries::ci_runs::HeldRunLookup::Commit(head_sha);
+    match database::queries::ci_runs::find_held_run(connection, project_id, lookup).await? {
+        Some(held) => release_run_in_tx(connection, held.id).await,
+        None => Ok(None),
+    }
+}
+
+#[must_use]
+#[derive(Debug)]
+pub enum ReleaseRunOutcome {
+    Released(Box<database::queries::ci_runs::RunWithJobs>),
+    NoHeldRun,
+}
+
+pub async fn release_run_for_commit(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    head_sha: database::types::Commit,
+) -> Result<ReleaseRunOutcome, database::Error> {
+    let released = pool
+        .write(async move |connection| {
+            let project =
+                database::queries::ci_projects::find_project_by_id(connection, project_id).await?;
+            if !project.is_some_and(|project| project.enabled) {
+                return Ok(None);
+            }
+            release_run_for_commit_in_tx(connection, project_id, head_sha).await
+        })
+        .await?;
+    Ok(match released {
+        Some(released) => {
+            tracing::Span::current().record("run_id", *released.run.id);
+            ReleaseRunOutcome::Released(Box::new(released))
+        },
+        None => ReleaseRunOutcome::NoHeldRun,
+    })
+}
+
 #[must_use]
 pub enum GetRunOutcome {
     Found(Box<RunDetail>),

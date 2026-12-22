@@ -45,6 +45,7 @@
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
+    formatRunSeconds,
     formatJobMeasuredSize,
     formatWorkerLabel,
     isRerunnableJob,
@@ -52,6 +53,7 @@
     groupWaitReasons,
     queuedWaitJobs,
     runPriorityLabel,
+    runTimes,
     shortSha,
     stateTone,
     deployWaitText,
@@ -155,6 +157,7 @@
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
+  const times = $derived(runTimes(run, now));
   let paused = $state(false);
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
@@ -166,6 +169,7 @@
   let streamGeneration = $state(0);
   type Rerun = RerunTarget;
   let rerunning = $state.raw<Rerun | null>(null);
+  let releasing = $state(false);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -1051,15 +1055,12 @@
       </span>
     {/if}
     <span class="mt-1 block font-mono text-xs text-fg-muted">
-      created <Timestamp iso={run.createdAt} /> · wait {formatDuration(
-        run.createdAt,
-        run.startedAt ?? run.finishedAt,
-        now,
-      )} · exec {formatDuration(run.startedAt, run.finishedAt, now)} · wall {formatDuration(
-        run.createdAt,
-        run.finishedAt,
-        now,
-      )}
+      created <Timestamp iso={run.createdAt} />
+      {#if times !== null && times.held > 0}
+        · held {formatRunSeconds(times.held)}
+      {/if}
+      · waiting {formatRunSeconds(times?.waiting)} · running {formatRunSeconds(times?.running)}
+      · wall {formatDuration(run.createdAt, run.finishedAt, now)}
       {#if run.cancelReason}
         · cancel reason: {runCancelReasonLabel(run.cancelReason)}
         {#if run.cancelReason === "superseded"}
@@ -1084,6 +1085,11 @@
         {/if}
       {/if}
     </span>
+    {#if run.state === "held"}
+      <span class="mt-1 block text-xs text-fg-secondary">
+        A bot pushed this commit, so the run waits for a person to ask for it.
+      </span>
+    {/if}
     {#each data.mcpActions as action}
       {@const label =
         {
@@ -1151,6 +1157,26 @@
             onToggle={togglePause}
             onRefresh={() => void refresh()}
           />
+        {/if}
+        {#if run.state === "held"}
+          <form
+            method="POST"
+            action="?/release"
+            use:enhance={() => {
+              releasing = true;
+              return async ({ update }) => {
+                try {
+                  await update();
+                } finally {
+                  releasing = false;
+                }
+              };
+            }}
+          >
+            <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={releasing}>
+              {releasing ? "Starting…" : "Run now"}
+            </Button>
+          </form>
         {/if}
         {#if !isTerminalRun(run.state)}
           {#if cancelState !== "idle"}

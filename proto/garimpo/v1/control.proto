@@ -421,6 +421,7 @@ message GetProjectPerformanceResponse {
   repeated DailyFlakyPoint flaky_rate_daily = 10;
   repeated FlakyCheckSummary flaky_checks = 11;
   repeated Insight insights = 12;
+  repeated RunTimeSeries push_to_result = 13;
 }
 
 message ListInsightsRequest {

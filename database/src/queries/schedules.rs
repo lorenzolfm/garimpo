@@ -457,6 +457,9 @@ const _: () =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleLastRunLifecycle {
     Pending,
+    Waiting {
+        started_at: time::OffsetDateTime,
+    },
     Running {
         started_at: time::OffsetDateTime,
     },
@@ -480,6 +483,7 @@ impl ScheduleLastRunLifecycle {
     pub const fn state(&self) -> crate::types::RunState {
         match self {
             Self::Pending => crate::types::RunState::Pending,
+            Self::Waiting { .. } => crate::types::RunState::Waiting,
             Self::Running { .. } => crate::types::RunState::Running,
             Self::Succeeded { .. } => crate::types::RunState::Succeeded,
             Self::Failed { .. } => crate::types::RunState::Failed,
@@ -491,7 +495,8 @@ impl ScheduleLastRunLifecycle {
     pub const fn started_at(&self) -> Option<time::OffsetDateTime> {
         match self {
             Self::Pending => None,
-            Self::Running { started_at }
+            Self::Waiting { started_at }
+            | Self::Running { started_at }
             | Self::Succeeded { started_at, .. }
             | Self::Failed { started_at, .. } => Some(*started_at),
             Self::Cancelled { started_at, .. } => *started_at,
@@ -501,7 +506,7 @@ impl ScheduleLastRunLifecycle {
     #[must_use]
     pub const fn finished_at(&self) -> Option<time::OffsetDateTime> {
         match self {
-            Self::Pending | Self::Running { .. } => None,
+            Self::Pending | Self::Waiting { .. } | Self::Running { .. } => None,
             Self::Succeeded { finished_at, .. }
             | Self::Failed { finished_at, .. }
             | Self::Cancelled { finished_at, .. } => Some(*finished_at),
@@ -513,6 +518,7 @@ impl ScheduleLastRunLifecycle {
         match self {
             Self::Failed { failure_reason, .. } => failure_reason.as_deref(),
             Self::Pending
+            | Self::Waiting { .. }
             | Self::Running { .. }
             | Self::Succeeded { .. }
             | Self::Cancelled { .. } => None,
@@ -525,6 +531,9 @@ impl ScheduleLastRunLifecycle {
     ) -> Result<Self, crate::Error> {
         match (run.state, run.started_at, run.finished_at) {
             (crate::types::RunState::Pending, None, None) => Ok(Self::Pending),
+            (crate::types::RunState::Waiting, Some(started_at), None) => {
+                Ok(Self::Waiting { started_at })
+            },
             (crate::types::RunState::Running, Some(started_at), None) => {
                 Ok(Self::Running { started_at })
             },
@@ -1571,12 +1580,12 @@ async fn reconcile_terminal_run(
         .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
 
     match run.state {
-        crate::types::RunState::Pending => {
+        crate::types::RunState::Held | crate::types::RunState::Pending => {
             let updated = diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq(crate::types::RunState::Pending))
+                        .and(crate::schema::runs::state.eq(run.state))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )
@@ -1594,7 +1603,7 @@ async fn reconcile_terminal_run(
             }
             Ok(updated > 0)
         },
-        crate::types::RunState::Running => {
+        crate::types::RunState::Waiting | crate::types::RunState::Running => {
             let jobs = crate::schema::jobs::table
                 .filter(crate::schema::jobs::run_id.eq(run.id))
                 .select(crate::queries::ci_runs::JobReconcileRow::as_select())
@@ -1609,7 +1618,7 @@ async fn reconcile_terminal_run(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                        .and(crate::schema::runs::state.eq(run.state))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )
