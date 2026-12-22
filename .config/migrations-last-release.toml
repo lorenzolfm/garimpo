@@ -54,5 +54,6 @@ migrations = [
   "2026-12-22-000000-0000_cross_worker_placement",
   "2026-12-22-020000-0000_held_and_waiting_runs",
   "2026-12-22-050000-0000_job_network_failure",
-  "2026-12-22-060000-0000_control_plane_admin_permissions",
+  "2026-12-22-080000-0000_worker_owner_budget_and_timed_holds",
+  "2026-12-22-090000-0000_control_plane_admin_permissions",
 ]

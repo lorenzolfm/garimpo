@@ -8,7 +8,13 @@ import type {
   StitchInsightView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { CodeRuleView, PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type {
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerStatusName,
+  WorkerView,
+} from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -96,6 +102,7 @@ import {
   WebhookDeliveryStatus,
   WorkerArch,
   WorkerGateKind,
+  WorkerOwnerBudget,
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
@@ -854,6 +861,19 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   }
 }
 
+function ownerBudgetName(applies: WorkerOwnerBudget | undefined): OwnerBudgetName | null {
+  switch (applies) {
+    case WorkerOwnerBudget.AWAY:
+      return "away";
+    case WorkerOwnerBudget.PRESENT:
+      return "present";
+    case WorkerOwnerBudget.SUSPENDED:
+      return "suspended";
+    default:
+      return null;
+  }
+}
+
 export function workerView(worker: Worker): WorkerView {
   return {
     id: worker.id.toString(),
@@ -896,6 +916,7 @@ export function workerView(worker: Worker): WorkerView {
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    ownerBudget: ownerBudgetName(worker.ownerBudget),
     codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),

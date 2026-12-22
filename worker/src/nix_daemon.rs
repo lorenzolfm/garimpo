@@ -7,6 +7,7 @@ const WORKER_MAGIC_1: u64 = 0x6e69_7863;
 const WORKER_MAGIC_2: u64 = 0x6478_696f;
 const HANDSHAKE_REPLY_BYTES: usize = 16;
 const DETAIL_MAX_BYTES: usize = 512;
+const ANSWER_HOLDS_FOR: std::time::Duration = std::time::Duration::from_secs(1);
 const UNAVAILABLE_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 const _: () = assert!(!PROBE_TIMEOUT.is_zero());
@@ -181,12 +182,14 @@ struct UnavailableState {
 #[derive(Default)]
 pub struct DaemonHealth {
     unavailable: std::sync::Mutex<Option<UnavailableState>>,
+    answered_at: std::sync::Mutex<Option<tokio::time::Instant>>,
 }
 
 impl DaemonHealth {
     #[must_use]
     pub fn record_unavailable(&self, reason: &str, now: tokio::time::Instant) -> bool {
         assert!(!reason.is_empty(), "Nix daemon unavailable reason must not be empty");
+        *self.answered_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         let mut guard = self.unavailable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         match guard.as_mut() {
             Some(state)
@@ -209,7 +212,14 @@ impl DaemonHealth {
     }
 
     #[must_use]
-    pub fn record_available(&self) -> bool {
+    pub fn answered_recently(&self, now: tokio::time::Instant) -> bool {
+        let answered = *self.answered_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        answered.is_some_and(|at| now.saturating_duration_since(at) < ANSWER_HOLDS_FOR)
+    }
+
+    #[must_use]
+    pub fn record_available(&self, now: tokio::time::Instant) -> bool {
+        *self.answered_at.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
         let mut guard = self.unavailable.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.take().is_some()
     }
@@ -597,8 +607,13 @@ mod tests {
             "timed out",
             start + crate::nix_daemon::UNAVAILABLE_WARN_EVERY + std::time::Duration::from_secs(15)
         ));
-        assert!(health.record_available());
-        assert!(!health.record_available());
+        assert!(!health.answered_recently(start));
+        assert!(health.record_available(start));
+        assert!(!health.record_available(start));
+        assert!(health.answered_recently(start));
+        assert!(!health.answered_recently(start + crate::nix_daemon::ANSWER_HOLDS_FOR));
+        assert!(health.record_unavailable("refused", start));
+        assert!(!health.answered_recently(start));
     }
 
     #[tokio::test]

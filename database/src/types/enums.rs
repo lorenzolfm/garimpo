@@ -120,6 +120,7 @@ pub enum WorkerGateKind {
     Memory,
     ConflictUnit,
     Custom,
+    Pressure,
 }
 
 impl WorkerGateKind {
@@ -134,6 +135,7 @@ impl WorkerGateKind {
         Self::Memory,
         Self::ConflictUnit,
         Self::Custom,
+        Self::Pressure,
     ];
 
     #[must_use]
@@ -149,11 +151,46 @@ impl WorkerGateKind {
             Self::Memory => "memory",
             Self::ConflictUnit => "conflict_unit",
             Self::Custom => "custom",
+            Self::Pressure => "pressure",
         }
     }
 }
 
 impl_pg_enum!(WorkerGateKind as "worker_gate_kind" over WorkerGateKind);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerOwnerBudget)]
+pub enum WorkerOwnerBudget {
+    Away,
+    Present,
+    Suspended,
+}
+
+impl WorkerOwnerBudget {
+    pub const ALL: &[Self] = &[Self::Away, Self::Present, Self::Suspended];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Away => "away",
+            Self::Present => "present",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerOwnerBudget as "worker_owner_budget" over WorkerOwnerBudget);
 
 #[derive(
     Debug,

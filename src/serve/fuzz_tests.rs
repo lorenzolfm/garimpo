@@ -210,6 +210,8 @@ async fn start_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
         state_dir: state_dir.to_path_buf(),
@@ -1034,6 +1036,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
@@ -2315,6 +2318,8 @@ esac
     let token_file = state_dir.join("pairing-token");
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "mut-diff-worker".to_owned(),
         state_dir,
@@ -3049,6 +3054,8 @@ ci_slot_weight = 3
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "slot-weight-worker".to_owned(),
         state_dir,

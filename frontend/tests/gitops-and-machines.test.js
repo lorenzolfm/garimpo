@@ -2298,4 +2298,26 @@ describe("machines page", () => {
     assert.match(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Switch homelab-2 to fixed slots/);
   });
+
+  it("says which of the owner's budgets applies to a workstation", () => {
+    const budget = { coresMillicores: 24000, memoryMib: 40960, maxJobs: 8, memoryFloorMib: 4096 };
+    const base = { budgetLeasing: true, supportsBudgetLeasing: true, budget };
+    const summary = "24.0c · 40.0 GiB · max 8 · floor 4.0 GiB";
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "away" }),
+      `budget while its owner is away: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "present" }),
+      `budget while its owner uses it: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "suspended" }),
+      `no jobs while its owner uses it (away: ${summary})`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
+      `budget ${summary}`,
+    );
+  });
 });

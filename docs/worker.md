@@ -580,6 +580,24 @@ and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adj
 active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
 deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
 
+### Budgets of a workstation
+
+On a machine that its owner also works on, `--present-budget-cores-millicores` and
+`--present-budget-memory-mib` add a second budget for when they are there (both `0` for no jobs), and
+`--budget-*` applies while they are away. The worker reports which one applies, so an operator can't
+edit them. More flags:
+
+- `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
+- `--pressure <signal>=<hold>:<shed>`: repeatable. The signals are `memory-available-mib`,
+  `disk-used-percent`, `cpu-stall-percent`, `memory-stall-percent`, `io-stall-percent` and
+  `load-percent`.
+- `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
+- `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
+  it ends the pause.
+
+[008-placement.md](design/008-placement.md#step-4-532--implemented-workstations) has the limits and
+the order in which jobs are shed.
+
 ## Garbage collection during CI
 
 Put `nix-store` on the worker's PATH alongside `nix` and `nix-eval-jobs`. The worker

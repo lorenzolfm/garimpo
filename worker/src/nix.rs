@@ -1471,7 +1471,10 @@ where
 }
 
 fn is_local_nix_store(nix_remote: Option<&str>) -> bool {
-    matches!(nix_remote, None | Some("daemon" | "local"))
+    match nix_remote {
+        None | Some("daemon" | "local") => true,
+        Some(remote) => remote.starts_with("unix://") && !remote.contains('?'),
+    }
 }
 
 pub async fn build_derivation(
