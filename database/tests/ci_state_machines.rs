@@ -1224,8 +1224,18 @@ async fn cancel_worker_lost_and_rerun_preserve_monotonic_lease_ids() {
         })
         .await
         .unwrap();
-    assert_eq!(watch[0].annotations.len(), 2);
-    assert_eq!(watch[0].annotations[0].run_id, created.run.id);
+    assert_eq!(*watch[0].run.annotations_version, 3);
+    let loaded_annotations = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run_annotations(connection, created.run.id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*loaded_annotations.annotations_version, 3);
+    assert_eq!(loaded_annotations.annotations.len(), 2);
+    assert_eq!(loaded_annotations.annotations[0].run_id, created.run.id);
 
     let mut lease = first_lease.lease_id;
     for expected_lease in 2_i64..=3 {
@@ -13231,6 +13241,188 @@ async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
     Ok(())
 }
 
+#[tokio::test]
+async fn annotations_version_tracks_only_annotation_writes_and_watch_skips_annotations() {
+    let setup = Setup::new().await;
+    let project = create_sample_project(&setup.database).await.unwrap();
+    let (worker, _) =
+        pair_named_worker(&setup.database, "ann-worker", vec!["nix".to_owned()], 2).await.unwrap();
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main").unwrap(),
+        head_sha: database::types::Commit::try_from("a".repeat(40)).unwrap(),
+        actor: database::types::GithubActor::try_from("lorenzolfm").unwrap(),
+        jobs: vec![job_spec("step-a", database::types::JobKind::Step, vec![], 1).unwrap()],
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected run creation");
+    };
+    let run_id = created.run.id;
+    let job_id = created.jobs[0].id;
+    assert_eq!(*created.run.version, 1);
+    assert_eq!(*created.run.annotations_version, 0);
+
+    let lease_ttl =
+        database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30)).unwrap();
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job(connection, worker.id, lease_ttl).await
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("expected lease");
+    };
+
+    let after_lease = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await
+        .unwrap();
+    assert_eq!(after_lease.len(), 1);
+    assert!(*after_lease[0].run.version > *created.run.version);
+    assert_eq!(*after_lease[0].run.annotations_version, 0);
+    let version_after_lease = *after_lease[0].run.version;
+
+    let started = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                lease_ttl,
+                true,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let after_start = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await
+        .unwrap();
+    assert!(*after_start[0].run.version > version_after_lease);
+    assert_eq!(*after_start[0].run.annotations_version, 0);
+    let version_after_start = *after_start[0].run.version;
+
+    let inputs = vec![
+        database::queries::ci_runs::UpsertRunAnnotationInput {
+            context: database::types::AnnotationContext::try_from("first-ctx").unwrap(),
+            style: database::types::AnnotationStyle::Info,
+            markdown: database::types::AnnotationMarkdown::try_from("hello").unwrap(),
+        },
+        database::queries::ci_runs::UpsertRunAnnotationInput {
+            context: database::types::AnnotationContext::try_from("second-ctx").unwrap(),
+            style: database::types::AnnotationStyle::Success,
+            markdown: database::types::AnnotationMarkdown::try_from("world").unwrap(),
+        },
+    ];
+    let stored = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::upsert_run_annotations(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                &inputs,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(stored, database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(_)));
+
+    let after_annotate = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await
+        .unwrap();
+    assert!(*after_annotate[0].run.version > version_after_start);
+    assert_eq!(*after_annotate[0].run.annotations_version, 1);
+    let version_after_annotate = *after_annotate[0].run.version;
+
+    let completed = setup
+        .database
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                job_id,
+                leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let after_complete = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await
+        .unwrap();
+    assert!(*after_complete[0].run.version > version_after_annotate);
+    assert_eq!(*after_complete[0].run.annotations_version, 1);
+
+    let snapshot = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run_annotations(connection, run_id).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*snapshot.annotations_version, 1);
+    let contexts: Vec<&str> =
+        snapshot.annotations.iter().map(|item| item.context.as_str()).collect();
+    assert_eq!(contexts, vec!["first-ctx", "second-ctx"]);
+
+    let missing_id = database::types::RunId::try_from(999_999_i64).unwrap();
+    let missing = setup
+        .database
+        .read(async |connection| {
+            database::queries::ci_runs::get_run_annotations(connection, missing_id).await
+        })
+        .await
+        .unwrap();
+    assert!(missing.is_none());
+
+    let detail = setup
+        .database
+        .read(async |connection| database::queries::ci_runs::get_run(connection, run_id).await)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(*detail.run.annotations_version, 1);
+    assert_eq!(detail.annotations.len(), 2);
+}
+
 async fn reconcile_projects(
     pool: &database::Pool,
     declared: Vec<database::queries::ci_projects::DeclaredProject>,
@@ -14035,13 +14227,14 @@ async fn expire_stale_leases_detailed_uses_bounded_queries_for_mixed_32_job_reap
             return Err(format!("unexpected job {name}").into());
         }
     }
-    let watch = pool
+    let snapshot = pool
         .read(async |connection| {
-            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+            database::queries::ci_runs::get_run_annotations(connection, run_id).await
         })
-        .await?;
-    assert_eq!(watch[0].annotations.len(), 1);
-    assert_eq!(watch[0].annotations[0].context.as_str(), "step-lost-0");
+        .await?
+        .expect("run should exist");
+    assert_eq!(snapshot.annotations.len(), 1);
+    assert_eq!(snapshot.annotations[0].context.as_str(), "step-lost-0");
     Ok(())
 }
 
@@ -14163,12 +14356,13 @@ async fn revoke_worker_detailed_uses_bounded_queries_for_mixed_multi_job_run()
         summary.delete_count,
     );
 
-    let watch = pool
+    let snapshot = pool
         .read(async |connection| {
-            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+            database::queries::ci_runs::get_run_annotations(connection, run_id).await
         })
-        .await?;
-    assert_eq!(watch[0].annotations, Vec::new());
+        .await?
+        .expect("run should exist");
+    assert_eq!(snapshot.annotations, Vec::new());
     Ok(())
 }
 

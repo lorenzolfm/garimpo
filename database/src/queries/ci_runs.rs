@@ -366,6 +366,7 @@ pub struct RunRecord {
     pub lifecycle: RunLifecycle,
     pub activity: RunActivity,
     pub version: crate::types::PositiveBigint,
+    pub annotations_version: crate::types::NonNegativeBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
     pub created_at: time::OffsetDateTime,
@@ -391,6 +392,7 @@ struct RunRow {
     cancel_reason: Option<crate::types::RunCancelReason>,
     superseded_by_run_id: Option<crate::types::RunId>,
     version: crate::types::PositiveBigint,
+    annotations_version: crate::types::NonNegativeBigint,
     root_flake_has_x86_64_linux_checks: Option<bool>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
     created_at: time::OffsetDateTime,
@@ -439,6 +441,7 @@ impl RunRecord {
             cancel_reason,
             superseded_by_run_id,
             version,
+            annotations_version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
             created_at,
@@ -596,6 +599,7 @@ impl RunRecord {
                 released_at,
             ),
             version,
+            annotations_version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
             created_at,
@@ -1397,6 +1401,23 @@ pub struct RunWithJobs {
     pub earlier_attempts: crate::queries::retries::EarlierAttempts,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WatchedRun {
+    pub run: RunRecord,
+    pub jobs: Vec<JobRecord>,
+    pub deploy_waits: DeployWaits,
+    pub wait_reasons: JobWaitReasons,
+    pub measured_sizes: crate::queries::job_resources::JobMeasuredSizes,
+    pub expected_sizes: crate::queries::job_resources::JobExpectedSizes,
+    pub earlier_attempts: crate::queries::retries::EarlierAttempts,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunAnnotationsSnapshot {
+    pub annotations: Vec<RunAnnotationRecord>,
+    pub annotations_version: crate::types::NonNegativeBigint,
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct JobAttemptResourceReport {
     pub usage: crate::queries::job_resources::JobResourceUsage,
@@ -2026,6 +2047,18 @@ fn next_run_version(
     })?;
     Ok(crate::types::PositiveBigint::try_from(next)
         .unwrap_or_else(|_| unreachable!("positive + 1 is positive")))
+}
+
+fn next_annotations_version(
+    current: crate::types::NonNegativeBigint,
+) -> Result<crate::types::NonNegativeBigint, crate::Error> {
+    let next = (*current).checked_add(1).ok_or_else(|| {
+        crate::Error::Query(diesel::result::Error::DeserializationError(
+            "run annotations_version overflow".into(),
+        ))
+    })?;
+    Ok(crate::types::NonNegativeBigint::try_from(next)
+        .unwrap_or_else(|_| unreachable!("non-negative + 1 is non-negative")))
 }
 
 async fn notify_run_changed(
@@ -2770,6 +2803,8 @@ async fn insert_run(
     };
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let zero_annotations =
+        crate::types::NonNegativeBigint::try_from(0).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
     let inputs_json = input.trigger.inputs().filter(|inputs| !inputs.is_empty());
     if let Some(inputs) = inputs_json {
@@ -2791,6 +2826,7 @@ async fn insert_run(
             crate::schema::runs::state.eq(state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one),
+            crate::schema::runs::annotations_version.eq(zero_annotations),
             crate::schema::runs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
             crate::schema::runs::created_at.eq(now),
             crate::schema::runs::started_at.eq(None::<time::OffsetDateTime>),
@@ -3100,13 +3136,12 @@ const WATCH_RUNS_BATCH_MAX: usize = 64;
 )]
 const _: () = {
     assert!(WATCH_RUNS_BATCH_MAX * (RUN_JOBS_MAX as usize) <= (u16::MAX as usize));
-    assert!(WATCH_RUNS_BATCH_MAX * (RUN_ANNOTATIONS_PER_RUN_MAX as usize) <= (u16::MAX as usize));
 };
 
 pub async fn read_runs_for_watch(
     connection: &mut crate::ReadConnection<'_>,
     run_ids: &[crate::types::RunId],
-) -> Result<Vec<RunWithJobs>, crate::Error> {
+) -> Result<Vec<WatchedRun>, crate::Error> {
     if run_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -3124,10 +3159,6 @@ pub async fn read_runs_for_watch(
         .await?;
     let mut jobs_by_run: std::collections::BTreeMap<crate::types::RunId, Vec<JobRecord>> =
         std::collections::BTreeMap::new();
-    let mut annotations_by_run: std::collections::BTreeMap<
-        crate::types::RunId,
-        Vec<RunAnnotationRecord>,
-    > = std::collections::BTreeMap::new();
     let mut all_earlier_attempts = crate::queries::retries::EarlierAttempts::new();
     for chunk in run_rows.chunks(WATCH_RUNS_BATCH_MAX) {
         let batch_ids: Vec<crate::types::RunId> = chunk.iter().map(|row| row.id).collect();
@@ -3145,20 +3176,6 @@ pub async fn read_runs_for_watch(
         for job_row in job_rows {
             let job = JobRecord::from_row(job_row)?;
             jobs_by_run.entry(job.run_id).or_default().push(job);
-        }
-        let annotations_limit = batch_size
-            .checked_mul(RUN_ANNOTATIONS_PER_RUN_MAX)
-            .unwrap_or_else(|| unreachable!("bounded watch batch"));
-        let annotations: Vec<WatchedAnnotationRow> = crate::schema::run_annotations::table
-            .inner_join(crate::schema::jobs::table)
-            .filter(crate::schema::jobs::run_id.eq_any(&batch_ids))
-            .select(WatchedAnnotationRow::as_select())
-            .order(crate::schema::run_annotations::id.asc())
-            .load_at_most(connection, annotations_limit)
-            .await?;
-        for row in annotations {
-            let annotation = row.annotation.into_record(row.run_id);
-            annotations_by_run.entry(row.run_id).or_default().push(annotation);
         }
         all_earlier_attempts
             .extend(crate::queries::retries::of_runs(connection, &batch_ids).await?);
@@ -3230,15 +3247,13 @@ pub async fn read_runs_for_watch(
                 expected_sizes.insert((job.name.clone(), job.required_arch), *expected);
             }
         }
-        let annotations = annotations_by_run.remove(&run.id).unwrap_or_default();
-        results.push(RunWithJobs {
+        results.push(WatchedRun {
             run,
             jobs,
             deploy_waits,
             wait_reasons,
             measured_sizes,
             expected_sizes,
-            annotations,
             earlier_attempts,
         });
     }
@@ -8517,6 +8532,39 @@ async fn bump_run_version_locked(
     RunRecord::from_row(updated)
 }
 
+async fn bump_run_annotations_version_locked(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+) -> Result<RunRecord, crate::Error> {
+    assert_ne!(
+        run_row.state,
+        crate::types::RunState::Succeeded,
+        "cannot bump annotations_version of succeeded run {}",
+        *run_row.id,
+    );
+    let now = connection.now();
+    let next_version = next_run_version(run_row.version)?;
+    let next_annotations = next_annotations_version(run_row.annotations_version)?;
+    let updated: RunRow = diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::version.eq(run_row.version)),
+    )
+    .set((
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::annotations_version.eq(next_annotations),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .returning(RunRow::as_select())
+    .get_one(connection)
+    .await?;
+    assert_eq!(updated.id, run_row.id);
+    assert_eq!(updated.version, next_version);
+    assert_eq!(updated.annotations_version, next_annotations);
+    notify_run_changed(connection, run_row.id).await?;
+    RunRecord::from_row(updated)
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum JobWhenStatus {
     #[default]
@@ -9846,14 +9894,6 @@ type AnnotationOctetLength = crate::queries::sql_functions::annotation_octet_len
     crate::schema::run_annotations::markdown,
 >;
 
-#[derive(diesel::Queryable, diesel::Selectable)]
-struct WatchedAnnotationRow {
-    #[diesel(select_expression = crate::schema::jobs::run_id)]
-    run_id: crate::types::RunId,
-    #[diesel(embed)]
-    annotation: RunAnnotationRow,
-}
-
 impl RunAnnotationRow {
     fn into_record(self, run_id: crate::types::RunId) -> RunAnnotationRecord {
         RunAnnotationRecord {
@@ -9881,6 +9921,22 @@ pub async fn list_run_annotations(
         .load_at_most(connection, RUN_ANNOTATIONS_PER_RUN_MAX)
         .await?;
     Ok(rows.into_iter().map(|row| row.into_record(run_id)).collect())
+}
+
+pub async fn get_run_annotations(
+    connection: &mut crate::ReadConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<Option<RunAnnotationsSnapshot>, crate::Error> {
+    let annotations_version: Option<crate::types::NonNegativeBigint> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .select(crate::schema::runs::annotations_version)
+        .load_at_most_one(connection)
+        .await?;
+    let Some(annotations_version) = annotations_version else {
+        return Ok(None);
+    };
+    let annotations = list_run_annotations(connection, run_id).await?;
+    Ok(Some(RunAnnotationsSnapshot { annotations, annotations_version }))
 }
 
 async fn list_run_annotations_write(
@@ -10010,7 +10066,7 @@ pub async fn upsert_run_annotations(
         stored.push(row.into_record(run_row.id));
     }
     assert_eq!(stored.len(), deduped.len());
-    let updated_run = bump_run_version_locked(connection, &run_row).await?;
+    let updated_run = bump_run_annotations_version_locked(connection, &run_row).await?;
     assert_eq!(updated_run.id, run_row.id);
     Ok(UpsertRunAnnotationsOutcome::Stored(stored))
 }
