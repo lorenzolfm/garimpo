@@ -96,7 +96,8 @@ as the user that runs the analyst.
    ```
 
    It exchanges the token for a credential, kept in `<state-dir>/credential` with mode 0600. Later
-   starts don't need `--token-file`.
+   starts don't need `--token-file`. Give each runner its own `--state-dir`: a second runner on the
+   same one exits with an error.
 
 With `--token-file` and no credential yet, the runner doesn't exit. It looks at the file every 5
 seconds, and logs what it waits for: the file, a token in it, a new token after garimpo refused one,
@@ -124,7 +125,7 @@ needs two volumes:
 | Mount | Holds |
 | --- | --- |
 | `/var/lib/garimpo-analyst` | `HOME`, with the Claude login, and the state directory. Persistent |
-| `/tmp` | An empty folder for each run. An `emptyDir` is enough |
+| `/tmp` | Temporary files of `claude`. An `emptyDir` is enough |
 
 User 65532 must own the first volume, with mode 0700. If you use `fsGroup`, set
 `fsGroupChangePolicy: OnRootMismatch`, or each start makes the login readable by the group.
@@ -196,7 +197,9 @@ Anyone who can exec into the pod, or read its volume, can use the subscription.
 
 ### `claude`
 
-Each run starts `claude -p` in an empty temporary folder, with a cleared environment. Only `HOME`,
+Each run starts `claude -p` in a new, empty folder with mode 0700 and a random name, under
+`<state-dir>/work`. The runner removes it after the run, and clears `<state-dir>/work` at each start.
+The environment is cleared too. Only `HOME`,
 `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `SSL_CERT_FILE` and
 `NIX_SSL_CERT_FILE` pass through, so `ANTHROPIC_API_KEY` never does.
 

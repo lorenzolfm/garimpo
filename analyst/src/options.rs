@@ -10,7 +10,8 @@ commands:
 options (run):
   --server <url>          garimpo's gRPC endpoint, as http://garimpo:50051 (required)
   --mcp-url <url>         garimpo's MCP endpoint, as https://garimpo.example/mcp (required)
-  --state-dir <dir>       holds this analyst's garimpo credential, 0600 (required)
+  --state-dir <dir>       holds this analyst's garimpo credential, 0600, and a work
+                          folder for each run; one runner at a time (required)
   --token-file <file>     a pairing token, exchanged once for the credential; while the
                           file is missing, garimpo-analyst waits for it
   --claude-binary <path>  path or name of the claude binary (default: claude)
