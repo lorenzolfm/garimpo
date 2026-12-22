@@ -603,12 +603,12 @@ let
           trap - EXIT
           trap on_snapshots_stop TERM INT
           pause="$SNAPSHOT_FIRST_SECONDS"
-          while [ "$is_stopping" -eq 0 ]; do
+          while [ "$is_stopping" -eq 0 ] && kill -0 "$$" 2>/dev/null; do
             sleep "$pause" &
             sleep_pid=$!
             wait "$sleep_pid" 2>/dev/null || true
             sleep_pid=""
-            if [ "$is_stopping" -eq 0 ]; then
+            if [ "$is_stopping" -eq 0 ] && kill -0 "$$" 2>/dev/null; then
               snapshot_mutation_outputs "$out_root" "$report_dir"
             fi
             pause=$((pause * 2))
@@ -1124,7 +1124,11 @@ let
         done
         printf '{\n  "outcomes": [\n    {}' > "$out_dir/mutants.out/outcomes.json"
         printf -- '--- later\n' > "$out_dir/mutants.out/diff/0002.diff"
-        sleep 60
+        step=0
+        while [ ! -e "$MOCK_STOP_FILE" ] && [ "$step" -lt 1200 ]; do
+          step=$((step + 1))
+          sleep 0.05
+        done
         ;;
       *)
         exit 99
@@ -1596,12 +1600,17 @@ let
         }
 
         test_mutation_keeps_results_when_killed() {
-          local root data tmp report pid status=0
+          local root data tmp report stop held reader pid step status=0
           root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-killed.XXXXXX")"
           data="$root/data"
           tmp="$root/tmp"
           report="$data/projects/elo/reports/mut-killed-1"
+          stop="$root/stop"
+          held="$root/held"
           mkdir --parents "$data" "$tmp"
+          mkfifo "$held"
+          cat "$held" > /dev/null &
+          reader=$!
 
           TMPDIR="$tmp" \
           GARIMPO_RUN_ID="mut-killed-1" \
@@ -1612,17 +1621,25 @@ let
           GARIMPO_DATA_DIR="$data" \
           MOCK_MODE="killed" \
           MOCK_COPIED_FILE="$report/outcomes.json" \
-            garimpo-job-run ${mockMutants} &
+          MOCK_STOP_FILE="$stop" \
+            garimpo-job-run ${mockMutants} > "$held" &
           pid=$!
 
           wait_for_file "$report/diff/0002.diff"
           kill -KILL "$pid"
           wait "$pid" || status=$?
+          : > "$stop"
 
           assert_eq "$status" "137" "killed mutation exit code"
           assert_eq "$(tail --lines=1 "$report/outcomes.json")" "}" "snapshot of whole outcomes"
           [ -f "$report/mutants.json" ] || fail "snapshot has no mutants.json"
           [ -f "$report/diff/0001.diff" ] || fail "snapshot has no diff"
+
+          for ((step = 0; step < 800; step++)); do
+            kill -0 "$reader" 2>/dev/null || break
+            sleep 0.05
+          done
+          ! kill -0 "$reader" 2>/dev/null || fail "snapshots outlived the killed entrypoint"
         }
 
         test_mutation_staged_source_and_cargo_home() {

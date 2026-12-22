@@ -490,7 +490,7 @@ in
                     "docker-archive:${mutantsImage} "
                     "docker://127.0.0.1:5000/demo-mutants:main")
     machine.wait_for_unit("garimpo-worker.service")
-    machine.succeed("systemctl start garimpo-batch-images.service")
+    machine.succeed("systemctl restart garimpo-batch-images.service")
 
     with subtest("a mutation run is confined"):
         confined = queue_mutation("confined")
