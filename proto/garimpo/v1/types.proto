@@ -419,6 +419,7 @@ message Job {
   optional JobResourceUsage measured_size = 25;
   optional JobExpectedSize expected_size = 26;
   optional string placement = 27;
+  bool network_failure = 28;
 }
 
 message JobLogChunk {

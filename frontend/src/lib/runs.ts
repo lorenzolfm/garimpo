@@ -188,6 +188,7 @@ export type JobView = {
   expectedSize?: JobExpectedSizeView | null;
   exitCode: number | null;
   summary: string | null;
+  networkFailure?: boolean;
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;

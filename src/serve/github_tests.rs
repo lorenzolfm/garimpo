@@ -658,6 +658,7 @@ impl WalkingHarness {
             signal_reader: None,
             cache_url: None,
             nar_writer: None,
+            nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
             grafana_webhook_secret: None,

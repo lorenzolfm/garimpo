@@ -3670,7 +3670,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                     job_id: leased_job.id,
                     lease_id: leased.lease_id,
                     outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
-                        crate::proto::JobInfraFailedInput { summary_markdown: None },
+                        crate::proto::JobInfraFailedInput {
+                            summary_markdown: Some("Network failure: a fetch".to_owned()),
+                            network_failure: true,
+                        },
                     )),
                     stats: None,
                     summary_json: None,
@@ -3680,7 +3683,13 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(completed.job.unwrap().state, i32::from(expected_state));
+        let completed = completed.job.unwrap();
+        assert_eq!(completed.state, i32::from(expected_state));
+        assert_eq!(
+            completed.network_failure,
+            expected_state == crate::proto::JobState::WorkerLost,
+            "a job that runs again has not failed on the network"
+        );
         let listed = control
             .list_workers(bearer_request(
                 crate::proto::ListWorkersRequest { limit: Some(10) },
