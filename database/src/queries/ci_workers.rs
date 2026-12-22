@@ -266,6 +266,32 @@ impl WorkerBudgetReservation {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OwnerBudget {
+    pub applies: crate::types::WorkerOwnerBudget,
+    pub budget: WorkerBudget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerBudgetReport {
+    Unsupported,
+    Supported,
+    SetByOwner(OwnerBudget),
+}
+
+impl WorkerBudgetReport {
+    const fn owner(self) -> Option<OwnerBudget> {
+        match self {
+            Self::SetByOwner(owner) => Some(owner),
+            Self::Unsupported | Self::Supported => None,
+        }
+    }
+
+    const fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WorkerScheduling {
     FixedSlots { saved_budget: Option<WorkerBudget> },
     Budget { budget: WorkerBudget, reservation: Option<WorkerBudgetReservation> },
@@ -681,6 +707,7 @@ pub struct Worker {
     pub blocked_ci_slots: Option<Box<BlockedCiSlots>>,
     pub scheduling: Box<WorkerScheduling>,
     pub supports_budget_leasing: bool,
+    pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
     pub fallback: bool,
     pub code_rule: crate::types::ci::CodeRule,
     pub created_at: time::OffsetDateTime,
@@ -739,6 +766,7 @@ struct WorkerRow {
     budget_reserved_skips: Option<crate::types::PositiveSmallint>,
     code_rule: crate::types::WorkerCodeRule,
     code_projects: Option<crate::types::ci::CodeProjects>,
+    owner_budget: Option<crate::types::WorkerOwnerBudget>,
 }
 
 impl Worker {
@@ -789,6 +817,7 @@ impl Worker {
             budget_reserved_skips,
             code_rule,
             code_projects,
+            owner_budget,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -925,6 +954,9 @@ impl Worker {
         };
         let code_rule = crate::types::ci::CodeRule::from_columns(code_rule, code_projects)
             .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
+        if owner_budget.is_some() && scheduling.budget().is_none() {
+            return Err(corrupt(format!("worker {} has an owner budget with no budget", *id)));
+        }
         Ok(Self {
             id,
             name,
@@ -938,11 +970,17 @@ impl Worker {
             blocked_ci_slots: blocked_ci_slots.map(Box::new),
             scheduling: Box::new(scheduling),
             supports_budget_leasing: supports_budget_leasing.is_some(),
+            owner_budget,
             fallback: fallback.is_some(),
             code_rule,
             created_at,
             last_heartbeat_at,
         })
+    }
+
+    #[must_use]
+    pub fn runs_oversized_jobs_alone(&self) -> bool {
+        self.owner_budget != Some(crate::types::WorkerOwnerBudget::Present)
     }
 
     #[must_use]
@@ -1203,6 +1241,13 @@ struct WorkerHeartbeatRow {
     gate_kind: Option<crate::types::WorkerGateKind>,
     gated_since: Option<time::OffsetDateTime>,
     disk_gate_alerted_at: Option<time::OffsetDateTime>,
+    labels: crate::types::ci::Labels,
+    budget_leasing_enabled: Option<crate::types::Tautology>,
+    budget_cores_millicores: Option<crate::types::PositiveInteger>,
+    budget_memory_mib: Option<crate::types::PositiveInteger>,
+    budget_max_jobs: Option<crate::types::PositiveSmallint>,
+    budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
+    budget_reserved_job_id: Option<crate::types::JobId>,
 }
 
 #[cfg(feature = "testing")]
@@ -1223,7 +1268,7 @@ pub async fn heartbeat(
         blocked_ci_slots,
         None,
         None,
-        false,
+        WorkerBudgetReport::Unsupported,
     )
     .await
 }
@@ -1252,7 +1297,7 @@ pub async fn heartbeat_with_gate(
         blocked_ci_slots,
         gate,
         headroom,
-        false,
+        WorkerBudgetReport::Unsupported,
     )
     .await
 }
@@ -1270,7 +1315,7 @@ pub async fn heartbeat_with_gate_and_budget(
     blocked_ci_slots: Option<&BlockedCiSlots>,
     gate: Option<&WorkerGateReport>,
     headroom: Option<&WorkerHeadroom>,
-    supports_budget_leasing: bool,
+    budget_report: WorkerBudgetReport,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
@@ -1340,6 +1385,19 @@ pub async fn heartbeat_with_gate_and_budget(
         ),
         None => (None, None, None, None, None, None),
     };
+    let stored_budget = WorkerBudget::from_columns(
+        worker_id,
+        current.budget_cores_millicores,
+        current.budget_memory_mib,
+        current.budget_max_jobs,
+        current.budget_memory_floor_mib,
+    )?;
+    let owner = budget_report.owner().filter(|_| !current.labels.reserve_for_deploys());
+    let was_enabled = current.budget_leasing_enabled.is_some();
+    let next_budget_enabled = was_enabled || (owner.is_some() && stored_budget.is_none());
+    let next_budget = owner.map(|owner| owner.budget).or(stored_budget);
+    assert!(!next_budget_enabled || next_budget.is_some());
+    assert!(current.budget_reserved_job_id.is_none() || next_budget_enabled);
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -1374,7 +1432,16 @@ pub async fn heartbeat_with_gate_and_budget(
         crate::schema::workers::headroom_owner_active.eq(next_headroom_owner),
         crate::schema::workers::headroom_reported_at.eq(next_headroom_reported_at),
         crate::schema::workers::supports_budget_leasing
-            .eq(supports_budget_leasing.then_some(crate::types::Tautology)),
+            .eq(budget_report.is_supported().then_some(crate::types::Tautology)),
+        crate::schema::workers::owner_budget.eq(owner.map(|owner| owner.applies)),
+        crate::schema::workers::budget_leasing_enabled
+            .eq(next_budget_enabled.then_some(crate::types::Tautology)),
+        crate::schema::workers::budget_cores_millicores
+            .eq(next_budget.map(WorkerBudget::cores_millicores)),
+        crate::schema::workers::budget_memory_mib.eq(next_budget.map(WorkerBudget::memory_mib)),
+        crate::schema::workers::budget_max_jobs.eq(next_budget.map(WorkerBudget::max_jobs)),
+        crate::schema::workers::budget_memory_floor_mib
+            .eq(next_budget.map(WorkerBudget::memory_floor_mib)),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -1619,6 +1686,16 @@ pub async fn update_worker(
         .as_ref()
         .and_then(|hold| hold.clamp_for_concurrency(next_max_concurrency));
     let (next_blocked_count, next_blocked_by) = blocked_ci_slots_columns(next_blocked.as_ref());
+    if current.owner_budget.is_some()
+        && matches!(
+            patch.scheduling,
+            WorkerSchedulingUpdate::SetBudget { .. } | WorkerSchedulingUpdate::ClearBudget
+        )
+    {
+        return Ok(UpdateWorkerOutcome::InvalidScheduling(
+            "this machine's owner sets its budgets in the worker's own configuration",
+        ));
+    }
     let (next_budget_enabled, next_budget, keep_reservation) = match patch.scheduling {
         WorkerSchedulingUpdate::Keep => (
             current.scheduling.is_budget_enabled(),

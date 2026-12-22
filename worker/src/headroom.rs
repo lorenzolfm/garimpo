@@ -5,6 +5,7 @@ pub(crate) const CORES_MILLICORES_MAX: u32 = 256_000;
 pub(crate) const MEMORY_MIB_MAX: u32 = 16_777_216;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
 const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const LOAD_PERCENT_MAX: u32 = 10_000;
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
 
 const _: () = assert!(CGROUP_ANCESTOR_DEPTH_MAX > 0);
@@ -92,6 +93,35 @@ impl HeadroomSampler {
         self.nix_daemon_observer.as_deref()
     }
 
+    pub async fn owner_active(&self) -> Option<bool> {
+        match self.owner_active_cmd.as_deref() {
+            Some(cmd) => run_owner_active_cmd(cmd).await,
+            None if cfg!(target_os = "macos") => macos_owner_active().await,
+            None => detect_linux_owner_active(std::path::Path::new("/run")),
+        }
+    }
+
+    pub async fn pressure(&self, state_dir: &std::path::Path) -> crate::workstation::Readings {
+        let mut readings = if cfg!(target_os = "macos") {
+            macos_pressure(self.host_cores).await
+        } else {
+            linux_pressure(
+                std::path::Path::new("/proc"),
+                std::path::Path::new("/sys/fs/cgroup"),
+                self.nix_daemon_cgroup.as_deref(),
+            )
+        };
+        let disk_used = [std::path::Path::new("/nix/store"), state_dir]
+            .into_iter()
+            .filter_map(|path| crate::nix_gc::DiskUsage::for_path(path).ok())
+            .map(|usage| u32::from(usage.used_percent))
+            .max();
+        if let Some(percent) = disk_used {
+            readings.insert(crate::workstation::Signal::DiskUsed, percent);
+        }
+        readings
+    }
+
     pub async fn sample(
         &self,
         gate_veto: Option<&crate::gate::GateVeto>,
@@ -100,6 +130,23 @@ impl HeadroomSampler {
             Some(cmd) => OwnerPresenceOverride::Fixed(run_owner_active_cmd(cmd).await),
             None => OwnerPresenceOverride::Auto,
         };
+        self.sample_with_owner(gate_veto, owner_override).await
+    }
+
+    pub async fn sample_for_known_owner(
+        &self,
+        gate_veto: Option<&crate::gate::GateVeto>,
+        owner_active: bool,
+    ) -> Option<crate::proto::WorkerHeadroomReport> {
+        let known = OwnerPresenceOverride::Fixed(Some(owner_active));
+        self.sample_with_owner(gate_veto, known).await
+    }
+
+    async fn sample_with_owner(
+        &self,
+        gate_veto: Option<&crate::gate::GateVeto>,
+        owner_override: OwnerPresenceOverride,
+    ) -> Option<crate::proto::WorkerHeadroomReport> {
         let gate_idle =
             gate_veto.is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Idle);
 
@@ -326,15 +373,80 @@ fn read_loadavg_1m(proc_root: &std::path::Path) -> Option<f64> {
     (value.is_finite() && value >= 0.0).then_some(value)
 }
 
-fn read_cpu_psi_some_avg10(proc_root: &std::path::Path) -> Option<f64> {
-    let text = std::fs::read_to_string(proc_root.join("pressure").join("cpu")).ok()?;
-    let some_line = text.lines().find(|line| line.starts_with("some "))?;
-    let avg10 = some_line
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StallOf {
+    SomeTask,
+    EveryTask,
+}
+
+fn read_psi_avg10(path: &std::path::Path, stall: StallOf) -> Option<f64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let prefix = match stall {
+        StallOf::SomeTask => "some ",
+        StallOf::EveryTask => "full ",
+    };
+    let line = text.lines().find(|line| line.starts_with(prefix))?;
+    let avg10 = line
         .split_ascii_whitespace()
         .find_map(|token| token.strip_prefix("avg10="))?
         .parse::<f64>()
         .ok()?;
     (avg10.is_finite() && avg10 >= 0.0).then(|| avg10.min(100.0))
+}
+
+fn read_cpu_psi_some_avg10(proc_root: &std::path::Path) -> Option<f64> {
+    read_psi_avg10(&proc_root.join("pressure").join("cpu"), StallOf::SomeTask)
+}
+
+fn whole_percent(value: f64, max: u32) -> u32 {
+    assert!(value.is_finite() && value >= 0.0);
+    #[expect(
+        clippy::as_conversions,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "value is finite and non-negative and clamped to max"
+    )]
+    let percent = value.min(f64::from(max)).round() as u32;
+    percent
+}
+
+fn linux_pressure(
+    proc_root: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    nix_daemon_cgroup: Option<&std::path::Path>,
+) -> crate::workstation::Readings {
+    let own_cgroup =
+        read_self_cgroup_v2_relpath(proc_root).and_then(|rel| join_within_root(cgroup_root, &rel));
+    let holds_ci = |slice: &std::path::Path| {
+        [own_cgroup.as_deref(), nix_daemon_cgroup]
+            .into_iter()
+            .flatten()
+            .any(|cgroup| cgroup.starts_with(slice))
+    };
+    let owner_slices: Vec<std::path::PathBuf> = ["user.slice", "system.slice"]
+        .into_iter()
+        .map(|name| cgroup_root.join(name))
+        .filter(|slice| !holds_ci(slice))
+        .collect();
+    let owner_cpu_stall = owner_slices
+        .iter()
+        .filter_map(|slice| read_psi_avg10(&slice.join("cpu.pressure"), StallOf::SomeTask))
+        .max_by(f64::total_cmp);
+    let cpu_stall = owner_cpu_stall.or_else(|| read_cpu_psi_some_avg10(proc_root));
+    let host_stall =
+        |name: &str| read_psi_avg10(&proc_root.join("pressure").join(name), StallOf::EveryTask);
+    let memory_available_mib = read_mem_available_bytes(proc_root)
+        .map(|bytes| u32::try_from(bytes / MIB).unwrap_or(MEMORY_MIB_MAX).min(MEMORY_MIB_MAX));
+    let percents = [
+        (crate::workstation::Signal::CpuStall, cpu_stall),
+        (crate::workstation::Signal::MemoryStall, host_stall("memory")),
+        (crate::workstation::Signal::IoStall, host_stall("io")),
+    ];
+    percents
+        .into_iter()
+        .filter_map(|(signal, value)| Some((signal, whole_percent(value?, 100))))
+        .chain(memory_available_mib.map(|mib| (crate::workstation::Signal::MemoryAvailable, mib)))
+        .collect()
 }
 
 fn compute_linux_host_cores_free(
@@ -574,6 +686,56 @@ fn detect_linux_owner_active(run_root: &std::path::Path) -> Option<bool> {
     Some(state_active && class_user && !remote_yes)
 }
 
+async fn macos_sysctl(name: &str) -> Option<String> {
+    let output = tokio::time::timeout(
+        OWNER_CMD_TIMEOUT,
+        tokio::process::Command::new("sysctl")
+            .args(["-n", name])
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    output.status.success().then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn parse_macos_memory_stall(text: &str) -> Option<u32> {
+    let limits = crate::workstation::Limits::default_for(crate::workstation::Signal::MemoryStall);
+    match text.trim() {
+        "1" => Some(0),
+        "2" => Some(limits.hold()),
+        "4" => Some(limits.shed()),
+        _ => None,
+    }
+}
+
+fn parse_macos_load_percent(host_cores: u32, text: &str) -> Option<u32> {
+    let load = parse_macos_load1(text)?;
+    Some(whole_percent(load * 100.0 / f64::from(host_cores), LOAD_PERCENT_MAX))
+}
+
+async fn macos_pressure(host_cores: u32) -> crate::workstation::Readings {
+    let (memory_available, stall, load) = tokio::join!(
+        macos_memory_available_mib(),
+        macos_sysctl("kern.memorystatus_vm_pressure_level"),
+        macos_sysctl("vm.loadavg"),
+    );
+    let load = load.and_then(|text| parse_macos_load_percent(host_cores, &text));
+    [
+        (crate::workstation::Signal::MemoryAvailable, memory_available),
+        (
+            crate::workstation::Signal::MemoryStall,
+            stall.and_then(|text| parse_macos_memory_stall(&text)),
+        ),
+        (crate::workstation::Signal::Load, load),
+    ]
+    .into_iter()
+    .filter_map(|(signal, value)| Some((signal, value?)))
+    .collect()
+}
+
 async fn sample_macos(
     host_cores: u32,
     owner_override: OwnerPresenceOverride,
@@ -674,8 +836,7 @@ async fn macos_cores_free_millicores(host_cores: u32) -> Option<u32> {
     parse_macos_loadavg_cores_free(host_cores, &String::from_utf8_lossy(&output.stdout))
 }
 
-fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
-    let total_mc = host_cores.saturating_mul(1000).min(CORES_MILLICORES_MAX);
+fn parse_macos_load1(text: &str) -> Option<f64> {
     let load1 = text
         .trim()
         .trim_start_matches('{')
@@ -684,9 +845,12 @@ fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
         .next()?
         .parse::<f64>()
         .ok()?;
-    if !load1.is_finite() || load1 < 0.0 {
-        return None;
-    }
+    (load1.is_finite() && load1 >= 0.0).then_some(load1)
+}
+
+fn parse_macos_loadavg_cores_free(host_cores: u32, text: &str) -> Option<u32> {
+    let total_mc = host_cores.saturating_mul(1000).min(CORES_MILLICORES_MAX);
+    let load1 = parse_macos_load1(text)?;
     #[expect(
         clippy::as_conversions,
         clippy::cast_possible_truncation,
@@ -1024,5 +1188,51 @@ Pages speculative:                         2768.
         assert!(result.cores_free_millicores.unwrap() <= 500);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn linux_pressure_leaves_the_slices_that_hold_ci_out_of_the_cpu_stall() {
+        let dir = std::env::temp_dir().join(format!("garimpo-pressure-{}", std::process::id()));
+        let (proc_root, cgroup_root) = (dir.join("proc"), dir.join("cgroup"));
+        std::fs::create_dir_all(proc_root.join("pressure")).unwrap();
+        std::fs::create_dir_all(proc_root.join("self")).unwrap();
+        let stall = |some: u32, full: u32| {
+            format!(
+                "some avg10={some}.00 avg60=0.00 avg300=0.00 total=1\n\
+                 full avg10={full}.00 avg60=0.00 avg300=0.00 total=1\n"
+            )
+        };
+        std::fs::write(proc_root.join("meminfo"), "MemAvailable:    4194304 kB\n").unwrap();
+        std::fs::write(proc_root.join("self/cgroup"), "0::/garimpo.slice/w.service\n").unwrap();
+        for (name, some, full) in [("cpu", 95, 0), ("memory", 30, 7), ("io", 60, 25)] {
+            std::fs::write(proc_root.join("pressure").join(name), stall(some, full)).unwrap();
+        }
+        for (slice, some) in [("user.slice", 12), ("system.slice", 70), ("garimpo.slice", 99)] {
+            std::fs::create_dir_all(cgroup_root.join(slice).join("w.service")).unwrap();
+            std::fs::write(cgroup_root.join(slice).join("cpu.pressure"), stall(some, 0)).unwrap();
+        }
+        let read = |daemon: Option<&std::path::Path>| {
+            crate::headroom::linux_pressure(&proc_root, &cgroup_root, daemon)
+        };
+        let own_daemon = read(None);
+        assert_eq!(own_daemon[&crate::workstation::Signal::CpuStall], 70);
+        assert_eq!(own_daemon[&crate::workstation::Signal::MemoryStall], 7);
+        assert_eq!(own_daemon[&crate::workstation::Signal::IoStall], 25);
+        assert_eq!(own_daemon[&crate::workstation::Signal::MemoryAvailable], 4_096);
+        let host_daemon = cgroup_root.join("system.slice/nix-daemon.service");
+        assert_eq!(read(Some(&host_daemon))[&crate::workstation::Signal::CpuStall], 12);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn macos_pressure_level_and_load_become_percentages() {
+        let limits =
+            crate::workstation::Limits::default_for(crate::workstation::Signal::MemoryStall);
+        assert_eq!(crate::headroom::parse_macos_memory_stall("1\n"), Some(0));
+        assert_eq!(crate::headroom::parse_macos_memory_stall("2\n"), Some(limits.hold()));
+        assert_eq!(crate::headroom::parse_macos_memory_stall("4\n"), Some(limits.shed()));
+        assert_eq!(crate::headroom::parse_macos_memory_stall("3\n"), None);
+        let load = crate::headroom::parse_macos_load_percent(8, "{ 12.00 3.00 2.00 }\n");
+        assert_eq!(load, Some(150));
     }
 }

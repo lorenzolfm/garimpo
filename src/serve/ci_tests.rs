@@ -72,6 +72,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let unauth_hb = worker_client
         .heartbeat(crate::proto::HeartbeatRequest {
+            owner_budget: None,
             hardware: Some(crate::proto::WorkerHardware {
                 cpu_cores: 8,
                 memory_mib: 16_384,
@@ -101,6 +102,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -532,6 +534,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let revoked_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -2468,6 +2471,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let mut root_client = worker_client.clone();
     let mut released = async || {
         let request = crate::proto::HeartbeatRequest {
+            owner_budget: None,
             hardware: worker.hardware,
             capabilities: worker.capabilities,
             accepting_work: true,
@@ -2701,6 +2705,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     let make_hb = |blocked_ci_slots: u32, blocked_ci_slots_by: Option<&str>| {
         bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 32_768,
@@ -2905,6 +2910,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: batch_lease.job.as_ref().unwrap().id,
                 lease_id: batch_lease.lease_id,
                 refund_attempt: false,
@@ -3204,6 +3210,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let released = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: eval_job.id,
                 lease_id: first_lease.lease_id,
                 refund_attempt: true,
@@ -3253,6 +3260,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let rejected = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: step_assignment.0.id,
                 lease_id: step_assignment.1,
                 refund_attempt: true,
@@ -3352,6 +3360,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -3571,6 +3580,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let invalid = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: demote_job.id,
                 lease_id: second_cached.lease_id,
                 refund_attempt: false,
@@ -3587,6 +3597,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let demoted = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: demote_job.id,
                 lease_id: second_cached.lease_id,
                 refund_attempt: true,
@@ -3721,6 +3732,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     let invalid_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -3756,6 +3768,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -3866,6 +3879,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -4083,6 +4097,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         let released = worker_client
             .release_lease(bearer_request(
                 crate::proto::ReleaseLeaseRequest {
+                    shed: false,
                     job_id: job.id,
                     lease_id: leased.lease_id,
                     refund_attempt: false,
@@ -4169,6 +4184,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             worker_client
                 .heartbeat(bearer_request(
                     crate::proto::HeartbeatRequest {
+                        owner_budget: None,
                         hardware: Some(crate::proto::WorkerHardware {
                             cpu_cores: 8,
                             memory_mib: 16_384,
@@ -4239,6 +4255,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_disk_without_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4255,6 +4272,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_disk_on_power_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4275,6 +4293,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_refund_with_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: true,
@@ -4295,6 +4314,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4335,6 +4355,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: leased_second.lease_id,
                 refund_attempt: false,
@@ -4531,6 +4552,8 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "gate-worker".to_owned(),
         state_dir,
@@ -4850,6 +4873,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -4880,6 +4904,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 65_536,
@@ -5442,6 +5467,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_without_headroom = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,
@@ -5478,6 +5504,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,
@@ -5674,6 +5701,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_after_rollback = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,

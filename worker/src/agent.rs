@@ -336,6 +336,8 @@ pub struct Context {
     pub local_work: crate::local_work::LocalWork,
     pub gate: std::sync::Arc<crate::gate::GateController>,
     pub headroom: crate::headroom::HeadroomSampler,
+    pub workstation: Option<crate::workstation::Workstation>,
+    pub running_jobs: crate::workstation::RunningJobs,
     pub nix_gc: crate::nix_gc::NixGc,
     pub has_nix: bool,
 }
@@ -349,6 +351,9 @@ impl Context {
         let Some(daemon) = self.nix_daemon.as_ref() else {
             return true;
         };
+        if self.nix_daemon_health.answered_recently(tokio::time::Instant::now()) {
+            return true;
+        }
         let probed = tokio::select! {
             biased;
             () = self.shutdown.cancelled() => return false,
@@ -356,7 +361,7 @@ impl Context {
         };
         match probed {
             Ok(()) => {
-                if self.nix_daemon_health.record_available() {
+                if self.nix_daemon_health.record_available(tokio::time::Instant::now()) {
                     tracing::info!(
                         slot,
                         socket = %daemon.path().display(),
@@ -722,7 +727,13 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
     };
     let blocked = context.slots.blocked_snapshot();
     let veto = context.gate.current_veto();
-    let headroom = context.headroom.sample(veto.as_ref()).await;
+    let headroom = match &context.workstation {
+        None => context.headroom.sample(veto.as_ref()).await,
+        Some(workstation) => {
+            let is_present = workstation.presence() == crate::workstation::Presence::Present;
+            context.headroom.sample_for_known_owner(veto.as_ref(), is_present).await
+        },
+    };
     let accepting_work =
         !context.draining.load(std::sync::atomic::Ordering::Relaxed) && veto.is_none();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
@@ -736,6 +747,10 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
         headroom,
         supports_budget_leasing: !context.options.is_deploy_worker(),
+        owner_budget: context
+            .workstation
+            .as_ref()
+            .map(crate::workstation::Workstation::budget_report),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
@@ -851,30 +866,68 @@ async fn gate_monitor(context: std::sync::Arc<Context>) {
         if changed {
             context.request_heartbeat();
         }
-        if context.has_nix
-            && context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0
-            && context
-                .gate
-                .current_veto()
-                .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
-        {
-            let collected = context
-                .nix_gc
-                .maybe_collect(
-                    &context.options.state_dir,
-                    &context.runtime_env,
-                    "nix-store",
-                    &context.shutdown,
-                )
-                .await;
-            if collected {
-                let rechecked = context.gate.poll_once(false).await;
-                if rechecked {
-                    context.request_heartbeat();
-                }
-            }
+        if collect_garbage_when_idle(&context).await && context.gate.poll_once(false).await {
+            context.request_heartbeat();
         }
     }
+}
+
+async fn check_owner(context: &Context) -> bool {
+    let pause_changed = context
+        .options
+        .pause_file
+        .as_deref()
+        .is_some_and(|path| crate::workstation::check_pause(path, &context.gate));
+    let budget_changed = match &context.workstation {
+        None => false,
+        Some(workstation) => {
+            workstation
+                .check(
+                    &context.headroom,
+                    &context.options.state_dir,
+                    &context.gate,
+                    &context.running_jobs,
+                )
+                .await
+        },
+    };
+    pause_changed || budget_changed
+}
+
+async fn owner_monitor(context: std::sync::Arc<Context>) {
+    loop {
+        tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => return,
+            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
+        }
+        if check_owner(&context).await {
+            context.request_heartbeat();
+        }
+        if context.workstation.is_some() {
+            collect_garbage_when_idle(&context).await;
+        }
+    }
+}
+
+async fn collect_garbage_when_idle(context: &Context) -> bool {
+    let waits_for_disk = context
+        .gate
+        .current_veto()
+        .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk);
+    let is_idle = context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0;
+    if !(context.has_nix && is_idle && waits_for_disk) {
+        return false;
+    }
+    context
+        .nix_gc
+        .maybe_collect(
+            &context.options.state_dir,
+            &context.runtime_env,
+            "nix-store",
+            &context.shutdown,
+        )
+        .await
 }
 
 async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
@@ -1306,10 +1359,13 @@ pub async fn serve_with_runtime(
         local_work,
         gate,
         headroom,
+        workstation: options.workstation.clone().map(crate::workstation::Workstation::new),
+        running_jobs: crate::workstation::RunningJobs::default(),
         nix_gc,
         has_nix: probe.nix,
         options,
     });
+    check_owner(&context).await;
     loop {
         match heartbeat_once(&context, probe).await {
             Ok(drain_requested) => {
@@ -1379,6 +1435,8 @@ pub async fn serve_with_runtime(
         .gate
         .is_configured()
         .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
+    let owner_task = (context.workstation.is_some() || context.options.pause_file.is_some())
+        .then(|| tokio::spawn(owner_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1387,7 +1445,7 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
-    if let Some(task) = gate_task {
+    for task in [gate_task, owner_task].into_iter().flatten() {
         task.await.map_err(Error::Task)?;
     }
     context.flake_probes.drain().await;

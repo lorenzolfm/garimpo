@@ -142,6 +142,10 @@ bounded aging, then `created_at` and `id`) governs which jobs are tried first, s
   aged head-of-line job. Because an aged head-of-line job already has effective priority `high` and
   an older `created_at` than any newly arriving job, at most `K = 4` non-aged jobs can bypass it
   before the hard reservation drains active jobs and leases it.
+- **Workstations:** while the owner is present, a job larger than the present budget is passed over
+  without a skip or a reservation. A job that a worker shed is held from that worker for 10 to 160
+  minutes, and from no other
+  ([008-placement.md](008-placement.md#step-4-532--implemented-workstations)).
 - **Updated aging bound:** Under budget-based leasing (with live available memory at or above the
   memory floor), each head-of-line aged turn adds at most `K = 4` backfilled leases before the aged
   job itself is leased. With `H >= 1` as above and `n` older jobs waiting ahead of an aged job in
