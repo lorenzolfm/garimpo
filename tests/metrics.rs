@@ -273,6 +273,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let issued = features::ci_workers::create_pairing_token(
         &pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,
@@ -807,6 +808,7 @@ async fn in_memory_exporter_records_failed_timed_out_worker_lost_and_preempted_s
     let issued = features::ci_workers::create_pairing_token(
         &pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,
@@ -1074,6 +1076,7 @@ async fn dag_child_queue_wait_excludes_upstream_runtime() {
     let issued = features::ci_workers::create_pairing_token(
         &pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,
@@ -1283,6 +1286,7 @@ async fn overdue_job_leases_past_a_minute_record_gauge_and_warn_in_logs() {
     let issued = features::ci_workers::create_pairing_token(
         &pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,
@@ -2319,6 +2323,7 @@ async fn worker_headroom_and_job_size_metrics_use_bounded_labels_and_omit_stale(
             let token = features::ci_workers::create_pairing_token(
                 &pool,
                 &database::types::ci::Labels::empty(),
+                &database::types::ci::CodeRule::AnyRun,
                 Some(name.parse().unwrap()),
                 database::queries::ci_workers::PairingTokenTtl::try_new(
                     std::time::Duration::from_mins(5),

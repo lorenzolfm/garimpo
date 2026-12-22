@@ -2,6 +2,7 @@ use sha2::Digest as _;
 
 pub const LABEL_SIZE_MAX: usize = 64;
 pub const LABELS_COUNT_MAX: usize = 32;
+pub const CODE_PROJECTS_COUNT_MAX: usize = 64;
 pub const TRUSTED_AUTHORS_COUNT_MAX: usize = 64;
 pub const JOB_DEPENDENCIES_COUNT_MAX: usize = 64;
 pub const WORKER_MAX_CONCURRENCY_MAX: i16 = 256;
@@ -949,6 +950,126 @@ impl Labels {
 }
 
 text_array_sql!(Labels, "labels", Labels::parse);
+
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+pub struct CodeProjects(Vec<crate::types::ProjectSlug>);
+
+impl CodeProjects {
+    pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
+        parse_unique_items(
+            items,
+            CODE_PROJECTS_COUNT_MAX,
+            "at most 64 accepted projects are allowed",
+            "duplicate accepted project",
+            |item| {
+                crate::types::ProjectSlug::try_from(item)
+                    .map_err(|_| InvalidValue("an accepted project is not a valid project slug"))
+            },
+        )
+        .map(Self)
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[crate::types::ProjectSlug] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(|slug| slug.as_str().to_owned()).collect()
+    }
+}
+
+text_array_sql!(CodeProjects, "code_projects", CodeProjects::parse);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeRule {
+    AnyRun,
+    PersonPushed,
+    NamedProjects(CodeProjects),
+}
+
+impl Default for CodeRule {
+    fn default() -> Self {
+        Self::NamedProjects(CodeProjects::default())
+    }
+}
+
+impl CodeRule {
+    #[must_use]
+    pub const fn kind(&self) -> crate::types::WorkerCodeRule {
+        match self {
+            Self::AnyRun => crate::types::WorkerCodeRule::AnyRun,
+            Self::PersonPushed => crate::types::WorkerCodeRule::PersonPushed,
+            Self::NamedProjects(_) => crate::types::WorkerCodeRule::NamedProjects,
+        }
+    }
+
+    #[must_use]
+    pub const fn projects(&self) -> Option<&CodeProjects> {
+        match self {
+            Self::AnyRun | Self::PersonPushed => None,
+            Self::NamedProjects(projects) => Some(projects),
+        }
+    }
+
+    pub fn from_columns(
+        kind: crate::types::WorkerCodeRule,
+        projects: Option<CodeProjects>,
+    ) -> Result<Self, InvalidValue> {
+        match (kind, projects) {
+            (crate::types::WorkerCodeRule::AnyRun, None) => Ok(Self::AnyRun),
+            (crate::types::WorkerCodeRule::PersonPushed, None) => Ok(Self::PersonPushed),
+            (crate::types::WorkerCodeRule::NamedProjects, Some(projects)) => {
+                Ok(Self::NamedProjects(projects))
+            },
+            (
+                crate::types::WorkerCodeRule::AnyRun | crate::types::WorkerCodeRule::PersonPushed,
+                Some(_),
+            )
+            | (crate::types::WorkerCodeRule::NamedProjects, None) => {
+                Err(InvalidValue("only the named_projects code rule carries a project list"))
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn accepts(
+        &self,
+        project: &crate::types::ProjectSlug,
+        pusher: crate::types::CommitPusher,
+    ) -> bool {
+        match self {
+            Self::AnyRun => true,
+            Self::PersonPushed => pusher == crate::types::CommitPusher::Person,
+            Self::NamedProjects(projects) => projects.0.contains(project),
+        }
+    }
+}
+
+impl std::fmt::Display for CodeRule {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AnyRun => formatter.write_str("any run"),
+            Self::PersonPushed => formatter.write_str("commits a person pushed"),
+            Self::NamedProjects(projects) if projects.0.is_empty() => {
+                formatter.write_str("nothing")
+            },
+            Self::NamedProjects(projects) => {
+                write!(formatter, "projects {}", projects.to_strings().join(", "))
+            },
+        }
+    }
+}
 
 #[derive(
     Debug,

@@ -1000,6 +1000,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) exit_code: Option<i32>,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
+    pub(crate) placement: Option<String>,
     pub(crate) measured_size: Option<McpJobResourceUsageOutput>,
     pub(crate) expected_size: McpJobExpectedSizeOutput,
     pub(crate) created_at: String,
@@ -1125,6 +1126,8 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget_leasing: bool,
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
+    pub(crate) code_rule: String,
+    pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) cpu_cores: i32,
@@ -2079,6 +2082,7 @@ pub(crate) async fn execute(
                                             .map(database::types::SummaryMarkdown::into_string)
                                     }),
                                 wait_reason: item.wait_reason,
+                                placement: item.job.placement.as_deref().map(str::to_owned),
                                 measured_size: item.measured_size.map(|usage| {
                                     McpJobResourceUsageOutput {
                                         peak_memory_mib: usage.peak_memory_mib().map(|v| {
@@ -2279,6 +2283,12 @@ pub(crate) async fn execute(
                         budget_leasing: item.worker.budget_leasing_enabled.is_some(),
                         budget,
                         supports_budget_leasing: item.worker.supports_budget_leasing.is_some(),
+                        code_rule: item.worker.code_rule.as_str().to_owned(),
+                        code_projects: item
+                            .worker
+                            .code_projects
+                            .as_ref()
+                            .map(database::types::ci::CodeProjects::to_strings),
                         os: item.worker.os.as_str().to_owned(),
                         arch: item.worker.arch.as_str().to_owned(),
                         cpu_cores: *item.worker.cpu_cores,

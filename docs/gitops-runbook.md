@@ -166,11 +166,13 @@ kubectl exec deploy/garimpo -c garimpo -- \
   /proc/1/exe admin pairing-token create \
     --machine <machine-name> \
     --ttl 24h \
-    --label nix
+    --label nix \
+    --accept person-pushed
 ```
 
 - `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
 - `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
+- `--accept any-run`, `--accept person-pushed`, or `--accept-project <slug>` says [whose code the machine runs](worker.md#whose-code-a-worker-accepts). Without it the machine pairs but accepts no job until `admin worker update` sets the rule. Re-pairing starts over, so pass it again.
 - `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing. The label `deploy` is reserved for [workers that run steps with secrets](worker.md#steps-with-secrets).
 
 ### Step 2a: Enroll a Homelab Kubernetes Worker (`kubeseal`)
@@ -179,7 +181,7 @@ Pipe the token straight into a SealedSecret in `lorenzolfm/homelab` (`apps/garim
 
 ```bash
 kubectl exec deploy/garimpo -c garimpo -- \
-  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h \
+  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h --accept any-run \
   | kubectl create secret generic garimpo-worker-homelab-2-token \
       --namespace default \
       --from-file=token=/dev/stdin \
@@ -198,7 +200,8 @@ Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token
 
    ```bash
    TOKEN="$(kubectl exec deploy/garimpo -c garimpo -- \
-     /proc/1/exe admin pairing-token create --machine desktop --ttl 24h)"
+     /proc/1/exe admin pairing-token create --machine desktop --ttl 24h \
+       --accept person-pushed)"
    sops --set "[\"garimpo_worker_token\"] \"${TOKEN}\"" secrets/desktop.yaml
    unset TOKEN
    ```
@@ -244,7 +247,7 @@ Because `garimpo` enforces one active (non-revoked) worker per machine name, a m
 
    ```bash
    kubectl exec deploy/garimpo -c garimpo -- \
-     /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h
+     /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h --accept <rule>
    ```
 
 3. **Update the encrypted token in git** (`kubeseal` SealedSecret in `lorenzolfm/homelab` or `sops` secret in `lorenzolfm/nixos`), commit, and sync/switch.

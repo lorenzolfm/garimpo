@@ -38,6 +38,7 @@ pub mod notifications;
 pub mod observability;
 pub mod outbox;
 pub mod performance;
+pub mod placement;
 pub mod projects;
 pub mod pull_requests;
 pub mod runs;
@@ -71,6 +72,17 @@ pub(crate) mod sql_functions {
         fn worker_rooted_nix_runs(
             target_worker: diesel::sql_types::BigInt,
         ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        fn worker_accepts_commit(
+            rule: crate::schema::sql_types::WorkerCodeRule,
+            named: diesel::sql_types::Nullable<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            >,
+            run_project_id: diesel::sql_types::BigInt,
+            run_head_sha: crate::schema::sql_types::GitCommit,
+        ) -> diesel::sql_types::Bool;
     }
 
     diesel::define_sql_function! {

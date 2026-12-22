@@ -11,29 +11,31 @@ async fn setup()
 }
 
 const FIXTURES: &str = "
-    INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
+    INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+    consumed_at)
     VALUES
       (
-        decode(repeat('11', 32), 'hex'),
+        'any_run', decode(repeat('11', 32), 'hex'),
         ARRAY['homelab-2', 'nix'],
         '2026-12-12 12:00:00+00',
         '2026-12-12 13:00:00+00',
         '2026-12-12 12:05:00+00'
       ),
       (
-        decode(repeat('22', 32), 'hex'),
+        'any_run', decode(repeat('22', 32), 'hex'),
         ARRAY[]::text[],
         '2026-12-12 12:00:00+00',
         '2026-12-12 13:00:00+00',
         NULL
       );
     INSERT INTO workers (
-      name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+      code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
       disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, labels,
       max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
     )
     SELECT
-      'homelab-2', id, decode(repeat('33', 32), 'hex'), 'online', 'linux', 'x86_64', 8, 16384,
+      'any_run', 'homelab-2', id, decode(repeat('33', 32), 'hex'), 'online', 'linux', 'x86_64',
+      8, 16384,
       102400, TRUE, TRUE, TRUE, FALSE, ARRAY['homelab-2', 'nix'], 4, FALSE, TRUE,
       '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
     FROM pairing_tokens WHERE consumed_at IS NOT NULL;
@@ -164,15 +166,19 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "pairing token expiring at creation",
-        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
-         VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',
+        "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+           consumed_at)
+         VALUES ('any_run', decode(repeat('44', 32), 'hex'), ARRAY[]::text[],
+         '2026-12-12 12:00:00+00',
            '2026-12-12 12:00:00+00', NULL)",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
     (
         "pairing token living longer than 24 hours",
-        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
-         VALUES (decode(repeat('44', 32), 'hex'), ARRAY[]::text[], '2026-12-12 12:00:00+00',
+        "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+           consumed_at)
+         VALUES ('any_run', decode(repeat('44', 32), 'hex'), ARRAY[]::text[],
+         '2026-12-12 12:00:00+00',
            '2026-12-13 12:00:01+00', NULL)",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
@@ -183,8 +189,10 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     ),
     (
         "pairing token with duplicate labels",
-        "INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
-         VALUES (decode(repeat('44', 32), 'hex'), ARRAY['nix', 'nix'], '2026-12-12 12:00:00+00',
+        "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+           consumed_at)
+         VALUES ('any_run', decode(repeat('44', 32), 'hex'), ARRAY['nix', 'nix'],
+         '2026-12-12 12:00:00+00',
            '2026-12-12 13:00:00+00', NULL)",
         tokio_postgres::error::SqlState::CHECK_VIOLATION,
     ),
@@ -201,12 +209,14 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "worker paired from unconsumed pairing token",
         "INSERT INTO workers (
-           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+           memory_mib,
            disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, labels,
            max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
          )
          SELECT
-           'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           'any_run', 'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux',
+           'x86_64', 4,
            8192, 1024, TRUE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
            '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
          FROM pairing_tokens WHERE consumed_at IS NULL",
@@ -215,12 +225,14 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
     (
         "second worker reusing already consumed pairing token",
         "INSERT INTO workers (
-           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+           memory_mib,
            disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, labels,
            max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
          )
          SELECT
-           'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           'any_run', 'second-worker', id, decode(repeat('55', 32), 'hex'), 'online', 'linux',
+           'x86_64', 4,
            8192, 1024, TRUE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
            '2026-12-12 12:05:00+00', '2026-12-12 12:05:00+00', NULL
          FROM pairing_tokens WHERE consumed_at IS NOT NULL",
@@ -230,12 +242,14 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         "duplicate active worker name",
         "UPDATE pairing_tokens SET consumed_at = '2026-12-12 12:06:00+00' WHERE consumed_at IS NULL;
          INSERT INTO workers (
-           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+           memory_mib,
            disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, labels,
            max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
          )
          SELECT
-           'homelab-2', max(id), decode(repeat('55', 32), 'hex'), 'online', 'linux', 'x86_64', 4,
+           'any_run', 'homelab-2', max(id), decode(repeat('55', 32), 'hex'), 'online', 'linux',
+           'x86_64', 4,
            8192, 1024, TRUE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
            '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
          FROM pairing_tokens",
@@ -245,12 +259,14 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         "worker with unsupported darwin i686 target on insert",
         "UPDATE pairing_tokens SET consumed_at = '2026-12-12 12:06:00+00' WHERE consumed_at IS NULL;
          INSERT INTO workers (
-           name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+           code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+           memory_mib,
            disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker, labels,
            max_concurrency, paused, accepting_work, created_at, last_heartbeat_at, revoked_at
          )
          SELECT
-           'bad-darwin', max(id), decode(repeat('56', 32), 'hex'), 'online', 'darwin', 'i686', 4,
+           'any_run', 'bad-darwin', max(id), decode(repeat('56', 32), 'hex'), 'online',
+           'darwin', 'i686', 4,
            8192, 1024, TRUE, FALSE, FALSE, FALSE, ARRAY[]::text[], 2, FALSE, TRUE,
            '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
          FROM pairing_tokens",
@@ -651,13 +667,15 @@ async fn revoked_worker_name_can_be_reused_by_a_new_paired_worker() {
                 SET consumed_at = '2026-12-12 12:06:00+00'
               WHERE consumed_at IS NULL;
              INSERT INTO workers (
-               name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores, memory_mib,
+               code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+               memory_mib,
                disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker,
                labels, max_concurrency, paused, accepting_work, created_at, last_heartbeat_at,
                revoked_at
              )
              SELECT
-               'homelab-2', max(id), decode(repeat('66', 32), 'hex'), 'online', 'linux', 'x86_64',
+               'any_run', 'homelab-2', max(id), decode(repeat('66', 32), 'hex'), 'online',
+               'linux', 'x86_64',
                8, 16384, 102400, TRUE, TRUE, FALSE, FALSE, ARRAY['homelab-2'], 4, FALSE,
                TRUE, '2026-12-12 12:06:00+00', '2026-12-12 12:06:00+00', NULL
              FROM pairing_tokens",

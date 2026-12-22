@@ -49,6 +49,7 @@
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    groupWaitReasons,
     queuedWaitJobs,
     runPriorityLabel,
     shortSha,
@@ -1287,15 +1288,15 @@
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
-        ? `Job ${waitingJobs[0].name} is waiting for a gated worker`
-        : `${waitingJobs.length} queued jobs are waiting for gated workers`}
+        ? `Job ${waitingJobs[0].name} is waiting for a worker`
+        : `${waitingJobs.length} queued jobs are waiting for a worker`}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">
-        {#each waitingJobs as waitingJob (waitingJob.id)}
+        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
           <li>
-            <span class="font-semibold text-fg-primary">{waitingJob.name}:</span>
-            {" "}{waitingJob.waitReason}
+            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
+            {" "}{group.reason}
           </li>
         {/each}
       </ul>
@@ -1919,6 +1920,15 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.placement}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
+                     text-[11px] text-fg-secondary"
+            >
+              <span class="text-fg-muted">placement:</span>
+              {selectedJob.placement}
+            </p>
+          {/if}
           {#if selectedJob.measuredSize || selectedJob.expectedSize}
             <div
               class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle

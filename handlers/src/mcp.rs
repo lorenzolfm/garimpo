@@ -1008,6 +1008,7 @@ mod tests {
                         wait_reason: Some(
                             "waiting for macbook: root disk at 85%, limit 85%".to_owned(),
                         ),
+                        placement: Some("only able worker with room".to_owned()),
                         measured_size: Some(crate::mcp::tools::McpJobResourceUsageOutput {
                             peak_memory_mib: Some(1_024),
                             cpu_time_ms: Some(4_500),
@@ -1072,6 +1073,7 @@ mod tests {
                     ("jobs[].measured_size.peak_memory_mib", "Option<u32>"),
                     ("jobs[].measured_size.wall_time_ms", "Option<u64>"),
                     ("jobs[].name", "String"),
+                    ("jobs[].placement", "Option<String>"),
                     ("jobs[].public_id", "String"),
                     ("jobs[].required_arch", "String"),
                     ("jobs[].required_labels", "Vec<String>"),
@@ -1174,6 +1176,8 @@ mod tests {
                             memory_floor_mib: 2_048,
                         }),
                         supports_budget_leasing: true,
+                        code_rule: "named_projects".to_owned(),
+                        code_projects: Some(vec!["garimpo".to_owned()]),
                         os: "linux".to_owned(),
                         arch: "x86_64".to_owned(),
                         cpu_cores: 16,
@@ -1220,6 +1224,8 @@ mod tests {
                     ("workers[].capabilities.nix", "bool"),
                     ("workers[].capabilities.nix_eval_jobs", "bool"),
                     ("workers[].capabilities.podman", "bool"),
+                    ("workers[].code_projects", "Option<Vec<String>>"),
+                    ("workers[].code_rule", "String"),
                     ("workers[].cpu_cores", "i32"),
                     ("workers[].created_at", "String"),
                     ("workers[].current_jobs", "Vec<McpWorkerJobOutput>"),

@@ -25,6 +25,14 @@ export type WorkerBudgetView = {
   memoryFloorMib: number;
 };
 
+export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
+export type CodeRuleKind = (typeof CODE_RULE_KINDS)[number];
+
+export type CodeRuleView = {
+  kind: CodeRuleKind;
+  projects: string[];
+};
+
 export type WorkerView = {
   id: string;
   name: string;
@@ -34,6 +42,7 @@ export type WorkerView = {
   budgetLeasing?: boolean;
   budget?: WorkerBudgetView | null;
   supportsBudgetLeasing?: boolean;
+  codeRule?: CodeRuleView;
   os: string;
   arch: string;
   cpuCores: number;
@@ -97,6 +106,10 @@ export const MACOS_ALWAYS_ON_ALL_COMMANDS = [
   MACOS_ALWAYS_ON_VERIFY_COMMANDS,
 ].join("\n");
 
+export const CODE_PROJECTS_COUNT_MAX = 64;
+export const CODE_PROJECTS_INPUT_MAX = CODE_PROJECTS_COUNT_MAX * (WORKER_NAME_SIZE_MAX + 2);
+export const CODE_RULE_DEFAULT: CodeRuleView = { kind: "named-projects", projects: [] };
+
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
 const TTL_TEXT_BYTES_MAX = 32;
@@ -149,6 +162,49 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
     seen.add(label);
   }
   return { ok: true, value: items };
+}
+
+export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+  const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
+  if (kind === undefined) {
+    return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
+    return { ok: false, problem: "Accepted projects input is too long." };
+  }
+  const projects = rawProjects
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (kind !== "named-projects") {
+    return projects.length === 0
+      ? { ok: true, value: { kind, projects } }
+      : { ok: false, problem: "Projects can be named only with the “only projects” rule." };
+  }
+  if (projects.length > CODE_PROJECTS_COUNT_MAX) {
+    return { ok: false, problem: `At most ${CODE_PROJECTS_COUNT_MAX} projects are allowed.` };
+  }
+  const invalid = projects.find(
+    (slug) => slug.length > WORKER_NAME_SIZE_MAX || !WORKER_NAME_PATTERN.test(slug),
+  );
+  if (invalid !== undefined) {
+    return { ok: false, problem: `Invalid project slug "${invalid}".` };
+  }
+  if (new Set(projects).size !== projects.length) {
+    return { ok: false, problem: "Accepted projects must be unique." };
+  }
+  return { ok: true, value: { kind, projects } };
+}
+
+export function formatCodeRule(rule: CodeRuleView): string {
+  switch (rule.kind) {
+    case "any-run":
+      return "any run";
+    case "person-pushed":
+      return "commits a person pushed";
+    case "named-projects":
+      return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
+  }
 }
 
 const SLOTS_RANGE_PROBLEM =
