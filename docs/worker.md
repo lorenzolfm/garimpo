@@ -809,7 +809,8 @@ docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -v "$empty_store:/nix/store:ro" \
   garimpo-worker:local --version
 
-# For private repos (lorenzolfm/garimpo), pass a token via GIT_CONFIG_* just as garimpo-worker does:
+# lorenzolfm/garimpo is public and needs no token. To check access to a private repository, use its
+# URL and pass a token via GIT_CONFIG_* just as garimpo-worker does:
 basic="$(printf 'x-access-token:%s' "$(gh auth token)" | base64 -w0)"
 docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges \
   -e GIT_TERMINAL_PROMPT=0 \
