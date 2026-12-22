@@ -4158,7 +4158,7 @@ fn keep_offered_reservation(
     current: Option<crate::queries::ci_workers::WorkerBudgetReservation>,
     next: Option<crate::queries::ci_workers::WorkerBudgetReservation>,
 ) -> Option<crate::queries::ci_workers::WorkerBudgetReservation> {
-    next.or_else(|| current.filter(|reservation| round.was_offered(reservation.job_id)))
+    current.filter(|reservation| round.was_offered(reservation.job_id)).or(next)
 }
 
 async fn place_in_lane(
@@ -4196,8 +4196,9 @@ async fn place_in_lane(
         crate::queries::placement::Round::load(connection, worker_id, active, lane, false, &jobs)
             .await?;
     let mut chosen = None;
-    for candidate in candidates {
-        match round.judge(connection, &candidate.placement, candidate.queued_at).await? {
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let position = crate::queries::placement::QueuePosition::at(index);
+        match round.judge(connection, &candidate.placement, candidate.queued_at, position).await? {
             crate::queries::placement::Verdict::Offer => {},
             crate::queries::placement::Verdict::NoRoom => {
                 unreachable!("a free slot has room for one job of any size")
@@ -4294,8 +4295,12 @@ async fn lease_budget_build_candidate(
     > = std::collections::BTreeMap::new();
     for _attempt in 0..BUDGET_CLAIM_RETRIES_MAX {
         while let Some(candidate) = candidates.get(judged) {
-            let is_head = judged == 0;
-            match round.judge(connection, &candidate.placement, candidate.queued_at).await? {
+            let position = crate::queries::placement::QueuePosition::at(judged);
+            let is_head = position == crate::queries::placement::QueuePosition::Head;
+            match round
+                .judge(connection, &candidate.placement, candidate.queued_at, position)
+                .await?
+            {
                 crate::queries::placement::Verdict::Offer => {
                     candidates.remove(judged);
                 },
@@ -7084,6 +7089,8 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::leased_expected_memory_mib
                     .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
+                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::leased_expected_cores_millicores
                     .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),

@@ -4258,6 +4258,11 @@ trusted_authors = ["{bot}", "{person}"]
         serde_json::to_vec(&body).unwrap()
     };
 
+    let by_stranger = pull_request("synchronize", "stranger", "User", "7");
+    let (status, _) = post_webhook(&harness, "pull_request", by_stranger).await;
+    assert_eq!(status, 403, "a stranger's push starts nothing");
+    assert_eq!(pusher("7").await, None, "a stranger's push cannot claim a commit");
+
     for (event, body, digit, expected) in [
         ("push", push("fix", bot, Some("Bot"), "1"), "1", Some("bot")),
         ("pull_request", pull_request("opened", person, "User", "1"), "1", Some("bot")),
@@ -4269,6 +4274,7 @@ trusted_authors = ["{bot}", "{person}"]
         ("push", push("main", person, Some("User"), "5"), "5", Some("person")),
         ("push", push("fix", bot, Some("Bot"), "5"), "5", Some("person")),
         ("push", push("main", person, None, "6"), "6", Some("unknown")),
+        ("pull_request", pull_request("synchronize", bot, "Bot", "7"), "7", Some("bot")),
     ] {
         let (status, _) = post_webhook(&harness, event, body).await;
         assert!(status.is_success(), "{event} of {digit} returned {status}");

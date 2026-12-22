@@ -35,6 +35,25 @@ $$;
 CREATE TRIGGER commit_pushes_immutable BEFORE UPDATE ON commit_pushes
   FOR EACH ROW EXECUTE FUNCTION commit_pushes_immutable();
 
+CREATE FUNCTION ci_code_projects_valid(slugs TEXT[]) RETURNS BOOLEAN LANGUAGE sql IMMUTABLE AS $$
+  SELECT
+    array_ndims(slugs) IS NULL
+    OR (
+      array_ndims(slugs) = 1
+      AND cardinality(slugs) <= 64
+      AND array_position(slugs, NULL) IS NULL
+      AND (
+        SELECT count(*) = cardinality(slugs)
+          FROM (
+            SELECT DISTINCT slug
+              FROM unnest(slugs) AS slug
+             WHERE slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$'
+               AND octet_length(slug) <= 64
+          ) AS valid_slugs
+      )
+    )
+$$;
+
 CREATE TYPE worker_code_rule AS ENUM ('any_run', 'person_pushed', 'named_projects');
 
 ALTER TABLE workers ADD COLUMN code_rule worker_code_rule, ADD COLUMN code_projects TEXT[];
@@ -47,10 +66,7 @@ ALTER TABLE workers
   ALTER COLUMN code_rule SET NOT NULL,
   ADD CONSTRAINT workers_code_projects_only_when_named CHECK (
     (code_rule = 'named_projects') = (code_projects IS NOT NULL)
-    AND (
-      code_projects IS NULL
-      OR (cardinality(code_projects) <= 64 AND array_position(code_projects, NULL) IS NULL)
-    )
+    AND (code_projects IS NULL OR ci_code_projects_valid(code_projects))
   );
 
 ALTER TABLE pairing_tokens ADD COLUMN code_rule worker_code_rule, ADD COLUMN code_projects TEXT[];
@@ -63,10 +79,7 @@ ALTER TABLE pairing_tokens
   ALTER COLUMN code_rule SET NOT NULL,
   ADD CONSTRAINT pairing_tokens_code_projects_only_when_named CHECK (
     (code_rule = 'named_projects') = (code_projects IS NOT NULL)
-    AND (
-      code_projects IS NULL
-      OR (cardinality(code_projects) <= 64 AND array_position(code_projects, NULL) IS NULL)
-    )
+    AND (code_projects IS NULL OR ci_code_projects_valid(code_projects))
   );
 
 CREATE FUNCTION pairing_tokens_code_rule_immutable() RETURNS TRIGGER LANGUAGE plpgsql AS $$

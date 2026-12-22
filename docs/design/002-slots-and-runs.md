@@ -159,7 +159,8 @@ by the worker that asked, which goes on with the next job in lease order.
   its limits.
 - **Budget skips:** passing over an offered job is not a skip and does not count toward `K`. If the
   worker holds a reservation for the offered job, it keeps the reservation with the same count, and
-  the reservation doesn't block its other jobs while the offer lasts.
+  the reservation doesn't block its other jobs while the offer lasts. The worker holds one
+  reservation, so skips of the next job are not counted until the offer ends.
 - **Deploy and batch jobs** are never offered.
 
 A job that every able worker's code rule refuses stays in the queue. It takes no turn from the jobs

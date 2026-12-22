@@ -8,7 +8,7 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 const GIB: u32 = 1_024;
 
 struct Fleet {
-    _test_database: database::testing::TestDatabase,
+    test_database: database::testing::TestDatabase,
     pool: database::Pool,
     _close: database_runtime::Closer,
     clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
@@ -98,7 +98,7 @@ impl Fleet {
         else {
             return Err(format!("expected upserted project, got {outcome:?}").into());
         };
-        Ok(Self { _test_database: test_database, pool, _close: close, clock, project: project.id })
+        Ok(Self { test_database, pool, _close: close, clock, project: project.id })
     }
 
     fn advance(&self, seconds: u64) {
@@ -331,6 +331,75 @@ impl Fleet {
         }))
     }
 
+    async fn reserve(
+        &self,
+        worker: database::types::WorkerId,
+        job: &str,
+        skips: i16,
+    ) -> TestResult {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let reserved = client
+            .execute(
+                "UPDATE workers
+                    SET budget_reserved_job_id =
+                          (SELECT id FROM jobs WHERE name = $2::text AND state = 'queued'),
+                        budget_reserved_skips = $3::smallint
+                  WHERE id = $1",
+                &[&*worker, &job, &skips],
+            )
+            .await?;
+        assert_eq!(reserved, 1);
+        Ok(())
+    }
+
+    async fn reservation(
+        &self,
+        worker: database::types::WorkerId,
+    ) -> Result<Option<(String, i16)>, Box<dyn std::error::Error>> {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let row = client
+            .query_opt(
+                "SELECT jobs.name::text, workers.budget_reserved_skips::smallint
+                   FROM workers JOIN jobs ON jobs.id = workers.budget_reserved_job_id
+                  WHERE workers.id = $1",
+                &[&*worker],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    }
+
+    async fn cancel(&self, run: database::types::RunId) -> TestResult {
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::cancel_run(
+                    connection,
+                    run,
+                    database::types::RunCancelReason::UserRequested,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+        Ok(())
+    }
+
+    async fn rerun(&self, run: database::types::RunId) -> TestResult {
+        let mode = database::queries::ci_runs::RerunRunMode::All;
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_run(connection, run, mode).await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+        Ok(())
+    }
+
     async fn waits(
         &self,
         run: database::types::RunId,
@@ -388,18 +457,7 @@ impl Fleet {
                 .await
             })
             .await?;
-        let _ = self
-            .pool
-            .write(async |connection| {
-                database::queries::ci_runs::cancel_run(
-                    connection,
-                    run,
-                    database::types::RunCancelReason::UserRequested,
-                )
-                .await
-            })
-            .await?;
-        Ok(())
+        self.cancel(run).await
     }
 }
 
@@ -765,5 +823,131 @@ async fn an_evaluation_cannot_drop_the_labels_that_its_project_requires() -> Tes
     assert_eq!(jobs[0].required_labels.to_strings(), ["nix", "homelab-2"]);
     assert_eq!(fleet.ask(other).await?, None);
     assert!(fleet.ask(worker).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reservation_for_a_later_job_does_not_stop_the_job_ahead_of_it() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "large", (6, 4)).await?;
+    fleet.succeeded_on(worker, 91, "small", (1, 1)).await?;
+    fleet.set_budget(worker, 8, 8).await?;
+    fleet.heartbeat(worker, Some(free(16, 16))).await?;
+    fleet.run(1, vec![build("large")?, build("small")?]).await?;
+    fleet.reserve(worker, "small", 4).await?;
+
+    let (name, _) = fleet.ask(worker).await?.ok_or("the head of the queue fits")?;
+    assert_eq!(name, "large");
+    assert_eq!(fleet.reservation(worker).await?, Some(("small".to_owned(), 4)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_larger_than_the_budget_starts_only_at_the_head_of_the_queue() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "head", (6, 2)).await?;
+    fleet.succeeded_on(worker, 91, "oversized", (12, 2)).await?;
+    fleet.succeeded_on(worker, 92, "small", (1, 1)).await?;
+    fleet.set_budget(worker, 8, 8).await?;
+    fleet.heartbeat(worker, Some(free(4, 8))).await?;
+    fleet.run(1, vec![build("head")?, build("oversized")?, build("small")?]).await?;
+
+    let (name, _) = fleet.ask(worker).await?.ok_or("the small job fits beside the queue")?;
+    assert_eq!(name, "small");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rerun_of_an_offered_job_can_be_offered_again() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let empty = fleet.pair_any("empty").await?;
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(full).await?, None);
+    fleet.cancel(run).await?;
+    fleet.advance(20);
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+    fleet.rerun(run).await?;
+
+    assert_eq!(fleet.ask(full).await?, None, "the old offer belongs to the cancelled attempt");
+    assert_eq!(fleet.waits(run).await?, [Some("offered to empty for up to 15 s".to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reservation_keeps_its_count_while_its_job_is_offered() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let solo = fleet.pair_any("solo").await?;
+    let large = fleet.pair_any("large").await?;
+    for (seed, name, size) in [(90, "first", (2, 2)), (91, "second", (6, 2)), (92, "tiny", (1, 1))]
+    {
+        fleet.succeeded_on(large, seed, name, size).await?;
+    }
+    fleet.set_budget(solo, 8, 8).await?;
+    fleet.heartbeat(solo, Some(free(4, 8))).await?;
+    fleet.heartbeat(large, Some(free(60, 32))).await?;
+    let only_solo = |name: &str| {
+        let labels = vec!["nix".to_owned(), "solo".to_owned()];
+        job(name, database::types::JobKind::NixBuild, labels)
+    };
+    fleet.run(1, vec![build("first")?, only_solo("second")?, only_solo("tiny")?]).await?;
+    fleet.reserve(solo, "first", 3).await?;
+
+    assert_eq!(fleet.ask(solo).await?.map(|(name, _)| name).as_deref(), Some("tiny"));
+    assert_eq!(fleet.reservation(solo).await?, Some(("first".to_owned(), 3)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_migration_keeps_paired_workers_and_reads_pushers_from_earlier_runs() -> TestResult {
+    let fleet = Fleet::new().await?;
+    fleet.pair_any("homelab-2").await?;
+    fleet.run(1, vec![build("manual")?]).await?;
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    client
+        .batch_execute(
+            "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, base_sha,
+               pr_number, actor, state, version, created_at, updated_at, pr_sender_is_bot)
+             SELECT uuidv7(), project_id, event::run_trigger_event, ref, repeat(digit, 40), base,
+               number, earlier.actor, state, version, created_at, updated_at, is_bot
+             FROM runs, (VALUES
+               ('push', 'refs/heads/main', 'a', NULL, NULL, 'owner', NULL),
+               ('push', 'refs/heads/main', 'b', NULL, NULL, 'stitch[bot]', NULL),
+               ('push', 'refs/heads/main', 'c', NULL, NULL, 'owner', NULL),
+               ('pull_request', 'refs/pull/1/head', 'c', repeat('f', 40), 1, 'stitch[bot]', TRUE),
+               ('push', 'refs/tags/v1', 'd', NULL, NULL, 'owner', NULL)
+             ) AS earlier (event, ref, digit, base, number, actor, is_bot)",
+        )
+        .await?;
+    let migration = [
+        include_str!("../../migrations/2026-12-22-000000-0000_cross_worker_placement/down.sql"),
+        include_str!("../../migrations/2026-12-22-000000-0000_cross_worker_placement/up.sql"),
+    ];
+    client.batch_execute(&format!("BEGIN; {} COMMIT;", migration.concat())).await?;
+
+    let pushers = client
+        .query("SELECT left(head_sha::text, 1), pusher::text FROM commit_pushes ORDER BY 1", &[])
+        .await?;
+    let pushers: Vec<(String, String)> =
+        pushers.iter().map(|row| (row.get(0), row.get(1))).collect();
+    let expected = [("a", "person"), ("b", "bot"), ("c", "bot")];
+    assert_eq!(pushers, expected.map(|(sha, pusher)| (sha.to_owned(), pusher.to_owned())));
+    let rules = client
+        .query(
+            "SELECT code_rule::text FROM workers
+             UNION ALL
+             SELECT code_rule::text || cardinality(code_projects) FROM pairing_tokens",
+            &[],
+        )
+        .await?;
+    let rules: Vec<String> = rules.iter().map(|row| row.get(0)).collect();
+    assert_eq!(rules, ["any_run", "named_projects0"]);
     Ok(())
 }

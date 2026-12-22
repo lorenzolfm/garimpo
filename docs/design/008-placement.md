@@ -510,6 +510,7 @@ priority, and it is still the bot's code.
 - The **first** push of a commit in a project counts, and the row is immutable. A person who
   reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
 - `person_pushed` refuses a commit whose pusher is unknown.
+- A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
 - The commit author and message, which the pushed code controls, are never read.
 - "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
 

@@ -24,6 +24,7 @@ ALTER TABLE workers
   DROP COLUMN code_rule;
 
 DROP TYPE worker_code_rule;
+DROP FUNCTION ci_code_projects_valid(TEXT[]);
 
 DROP TABLE commit_pushes;
 DROP FUNCTION commit_pushes_immutable();

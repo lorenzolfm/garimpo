@@ -137,6 +137,18 @@ impl JobSizes {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum QueuePosition {
+    Head,
+    BehindHead,
+}
+
+impl QueuePosition {
+    pub(super) const fn at(index: usize) -> Self {
+        if index == 0 { Self::Head } else { Self::BehindHead }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BuildSeats {
     Fixed {
         free: usize,
@@ -298,11 +310,26 @@ impl Seat {
         }
     }
 
+    fn has_open_room(
+        &self,
+        job: &PlacementJob,
+        lane: crate::types::JobLeaseLane,
+        size: scheduler::PlacementHeadroom,
+    ) -> bool {
+        let is_kept_for_another = lane == crate::types::JobLeaseLane::Build
+            && matches!(
+                self.builds,
+                BuildSeats::Budget { hard_reserved: Some(reserved), .. } if reserved != job.id
+            );
+        !is_kept_for_another && self.has_room(job, lane, size, QueuePosition::Head)
+    }
+
     fn has_room(
         &self,
         job: &PlacementJob,
         lane: crate::types::JobLeaseLane,
         size: scheduler::PlacementHeadroom,
+        position: QueuePosition,
     ) -> bool {
         match lane {
             crate::types::JobLeaseLane::NixEval => {
@@ -314,20 +341,11 @@ impl Seat {
             crate::types::JobLeaseLane::Batch => false,
             crate::types::JobLeaseLane::Build => match self.builds {
                 BuildSeats::Fixed { free, .. } => free > 0,
-                BuildSeats::Budget {
-                    budget,
-                    free,
-                    jobs_free,
-                    idle,
-                    above_floor,
-                    hard_reserved,
-                } => {
+                BuildSeats::Budget { budget, free, jobs_free, idle, above_floor, .. } => {
                     let oversized = size.memory_mib > budget.memory_mib_u32()
                         || size.cores_millicores > budget.cores_millicores_u32();
-                    jobs_free > 0
-                        && above_floor
-                        && hard_reserved.is_none_or(|reserved| reserved == job.id)
-                        && (free.fits(size) || (oversized && idle))
+                    let can_run_alone = oversized && idle && position == QueuePosition::Head;
+                    jobs_free > 0 && above_floor && (free.fits(size) || can_run_alone)
                 },
             },
         }
@@ -696,6 +714,7 @@ impl Round {
         connection: &mut crate::ReadConnection<'_>,
         job: &PlacementJob,
         queued_at: time::OffsetDateTime,
+        position: QueuePosition,
     ) -> Result<Verdict, crate::Error> {
         assert!(
             self.peers.is_empty() || self.facts.accepts(&self.asker.worker, job),
@@ -709,20 +728,21 @@ impl Round {
             return Ok(Verdict::Take(note("only able worker online".to_owned())));
         }
         self.sizes.load(connection, &[job]).await?;
-        Ok(self.decide(job, queued_at, has_able_peer))
+        Ok(self.decide(job, queued_at, position, has_able_peer))
     }
 
     fn decide(
         &mut self,
         job: &PlacementJob,
         queued_at: time::OffsetDateTime,
+        position: QueuePosition,
         has_able_peer: bool,
     ) -> Verdict {
         let lane = self.lane.of(job.kind);
         let size = self.asker.size(job, lane, &self.sizes);
         let asker_has_room = match self.asker.builds {
             BuildSeats::Fixed { .. } => true,
-            BuildSeats::Budget { .. } => self.asker.has_room(job, lane, size),
+            BuildSeats::Budget { .. } => self.asker.has_room(job, lane, size, position),
         };
         let take = |text: String| {
             if asker_has_room { Verdict::Take(note(text)) } else { Verdict::NoRoom }
@@ -757,7 +777,7 @@ impl Round {
             .filter_map(|(index, seat)| {
                 let size = seat.size(job, lane, &self.sizes);
                 let warm = self.facts.has_warm_store(&seat.worker, job);
-                seat.has_room(job, lane, size).then(|| {
+                seat.has_open_room(job, lane, size).then(|| {
                     (seat.rank(size, warm), std::cmp::Reverse(seat.worker.id), index, size, warm)
                 })
             })
@@ -942,7 +962,7 @@ impl WaitingJob<'_> {
         }
         let has_room = running.iter().any(|seat| {
             let size = seat.size(self.job, self.lane, sizes);
-            seat.has_room(self.job, self.lane, size)
+            seat.has_open_room(self.job, self.lane, size)
         });
         if !has_room {
             return Some(with_refusals(self.no_room(&running, sizes)));

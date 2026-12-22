@@ -223,6 +223,31 @@ const REFUSALS: &[(&str, &str, tokio_postgres::error::SqlState)] = &[
         tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION,
     ),
     (
+        "worker naming the same accepted project twice",
+        "UPDATE workers SET code_rule = 'named_projects', code_projects = ARRAY['elo', 'elo']",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker accepting a project whose name is not a slug",
+        "UPDATE workers SET code_rule = 'named_projects', code_projects = ARRAY['Not A Slug']",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker accepting any run with a project list",
+        "UPDATE workers SET code_projects = ARRAY['elo']",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "worker accepting named projects without a list",
+        "UPDATE workers SET code_rule = 'named_projects'",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
+        "pairing token changing whose code it accepts",
+        "UPDATE pairing_tokens SET code_rule = 'person_pushed' WHERE consumed_at IS NULL",
+        tokio_postgres::error::SqlState::CHECK_VIOLATION,
+    ),
+    (
         "second worker reusing already consumed pairing token",
         "INSERT INTO workers (
            code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,

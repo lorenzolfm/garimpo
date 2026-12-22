@@ -3006,16 +3006,18 @@ async fn evaluate_parsed_webhook_in_tx(
         });
     }
 
-    if let Some((head_sha, pusher)) = pushed_commit(event) {
-        database::queries::ci_runs::record_commit_push(connection, project.id, &head_sha, pusher)
-            .await?;
-    }
-
     let effective_trusted: Vec<_> = effective_trusted(&project, trusted_senders)
         .into_iter()
         .map(database::types::GithubActor::as_str)
         .collect();
     let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+    if let Some((head_sha, pusher)) = pushed_commit(event)
+        && (trust == project_config::TrustCheck::Trusted
+            || pusher != database::types::CommitPusher::Person)
+    {
+        database::queries::ci_runs::record_commit_push(connection, project.id, &head_sha, pusher)
+            .await?;
+    }
     let sync_config = if let project_config::WebhookEvent::Push(push) = event {
         let branch = push.branch();
         if branch.is_some()
