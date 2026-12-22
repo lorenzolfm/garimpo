@@ -358,22 +358,6 @@ pub fn classify_stderr_outcome(stderr_tail: &[u8]) -> StderrClassification {
     }
 }
 
-#[must_use]
-pub fn classify_stderr(stderr_tail: &[u8]) -> Option<NixDaemonFailure> {
-    match classify_stderr_outcome(stderr_tail) {
-        StderrClassification::Definite(failure) => Some(failure),
-        StderrClassification::PossibleIpcIoError(_) | StderrClassification::None => None,
-    }
-}
-
-#[must_use]
-pub fn looks_like_daemon_ipc_io_error(stderr_tail: &[u8]) -> Option<String> {
-    match classify_stderr_outcome(stderr_tail) {
-        StderrClassification::PossibleIpcIoError(detail) => Some(detail),
-        StderrClassification::Definite(_) | StderrClassification::None => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use tokio::io::AsyncReadExt as _;
@@ -542,21 +526,27 @@ mod tests {
             "\"/nix/var/nix/daemon-socket/socket\": Connection refused",
         );
         assert!(matches!(
-            crate::nix_daemon::classify_stderr(refused.as_bytes()),
-            Some(crate::nix_daemon::NixDaemonFailure::Unreachable(_))
+            crate::nix_daemon::classify_stderr_outcome(refused.as_bytes()),
+            crate::nix_daemon::StderrClassification::Definite(
+                crate::nix_daemon::NixDaemonFailure::Unreachable(_)
+            )
         ));
 
         let refused_ansi =
             b"\x1b[31;1merror:\x1b[0m cannot connect to socket at '/tmp/s': Connection refused\n";
         assert!(matches!(
-            crate::nix_daemon::classify_stderr(refused_ansi),
-            Some(crate::nix_daemon::NixDaemonFailure::Unreachable(_))
+            crate::nix_daemon::classify_stderr_outcome(refused_ansi),
+            crate::nix_daemon::StderrClassification::Definite(
+                crate::nix_daemon::NixDaemonFailure::Unreachable(_)
+            )
         ));
 
         let disconnected = b"error: Nix daemon disconnected unexpectedly (maybe it crashed?)\n";
         assert!(matches!(
-            crate::nix_daemon::classify_stderr(disconnected),
-            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+            crate::nix_daemon::classify_stderr_outcome(disconnected),
+            crate::nix_daemon::StderrClassification::Definite(
+                crate::nix_daemon::NixDaemonFailure::Disconnected(_)
+            )
         ));
 
         let remote_open = concat!(
@@ -564,8 +554,10 @@ mod tests {
             "error: read of 32768 bytes: Connection reset by peer\n",
         );
         assert!(matches!(
-            crate::nix_daemon::classify_stderr(remote_open.as_bytes()),
-            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+            crate::nix_daemon::classify_stderr_outcome(remote_open.as_bytes()),
+            crate::nix_daemon::StderrClassification::Definite(
+                crate::nix_daemon::NixDaemonFailure::Disconnected(_)
+            )
         ));
 
         let drv_failure = concat!(
@@ -578,17 +570,26 @@ mod tests {
             "\"/nix/var/nix/daemon-socket/socket\": Connection refused\n",
             "       > or the Nix daemon may have crashed\n",
         );
-        assert_eq!(crate::nix_daemon::classify_stderr(drv_failure.as_bytes()), None);
+        assert_eq!(
+            crate::nix_daemon::classify_stderr_outcome(drv_failure.as_bytes()),
+            crate::nix_daemon::StderrClassification::None
+        );
 
         let daemon_crashed_note =
             b"       or the Nix daemon may have crashed while processing request\n";
         assert!(matches!(
-            crate::nix_daemon::classify_stderr(daemon_crashed_note),
-            Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))
+            crate::nix_daemon::classify_stderr_outcome(daemon_crashed_note),
+            crate::nix_daemon::StderrClassification::Definite(
+                crate::nix_daemon::NixDaemonFailure::Disconnected(_)
+            )
         ));
 
         let nul_and_ctrl = b"error: cannot connect to socket at \"/tmp/s\0\x07\": \rrefused\n";
-        let failure = crate::nix_daemon::classify_stderr(nul_and_ctrl).unwrap();
+        let crate::nix_daemon::StderrClassification::Definite(failure) =
+            crate::nix_daemon::classify_stderr_outcome(nul_and_ctrl)
+        else {
+            panic!("expected definite nix daemon failure");
+        };
         let summary = failure.summary("nix flake check -L", "0.2s");
         assert!(!summary.contains('\0'), "{summary:?}");
         assert!(!summary.contains('\x07'), "{summary:?}");
@@ -635,9 +636,14 @@ mod tests {
             .await;
         if let Ok(output) = refused_out {
             assert!(!output.status.success());
-            let classified = crate::nix_daemon::classify_stderr(&output.stderr);
+            let classified = crate::nix_daemon::classify_stderr_outcome(&output.stderr);
             assert!(
-                matches!(classified, Some(crate::nix_daemon::NixDaemonFailure::Unreachable(_))),
+                matches!(
+                    classified,
+                    crate::nix_daemon::StderrClassification::Definite(
+                        crate::nix_daemon::NixDaemonFailure::Unreachable(_)
+                    )
+                ),
                 "stderr was: {}",
                 String::from_utf8_lossy(&output.stderr)
             );
@@ -659,9 +665,14 @@ mod tests {
                 .unwrap();
             dropper.await.unwrap();
             assert!(!dropped_out.status.success());
-            let classified = crate::nix_daemon::classify_stderr(&dropped_out.stderr);
+            let classified = crate::nix_daemon::classify_stderr_outcome(&dropped_out.stderr);
             assert!(
-                matches!(classified, Some(crate::nix_daemon::NixDaemonFailure::Disconnected(_))),
+                matches!(
+                    classified,
+                    crate::nix_daemon::StderrClassification::Definite(
+                        crate::nix_daemon::NixDaemonFailure::Disconnected(_)
+                    )
+                ),
                 "stderr was: {}",
                 String::from_utf8_lossy(&dropped_out.stderr)
             );

@@ -781,29 +781,6 @@ pub(crate) fn decrypt_secrets(
     Ok(resolved)
 }
 
-pub async fn resolve_secrets_for_deploy_ref(
-    pool: &database::Pool,
-    cipher: &seal::Cipher,
-    project_id: database::types::ProjectId,
-    deploy_ref: &database::types::ci::DeployRef,
-) -> Result<Vec<DecryptedSecret>, SecretError> {
-    let limit =
-        std::num::NonZeroU16::new(SECRETS_PER_PROJECT_MAX).unwrap_or_else(|| unreachable!());
-    let deploy_ref = deploy_ref.clone();
-    let stored = pool
-        .read(async move |connection| {
-            database::queries::ci_projects::list_project_secrets_for_deploy_ref(
-                connection,
-                project_id,
-                &deploy_ref,
-                limit,
-            )
-            .await
-        })
-        .await?;
-    decrypt_secrets(cipher, stored).map_err(SecretError::Open)
-}
-
 #[cfg(test)]
 mod tests {
     #[test]
