@@ -184,7 +184,9 @@ client process would grossly under-report build size. The worker uses a three-ti
 strategy:
 
 1. **Tier 1 — Per-build cgroup v2 (`nix.settings.use-cgroups = true`, Linux):**
-   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups = lib.mkDefault true`.
+   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups` by default, with the
+   `cgroups` experimental feature that `nix-daemon` needs to start with it (Nix 2.12 or
+   later; still experimental in 2.36). See [machines.md](../machines.md#cgroups-for-nix-builds).
    While `nix build` runs, the worker locates the forked `nix-daemon <client-pid>` handler
    process (checking `nix-daemon`'s `cgroup.procs` first, then `/proc`), walks its
    descendants via `/proc/<pid>/task/*/children`, and follows any `nix-build-*` path from

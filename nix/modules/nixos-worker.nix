@@ -14,6 +14,8 @@ let
   common = import ./common.nix { inherit lib; };
   workstationMode = common.resolveWorkstationMode cfg.preset (sched.enable || gate.enable);
 
+  cgroupsFeature = "extra-experimental-features = cgroups";
+
   customGateExecutable = common.resolveCustomGateExecutable gate.command;
 
   hasBuiltinGateChecks =
@@ -325,6 +327,8 @@ in
         default = true;
         description = ''
           Provide Nix and Git on PATH and grant access to the host nix-daemon socket.
+          Also run each Nix build in its own cgroup, which turns on the cgroups
+          experimental feature, unless nix.settings.use-cgroups is false.
         '';
       };
 
@@ -637,9 +641,10 @@ in
       (common.cacheSettings cfg)
       (common.nixGcSettings cfg)
       (lib.mkIf cfg.enableNix {
-        use-cgroups = lib.mkDefault true;
+        use-cgroups = lib.mkDefault (lib.hasInfix cgroupsFeature config.nix.extraOptions);
       })
     ];
+    nix.extraOptions = lib.mkIf cfg.enableNix (lib.mkOrder 2000 cgroupsFeature);
     services.garimpo-worker = lib.mkMerge [
       (common.sharedPresetConfig cfg)
       (common.sharedNixGcDefaults cfg)

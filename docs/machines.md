@@ -93,6 +93,22 @@ or `availabilityGate.vetoProcesses`.
 
 Rebuild with `sudo nixos-rebuild switch` and confirm the host appears on `/machines`.
 
+### Cgroups for Nix builds
+
+With `enableNix` (the default), the module turns on `nix.settings.use-cgroups`, so each Nix
+build runs in its own cgroup. The worker then reads the build's exact peak memory and CPU time
+from the kernel, which garimpo uses to size jobs. Without it, the worker samples the build's
+processes, and peak memory can be 5-10% off.
+
+`nix-daemon` refuses to start with `use-cgroups` unless the `cgroups` experimental feature is on.
+Nix has had the feature since 2.12, and it is still experimental in 2.36. The module adds
+`extra-experimental-features = cgroups` as the last line of `nix.extraOptions`, which keeps the
+features the host already sets in `nix.settings` or `nix.extraOptions`.
+
+To opt out, set `nix.settings.use-cgroups = false`. If the host replaces `nix.extraOptions` with
+`lib.mkForce`, `use-cgroups` stays off by default. The macOS module sets neither, because macOS has
+no cgroups.
+
 ## 3. macOS (`darwinModules.garimpo-worker`)
 
 Add `garimpo` as a flake input and import `garimpo.darwinModules.garimpo-worker`.
