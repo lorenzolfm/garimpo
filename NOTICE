@@ -19,3 +19,7 @@ This repository includes third-party work under its own licenses:
 - Icons from Lucide (https://lucide.dev), inlined in Svelte files in frontend/src/
   Copyright (c) 2026 Lucide Icons and Contributors
   ISC License, in licenses/lucide/LICENSE
+
+- An icon from Octicons (https://primer.style/octicons), inlined in a Svelte file in frontend/src/
+  Copyright (c) 2022 GitHub Inc.
+  MIT License, in licenses/octicons/LICENSE
