@@ -153,7 +153,7 @@ systemd stops the unit and every container in it.
 
 When a run needs more than its `memory_mib`, the kernel stops it at that limit, before the owner
 notices. A fuzz run ends. In a mutation run only the largest process dies, because some mutants
-allocate without end: one in elo took 52 GiB in a minute on a run without a limit. `cargo-mutants`
+allocate without end: one in elo took 51 GiB in a minute on a run without a limit. `cargo-mutants`
 counts that mutant as caught and goes on. If the run itself dies, it fails and says that it needed
 more memory.
 

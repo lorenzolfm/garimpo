@@ -782,6 +782,20 @@ none goes back to the queue, and starts again if its slot still lasts. A run tha
 more than its memory fails with that reason, and keeps its results too: the entrypoint copies the
 report out [while the run goes on](006-job-entrypoint.md).
 
+### Sizes and Times, Measured on the Desktop
+
+On 2026-12-22, with 32 threads, 60 GB, and other work running beside it:
+
+| Target | Mutants | Shard measured | Time | Peak memory | New size |
+| --- | --- | --- | --- | --- | --- |
+| `garimpo-mutants` | 6,307 | 1 of 7 (901) | 19 to 21 min | 3.3 GiB | `--jobs 4`, 8 CPUs, 4 GiB |
+| `elo-mutants` | 15,940 | 1 of 31 (515) | 1 h 42 min | 10.4 GiB | `--jobs 4`, 12 CPUs, 14 GiB |
+
+From these, a whole pass takes about 2 h 20 min for garimpo and 52 h for elo. Neither has to fit one
+night: each run takes the next shard, so garimpo is covered every 7 runs and elo every 31. A slot of
+1 hour holds a garimpo shard and one of 3 hours an elo shard. A nightly run therefore doesn't need to
+resume. The shard of a night that is stopped or missed waits for the next pass.
+
 ### Tests
 
 `nixosWorkstationBatch` boots a VM with the real worker, a private registry and a fake control plane.
