@@ -2355,6 +2355,39 @@ async fn finish_skipped_mutation_diff(
     )
 }
 
+fn mutation_stop_reason(
+    context: &crate::agent::Context,
+    job_id: i64,
+    cause: crate::process::StopCause,
+) -> Option<String> {
+    match cause {
+        crate::process::StopCause::GateVetoed => {
+            let veto = context
+                .running_jobs
+                .stopped_for(job_id)
+                .or_else(|| context.gate.current_veto())
+                .map_or_else(|| "the worker's gate".to_owned(), |veto| veto.reason);
+            Some(format!("Stopped early by the worker: {veto}."))
+        },
+        crate::process::StopCause::Shutdown => {
+            Some("Stopped early: the worker shut down.".to_owned())
+        },
+        crate::process::StopCause::TimedOut
+        | crate::process::StopCause::Cancelled
+        | crate::process::StopCause::LeaseLost => None,
+    }
+}
+
+fn out_of_memory_ending(spec: &runner::RunSpec, summary: &str) -> Ending {
+    failed(
+        None,
+        format!(
+            "The kernel stopped the run: it needed more than its {} MiB of memory. {summary}",
+            spec.memory_mib,
+        ),
+    )
+}
+
 async fn finish_mutation(
     context: &crate::agent::Context,
     job_id: i64,
@@ -2365,14 +2398,25 @@ async fn finish_mutation(
     diff_policy: Option<crate::mutation_diff::MutationDiffPolicy>,
     checkout_duration: Option<std::time::Duration>,
 ) -> (Ending, ExecutionStats) {
-    if let Some(
-        cause @ (crate::process::StopCause::Shutdown
-        | crate::process::StopCause::GateVetoed
-        | crate::process::StopCause::LeaseLost),
-    ) = batch.stopped_by
-    {
-        return (Ending::Abandon(cause), ExecutionStats::default());
-    }
+    let released = match batch.stopped_by {
+        Some(crate::process::StopCause::LeaseLost) => {
+            return (
+                Ending::Abandon(crate::process::StopCause::LeaseLost),
+                ExecutionStats::default(),
+            );
+        },
+        Some(
+            cause @ (crate::process::StopCause::Shutdown | crate::process::StopCause::GateVetoed),
+        ) => {
+            if diff_policy.is_some() {
+                return (Ending::Abandon(cause), ExecutionStats::default());
+            }
+            Some(cause)
+        },
+        Some(crate::process::StopCause::TimedOut | crate::process::StopCause::Cancelled) | None => {
+            None
+        },
+    };
     let interrupted = batch.stopped_by.is_some()
         || matches!(
             batch.state,
@@ -2380,6 +2424,7 @@ async fn finish_mutation(
                 | runner::JobState::Cancelled
                 | runner::JobState::Failed { exit_code: Some(130 | 143), .. }
         );
+    let is_partial = interrupted || crate::batch::died_early(&batch.state);
     let allow_missing_outcomes =
         diff_policy.is_some() && !interrupted && matches!(batch.state, runner::JobState::Succeeded);
     let runtime = context.batch.as_ref().unwrap_or_else(|| unreachable!("batch runtime started"));
@@ -2398,25 +2443,37 @@ async fn finish_mutation(
         }
     }
     let artifacts = match tokio::task::spawn_blocking(move || {
-        crate::batch::collect_mutation(&root, &owned, interrupted, allow_missing_outcomes)
+        crate::batch::collect_mutation(&root, &owned, is_partial, allow_missing_outcomes)
     })
     .await
     {
         Ok(Ok(artifacts)) => artifacts,
         Ok(Err(error)) => {
+            if let Some(cause) = released {
+                tracing::warn!(%error, "a stopped mutation run left no readable report");
+                return (Ending::Abandon(cause), ExecutionStats::default());
+            }
             return (failed(None, format!("Mutation report: {error}")), ExecutionStats::default());
         },
         Err(error) => return (infra_failed(error.to_string()), ExecutionStats::default()),
     };
     let report = &artifacts.report;
     let tested = report.total();
-    let summary = crate::mutation_diff::format_mutation_summary(
+    if let Some(cause) = released
+        && tested == 0
+    {
+        return (Ending::Abandon(cause), ExecutionStats::default());
+    }
+    let mut summary = crate::mutation_diff::format_mutation_summary(
         &spec.target_name,
         report,
         artifacts.total,
         diff_policy,
         None,
     );
+    if let Some(reason) = released.and_then(|cause| mutation_stop_reason(context, job_id, cause)) {
+        summary = format!("{reason} {summary}");
+    }
     let mut meta = serde_json::Map::new();
     meta.insert("target".to_owned(), serde_json::json!(spec.target_name));
     meta.insert("tested".to_owned(), serde_json::json!(tested));
@@ -2464,14 +2521,18 @@ async fn finish_mutation(
             );
         }
     }
-    let ending = crate::mutation_diff::classify_mutation_outcome(
-        report,
-        artifacts.total,
-        &batch.state,
-        interrupted,
-        diff_policy,
-        summary,
-    );
+    let ending = if crate::batch::ran_out_of_memory(&batch.state) {
+        out_of_memory_ending(spec, &summary)
+    } else {
+        crate::mutation_diff::classify_mutation_outcome(
+            report,
+            artifacts.total,
+            &batch.state,
+            interrupted,
+            diff_policy,
+            summary,
+        )
+    };
     (
         ending,
         ExecutionStats {
@@ -12942,5 +13003,123 @@ command = "echo publish"
         }
 
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    fn mutation_context(scratch: &std::path::Path) -> (crate::agent::Context, runner::RunSpec) {
+        let mut context = test_context(
+            scratch,
+            "https://github.com".to_owned(),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let data_dir = scratch.join("data");
+        let config = runner::LocalRunnerConfig::new(scratch.join("runs"));
+        context.batch = Some(crate::agent::BatchRuntime {
+            runner: crate::batch::BatchRunner::Local(runner::LocalRunner::new(config).unwrap()),
+            data_dir,
+            schedule: crate::batch::PollSchedule::fixed(std::time::Duration::from_millis(50)),
+        });
+        let spec = runner::RunSpec {
+            run_id: uuid::Uuid::new_v4(),
+            project_slug: "elo".to_owned(),
+            target_name: "elo-mutants".to_owned(),
+            kind: runner::RunKind::Mutation,
+            image: "ghcr.io/lorenzolfm/elo-mutants:main".to_owned(),
+            command: vec!["garimpo-job-run".to_owned()],
+            args: Vec::new(),
+            env: std::collections::BTreeMap::new(),
+            commit_ref: "main".to_owned(),
+            cpu_millicores: std::num::NonZeroU32::new(2_000).unwrap(),
+            memory_mib: std::num::NonZeroU32::new(4_096).unwrap(),
+            deadline_seconds: std::num::NonZeroU32::new(3_600).unwrap(),
+            data_mount_path: "/data".to_owned(),
+            seed_corpus_dir: None,
+        };
+        (context, spec)
+    }
+
+    fn mutation_report(
+        state: runner::JobState,
+        stopped_by: Option<crate::process::StopCause>,
+    ) -> crate::batch::StreamedBatchReport {
+        crate::batch::StreamedBatchReport {
+            handle: "garimpo-run".to_owned(),
+            state,
+            stopped_by,
+            logs: String::new(),
+            corpus_dir: String::new(),
+            corpus_files: 0,
+            corpus_total_bytes: 0,
+            crashes: Vec::new(),
+            libfuzzer_report: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mutation_run_that_tested_nothing_goes_back_to_the_queue_when_the_worker_stops_it() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-mutation-stop").unwrap();
+        let (context, spec) = mutation_context(scratch.path());
+        let elapsed = std::time::Duration::from_secs(60);
+        let reports =
+            scratch.path().join("data").join(format!("projects/elo/reports/{}", spec.run_id));
+        let baseline = r#"{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}"#;
+        for outcomes in [None, Some(baseline)] {
+            if let Some(outcomes) = outcomes {
+                std::fs::create_dir_all(&reports).unwrap();
+                std::fs::write(reports.join("mutants.json"), "[{},{}]").unwrap();
+                std::fs::write(reports.join("outcomes.json"), outcomes).unwrap();
+            }
+            for cause in [
+                crate::process::StopCause::GateVetoed,
+                crate::process::StopCause::Shutdown,
+                crate::process::StopCause::LeaseLost,
+            ] {
+                let batch = mutation_report(runner::JobState::Cancelled, Some(cause));
+                let (ending, _) =
+                    crate::job::finish_mutation(&context, 7, 1, &spec, &batch, elapsed, None, None)
+                        .await;
+                assert_eq!(ending, crate::job::Ending::Abandon(cause));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stopped_mutation_run_says_what_stopped_it() {
+        let scratch = crate::nix::TempDirGuard::create("garimpo-worker-mutation-reason").unwrap();
+        let (context, spec) = mutation_context(scratch.path());
+        let running = context.running_jobs.register(
+            &context.gate.job_cancel_token(),
+            7,
+            crate::workstation::Lane::Batch,
+            None,
+        );
+        running.cancel_token().shed(crate::gate::GateVeto {
+            kind: crate::proto::WorkerGateKind::Process,
+            reason: "process `obs` is running".to_owned(),
+        });
+        let reason = |cause| crate::job::mutation_stop_reason(&context, 7, cause);
+        assert_eq!(
+            reason(crate::process::StopCause::GateVetoed).as_deref(),
+            Some("Stopped early by the worker: process `obs` is running."),
+        );
+        assert_eq!(
+            reason(crate::process::StopCause::Shutdown).as_deref(),
+            Some("Stopped early: the worker shut down."),
+        );
+        assert_eq!(reason(crate::process::StopCause::TimedOut), None);
+
+        let crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
+            failed,
+        )) = crate::job::out_of_memory_ending(&spec, "Tested 3 of 9.")
+        else {
+            panic!("a run without enough memory fails");
+        };
+        assert_eq!(
+            failed.summary_markdown.as_deref(),
+            Some(
+                "The kernel stopped the run: it needed more than its 4096 MiB of memory. \
+                 Tested 3 of 9."
+            ),
+        );
     }
 }

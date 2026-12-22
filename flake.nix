@@ -1435,6 +1435,7 @@
 
           moduleChecks = import ./nix/modules/checks.nix {
             inherit self nixpkgs pkgs;
+            runnerEntrypoint = runnerEntrypointBundle.package;
           };
 
           sharedCiChecks =

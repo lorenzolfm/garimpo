@@ -114,6 +114,12 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn slot_worker_name(
+            target_run_id: diesel::sql_types::BigInt,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
+    }
+
+    diesel::define_sql_function! {
         fn job_queued_at(
             run_id: diesel::sql_types::BigInt,
             dependencies: diesel::sql_types::Array<
