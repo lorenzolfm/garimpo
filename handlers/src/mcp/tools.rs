@@ -1135,6 +1135,7 @@ pub(crate) struct McpWorkerOutput {
     pub(crate) budget_leasing: bool,
     pub(crate) budget: Option<McpWorkerBudgetOutput>,
     pub(crate) supports_budget_leasing: bool,
+    pub(crate) owner_budget: Option<String>,
     pub(crate) code_rule: String,
     pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
@@ -2305,6 +2306,10 @@ pub(crate) async fn execute(
                         budget_leasing: item.worker.budget_leasing_enabled.is_some(),
                         budget,
                         supports_budget_leasing: item.worker.supports_budget_leasing.is_some(),
+                        owner_budget: item
+                            .worker
+                            .owner_budget
+                            .map(|applies| applies.as_str().to_owned()),
                         code_rule: item.worker.code_rule.as_str().to_owned(),
                         code_projects: item
                             .worker

@@ -25,6 +25,8 @@ export type WorkerBudgetView = {
   memoryFloorMib: number;
 };
 
+export type OwnerBudgetName = "away" | "present" | "suspended";
+
 export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
 export type CodeRuleKind = (typeof CODE_RULE_KINDS)[number];
 
@@ -42,6 +44,7 @@ export type WorkerView = {
   budgetLeasing?: boolean;
   budget?: WorkerBudgetView | null;
   supportsBudgetLeasing?: boolean;
+  ownerBudget?: OwnerBudgetName | null;
   codeRule?: CodeRuleView;
   os: string;
   arch: string;
@@ -357,7 +360,7 @@ export function formatWorkerHeadroom(
 }
 
 export function formatWorkerBudget(
-  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing">,
+  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing" | "ownerBudget">,
 ): string | null {
   if (worker.budget === null || worker.budget === undefined) {
     return null;
@@ -372,7 +375,17 @@ export function formatWorkerBudget(
   if (worker.supportsBudgetLeasing === false) {
     return `budget waiting on worker upgrade (${summary})`;
   }
-  return `budget ${summary}`;
+  switch (worker.ownerBudget) {
+    case "away":
+      return `budget while its owner is away: ${summary}`;
+    case "present":
+      return `budget while its owner uses it: ${summary}`;
+    case "suspended":
+      return `no jobs while its owner uses it (away: ${summary})`;
+    case null:
+    case undefined:
+      return `budget ${summary}`;
+  }
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

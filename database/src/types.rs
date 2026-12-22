@@ -74,6 +74,7 @@ pub use self::enums::WorkerArch;
 pub use self::enums::WorkerCodeRule;
 pub use self::enums::WorkerGateKind;
 pub use self::enums::WorkerOs;
+pub use self::enums::WorkerOwnerBudget;
 pub use self::enums::WorkerStatus;
 pub use self::ids::AdminAuthAttemptId;
 pub use self::ids::AdminLogId;
