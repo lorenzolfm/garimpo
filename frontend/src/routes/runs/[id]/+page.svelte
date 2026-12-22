@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import { viewerZone } from "$lib/viewer-zone";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -161,6 +162,7 @@
   let paused = $state(false);
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
+  let showTimes = $state(false);
   let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyRequestId = 0;
@@ -623,7 +625,10 @@
   }
 
   async function copyLogs(job: JobView) {
-    const text = joinJobLogText(logs[job.id]);
+    const text = joinJobLogText(
+      logs[job.id],
+      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
+    );
     if (text.length === 0) {
       return;
     }
@@ -2026,6 +2031,7 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
+              bind:showTimes
               selectedLines={lineTarget?.jobId === selectedJob.id
                 ? {
                     jobId: lineTarget.jobId,
