@@ -1,5 +1,7 @@
 [nix]
 systems = ["x86_64-linux"]
+eval_workers = 1
+max_memory_size_mib = 6144
 extra_outputs = [
   "packages.{system}.deploy",
   "packages.{system}.runnerEntrypoint",
