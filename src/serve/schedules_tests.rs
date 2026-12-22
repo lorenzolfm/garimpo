@@ -349,6 +349,7 @@ async fn schedules_grpc_end_to_end_lifecycle_auth_and_audit_log() {
     let opened_body =
         seal::testing::cipher().open::<seal::AdminLog, Vec<u8>, _>(sealed_body.as_slice()).unwrap();
     let audit_json: serde_json::Value = serde_json::from_slice(&opened_body).unwrap();
+    assert_eq!(audit_json["project_public_id"], project.public_id);
     assert_eq!(audit_json["time_zone"], "America/Sao_Paulo");
     assert_eq!(audit_json["days_of_week"]["monday"], true);
     assert_eq!(audit_json["days_of_week"]["sunday"], true);

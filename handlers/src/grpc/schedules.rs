@@ -247,6 +247,11 @@ struct ScheduleFields<'a> {
     shard_count: Option<u32>,
 }
 
+enum ScheduleTarget<'a> {
+    Project { public_id: &'a str },
+    Schedule { public_id: &'a str },
+}
+
 struct ParsedScheduleFields {
     kind: features::schedules::ScheduleKindRequest,
     capacity_unit: database::types::CapacityUnitId,
@@ -257,11 +262,15 @@ struct ParsedScheduleFields {
 }
 
 fn schedule_audit_body(
-    id_key: &str,
-    id_value: &str,
+    target: &ScheduleTarget<'_>,
     fields: &ScheduleFields<'_>,
 ) -> serde_json::Value {
-    let mut body = serde_json::json!({
+    let (target_key, target_public_id) = match target {
+        ScheduleTarget::Project { public_id } => ("project_public_id", public_id),
+        ScheduleTarget::Schedule { public_id } => ("public_id", public_id),
+    };
+    serde_json::json!({
+        (target_key): target_public_id,
         "kind": fields.kind.as_str(),
         "capacity_unit": fields.capacity_unit,
         "days_of_week": {
@@ -278,11 +287,7 @@ fn schedule_audit_body(
         "duration_seconds": fields.duration_seconds,
         "enabled": fields.enabled,
         "shard_count": fields.shard_count,
-    });
-    if let Some(object) = body.as_object_mut() {
-        object.insert(id_key.to_owned(), serde_json::Value::from(id_value));
-    }
-    body
+    })
 }
 
 fn parse_schedule_fields(
@@ -416,7 +421,10 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             enabled: req.enabled,
             shard_count: req.shard_count,
         };
-        let audit_body = schedule_audit_body("project_public_id", &req.project_public_id, &fields);
+        let audit_body = schedule_audit_body(
+            &ScheduleTarget::Project { public_id: &req.project_public_id },
+            &fields,
+        );
         self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
             let project_public_id =
                 crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
@@ -479,7 +487,8 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
             enabled: req.enabled,
             shard_count: req.shard_count,
         };
-        let audit_body = schedule_audit_body("public_id", &req.public_id, &fields);
+        let audit_body =
+            schedule_audit_body(&ScheduleTarget::Schedule { public_id: &req.public_id }, &fields);
         self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
             let parsed = parse_schedule_fields(&fields)?;
