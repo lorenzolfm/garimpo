@@ -4,6 +4,11 @@
 
 Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
 
+## Quick start
+
+To run garimpo yourself, follow [docs/quickstart.md](docs/quickstart.md), or give it to your AI agent.
+[llms.txt](llms.txt) points an agent to it and to the reference docs.
+
 ## Goals
 
 1. **Order-of-magnitude faster PR CI** (target: 1–3 min per PR instead of 10–90 min) at **$0/month** marginal infra cost.

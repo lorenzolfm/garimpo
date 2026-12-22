@@ -117,6 +117,11 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   the two budgets, shedding, a hard veto and `garimpo-worker-ctl`)
 - `nixosWorkstationBatch` (Linux): `nix build .#checks.<sys>.nixosWorkstationBatch` (a VM with the
   real worker, its Podman and a private registry: confinement, limits and results of mutation runs)
+- `quickstart` (Linux): `nix build .#checks.<sys>.quickstart` (boots two VMs and follows
+  `docs/quickstart.md` with its own files and commands, the real server, web app and workers, and
+  `scripts/fake-github.py`, up to a deploy with a secret; slower without `/dev/kvm`)
+- `quickstartFlags` (Linux): `nix build .#checks.<sys>.quickstartFlags` (each command, option,
+  setting and worker module in `docs/quickstart.md` still exists)
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)

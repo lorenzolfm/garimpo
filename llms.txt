@@ -1,0 +1,27 @@
+# garimpo
+
+> Self-hosted CI for repositories with a Nix flake. A server receives GitHub webhooks and stores
+> runs in Postgres. Workers on your own machines build the flake's checks and run the steps in
+> `ci.toml`. Agents read runs and logs through MCP.
+
+To set up garimpo for somebody, follow the quick start from top to bottom. It has the exact files
+and commands, and a check after each step.
+
+- [Quick start](docs/quickstart.md): server, GitHub App, first worker, first repository, MCP, and
+  the commonest failures
+
+## Reference
+
+- [Machines](docs/machines.md): the NixOS and macOS worker modules, presets and pairing
+- [Worker](docs/worker.md): `ci.toml`, steps with secrets, caches and how jobs run
+- [Projects file](docs/gitops-runbook.md): every field of `projects.toml`
+- [MCP server](docs/mcp.md): tokens, scopes, limits and every tool
+- [Remote CLI](docs/cli.md): `garimpo-cli`, a client for runs and logs
+- [Security policy](docs/security-policy.md): what is trusted and what isn't
+
+## Optional
+
+- [Observability](docs/observability.md): metrics, logs and traces
+- [CI insights](docs/ci-insights.md): tracked changes in CI speed
+- [Analyst](docs/analyst.md): an agent that studies one project
+- [Agent guide](AGENTS.md): how to change garimpo itself
