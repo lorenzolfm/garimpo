@@ -1873,9 +1873,12 @@ async fn worker_list(
             .map_err(|error| format!("admin worker list: {error}"))?;
     for worker in workers {
         let role = if worker.fallback { "\tfallback" } else { "" };
+        let owner = worker
+            .owner_budget
+            .map_or_else(String::new, |applies| format!("\t{} budget", applies.as_str()));
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),

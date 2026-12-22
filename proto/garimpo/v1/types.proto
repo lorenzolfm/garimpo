@@ -26,6 +26,14 @@ enum WorkerGateKind {
   WORKER_GATE_KIND_MEMORY = 8;
   WORKER_GATE_KIND_CONFLICT_UNIT = 9;
   WORKER_GATE_KIND_CUSTOM = 10;
+  WORKER_GATE_KIND_PRESSURE = 11;
+}
+
+enum WorkerOwnerBudget {
+  WORKER_OWNER_BUDGET_UNSPECIFIED = 0;
+  WORKER_OWNER_BUDGET_AWAY = 1;
+  WORKER_OWNER_BUDGET_PRESENT = 2;
+  WORKER_OWNER_BUDGET_SUSPENDED = 3;
 }
 
 message WorkerGateState {
@@ -308,6 +316,7 @@ message Worker {
   optional WorkerBudget budget = 20;
   bool supports_budget_leasing = 21;
   WorkerCodeRule code_rule = 22;
+  optional WorkerOwnerBudget owner_budget = 23;
 }
 
 message ProjectNames {

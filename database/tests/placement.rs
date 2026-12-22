@@ -219,6 +219,35 @@ impl Fleet {
     }
 
     async fn heartbeat(&self, worker: database::types::WorkerId, free: Option<Free>) -> TestResult {
+        let report = database::queries::ci_workers::WorkerBudgetReport::Supported;
+        self.heartbeat_with(worker, free, report).await
+    }
+
+    async fn heartbeat_for_owner(
+        &self,
+        worker: database::types::WorkerId,
+        free: Free,
+        applies: database::types::WorkerOwnerBudget,
+        (cores, memory_gib): (u32, u32),
+    ) -> TestResult {
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            cores * 1_000,
+            memory_gib * GIB,
+            Some(8),
+            Some(256),
+        )?;
+        let report = database::queries::ci_workers::WorkerBudgetReport::SetByOwner(
+            database::queries::ci_workers::OwnerBudget { applies, budget },
+        );
+        self.heartbeat_with(worker, Some(free), report).await
+    }
+
+    async fn heartbeat_with(
+        &self,
+        worker: database::types::WorkerId,
+        free: Option<Free>,
+        report: database::queries::ci_workers::WorkerBudgetReport,
+    ) -> TestResult {
         let headroom = free
             .map(|free| {
                 database::queries::ci_workers::WorkerHeadroom::try_from_raw(
@@ -244,13 +273,57 @@ impl Fleet {
                     None,
                     None,
                     headroom.as_ref(),
-                    true,
+                    report,
                 )
                 .await
             })
             .await?;
         assert!(matches!(outcome, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
         Ok(())
+    }
+
+    async fn shed(
+        &self,
+        worker: database::types::WorkerId,
+    ) -> Result<i16, Box<dyn std::error::Error>> {
+        self.shed_for(worker, database::types::WorkerGateKind::Memory, None).await
+    }
+
+    async fn shed_for(
+        &self,
+        worker: database::types::WorkerId,
+        kind: database::types::WorkerGateKind,
+        disk_free_mib: Option<i64>,
+    ) -> Result<i16, Box<dyn std::error::Error>> {
+        let leased = self
+            .ask_lane(worker, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+            .ok_or("the worker takes the job before it sheds it")?;
+        let gate = database::queries::ci_runs::GateReleaseInput::try_new(
+            database::queries::ci_runs::GateStop::Shed,
+            kind,
+            database::types::ci::GateReason::parse("low memory")?,
+            disk_free_mib.map(database::types::NonNegativeBigint::try_from).transpose()?,
+        )?;
+        let lease = leased.lease_id;
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::release_lease_with_gate(
+                    connection,
+                    worker,
+                    leased.job.id,
+                    lease,
+                    database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt,
+                    Some(&gate),
+                )
+                .await
+            })
+            .await?;
+        let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job, .. } = outcome else {
+            return Err(format!("expected a requeued job, got {outcome:?}").into());
+        };
+        Ok(job.max_attempts.get() - *job.attempt)
     }
 
     async fn pushed_by(&self, seed: u32, pusher: database::types::CommitPusher) -> TestResult {
@@ -951,4 +1024,105 @@ async fn the_migration_keeps_paired_workers_and_reads_pushers_from_earlier_runs(
     let rules: Vec<String> = rules.iter().map(|row| row.get(0)).collect();
     assert_eq!(rules, ["any_run", "named_projects0"]);
     Ok(())
+}
+
+#[tokio::test]
+async fn a_shed_job_keeps_its_attempts_and_stays_away_from_its_worker_for_a_while() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+
+    let retries = fleet.shed(desktop).await?;
+    assert!(retries > 0);
+    for minutes in [10, 20, 40] {
+        fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+        assert_eq!(fleet.ask(desktop).await?, None, "it must not come straight back");
+        assert_eq!(
+            fleet.waits(run).await?,
+            [Some(format!(
+                "held from desktop for {minutes} more min after it was shed (low memory)"
+            ))]
+        );
+        fleet.advance(minutes * 60 - 1);
+        fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+        assert_eq!(fleet.ask(desktop).await?, None);
+        fleet.advance(1);
+        fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+        assert_eq!(fleet.shed(desktop).await?, retries, "a shed job keeps its retries");
+    }
+
+    let homelab = fleet.pair_any("homelab-2").await?;
+    fleet.heartbeat(homelab, Some(free(8, 4))).await?;
+    let (name, _) = fleet.ask(homelab).await?.ok_or("any other worker takes it at once")?;
+    assert_eq!(name, "test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_that_recovers_does_not_end_the_hold_of_a_shed_job() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    fleet.run(1, vec![build("test")?]).await?;
+    let full = Some(10_000);
+    fleet.shed_for(desktop, database::types::WorkerGateKind::Disk, full).await?;
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    assert_eq!(fleet.ask(desktop).await?, None, "the disk has room again, but the hold stays");
+    fleet.advance(10 * 60);
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    assert!(fleet.ask(desktop).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_budget_that_the_owner_set_for_now_decides_what_fits() -> TestResult {
+    let present = database::types::WorkerOwnerBudget::Present;
+    let away = database::types::WorkerOwnerBudget::Away;
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.succeeded_on(desktop, 90, "big", (6, 2)).await?;
+    fleet.succeeded_on(desktop, 91, "small", (1, 1)).await?;
+    let machine = free(48, 24);
+
+    fleet.heartbeat_for_owner(desktop, machine, present, (2, 4)).await?;
+    fleet.run(1, vec![build("big")?, build("small")?]).await?;
+    let (name, _) = fleet.ask(desktop).await?.ok_or("the small job fits beside the owner")?;
+    assert_eq!(name, "small");
+    assert_eq!(fleet.ask(desktop).await?, None, "an oversized job never runs beside the owner");
+
+    fleet.heartbeat_for_owner(desktop, machine, away, (8, 16)).await?;
+    let (name, _) = fleet.ask(desktop).await?.ok_or("the away budget holds the big job")?;
+    assert_eq!(name, "big");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_operator_cannot_change_a_budget_that_the_owner_sets() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    let away = database::types::WorkerOwnerBudget::Away;
+    fleet.heartbeat_for_owner(desktop, free(48, 24), away, (8, 16)).await?;
+    let budget =
+        database::queries::ci_workers::WorkerBudget::try_from_raw(1_000, GIB, Some(1), None)?;
+    let patch = database::queries::ci_workers::WorkerUpdate {
+        scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+            budget,
+            enable: Some(true),
+        },
+        ..Default::default()
+    };
+    let outcome = fleet
+        .pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(connection, desktop, &patch).await
+        })
+        .await?;
+    assert!(matches!(
+        outcome,
+        database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(_)
+    ));
+
+    fleet.heartbeat(desktop, Some(free(48, 24))).await?;
+    fleet.set_budget(desktop, 1, 1).await
 }
