@@ -3368,7 +3368,10 @@ async fn evaluate_parsed_webhook_in_tx(
             && create_input.trigger.pr_sender_is_bot() == Some(true))
             && crate::ci_runs::release_run_in_tx(connection, existing_run_id).await?.is_some()
         {
-            tracing::info!(run_id = *existing_run_id, "a person's webhook started the held run");
+            tracing::info!(
+                run_id = *existing_run_id,
+                "a deduplicated webhook started the held run"
+            );
         }
         if sync_config {
             enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;

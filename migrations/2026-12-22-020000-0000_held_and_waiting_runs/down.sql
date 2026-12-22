@@ -203,8 +203,12 @@ END
 $$;
 
 ALTER TABLE runs DISABLE TRIGGER runs_state_transition;
+ALTER TABLE runs DISABLE TRIGGER assign_run_priority;
 UPDATE runs SET state = 'running' WHERE state = 'waiting';
 UPDATE runs SET state = 'pending' WHERE state = 'held';
+UPDATE runs SET priority = 'low'
+WHERE priority = 'normal' AND released_at IS NOT NULL AND pr_prior_human_push IS NULL;
+ALTER TABLE runs ENABLE TRIGGER assign_run_priority;
 ALTER TABLE runs ENABLE TRIGGER runs_state_transition;
 
 CREATE OR REPLACE FUNCTION runs_state_transition() RETURNS TRIGGER LANGUAGE plpgsql AS $$

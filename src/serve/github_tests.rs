@@ -8674,6 +8674,26 @@ async fn turning_the_setting_on_holds_pending_bot_runs_and_trigger_run_starts_th
     assert_eq!(response["result"]["isError"], false, "{response}");
     let released = assert_run_queued(&mut control, runs[0]).await;
     assert_eq!(released.priority(), crate::proto::RunPriority::Normal);
+    for run_id in &runs {
+        let response = crate::serve::mcp_tests::call_tool(
+            &router,
+            &writer,
+            "get_run",
+            serde_json::json!({ "run_id": run_id.to_string() }),
+        )
+        .await;
+        let run = &crate::serve::mcp_tests::tool_json(&response)["run"];
+        let expected = if *run_id == runs[0] {
+            ("pending", "normal", "started_by_person")
+        } else if *run_id == runs[1] {
+            ("held", "low", "bot_sender")
+        } else {
+            ("pending", "normal", "human_sender")
+        };
+        assert_eq!(run["state"], expected.0, "{run}");
+        assert_eq!(run["priority"], expected.1, "{run}");
+        assert_eq!(run["priority_reason"], expected.2, "{run}");
+    }
 
     let project_id = released.project_id;
     let request = crate::proto::TriggerRunRequest {

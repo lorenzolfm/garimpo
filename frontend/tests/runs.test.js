@@ -488,6 +488,16 @@ describe("run detail page", () => {
     assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
     assert.equal(label(true), "low priority (bot sender)");
     assert.equal(label(undefined), "low priority (sender type unavailable)");
+    assert.equal(
+      runsLib.runPriorityLabel({
+        ...baseRun,
+        supersededByRunId: null,
+        trigger: "pull_request",
+        priority: "normal",
+        prSenderIsBot: true,
+      }),
+      "normal priority (started by a person)",
+    );
 
     const { body } = render(runDetailPage, {
       props: {
