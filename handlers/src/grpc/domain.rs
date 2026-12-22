@@ -233,6 +233,7 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
         wait_reason: None,
+        placement: row.placement.as_deref().map(str::to_owned),
         measured_size: None,
         expected_size: None,
     }

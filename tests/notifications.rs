@@ -52,6 +52,7 @@ impl Harness {
         let issued = features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_secs(600),
@@ -749,7 +750,7 @@ async fn single_run_with_no_enabled_channels_executes_one_notification_query() {
     harness.trigger_run().await;
     let leased = harness.lease_one_job().await;
 
-    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+    let (completed, queries) = capture_queries(Box::pin(features::ci_runs::complete_job(
         &harness.pool,
         harness.worker_id,
         leased.job.id,
@@ -757,7 +758,7 @@ async fn single_run_with_no_enabled_channels_executes_one_notification_query() {
         &failed(),
         None,
         None,
-    ))
+    )))
     .await;
     assert!(matches!(
         completed.unwrap(),
@@ -777,7 +778,7 @@ async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_n
 
     harness.trigger_run().await;
     let leased = harness.lease_one_job().await;
-    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+    let (completed, queries) = capture_queries(Box::pin(features::ci_runs::complete_job(
         &harness.pool,
         harness.worker_id,
         leased.job.id,
@@ -785,7 +786,7 @@ async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_n
         &failed(),
         None,
         None,
-    ))
+    )))
     .await;
     assert!(matches!(
         completed.unwrap(),
@@ -797,7 +798,7 @@ async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_n
 
     harness.trigger_run().await;
     let leased_ok = harness.lease_one_job().await;
-    let (completed_ok, queries_ok) = capture_queries(features::ci_runs::complete_job(
+    let (completed_ok, queries_ok) = capture_queries(Box::pin(features::ci_runs::complete_job(
         &harness.pool,
         harness.worker_id,
         leased_ok.job.id,
@@ -805,7 +806,7 @@ async fn single_run_skips_crash_and_recovery_queries_when_matching_channels_do_n
         &succeeded(),
         None,
         None,
-    ))
+    )))
     .await;
     assert!(matches!(
         completed_ok.unwrap(),
@@ -1026,7 +1027,7 @@ async fn succeeded_run_skips_crash_query_even_when_channel_watches_fuzz_crashes(
 
     harness.trigger_run().await;
     let leased = harness.lease_one_job().await;
-    let (completed, queries) = capture_queries(features::ci_runs::complete_job(
+    let (completed, queries) = capture_queries(Box::pin(features::ci_runs::complete_job(
         &harness.pool,
         harness.worker_id,
         leased.job.id,
@@ -1034,7 +1035,7 @@ async fn succeeded_run_skips_crash_query_even_when_channel_watches_fuzz_crashes(
         &succeeded(),
         None,
         None,
-    ))
+    )))
     .await;
     assert!(matches!(
         completed.unwrap(),

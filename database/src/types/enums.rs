@@ -233,6 +233,74 @@ impl_pg_enum!(WorkerArch as "worker_arch" over WorkerArch);
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
+#[diesel(sql_type = crate::schema::sql_types::CommitPusher)]
+pub enum CommitPusher {
+    Person,
+    Bot,
+    Unknown,
+}
+
+impl CommitPusher {
+    const ALL: &[Self] = &[Self::Person, Self::Bot, Self::Unknown];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Bot => "bot",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl_pg_enum!(CommitPusher as "commit_pusher" over CommitPusher);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerCodeRule)]
+pub enum WorkerCodeRule {
+    AnyRun,
+    PersonPushed,
+    NamedProjects,
+}
+
+impl WorkerCodeRule {
+    const ALL: &[Self] = &[Self::AnyRun, Self::PersonPushed, Self::NamedProjects];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnyRun => "any_run",
+            Self::PersonPushed => "person_pushed",
+            Self::NamedProjects => "named_projects",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerCodeRule as "worker_code_rule" over WorkerCodeRule);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::ProjectVisibility)]
 pub enum ProjectVisibility {
     Public,
@@ -928,6 +996,12 @@ mod tests {
         }
         for arch in crate::types::enums::WorkerArch::ALL {
             assert_eq!(arch.as_str().parse(), Ok(*arch));
+        }
+        for pusher in crate::types::enums::CommitPusher::ALL {
+            assert_eq!(pusher.as_str().parse(), Ok(*pusher));
+        }
+        for rule in crate::types::enums::WorkerCodeRule::ALL {
+            assert_eq!(rule.as_str().parse(), Ok(*rule));
         }
         for vis in crate::types::enums::ProjectVisibility::ALL {
             assert_eq!(vis.as_str().parse(), Ok(*vis));

@@ -886,6 +886,9 @@ impl PushServer {
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .unwrap()

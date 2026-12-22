@@ -85,6 +85,7 @@ async fn pair_named_worker(
             connection,
             &pairing_digest,
             &token_labels,
+            &database::types::ci::CodeRule::AnyRun,
             None,
             ttl,
         )
@@ -184,6 +185,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 connection,
                 &token_digest,
                 &token_labels,
+                &database::types::ci::CodeRule::AnyRun,
                 None,
                 ttl,
             )
@@ -280,6 +282,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                     labels: None,
                     drain: Some(true),
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
@@ -1473,6 +1476,7 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
                     connection,
                     digest,
                     &empty_labels,
+                    &database::types::ci::CodeRule::AnyRun,
                     None,
                     ttl,
                 )
@@ -1817,6 +1821,7 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
                 connection,
                 &digest,
                 &labels,
+                &database::types::ci::CodeRule::AnyRun,
                 Some(&machine),
                 ttl,
             )
@@ -1855,13 +1860,14 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
     let mismatch_err = client
         .execute(
             "INSERT INTO workers (
-               name, paired_from_token_id, token_sha256, status, os, arch,
+               code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
                cpu_cores, memory_mib, disk_free_mib,
                cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker,
                labels, max_concurrency, paused, accepting_work,
                created_at, last_heartbeat_at
              ) VALUES (
-               'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux', 'x86_64',
+               'any_run', 'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux',
+               'x86_64',
                4, 8192, 1000,
                true, false, false, false, '{}', 1, false, true,
                now(), now()
@@ -2518,6 +2524,7 @@ async fn pair_worker_with_caps(
             connection,
             &pairing_digest,
             &token_labels,
+            &database::types::ci::CodeRule::AnyRun,
             None,
             ttl,
         )
@@ -2747,8 +2754,9 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     assert_eq!(first_leased.job.name.as_str(), "first-free");
     let fast_summary = recorded.last_write_transaction().unwrap();
     assert_eq!(
-        fast_summary.select_count, 4,
-        "fast path should issue 4 SELECTs (worker, active leases, locked candidate, pg_notify)",
+        fast_summary.select_count, 6,
+        "fast path should issue 6 SELECTs (worker, active leases, candidates, fleet, \
+         locked candidate, pg_notify)",
     );
 
     setup.advance(std::time::Duration::from_secs(1));
@@ -2795,7 +2803,7 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     };
     assert_eq!(middle_leased.job.name.as_str(), "middle-free");
     let middle_summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(middle_summary.select_count, 4, "dependency checks belong in the candidate query");
+    assert_eq!(middle_summary.select_count, 6, "dependency checks belong in the candidate query");
 }
 
 #[tokio::test]
@@ -3074,7 +3082,7 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     };
     assert_eq!(leased.job.name.as_str(), "tail-ready");
     let summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(summary.select_count, 4, "no extra SELECTs for blocked jobs");
+    assert_eq!(summary.select_count, 6, "no extra SELECTs for blocked jobs");
 }
 
 #[tokio::test]
@@ -10148,6 +10156,7 @@ async fn set_worker_fallback(
                     labels: None,
                     drain: None,
                     fallback: Some(fallback),
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
@@ -10475,6 +10484,7 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
@@ -10496,6 +10506,7 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )

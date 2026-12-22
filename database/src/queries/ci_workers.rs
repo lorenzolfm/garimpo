@@ -678,10 +678,11 @@ pub struct Worker {
     pub capabilities: crate::types::ci::WorkerCapabilities,
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
-    pub blocked_ci_slots: Option<BlockedCiSlots>,
+    pub blocked_ci_slots: Option<Box<BlockedCiSlots>>,
     pub scheduling: Box<WorkerScheduling>,
     pub supports_budget_leasing: bool,
     pub fallback: bool,
+    pub code_rule: crate::types::ci::CodeRule,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
@@ -736,6 +737,8 @@ struct WorkerRow {
     budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     budget_reserved_job_id: Option<crate::types::JobId>,
     budget_reserved_skips: Option<crate::types::PositiveSmallint>,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
 }
 
 impl Worker {
@@ -784,6 +787,8 @@ impl Worker {
             budget_memory_floor_mib,
             budget_reserved_job_id,
             budget_reserved_skips,
+            code_rule,
+            code_projects,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -918,6 +923,8 @@ impl Worker {
                 )));
             },
         };
+        let code_rule = crate::types::ci::CodeRule::from_columns(code_rule, code_projects)
+            .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
         Ok(Self {
             id,
             name,
@@ -928,10 +935,11 @@ impl Worker {
             capabilities,
             labels,
             max_concurrency,
-            blocked_ci_slots,
+            blocked_ci_slots: blocked_ci_slots.map(Box::new),
             scheduling: Box::new(scheduling),
             supports_budget_leasing: supports_budget_leasing.is_some(),
             fallback: fallback.is_some(),
+            code_rule,
             created_at,
             last_heartbeat_at,
         })
@@ -969,6 +977,7 @@ pub async fn create_pairing_token(
     connection: &mut crate::WriteConnection<'_>,
     token_digest: &crate::types::ci::CiTokenDigest,
     labels: &crate::types::ci::Labels,
+    code_rule: &crate::types::ci::CodeRule,
     machine_name: Option<&crate::types::WorkerName>,
     ttl: PairingTokenTtl,
 ) -> Result<CreatedPairingToken, crate::Error> {
@@ -979,6 +988,8 @@ pub async fn create_pairing_token(
             .values((
                 crate::schema::pairing_tokens::token_sha256.eq(token_digest),
                 crate::schema::pairing_tokens::labels.eq(labels),
+                crate::schema::pairing_tokens::code_rule.eq(code_rule.kind()),
+                crate::schema::pairing_tokens::code_projects.eq(code_rule.projects()),
                 crate::schema::pairing_tokens::created_at.eq(now),
                 crate::schema::pairing_tokens::expires_at.eq(expires_at),
                 crate::schema::pairing_tokens::consumed_at.eq(None::<time::OffsetDateTime>),
@@ -1026,6 +1037,8 @@ struct PairingTokenRow {
     expires_at: time::OffsetDateTime,
     consumed_at: Option<time::OffsetDateTime>,
     machine_name: Option<crate::types::WorkerName>,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
 }
 
 fn map_worker_name_conflict(error: crate::Error) -> crate::Error {
@@ -1151,6 +1164,8 @@ pub async fn pair_worker(
             crate::schema::workers::budget_reserved_job_id.eq(None::<crate::types::JobId>),
             crate::schema::workers::budget_reserved_skips
                 .eq(None::<crate::types::PositiveSmallint>),
+            crate::schema::workers::code_rule.eq(token.code_rule),
+            crate::schema::workers::code_projects.eq(token.code_projects.as_ref()),
         ))
         .returning(WorkerRow::as_select())
         .get_one(connection)
@@ -1537,6 +1552,7 @@ pub struct WorkerUpdate {
     pub labels: Option<crate::types::ci::Labels>,
     pub drain: Option<bool>,
     pub fallback: Option<bool>,
+    pub code_rule: Option<crate::types::ci::CodeRule>,
     pub scheduling: WorkerSchedulingUpdate,
 }
 
@@ -1572,6 +1588,7 @@ pub async fn update_worker(
     let next_labels = patch.labels.as_ref().unwrap_or(&current.labels);
     let next_fallback =
         patch.fallback.unwrap_or(current.fallback).then_some(crate::types::Tautology);
+    let next_code_rule = patch.code_rule.as_ref().unwrap_or(&current.code_rule);
     let now = connection.now();
     let (next_status, next_accepting, keep_gate) = match (&current.lifecycle, patch.drain) {
         (_, Some(true)) => (crate::types::WorkerStatus::Draining, false, false),
@@ -1674,6 +1691,8 @@ pub async fn update_worker(
         crate::schema::workers::budget_memory_floor_mib.eq(next_budget_floor),
         crate::schema::workers::budget_reserved_job_id.eq(next_reserved_job),
         crate::schema::workers::budget_reserved_skips.eq(next_reserved_skips),
+        crate::schema::workers::code_rule.eq(next_code_rule.kind()),
+        crate::schema::workers::code_projects.eq(next_code_rule.projects()),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)

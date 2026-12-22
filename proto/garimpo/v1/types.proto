@@ -304,6 +304,19 @@ message Worker {
   bool budget_leasing = 19;
   optional WorkerBudget budget = 20;
   bool supports_budget_leasing = 21;
+  WorkerCodeRule code_rule = 22;
+}
+
+message ProjectNames {
+  repeated string projects = 1;
+}
+
+message WorkerCodeRule {
+  oneof rule {
+    google.protobuf.Empty any_run = 1;
+    google.protobuf.Empty person_pushed = 2;
+    ProjectNames named_projects = 3;
+  }
 }
 
 message TrustPolicy {
@@ -396,6 +409,7 @@ message Job {
   optional string wait_reason = 24;
   optional JobResourceUsage measured_size = 25;
   optional JobExpectedSize expected_size = 26;
+  optional string placement = 27;
 }
 
 message JobLogChunk {

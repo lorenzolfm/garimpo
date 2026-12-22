@@ -170,6 +170,7 @@ export type JobView = {
   maxAttempts: number;
   workerId: string | null;
   waitReason?: string | null;
+  placement?: string | null;
   measuredSize?: JobResourceUsageView | null;
   expectedSize?: JobExpectedSizeView | null;
   exitCode: number | null;
@@ -202,6 +203,22 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
       job.waitReason !== null &&
       job.waitReason.trim().length > 0,
   );
+}
+
+export type WaitGroup = { reason: string; names: string[] };
+
+export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const job of queuedWaitJobs(jobs)) {
+    const reason = job.waitReason ?? "";
+    const names = groups.get(reason);
+    if (names === undefined) {
+      groups.set(reason, [job.name]);
+    } else {
+      names.push(job.name);
+    }
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names }));
 }
 
 function formatSizeMib(mib: number): string {

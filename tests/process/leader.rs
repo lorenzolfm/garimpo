@@ -506,6 +506,9 @@ async fn a_restarted_worker_with_lost_jobs_leases_new_work_with_no_crons_rows() 
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
