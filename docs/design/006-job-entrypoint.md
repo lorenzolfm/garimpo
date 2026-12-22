@@ -119,6 +119,11 @@ garimpo-job-run [--] <target-command> [target-args...]
    inventory (`mutants.json`), missed diffs (`diff/*` and non-hidden top-level `*.diff`),
    and `missed.txt` if present. It copies `outcomes.json` last into the report directory.
 
+While the child runs, the wrapper also copies `mutants.json`, new diffs and `outcomes.json` to the
+report directory: after 1 second, then 2, 4, 8 and 16 later, then every 32 seconds. It skips a JSON
+file that `cargo-mutants` is still writing. A run that dies without a signal, for example because it is
+out of memory or its machine loses power, thus keeps what it tested up to the last copy.
+
 ## 4. Graceful Stop Protocol
 
 Per [`002-slots-and-runs.md`](./002-slots-and-runs.md), when a slot approaches `ends_at` or an
@@ -210,10 +215,12 @@ After syncing the config, book a **Mutation** slot on **Schedule**. The worker r
 Two test threads keep Elo's slow simulation tests under their nextest timeout on two CPUs.
 Podman uses `--network=none`. Kubernetes requires the batch namespace's deny-egress policy
 described in [runner isolation](005-runner-and-isolation.md). Both use a read-only root and a
-writable memory-backed scratch volume sized at 2 GiB by default for mutation builds.
+writable memory-backed scratch volume for mutation builds: 2 GiB by default, and on Podman as much
+as the target's `memory_mib` if that is more. What a build writes there counts against `memory_mib`.
 
 Open the linked run or the project's **Mutants** tab for counts, surviving diffs and the
-comparison with the previous result for the target. A stopped job reports `incomplete`.
+comparison with the previous result for the target. A stopped job reports `incomplete` and says what
+stopped it.
 The numerator counts finished mutant scenarios, excluding the baseline. The denominator
 comes from `mutants.json` and displays as `?` if discovery was interrupted. An untested
 mutant is never counted as caught. The worker uploads the original `outcomes.json` when

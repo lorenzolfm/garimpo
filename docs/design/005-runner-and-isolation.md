@@ -123,6 +123,54 @@ read inputs and write corpora, crash artifacts, and logs strictly through `/data
   namespace, `infra/namespaces/netpol-default.yaml`'s `allow-dns-egress` selector MUST exclude
   `app: garimpo-job` (following the exact `elo-fuzz` precedent in `lorenzolfm/homelab`).
 
+### Workstations: Rootless Podman in Its Own Unit
+
+`services.garimpo-worker.batch` of the NixOS module runs batch jobs with the `podman` backend:
+
+- **`kubernetes`** needs a cluster, and a workstation has none.
+- **`local`** has no isolation: a run would be a child of the worker, with its files, its credential
+  and its network.
+- **`podman`** has the same isolation as a Job Pod, needs no root, and starts from the same images.
+
+Podman doesn't run inside the worker's unit, because it needs setuid `newuidmap` and the worker has
+`NoNewPrivileges`. It runs in `garimpo-batch.service`, and the worker talks to it over a socket that
+only the worker's user can open. These layers confine a run:
+
+| What a run must not reach | What stops it |
+| --- | --- |
+| Home folders | `ProtectHome` on the unit, so not even Podman sees them |
+| The worker's credential and token | The unit hides the worker's state directory and `/run/secrets` |
+| The network | `--network=none`, and `PrivateNetwork` on the unit: Podman itself has none |
+| The registry credential | Only `garimpo-batch-images.service` loads it, as its own user |
+| The Nix daemon | The unit hides its sockets |
+| Other projects' corpora and reports | A run mounts only its own report directory (fuzzing: also its corpus and crashes) |
+| The owner's CPU and memory | Idle CPU and IO priority, `--memory`, and the limits of `garimpo-worker.slice` |
+
+The container has a read-only root, no capabilities, `no-new-privileges`, Podman's default seccomp
+filter, and its own process, IPC and user namespaces. It runs as user 65532, which maps to the
+worker's user. `/tmp` is a memory-backed mount that counts against the run's memory. When the worker stops,
+systemd stops the unit and every container in it.
+
+When a run needs more than its `memory_mib`, the kernel stops it at that limit, before the owner
+notices. A fuzz run ends. In a mutation run only the largest process dies, because some mutants
+allocate without end: one in elo took 51 GiB in a minute on a run without a limit. `cargo-mutants`
+counts that mutant as caught and goes on. If the run itself dies, it fails and says that it needed
+more memory.
+
+What this doesn't stop: a run that escapes from its container is the worker's user inside the unit.
+It could then use the unit's socket and read the other runs' data and images, but not the network,
+the homes or the worker's files. The owner's kernel is shared, as with every container.
+
+**Images.** `garimpo-batch-images.service` runs when the worker starts and then every hour. It asks
+the registry for the digest of each image in `batch.images`, and downloads and loads the changed ones.
+Podman then copies the image once for the run's user, which takes seconds and as much disk as the
+image. The credential is a containers `auth.json` in `batch.registryAuthFile`, loaded by systemd for that
+unit alone. A run starts with `--pull=never`, so it uses what is there. If the image is missing, the
+run fails and says so.
+
+The check `nixosWorkstationBatch` runs the real worker against a private registry and tests this
+table.
+
 ## 4. Deployment Model
 
 `garimpo` is **not** deployed as a NixOS module. The homelab runs `kubeadm` Kubernetes managed

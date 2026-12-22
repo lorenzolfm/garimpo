@@ -196,6 +196,15 @@ pub enum Lane {
     Eval,
 }
 
+impl Lane {
+    const fn takes_budget(self) -> bool {
+        match self {
+            Self::Build | Self::Batch => true,
+            Self::CachedBuild | Self::Eval => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct JobSize {
     pub memory_mib: u32,
@@ -292,6 +301,15 @@ impl RunningJobs {
         self.lock().jobs.values().any(|job| job.cancel.is_cancelled())
     }
 
+    #[must_use]
+    pub fn stopped_for(&self, job_id: i64) -> Option<crate::gate::GateVeto> {
+        self.lock()
+            .jobs
+            .values()
+            .find(|job| job.job_id == job_id && job.cancel.is_cancelled())
+            .and_then(|job| job.cancel.veto())
+    }
+
     fn shed_cheapest(&self, veto: &crate::gate::GateVeto) -> bool {
         let inner = self.lock();
         let cheapest = inner
@@ -315,7 +333,7 @@ impl RunningJobs {
         inner
             .jobs
             .values()
-            .filter(|job| job.lane == Lane::Build && !job.cancel.is_cancelled())
+            .filter(|job| job.lane.takes_budget() && !job.cancel.is_cancelled())
             .filter(|job| job.size.is_some_and(|size| !size.fits_alone(budget)))
             .for_each(|job| job.shed(veto));
     }
@@ -326,15 +344,15 @@ impl RunningJobs {
 
     fn exceeds(&self, budget: &crate::options::BudgetConfig) -> bool {
         let inner = self.lock();
-        let builds: Vec<&RunningJob> = inner
+        let counted: Vec<&RunningJob> = inner
             .jobs
             .values()
-            .filter(|job| job.lane == Lane::Build && !job.cancel.is_cancelled())
+            .filter(|job| job.lane.takes_budget() && !job.cancel.is_cancelled())
             .collect();
-        let sizes = || builds.iter().filter_map(|job| job.size);
+        let sizes = || counted.iter().filter_map(|job| job.size);
         let memory_mib: u64 = sizes().map(|size| u64::from(size.memory_mib)).sum();
         let cores_millicores: u64 = sizes().map(|size| u64::from(size.cores_millicores)).sum();
-        builds.len() > usize::from(budget.max_jobs.get())
+        counted.len() > usize::from(budget.max_jobs.get())
             || memory_mib > u64::from(budget.memory_mib.get())
             || cores_millicores > u64::from(budget.cores_millicores.get())
     }
@@ -342,7 +360,7 @@ impl RunningJobs {
     fn shed_to_fit(&self, budget: &crate::options::BudgetConfig, veto: &crate::gate::GateVeto) {
         self.shed_larger_than(budget, veto);
         while self.exceeds(budget) {
-            assert!(self.shed_cheapest(veto), "an exceeded budget has a build to shed");
+            assert!(self.shed_cheapest(veto), "an exceeded budget has a job to shed");
         }
         assert!(!self.exceeds(budget));
     }
@@ -782,19 +800,29 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_batch_job_takes_no_room_from_builds_as_on_the_server() {
-        let share = crate::workstation::PresentBudget::Share(budget(4, 8_192, 1));
+    async fn a_batch_job_counts_against_the_budget_and_goes_back_when_it_does_not_fit() {
+        let share = crate::workstation::PresentBudget::Share(budget(4, 8_192, 2));
         let mut machine = Machine::new(share);
         machine.leave();
-        let build = machine.run(1, size(2, 4_096));
-        let batch = machine.jobs.register(
-            &machine.gate.job_cancel_token(),
-            2,
-            crate::workstation::Lane::Batch,
-            None,
-        );
+        let batch = |machine: &Machine, id, size| {
+            machine.jobs.register(
+                &machine.gate.job_cancel_token(),
+                id,
+                crate::workstation::Lane::Batch,
+                Some(size),
+            )
+        };
+        let fits = batch(&machine, 1, size(2, 4_096));
+        let too_big = batch(&machine, 2, size(8, 4_096));
         machine.check(Some(true), &[]);
-        assert!(!is_shed(&build) && !is_shed(&batch));
+        assert!(!is_shed(&fits) && is_shed(&too_big));
+        assert_eq!(machine.jobs.stopped_for(1), None);
+        assert!(machine.jobs.stopped_for(2).is_some());
+        drop(too_big);
+
+        let build = machine.run(3, size(4, 4_096));
+        machine.check(Some(true), &[]);
+        assert!(is_shed(&build) && !is_shed(&fits));
     }
 
     #[tokio::test(start_paused = true)]

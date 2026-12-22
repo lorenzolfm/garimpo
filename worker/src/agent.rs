@@ -1000,6 +1000,7 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                     context.options.ci_slot_memory_mib,
                     context.options.max_concurrency,
                 ) {
+                    let weight = if context.workstation.is_some() { 0 } else { weight };
                     permit.into_batch(weight, &held_by);
                 } else {
                     permit.into_ci();

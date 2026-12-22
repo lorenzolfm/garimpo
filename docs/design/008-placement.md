@@ -60,7 +60,7 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
 | 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
-| 5 | #533 | Mutation runs on the desktop batch lane | Planned |
+| 5 | #533 | Mutation runs on the desktop batch lane | **Implemented** |
 
 After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
@@ -657,8 +657,8 @@ than the budget never starts, not even alone.
 
 When the owner comes back and the running builds don't fit the present budget, the worker first gives
 back each build that is larger than that budget by itself. Then it gives back one after the other, in
-the order of the next section, until the rest fits. What fits goes on. Batch jobs don't count, as on
-the server.
+the order of the next section, until the rest fits. What fits goes on. Batch jobs count too
+([Step 5](#step-5-533--implemented-mutation-runs-on-the-desktop)).
 
 **Who is there.** On NixOS, the module asks logind: the owner is away when every user session with a
 seat or a terminal is idle or locked. The compositor must report idleness, as GNOME and
@@ -753,10 +753,51 @@ pauses. The macOS module is evaluated and its scripts run on Linux; its launchd 
 
 ---
 
-## Planned Step (Step 5)
+## Step 5 (#533 — Implemented): Mutation Runs on the Desktop
 
-### Step 5 (#533 — Planned): Mutation Runs on the Desktop Batch Lane
+With `services.garimpo-worker.batch.enable`, a workstation also takes fuzz and mutation runs, one at
+a time, in rootless Podman
+([why Podman, and what confines a run](005-runner-and-isolation.md#workstations-rootless-podman-in-its-own-unit)).
 
-- The desktop NixOS worker offers a confined batch lane (rootless Podman) respecting
-  workstation budgets, low priority, and hard vetoes, preserving partial mutant counts when
-  stopped, and taking over the daily mutation schedules from `homelab-2`.
+### Rules for a Batch Run
+
+- **Budget:** a run counts against the budget that applies, by its target's `cpu_millicores` and
+  `memory_mib`, next to the builds and as one job of `maxJobs`. It starts only if that size is free,
+  also when the machine is idle, and holds no build slots. If the owner comes back and the run doesn't
+  fit the present budget, the worker stops it.
+- **Priority:** Podman runs in `garimpo-worker.slice` with the same idle CPU and IO priority as
+  builds.
+- **Stops:** a hard veto or a pause stops a run within seconds, like every job. Under pressure, builds
+  go first.
+- **Which code:** the worker's code rule applies. Schedules run the default branch.
+- **Which machine:** the slot names the worker
+  ([capacity unit](002-slots-and-runs.md#capacity-unit)). While the worker can't take the run, the run
+  page says why.
+
+### A Run That Is Stopped Keeps Its Results
+
+A run that has tested at least one mutant ends as `incomplete`, with its counts and missed mutants and
+the reason, for example `Stopped early by the worker: veto process active.` A run that has tested
+none goes back to the queue, and starts again if its slot still lasts. A run that dies because it needs
+more than its memory fails with that reason, and keeps its results too: the entrypoint copies the
+report out [while the run goes on](006-job-entrypoint.md).
+
+### Sizes and Times, Measured on the Desktop
+
+On 2026-12-22, with 32 threads, 60 GB, and other work running beside it:
+
+| Target | Mutants | Shard measured | Time | Peak memory | New size |
+| --- | --- | --- | --- | --- | --- |
+| `garimpo-mutants` | 6,307 | 1 of 7 (901) | 19 to 21 min | 3.3 GiB | `--jobs 4`, 8 CPUs, 4 GiB |
+| `elo-mutants` | 15,940 | 1 of 31 (515) | 1 h 42 min | 10.4 GiB | `--jobs 4`, 12 CPUs, 14 GiB |
+
+From these, a whole pass takes about 2 h 20 min for garimpo and 52 h for elo. Neither has to fit one
+night: each run takes the next shard, so garimpo is covered every 7 runs and elo every 31. A slot of
+1 hour holds a garimpo shard and one of 3 hours an elo shard. A nightly run therefore doesn't need to
+resume. The shard of a night that is stopped or missed waits for the next pass.
+
+### Tests
+
+`nixosWorkstationBatch` boots a VM with the real worker, a private registry and a fake control plane.
+It covers the confinement, the image download, the limits, the budget, a game that stops a run which
+keeps its results, a run out of memory, and that no container outlives the worker.

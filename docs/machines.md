@@ -119,6 +119,36 @@ services.garimpo-worker = {
   `swayidle -w idlehint 600`. Without it, the owner always counts as present.
 - `garimpo-worker-ctl pause [2h]`, `resume` and `status` work without `sudo` for `owner`.
 
+#### Mutation runs on a workstation
+
+A workstation with `ownerBudgets` can also take mutation and fuzz runs, in rootless Podman without
+network ([how it works](design/008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)):
+
+```nix
+services.garimpo-worker.batch = {
+  enable = true;
+  images = [
+    "ghcr.io/lorenzolfm/garimpo-mutants:main"
+    "ghcr.io/lorenzolfm/elo-mutants:main"
+  ];
+  registryAuthFile = config.sops.secrets.garimpo-registry-auth.path;
+};
+```
+
+1. Make a GitHub token that can only read packages. Put it in an `auth.json` for `ghcr.io`
+   (`skopeo login --authfile auth.json ghcr.io` writes one) and store that file as the secret
+   `garimpo-registry-auth`. Public images need no `registryAuthFile`.
+2. Rebuild, then check the images with `systemctl status garimpo-batch-images`. They are looked up
+   when the worker starts and every hour (`imagesCalendar`).
+3. On **Schedule**, make a schedule whose capacity unit is the **name of the worker**, for example
+   `desktop`. Its runs wait for that machine only. If it is off, paused or vetoed during the whole
+   slot, the schedule says so.
+
+A run needs its target's `cpu_millicores` and `memory_mib` free in the budget that applies, so pick an
+hour when you are away, or make the present budget large enough. Images and reports are in
+`/var/lib/garimpo-batch` (`batch.stateDir`), and reports are deleted after 14 days. `batch.enable`
+replaces `rootlessPodman.enable`, and the two can't be on together. macOS has no batch lane.
+
 Optional workstation overrides: `schedule.enable = true` (off-hours timer with systemd
 `ExecCondition`), `availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`,
 or `availabilityGate.vetoProcesses`.

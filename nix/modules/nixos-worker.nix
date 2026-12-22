@@ -202,11 +202,20 @@ let
     };
     tokenMode = "systemd-credentials";
     pauseFileExpr = lib.escapeShellArg pauseFile;
-    extraWorkerArgs = lib.optionals nixDaemon [
-      "--nix-daemon-cgroup"
-      nixDaemonCgroup
-    ];
+    extraWorkerArgs =
+      lib.optionals nixDaemon [
+        "--nix-daemon-cgroup"
+        nixDaemonCgroup
+      ]
+      ++ lib.optionals batch.enable batchUnits.workerArgs;
   };
+
+  inherit (cfg) batch;
+  authFile = batch.registryAuthFile;
+  awayMillicores = cfg.ownerBudgets.away.cores * 1000;
+  fitsAwayBudget = batch.maxMemoryMiB <= awayMemoryMiB && batch.maxCpuMillicores <= awayMillicores;
+  batchUnits = import ./nixos-batch.nix { inherit lib pkgs cfg; };
+  hasSubIds = podman.enable || batch.enable;
 
   budgeted = common.isBudgeted cfg;
   nixDaemon = cfg.nixDaemon.enable;
@@ -379,6 +388,64 @@ in
           type = lib.types.ints.positive;
           default = 65536;
           description = "Size of the subordinate GID range.";
+        };
+      };
+
+      batch = {
+        enable = lib.mkEnableOption ''
+          a batch lane for fuzz and mutation runs. Each run is a rootless Podman
+          container of garimpo-batch.service, with no network. The name of the
+          worker is the capacity unit that a schedule or a slot names. The run
+          counts against the budget that applies, like a build
+        '';
+
+        images = lib.mkOption {
+          type = lib.types.listOf lib.types.str;
+          default = [ ];
+          example = [ "ghcr.io/lorenzolfm/garimpo-mutants:main" ];
+          description = ''
+            Images, with a tag, that garimpo-batch-images.service keeps up to date.
+            A run only uses an image that is already here.
+          '';
+        };
+
+        imagesCalendar = lib.mkOption {
+          type = lib.types.str;
+          default = "hourly";
+          description = ''
+            Systemd OnCalendar expression that looks for new images. The images are
+            also looked up each time the worker starts.
+          '';
+        };
+
+        registryAuthFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          example = "/run/secrets/garimpo-registry-auth";
+          description = ''
+            Host path of a containers auth.json that can pull `images`. Only
+            garimpo-batch-images.service gets it. The worker and the runs don't.
+          '';
+        };
+
+        stateDir = lib.mkOption {
+          type = lib.types.str;
+          default = "/var/lib/garimpo-batch";
+          description = "Directory for the images, corpora and reports of batch runs.";
+        };
+
+        maxCpuMillicores = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = if budgeted then cfg.ownerBudgets.away.cores * 1000 else 1000;
+          defaultText = lib.literalExpression "ownerBudgets.away.cores * 1000";
+          description = "Largest CPU request of one batch run.";
+        };
+
+        maxMemoryMiB = lib.mkOption {
+          type = lib.types.ints.positive;
+          default = if budgeted then awayMemoryMiB else 1024;
+          defaultText = lib.literalExpression "ownerBudgets.away.memoryMiB";
+          description = "Largest memory request of one batch run.";
         };
       };
 
@@ -782,8 +849,61 @@ in
         '';
       }
       {
+        assertion = !batch.enable || budgeted;
+        message = ''
+          services.garimpo-worker.batch.enable needs ownerBudgets.away, which
+          limits what batch runs can take.
+        '';
+      }
+      {
+        assertion = !(batch.enable && podman.enable);
+        message = ''
+          services.garimpo-worker.batch.enable runs Podman in its own unit.
+          Turn off rootlessPodman.enable, which relaxes the worker's unit.
+        '';
+      }
+      {
+        assertion = !batch.enable || !budgeted || fitsAwayBudget;
+        message = ''
+          services.garimpo-worker.batch.maxMemoryMiB and maxCpuMillicores must
+          fit ownerBudgets.away. A larger run would never start.
+        '';
+      }
+      {
         assertion =
-          !podman.enable
+          !batch.enable
+          || (
+            common.isNonRootHostPath batch.stateDir
+            && !isSandboxHiddenPath batch.stateDir
+            && !common.isUnderDir cfg.stateDir batch.stateDir
+            && !common.isUnderDir batch.stateDir cfg.stateDir
+          );
+        message = ''
+          services.garimpo-worker.batch.stateDir must be an absolute host path
+          outside stateDir, /home, /root, /tmp, and /var/tmp.
+        '';
+      }
+      {
+        assertion =
+          !batch.enable
+          || lib.all (
+            image: builtins.match "[a-z0-9][A-Za-z0-9._:/-]*:[A-Za-z0-9._-]+" image != null
+          ) batch.images;
+        message = ''
+          services.garimpo-worker.batch.images must hold image names with a tag,
+          like "ghcr.io/lorenzolfm/garimpo-mutants:main".
+        '';
+      }
+      {
+        assertion = !batch.enable || authFile == null || common.isSecretPath authFile;
+        message = ''
+          services.garimpo-worker.batch.registryAuthFile must be a host path
+          outside /nix/store.
+        '';
+      }
+      {
+        assertion =
+          !hasSubIds
           || (
             podman.subUidStart >= 65536
             && podman.subUidCount >= 65536
@@ -796,7 +916,7 @@ in
       }
       {
         assertion =
-          !podman.enable
+          !hasSubIds
           || (
             podman.subGidStart >= 65536
             && podman.subGidCount >= 65536
@@ -955,9 +1075,10 @@ in
       }
     ];
 
-    users.groups = lib.mkIf (cfg.createUser && isNonRootUser cfg.group) {
-      ${cfg.group} = { };
-    };
+    users.groups = lib.mkMerge [
+      (lib.mkIf (cfg.createUser && isNonRootUser cfg.group) { ${cfg.group} = { }; })
+      (lib.mkIf batch.enable batchUnits.groups)
+    ];
 
     users.users = lib.mkIf (cfg.createUser && isNonRootUser cfg.user) {
       ${cfg.user} = {
@@ -967,7 +1088,7 @@ in
         createHome = true;
         description = "garimpo CI and fuzzing worker";
       }
-      // lib.optionalAttrs podman.enable {
+      // lib.optionalAttrs hasSubIds {
         subUidRanges = [
           {
             startUid = podman.subUidStart;
@@ -1011,7 +1132,10 @@ in
       tmpfiles.rules = [
         "d ${cfg.stateDir} 0700 ${cfg.user} ${cfg.group} -"
       ]
-      ++ [ "d ${pauseDir} 0755 ${if cfg.owner == null then "root" else cfg.owner} root -" ];
+      ++ [ "d ${pauseDir} 0755 ${if cfg.owner == null then "root" else cfg.owner} root -" ]
+      ++ lib.optionals batch.enable batchUnits.tmpfilesRules;
+
+      sockets.garimpo-batch = lib.mkIf batch.enable batchUnits.sockets.garimpo-batch;
 
       sockets.garimpo-nix-daemon = lib.mkIf nixDaemon {
         description = "Socket of the Nix daemon that builds for garimpo-worker";
@@ -1027,6 +1151,9 @@ in
       };
 
       services = {
+        garimpo-batch = lib.mkIf batch.enable batchUnits.services.garimpo-batch;
+        garimpo-batch-images = lib.mkIf batch.enable batchUnits.services.garimpo-batch-images;
+
         garimpo-nix-daemon = lib.mkIf nixDaemon {
           description = "Nix daemon that builds for garimpo-worker";
           requires = [ "garimpo-nix-daemon.socket" ];
@@ -1065,8 +1192,14 @@ in
             "network-online.target"
           ]
           ++ lib.optional nixDaemon "garimpo-nix-daemon.socket"
+          ++ lib.optional batch.enable "garimpo-batch.socket"
           ++ lib.optional (config.services.tailscale.enable or false) "tailscaled.service";
-          wants = [ "network-online.target" ] ++ lib.optional nixDaemon "garimpo-nix-daemon.socket";
+          wants = [
+            "network-online.target"
+          ]
+          ++ lib.optional nixDaemon "garimpo-nix-daemon.socket"
+          ++ lib.optional batch.enable "garimpo-batch.socket"
+          ++ lib.optional (batch.enable && batch.images != [ ]) "garimpo-batch-images.service";
           wantedBy = lib.optionals (!sched.enable) [ "multi-user.target" ];
           restartIfChanged = !sched.enable;
 
@@ -1135,6 +1268,7 @@ in
             ReadWritePaths = [
               cfg.stateDir
             ]
+            ++ lib.optional batch.enable batchUnits.dataDir
             ++ lib.optional (cfg.enableNix && !nixDaemon) "-/nix/var/nix/daemon-socket";
             InaccessiblePaths = [
               "-/var/lib/sops-nix"
@@ -1177,28 +1311,32 @@ in
         };
       };
 
-      timers.garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
-        description =
-          if sched.enable then
-            "Scheduled trigger for garimpo-worker"
-          else
-            "Availability-gate retry trigger for garimpo-worker";
-        wantedBy = [ "timers.target" ];
-        timerConfig = {
-          OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
-          Persistent = false;
-          Unit = "garimpo-worker.service";
-        };
-      };
+      timers = {
+        garimpo-batch-images = lib.mkIf batch.enable batchUnits.timers.garimpo-batch-images;
 
-      timers.garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
-        description = "Hard wall-clock stop timer for garimpo-worker";
-        wantedBy = [ "timers.target" ];
-        timerConfig = {
-          OnCalendar = sched.stopAt;
-          AccuracySec = "1s";
-          Persistent = false;
-          Unit = "garimpo-worker-stop.service";
+        garimpo-worker = lib.mkIf (sched.enable || gate.enable) {
+          description =
+            if sched.enable then
+              "Scheduled trigger for garimpo-worker"
+            else
+              "Availability-gate retry trigger for garimpo-worker";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = if sched.enable then sched.onCalendar else [ gate.retryCalendar ];
+            Persistent = false;
+            Unit = "garimpo-worker.service";
+          };
+        };
+
+        garimpo-worker-stop = lib.mkIf (sched.enable && sched.stopAt != null) {
+          description = "Hard wall-clock stop timer for garimpo-worker";
+          wantedBy = [ "timers.target" ];
+          timerConfig = {
+            OnCalendar = sched.stopAt;
+            AccuracySec = "1s";
+            Persistent = false;
+            Unit = "garimpo-worker-stop.service";
+          };
         };
       };
     };
