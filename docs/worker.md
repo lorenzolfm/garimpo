@@ -314,7 +314,7 @@ garimpo admin worker update --machine homelab-2 --fallback
 ```
 
 Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
-fallback worker that matches its architecture, labels, and capabilities while such a
+fallback worker that matches its architecture, labels, capabilities, and code rule while such a
 worker is online, not paused, and accepting work. If no matching fallback worker is
 online and accepting work, any matching worker can lease it so the job never gets stuck.
 
@@ -363,6 +363,41 @@ Each lease says whether the server stores chunks by offset. Against an older ser
 the worker sends no offsets and tries each upload once. An older worker sends no
 offsets, and garimpo appends its chunks as they arrive.
 
+## Network failures
+
+A job that fails only because Nix couldn't download something, or because `cargo deny` couldn't fetch
+its advisory database, is tried again in place. This covers steps without secrets, flake evaluations
+and flake checks. Connection failures, timeouts, HTTP 429 and HTTP 5xx count. Other HTTP errors and
+any other error in the output don't.
+
+- The waits are 5, 10, 20 and 40 seconds, then one minute each, for at most 8 tries.
+- No try starts later than 10 minutes after the first failure. The step's own timeout still applies
+  to all tries together.
+- The log says why each try failed and when the next one starts.
+- A step with secrets isn't run again in place, because it may already have changed something. Only
+  the fetch of its [flake inputs](#flake-inputs-of-a-deploy) is retried, with the same limits.
+
+A job that still fails ends as `worker_lost`. Its summary starts with `Network failure:`, its Check
+Run is titled "network failure", and `get_run` in [MCP](mcp.md) returns `network_failure: true`. As
+after other infrastructure failures, Garimpo leases it again while it has attempts left, deploys
+included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
+fails inside a Nix build, like a crate or a source tarball, isn't recognised.
+
+### Measure how often deploys need the network
+
+Count one night's deploys in the deploy worker's logs. Each deploy with a `flake.lock` logs one
+`got a deploy's flake inputs` event, with the fields `locked`, `in_store`, `from_garimpo`,
+`from_binary_cache`, `from_source` and `missing`:
+
+- Deploys that fetched from github.com or another source: `from_source` or `missing` above 0.
+- Deploys that failed on the network, from the database:
+
+```sql
+SELECT count(*) FILTER (WHERE network_failure) AS network_failures, count(*) AS deploys
+FROM jobs
+WHERE spec_json ? 'secrets' AND finished_at >= now() - interval '12 hours';
+```
+
 ## Steps with secrets
 
 Steps that list `secrets` in `ci.toml` run only on a deploy worker, and a deploy worker runs nothing
@@ -394,14 +429,47 @@ No pull request may write to the Nix store that a deploy builds from:
   worker that runs other jobs.
 - Don't add a Garimpo cache to its `nix.conf`. The NixOS and nix-darwin modules reject `caches`
   together with the label `deploy`. The server sends a deploy no cache to read from and refuses
-  uploads from it, and the worker sets `substituters` to `https://cache.nixos.org/` alone. Anything
-  else that the step needs is built from the commit.
+  uploads from it, and the worker sets `substituters` to `https://cache.nixos.org/` alone. Only
+  [flake inputs](#flake-inputs-of-a-deploy) come from Garimpo. Anything else that the step needs is
+  built from the commit.
 
 Artifacts that a deploy fetches from a step in its `needs` come from an ordinary worker. Build in the
 deploy step whatever it must be able to trust.
 
 Upgrade the server before you start its first deploy worker, because an older server sends that worker
 any job. Steps with secrets wait until the deploy worker is online.
+
+### Flake inputs of a deploy
+
+A deploy doesn't need github.com for the flake inputs that CI already fetched for the same commit:
+
+1. After the evaluation of a push that may [publish to the cache](#binary-cache-uploads), if any step
+   in `ci.toml` lists secrets, the worker uploads the inputs in `flake.lock` to the project's cache.
+2. Before a step with secrets, the deploy worker works out each input's store path from its
+   `narHash` in the checked-out `flake.lock`. It asks the server for the paths that its store lacks,
+   over the same gRPC connection as its leases.
+3. It imports them with signatures required and no trusted key, so Nix accepts a path only if its
+   content has the hash in `flake.lock`.
+4. It looks for the rest on `cache.nixos.org`, then fetches what is still missing from its source
+   with [retries](#network-failures). If that fails too, the step still starts, and Nix tries again.
+
+The download from garimpo, the import and the lookup on `cache.nixos.org` each stop after 5 minutes
+and leave the remaining inputs to the next source. An input that garimpo can't send doesn't stop the
+others.
+
+Only the bytes of an input cross over from CI. The server answers only the worker that runs the
+deploy, and only for a path that is content-addressed and has no references. It never sends a build
+output. The deploy worker writes the path's name, hash and metadata itself, from the commit. A CI
+worker or a cache that changes an input can therefore make Nix refuse it, but can't make a deploy use
+it. A deploy step itself gets no access to the cache.
+
+The log of each deploy says where its inputs came from:
+
+```text
+flake inputs: 9 locked, 7 already in the store, 2 from garimpo, 0 from a public binary cache, 0 from their source, 0 not fetched
+```
+
+A project without a cache, or a branch that may not publish, gets its inputs from their source.
 
 ### Isolation between steps
 
@@ -457,6 +525,32 @@ that omit the lane field in `LeaseJobRequest` keep leasing all supported CI kind
 `--max-concurrency` slots during rolling upgrades, and newer workers fall back to the same
 behavior against an older server.
 
+## Whose code a worker accepts
+
+Each worker has a rule for whose code it runs. A newly paired worker accepts **nothing** until you
+set the rule, on its pairing token or later:
+
+```sh
+garimpo admin pairing-token create --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept-project elo --accept-project lune
+```
+
+- `--accept any-run`: every run that garimpo runs.
+- `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
+  whose pusher garimpo did not see.
+- `--accept-project <slug>`: every run of the named projects, whoever pushed it.
+- `--accept nothing`: no job at all.
+
+The rule covers every lane, including fuzzing and mutation, and applies from the next lease. A
+refused job waits for another worker and says why on its run page. `/machines` shows and changes the
+same rule. See [008-placement.md](design/008-placement.md#2-whose-code-a-worker-accepts) for how the
+pusher is known and what happens on the default branch.
+
+When several workers can take a job, it goes to the one with the most headroom left. A worker can
+wait up to 15 seconds for a better one
+([how the score works](design/008-placement.md#3-the-score)).
+
 ## Budget-based build leasing
 
 By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
@@ -485,6 +579,24 @@ slots** rollback control. For freshly paired workers, `garimpo-worker run` accep
 and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
 active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
 deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
+
+### Budgets of a workstation
+
+On a machine that its owner also works on, `--present-budget-cores-millicores` and
+`--present-budget-memory-mib` add a second budget for when they are there (both `0` for no jobs), and
+`--budget-*` applies while they are away. The worker reports which one applies, so an operator can't
+edit them. More flags:
+
+- `--present-budget-max-jobs <n>`: defaults to `--budget-max-jobs`.
+- `--pressure <signal>=<hold>:<shed>`: repeatable. The signals are `memory-available-mib`,
+  `disk-used-percent`, `cpu-stall-percent`, `memory-stall-percent`, `io-stall-percent` and
+  `load-percent`.
+- `--owner-active-cmd <path>`: exit `0` when the owner is there, `1` when away.
+- `--pause-file <path>`: while it exists, the worker stops every job and takes none. A Unix time in
+  it ends the pause.
+
+[008-placement.md](design/008-placement.md#step-4-532--implemented-workstations) has the limits and
+the order in which jobs are shed.
 
 ## Garbage collection during CI
 

@@ -93,6 +93,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -101,10 +102,11 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `trusted_authors` | Unless in `[defaults]` | `[defaults]` | Must be non-empty (fail-closed). |
 | `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
 | `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
-| `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing and yield worker capacity to gating projects. |
+| `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing, except for a held run, and yield worker capacity to gating projects. |
 | `[[projects]]` | `default_branch` | No | `[defaults]` | Bare name for CI and config sync. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -122,6 +124,34 @@ The default branch supplies the synced `garimpo.toml`. Its [push triggers](../RE
 additional branches and restrict tags. A `garimpo.toml` override replaces those triggers and
 leaves the worker's repository `ci.toml` in use. A `ci.toml` override supplies the worker's steps
 and Nix settings while the server continues to use the synced triggers.
+
+### Hold Bot Pull Requests
+
+With `hold_bot_pull_requests = true`, a bot's push to a pull request records a **held** run. A held
+run uses no worker slot, no evaluation and no Nix root. Its `garimpo / all` check stays queued and
+says that it waits for a person, so branch protection doesn't pass. Pushes to other branches, and
+pull requests that a person pushes to, run as usual.
+
+A held run starts when a person does one of these:
+
+- Pushes to the pull request's branch. This starts a new run and supersedes the held one.
+- Presses **Run now** on the run's page, or runs the held commit from `/projects`.
+- Calls the MCP tool [`trigger_run`](mcp.md#trigger_run) with the held commit or its branch.
+- Comments `/garimpo run`, and nothing else, on the pull request.
+
+The started run is the same run, at the priority of a person's run. Its wait counts from that moment.
+
+For the comment, the GitHub App must subscribe to the **Issue comment** event and have read access
+to issues or pull requests. garimpo checks the webhook's signature, then that:
+
+- The sender is a GitHub user and not a bot, and wrote the comment.
+- GitHub reports them as `OWNER`, `MEMBER` or `COLLABORATOR` of the repository.
+- They are in both `GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`.
+
+garimpo ignores any other comment, and edits. A newer push from a bot supersedes the held run, so
+each pull request has at most one. Turning the setting on also holds the pending bot runs of the
+project. Runs that have started continue. Turning it off doesn't start held runs: start them as
+above, or push again.
 
 ---
 
@@ -166,11 +196,13 @@ kubectl exec deploy/garimpo -c garimpo -- \
   /proc/1/exe admin pairing-token create \
     --machine <machine-name> \
     --ttl 24h \
-    --label nix
+    --label nix \
+    --accept person-pushed
 ```
 
 - `--machine <name>` must match the worker's `--name` (lowercase words joined by `-`, e.g., `homelab-2`, `desktop`, `macbook`).
 - `--ttl` accepts `s`, `m`, `h` units (e.g. `15m`, `1h`, `24h`; defaults to `15m`; maximum `24h`).
+- `--accept any-run`, `--accept person-pushed`, or `--accept-project <slug>` says [whose code the machine runs](worker.md#whose-code-a-worker-accepts). Without it the machine pairs but accepts no job until `admin worker update` sets the rule. Re-pairing starts over, so pass it again.
 - `--label` is optional and repeatable; server-side labels on the token are merged into the worker's labels on pairing. The label `deploy` is reserved for [workers that run steps with secrets](worker.md#steps-with-secrets).
 
 ### Step 2a: Enroll a Homelab Kubernetes Worker (`kubeseal`)
@@ -179,7 +211,7 @@ Pipe the token straight into a SealedSecret in `lorenzolfm/homelab` (`apps/garim
 
 ```bash
 kubectl exec deploy/garimpo -c garimpo -- \
-  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h \
+  /proc/1/exe admin pairing-token create --machine homelab-2 --ttl 24h --accept any-run \
   | kubectl create secret generic garimpo-worker-homelab-2-token \
       --namespace default \
       --from-file=token=/dev/stdin \
@@ -198,7 +230,8 @@ Commit and push the SealedSecret + worker manifest (`--name homelab-2`, `--token
 
    ```bash
    TOKEN="$(kubectl exec deploy/garimpo -c garimpo -- \
-     /proc/1/exe admin pairing-token create --machine desktop --ttl 24h)"
+     /proc/1/exe admin pairing-token create --machine desktop --ttl 24h \
+       --accept person-pushed)"
    sops --set "[\"garimpo_worker_token\"] \"${TOKEN}\"" secrets/desktop.yaml
    unset TOKEN
    ```
@@ -244,7 +277,7 @@ Because `garimpo` enforces one active (non-revoked) worker per machine name, a m
 
    ```bash
    kubectl exec deploy/garimpo -c garimpo -- \
-     /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h
+     /proc/1/exe admin pairing-token create --machine <machine-name> --ttl 1h --accept <rule>
    ```
 
 3. **Update the encrypted token in git** (`kubeseal` SealedSecret in `lorenzolfm/homelab` or `sops` secret in `lorenzolfm/nixos`), commit, and sync/switch.
@@ -347,7 +380,9 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
-   homelab pins for them. All of the worker's pins move together.
+   homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
+   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
+   The observer must match the worker's commit and digest whenever present.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
@@ -392,7 +427,8 @@ doesn't start from nothing.
 
 ### What a deploy builds
 
-The deploy worker has its own Nix store and no shared cache, and its `/etc/nix/nix.conf` controls
+The deploy worker has its own Nix store and no shared cache. It gets only its
+[flake inputs](worker.md#flake-inputs-of-a-deploy) from CI. Its `/etc/nix/nix.conf` controls
 build parallelism. So a deploy takes as long as what the push changed takes to build:
 
 | The push changes | The deploy builds |

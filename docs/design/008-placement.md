@@ -58,11 +58,11 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
 | 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
-| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | Planned |
-| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
+| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
+| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds | **Implemented** |
 | 5 | #533 | Mutation runs on the desktop batch lane | Planned |
 
-After Steps 1, 1b, and 2 (#529, #536, #530), workers stay in fixed-slot mode until an operator
+After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
 workers with stale or unknown headroom remain on fixed slots.
 
@@ -184,7 +184,9 @@ client process would grossly under-report build size. The worker uses a three-ti
 strategy:
 
 1. **Tier 1 — Per-build cgroup v2 (`nix.settings.use-cgroups = true`, Linux):**
-   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups = lib.mkDefault true`.
+   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups` by default, with the
+   `cgroups` experimental feature that `nix-daemon` needs to start with it (Nix 2.12 or
+   later; still experimental in 2.36). See [machines.md](../machines.md#cgroups-for-nix-builds).
    While `nix build` runs, the worker locates the forked `nix-daemon <client-pid>` handler
    process (checking `nix-daemon`'s `cgroup.procs` first, then `/proc`), walks its
    descendants via `/proc/<pid>/task/*/children`, and follows any `nix-build-*` path from
@@ -207,13 +209,15 @@ strategy:
 3. **Tier 3 — Cross-pod Nix daemon observer (`--nix-daemon-observer <socket>`, Step 1b /
    #536, e.g. `homelab-2`):**
    When the worker and `nix-daemon` run in separate Kubernetes pods (sibling PID
-   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon, so every cross-pod
-   handler appears as `nix-daemon 0` and cannot be matched by peer PID. Instead, a small
+   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon. Older handlers can
+   appear as `nix-daemon 0`, so the worker cannot match by peer PID. A small
    read-only sidecar (`garimpo-worker observe-nix-daemon`, reusing the `garimpo-worker`
    image) runs beside `nix-daemon` in the daemon's pod (which already enables
    `shareProcessNamespace: true` as user 1001 with no added capabilities or host mounts):
-   - Every 150 ms, the observer scans `/proc` for `nix-daemon` / `nix daemon` handler
-     processes, measures each handler's builder descendants (`VmRSS`/`VmHWM` and
+   - Every 150 ms, the observer scans `/proc` for direct children of `nix-daemon` or
+     `nix daemon`. On Nix 2.36 a handler can have `comm` equal to `exe` and run as
+     `nix-daemon.worker-0 --stdio --force-trusted --log-format raw --process-ops`.
+     The observer measures each handler's builder descendants (`VmRSS`/`VmHWM` and
      `utime + stime + cutime + cstime` with reaped-child roll-up from the handler's own
      `cutime + cstime`, excluding the idle handler's own RSS), and reads the derivation
      paths currently built by that handler from `/proc/<handler>/fd` build log targets
@@ -236,6 +240,18 @@ strategy:
        CPU time, and cores rather than double-counting.
      - *GitHub runner builds:* counted in the daemon pod's headroom use, and never matched
        to a Garimpo job's size (even if both request the same derivation concurrently).
+   - If a builder such as Postgres becomes a child of the pod's PID 1, prior samples
+     still contribute to the job's peak and CPU totals. Later usage falls outside the
+     handler tree and the daemon tree used for headroom. Cgroup headroom still includes
+     that usage if the process stays in the measured cgroup.
+   - The observer reports gaps on socket reads, including idle periods with no active
+     handler and handlers without a build log. Only the worker knows which build it
+     tried to match. It logs the reason when measurement fails. Both limit each reason
+     to once per minute. After 10 seconds without snapshot progress (twice the maximum
+     sample interval), the observer closes the socket without sending stale build or
+     headroom data. The worker also discards measurements after 10 seconds without
+     progress. It reports expired handlers separately when a fresh snapshot contains
+     only handlers that finished before the build window.
    - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
      lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
      within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
@@ -255,8 +271,8 @@ Step 5.
 
 No command lines, file paths, or environment variables ever leave the worker or are logged
 by the measurer. `/proc/<pid>/cmdline` (and macOS `ps` `args`) is only matched in-memory
-against the literal `"nix-daemon <client-pid>"` prefix (or `"nix daemon"` in the observer)
-to identify the daemon/handler PID and is immediately discarded.
+to identify daemon and handler PIDs, including the numbered Nix 2.36 worker command
+above, and is immediately discarded.
 
 The cross-pod observer (`observe-nix-daemon`) binds its Unix socket with mode `0600` by
 default and is strictly read-only at the protocol level: it never reads input bytes from
@@ -454,31 +470,290 @@ release or worker restart:
 
 ---
 
-## Planned Steps (Steps 3–5)
+## Step 3 (#531 — Implemented): Cross-Worker Placement and Code Rules
 
-### Step 3 (#531 — Planned): Cross-Worker Placement and Code Acceptance Rules
+A worker still asks for work. When it asks, the server compares it with every other worker that
+could take the job, from the state in the database at that moment. Nothing is decided at
+evaluation time.
 
-- Hard eligibility comes first: architecture/OS, capabilities, required labels, deploy
-  isolation, and each worker's code-acceptance policy (`any`, `human_pushed_only` judged on
-  the commit rather than run priority, or `named_projects`; new workers default to the most
-  restrictive setting).
-- Among able workers with room, placement prefers the worker with the highest remaining
-  headroom score after placing the job, plus a bounded store-warmth bonus and an
-  owner-present penalty, with ties going to the fallback worker (#462).
-- In the pull model, a suboptimal worker defers briefly for a better able worker up to a
-  bounded wait so jobs never starve when the better worker does not poll.
-- Projects gradually drop `default_labels = ["homelab-2"]` once placement is verified.
+### 1. Which Workers Are Able
 
-### Step 4 (#532 — Planned): Stepped Workstation Host Behaviour
+Speed never overrides these rules. A worker is able to run a job when all of them hold:
 
-- Workstations define two budgets (`owner_away` and `owner_present`, which may be zero) and
-  apply the active budget based on `owner_active`.
-- Under resource pressure (available memory, disk, and kernel CPU/memory/IO PSI with
-  hysteresis), the worker first stops leasing new jobs, then sheds the single cheapest-to-
-  redo job (returning it to the queue without consuming an attempt and holding it off that
-  worker briefly), stopping everything at once only on hard owner vetoes.
-- CI builds through the host Nix daemon run inside low CPU/IO priority and memory bounds
-  (via cgroups on NixOS; QoS/nice/`nixCores` on macOS), and the desktop joins as a worker.
+- its architecture and OS, capabilities, and labels match (labels only ever narrow the choice),
+- its **code rule** accepts the commit,
+- it is not a deploy worker (#464), and it did not give this job back because of its gate,
+- it is online, not paused, and accepting work,
+- for a job that lost a lease, it is a fallback worker, if any able worker is one (#462).
+
+An evaluation cannot widen where its jobs run: each job it reports also gets the labels that the
+evaluation itself required.
+
+### 2. Whose Code a Worker Accepts
+
+The operator sets one rule per worker, on `/machines` or with `garimpo admin worker update`:
+
+| Rule | CLI | Accepts |
+| --- | --- | --- |
+| `any_run` | `--accept any-run` | Every run that garimpo runs at all |
+| `person_pushed` | `--accept person-pushed` | Commits that a person pushed |
+| `named_projects` | `--accept-project <slug>` (repeatable) | Every run of the named projects |
+
+`named_projects` with an empty list (`--accept nothing`) accepts nothing. It is the most
+restrictive choice, and each newly paired worker starts there unless its pairing token says
+otherwise. Workers that were paired before this step keep `any_run`.
+
+**Who pushed a commit** is a fact about the commit, stored in `commit_pushes`. Run priority plays
+no part: since #521 a bot's push to a pull request that a person has touched keeps `normal`
+priority, and it is still the bot's code.
+
+- Garimpo records the sender type of each branch `push` and each `synchronize` of a pull request:
+  `User` is a person, `Bot` is a bot, anything else is unknown.
+- The **first** push of a commit in a project counts, and the row is immutable. A person who
+  reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
+- `person_pushed` refuses a commit whose pusher is unknown.
+- A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
+- The commit author and message, which the pushed code controls, are never read.
+- "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
+
+**The default branch follows the same rule.** A merge made by a person on GitHub creates a new
+commit (merge, squash, or rebase) that this person pushed, so `person_pushed` accepts it, also
+when the pull request was a bot's: the person who merged it took responsibility for it. A bot's
+own merge or push to the default branch stays the bot's, and so does a bot's commit that reaches
+the default branch by fast-forward.
+
+A refused job is never handed out, even when every other worker is down. The filter is in the
+query that finds jobs for a worker (`worker_accepts_commit`), so it covers every lane and batch
+jobs. The job waits and says why. A code rule doesn't change what a worker may publish to a
+cache, or how its paths are trusted.
+
+### 3. The Score
+
+The score is the number of default job slots (2,048 MiB and 2.0 cores each) that a worker has left
+**after** it takes the job:
+
+```
+left  = headroom - expected size of the job
+slots = min(left.memory / 2,048 MiB, left.cores / 2.0)     floored to 0.1
+score = slots / 2   when the owner is present
+      + 2.0         when the store is warm
+```
+
+- **Headroom** is the last heartbeat's free memory and cores, minus jobs leased since then that it
+  cannot show yet. For a worker on a budget it is the budget's free capacity (Step 2).
+- **Expected size** comes from Step 1. A cached build counts as size zero.
+- **Owner present:** a workstation counts for half (`PLACEMENT_OWNER_PRESENT_DIVISOR`). It still
+  wins when it has more than twice as much room.
+- **Warm store:** worth 2.0 slots (`PLACEMENT_WARM_BONUS_TENTHS`), so warm beats slightly emptier
+  and never beats much emptier. Garimpo does not ask workers what their store holds. It treats a
+  store as warm when the worker evaluated this run, or finished the same job of the same project
+  and architecture successfully in the last 24 hours (`WARM_STORE_MAX_AGE`). This is a guess:
+  garbage collection can empty a store sooner. A wrong guess costs downloads and nothing else.
+- **Ties** go to the fallback worker (#462), then to the worker that asked.
+
+Batch jobs (fuzzing and mutation) and deploy jobs are not scored. The first able worker gets them.
+
+### 4. Offers: How Long a Worker Waits for a Better One
+
+The queue is still pulled, so garimpo cannot push a job to the best worker. Instead, when a worker
+asks and a better able worker **has room now**, the job is _offered_ to the better one: the asking
+worker does not get it and is given the next job in lease order that is its own.
+
+- **Bound:** an offer lasts at most **15 seconds** (`OFFER_MAX`) per attempt. Workers poll more
+  often than that, so a healthy worker takes its offer. After it, the first able worker with room
+  that asks gets the job. An attempt has one offer, which is never extended or passed on.
+- **Several jobs at once:** each offer uses up room on the better worker for the rest of that
+  request, so a long queue is shared out and does not all wait for one machine.
+- **No room elsewhere:** a better worker without room makes nobody wait.
+- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
+  A worker whose own headroom is unknown yields to any able worker with known headroom and room,
+  for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
+
+[002-slots-and-runs.md](002-slots-and-runs.md#offers-to-a-better-worker) says how offers meet the
+lease order, aging, and budget reservations.
+
+### 5. What You Can See
+
+- Each job shows the worker it ran on and what decided it (`jobs.placement`, on the run page and as
+  `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is homelab-2 with 3.0
+  job slots`, `tie with desktop at 7.0 job slots, kept by the fallback worker`, or
+  `offered to desktop, which did not take it within 15 s`.
+- Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
+  `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
+  `offered to desktop for up to 15 s`.
+- Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
+  `code_rule` and `code_projects` in MCP `list_workers`.
+
+### 6. Unpinning Projects (for `lorenzolfm/homelab`)
+
+`apps/garimpo/projects.yaml` pins every project except `lune` through `[defaults]`
+`default_labels = ["homelab-2"]`. A project loses its pin when its own `[[projects]]` entry says
+`default_labels = []`. The defaults keep the pin until the last project has moved.
+
+**Before the first project moves:**
+
+1. Set the rules. Workers that exist today are on `any_run`:
+
+   ```sh
+   garimpo admin worker update --machine homelab-2 --accept any-run --fallback
+   garimpo admin worker update --machine macbook --accept person-pushed
+   ```
+
+2. Pair the desktop with `--accept person-pushed` on its pairing token (Step 4). Until it is
+   paired, `homelab-2` is the only x86_64 CI worker, and removing a pin changes nothing for x86_64
+   jobs. `lune` has no pin, so its jobs are the first that the desktop gets.
+
+**Order**, one project per pull request, each after a day of runs of the one before:
+
+| # | Project | Why here |
+| --- | --- | --- |
+| 1 | `serialmint` | Public, and has a garimpo cache to download from |
+| 2 | `elo` | The same |
+| 3 | `garimpo` | Has a cache and the largest closure. A mistake here slows its own fix |
+| 4 | `despesas` | No garimpo cache, so a cold store builds what `cache.nixos.org` lacks |
+| 5 | `palheiro` | The same |
+| 6 | `hohoyou` | The same, and its collaborators' pushes count as a person's |
+
+Then set `default_labels = []` in `[defaults]` and drop the per-project lines. For `hohoyou`, decide
+first whether collaborators' code may run on a personal machine. If not, keep its pin.
+
+**What the first job costs on a cold store.** It downloads the project's toolchain and
+dependencies. For garimpo, the dev shell closure is 5.7 GiB unpacked, of which the Rust toolchain
+is 2.0 GiB (measured on 2026-12-21); at 100 MiB/s that is about one minute, and more on a slow
+link. A project without a garimpo cache also compiles its dependencies once. The cost is paid once
+per machine, then the warm bonus keeps later runs of the same job there while the scores are close.
+It is paid again after garbage collection.
+
+**Going back** needs no release:
+
+- One project: put `default_labels = ["homelab-2"]` back in its entry. New runs are pinned. Jobs
+  that were already created keep their labels, so rerun with a new push if they must move.
+- One machine, at once: `garimpo admin worker update --machine desktop --pause`, or
+  `--accept nothing`. Running jobs finish.
+
+---
+
+## Step 4 (#532 — Implemented): Workstations
+
+A workstation is a worker whose owner also works on the machine. It takes less work while they do,
+gives work back in steps when the machine is under pressure, and builds at a priority that loses to
+the owner's programs. [machines.md](../machines.md#daily-driver-workstation) shows how to set one up.
+
+### 1. Two Budgets, Set by the Owner
+
+The owner sets both budgets in the configuration of the machine, with
+`services.garimpo-worker.ownerBudgets` (or `--budget-*` and `--present-budget-*`):
+
+- **away** applies after the owner has been away for 1 minute.
+- **present** applies as soon as they are back, and whenever the worker can't tell. Zero cores and
+  zero memory mean no jobs. It can't be larger than the away budget.
+
+The worker says in each heartbeat which budget applies (`away`, `present`, or `suspended` when the
+owner is present and that budget is zero), and the server leases by that budget with the rules
+of Step 2. An operator can't change a budget that the owner sets, but can still choose
+`--fixed-slots`, pause the worker, or change its code rule. While the owner is present, a job larger
+than the budget never starts, not even alone.
+
+When the owner comes back and the running builds don't fit the present budget, the worker first gives
+back each build that is larger than that budget by itself. Then it gives back one after the other, in
+the order of the next section, until the rest fits. What fits goes on. Batch jobs don't count, as on
+the server.
+
+**Who is there.** On NixOS, the module asks logind: the owner is away when every user session with a
+seat or a terminal is idle or locked. The compositor must report idleness, as GNOME and
+`swayidle idlehint` do. On macOS, the owner is present for 5 minutes after each key press or mouse
+move. `ownerActiveCommand` replaces either.
+
+### 2. Steps Under Pressure
+
+The worker reads these signals every 5 seconds:
+
+| Signal (`pressure.<name>`) | Hold from | Shed from | Clear below | Read from |
+| --- | --- | --- | --- | --- |
+| `memoryAvailableMiB` | 4096 | 2048 | above 5120 | `MemAvailable`; `vm_stat` on macOS |
+| `diskUsedPercent` | 80 | 85 | 78 | The fuller disk of the store and the state directory |
+| `cpuStallPercent` | 50 | 80 | 40 | `some avg10` of the slices that hold no CI (Linux) |
+| `memoryStallPercent` | 5 | 10 | 4 | `full avg10` of `/proc/pressure/memory`; the kernel's level on macOS |
+| `ioStallPercent` | 20 | 40 | 16 | `full avg10` of `/proc/pressure/io` (Linux) |
+| `loadPercent` | 150 | 250 | 120 | Load of 1 minute as a percent of the cores (macOS) |
+
+1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. It takes jobs
+   again once every signal has stayed clear for 1 minute.
+2. **Shed:** after two checks in a row at the second limit, it gives back the job that is cheapest to
+   redo, then looks again after 20 seconds. Builds go first, then batch jobs, downloads and
+   evaluations, and among builds the one that started last goes first, because it loses the least work.
+3. **Stop everything:** only for the owner's hard vetoes, which are the availability gate's checks (a
+   game, a recording, a backup, `systemd-inhibit`, the GPU, battery power) and a pause. The gate is
+   checked every 5 seconds, 15 with the GPU check and on macOS.
+
+With budgets, the gate no longer checks the disk or the owner's idle time by default. Each check is
+still there for a host that sets it, and then stops everything as before.
+
+### 3. A Shed Job
+
+It goes back to the queue and keeps all its retries: its attempt number grows, and so does its limit.
+Any other able worker can take it at once. The machine that shed it can't for 10 minutes, then 20, 40,
+80 and 160 minutes each further time. The run page and MCP `get_run` say so, for example
+`held from desktop for 10 more min after it was shed (435 MiB of memory available, limit 600 MiB)`.
+A hold ends early only by a rerun.
+
+### 4. Builds at Low Priority, Inside the Worker's Limit
+
+A build runs in the process tree of the Nix daemon and not of the worker, so limits on the worker
+alone don't reach it. With budgets, the NixOS module runs a **second Nix daemon**,
+`garimpo-nix-daemon.service`, that only the worker's user can connect to:
+
+- It runs in `garimpo-worker.slice`, so its builds count against the slice's `MemoryHigh` (the away
+  budget) and `MemoryMax` (5/4 of it). A build that outgrows the limit is killed without touching the
+  owner's programs, the other builds or the daemon.
+- `garimpo.slice` and `garimpo-worker.slice` have `CPUWeight=idle`, a weight of 3 against 100, and
+  the daemon runs with `SCHED_IDLE`, `Nice=19` and the idle IO class. The weight has to be on
+  `garimpo.slice` too, because it is that slice which competes with `user.slice`.
+- The host's own daemon keeps its priority, and the worker can't reach its socket. Both daemons use
+  the same store and database, which Nix supports: each connection already has its own process.
+
+**The owner's share is at least 90% of the CPU** when CI and the owner both want every core. The
+check `nixosWorkstationShare` measures it: the owner got 98.7% and their program ran at 97% of its
+speed alone, with three builds on three cores. The share covers CPU time. Builds also compete for
+CPU caches, memory bandwidth and boost clocks, which no priority controls. The IO class counts only
+with the `bfq` and `mq-deadline` schedulers, and `IOWeight` only with `bfq` or `io.cost`; on an NVMe
+disk with the scheduler `none`, `ioStallPercent` is the protection.
+
+**macOS** has no cgroups. The module runs the second daemon with launchd at `Nice=19`, with
+`ProcessType=Background` and low-priority IO, which its builds inherit. Nothing caps their memory:
+`nixCores`, `nixMaxJobs`, the budgets, and shedding by `memoryAvailableMiB` and the kernel's memory
+pressure level bound it instead. Any local user can connect to that daemon, as to the host's own.
+
+### 5. The Owner Stays in Control
+
+`garimpo-worker-ctl` works on the machine, also when the server is away:
+
+```sh
+garimpo-worker-ctl pause        # until resumed, or until a reboot on NixOS
+garimpo-worker-ctl pause 2h     # s, m, h or d
+garimpo-worker-ctl resume
+garimpo-worker-ctl status
+```
+
+A pause stops every job within seconds and gives it back. The worker stays connected, so `/machines`
+shows that its owner paused it and until when. With `owner = "alice"`, Alice needs no `sudo`.
+
+### 6. Older Workers
+
+A worker without `ownerBudgets`, or a version from before this step, keeps its on-or-off gate, the
+host's Nix daemon and its operator's budget.
+
+### 7. Tests
+
+`nixosWorkstationShare` and `nixosWorkstationSteps` boot a VM with the real worker, real Nix builds
+and a fake control plane. They cover the CPU share, priorities, the memory limit, confinement, both
+budgets, one shed job under memory pressure, a game that stops every job within 20 seconds, and
+pauses. The macOS module is evaluated and its scripts run on Linux; its launchd daemon needs a Mac.
+
+---
+
+## Planned Step (Step 5)
 
 ### Step 5 (#533 — Planned): Mutation Runs on the Desktop Batch Lane
 

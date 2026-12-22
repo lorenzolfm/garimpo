@@ -108,6 +108,13 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   assertions and gate tests)
 - `nixosModule` (Linux): `nix build .#checks.<sys>.nixosModule`
   (`nixosModules.garimpo-worker` assertions and gate tests)
+- `nixosModuleBoot` (Linux): `nix build .#checks.<sys>.nixosModuleBoot` (boots a VM with the worker
+  and builds through its `nix-daemon`; without `/dev/kvm` it emulates the CPU and is slower)
+- `nixosWorkstationShare` (Linux): `nix build .#checks.<sys>.nixosWorkstationShare` (boots a VM with
+  the real worker, its own Nix daemon and `scripts/fake-control-plane.py`: the owner's share of
+  the CPU, build priority, memory limit and confinement; slower without `/dev/kvm`)
+- `nixosWorkstationSteps` (Linux): `nix build .#checks.<sys>.nixosWorkstationSteps` (the same VM:
+  the two budgets, shedding, a hard veto and `garimpo-worker-ctl`)
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)

@@ -106,6 +106,7 @@ async fn seed_project_and_worker(
         features::ci_workers::create_pairing_token(
             pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             Some(worker_name.clone()),
             ttl,
         ),

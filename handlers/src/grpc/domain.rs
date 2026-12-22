@@ -65,7 +65,9 @@ fn proto_trigger_event(value: database::types::RunTriggerEvent) -> i32 {
 
 pub(super) fn proto_run_state(value: database::types::RunState) -> i32 {
     match value {
+        database::types::RunState::Held => crate::proto::RunState::Held.into(),
         database::types::RunState::Pending => crate::proto::RunState::Pending.into(),
+        database::types::RunState::Waiting => crate::proto::RunState::Waiting.into(),
         database::types::RunState::Running => crate::proto::RunState::Running.into(),
         database::types::RunState::Succeeded => crate::proto::RunState::Succeeded.into(),
         database::types::RunState::Failed => crate::proto::RunState::Failed.into(),
@@ -203,6 +205,7 @@ pub(super) fn proto_run(
         finished_at: row.finished_at.map(crate::grpc::timestamp),
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
+        activity: Some(crate::grpc::proto_run_activity(row.activity())),
     }
 }
 
@@ -233,6 +236,7 @@ pub(super) fn proto_job(row: &database::queries::runs::JobRow) -> crate::proto::
         updated_at: Some(crate::grpc::timestamp(row.updated_at)),
         id: *row.id,
         wait_reason: None,
+        placement: row.placement.as_deref().map(str::to_owned),
         measured_size: None,
         expected_size: None,
     }
@@ -1006,6 +1010,12 @@ impl crate::grpc::whole::public::RunsService for Runs {
         let state = req.state.map(|choice| match choice.state {
             crate::grpc::whole::public::run_state_choice::State::Pending(()) => {
                 database::types::RunState::Pending
+            },
+            crate::grpc::whole::public::run_state_choice::State::Held(()) => {
+                database::types::RunState::Held
+            },
+            crate::grpc::whole::public::run_state_choice::State::Waiting(()) => {
+                database::types::RunState::Waiting
             },
             crate::grpc::whole::public::run_state_choice::State::Running(()) => {
                 database::types::RunState::Running

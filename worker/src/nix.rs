@@ -78,6 +78,7 @@ pub enum NixError {
         target: String,
         exit_code: Option<i32>,
         stderr_tail: String,
+        fetch_failure: Option<crate::network_fetch::FetchFailure>,
     },
     EvalTimedOut {
         target: String,
@@ -125,7 +126,7 @@ impl std::fmt::Display for NixError {
             },
             Self::RootSession(message) => write!(f, "nix-store --serve: {message}"),
             Self::Io(message) => write!(f, "nix executor I/O error: {message}"),
-            Self::EvalFailed { target, exit_code, stderr_tail } => {
+            Self::EvalFailed { target, exit_code, stderr_tail, fetch_failure: _ } => {
                 write!(f, "nix-eval-jobs failed for {target} (exit={exit_code:?}): {stderr_tail}")
             },
             Self::EvalTimedOut { target, timeout_secs } => {
@@ -1122,15 +1123,18 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
         let mut reader = stderr;
         let mut buf = [0u8; STDERR_READ_CHUNK_BYTES];
         let mut tail = std::collections::VecDeque::with_capacity(STDERR_TAIL_MAX_BYTES);
+        let mut scanner = crate::network_fetch::StderrScanner::new();
         loop {
             let read = reader.read(&mut buf).await?;
             if read == 0 {
                 break;
             }
+            scanner.push(&buf[..read]);
             crate::logs::append_tail(&mut tail, &buf[..read], STDERR_TAIL_CAP);
         }
         let bytes: Vec<u8> = tail.into_iter().collect();
-        Ok::<String, std::io::Error>(String::from_utf8_lossy(&bytes).into_owned())
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        Ok::<_, std::io::Error>((text, scanner.finish()))
     }));
 
     let eval_future = async {
@@ -1186,7 +1190,7 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
         let Some(handle) = stderr_task.take() else {
             return Err(NixError::Io("nix-eval-jobs stderr task missing".to_owned()));
         };
-        let stderr_tail = handle
+        let (stderr_tail, fetch_failure) = handle
             .await
             .map_err(|error| NixError::Io(error.to_string()))?
             .map_err(|error| NixError::Io(error.to_string()))?;
@@ -1196,6 +1200,7 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
                 target: target_attr_root.clone(),
                 exit_code: status.code(),
                 stderr_tail: stderr_tail.trim().to_owned(),
+                fetch_failure,
             });
         }
 
@@ -1466,7 +1471,10 @@ where
 }
 
 fn is_local_nix_store(nix_remote: Option<&str>) -> bool {
-    matches!(nix_remote, None | Some("daemon" | "local"))
+    match nix_remote {
+        None | Some("daemon" | "local") => true,
+        Some(remote) => remote.starts_with("unix://") && !remote.contains('?'),
+    }
 }
 
 pub async fn build_derivation(
@@ -2032,7 +2040,32 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
         .await
         .unwrap_err();
 
-        assert!(matches!(err, crate::nix::NixError::EvalFailed { exit_code: Some(137), .. }));
+        assert!(matches!(
+            err,
+            crate::nix::NixError::EvalFailed { exit_code: Some(137), fetch_failure: None, .. }
+        ));
+
+        std::fs::write(
+            temp.path().join("failure"),
+            "error: unable to download 'https://github.com/a.tar.gz': HTTP error 502\n",
+        )
+        .unwrap();
+        let script = "#!/bin/sh\ncat \"$(dirname \"$0\")/failure\" >&2\nexit 1\n";
+        std::fs::write(&fake_eval, script).unwrap();
+        let err = crate::nix::evaluate_flake(
+            temp.path(),
+            ".",
+            &crate::config::NixConfig::default(),
+            crate::NixSystem::X86_64Linux,
+            &exec_cfg,
+            &crate::nix::NoopEvalReporter,
+        )
+        .await
+        .unwrap_err();
+        let crate::nix::NixError::EvalFailed { fetch_failure: Some(failure), .. } = err else {
+            panic!("expected a network failure, got {err:?}");
+        };
+        assert_eq!(failure.kind, crate::network_fetch::FetchKind::NixDownload);
     }
 
     #[tokio::test]

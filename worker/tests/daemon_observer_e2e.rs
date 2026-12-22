@@ -203,6 +203,7 @@ async fn separate_pid_namespaces_measure_known_workloads_and_tell_two_apart() {
         etc_dir.join("nix.conf"),
         concat!(
             "sandbox = false\n",
+            "substituters =\n",
             "experimental-features = nix-command flakes\n",
             "build-users-group =\n",
             "max-jobs = 4\n",
@@ -234,12 +235,14 @@ async fn separate_pid_namespaces_measure_known_workloads_and_tell_two_apart() {
             "--pid",
             "--fork",
             "--mount-proc",
+            "--kill-child",
             "--",
             "sh",
             "-c",
             &daemon_pod_script,
         ])
         .env("NIX_CONF_DIR", &etc_dir)
+        .env("NIX_REMOTE", format!("local?root={}", root_dir.display()))
         .env("TMPDIR", &tmp_dir)
         .env("HOME", &home_dir)
         .stdin(std::process::Stdio::null())

@@ -8,7 +8,13 @@ import type {
   StitchInsightView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type {
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerStatusName,
+  WorkerView,
+} from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -35,6 +41,7 @@ import {
   type JobView,
   type LogChunkView,
   type LogStreamName,
+  type RunActivityView,
   type RunAnnotationView,
   type RunView,
   type StepArtifactView,
@@ -65,10 +72,12 @@ import type {
   InsightScope,
   Job,
   JobLogChunk,
+  NewJobInput,
   Project,
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  RunActivity,
   RunAnnotation,
   WebhookDelivery,
   Worker,
@@ -87,14 +96,17 @@ import {
   ProjectMode,
   RunCancelReason,
   RunPriority,
+  RunSender,
   RunState,
   RunTriggerEvent,
   WebhookDeliveryStatus,
   WorkerArch,
   WorkerGateKind,
+  WorkerOwnerBudget,
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
+import type { Duration } from "$lib/proto/google/protobuf/duration";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   InvalidResponseError,
@@ -110,7 +122,7 @@ import {
 } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 
-export const MANUAL_JOB_NAME = "nix-eval";
+const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
 export const RUNS_FETCH_MAX = 250;
 export const RUNS_LOAD_TIMEOUT_MS = 30_000;
@@ -149,6 +161,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
   }
 }
 
+function durationSeconds(duration: Duration | undefined): number {
+  return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
+}
+
+function runActivityView(activity: RunActivity): RunActivityView {
+  return {
+    heldSeconds: durationSeconds(activity.held),
+    waitingSeconds: durationSeconds(activity.waiting),
+    runningSeconds: durationSeconds(activity.running),
+    stateSince: iso(activity.stateSince),
+    releasedAt: iso(activity.releasedAt),
+  };
+}
+
+function runSenderName(sender: RunSender): "person" | "bot" {
+  switch (sender) {
+    case RunSender.PERSON:
+      return "person";
+    case RunSender.BOT:
+      return "bot";
+    default:
+      throw new InvalidResponseError(`Unknown RunSender: ${String(sender)}`);
+  }
+}
+
 export function runView(run: Run): RunView {
   return {
     id: run.id.toString(),
@@ -169,6 +206,7 @@ export function runView(run: Run): RunView {
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
+    activity: run.activity === undefined ? null : runActivityView(run.activity),
     inputs: { ...(run.inputs ?? {}) },
   };
 }
@@ -238,6 +276,7 @@ export function jobView(job: Job): JobView {
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
     waitReason: job.waitReason ?? null,
+    placement: job.placement ?? null,
     measuredSize:
       job.measuredSize === undefined
         ? null
@@ -267,6 +306,7 @@ export function jobView(job: Job): JobView {
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
+    networkFailure: job.networkFailure,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -371,6 +411,20 @@ export function grpcProblem(caught: unknown): string {
 const RUN_ACTOR_USER_MESSAGE =
   "Manual runs are not configured on this server. " +
   "Ask an administrator to check the server configuration, then try again.";
+
+export function manualRunJobs(project: Project): NewJobInput[] {
+  return [
+    {
+      name: MANUAL_JOB_NAME,
+      kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
+      dependsOn: [],
+      requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
+      requiredLabels: project.defaultLabels,
+      specJson: "{}",
+      maxAttempts: 1,
+    },
+  ];
+}
 
 export function runActor(): string {
   const raw = env.GARIMPO_RUN_ACTOR;
@@ -569,9 +623,37 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+function codeRuleInput(rule: CodeRuleView) {
+  switch (rule.kind) {
+    case "any-run":
+      return { rule: { oneofKind: "anyRun" as const, anyRun: {} } };
+    case "person-pushed":
+      return { rule: { oneofKind: "personPushed" as const, personPushed: {} } };
+    case "named-projects":
+      return {
+        rule: { oneofKind: "namedProjects" as const, namedProjects: { projects: rule.projects } },
+      };
+  }
+}
+
+function codeRuleView(worker: Worker): CodeRuleView | undefined {
+  const rule = worker.codeRule?.rule;
+  switch (rule?.oneofKind) {
+    case "anyRun":
+      return { kind: "any-run", projects: [] };
+    case "personPushed":
+      return { kind: "person-pushed", projects: [] };
+    case "namedProjects":
+      return { kind: "named-projects", projects: rule.namedProjects.projects };
+    case undefined:
+      return undefined;
+  }
+}
+
 export type CreatePairingTokenInput = {
   machineName: string;
   labels: string[];
+  codeRule: CodeRuleView;
   ttlSeconds: number;
 };
 
@@ -582,6 +664,7 @@ export async function createPairingToken(
   const response = await unary(client, client.createPairingToken, {
     labels: input.labels,
     machineName: input.machineName,
+    codeRule: codeRuleInput(input.codeRule),
     ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
   });
   const expiresAt = iso(response.expiresAt);
@@ -610,6 +693,7 @@ export type UpdateWorkerInput = {
     memoryFloorMib?: number;
   };
   clearBudget?: boolean;
+  codeRule?: CodeRuleView;
 };
 
 export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
@@ -623,6 +707,7 @@ export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
     budgetLeasing: input.budgetLeasing,
     budget: input.budget,
     clearBudget: input.clearBudget ?? false,
+    codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
   });
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
@@ -734,6 +819,19 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   }
 }
 
+function ownerBudgetName(applies: WorkerOwnerBudget | undefined): OwnerBudgetName | null {
+  switch (applies) {
+    case WorkerOwnerBudget.AWAY:
+      return "away";
+    case WorkerOwnerBudget.PRESENT:
+      return "present";
+    case WorkerOwnerBudget.SUSPENDED:
+      return "suspended";
+    default:
+      return null;
+  }
+}
+
 export function workerView(worker: Worker): WorkerView {
   return {
     id: worker.id.toString(),
@@ -776,6 +874,8 @@ export function workerView(worker: Worker): WorkerView {
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    ownerBudget: ownerBudgetName(worker.ownerBudget),
+    codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,
@@ -1078,6 +1178,17 @@ export function projectPerformanceView(
       sampleCount: d.sampleCount,
       p50Seconds: d.p50Seconds ?? null,
       p95Seconds: d.p95Seconds ?? null,
+    })),
+    pushToResult: response.pushToResult.map((series) => ({
+      sender: runSenderName(series.sender),
+      daily: series.daily.map((d) => ({
+        date: d.date,
+        sampleCount: d.sampleCount,
+        resultP50Seconds: d.resultP50Seconds ?? null,
+        resultP95Seconds: d.resultP95Seconds ?? null,
+        waitingP50Seconds: d.waitingP50Seconds ?? null,
+        runningP50Seconds: d.runningP50Seconds ?? null,
+      })),
     })),
     checkDurationSeries: response.checkDurationSeries.map((c) => ({
       checkName: c.checkName,

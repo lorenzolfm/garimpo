@@ -58,6 +58,10 @@
       if [ "$status" -eq 130 ] || [ "$status" -eq 143 ]; then
         exit "$status"
       fi
+      if [ "$status" -eq 124 ]; then
+        printf 'error: fetching the advisory database timed out after %d seconds\n' \
+          "$fetch_timeout_seconds" >&2
+      fi
       if [ "$attempt" -lt "$fetch_attempts_max" ]; then
         printf 'dev deny: fetch attempt %d/%d failed (exit %d); retrying in %ds\n' \
           "$attempt" "$fetch_attempts_max" "$status" "$fetch_backoff_seconds" >&2

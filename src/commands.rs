@@ -18,6 +18,8 @@ commands:
   admin analyst list      list analyst runners
   admin analyst revoke    revoke an analyst runner (--name <machine>)
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
+                          [--accept <any-run | person-pushed | nothing>
+                            | --accept-project <slug>...]
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
   admin worker update --machine <name> [--pause | --resume] [--drain]
@@ -26,7 +28,10 @@ commands:
                             [--budget-max-jobs <n>] [--budget-memory-floor-mib <n>]]
                           [--budget | --fixed-slots | --clear-budget]
                           [--label <label>...]
-                          update worker pause, drain, fallback, budget, concurrency, or labels
+                          [--accept <any-run | person-pushed | nothing>
+                            | --accept-project <slug>...]
+                          update worker pause, drain, fallback, budget, concurrency, labels,
+                          or whose code the worker accepts (a new worker accepts nothing)
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
@@ -76,6 +81,7 @@ pub(crate) struct PairingTokenCreateArgs {
     pub(crate) machine: database::types::WorkerName,
     pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
     pub(crate) labels: database::types::ci::Labels,
+    pub(crate) code_rule: database::types::ci::CodeRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,6 +560,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     let mut machine: Option<&str> = None;
     let mut ttl_raw: Option<&str> = None;
     let mut labels_raw: Vec<String> = Vec::new();
+    let mut code_rule = CodeRuleFlags::default();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
@@ -580,6 +587,8 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidPairingTokenArgs("--label requires a value"))?;
             labels_raw.push(value.to_owned());
+        } else if CodeRuleFlags::owns(arg) {
+            code_rule.take(arg, args, &mut index).map_err(UsageError::InvalidPairingTokenArgs)?;
         } else {
             return Err(UsageError::InvalidPairingTokenArgs("unknown flag or positional argument"));
         }
@@ -604,7 +613,65 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
             "--label must be valid unique labels, at most 32 entries",
         )
     })?;
-    Ok(PairingTokenCreateArgs { machine, ttl, labels })
+    let code_rule =
+        code_rule.finish().map_err(UsageError::InvalidPairingTokenArgs)?.unwrap_or_default();
+    Ok(PairingTokenCreateArgs { machine, ttl, labels, code_rule })
+}
+
+#[derive(Default)]
+struct CodeRuleFlags {
+    accept: Option<database::types::ci::CodeRule>,
+    projects: Vec<String>,
+}
+
+impl CodeRuleFlags {
+    fn owns(arg: &str) -> bool {
+        arg == "--accept"
+            || arg.starts_with("--accept=")
+            || arg == "--accept-project"
+            || arg.starts_with("--accept-project=")
+    }
+
+    fn take<'a>(
+        &mut self,
+        arg: &'a str,
+        args: &[&'a str],
+        index: &mut usize,
+    ) -> Result<(), &'static str> {
+        assert!(Self::owns(arg));
+        if arg.starts_with("--accept-project") {
+            let value =
+                next_flag_value(arg, args, index).ok_or("--accept-project requires a value")?;
+            if self.projects.len() >= database::types::ci::CODE_PROJECTS_COUNT_MAX {
+                return Err("--accept-project can be given at most 64 times");
+            }
+            self.projects.push(value.to_owned());
+            return Ok(());
+        }
+        if self.accept.is_some() {
+            return Err("--accept specified twice");
+        }
+        let value = next_flag_value(arg, args, index).ok_or("--accept requires a value")?;
+        self.accept = Some(match value {
+            "any-run" => database::types::ci::CodeRule::AnyRun,
+            "person-pushed" => database::types::ci::CodeRule::PersonPushed,
+            "nothing" => database::types::ci::CodeRule::default(),
+            _ => return Err("--accept must be any-run, person-pushed, or nothing"),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Option<database::types::ci::CodeRule>, &'static str> {
+        if self.projects.is_empty() {
+            return Ok(self.accept);
+        }
+        if self.accept.is_some() {
+            return Err("--accept and --accept-project cannot be combined");
+        }
+        database::types::ci::CodeProjects::parse(self.projects)
+            .map(|projects| Some(database::types::ci::CodeRule::NamedProjects(projects)))
+            .map_err(|_| "--accept-project must be valid unique project slugs")
+    }
 }
 
 fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, UsageError> {
@@ -651,6 +718,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     let mut budget_memory_floor_mib: Option<u32> = None;
     let mut mode_flag: Option<BudgetModeFlag> = None;
     let mut labels_raw: Vec<String> = Vec::new();
+    let mut code_rule = CodeRuleFlags::default();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
@@ -797,6 +865,8 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidWorkerArgs("--label requires a value"))?;
             labels_raw.push(value.to_owned());
+        } else if CodeRuleFlags::owns(arg) {
+            code_rule.take(arg, args, &mut index).map_err(UsageError::InvalidWorkerArgs)?;
         } else {
             return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
         }
@@ -816,6 +886,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
         })?)
     };
+    let code_rule = code_rule.finish().map_err(UsageError::InvalidWorkerArgs)?;
     let any_budget_param = budget_cores_millicores.is_some()
         || budget_memory_mib.is_some()
         || budget_max_jobs.is_some()
@@ -870,11 +941,13 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
         && fallback.is_none()
         && max_concurrency.is_none()
         && labels.is_none()
+        && code_rule.is_none()
         && scheduling == database::queries::ci_workers::WorkerSchedulingUpdate::Keep
     {
         return Err(UsageError::InvalidWorkerArgs(
             "at least one of --pause, --resume, --drain, --fallback, --no-fallback, \
-             --max-concurrency, --budget, --fixed-slots, --clear-budget, or --label is required",
+             --max-concurrency, --budget, --fixed-slots, --clear-budget, --label, --accept, \
+             or --accept-project is required",
         ));
     }
     Ok(WorkerUpdateArgs {
@@ -885,6 +958,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             labels,
             drain,
             fallback,
+            code_rule,
             scheduling,
         },
     })
@@ -1746,6 +1820,7 @@ async fn pairing_token_create(
         features::ci_workers::create_pairing_token(
             &pool,
             &args.labels,
+            &args.code_rule,
             Some(args.machine.clone()),
             args.ttl,
         ),
@@ -1798,15 +1873,19 @@ async fn worker_list(
             .map_err(|error| format!("admin worker list: {error}"))?;
     for worker in workers {
         let role = if worker.fallback { "\tfallback" } else { "" };
+        let owner = worker
+            .owner_budget
+            .map_or_else(String::new, |applies| format!("\t{} budget", applies.as_str()));
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}{role}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),
             worker.target.os().as_str(),
             worker.target.arch().as_str(),
-            worker.last_heartbeat_at
+            worker.last_heartbeat_at,
+            worker.code_rule,
         )
         .map_err(|error| format!("admin worker list: {error}"))?;
     }
@@ -1906,7 +1985,7 @@ async fn worker_update(
             writeln!(
                 out,
                 "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
-                 scheduling={}, labels={})",
+                 scheduling={}, labels={}, accepts={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
@@ -1915,6 +1994,7 @@ async fn worker_update(
                 worker.max_concurrency.get(),
                 scheduling,
                 labels.join(","),
+                worker.code_rule,
             )
             .and_then(|()| out.flush())
             .map_err(|error| format!("the worker was updated, and it wasn't shown: {error}"))
@@ -3216,6 +3296,57 @@ mod tests {
     }
 
     #[test]
+    fn parses_whose_code_a_worker_accepts() {
+        let create = |flags: &[&str]| {
+            let arguments = [&["admin", "pairing-token", "create", "--machine=nixos"], flags];
+            match parse(&arguments.concat())? {
+                crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                    crate::commands::PairingTokenCommand::Create(args),
+                )) => Ok::<_, crate::commands::UsageError>(args.code_rule),
+                other => panic!("expected a pairing token, got {other:?}"),
+            }
+        };
+        let update = |flags: &[&str]| {
+            let arguments = [&["admin", "worker", "update", "--machine=nixos"], flags];
+            match parse(&arguments.concat())? {
+                crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                    crate::commands::WorkerCommand::Update(args),
+                )) => Ok::<_, crate::commands::UsageError>(args.patch.code_rule),
+                other => panic!("expected a worker update, got {other:?}"),
+            }
+        };
+        let named = |slugs: &[&str]| {
+            let slugs = slugs.iter().map(|&slug| slug.to_owned()).collect();
+            database::types::ci::CodeRule::NamedProjects(
+                database::types::ci::CodeProjects::parse(slugs).unwrap(),
+            )
+        };
+        for (flags, rule) in [
+            (&["--accept", "any-run"][..], database::types::ci::CodeRule::AnyRun),
+            (&["--accept=person-pushed"][..], database::types::ci::CodeRule::PersonPushed),
+            (&["--accept=nothing"][..], named(&[])),
+            (&["--accept-project", "elo", "--accept-project=lune"][..], named(&["elo", "lune"])),
+        ] {
+            assert_eq!(create(flags), Ok(rule.clone()), "{flags:?}");
+            assert_eq!(update(flags), Ok(Some(rule)), "{flags:?}");
+        }
+        assert_eq!(create(&[]), Ok(named(&[])));
+        assert_eq!(update(&["--pause"]), Ok(None));
+        for bad in [
+            &["--accept"][..],
+            &["--accept=everything"][..],
+            &["--accept=nothing", "--accept=any-run"][..],
+            &["--accept=any-run", "--accept-project=elo"][..],
+            &["--accept-project"][..],
+            &["--accept-project=Bad Slug"][..],
+            &["--accept-project=elo", "--accept-project=elo"][..],
+        ] {
+            assert!(create(bad).is_err(), "{bad:?}");
+            assert!(update(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_pairing_token_and_worker_admin_commands() {
         let parsed = parse(&[
             "admin",
@@ -3245,6 +3376,7 @@ mod tests {
                             "homelab-2".to_owned(),
                         ])
                         .unwrap(),
+                        code_rule: database::types::ci::CodeRule::default(),
                     }
                 )
             ))
@@ -3263,6 +3395,7 @@ mod tests {
                         )
                         .unwrap(),
                         labels: database::types::ci::Labels::empty(),
+                        code_rule: database::types::ci::CodeRule::default(),
                     }
                 )
             ))
@@ -3314,6 +3447,7 @@ mod tests {
                         ),
                         drain: Some(true),
                         fallback: None,
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3330,6 +3464,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3346,6 +3481,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(true),
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3362,6 +3498,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(false),
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3392,6 +3529,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling:
                             database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
                                 budget: database::queries::ci_workers::WorkerBudget::try_from_raw(
@@ -3419,6 +3557,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling: fixed_slots,
                     },
                 }),
@@ -3522,6 +3661,7 @@ mod tests {
             )
             .unwrap(),
             labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            code_rule: database::types::ci::CodeRule::default(),
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3657,6 +3797,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3673,6 +3814,7 @@ mod tests {
             )
             .unwrap(),
             labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            code_rule: database::types::ci::CodeRule::default(),
         };
         let mut token_out = Vec::new();
         crate::commands::pairing_token_create(
@@ -3733,6 +3875,7 @@ mod tests {
                     ),
                     drain: Some(true),
                     fallback: Some(true),
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3767,6 +3910,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: Some(false),
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3791,6 +3935,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },

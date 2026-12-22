@@ -33,8 +33,10 @@ pub mod proto {
 
 pub mod agent;
 pub mod cache_push;
+mod flake_inputs;
 mod job;
 pub mod machines;
+pub mod network_fetch;
 pub mod nix_daemon;
 pub mod options;
 mod process;
@@ -42,6 +44,7 @@ pub mod publish;
 pub mod resources;
 pub mod slots;
 pub mod upload;
+pub mod workstation;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

@@ -150,6 +150,10 @@ pub mod sql_types {
     pub struct ClientAddress;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "commit_pusher"))]
+    pub struct CommitPusher;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_error"))]
     pub struct CronError;
 
@@ -590,12 +594,20 @@ pub mod sql_types {
     pub struct WorkerArch;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_code_rule"))]
+    pub struct WorkerCodeRule;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_gate_kind"))]
     pub struct WorkerGateKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_os"))]
     pub struct WorkerOs;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_owner_budget"))]
+    pub struct WorkerOwnerBudget;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_status"))]
@@ -947,6 +959,19 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::GitCommit;
+    use super::sql_types::CommitPusher;
+
+    commit_pushes (project_id, head_sha) {
+        project_id -> Int8,
+        head_sha -> GitCommit,
+        pusher -> CommitPusher,
+        recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -1279,6 +1304,7 @@ diesel::table! {
         held_at -> Nullable<Timestamptz>,
         baseline_disk_free_mib -> Nullable<NonNegativeBigint>,
         updated_at -> Timestamptz,
+        held_until -> Nullable<Timestamptz>,
     }
 }
 
@@ -1298,6 +1324,7 @@ diesel::table! {
     use super::sql_types::RunPriority;
     use super::sql_types::JobLeaseLane;
     use super::sql_types::PositiveInteger;
+    use super::sql_types::NonEmptyText;
 
     jobs (id) {
         id -> Int8,
@@ -1336,6 +1363,10 @@ diesel::table! {
         require_build_slot -> Nullable<Tautology>,
         leased_expected_memory_mib -> Nullable<PositiveInteger>,
         leased_expected_cores_millicores -> Nullable<PositiveInteger>,
+        offered_at -> Nullable<Timestamptz>,
+        offered_to_worker_id -> Nullable<Int8>,
+        placement -> Nullable<NonEmptyText>,
+        network_failure -> Nullable<Tautology>,
     }
 }
 
@@ -1600,6 +1631,7 @@ diesel::table! {
     use super::sql_types::Sha256;
     use super::sql_types::Tautology;
     use super::sql_types::CiWorkerName;
+    use super::sql_types::WorkerCodeRule;
 
     pairing_tokens (id) {
         id -> Int8,
@@ -1610,6 +1642,8 @@ diesel::table! {
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
         machine_name -> Nullable<CiWorkerName>,
+        code_rule -> WorkerCodeRule,
+        code_projects -> Nullable<Array<Nullable<Text>>>,
     }
 }
 
@@ -1817,6 +1851,7 @@ diesel::table! {
         cache_push_branches -> Nullable<Array<Nullable<Text>>>,
         config_sync_error -> Nullable<Text>,
         config_sync_error_at -> Nullable<Timestamptz>,
+        hold_bot_pull_requests -> Nullable<Tautology>,
     }
 }
 
@@ -1851,6 +1886,7 @@ diesel::table! {
     use super::sql_types::RunPriority;
     use super::sql_types::WebhookRole;
     use super::sql_types::Tautology;
+    use super::sql_types::NonNegativeBigint;
 
     runs (id) {
         id -> Int8,
@@ -1877,6 +1913,11 @@ diesel::table! {
         pr_sender_is_bot -> Nullable<Bool>,
         inputs_json -> Nullable<Jsonb>,
         pr_prior_human_push -> Nullable<Tautology>,
+        waiting_micros -> NonNegativeBigint,
+        running_micros -> NonNegativeBigint,
+        held_micros -> NonNegativeBigint,
+        state_since -> Timestamptz,
+        released_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -2080,6 +2121,8 @@ diesel::table! {
     use super::sql_types::JobName;
     use super::sql_types::WorkerGateKind;
     use super::sql_types::NonNegativeInteger;
+    use super::sql_types::WorkerCodeRule;
+    use super::sql_types::WorkerOwnerBudget;
 
     workers (id) {
         id -> Int8,
@@ -2132,6 +2175,9 @@ diesel::table! {
         budget_memory_floor_mib -> Nullable<PositiveInteger>,
         budget_reserved_job_id -> Nullable<Int8>,
         budget_reserved_skips -> Nullable<PositiveSmallint>,
+        code_rule -> WorkerCodeRule,
+        code_projects -> Nullable<Array<Nullable<Text>>>,
+        owner_budget -> Nullable<WorkerOwnerBudget>,
     }
 }
 
@@ -2152,6 +2198,7 @@ diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
+diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));

@@ -75,9 +75,25 @@ pub struct RunRow {
     pub started_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
+    pub held_micros: crate::types::NonNegativeBigint,
+    pub waiting_micros: crate::types::NonNegativeBigint,
+    pub running_micros: crate::types::NonNegativeBigint,
+    pub state_since: time::OffsetDateTime,
+    pub released_at: Option<time::OffsetDateTime>,
 }
 
 impl RunRow {
+    #[must_use]
+    pub fn activity(&self) -> crate::queries::ci_runs::RunActivity {
+        crate::queries::ci_runs::RunActivity::from_columns(
+            self.held_micros,
+            self.waiting_micros,
+            self.running_micros,
+            self.state_since,
+            self.released_at,
+        )
+    }
+
     #[must_use]
     pub const fn priority_reason(&self) -> crate::types::ci::RunPriorityReason {
         crate::types::ci::RunPriorityReason::for_run(
@@ -110,6 +126,7 @@ pub struct JobRow {
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,
     pub worker_id: Option<crate::types::WorkerId>,
+    pub placement: Option<crate::types::NonEmptyText>,
     pub lease_id: crate::types::NonNegativeBigint,
     pub lease_expires_at: Option<time::OffsetDateTime>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -121,6 +138,7 @@ pub struct JobRow {
     pub stopping_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
+    pub network_failure: Option<crate::types::Tautology>,
 }
 
 impl JobRow {
@@ -406,18 +424,20 @@ pub async fn cancel_run(
         return Ok(CancelRunResult::NotFound);
     };
     let updated_run = match run.state {
-        crate::types::RunState::Pending | crate::types::RunState::Running => {
+        crate::types::RunState::Held
+        | crate::types::RunState::Pending
+        | crate::types::RunState::Waiting
+        | crate::types::RunState::Running => {
             let next_raw = (*run.version)
                 .checked_add(1)
                 .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
             let next_version = crate::types::PositiveBigint::try_from(next_raw)
                 .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
-            let cancellable = [crate::types::RunState::Pending, crate::types::RunState::Running];
             diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq_any(cancellable))
+                        .and(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )
@@ -1087,7 +1107,7 @@ pub async fn tick_expired_batch_jobs(
         else {
             continue;
         };
-        if run.state == crate::types::RunState::Running {
+        if run.state.is_started() {
             let next_raw = (*run.version)
                 .checked_add(1)
                 .unwrap_or_else(|| unreachable!("run version will not overflow i64::MAX"));
@@ -1097,7 +1117,7 @@ pub async fn tick_expired_batch_jobs(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                        .and(crate::schema::runs::state.eq(run.state))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )

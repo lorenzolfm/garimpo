@@ -25,6 +25,9 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -69,6 +72,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
 
     let unauth_hb = worker_client
         .heartbeat(crate::proto::HeartbeatRequest {
+            owner_budget: None,
             hardware: Some(crate::proto::WorkerHardware {
                 cpu_cores: 8,
                 memory_mib: 16_384,
@@ -98,6 +102,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -529,6 +534,7 @@ async fn control_and_worker_grpc_services_run_full_ci_lifecycle() {
     let revoked_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -691,6 +697,9 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
             labels: Vec::new(),
             ttl: None,
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -812,7 +821,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         assert_eq!(reaped.expired_leases, 1);
         let got =
             control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-        assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+        assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
         assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
 
         let next = worker_client
@@ -950,6 +959,9 @@ default_labels = [\"nix\"]
             labels: vec!["nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: Some("homelab-2".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1037,6 +1049,9 @@ async fn complete_job_validates_worker_stats_and_accepts_old_worker_without_stat
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1254,6 +1269,9 @@ async fn control_grpc_returns_project_performance_and_insights() {
             labels: vec![],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("homelab-2".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1604,6 +1622,9 @@ async fn lease_job_does_not_reap_expired_leases_and_reap_stale_recovers() {
             labels: Vec::new(),
             ttl: None,
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2298,6 +2319,9 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
             labels: vec!["nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2447,6 +2471,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
     let mut root_client = worker_client.clone();
     let mut released = async || {
         let request = crate::proto::HeartbeatRequest {
+            owner_budget: None,
             hardware: worker.hardware,
             capabilities: worker.capabilities,
             accepting_work: true,
@@ -2510,7 +2535,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
     assert_eq!(reopened.jobs.len(), 2);
     for job in &reopened.jobs {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
@@ -2582,7 +2607,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
     for job in &reopened_all.jobs {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
     }
@@ -2638,6 +2663,9 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2677,6 +2705,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     let make_hb = |blocked_ci_slots: u32, blocked_ci_slots_by: Option<&str>| {
         bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 32_768,
@@ -2849,6 +2878,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             budget_leasing: None,
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap()
@@ -2868,6 +2898,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             budget_leasing: None,
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap()
@@ -2879,6 +2910,7 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: batch_lease.job.as_ref().unwrap().id,
                 lease_id: batch_lease.lease_id,
                 refund_attempt: false,
@@ -2973,7 +3005,10 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
                     job_id: leased_job.id,
                     lease_id: leased.lease_id,
                     outcome: Some(crate::proto::complete_job_request::Outcome::InfraFailed(
-                        crate::proto::JobInfraFailedInput { summary_markdown: None },
+                        crate::proto::JobInfraFailedInput {
+                            summary_markdown: Some("Network failure: a fetch".to_owned()),
+                            network_failure: true,
+                        },
                     )),
                     stats: None,
                     summary_json: None,
@@ -2983,7 +3018,13 @@ async fn heartbeat_blocked_ci_slots_gates_server_leases_clamps_on_update_and_cle
             .await
             .unwrap()
             .into_inner();
-        assert_eq!(completed.job.unwrap().state, i32::from(expected_state));
+        let completed = completed.job.unwrap();
+        assert_eq!(completed.state, i32::from(expected_state));
+        assert_eq!(
+            completed.network_failure,
+            expected_state == crate::proto::JobState::WorkerLost,
+            "a job that runs again has not failed on the network"
+        );
         let listed = control
             .list_workers(crate::proto::ListWorkersRequest { limit: Some(10) })
             .await
@@ -3032,6 +3073,9 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3166,6 +3210,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let released = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: eval_job.id,
                 lease_id: first_lease.lease_id,
                 refund_attempt: true,
@@ -3182,7 +3227,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     assert_eq!(released_job.state, i32::from(crate::proto::JobState::Queued));
     assert_eq!(released_job.attempt, 0);
     assert_eq!(released_job.max_attempts, 1);
-    assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
 
     let step_lease = worker_client
         .lease_job(bearer_request(
@@ -3215,6 +3260,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     let rejected = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: step_assignment.0.id,
                 lease_id: step_assignment.1,
                 refund_attempt: true,
@@ -3249,6 +3295,9 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3311,6 +3360,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -3530,6 +3580,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let invalid = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: demote_job.id,
                 lease_id: second_cached.lease_id,
                 refund_attempt: false,
@@ -3546,6 +3597,7 @@ async fn dedicated_lanes_grpc_heartbeat_lease_and_cached_demotion() {
     let demoted = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: demote_job.id,
                 lease_id: second_cached.lease_id,
                 refund_attempt: true,
@@ -3639,6 +3691,9 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
             labels: vec!["macbook".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("macbook".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3677,6 +3732,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     let invalid_hb = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -3712,6 +3768,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -3822,6 +3879,7 @@ async fn gated_worker_reports_reason_and_queued_jobs_surface_wait_reason() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 12,
                     memory_mib: 32_768,
@@ -3883,6 +3941,9 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
                     labels,
                     ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                     machine_name: Some(name.clone()),
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
                 })
                 .await
                 .unwrap()
@@ -3933,6 +3994,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             budget_leasing: None,
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap();
@@ -4035,6 +4097,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
         let released = worker_client
             .release_lease(bearer_request(
                 crate::proto::ReleaseLeaseRequest {
+                    shed: false,
                     job_id: job.id,
                     lease_id: leased.lease_id,
                     refund_attempt: false,
@@ -4121,6 +4184,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             worker_client
                 .heartbeat(bearer_request(
                     crate::proto::HeartbeatRequest {
+                        owner_budget: None,
                         hardware: Some(crate::proto::WorkerHardware {
                             cpu_cores: 8,
                             memory_mib: 16_384,
@@ -4191,6 +4255,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_disk_without_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4207,6 +4272,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_disk_on_power_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4227,6 +4293,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     let invalid_refund_with_gate = worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: true,
@@ -4247,6 +4314,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: resumed.lease_id,
                 refund_attempt: false,
@@ -4287,6 +4355,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: resumed_job.id,
                 lease_id: leased_second.lease_id,
                 refund_attempt: false,
@@ -4331,6 +4400,7 @@ async fn gate_release_loop_is_bounded_and_clears_when_disk_recovers() {
             budget_leasing: None,
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap();
@@ -4471,6 +4541,9 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
             labels: vec!["gate-test".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("gate-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -4479,6 +4552,8 @@ async fn running_gate_veto_stops_worker_job_without_endless_loop_and_alerts_once
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "gate-worker".to_owned(),
         state_dir,
@@ -4754,6 +4829,9 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
                 labels: Vec::new(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some(name.to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .unwrap()
@@ -4796,6 +4874,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 8,
                     memory_mib: 16_384,
@@ -4826,6 +4905,7 @@ async fn worker_headroom_and_job_resource_sizing_end_to_end() {
     worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 65_536,
@@ -5252,6 +5332,9 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             labels: Vec::new(),
             ttl: None,
             machine_name: Some("budget-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -5292,6 +5375,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let zero_max_jobs_err = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -5312,6 +5396,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let zero_floor_err = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -5332,6 +5417,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let defaulted = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -5356,6 +5442,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
 
     let updated = control
         .update_worker(crate::proto::UpdateWorkerRequest {
+            code_rule: None,
             worker_id,
             paused: None,
             max_concurrency: None,
@@ -5381,6 +5468,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_without_headroom = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,
@@ -5417,6 +5505,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,
@@ -5600,6 +5689,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
             budget_leasing: Some(false),
             budget: None,
             clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap()
@@ -5612,6 +5702,7 @@ async fn grpc_budget_leasing_assigns_cores_advertises_limit_and_rolls_back_to_fi
     let beat_after_rollback = worker_client
         .heartbeat(bearer_request(
             crate::proto::HeartbeatRequest {
+                owner_budget: None,
                 hardware: Some(crate::proto::WorkerHardware {
                     cpu_cores: 16,
                     memory_mib: 32_768,

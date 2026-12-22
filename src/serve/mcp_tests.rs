@@ -356,6 +356,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(vec!["homelab".to_owned()]).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -614,7 +615,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             &router,
             &token,
             "list_runs",
-            serde_json::json!({ "project": "garimpo", "branch": "main", "state": "running" }),
+            serde_json::json!({ "project": "garimpo", "branch": "main", "state": "waiting" }),
         )
         .await,
     );
@@ -1737,6 +1738,7 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -2436,6 +2438,7 @@ memory_mib = 8192
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             Some(database::types::WorkerName::try_from("homelab-small").unwrap()),
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -2678,6 +2681,7 @@ async fn mcp_surfaces_gated_worker_and_job_wait_reason() {
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(vec!["macbook".to_owned()]).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             Some(database::types::WorkerName::try_from("macbook").unwrap()),
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -2849,6 +2853,7 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             Some("desktop".parse().unwrap()),
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(5),
@@ -3039,7 +3044,7 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
         ),
         ..Default::default()
     };
-    let completed = database::within(
+    let completed = Box::pin(database::within(
         database::Budget::of(1),
         features::ci_runs::complete_job(
             &pool,
@@ -3050,7 +3055,7 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
             Some(&stats),
             None,
         ),
-    )
+    ))
     .await
     .unwrap();
     assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));

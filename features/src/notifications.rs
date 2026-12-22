@@ -871,7 +871,9 @@ pub fn event_for_channel(
                 None
             }
         },
-        database::types::RunState::Pending
+        database::types::RunState::Held
+        | database::types::RunState::Pending
+        | database::types::RunState::Waiting
         | database::types::RunState::Running
         | database::types::RunState::Cancelled => None,
     }

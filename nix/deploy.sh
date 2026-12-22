@@ -27,6 +27,7 @@ read_pins() {
   pattern+="${registry//./\\.}/(garimpo[a-z-]*):"
   pattern+='(sha-)?([0-9a-f]{40}@sha256:[0-9a-f]{64})[[:space:]]*$'
   local -A found=()
+  pinned=()
   lines="$(
     cd "$homelab"
     grep --recursive --extended-regexp --include='*.yaml' --include='*.yml' \
@@ -40,7 +41,10 @@ read_pins() {
       stop "homelab has a pin that is not <commit>@<digest>: $line"
     fi
     name="${BASH_REMATCH[4]}"
-    if [ "${BASH_REMATCH[1]}" != "${manifests[$name]:-}" ]; then
+    if [ "${BASH_REMATCH[1]}" = "${manifests[$name]:-}" ]; then
+      pinned[$name]="${BASH_REMATCH[6]%%@*}"
+    elif [ "$name" != garimpo-worker ] ||
+      [ "${BASH_REMATCH[1]}" != apps/github-runner/app.yaml ]; then
       stop "homelab pins $name outside ${manifests[$name]:-its manifests}: $line"
     fi
     if [ "${found[$name]:-${BASH_REMATCH[6]}}" != "${BASH_REMATCH[6]}" ]; then
@@ -49,10 +53,9 @@ read_pins() {
     found[$name]="${BASH_REMATCH[6]}"
   done <<<"$lines"
 
-  pinned=()
   for name in "${!manifests[@]}"; do
-    if [ -n "${found[$name]:-}" ]; then
-      pinned[$name]="${found[$name]%%@*}"
+    if [ -n "${pinned[$name]:-}" ]; then
+      continue
     elif [ "$name" = garimpo-analyst ] && [ ! -e "$homelab/${manifests[$name]}" ]; then
       echo "homelab has no ${manifests[$name]}: leaving out the analyst"
     else
