@@ -126,11 +126,18 @@ describe("accessible table headers and UTC timestamps", () => {
               refName: "refs/heads/main",
               headSha: "abcdef1234567890abcdef1234567890abcdef12",
               actor: "lorenzolfm",
-              state: "running",
+              state: "succeeded",
               cancelReason: null,
               createdAt: "2026-12-13T18:40:00.000Z",
               startedAt: "2026-12-13T18:40:05.000Z",
               finishedAt: "2026-12-13T18:41:10.000Z",
+              activity: {
+                heldSeconds: 0,
+                waitingSeconds: 5,
+                runningSeconds: 65,
+                stateSince: "2026-12-13T18:41:10.000Z",
+                releasedAt: null,
+              },
             },
           ],
         },
@@ -138,7 +145,8 @@ describe("accessible table headers and UTC timestamps", () => {
     });
     assertAllThHaveScopeCol(body);
     assert.ok(body.includes(time));
-    assert.match(body, /1m 5s/);
+    assert.match(body, />\s*5s\s*</);
+    assert.match(body, />\s*1m 5s\s*</);
   });
 
   it("renders scope='col' headers and UTC timestamps on /machines", () => {

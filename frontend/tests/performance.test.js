@@ -509,6 +509,17 @@ describe("performance page", () => {
                 { date: "2026-12-12", sampleCount: 10, p50Seconds: 140, p95Seconds: 450 },
                 { date: "2026-12-13", sampleCount: 12, p50Seconds: 110, p95Seconds: 380 },
               ],
+              pushToResult: ["person", "bot"].map((sender) => ({
+                sender,
+                daily: ["2026-12-12", "2026-12-13"].map((date) => ({
+                  date,
+                  sampleCount: 5,
+                  resultP50Seconds: 150,
+                  resultP95Seconds: 300,
+                  waitingP50Seconds: 50,
+                  runningP50Seconds: 100,
+                })),
+              })),
               checkDurationSeries: [
                 {
                   checkName: "nix-flake-check",
@@ -645,6 +656,9 @@ describe("performance page", () => {
     assert.match(body, /Performance/);
     assert.match(body, /Run duration \(p50 \/ p95\)/);
     assert.match(body, /Queue wait \(p50 \/ p95\)/);
+    assert.match(body, /Push to result: people/);
+    assert.match(body, /Push to result: bots/);
+    assert.match(body, /waiting p50/);
     assert.match(body, /Failure rate: infrastructure vs code/);
     assert.match(body, /Flaky checks rate/);
     assert.match(body, /nix-flake-check/);

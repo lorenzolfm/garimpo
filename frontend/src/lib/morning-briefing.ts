@@ -107,7 +107,7 @@ export interface ActiveRunItem {
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
-  readonly state: "running" | "pending";
+  readonly state: "running" | "waiting" | "pending";
   readonly trigger: string;
   readonly createdAt: string | null;
   readonly startedAt: string | null;
@@ -452,7 +452,7 @@ function deriveActiveRuns(
   const pending: ActiveRunItem[] = [];
 
   for (const run of runsSource.data) {
-    if (run.state !== "running" && run.state !== "pending") {
+    if (run.state !== "running" && run.state !== "waiting" && run.state !== "pending") {
       continue;
     }
     const item: ActiveRunItem = {

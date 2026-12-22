@@ -1,6 +1,6 @@
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
-  MANUAL_JOB_NAME,
+  manualRunJobs,
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
   getDispatchInputs,
@@ -400,17 +400,7 @@ export const actions: Actions = {
           refName: `refs/heads/${branch}`,
           headSha,
           actor: runActor(),
-          jobs: [
-            {
-              name: MANUAL_JOB_NAME,
-              kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
-              dependsOn: [],
-              requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
-              requiredLabels: project.defaultLabels,
-              specJson: "{}",
-              maxAttempts: 1,
-            },
-          ],
+          jobs: manualRunJobs(project),
         },
         { metadata: authMetadata(session.token) },
       );

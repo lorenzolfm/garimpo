@@ -39,8 +39,12 @@ export type ProjectOption = {
 
 function protoRunState(state: RunStateFilter): RunState {
   switch (state) {
+    case "held":
+      return RunState.HELD;
     case "pending":
       return RunState.PENDING;
+    case "waiting":
+      return RunState.WAITING;
     case "running":
       return RunState.RUNNING;
     case "succeeded":

@@ -270,8 +270,12 @@ function shardCoverageView(
 
 function runStateName(state: RunState, context: string): RunStateName {
   switch (state) {
+    case RunState.HELD:
+      return "held";
     case RunState.PENDING:
       return "pending";
+    case RunState.WAITING:
+      return "waiting";
     case RunState.RUNNING:
       return "running";
     case RunState.SUCCEEDED:

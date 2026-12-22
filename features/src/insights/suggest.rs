@@ -3628,6 +3628,7 @@ mod tests {
             cache_push_branches: database::types::ci::CachePushBranches::default(),
             enabled: true,
             managed_in_git: false,
+            hold_bot_pull_requests: false,
             created_at: now,
             updated_at: now,
         };

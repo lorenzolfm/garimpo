@@ -1515,6 +1515,7 @@ mod tests {
                 .map(|name| database::types::nix_cache::NixCacheName::parse(name).unwrap()),
             enabled: true,
             managed_in_git: false,
+            hold_bot_pull_requests: false,
             created_at: now,
             updated_at: now,
         }
@@ -1537,6 +1538,7 @@ mod tests {
             priority: database::types::ci::RunPriority::High,
             actor: database::types::GithubActor::try_from(actor).unwrap(),
             lifecycle: database::queries::ci_runs::RunLifecycle::Running { started_at: now },
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(1).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             created_at: now,

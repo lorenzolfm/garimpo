@@ -98,6 +98,23 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
 }
 
+fn proto_run_activity(
+    activity: database::queries::ci_runs::RunActivity,
+) -> crate::proto::RunActivity {
+    let duration = |value: std::time::Duration| {
+        Some(prost_types::Duration::try_from(value).unwrap_or_else(|error| {
+            unreachable!("a run lasts less than a protobuf duration can hold: {error}")
+        }))
+    };
+    crate::proto::RunActivity {
+        held: duration(activity.held),
+        waiting: duration(activity.waiting),
+        running: duration(activity.running),
+        state_since: Some(timestamp(activity.since)),
+        released_at: activity.released_at.map(timestamp),
+    }
+}
+
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let worker = crate::grpc::ci::WorkerGrpc::new(state.clone(), state.test_timings.clone());

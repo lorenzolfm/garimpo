@@ -185,6 +185,7 @@ pub enum RunPriorityReason {
     HumanSender,
     EarlierHumanPush,
     BotSender,
+    StartedByPerson,
     SenderTypeUnavailable,
     BotActor,
     Default,
@@ -219,9 +220,10 @@ impl RunPriorityReason {
                             assert!(matches!(priority, RunPriority::Normal));
                             Self::HumanSender
                         },
-                        Some(true) => {
-                            assert!(matches!(priority, RunPriority::Low));
-                            Self::BotSender
+                        Some(true) => match priority {
+                            RunPriority::Low => Self::BotSender,
+                            RunPriority::Normal => Self::StartedByPerson,
+                            RunPriority::High => unreachable!(),
                         },
                         None => Self::SenderTypeUnavailable,
                     }
@@ -247,6 +249,7 @@ impl RunPriorityReason {
             Self::HumanSender => "human_sender",
             Self::EarlierHumanPush => "earlier_human_push",
             Self::BotSender => "bot_sender",
+            Self::StartedByPerson => "started_by_person",
             Self::SenderTypeUnavailable => "sender_type_unavailable",
             Self::BotActor => "bot_actor",
             Self::Default => "default",
@@ -1831,6 +1834,15 @@ mod tests {
                 false,
             ),
             crate::types::ci::RunPriorityReason::BotSender,
+        );
+        assert_eq!(
+            crate::types::ci::RunPriorityReason::for_run(
+                crate::types::RunTriggerEvent::PullRequest,
+                crate::types::ci::RunPriority::Normal,
+                Some(true),
+                false,
+            ),
+            crate::types::ci::RunPriorityReason::StartedByPerson,
         );
         assert_eq!(
             crate::types::ci::RunPriorityReason::for_run(
