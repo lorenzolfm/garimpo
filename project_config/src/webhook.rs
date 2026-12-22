@@ -23,6 +23,8 @@ const HTTPS_DEFAULT_PORT: &str = "443";
 const SIGNATURE_PREFIX: &str = "sha256=";
 const HEADS_REF_PREFIX: &str = "refs/heads/";
 const TAGS_REF_PREFIX: &str = "refs/tags/";
+const RUN_COMMENT_EVENT: &str = "issue_comment";
+const RUN_COMMENT_ACTION: &str = "created";
 const CHECK_RERUN_ACTION: &str = "rerequested";
 const ZERO_COMMIT_SHA: &str = "0000000000000000000000000000000000000000";
 
@@ -1275,13 +1277,81 @@ pub fn parse_pull_request_priority_reset(
     Some(PullRequestPriorityReset { repository_id, repo_url, number })
 }
 
+pub const RUN_COMMENT: &str = "/garimpo run";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunComment {
+    pub repository_id: std::num::NonZeroU64,
+    pub repo_url: String,
+    pub number: std::num::NonZeroU64,
+    pub sender_login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRunCommentPayload {
+    action: String,
+    issue: Option<RawRunCommentIssue>,
+    comment: Option<RawRunComment>,
+    repository: Option<RawRepository>,
+    sender: Option<RawSender>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRunCommentIssue {
+    number: Option<u64>,
+    state: Option<String>,
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawRunComment {
+    body: Option<String>,
+    author_association: Option<String>,
+    user: Option<RawSender>,
+}
+
+#[must_use]
+pub fn parse_run_comment(event_name: &str, payload: &[u8]) -> Option<RunComment> {
+    if event_name != RUN_COMMENT_EVENT || payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
+        return None;
+    }
+    let raw: RawRunCommentPayload = serde_json::from_slice(payload).ok()?;
+    let issue = raw.issue?;
+    let comment = raw.comment?;
+    if raw.action != RUN_COMMENT_ACTION
+        || issue.pull_request.is_none()
+        || issue.state.as_deref() != Some("open")
+        || comment.body?.trim() != RUN_COMMENT
+        || !matches!(
+            comment.author_association.as_deref(),
+            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+        )
+        || sender_is_bot(raw.sender.as_ref()) != Some(false)
+    {
+        return None;
+    }
+    let sender_login = extract_optional_sender_login(raw.sender.as_ref()).ok()??;
+    let author_login = extract_optional_sender_login(comment.user.as_ref()).ok()??;
+    if !author_login.eq_ignore_ascii_case(&sender_login) {
+        return None;
+    }
+    let number = std::num::NonZeroU64::new(issue.number?)?;
+    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )
+    .ok()??;
+    Some(RunComment { repository_id, repo_url, number, sender_login })
+}
+
 #[must_use]
 pub fn github_event_may_start_ci(event_name: &str, action: Option<&str>) -> bool {
     match event_name {
         "push" => true,
         "pull_request" => action.and_then(parse_pull_request_action).is_some(),
         "check_run" | "check_suite" => action == Some(CHECK_RERUN_ACTION),
-        "issue_comment" => action == Some(ISSUE_COMMENT_CREATED_ACTION),
+        RUN_COMMENT_EVENT => action == Some(RUN_COMMENT_ACTION),
         _ => false,
     }
 }

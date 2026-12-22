@@ -14,6 +14,8 @@ pub async fn gauges(
                     database::queries::outbox::count_by_state(connection, &named).await?;
                 let job_counts =
                     database::queries::metrics::count_jobs_by_state(connection).await?;
+                let run_counts =
+                    database::queries::metrics::count_unfinished_runs(connection).await?;
                 let worker_counts =
                     database::queries::metrics::count_workers_by_status(connection).await?;
                 let worker_blocked =
@@ -31,6 +33,7 @@ pub async fn gauges(
                 Ok((
                     outbox_counts,
                     job_counts,
+                    run_counts,
                     worker_counts,
                     worker_blocked,
                     worker_headroom,
@@ -47,6 +50,7 @@ pub async fn gauges(
             Ok((
                 outbox_counts,
                 job_counts,
+                run_counts,
                 worker_counts,
                 worker_blocked,
                 worker_headroom,
@@ -56,6 +60,7 @@ pub async fn gauges(
                 outbox.record(outbox_counts);
                 domain.record(
                     job_counts,
+                    &run_counts,
                     &worker_counts,
                     &worker_blocked,
                     &worker_headroom,

@@ -44,6 +44,8 @@ describe("runs helpers", () => {
     assert.equal(runsLib.parseRunStateFilter("failed"), "failed");
     assert.equal(runsLib.parseRunStateFilter("RUNNING"), "running");
     assert.equal(runsLib.parseRunStateFilter("pending"), "pending");
+    assert.equal(runsLib.parseRunStateFilter("held"), "held");
+    assert.equal(runsLib.parseRunStateFilter("waiting"), "waiting");
     assert.equal(runsLib.parseRunStateFilter("unknown"), null);
     assert.equal(runsLib.parseRunStateFilter(""), null);
     assert.equal(runsLib.parseRunStateFilter(null), null);
@@ -424,6 +426,50 @@ describe("run detail page", () => {
     finishedAt: "2026-12-13T10:04:20.000Z",
   };
 
+  it("splits a run's time by state and adds the time since the last change", () => {
+    const run = {
+      ...baseRun,
+      priority: /** @type {const} */ ("high"),
+      supersededByRunId: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 30,
+        waitingSeconds: 5,
+        runningSeconds: 60,
+        stateSince: "2026-12-13T10:02:00.000Z",
+        releasedAt: null,
+      },
+    };
+    const now = new Date("2026-12-13T10:02:10.000Z");
+    const times = (/** @type {string} */ state) => runsLib.runTimes({ ...run, state }, now);
+    assert.deepEqual(times("held"), { held: 40, waiting: 5, running: 60 });
+    assert.deepEqual(times("pending"), { held: 30, waiting: 15, running: 60 });
+    assert.deepEqual(times("waiting"), { held: 30, waiting: 15, running: 60 });
+    assert.deepEqual(times("running"), { held: 30, waiting: 5, running: 70 });
+    assert.deepEqual(times("succeeded"), { held: 30, waiting: 5, running: 60 });
+    assert.equal(runsLib.runTimes({ ...run, activity: null }, now), null);
+  });
+
+  it("offers Run now only for a held run", () => {
+    const page = (/** @type {string} */ state) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            pageTitle: "Run #142",
+            run: { ...baseRun, state, startedAt: null, finishedAt: null },
+            jobs: [],
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+            workerNames: {},
+            mcpActions: [],
+          },
+          form: null,
+        },
+      }).body;
+    assert.match(page("held"), /action="\?\/release"/);
+    assert.match(page("held"), /waits for a person to ask for it/);
+    assert.doesNotMatch(page("pending"), /action="\?\/release"/);
+  });
+
   it("explains pull request priority using sender type and earlier human pushes", () => {
     const label = (
       /** @type {boolean | undefined} */ prSenderIsBot,
@@ -442,6 +488,16 @@ describe("run detail page", () => {
     assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
     assert.equal(label(true), "low priority (bot sender)");
     assert.equal(label(undefined), "low priority (sender type unavailable)");
+    assert.equal(
+      runsLib.runPriorityLabel({
+        ...baseRun,
+        supersededByRunId: null,
+        trigger: "pull_request",
+        priority: "normal",
+        prSenderIsBot: true,
+      }),
+      "normal priority (started by a person)",
+    );
 
     const { body } = render(runDetailPage, {
       props: {
@@ -582,6 +638,54 @@ describe("run detail page", () => {
     t.mock.method(console, "error", () => {});
     omitRun = true;
     assert.equal((await submit("mode=all")).status, 502);
+  });
+
+  it("starts a held run through TriggerRun and refuses a run that is no longer held", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 142n,
+      projectId: 7n,
+      refName: "refs/heads/topic",
+      headSha: "a".repeat(40),
+      state: RunState.HELD,
+    };
+    let startedRunId = 142n;
+    const respond =
+      (/** @type {() => unknown} */ body) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, body());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run, jobs: [] })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, defaultLabels: ["nix"] }] })),
+    );
+    const trigger = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { ...run, id: startedRunId } })),
+    );
+    const release = () => actions.release({ params: { id: "142" } });
+    assert.deepEqual(await release(), { released: true });
+    const request = trigger.mock.calls[0].arguments[0];
+    assert.equal(request.headSha, run.headSha);
+    assert.deepEqual(request.trigger, { oneofKind: "manual", manual: { inputs: {} } });
+    assert.deepEqual(request.jobs[0].requiredLabels, ["nix"]);
+    assert.equal(request.jobs[0].kind.kind.oneofKind, "nixEval");
+    startedRunId = 143n;
+    await assert.rejects(release(), { status: 303, location: "/runs/143" });
+    run.state = RunState.PENDING;
+    assert.equal((await release()).status, 409);
+    assert.equal(trigger.mock.callCount(), 2);
   });
 
   it("validates includeDownstream on job rerun and forwards exact scope to RerunJob", async (t) => {

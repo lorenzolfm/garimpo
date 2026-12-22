@@ -892,8 +892,10 @@ pub(crate) async fn enqueue_rerun_reports<'a>(
         return Ok(());
     }
     let stage = match run.lifecycle {
-        database::queries::ci_runs::RunLifecycle::Running { .. } => CheckRunStage::InProgress,
-        database::queries::ci_runs::RunLifecycle::Pending => CheckRunStage::Queued,
+        database::queries::ci_runs::RunLifecycle::Waiting { .. }
+        | database::queries::ci_runs::RunLifecycle::Running { .. } => CheckRunStage::InProgress,
+        database::queries::ci_runs::RunLifecycle::Held
+        | database::queries::ci_runs::RunLifecycle::Pending => CheckRunStage::Queued,
         database::queries::ci_runs::RunLifecycle::Succeeded { .. }
         | database::queries::ci_runs::RunLifecycle::Failed { .. }
         | database::queries::ci_runs::RunLifecycle::Cancelled { .. } => {
@@ -901,6 +903,89 @@ pub(crate) async fn enqueue_rerun_reports<'a>(
         },
     };
     enqueue_run_check_run_report(connection, run.id, stage).await
+}
+
+pub(crate) async fn hold_pending_bot_runs(
+    connection: &mut database::WriteConnection<'_>,
+    project: &database::queries::ci_projects::Project,
+) -> Result<(), database::Error> {
+    assert!(project.hold_bot_pull_requests);
+    let held = database::queries::ci_runs::hold_pending_bot_runs(connection, project.id).await?;
+    for run in &held {
+        let reported = run.jobs.iter().filter(|job| job.github_check_run_id.is_some());
+        enqueue_rerun_reports(connection, &run.run, reported).await?;
+    }
+    if !held.is_empty() {
+        tracing::info!(
+            project_id = *project.id,
+            project = project.slug.as_str(),
+            runs = held.len(),
+            "held the pending bot runs of a project"
+        );
+    }
+    Ok(())
+}
+
+async fn release_run_for_comment(
+    connection: &mut database::WriteConnection<'_>,
+    delivery_id: &str,
+    project: &database::queries::ci_projects::Project,
+    trusted_senders: &TrustedSenders,
+    comment: &project_config::RunComment,
+    original: Option<&OriginalDelivery>,
+) -> Result<IngestWebhookOutcome, database::Error> {
+    let ignored = |reason: &str| IngestWebhookOutcome::Ignored {
+        delivery_id: delivery_id.to_owned(),
+        reason: reason.to_owned(),
+    };
+    let repo_url = format!(
+        "https://github.com/{}/{}",
+        project.github_owner.as_str(),
+        project.github_repo.as_str()
+    );
+    if !comment.repo_url.eq_ignore_ascii_case(&repo_url) {
+        return Ok(ignored("the comment's repository does not match the registered project"));
+    }
+    if !project.enabled || project.installation_id.is_none() {
+        return Ok(ignored("the project is disabled or has no GitHub App installation"));
+    }
+    if !effective_trusted(project, trusted_senders)
+        .iter()
+        .any(|login| login.as_str().eq_ignore_ascii_case(&comment.sender_login))
+    {
+        tracing::warn!(
+            delivery_id,
+            project_id = *project.id,
+            sender = comment.sender_login.as_str(),
+            "ignored a run comment from a sender outside the trusted allowlist"
+        );
+        return Ok(ignored("the comment's sender is not in the trusted allowlist"));
+    }
+    let Some(pr_number) = i32::try_from(comment.number.get())
+        .ok()
+        .and_then(|number| database::types::PositiveInteger::try_from(number).ok())
+    else {
+        return Ok(ignored("the pull request number exceeds the positive integer range"));
+    };
+    let lookup = database::queries::ci_runs::HeldRunLookup::PullRequest(pr_number);
+    let held = database::queries::ci_runs::find_held_run(connection, project.id, lookup).await?;
+    let Some(held) = held else {
+        return Ok(ignored("the pull request has no held run"));
+    };
+    if original.is_some_and(|original| held.created_at > original.at) {
+        return Ok(ignored("the held run is newer than the comment"));
+    }
+    let Some(released) = crate::ci_runs::release_run_in_tx(connection, held.id).await? else {
+        unreachable!("run {} was held in this serializable transaction", *held.id);
+    };
+    let Some(job) = released.jobs.first() else {
+        unreachable!("a held run keeps the job that its webhook created");
+    };
+    Ok(IngestWebhookOutcome::Accepted(AcceptedWebhook {
+        delivery_id: delivery_id.to_owned(),
+        run_id: released.run.id,
+        job_id: job.id,
+    }))
 }
 
 pub(crate) async fn enqueue_run_check_run_reports(
@@ -1012,7 +1097,9 @@ pub const fn run_conclusion_for(
     lifecycle: &database::queries::ci_runs::RunLifecycle,
 ) -> Option<CheckRunConclusion> {
     match lifecycle {
-        database::queries::ci_runs::RunLifecycle::Pending
+        database::queries::ci_runs::RunLifecycle::Held
+        | database::queries::ci_runs::RunLifecycle::Pending
+        | database::queries::ci_runs::RunLifecycle::Waiting { .. }
         | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
         database::queries::ci_runs::RunLifecycle::Succeeded { .. } => {
             Some(CheckRunConclusion::Success)
@@ -1102,12 +1189,14 @@ pub fn run_check_run_output(
     let run_id = *context.run.id;
     let ref_name = context.run.ref_name.as_str();
     let (title, mut summary, include_table) = match context.run.lifecycle {
-        database::queries::ci_runs::RunLifecycle::Pending => {
+        database::queries::ci_runs::RunLifecycle::Held
+        | database::queries::ci_runs::RunLifecycle::Pending => {
             let (title, summary) =
                 queued_check_run_output_header(mode, &AGGREGATE_JOB_NAME, &context.run);
             (title, summary, false)
         },
-        database::queries::ci_runs::RunLifecycle::Running { .. } => match mode {
+        database::queries::ci_runs::RunLifecycle::Waiting { .. }
+        | database::queries::ci_runs::RunLifecycle::Running { .. } => match mode {
             database::types::ProjectMode::Gate => (
                 format!("{name}: in progress"),
                 format!(
@@ -1397,6 +1486,18 @@ fn queued_check_run_output_header(
     let name = check_run_name(job_name);
     let run_id = *run.id;
     let ref_name = run.ref_name.as_str();
+    if run.lifecycle == database::queries::ci_runs::RunLifecycle::Held {
+        return (
+            format!("{name}: held, waits for a person"),
+            sanitize_check_run_summary(&format!(
+                "Run #{run_id} for `{ref_name}` waits for a person, because a bot pushed `{}`. To \
+                 start it, press Run now on the run's page, call `trigger_run`, or comment `{}` \
+                 on the pull request. A push from a person also starts a run.",
+                run.head_sha.as_str(),
+                project_config::RUN_COMMENT,
+            )),
+        );
+    }
     let (title, raw_summary) = match mode {
         database::types::ProjectMode::Gate => {
             (format!("{name}: queued"), format!("Run #{run_id} queued for `{ref_name}`."))
@@ -3010,6 +3111,31 @@ async fn evaluate_parsed_webhook_in_tx(
     mut metadata: database::queries::github_webhook_deliveries::WebhookDeliveryMetadata,
     original: Option<OriginalDelivery>,
 ) -> Result<EvaluatedWebhook, database::Error> {
+    if let Some(comment) = project_config::parse_run_comment(event_name_ref.as_str(), payload)
+        && let Some(repo_id) = metadata.github_repo_id
+        && u64::try_from(*repo_id) == Ok(comment.repository_id.get())
+        && let Some(project) =
+            database::queries::ci_projects::find_project_by_github_repo_id(connection, repo_id)
+                .await?
+    {
+        metadata.project_id = Some(project.id);
+        let outcome = release_run_for_comment(
+            connection,
+            delivery_id_ref.as_str(),
+            &project,
+            trusted_senders,
+            &comment,
+            original.as_ref(),
+        )
+        .await?;
+        return Ok(EvaluatedWebhook {
+            outcome,
+            project_slug: Some(project.slug.clone()),
+            superseded_events: Vec::new(),
+            metadata,
+        });
+    }
+
     let event = match parsed_ref {
         project_config::ParsedWebhookEvent::Ignored(reason) => {
             if let Some(repo_id) = metadata.github_repo_id
@@ -3503,6 +3629,15 @@ async fn evaluate_parsed_webhook_in_tx(
             head_sha = create_input.head_sha.as_str(),
             "deduplicated GitHub webhook for existing commit"
         );
+        if !(project.hold_bot_pull_requests
+            && create_input.trigger.pr_sender_is_bot() == Some(true))
+            && crate::ci_runs::release_run_in_tx(connection, existing_run_id).await?.is_some()
+        {
+            tracing::info!(
+                run_id = *existing_run_id,
+                "a deduplicated webhook started the held run"
+            );
+        }
         if sync_config {
             enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
         }
@@ -3542,7 +3677,10 @@ async fn evaluate_parsed_webhook_in_tx(
         unreachable!("webhook run creates exactly one job");
     };
     enqueue_run_check_run_report(connection, run_with_jobs.run.id, CheckRunStage::Queued).await?;
-    enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+    let held = run_with_jobs.run.lifecycle == database::queries::ci_runs::RunLifecycle::Held;
+    if !held {
+        enqueue_check_run_report(connection, job.id, CheckRunStage::Queued).await?;
+    }
     if sync_config {
         enqueue_project_config_sync_if_unclaimed(connection, project.id).await?;
     }
@@ -3555,7 +3693,8 @@ async fn evaluate_parsed_webhook_in_tx(
         run_id = *run_with_jobs.run.id,
         job_id = *job.id,
         head_sha = run_with_jobs.run.head_sha.as_str(),
-        "accepted GitHub webhook and queued run"
+        held,
+        "accepted GitHub webhook and recorded run"
     );
     Ok(EvaluatedWebhook {
         outcome: IngestWebhookOutcome::Accepted(AcceptedWebhook {
@@ -4386,6 +4525,7 @@ mod tests {
                     cache_push_branches: database::types::ci::CachePushBranches::default(),
                     enabled: true,
                     managed_in_git: true,
+                    hold_bot_pull_requests: false,
                     created_at: now,
                     updated_at: now,
                 };
@@ -4404,6 +4544,7 @@ mod tests {
                     lifecycle: database::queries::ci_runs::RunLifecycle::Running {
                         started_at: now,
                     },
+                    activity: database::queries::ci_runs::RunActivity::starting_at(now),
                     version: database::types::PositiveBigint::try_from(1).unwrap(),
                     root_flake_has_x86_64_linux_checks: None,
                     github_check_run_id: None,
@@ -4749,6 +4890,7 @@ mod tests {
             config_override_toml: None,
             enabled: true,
             managed_in_git: false,
+            hold_bot_pull_requests: false,
             created_at: now,
             updated_at: now,
         };
@@ -4765,6 +4907,7 @@ mod tests {
                 started_at: now,
                 finished_at: now,
             },
+            activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(2).unwrap(),
             root_flake_has_x86_64_linux_checks: None,
             github_check_run_id: None,
@@ -4895,6 +5038,10 @@ mod tests {
         context.deploy_waits = [context.jobs[4].id].into();
         for (lifecycle, expected_title) in [
             (database::queries::ci_runs::RunLifecycle::Pending, "garimpo / all: queued"),
+            (
+                database::queries::ci_runs::RunLifecycle::Waiting { started_at: now },
+                "garimpo / all: in progress",
+            ),
             (
                 database::queries::ci_runs::RunLifecycle::Running { started_at: now },
                 "garimpo / all: in progress",
@@ -5500,7 +5647,7 @@ memory_mib = 512
         };
         assert!(matches!(
             detail.run.lifecycle,
-            database::queries::ci_runs::RunLifecycle::Running { .. }
+            database::queries::ci_runs::RunLifecycle::Waiting { .. }
         ));
         let job_a = detail.jobs.iter().find(|job| job.id == failed_job_id).unwrap();
         let job_b = detail.jobs.iter().find(|job| job.id == succeeded_job_id).unwrap();

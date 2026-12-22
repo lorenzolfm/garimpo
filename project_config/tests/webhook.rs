@@ -2054,3 +2054,60 @@ fn parses_pull_request_priority_reset_only_for_closed_and_draft_reopened() {
         None,
     );
 }
+
+fn run_comment_json() -> serde_json::Value {
+    serde_json::json!({
+        "action": "created",
+        "issue": { "number": 37, "state": "open", "pull_request": { "url": "x" } },
+        "comment": {
+            "body": " /garimpo run\r\n",
+            "author_association": "COLLABORATOR",
+            "user": { "login": "lorenzolfm", "type": "User" },
+        },
+        "repository": { "id": 77, "html_url": "https://github.com/lorenzolfm/garimpo" },
+        "sender": { "login": "lorenzolfm", "type": "User" },
+    })
+}
+
+fn parse_comment(payload: &serde_json::Value) -> Option<project_config::RunComment> {
+    project_config::parse_run_comment("issue_comment", payload.to_string().as_bytes())
+}
+
+#[test]
+fn parses_a_run_comment_only_from_a_person_with_write_access_on_an_open_pull_request() {
+    let expected = project_config::RunComment {
+        repository_id: std::num::NonZeroU64::new(77).unwrap(),
+        repo_url: "https://github.com/lorenzolfm/garimpo".to_owned(),
+        number: std::num::NonZeroU64::new(37).unwrap(),
+        sender_login: "lorenzolfm".to_owned(),
+    };
+    for association in ["OWNER", "MEMBER", "COLLABORATOR"] {
+        let mut payload = run_comment_json();
+        payload["comment"]["author_association"] = serde_json::json!(association);
+        assert_eq!(parse_comment(&payload), Some(expected.clone()), "{association}");
+    }
+    for (pointer, value) in [
+        ("/action", serde_json::json!("edited")),
+        ("/issue/state", serde_json::json!("closed")),
+        ("/issue/pull_request", serde_json::Value::Null),
+        ("/issue/number", serde_json::json!(0)),
+        ("/comment/body", serde_json::json!("/garimpo run now")),
+        ("/comment/body", serde_json::json!("> /garimpo run")),
+        ("/comment/author_association", serde_json::json!("CONTRIBUTOR")),
+        ("/comment/author_association", serde_json::json!("NONE")),
+        ("/comment/author_association", serde_json::Value::Null),
+        ("/comment/user/login", serde_json::json!("someone-else")),
+        ("/sender/type", serde_json::json!("Bot")),
+        ("/sender/type", serde_json::Value::Null),
+        ("/repository/id", serde_json::Value::Null),
+    ] {
+        let mut payload = run_comment_json();
+        *payload.pointer_mut(pointer).unwrap() = value.clone();
+        assert_eq!(parse_comment(&payload), None, "{pointer} = {value}");
+    }
+    let payload = run_comment_json().to_string();
+    assert_eq!(project_config::parse_run_comment("issues", payload.as_bytes()), None);
+    assert!(project_config::github_event_may_start_ci("issue_comment", Some("created")));
+    assert!(!project_config::github_event_may_start_ci("issue_comment", Some("deleted")));
+    assert!(!project_config::github_event_may_start_ci("issue_comment", None));
+}

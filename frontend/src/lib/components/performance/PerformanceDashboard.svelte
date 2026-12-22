@@ -29,6 +29,7 @@
     type InsightMetricName,
     type InsightView,
     type ProjectPerformanceView,
+    type RunTimeSeriesView,
   } from "$lib/performance";
 
   type Props = {
@@ -77,6 +78,44 @@
   ]);
   const RUN_METRICS: readonly InsightMetricName[] = ["run_duration_p50", "run_duration_p95"];
   const runAnnotations = $derived(buildAnnotations(insights, runDates, RUN_METRICS));
+
+  const PUSH_TO_RESULT_TITLES: Record<RunTimeSeriesView["sender"], string> = {
+    person: "Push to result: people",
+    bot: "Push to result: bots",
+  };
+
+  function pushToResultSeries(series: RunTimeSeriesView): ChartSeries[] {
+    return [
+      {
+        label: "waiting p50",
+        color: "#fbbf24",
+        values: series.daily.map((d) => d.waitingP50Seconds),
+        dashPattern: "dashed",
+        markerShape: "diamond",
+      },
+      {
+        label: "running p50",
+        color: "#38bdf8",
+        values: series.daily.map((d) => d.runningP50Seconds),
+        dashPattern: "solid",
+        markerShape: "circle",
+      },
+      {
+        label: "total p50",
+        color: "#34d399",
+        values: series.daily.map((d) => d.resultP50Seconds),
+        dashPattern: "solid",
+        markerShape: "square",
+      },
+      {
+        label: "total p95",
+        color: "#c084fc",
+        values: series.daily.map((d) => d.resultP95Seconds),
+        dashPattern: "dashed",
+        markerShape: "triangle",
+      },
+    ];
+  }
 
   const waitDates = $derived(perf.queueWaitDaily.map((d) => d.date));
   const waitSeries: ChartSeries[] = $derived([
@@ -303,6 +342,15 @@
       annotations={runAnnotations}
       onTrack={() => openDrawer("run_duration_p95", "project")}
     />
+    {#each perf.pushToResult ?? [] as series (series.sender)}
+      <TrendChart
+        title={PUSH_TO_RESULT_TITLES[series.sender]}
+        subtitle="Finished push and pull request runs. Time held for a person is left out"
+        dates={series.daily.map((d) => d.date)}
+        series={pushToResultSeries(series)}
+        unit="seconds"
+      />
+    {/each}
     <TrendChart
       title="Queue wait (p50 / p95)"
       subtitle="Time from ready-to-run until a worker starts execution"

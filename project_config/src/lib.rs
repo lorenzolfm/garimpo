@@ -102,6 +102,8 @@ pub use crate::webhook::PullRequestEvent;
 pub use crate::webhook::PullRequestPriorityReset;
 pub use crate::webhook::PushEvent;
 pub use crate::webhook::PushRefKind;
+pub use crate::webhook::RUN_COMMENT;
+pub use crate::webhook::RunComment;
 pub use crate::webhook::SignatureCheck;
 pub use crate::webhook::SkipReason;
 pub use crate::webhook::TriggerDecision;
@@ -119,6 +121,7 @@ pub use crate::webhook::glob_matches;
 pub use crate::webhook::normalize_repo_url;
 pub use crate::webhook::parse_github_webhook;
 pub use crate::webhook::parse_pull_request_priority_reset;
+pub use crate::webhook::parse_run_comment;
 pub use crate::webhook::verify_github_signature;
 
 pub fn parse(input: &str) -> Result<crate::schema::ProjectConfig, crate::error::ParseError> {

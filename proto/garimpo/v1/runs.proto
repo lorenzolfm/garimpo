@@ -39,6 +39,8 @@ message RunStateChoice {
     google.protobuf.Empty succeeded = 3;
     google.protobuf.Empty failed = 4;
     google.protobuf.Empty cancelled = 5;
+    google.protobuf.Empty held = 6;
+    google.protobuf.Empty waiting = 7;
   }
 }
 
@@ -165,6 +167,7 @@ message DomainRun {
   optional google.protobuf.Timestamp finished_at = 14;
   google.protobuf.Timestamp updated_at = 15;
   int64 id = 16;
+  RunActivity activity = 17;
 }
 
 message DomainJob {

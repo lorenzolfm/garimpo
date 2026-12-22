@@ -230,6 +230,28 @@ pub struct CheckDurationSeries {
     pub daily: Vec<DailyDurationPoint>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunSender {
+    Person,
+    Bot,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DailyRunTimePoint {
+    pub date: time::Date,
+    pub sample_count: u32,
+    pub result_p50_seconds: Option<f64>,
+    pub result_p95_seconds: Option<f64>,
+    pub waiting_p50_seconds: Option<f64>,
+    pub running_p50_seconds: Option<f64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RunTimeSeries {
+    pub sender: RunSender,
+    pub daily: Vec<DailyRunTimePoint>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DailyFailurePoint {
     pub date: time::Date,
@@ -330,6 +352,7 @@ pub struct ProjectPerformance {
     pub window_end: time::OffsetDateTime,
     pub summary: PerformanceSummary,
     pub run_duration_daily: Vec<DailyDurationPoint>,
+    pub push_to_result: Vec<RunTimeSeries>,
     pub check_duration_series: Vec<CheckDurationSeries>,
     pub queue_wait_daily: Vec<DailyDurationPoint>,
     pub worker_utilisation: Vec<WorkerUtilisationSeries>,
@@ -838,6 +861,48 @@ pub(crate) fn compute_daily_check_durations(
         .collect()
 }
 
+fn push_to_result_series(
+    runs: &[database::queries::performance::PerformanceRun],
+    sender: RunSender,
+    day_keys: &[time::Date],
+) -> RunTimeSeries {
+    let mut by_day: std::collections::BTreeMap<
+        time::Date,
+        Vec<&database::queries::ci_runs::RunActivity>,
+    > = std::collections::BTreeMap::new();
+    for run in runs {
+        let has_result = matches!(
+            run.state,
+            database::types::RunState::Succeeded | database::types::RunState::Failed
+        );
+        if has_result
+            && run.trigger_event.is_github_webhook()
+            && run.asked_by_bot == (sender == RunSender::Bot)
+        {
+            by_day.entry(run.created_at.date()).or_default().push(&run.activity);
+        }
+    }
+    let daily = day_keys
+        .iter()
+        .map(|&date| {
+            let day = by_day.get(&date).map_or(&[][..], Vec::as_slice);
+            let waiting: Vec<f64> = day.iter().map(|run| run.waiting.as_secs_f64()).collect();
+            let running: Vec<f64> = day.iter().map(|run| run.running.as_secs_f64()).collect();
+            let result: Vec<f64> =
+                day.iter().map(|run| (run.waiting + run.running).as_secs_f64()).collect();
+            DailyRunTimePoint {
+                date,
+                sample_count: u32_count(day.len()),
+                result_p50_seconds: percentile(&result, 0.50),
+                result_p95_seconds: percentile(&result, 0.95),
+                waiting_p50_seconds: percentile(&waiting, 0.50),
+                running_p50_seconds: percentile(&running, 0.50),
+            }
+        })
+        .collect();
+    RunTimeSeries { sender, daily }
+}
+
 #[must_use]
 pub fn compute_project_performance(
     project: database::queries::ci_projects::Project,
@@ -1067,6 +1132,10 @@ pub fn compute_project_performance(
         window_end,
         summary,
         run_duration_daily,
+        push_to_result: [RunSender::Person, RunSender::Bot]
+            .into_iter()
+            .map(|sender| push_to_result_series(runs, sender, &day_keys))
+            .collect(),
         check_duration_series,
         queue_wait_daily,
         worker_utilisation,
@@ -1338,6 +1407,66 @@ pub async fn get_project_performance(
 
 #[cfg(test)]
 mod tests {
+    fn finished_run(
+        id: i64,
+        trigger_event: database::types::RunTriggerEvent,
+        asked_by_bot: bool,
+        [held, waiting, running]: [u64; 3],
+        created_at: time::OffsetDateTime,
+    ) -> database::queries::performance::PerformanceRun {
+        let seconds = std::time::Duration::from_secs;
+        let finished_at = created_at + seconds(held + waiting + running);
+        database::queries::performance::PerformanceRun {
+            id: database::types::RunId::try_from(id).unwrap(),
+            head_sha: "a".repeat(40).parse().unwrap(),
+            state: database::types::RunState::Succeeded,
+            trigger_event,
+            asked_by_bot,
+            activity: database::queries::ci_runs::RunActivity {
+                held: seconds(held),
+                waiting: seconds(waiting),
+                running: seconds(running),
+                since: finished_at,
+                released_at: None,
+            },
+            created_at,
+            started_at: Some(created_at + seconds(held)),
+            finished_at: Some(finished_at),
+        }
+    }
+
+    #[test]
+    fn push_to_result_splits_people_from_bots_and_waiting_from_running() {
+        let day = time::macros::datetime!(2026-12-21 10:00 UTC);
+        let push = database::types::RunTriggerEvent::Push;
+        let pull_request = database::types::RunTriggerEvent::PullRequest;
+        let manual = database::types::RunTriggerEvent::Manual;
+        let mut unfinished = finished_run(5, push, false, [0, 900, 900], day);
+        unfinished.state = database::types::RunState::Waiting;
+        let runs = [
+            finished_run(1, push, false, [0, 10, 100], day),
+            finished_run(2, pull_request, false, [3_600, 10, 100], day),
+            finished_run(3, pull_request, true, [0, 500, 60], day),
+            finished_run(4, manual, false, [0, 900, 900], day),
+            unfinished,
+        ];
+        let series =
+            |sender| crate::performance::push_to_result_series(&runs, sender, &[day.date()]);
+
+        let people = series(crate::performance::RunSender::Person).daily;
+        assert_eq!(people.len(), 1);
+        assert_eq!(people[0].sample_count, 2);
+        assert_eq!(people[0].waiting_p50_seconds, Some(10.0));
+        assert_eq!(people[0].running_p50_seconds, Some(100.0));
+        assert_eq!(people[0].result_p95_seconds, Some(110.0));
+
+        let bots = series(crate::performance::RunSender::Bot).daily;
+        assert_eq!(bots[0].sample_count, 1);
+        assert_eq!(bots[0].waiting_p50_seconds, Some(500.0));
+        assert_eq!(bots[0].running_p50_seconds, Some(60.0));
+        assert_eq!(bots[0].result_p50_seconds, Some(560.0));
+    }
+
     fn sample_job(
         id: i64,
         run_id: i64,

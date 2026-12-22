@@ -2115,7 +2115,7 @@ pub(crate) async fn tick_schedules_in_tx(
                 },
             };
             scheduler::ActiveRunState::Stopping { started_at, reason }
-        } else if run.state == database::types::RunState::Running {
+        } else if run.state.is_started() {
             scheduler::ActiveRunState::Running { preemption_requested: false }
         } else {
             scheduler::ActiveRunState::Scheduled { preemption_requested: false }

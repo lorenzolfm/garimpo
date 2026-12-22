@@ -363,7 +363,9 @@ fn terminal_run_info(
 )> {
     let conclusion = features::github::run_conclusion_for(lifecycle)?;
     match lifecycle {
-        database::queries::ci_runs::RunLifecycle::Pending
+        database::queries::ci_runs::RunLifecycle::Held
+        | database::queries::ci_runs::RunLifecycle::Pending
+        | database::queries::ci_runs::RunLifecycle::Waiting { .. }
         | database::queries::ci_runs::RunLifecycle::Running { .. } => None,
         database::queries::ci_runs::RunLifecycle::Succeeded { started_at, finished_at }
         | database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => {
@@ -2059,18 +2061,25 @@ async fn report_run_check_run_inner(
 
     let outcome = match stage {
         features::github::CheckRunStage::Queued => {
-            if check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending {
+            let held =
+                check_context.run.lifecycle == database::queries::ci_runs::RunLifecycle::Held;
+            if !held
+                && check_context.run.lifecycle != database::queries::ci_runs::RunLifecycle::Pending
+            {
                 return Ok(());
             }
             let (title, summary, _) = features::github::run_check_run_output(
                 github.details_base_url().as_str(),
                 check_context,
             );
-            let check_state = check_run_state_for_mode(
-                mode,
-                RawCheckRunState::Queued { created_at: check_context.run.created_at },
-            );
-            assert_shadow_check_state(mode, &check_state);
+            let check_state = if held {
+                crate::github::client::CheckRunState::Queued
+            } else {
+                check_run_state_for_mode(
+                    mode,
+                    RawCheckRunState::Queued { created_at: check_context.run.created_at },
+                )
+            };
             let output = crate::github::client::CheckRunOutput {
                 title,
                 summary,
@@ -2104,7 +2113,8 @@ async fn report_run_check_run_inner(
             }
         },
         features::github::CheckRunStage::InProgress => {
-            let database::queries::ci_runs::RunLifecycle::Running { started_at } =
+            let (database::queries::ci_runs::RunLifecycle::Waiting { started_at }
+            | database::queries::ci_runs::RunLifecycle::Running { started_at }) =
                 check_context.run.lifecycle
             else {
                 tracing::info!(

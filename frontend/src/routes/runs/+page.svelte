@@ -19,7 +19,7 @@
     RUN_STATES,
     RUN_TRIGGERS,
     buildRunsUrl,
-    formatDuration,
+    formatRunSeconds,
     isTerminalRun,
     isValidActorFilter,
     isValidBranchFilter,
@@ -29,6 +29,7 @@
     normalizeShaFilter,
     parseRunStateFilter,
     parseRunTriggerFilter,
+    runTimes,
     shortSha,
     stateTone,
     triggerFilterParam,
@@ -50,14 +51,17 @@
     { label: "commit" },
     { label: "trigger" },
     { label: "created" },
-    { label: "took" },
+    { label: "waited" },
+    { label: "ran" },
   ];
 
   const STATE_PRESETS: readonly { label: string; value: RunStateFilter | null }[] = [
     { label: "All", value: null },
     { label: "Failed", value: "failed" },
     { label: "Running", value: "running" },
+    { label: "Waiting", value: "waiting" },
     { label: "Pending", value: "pending" },
+    { label: "Held", value: "held" },
     { label: "Cancelled", value: "cancelled" },
   ];
 
@@ -450,6 +454,7 @@
         {@const refLabel = run.refName.replace(/^refs\/heads\//, "")}
         {@const commitShort = shortSha(run.headSha)}
         {@const commitFilter = commitShort.toLowerCase()}
+        {@const times = runTimes(run, now)}
         {@const parsedTrigger = parseRunTriggerFilter(run.trigger)}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-3 font-mono text-xs">
@@ -549,7 +554,10 @@
             <Timestamp iso={run.createdAt} />
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-            {formatDuration(run.startedAt, run.finishedAt, now)}
+            {formatRunSeconds(times?.waiting)}
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            {formatRunSeconds(times?.running)}
           </td>
         </tr>
       {/each}
