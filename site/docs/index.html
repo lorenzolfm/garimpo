@@ -57,9 +57,10 @@
           <ul>
             <li>Install the GitHub App on <code>your-org/parser</code>. Give it read access
               to contents and pull requests and write access to checks. Configure the server
-              with the App ID and its <code>.pem</code> key file. Send signed push and
-              pull request events as <code>application/json</code> to
-              <code>/webhooks/github</code> with the same webhook secret on both ends.</li>
+              with the App ID and the contents of the App’s <code>.pem</code> key file.
+              Send signed push and pull request events as <code>application/json</code>
+              to <code>/webhooks/github</code> with the same webhook secret on both
+              ends.</li>
             <li>Pair an <code>x86_64-linux</code> worker with the server. Give it Git
               and access to clone the repository. Install Nix and <code>nix-eval-jobs</code>
               for the initial job, even for projects without a flake. Give the test job
