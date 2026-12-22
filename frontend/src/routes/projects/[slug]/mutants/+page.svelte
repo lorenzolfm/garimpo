@@ -118,7 +118,7 @@
     </div>
 
     {#if createdInsight}
-      <AlertBanner tone="ok" title="Insight added to Stitch-Loop">
+      <AlertBanner tone="ok" title="Insight added">
         {#snippet action()}
           <Button href={createdInsightHref} variant="secondary" size="sm">
             {createdInsightLinkLabel}

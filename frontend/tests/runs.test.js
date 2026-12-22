@@ -507,7 +507,7 @@ describe("run detail page", () => {
             ...baseRun,
             id: "143",
             trigger: "pull_request",
-            actor: "google-labs-stitch[bot]",
+            actor: "example-bot[bot]",
             priority: "normal",
             prSenderIsBot: true,
             prPriorHumanPush: true,

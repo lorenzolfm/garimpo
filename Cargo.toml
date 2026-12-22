@@ -2,6 +2,7 @@
 name = "garimpo"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Self-hosted Rust + Nix CI, fuzzing, and binary cache platform"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
@@ -124,6 +125,9 @@ members = [
   "webauthn",
   "worker",
 ]
+
+[workspace.package]
+license = "Apache-2.0"
 
 [workspace.dependencies]
 aes-gcm = { version = "0.11.1", features = [

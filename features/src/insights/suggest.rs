@@ -3532,7 +3532,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_suggestions_rank_by_priority_and_emit_three_stitch_loop_options() {
+    fn mutation_suggestions_rank_by_priority_and_emit_three_options() {
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
             window_days: crate::insights::BaselineDays::DEFAULT,

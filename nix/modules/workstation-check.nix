@@ -80,6 +80,24 @@ let
     time.sleep(600)
   '';
 
+  freezePodmanClient = pkgs.writeShellScript "garimpo-workstation-freeze-podman-client" ''
+    set -u
+    unit=/sys/fs/cgroup/garimpo.slice/garimpo-worker.slice/garimpo-worker.service
+    while :; do
+      for pid in $(cat "$unit/cgroup.procs"); do
+        case "$(cat "/proc/$pid/comm" 2> /dev/null)" in
+          *podman*)
+            kill -STOP "$pid" 2> /dev/null || continue
+            if grep -q '^State:.T' "/proc/$pid/status" 2> /dev/null; then
+              echo "$pid"
+              exit 0
+            fi
+            ;;
+        esac
+      done
+    done
+  '';
+
   mutantsCargo = pkgs.writeShellScriptBin "cargo" ''
     set -eu
     out="$3/mutants.out"
@@ -170,6 +188,17 @@ let
     };
   };
 
+  awayBudget = {
+    inherit cores;
+    memoryMiB = 768;
+    maxJobs = 3;
+  };
+
+  shareMachine = {
+    imports = [ machine ];
+    services.garimpo-worker.ownerBudgets.present = pkgs.lib.mkForce awayBudget;
+  };
+
   batchMachine = {
     imports = [ machine ];
     virtualisation.diskSize = pkgs.lib.mkForce 6144;
@@ -236,11 +265,7 @@ let
       owner = "alice";
       ownerActiveCommand = ownerActive;
       ownerBudgets = {
-        away = {
-          inherit cores;
-          memoryMiB = 768;
-          maxJobs = 3;
-        };
+        away = awayBudget;
         present = {
           cores = 1;
           memoryMiB = 256;
@@ -270,14 +295,14 @@ let
     next_job = 0
 
 
-    def queue(script=BUSY):
+    def queue(script=BUSY, **limits):
         global next_job
         next_job += 1
         drv = machine.succeed(
             f"nix-instantiate ${jobs} --argstr name job-{next_job} --argstr script '{script}'"
         ).strip()
         out = machine.succeed(f"nix-store --query --outputs {drv}").strip()
-        spec = json.dumps({"drv": drv, "out": out, "system": "${system}"})
+        spec = json.dumps({"drv": drv, "out": out, "system": "${system}", **limits})
         machine.succeed(f"echo '{spec}' > /srv/{next_job} && mv /srv/{next_job} "
                         f"/srv/queue/{next_job}.json")
         return next_job
@@ -332,6 +357,13 @@ let
         done = json.loads(machine.succeed(f"{command} ${python}/bin/python3 ${spin}"))
         print(done)
         return done
+
+
+    def spin_without_builds():
+        machine.succeed("systemctl freeze garimpo-nix-daemon.service")
+        done = spin()
+        machine.succeed("systemctl thaw garimpo-nix-daemon.service")
+        return done
   '';
 
   boot =
@@ -344,7 +376,7 @@ let
     };
 in
 {
-  nixosWorkstationShare = boot "garimpo-workstation-share" machine ''
+  nixosWorkstationShare = boot "garimpo-workstation-share" shareMachine ''
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("garimpo-worker.service")
 
@@ -353,8 +385,6 @@ in
         machine.wait_until_succeeds(owner)
         machine.succeed("systemctl stop getty@tty1.service autovt@tty1.service")
         machine.wait_until_succeeds(f"code=0; {owner} || code=$?; [ $code -eq 1 ]")
-
-    alone = spin()
 
     with subtest("a build over the memory limit dies alone"):
         first, hungry = queue(), queue(HUNGRY)
@@ -366,7 +396,25 @@ in
         kills = machine.succeed(f"grep '^oom_kill ' {SLICE}/memory.events").split()[1]
         assert int(kills) >= 1, kills
 
-    second, third = queue(), queue()
+    with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
+        earlier = builds()
+        stuck = queue("echo waiting; while :; do :; done", timeout_secs=20)
+        filler = queue()
+        wait_for("a full worker", lambda: running() == [first, stuck, filler])
+        wait_for("the stuck build", lambda: len(builds()) > len(earlier) + 1)
+        waiting = queue(timeout_secs=20)
+        wait_for("the end of the stuck job", lambda: stuck not in running())
+        done = next(event for event in events("completed") if event["job"] == stuck)
+        print(done)
+        assert done["outcome"] == "timed_out", done
+        assert "time limit of 20.0s" in done["summary"], done
+        assert "waiting" in done["summary"], done
+        wait_for("the next job in its slot", lambda: waiting in running())
+        wait_for("the end of the next job", lambda: waiting not in running())
+        wait_for("no orphaned build", lambda: len(builds()) == 2, 30)
+        assert running() == [first, filler], running()
+
+    second, third = filler, queue()
     wait_for("three builds", lambda: len(running()) == 3 and len(builds()) >= 3)
 
     with subtest("builds run at idle priority, inside the worker's memory limit"):
@@ -382,10 +430,12 @@ in
         machine.fail("su alice -s /bin/sh -c 'test -w /run/garimpo-nix-daemon/socket'")
 
     with subtest("a program of the owner keeps its speed while CI builds"):
+        before = spin_without_builds()
         beside = spin()
+        after = spin_without_builds()
         assert running() == [first, second, third], running()
         cpu_share = beside["owner_cpu"] / (beside["owner_cpu"] + beside["ci_cpu"])
-        speed = beside["loops"] / alone["loops"]
+        speed = beside["loops"] / min(before["loops"], after["loops"])
         print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
         assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
         assert cpu_share >= 0.9, cpu_share
@@ -565,7 +615,10 @@ in
     with subtest("no container outlives the worker"):
         last = queue_mutation("last")
         wait_for("the last run", lambda: tested_two(last))
-        machine.succeed("systemctl stop garimpo-worker.service")
+        client = machine.succeed("${freezePodmanClient}", timeout=120).strip()
+        machine.succeed("systemctl stop --no-block garimpo-worker.service")
+        time.sleep(2)
+        machine.succeed(f"kill -CONT {client}")
         batch_state = "systemctl show --value -p ActiveState garimpo-batch.service"
         wait_for("the end of Podman", lambda: machine.succeed(batch_state) == "inactive\n", 60)
         machine.fail("pgrep --list-name 'conmon|podman|garimpo-job-run' >&2")

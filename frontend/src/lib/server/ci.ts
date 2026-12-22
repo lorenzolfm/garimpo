@@ -4,8 +4,8 @@ import type {
   InsightOptionView,
   InsightSignalKindName,
   OptionEffortName,
-  StitchInsightLifecycleView,
-  StitchInsightView,
+  InsightCardLifecycleView,
+  InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
 import type {
@@ -1103,7 +1103,7 @@ function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName 
   }
 }
 
-function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsightLifecycleView {
+function insightCardLifecycleView(lifecycle: Insight["lifecycle"]): InsightCardLifecycleView {
   if (lifecycle.oneofKind === "dismissed") {
     return {
       state: "dismissed",
@@ -1113,8 +1113,8 @@ function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsi
   return insightLifecycleView(lifecycle);
 }
 
-export function stitchInsightView(insight: Insight): StitchInsightView {
-  const lifecycle = stitchInsightLifecycleView(insight.lifecycle);
+export function insightCardView(insight: Insight): InsightCardView {
+  const lifecycle = insightCardLifecycleView(insight.lifecycle);
   const evidence: InsightEvidenceView = {
     summary: insight.evidence?.summary ?? "",
     metricName: insight.evidence?.metricName ?? null,
@@ -1400,7 +1400,7 @@ export type ListInsightsParams = {
 export async function listInsights(
   sessionToken: string,
   params: ListInsightsParams = {},
-): Promise<StitchInsightView[]> {
+): Promise<InsightCardView[]> {
   const client = control();
   const response = await unary(
     client,
@@ -1413,7 +1413,7 @@ export async function listInsights(
     },
     { metadata: authMetadata(sessionToken) },
   );
-  return response.insights.map(stitchInsightView);
+  return response.insights.map(insightCardView);
 }
 
 export async function sweepInsights(
@@ -1448,7 +1448,7 @@ export async function handoffInsight(
     insightId: bigint;
     optionIndex?: number;
   },
-): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
+): Promise<{ insight: InsightCardView; githubIssueNumber: number; issueUrl: string }> {
   const client = control();
   const response = await unary(
     client,
@@ -1463,7 +1463,7 @@ export async function handoffInsight(
     throw new Error("HandoffInsight response missing insight payload");
   }
   return {
-    insight: stitchInsightView(response.insight),
+    insight: insightCardView(response.insight),
     githubIssueNumber: response.githubIssueNumber,
     issueUrl: response.issueUrl,
   };
@@ -1472,7 +1472,7 @@ export async function handoffInsight(
 export async function dismissInsight(
   sessionToken: string,
   insightId: bigint,
-): Promise<StitchInsightView> {
+): Promise<InsightCardView> {
   const client = control();
   const response = await unary(
     client,
@@ -1483,7 +1483,7 @@ export async function dismissInsight(
   if (!response.insight) {
     throw new Error("DismissInsight response missing insight payload");
   }
-  return stitchInsightView(response.insight);
+  return insightCardView(response.insight);
 }
 
 function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {

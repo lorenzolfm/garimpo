@@ -1,10 +1,10 @@
 import type { StatusTone } from "$lib/components/ui";
 import {
   filterAndRankInsights,
-  stitchStage,
+  insightStage,
   type InsightSignalKindName,
-  type StitchInsightView,
-  type StitchStage,
+  type InsightCardView,
+  type InsightStage,
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
@@ -154,7 +154,7 @@ export interface BriefingInsightItem {
   readonly projectSlug: string;
   readonly title: string;
   readonly signalKind: InsightSignalKindName;
-  readonly stage: StitchStage;
+  readonly stage: InsightStage;
   readonly href: string;
 }
 
@@ -218,7 +218,7 @@ export interface MorningBriefingSources {
   readonly workers: BriefingSource<readonly WorkerView[]>;
   readonly projects: BriefingSource<readonly BriefingProject[]>;
   readonly runs: BriefingSource<readonly RunView[]>;
-  readonly insights: BriefingSource<readonly StitchInsightView[]>;
+  readonly insights: BriefingSource<readonly InsightCardView[]>;
   readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
 }
@@ -585,7 +585,7 @@ function deriveDefaultBranchFailures(
 }
 
 function deriveInsights(
-  insightsSource: BriefingSource<readonly StitchInsightView[]>,
+  insightsSource: BriefingSource<readonly InsightCardView[]>,
   projectsById: ReadonlyMap<string, BriefingProject>,
 ): BriefingSource<InsightsBriefing> {
   if (insightsSource.status === "error") {
@@ -604,7 +604,7 @@ function deriveInsights(
     projectSlug: projectsById.get(insight.projectId)?.slug ?? `project #${insight.projectId}`,
     title: insight.title,
     signalKind: insight.signalKind,
-    stage: stitchStage(insight),
+    stage: insightStage(insight),
     href: "/insights",
   }));
 

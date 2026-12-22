@@ -132,7 +132,7 @@ mod tests {
         let runtime = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+            std::time::Duration::from_secs(30),
             tokio::spawn(std::future::pending()),
         );
         let env = [("PATH".to_owned(), runtime.path)];

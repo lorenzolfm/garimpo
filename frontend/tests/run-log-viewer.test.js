@@ -701,4 +701,85 @@ describe("log keyboard navigation", () => {
       type: "none",
     });
   });
+
+  it("aligns continuation headers and untimed lines when showTimes is true", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const t1 = "2026-12-13T19:05:06.000Z";
+    const t2 = "2026-12-13T19:05:07.500Z";
+    const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
+    const spacer = /<span aria-hidden="true" class="mr-3 inline-block min-w-\[32ch\]"><\/span>/;
+
+    const mixed = stripComments(
+      render(viewer, {
+        props: {
+          runId: "42",
+          job: baseJob,
+          log: {
+            segments: [
+              { stream: "stdout", text: "timed line\n", receivedAt: t1 },
+              { stream: "stderr", text: "untimed line\n" },
+            ],
+            bytes: 24,
+          },
+          connection: "ended",
+          pinnedPage: null,
+          showTimes: true,
+          onPinnedPageChange: () => {},
+        },
+      }).body,
+    );
+    assert.match(mixed, /Hide times/);
+    assert.match(mixed, /aria-pressed="true"/);
+    assert.match(mixed, /19:05:06\.000 UTC \+2\.000s/);
+    assert.match(mixed, /aria-label="Line 1 of build-and-test, 19:05:06\.000 UTC \+2\.000s"/);
+    assert.match(mixed, /aria-label="Line 2 of build-and-test"/);
+    assert.match(mixed, new RegExp(`${spacer.source}2</a>`));
+
+    const continuedText = `::group::Compile workspace\n${"compiling crate\n".repeat(999)}`;
+    const continued = stripComments(
+      render(viewer, {
+        props: {
+          runId: "42",
+          job: baseJob,
+          log: {
+            segments: [
+              { stream: "stdout", text: continuedText, receivedAt: t1 },
+              {
+                stream: "stderr",
+                text: "error[E0308]: mismatched types\n::endgroup::\n",
+                receivedAt: t2,
+              },
+            ],
+            bytes: continuedText.length + 44,
+          },
+          connection: "ended",
+          pinnedPage: 1,
+          showTimes: true,
+          onPinnedPageChange: () => {},
+        },
+      }).body,
+    );
+    assert.match(continued, /data-group-continuation="true"/);
+    assert.match(continued, new RegExp(`${spacer.source}…</span>`));
+    assert.match(continued, /19:05:07\.500 UTC \+3\.500s/);
+
+    const untimed = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: "legacy output\n" }],
+          bytes: 14,
+        },
+        connection: "ended",
+        pinnedPage: null,
+        showTimes: true,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.doesNotMatch(untimed, /Show times|Hide times/);
+    assert.doesNotMatch(untimed, /min-w-\[32ch\]/);
+    assert.doesNotMatch(untimed, /<time\b/);
+  });
 });

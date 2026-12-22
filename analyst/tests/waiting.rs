@@ -42,3 +42,23 @@ fn a_runner_without_a_token_file_stays_up_until_sigterm() {
     assert!(runner.child.wait().unwrap().success());
     assert!(!runner.home.join("state/credential").exists());
 }
+
+#[test]
+fn a_runner_refuses_a_state_dir_in_use() {
+    let home = std::env::temp_dir().join(format!("analyst-busy-{}", std::process::id()));
+    let state_dir = home.join("state");
+    let root = garimpo_analyst::work_dir::WorkRoot::open(state_dir.join("work")).unwrap();
+    let ended = std::process::Command::new(env!("CARGO_BIN_EXE_garimpo-analyst"))
+        .args(["run", "--server", "http://127.0.0.1:1", "--mcp-url", "http://127.0.0.1:1/mcp"])
+        .arg("--state-dir")
+        .arg(&state_dir)
+        .env_clear()
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    drop(root);
+    std::fs::remove_dir_all(&home).unwrap();
+    assert!(!ended.status.success());
+    let told = String::from_utf8(ended.stderr).unwrap();
+    assert!(told.contains("another garimpo-analyst is using it"), "{told}");
+}

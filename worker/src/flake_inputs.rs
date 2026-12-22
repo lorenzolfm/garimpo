@@ -717,7 +717,7 @@ fi
         let (logs, mut receiver) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             shutdown.clone(),
-            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            std::time::Duration::from_mins(1),
             tokio::spawn(std::future::pending()),
         );
         let counts = prefetch.run(&inputs, &logs, &mut stopper).await.unwrap();
