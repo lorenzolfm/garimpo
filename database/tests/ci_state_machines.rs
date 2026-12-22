@@ -10674,7 +10674,8 @@ async fn cancelled_run_jobs_are_not_requeued_and_batch_jobs_keep_current_behavio
         else {
             panic!("expected WorkerLost LeaseLost");
         };
-        assert!(summary_markdown.is_none());
+        let summary = summary_markdown.as_ref().expect("the summary names the worker");
+        assert!(summary.as_str().contains("did not report this run's results"));
     }
     Ok(())
 }

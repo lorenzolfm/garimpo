@@ -2,6 +2,7 @@
   self,
   pkgs,
   logindOwnerActive,
+  runnerEntrypoint,
 }:
 let
   inherit (pkgs.stdenv.hostPlatform) system;
@@ -78,6 +79,128 @@ let
         held.append(bytearray(b"x") * (16 * 1024 * 1024))
     time.sleep(600)
   '';
+
+  mutantsCargo = pkgs.writeShellScriptBin "cargo" ''
+    set -eu
+    out="$3/mutants.out"
+    mode="$5"
+    echo "interfaces: $(tail -n +3 /proc/net/dev | cut -d : -f 1 | tr -d ' ' | tr '\n' ' ')"
+    echo "user: $(id -u):$(id -g)"
+    echo "capabilities: $(grep CapEff /proc/self/status | cut -f 2)"
+    for path in /home /root /var/lib /run/credentials /run/garimpo-batch /etc/shadow; do
+      [ ! -e "$path" ] || echo "sees: $path"
+    done
+    projects=/data/projects
+    reports="$(ls "$projects/demo/reports" | wc -l)"
+    echo "projects: $(ls "$projects") $(ls "$projects/demo") $reports"
+    ! touch /written 2> /dev/null || echo "writes: /"
+    mkdir -p "$out/diff"
+    printf '[{},{},{}]\n' > "$out/mutants.json"
+    printf -- '--- a diff\n' > "$out/diff/one.diff"
+    cat ${partialOutcomes} > "$out/outcomes.json"
+    echo "tested two mutants"
+    if [ "$mode" = hungry ]; then
+      until [ -s "/data/projects/demo/reports/$GARIMPO_RUN_ID/outcomes.json" ]; do
+        sleep 1
+      done
+      sh -c 'x=aaaaaaaaaaaaaaaa; while :; do x=$x$x; done' || true
+      echo "went on after a test ran out of memory"
+      x=aaaaaaaaaaaaaaaa
+      while :; do x=$x$x; done
+    fi
+    while :; do :; done
+  '';
+
+  partialOutcomes = pkgs.writeText "garimpo-workstation-outcomes.json" (
+    builtins.toJSON {
+      outcomes = [
+        {
+          scenario = "Baseline";
+          summary = "Success";
+        }
+        (mutantOutcome "CaughtMutant" 1)
+        (mutantOutcome "MissedMutant" 2)
+      ];
+    }
+  );
+
+  mutantOutcome = summary: line: {
+    inherit summary;
+    diff_path = "diff/one.diff";
+    scenario.Mutant = {
+      package = "demo";
+      file = "src/lib.rs";
+      function.function_name = "answer";
+      span = {
+        start = {
+          inherit line;
+          column = 1;
+        };
+        end = {
+          inherit line;
+          column = 9;
+        };
+      };
+      replacement = "()";
+      genre = "FnValue";
+    };
+  };
+
+  mutantsImage = pkgs.dockerTools.buildLayeredImage {
+    name = "registry.test/demo-mutants";
+    tag = "main";
+    contents = [
+      pkgs.dockerTools.binSh
+      pkgs.dockerTools.fakeNss
+    ];
+    extraCommands = "mkdir -p data tmp";
+    config = {
+      User = "65532:65532";
+      Env = [
+        "PATH=${
+          pkgs.lib.makeBinPath [
+            runnerEntrypoint
+            mutantsCargo
+            pkgs.bash
+            pkgs.coreutils
+            pkgs.gnugrep
+          ]
+        }"
+      ];
+    };
+  };
+
+  batchMachine = {
+    imports = [ machine ];
+    virtualisation.diskSize = pkgs.lib.mkForce 6144;
+    environment.systemPackages = [ pkgs.skopeo ];
+    environment.etc = {
+      "containers/registries.conf".text = ''
+        [[registry]]
+        location = "127.0.0.1:5000"
+        insecure = true
+      '';
+      "registry-users".text = "puller:$2y$05$.6Q8.sSNEr542Wjnq02NuuLsOVX/I9McmpCNYNjKT2ZU4DoCabVuW";
+      "registry-auth" = {
+        mode = "0400";
+        text = builtins.toJSON {
+          auths."127.0.0.1:5000".auth = "cHVsbGVyOnNlY3JldC1vZi10aGUtdGVzdA==";
+        };
+      };
+    };
+    services.dockerRegistry = {
+      enable = true;
+      extraConfig.auth.htpasswd = {
+        realm = "test";
+        path = "/etc/registry-users";
+      };
+    };
+    services.garimpo-worker.batch = {
+      enable = true;
+      images = [ "127.0.0.1:5000/demo-mutants:main" ];
+      registryAuthFile = "/etc/registry-auth";
+    };
+  };
 
   machine = {
     imports = [ self.nixosModules.garimpo-worker ];
@@ -160,6 +283,22 @@ let
         return next_job
 
 
+    def queue_mutation(package):
+        global next_job
+        next_job += 1
+        spec = json.dumps({"mutation": {
+            "target": "demo-mutants",
+            "image": "127.0.0.1:5000/demo-mutants:main",
+            "package": package,
+            "cpu_millicores": 1000,
+            "memory_mib": 256,
+            "duration_seconds": 3600,
+        }})
+        machine.succeed(f"echo '{spec}' > /srv/{next_job} && mv /srv/{next_job} "
+                        f"/srv/queue/{next_job}.json")
+        return next_job
+
+
     def events(kind):
         lines = machine.succeed("cat /srv/events.jsonl").splitlines()
         return [event for event in map(json.loads, lines) if event["event"] == kind]
@@ -196,7 +335,7 @@ let
   '';
 
   boot =
-    name: script:
+    name: machine: script:
     pkgs.testers.runNixOSTest {
       inherit name;
       requiredFeatures.kvm = false;
@@ -205,7 +344,7 @@ let
     };
 in
 {
-  nixosWorkstationShare = boot "garimpo-workstation-share" ''
+  nixosWorkstationShare = boot "garimpo-workstation-share" machine ''
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("garimpo-worker.service")
 
@@ -253,7 +392,7 @@ in
         assert speed >= 0.8, speed
   '';
 
-  nixosWorkstationSteps = boot "garimpo-workstation-steps" ''
+  nixosWorkstationSteps = boot "garimpo-workstation-steps" machine ''
     machine.succeed("touch /run/owner-is-here")
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("garimpo-worker.service")
@@ -325,5 +464,112 @@ in
         assert running() == [], running()
         ctl("resume")
         wait_for("the seventh job", lambda: running() == [seventh], 60)
+  '';
+
+  nixosWorkstationBatch = boot "garimpo-workstation-batch" batchMachine ''
+    JOBS = f"{SLICE}/garimpo-batch.service/jobs"
+
+
+    def job_log(job):
+        return machine.succeed(f"cat /srv/logs/{job} || true")
+
+
+    def ended(job, kind="completed"):
+        return next((event for event in events(kind) if event["job"] == job), None)
+
+
+    def tested_two(job):
+        assert not ended(job), f"{ended(job)}: {job_log(job)}"
+        return "tested two mutants" in job_log(job)
+
+
+    machine.wait_for_unit("multi-user.target")
+    machine.wait_for_unit("docker-registry.service")
+    machine.wait_for_open_port(5000)
+    machine.succeed("skopeo --insecure-policy copy --authfile /etc/registry-auth "
+                    "docker-archive:${mutantsImage} "
+                    "docker://127.0.0.1:5000/demo-mutants:main")
+    machine.wait_for_unit("garimpo-worker.service")
+    machine.succeed("systemctl restart garimpo-batch-images.service")
+
+    with subtest("a mutation run is confined"):
+        confined = queue_mutation("confined")
+        wait_for("the mutants", lambda: tested_two(confined))
+        lines = job_log(confined).splitlines()
+        print(job_log(confined))
+        assert "interfaces: lo " in lines, lines
+        assert "user: 65532:65532" in lines, lines
+        assert "capabilities: 0000000000000000" in lines, lines
+        assert "projects: demo reports 1" in lines, lines
+        assert not any(line.startswith(("sees:", "writes:")) for line in lines), lines
+
+    with subtest("its Podman can't reach the worker's files, the credentials or the network"):
+        podman = machine.succeed("systemctl show --value -p MainPID garimpo-batch").strip()
+        enter = f"nsenter -t {podman} -m -n"
+        machine.succeed(f"{enter} test -d /var/lib/garimpo-batch/data")
+        for path in ["/var/lib/garimpo-worker", "/run/credentials", "/etc/garimpo-token",
+                     "/etc/registry-auth", "/home", "/root"]:
+            seen = machine.succeed(f"{enter} stat -L -c %a {path}").strip()
+            assert seen == "0", (path, seen)
+        links = machine.succeed(f"{enter} ls /sys/class/net; {enter} cat /proc/net/dev")
+        assert "eth" not in links, links
+        worker = machine.succeed("systemctl show --value -p MainPID garimpo-worker").strip()
+        assert "NoNewPrivs:\t1" in machine.succeed(f"cat /proc/{worker}/status")
+        files = machine.succeed("ls -R /run/credentials")
+        assert "registry-auth" not in files, files
+
+    with subtest("it runs at idle priority, inside its own memory limit and the worker's slice"):
+        limits = machine.succeed(f"cat {JOBS}/libpod-*/memory.max").split()
+        assert limits == [str(256 * 1024 * 1024)], limits
+        checked = 0
+        for pid in machine.succeed(f"cat {JOBS}/libpod-*/cgroup.procs").split():
+            status, priority = machine.execute(f"chrt -p {pid} && ionice -p {pid}")
+            if status == 0:
+                assert "SCHED_IDLE" in priority and "\nidle" in priority, priority
+                checked += 1
+        assert checked >= 2, checked
+
+    with subtest("it counts against the budget like a build"):
+        second, third = queue(), queue()
+        wait_for("three jobs", lambda: running() == [confined, second, third])
+
+    with subtest("a hard veto stops it within seconds and keeps what it tested"):
+        machine.succeed("cp -L $(command -v bash) /tmp/a-game")
+        started = time.monotonic()
+        sleep = "${pkgs.coreutils}/bin/sleep"
+        machine.succeed(f"systemd-run --unit=game /tmp/a-game -c '{sleep} 600; true'")
+        wait_for("no jobs", lambda: running() == [], 60)
+        took = time.monotonic() - started
+        print(f"every job stopped {took:.0f} s after the game started")
+        assert took <= 30, took
+        done = ended(confined)
+        print(done)
+        assert done["outcome"] == "incomplete", done
+        assert "veto process active" in done["summary"], done
+        assert "2 / 3 tested, 1 caught, 1 missed" in done["summary"], done
+        report = next(event for event in events("artifact") if event["name"] == "report.json")
+        assert report["job"] == confined and "--- a diff" in report["text"], report
+        machine.fail(f"cat {JOBS}/libpod-*/cgroup.procs | grep .")
+        machine.succeed("systemctl stop game.service")
+
+    with subtest("a test out of memory dies alone, and a whole run says so and keeps its results"):
+        hungry = queue_mutation("hungry")
+        wait_for("the hungry run", lambda: ended(hungry))
+        done = ended(hungry)
+        print(done)
+        assert done["outcome"] == "failed", done
+        assert "more than its 256 MiB of memory" in done["summary"], done
+        assert "2 / 3 tested, 1 caught, 1 missed" in done["summary"], done
+        assert "went on after a test" in job_log(hungry), job_log(hungry)
+
+    with subtest("no container outlives the worker"):
+        last = queue_mutation("last")
+        wait_for("the last run", lambda: tested_two(last))
+        machine.succeed("systemctl stop garimpo-worker.service")
+        batch_state = "systemctl show --value -p ActiveState garimpo-batch.service"
+        wait_for("the end of Podman", lambda: machine.succeed(batch_state) == "inactive\n", 60)
+        machine.fail("pgrep --list-name 'conmon|podman|garimpo-job-run' >&2")
+        done = ended(last)
+        assert "the worker shut down" in done["summary"], done
   '';
 }

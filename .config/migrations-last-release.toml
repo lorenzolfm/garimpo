@@ -55,5 +55,6 @@ migrations = [
   "2026-12-22-020000-0000_held_and_waiting_runs",
   "2026-12-22-050000-0000_job_network_failure",
   "2026-12-22-080000-0000_worker_owner_budget_and_timed_holds",
-  "2026-12-22-090000-0000_matrix_controls",
+  "2026-12-22-110000-0000_batch_runs_on_workstations",
+  "2026-12-22-120000-0000_matrix_controls",
 ]

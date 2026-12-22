@@ -975,7 +975,15 @@ pub fn classify_mutation_outcome(
             ),
         );
     }
-    let clean_state = sanitize_inline(&format!("{batch_state:?}"), BATCH_STATE_REASON_MAX_BYTES);
+    let clean_state = match batch_state {
+        runner::JobState::Failed { exit_code: Some(code), reason } => {
+            sanitize_inline(&format!("{reason} (exit code {code})"), BATCH_STATE_REASON_MAX_BYTES)
+        },
+        runner::JobState::Failed { exit_code: None, reason } => {
+            sanitize_inline(reason, BATCH_STATE_REASON_MAX_BYTES)
+        },
+        other => sanitize_inline(&format!("{other:?}"), BATCH_STATE_REASON_MAX_BYTES),
+    };
     crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
         crate::proto::JobFailedInput {
             exit_code: None,
