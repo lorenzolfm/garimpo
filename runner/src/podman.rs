@@ -1,17 +1,24 @@
 pub const DEFAULT_PODMAN_BINARY: &str = "podman";
 pub const DEFAULT_PIDS_LIMIT: std::num::NonZeroU32 = crate::spec::nonzero_u32(256);
+pub const DEFAULT_MUTATION_PIDS_LIMIT: std::num::NonZeroU32 = crate::spec::nonzero_u32(4_096);
+pub const FINISHED_CONTAINER_KEPT: &str = "48h";
 pub const CANCEL_STOP_SECONDS: &str = "10";
 
 const MAX_ACTIVE_CONTAINERS_OUTPUT_BYTES: usize = 65_536;
 const MAX_INSPECT_OUTPUT_BYTES: usize = 4_096;
 const MAX_CONTROL_OUTPUT_BYTES: usize = 65_536;
 const MAX_LOGS_OUTPUT_BYTES: usize = crate::spec::LOG_READ_MAX_BYTES * 2;
+const SIGKILL_EXIT_CODE: i32 = 137;
 const PODMAN_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 const _: () = assert!(MAX_ACTIVE_CONTAINERS_OUTPUT_BYTES > 0);
 const _: () = assert!(MAX_INSPECT_OUTPUT_BYTES > 0);
 const _: () = assert!(MAX_CONTROL_OUTPUT_BYTES > 0);
 const _: () = assert!(MAX_LOGS_OUTPUT_BYTES >= crate::spec::LOG_READ_MAX_BYTES);
+
+const fn default_mutation_pids_limit() -> std::num::NonZeroU32 {
+    DEFAULT_MUTATION_PIDS_LIMIT
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct PodmanRunnerConfig {
@@ -23,6 +30,8 @@ pub struct PodmanRunnerConfig {
     #[serde(default = "crate::spec::mutation_tmp_limit")]
     pub mutation_tmp_size_limit_mib: std::num::NonZeroU32,
     pub pids_limit: std::num::NonZeroU32,
+    #[serde(default = "default_mutation_pids_limit")]
+    pub mutation_pids_limit: std::num::NonZeroU32,
     pub budget: crate::spec::ResourceBudget,
 }
 
@@ -37,6 +46,7 @@ impl PodmanRunnerConfig {
             mutation_tmp_size_limit_mib: crate::spec::mutation_tmp_limit(),
             tmp_size_limit_mib: crate::k8s_manifest::DEFAULT_TMP_SIZE_LIMIT_MIB,
             pids_limit: DEFAULT_PIDS_LIMIT,
+            mutation_pids_limit: DEFAULT_MUTATION_PIDS_LIMIT,
             budget: crate::spec::ResourceBudget::default(),
         }
     }
@@ -81,6 +91,19 @@ fn format_cpu_cores(millicores: std::num::NonZeroU32) -> String {
     format!("{whole}.{frac:03}")
 }
 
+fn run_directories(spec: &crate::spec::RunSpec) -> Vec<String> {
+    let project = format!("projects/{}", spec.project_slug);
+    let mut directories = vec![format!("{project}/reports/{}", spec.run_id)];
+    match spec.kind {
+        crate::spec::RunKind::Fuzz => {
+            directories.push(format!("{project}/corpus/{}", spec.target_name));
+            directories.push(format!("{project}/crashes/{}", spec.run_id));
+        },
+        crate::spec::RunKind::Mutation => {},
+    }
+    directories
+}
+
 pub fn build_podman_run_args(
     spec: &crate::spec::RunSpec,
     config: &PodmanRunnerConfig,
@@ -93,9 +116,14 @@ pub fn build_podman_run_args(
     let gid = config.run_as_group.get();
     let tmp_limit = match spec.kind {
         crate::spec::RunKind::Fuzz => config.tmp_size_limit_mib.get(),
-        crate::spec::RunKind::Mutation => config.mutation_tmp_size_limit_mib.get(),
+        crate::spec::RunKind::Mutation => {
+            config.mutation_tmp_size_limit_mib.max(spec.memory_mib).get()
+        },
     };
-    let pids_limit = config.pids_limit.get();
+    let pids_limit = match spec.kind {
+        crate::spec::RunKind::Fuzz => config.pids_limit.get(),
+        crate::spec::RunKind::Mutation => config.mutation_pids_limit.get(),
+    };
     let cpus = format_cpu_cores(spec.cpu_millicores);
     let memory = format!("{}m", spec.memory_mib.get());
     let Some(data_dir_str) = config.data_dir.to_str() else {
@@ -112,10 +140,10 @@ pub fn build_podman_run_args(
 
     let tmpfs_opts = match spec.kind {
         crate::spec::RunKind::Fuzz => {
-            format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,size={tmp_limit}m")
+            format!("--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size={tmp_limit}m")
         },
         crate::spec::RunKind::Mutation => {
-            format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,size={tmp_limit}m")
+            format!("--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size={tmp_limit}m")
         },
     };
     let timeout = u64::from(spec.deadline_seconds.get())
@@ -128,6 +156,8 @@ pub fn build_podman_run_args(
         "--detach".to_owned(),
         "--name".to_owned(),
         handle.as_str().to_owned(),
+        "--pull=never".to_owned(),
+        "--log-driver=k8s-file".to_owned(),
         "--network=none".to_owned(),
         "--read-only".to_owned(),
         "--cap-drop=ALL".to_owned(),
@@ -135,13 +165,21 @@ pub fn build_podman_run_args(
         "--init".to_owned(),
         format!("--timeout={timeout}"),
         format!("--pids-limit={pids_limit}"),
+        format!("--userns=keep-id:uid={uid},gid={gid}"),
         format!("--user={uid}:{gid}"),
         format!("--cpus={cpus}"),
         format!("--memory={memory}"),
         format!("--memory-swap={memory}"),
         tmpfs_opts,
-        format!("--volume={data_dir_str}:{data_mount}:rw,nodev,nosuid"),
     ];
+    if spec.kind == crate::spec::RunKind::Fuzz {
+        args.push("--cgroup-conf=memory.oom.group=1".to_owned());
+    }
+    for directory in run_directories(spec) {
+        args.push(format!(
+            "--volume={data_dir_str}/{directory}:{data_mount}/{directory}:rw,nodev,nosuid"
+        ));
+    }
 
     for (key, value) in crate::k8s_manifest::canonical_job_labels(spec) {
         args.push(format!("--label={key}={value}"));
@@ -257,6 +295,83 @@ impl PodmanRunner {
         })?
     }
 
+    async fn read_merged_logs(
+        &self,
+        handle: &crate::spec::JobHandle,
+    ) -> Result<Vec<u8>, crate::error::RunnerError> {
+        use tokio::io::AsyncReadExt as _;
+
+        let context = "read podman job logs";
+        let io = |source| crate::error::RunnerError::Io { context, source };
+        let (reader, writer) = std::io::pipe().map_err(io)?;
+        let mut child = tokio::process::Command::new(&self.config.binary)
+            .args(["logs", handle.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stderr(writer.try_clone().map_err(io)?)
+            .stdout(writer)
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(io)?;
+        let reader = tokio::net::unix::pipe::Receiver::from_owned_fd(reader.into()).map_err(io)?;
+        let cap = u64::try_from(MAX_LOGS_OUTPUT_BYTES.saturating_add(1)).unwrap_or(u64::MAX);
+        let read = async move {
+            let mut output = Vec::new();
+            let mut reader = reader.take(cap);
+            reader.read_to_end(&mut output).await.map_err(io)?;
+            drop(reader);
+            let status = child.wait().await.map_err(io)?;
+            Ok::<_, crate::error::RunnerError>((status, output))
+        };
+        let (status, mut output) = tokio::time::timeout(PODMAN_COMMAND_TIMEOUT, read)
+            .await
+            .map_err(|_elapsed| crate::error::RunnerError::Parse {
+                context,
+                message: format!("podman command timed out after {PODMAN_COMMAND_TIMEOUT:?}"),
+            })??;
+        if output.len() > MAX_LOGS_OUTPUT_BYTES {
+            output.truncate(MAX_LOGS_OUTPUT_BYTES);
+        } else if !status.success() {
+            let text = String::from_utf8_lossy(&output).trim().to_owned();
+            if stderr_indicates_not_found(&text) {
+                return Err(crate::error::RunnerError::NotFound {
+                    handle: handle.as_str().to_owned(),
+                });
+            }
+            return Err(crate::error::RunnerError::Parse {
+                context: "podman logs",
+                message: format!("podman logs exited with {status}: {text}"),
+            });
+        }
+        Ok(output)
+    }
+
+    async fn remove_old_containers(&self) {
+        let args = [
+            "container",
+            "prune",
+            "--force",
+            &format!(
+                "--filter=label={}={}",
+                crate::k8s_manifest::APP_LABEL,
+                crate::k8s_manifest::APP_JOB_VALUE,
+            ),
+            &format!("--filter=until={FINISHED_CONTAINER_KEPT}"),
+        ]
+        .map(str::to_owned);
+        let context = "remove finished podman jobs";
+        match self
+            .run_command(&args, MAX_CONTROL_OUTPUT_BYTES, MAX_CONTROL_OUTPUT_BYTES, context)
+            .await
+        {
+            Ok(output) if output.status.success() => {},
+            Ok(output) => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                tracing::warn!(status = %output.status, %stderr, "podman container prune failed");
+            },
+            Err(error) => tracing::warn!(%error, "podman container prune failed"),
+        }
+    }
+
     async fn active_job_count(&self) -> Result<u32, crate::error::RunnerError> {
         let args = vec![
             "ps".to_owned(),
@@ -325,11 +440,11 @@ fn parse_inspect_state(raw: &str) -> Result<crate::spec::JobState, crate::error:
     match *status {
         "created" | "initialized" | "configured" => Ok(crate::spec::JobState::Pending),
         "running" | "stopping" | "paused" => Ok(crate::spec::JobState::Running),
-        "exited" => {
-            if exit_code == 0 && !oom_killed {
+        "exited" | "stopped" => {
+            if exit_code == 0 {
                 Ok(crate::spec::JobState::Succeeded)
             } else {
-                let reason = if oom_killed {
+                let reason = if oom_killed && exit_code == SIGKILL_EXIT_CODE {
                     "OOMKilled".to_owned()
                 } else {
                     format!("exited with status {exit_code}")
@@ -337,7 +452,7 @@ fn parse_inspect_state(raw: &str) -> Result<crate::spec::JobState, crate::error:
                 Ok(crate::spec::JobState::Failed { exit_code: Some(exit_code), reason })
             }
         },
-        "stopped" | "removing" => Ok(crate::spec::JobState::Cancelled),
+        "removing" => Ok(crate::spec::JobState::Cancelled),
         other => Err(crate::error::RunnerError::Parse {
             context: "podman inspect status",
             message: format!("unknown container state {other:?}"),
@@ -348,6 +463,11 @@ fn parse_inspect_state(raw: &str) -> Result<crate::spec::JobState, crate::error:
 fn stderr_indicates_not_found(stderr: &str) -> bool {
     let lowered = stderr.to_ascii_lowercase();
     lowered.contains("no such container") || lowered.contains("no container with name")
+}
+
+fn stderr_indicates_missing_image(stderr: &str) -> bool {
+    let lowered = stderr.to_ascii_lowercase();
+    lowered.contains("image not known") || lowered.contains("no such image")
 }
 
 fn stderr_indicates_already_exists(stderr: &str) -> bool {
@@ -372,9 +492,15 @@ impl crate::spec::Runner for PodmanRunner {
             return Err(crate::error::RunnerError::CapacityExceeded { active, max: max_jobs });
         }
 
-        tokio::fs::create_dir_all(&self.config.data_dir).await.map_err(|source| {
-            crate::error::RunnerError::Io { context: "create podman data_dir", source }
-        })?;
+        for directory in run_directories(spec) {
+            tokio::fs::create_dir_all(self.config.data_dir.join(directory)).await.map_err(
+                |source| crate::error::RunnerError::Io {
+                    context: "create podman data_dir",
+                    source,
+                },
+            )?;
+        }
+        self.remove_old_containers().await;
 
         let output = self
             .run_command(
@@ -390,6 +516,9 @@ impl crate::spec::Runner for PodmanRunner {
                 return Err(crate::error::RunnerError::AlreadyExists {
                     handle: handle.as_str().to_owned(),
                 });
+            }
+            if stderr_indicates_missing_image(&stderr) {
+                return Err(crate::error::RunnerError::MissingImage { image: spec.image.clone() });
             }
             return Err(crate::error::RunnerError::Parse {
                 context: "podman run",
@@ -485,34 +614,7 @@ impl crate::spec::Runner for PodmanRunner {
         }
 
         let state = self.poll(handle).await?;
-        let args = vec!["logs".to_owned(), handle.as_str().to_owned()];
-        let output = self
-            .run_command(
-                &args,
-                MAX_LOGS_OUTPUT_BYTES,
-                MAX_LOGS_OUTPUT_BYTES,
-                "read podman job logs",
-            )
-            .await?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-            if stderr_indicates_not_found(&stderr) {
-                return Err(crate::error::RunnerError::NotFound {
-                    handle: handle.as_str().to_owned(),
-                });
-            }
-            return Err(crate::error::RunnerError::Parse {
-                context: "podman logs",
-                message: format!("podman logs exited with {}: {stderr}", output.status),
-            });
-        }
-
-        let mut combined = output.stdout;
-        combined.truncate(MAX_LOGS_OUTPUT_BYTES);
-        let remaining_cap = MAX_LOGS_OUTPUT_BYTES.saturating_sub(combined.len());
-        let stderr_take = output.stderr.len().min(remaining_cap);
-        combined.extend_from_slice(&output.stderr[..stderr_take]);
-        let payload = bytes::Bytes::from(combined);
+        let payload = bytes::Bytes::from(self.read_merged_logs(handle).await?);
         let is_terminal = state.is_terminal();
         if is_terminal {
             self.log_cache.insert(handle.clone(), payload.clone());
@@ -563,8 +665,24 @@ mod tests {
         assert!(args.contains(&"--memory=2048m".to_owned()));
         assert!(args.contains(&"--memory-swap=2048m".to_owned()));
         assert!(args.contains(&"--timeout=300".to_owned()));
-        assert!(args.contains(&"--tmpfs=/tmp:rw,noexec,nosuid,nodev,size=256m".to_owned()));
-        assert!(args.contains(&"--volume=/var/lib/garimpo:/data:rw,nodev,nosuid".to_owned()));
+        assert!(
+            args.contains(&"--tmpfs=/tmp:rw,noexec,nosuid,nodev,mode=1777,size=256m".to_owned())
+        );
+        let volumes: Vec<&str> =
+            args.iter().filter_map(|arg| arg.strip_prefix("--volume=")).collect();
+        let run = spec.run_id;
+        assert_eq!(
+            volumes,
+            [
+                format!("projects/elo/reports/{run}"),
+                "projects/elo/corpus/cbor_reader".to_owned(),
+                format!("projects/elo/crashes/{run}"),
+            ]
+            .map(|dir| format!("/var/lib/garimpo/{dir}:/data/{dir}:rw,nodev,nosuid")),
+        );
+        assert!(args.contains(&"--pull=never".to_owned()));
+        assert!(args.contains(&"--userns=keep-id:uid=65532,gid=65532".to_owned()));
+        assert!(args.contains(&"--cgroup-conf=memory.oom.group=1".to_owned()));
         assert!(args.contains(&"--label=app=garimpo-job".to_owned()));
         assert!(args.contains(&"--label=app.kubernetes.io/managed-by=garimpo".to_owned()));
         assert!(args.contains(&"GARIMPO_KIND=fuzz".to_owned()));
@@ -579,6 +697,28 @@ mod tests {
             args.iter().position(|arg| arg == "ghcr.io/lorenzolfm/elo-fuzz:main").unwrap();
         assert_eq!(args[image_pos - 1], "--");
         assert_eq!(&args[image_pos + 1..], &["--", "-max_total_time=60"]);
+    }
+
+    #[test]
+    fn a_mutation_run_sees_only_its_report_and_may_fill_its_memory_with_builds() {
+        let mut spec = sample_spec();
+        spec.kind = crate::spec::RunKind::Mutation;
+        spec.memory_mib = std::num::NonZeroU32::new(6_144).unwrap();
+        let config =
+            crate::podman::PodmanRunnerConfig::new(std::path::PathBuf::from("/var/lib/garimpo"));
+        let args = crate::podman::build_podman_run_args(&spec, &config).unwrap();
+        let volumes: Vec<&String> =
+            args.iter().filter(|arg| arg.starts_with("--volume=")).collect();
+        let report = format!("projects/elo/reports/{}", spec.run_id);
+        assert_eq!(
+            volumes,
+            [&format!("--volume=/var/lib/garimpo/{report}:/data/{report}:rw,nodev,nosuid")],
+        );
+        assert!(args.contains(&"--pids-limit=4096".to_owned()));
+        assert!(!args.iter().any(|arg| arg.contains("memory.oom.group")));
+        assert!(
+            args.contains(&"--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=6144m".to_owned())
+        );
     }
 
     #[test]
@@ -605,8 +745,22 @@ mod tests {
             crate::podman::parse_inspect_state("exited|137|true").unwrap(),
             crate::spec::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() },
         );
+        for ended in ["0|false", "2|false", "137|true"] {
+            assert_eq!(
+                crate::podman::parse_inspect_state(&format!("stopped|{ended}")).unwrap(),
+                crate::podman::parse_inspect_state(&format!("exited|{ended}")).unwrap(),
+                "a container that Podman hasn't cleaned up yet has already ended: {ended}",
+            );
+        }
         assert_eq!(
-            crate::podman::parse_inspect_state("stopped|0|false").unwrap(),
+            crate::podman::parse_inspect_state("exited|2|true").unwrap(),
+            crate::spec::JobState::Failed {
+                exit_code: Some(2),
+                reason: "exited with status 2".to_owned(),
+            },
+        );
+        assert_eq!(
+            crate::podman::parse_inspect_state("removing|0|false").unwrap(),
             crate::spec::JobState::Cancelled,
         );
         assert!(crate::podman::parse_inspect_state("bogus").is_err());

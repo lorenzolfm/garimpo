@@ -904,6 +904,20 @@ pub(crate) struct MutationArtifacts {
     pub total: Option<u64>,
 }
 
+#[must_use]
+pub(crate) fn ran_out_of_memory(state: &runner::JobState) -> bool {
+    matches!(state, runner::JobState::Failed { reason, .. } if reason.contains("OOMKilled"))
+}
+
+#[must_use]
+pub(crate) fn died_early(state: &runner::JobState) -> bool {
+    ran_out_of_memory(state)
+        || matches!(
+            state,
+            runner::JobState::Failed { exit_code, .. } if !matches!(exit_code, Some(2..=4))
+        )
+}
+
 pub(crate) fn collect_mutation(
     root: &std::path::Path,
     spec: &runner::RunSpec,
@@ -1816,7 +1830,7 @@ mod tests {
     fn test_stopper() -> crate::process::Stopper {
         crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(600),
             tokio::spawn(std::future::pending()),
         )
     }

@@ -45,12 +45,15 @@
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
+    formatRunSeconds,
     formatJobMeasuredSize,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    groupWaitReasons,
     queuedWaitJobs,
     runPriorityLabel,
+    runTimes,
     shortSha,
     stateTone,
     deployWaitText,
@@ -154,6 +157,7 @@
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
+  const times = $derived(runTimes(run, now));
   let paused = $state(false);
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
@@ -165,6 +169,7 @@
   let streamGeneration = $state(0);
   type Rerun = RerunTarget;
   let rerunning = $state.raw<Rerun | null>(null);
+  let releasing = $state(false);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -1050,15 +1055,12 @@
       </span>
     {/if}
     <span class="mt-1 block font-mono text-xs text-fg-muted">
-      created <Timestamp iso={run.createdAt} /> · wait {formatDuration(
-        run.createdAt,
-        run.startedAt ?? run.finishedAt,
-        now,
-      )} · exec {formatDuration(run.startedAt, run.finishedAt, now)} · wall {formatDuration(
-        run.createdAt,
-        run.finishedAt,
-        now,
-      )}
+      created <Timestamp iso={run.createdAt} />
+      {#if times !== null && times.held > 0}
+        · held {formatRunSeconds(times.held)}
+      {/if}
+      · waiting {formatRunSeconds(times?.waiting)} · running {formatRunSeconds(times?.running)}
+      · wall {formatDuration(run.createdAt, run.finishedAt, now)}
       {#if run.cancelReason}
         · cancel reason: {runCancelReasonLabel(run.cancelReason)}
         {#if run.cancelReason === "superseded"}
@@ -1083,6 +1085,11 @@
         {/if}
       {/if}
     </span>
+    {#if run.state === "held"}
+      <span class="mt-1 block text-xs text-fg-secondary">
+        A bot pushed this commit, so the run waits for a person to ask for it.
+      </span>
+    {/if}
     {#each data.mcpActions as action}
       {@const label =
         {
@@ -1150,6 +1157,26 @@
             onToggle={togglePause}
             onRefresh={() => void refresh()}
           />
+        {/if}
+        {#if run.state === "held"}
+          <form
+            method="POST"
+            action="?/release"
+            use:enhance={() => {
+              releasing = true;
+              return async ({ update }) => {
+                try {
+                  await update();
+                } finally {
+                  releasing = false;
+                }
+              };
+            }}
+          >
+            <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={releasing}>
+              {releasing ? "Starting…" : "Run now"}
+            </Button>
+          </form>
         {/if}
         {#if !isTerminalRun(run.state)}
           {#if cancelState !== "idle"}
@@ -1287,15 +1314,15 @@
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
-        ? `Job ${waitingJobs[0].name} is waiting for a gated worker`
-        : `${waitingJobs.length} queued jobs are waiting for gated workers`}
+        ? `Job ${waitingJobs[0].name} is waiting for a worker`
+        : `${waitingJobs.length} queued jobs are waiting for a worker`}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">
-        {#each waitingJobs as waitingJob (waitingJob.id)}
+        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
           <li>
-            <span class="font-semibold text-fg-primary">{waitingJob.name}:</span>
-            {" "}{waitingJob.waitReason}
+            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
+            {" "}{group.reason}
           </li>
         {/each}
       </ul>
@@ -1919,6 +1946,23 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.networkFailure}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              This job failed only on a network fetch.
+            </p>
+          {/if}
+          {#if selectedJob.placement}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
+                     text-[11px] text-fg-secondary"
+            >
+              <span class="text-fg-muted">placement:</span>
+              {selectedJob.placement}
+            </p>
+          {/if}
           {#if selectedJob.measuredSize || selectedJob.expectedSize}
             <div
               class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle

@@ -1371,6 +1371,10 @@ describe("machines page", () => {
       originalLabels: "nix, gpu",
       maxConcurrency: "3",
       labels: "nix,gpu",
+      originalCodeRule: "named-projects",
+      originalCodeProjects: "garimpo, elo",
+      codeRule: "named-projects",
+      codeProjects: "garimpo,elo",
     });
     const save = async () => {
       const callsBefore = rpc.mock.callCount();
@@ -1387,12 +1391,75 @@ describe("machines page", () => {
     assert.equal(slotsOnly.workerId, 7n);
     assert.equal(slotsOnly.maxConcurrency, 3);
     assert.equal(slotsOnly.labels, undefined);
+    assert.equal(slotsOnly.codeRule, undefined);
 
     fields.set("maxConcurrency", "2");
     fields.set("labels", "");
     const clearLabels = await save();
     assert.equal(clearLabels.maxConcurrency, undefined);
     assert.deepEqual(clearLabels.labels, { labels: [] });
+
+    fields.set("codeProjects", "");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "namedProjects", namedProjects: { projects: [] } },
+    });
+    fields.set("codeRule", "person-pushed");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "personPushed", personPushed: {} },
+    });
+
+    fields.set("codeProjects", "garimpo");
+    const contradictory = await machinesActions.update({
+      request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+    });
+    assert.equal(contradictory.status, 400);
+    assert.match(contradictory.data.fieldErrors.codeRule, /only with the “only projects” rule/);
+  });
+
+  it("shows whose code a machine accepts and pairs a new one with the strictest rule", () => {
+    assert.deepEqual(machinesLib.parseCodeRule("named-projects", " elo , garimpo "), {
+      ok: true,
+      value: { kind: "named-projects", projects: ["elo", "garimpo"] },
+    });
+    for (const [kind, projects] of [
+      ["", ""],
+      ["everything", ""],
+      ["named-projects", "elo, elo"],
+      ["named-projects", "Not A Slug"],
+      ["any-run", "elo"],
+    ]) {
+      assert.equal(machinesLib.parseCodeRule(kind, projects).ok, false);
+    }
+    const worker = {
+      id: "7",
+      name: "desktop",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["nix"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+    };
+    /** @param {unknown} codeRule */
+    const view = (codeRule) =>
+      render(machinesPage, {
+        props: {
+          data: {
+            controls: { pair: true, edit: null, drain: null, revoke: null },
+            workers: [{ ...worker, codeRule }],
+            problem: null,
+          },
+        },
+      }).body;
+    assert.match(view({ kind: "person-pushed", projects: [] }), /accepts commits a person pushed/);
+    assert.match(view({ kind: "any-run", projects: [] }), /accepts any run/);
+    assert.match(view({ kind: "named-projects", projects: ["elo"] }), /accepts only elo/);
+    const strict = view({ kind: "named-projects", projects: [] });
+    assert.match(strict, /accepts nothing yet/);
+    assert.match(strict, /<option value="named-projects" selected/);
   });
 
   it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
@@ -2170,5 +2237,27 @@ describe("machines page", () => {
     assert.match(body, /budget 12\.0c · 12\.0 GiB · max 8 · floor 2\.0 GiB/);
     assert.match(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Switch homelab-2 to fixed slots/);
+  });
+
+  it("says which of the owner's budgets applies to a workstation", () => {
+    const budget = { coresMillicores: 24000, memoryMib: 40960, maxJobs: 8, memoryFloorMib: 4096 };
+    const base = { budgetLeasing: true, supportsBudgetLeasing: true, budget };
+    const summary = "24.0c · 40.0 GiB · max 8 · floor 4.0 GiB";
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "away" }),
+      `budget while its owner is away: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "present" }),
+      `budget while its owner uses it: ${summary}`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: "suspended" }),
+      `no jobs while its owner uses it (away: ${summary})`,
+    );
+    assert.equal(
+      machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
+      `budget ${summary}`,
+    );
   });
 });

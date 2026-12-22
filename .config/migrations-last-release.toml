@@ -51,4 +51,9 @@ migrations = [
   "2026-12-21-150000-0000_worker_availability_gate",
   "2026-12-21-170000-0000_worker_headroom_and_job_resources",
   "2026-12-21-210000-0000_worker_budget_leasing",
+  "2026-12-22-000000-0000_cross_worker_placement",
+  "2026-12-22-020000-0000_held_and_waiting_runs",
+  "2026-12-22-050000-0000_job_network_failure",
+  "2026-12-22-080000-0000_worker_owner_budget_and_timed_holds",
+  "2026-12-22-110000-0000_batch_runs_on_workstations",
 ]

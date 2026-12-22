@@ -270,8 +270,12 @@ function shardCoverageView(
 
 function runStateName(state: RunState, context: string): RunStateName {
   switch (state) {
+    case RunState.HELD:
+      return "held";
     case RunState.PENDING:
       return "pending";
+    case RunState.WAITING:
+      return "waiting";
     case RunState.RUNNING:
       return "running";
     case RunState.SUCCEEDED:
@@ -304,8 +308,8 @@ function scheduleLastRunView(
     lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
       ? lastRun.failureReason.trim()
       : null;
-  if (failureReason !== null && state !== "failed") {
-    throw new InvalidResponseError(`${context} has failure_reason on non-failed state '${state}'`);
+  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
+    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
   }
   return {
     runId,

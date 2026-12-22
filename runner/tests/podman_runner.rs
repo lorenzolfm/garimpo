@@ -25,6 +25,9 @@ fn write_fake_podman(dir: &std::path::Path) -> std::io::Result<std::path::PathBu
          cmd=\"$1\"\n\
          shift\n\
          case \"$cmd\" in\n\
+           container)\n\
+             printf '%s\\n' \"$*\" >> \"$STATE_DIR/prunes\"\n\
+             ;;\n\
            ps)\n\
              for f in \"$STATE_DIR\"/*.running; do\n\
                [ -e \"$f\" ] || continue\n\
@@ -40,6 +43,12 @@ fn write_fake_podman(dir: &std::path::Path) -> std::io::Result<std::path::PathBu
                if [ \"$arg\" = \"--network=none\" ]; then has_net_none=1; fi\n\
                prev=\"$arg\"\n\
              done\n\
+             case \"$*\" in\n\
+               *not-pulled*)\n\
+                 echo \"Error: not-pulled: image not known\" >&2\n\
+                 exit 125\n\
+                 ;;\n\
+             esac\n\
              if [ \"$has_net_none\" -ne 1 ]; then\n\
                echo \"missing --network=none\" >&2\n\
                exit 1\n\
@@ -78,7 +87,7 @@ fn write_fake_podman(dir: &std::path::Path) -> std::io::Result<std::path::PathBu
                exit 125\n\
              fi\n\
              rm -f \"$STATE_DIR/$name.running\"\n\
-             printf 'stopped|0|false\\n' > \"$STATE_DIR/$name.state\"\n\
+             printf 'exited|143|false\\n' > \"$STATE_DIR/$name.state\"\n\
              ;;\n\
            *)\n\
              echo \"unexpected command: $cmd\" >&2\n\
@@ -135,12 +144,33 @@ async fn podman_runner_drives_submit_poll_logs_cancel_and_capacity() {
     assert!(matches!(dup, runner::RunnerError::AlreadyExists { .. }), "{dup}");
 
     podman.cancel(&handle).await.unwrap();
-    assert_eq!(podman.poll(&handle).await.unwrap(), runner::JobState::Cancelled);
+    assert_eq!(
+        podman.poll(&handle).await.unwrap(),
+        runner::JobState::Failed {
+            exit_code: Some(143),
+            reason: "exited with status 143".to_owned(),
+        },
+    );
 
     std::fs::write(dir.join("state").join("busy-job.running"), b"").unwrap();
     let other_spec = sample_spec(uuid::Uuid::new_v4());
     let full = podman.submit(&other_spec).await.unwrap_err();
     assert!(matches!(full, runner::RunnerError::CapacityExceeded { active: 1, max: 1 }), "{full}");
+
+    let prunes = std::fs::read_to_string(dir.join("state").join("prunes")).unwrap();
+    assert_eq!(
+        prunes.lines().next(),
+        Some("prune --force --filter=label=app=garimpo-job --filter=until=48h"),
+    );
+
+    std::fs::remove_file(dir.join("state").join("busy-job.running")).unwrap();
+    let mut unpulled = sample_spec(uuid::Uuid::new_v4());
+    unpulled.image = "ghcr.io/lorenzolfm/not-pulled:main".to_owned();
+    let absent = podman.submit(&unpulled).await.unwrap_err();
+    assert_eq!(
+        absent.to_string(),
+        "image 'ghcr.io/lorenzolfm/not-pulled:main' is not on this machine yet",
+    );
 
     let missing = runner::JobHandle::parse("garimpo-missing").unwrap();
     assert!(matches!(podman.poll(&missing).await, Err(runner::RunnerError::NotFound { .. })));
@@ -181,7 +211,7 @@ fn write_counting_fake_podman(dir: &std::path::Path) -> std::io::Result<std::pat
            stop)\n\
              name=\"\"\n\
              for arg in \"$@\"; do name=\"$arg\"; done\n\
-             printf 'stopped|0|false\\n' > \"$STATE_DIR/$name.state\"\n\
+             printf 'exited|143|false\\n' > \"$STATE_DIR/$name.state\"\n\
              ;;\n\
            *)\n\
              echo \"unexpected command: $cmd\" >&2\n\

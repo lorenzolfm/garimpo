@@ -105,11 +105,16 @@ List CI runs newest-first with optional filters.
 | --- | --- | --- | --- | --- |
 | `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
 | `branch` | string | no | — | Short branch name (e.g. `main`) or full ref (`refs/heads/main`). |
-| `state` | string | no | — | One of `pending`, `running`, `succeeded`, `failed`, `cancelled`. |
+| `state` | string | no | — | One of `held`, `pending`, `waiting`, `running`, `succeeded`, `failed`, `cancelled`. |
 | `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum runs to return. |
 
-**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at }], next_before_id }`.
+**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at, held_ms, waiting_ms, running_ms, state_since, released_at }], next_before_id }`.
+
+`held` waits for a person. `pending` has not started. `waiting` has started, but its jobs are all
+queued or finished. `running` has at least one job on a worker. `waiting_ms` covers `pending` and
+`waiting`. The times include the current state up to now. For a run that was never rerun after it
+finished, they add up to its wall time.
 
 ### `get_run`
 
@@ -119,7 +124,9 @@ Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
 | --- | --- | --- | --- |
 | `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
 
-**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+
+`network_failure` is `true` if the job [failed only on a network fetch](worker.md#network-failures).
 
 ### `job_log`
 
@@ -152,7 +159,7 @@ List CI workers, hardware capabilities, labels, online status, and active jobs.
 | `after_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_after_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum workers to return. |
 
-**Returns:** `{ workers: [{ id, name, online, status, gate: { kind, reason, since } | null, headroom: { cores_free_millicores, memory_available_mib, root_disk_free_mib, nix_store_disk_free_mib, owner_active, reported_at, age_seconds, stale } | null, budget_leasing, budget: { cores_millicores, memory_mib, max_jobs, memory_floor_mib } | null, supports_budget_leasing, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`. When a worker's last headroom report is older than 30 seconds (or the worker is offline/revoked), `stale` is `true` and the resource values read as `null` (unknown, never as free). Older workers that do not report headroom return `headroom: null`.
+**Returns:** `{ workers: [{ id, name, online, status, gate: { kind, reason, since } | null, headroom: { cores_free_millicores, memory_available_mib, root_disk_free_mib, nix_store_disk_free_mib, owner_active, reported_at, age_seconds, stale } | null, budget_leasing, budget: { cores_millicores, memory_mib, max_jobs, memory_floor_mib } | null, owner_budget: "away" | "present" | "suspended" | null, supports_budget_leasing, code_rule, code_projects, os, arch, cpu_cores, memory_mib, disk_free_mib, capabilities: { nix, nix_eval_jobs, podman, docker }, labels, max_concurrency, paused, accepting_work, current_jobs: [{ job_id, job_public_id, run_public_id, name, kind, state, started_at }], created_at, last_heartbeat_at }], next_after_id }`. When a worker's last headroom report is older than 30 seconds (or the worker is offline/revoked), `stale` is `true` and the resource values read as `null` (unknown, never as free). Older workers that do not report headroom return `headroom: null`.
 
 The job lease supplies the [cache upload target](worker.md#binary-cache-uploads). Garimpo [checks access](security-policy.md#garimpo-cache-uploads) on each request.
 
@@ -319,6 +326,9 @@ Start a manual CI run for a verified, trusted GitHub push. Shares the rolling ho
 | `ref` | string | yes | Branch name (`main` or `refs/heads/main`) or full 40-char commit SHA. |
 
 **Preconditions:** Requires an enabled project, configured GitHub App + webhook, GitHub ref resolution matching the project repository, and a recorded signed push webhook from a sender still trusted by both `GITHUB_TRUSTED_SENDERS` and the project's trust policy. Explicit SHAs run under `refs/commits/<sha>`.
+
+If the commit has a [held run](gitops-runbook.md#hold-bot-pull-requests), `trigger_run` starts that
+run and returns its ID. It creates no second run, and doesn't need the recorded push.
 
 **Returns:** `{ run_id }`.
 

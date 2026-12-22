@@ -18,6 +18,8 @@ const HTTPS_DEFAULT_PORT: &str = "443";
 const SIGNATURE_PREFIX: &str = "sha256=";
 const HEADS_REF_PREFIX: &str = "refs/heads/";
 const TAGS_REF_PREFIX: &str = "refs/tags/";
+const RUN_COMMENT_EVENT: &str = "issue_comment";
+const RUN_COMMENT_ACTION: &str = "created";
 const CHECK_RERUN_ACTION: &str = "rerequested";
 const ZERO_COMMIT_SHA: &str = "0000000000000000000000000000000000000000";
 
@@ -432,9 +434,15 @@ pub struct PushEvent {
     commit_sha: String,
     before_sha: Option<String>,
     sender_login: Option<String>,
+    sender_is_bot: Option<bool>,
 }
 
 impl PushEvent {
+    #[must_use]
+    pub const fn sender_is_bot(&self) -> Option<bool> {
+        self.sender_is_bot
+    }
+
     #[must_use]
     pub fn repo_url(&self) -> &str {
         &self.repo_url
@@ -1085,6 +1093,7 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         commit_sha,
         before_sha,
         sender_login,
+        sender_is_bot: sender_is_bot(raw.sender.as_ref()),
     })))
 }
 
@@ -1150,12 +1159,81 @@ pub fn parse_pull_request_priority_reset(
     Some(PullRequestPriorityReset { repository_id, repo_url, number })
 }
 
+pub const RUN_COMMENT: &str = "/garimpo run";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunComment {
+    pub repository_id: std::num::NonZeroU64,
+    pub repo_url: String,
+    pub number: std::num::NonZeroU64,
+    pub sender_login: String,
+}
+
+#[derive(serde::Deserialize)]
+struct RawIssueCommentPayload {
+    action: String,
+    issue: Option<RawCommentedIssue>,
+    comment: Option<RawIssueComment>,
+    repository: Option<RawRepository>,
+    sender: Option<RawSender>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawCommentedIssue {
+    number: Option<u64>,
+    state: Option<String>,
+    pull_request: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawIssueComment {
+    body: Option<String>,
+    author_association: Option<String>,
+    user: Option<RawSender>,
+}
+
+#[must_use]
+pub fn parse_run_comment(event_name: &str, payload: &[u8]) -> Option<RunComment> {
+    if event_name != RUN_COMMENT_EVENT || payload.len() > WEBHOOK_PAYLOAD_BYTES_MAX {
+        return None;
+    }
+    let raw: RawIssueCommentPayload = serde_json::from_slice(payload).ok()?;
+    let issue = raw.issue?;
+    let comment = raw.comment?;
+    if raw.action != RUN_COMMENT_ACTION
+        || issue.pull_request.is_none()
+        || issue.state.as_deref() != Some("open")
+        || comment.body?.trim() != RUN_COMMENT
+        || !matches!(
+            comment.author_association.as_deref(),
+            Some("OWNER" | "MEMBER" | "COLLABORATOR")
+        )
+        || sender_is_bot(raw.sender.as_ref()) != Some(false)
+    {
+        return None;
+    }
+    let sender_login = extract_optional_sender_login(raw.sender.as_ref()).ok()??;
+    let author_login = extract_optional_sender_login(comment.user.as_ref()).ok()??;
+    if !author_login.eq_ignore_ascii_case(&sender_login) {
+        return None;
+    }
+    let number = std::num::NonZeroU64::new(issue.number?)?;
+    let repo_url = extract_repo_url(raw.repository.as_ref()).ok()?;
+    let repository_id = extract_optional_repo_id(
+        raw.repository.as_ref().and_then(|repo| repo.id),
+        WebhookParseError::InvalidRepositoryId,
+    )
+    .ok()??;
+    Some(RunComment { repository_id, repo_url, number, sender_login })
+}
+
 #[must_use]
 pub fn github_event_may_start_ci(event_name: &str, action: Option<&str>) -> bool {
     match event_name {
         "push" => true,
         "pull_request" => action.and_then(parse_pull_request_action).is_some(),
         "check_run" | "check_suite" => action == Some(CHECK_RERUN_ACTION),
+        RUN_COMMENT_EVENT => action == Some(RUN_COMMENT_ACTION),
         _ => false,
     }
 }
@@ -1242,11 +1320,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         commit_sha: head.sha,
         action,
         sender_login,
-        sender_is_bot: match raw.sender.and_then(|sender| sender.account_type).as_deref() {
-            Some("Bot") => Some(true),
-            Some("User") => Some(false),
-            _ => None,
-        },
+        sender_is_bot: sender_is_bot(raw.sender.as_ref()),
         author_login,
     }))))
 }
@@ -1350,6 +1424,14 @@ fn extract_optional_repo_id(
     match raw_id {
         None => Ok(None),
         Some(value) => std::num::NonZeroU64::new(value).map(Some).ok_or(error),
+    }
+}
+
+fn sender_is_bot(sender: Option<&RawSender>) -> Option<bool> {
+    match sender?.account_type.as_deref() {
+        Some("Bot") => Some(true),
+        Some("User") => Some(false),
+        _ => None,
     }
 }
 

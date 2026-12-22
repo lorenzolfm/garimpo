@@ -1,5 +1,6 @@
 mod booking;
 mod budget;
+mod placement;
 mod planner;
 mod types;
 
@@ -18,6 +19,13 @@ pub use crate::budget::order_fuzz_targets_for_slot;
 pub use crate::budget::reallocate_remaining_fuzz_slices;
 pub use crate::budget::redistribute_after_crash;
 pub use crate::budget::resolve_fuzz_run_state;
+pub use crate::placement::PLACEMENT_OWNER_PRESENT_DIVISOR;
+pub use crate::placement::PLACEMENT_SLOT_CORES_MILLICORES;
+pub use crate::placement::PLACEMENT_SLOT_MEMORY_MIB;
+pub use crate::placement::PLACEMENT_WARM_BONUS_TENTHS;
+pub use crate::placement::PlacementHeadroom;
+pub use crate::placement::PlacementRank;
+pub use crate::placement::PlacementScore;
 pub use crate::planner::plan_tick;
 pub use crate::planner::plan_tick_with_idle;
 pub use crate::types::ACTIVE_RUNS_MAX;

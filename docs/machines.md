@@ -20,6 +20,7 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
 | macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
+| With `ownerBudgets.away` | not needed | `CPUWeight = "idle"`, own Nix daemon, no disk or idle gate |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
 Any option set by a preset can be overridden directly in your host config.
@@ -87,11 +88,90 @@ stops a running job. To keep the Nix store bounded without removing profiles or 
 `nixGc` configures `nix.settings.min-free` (`16 GiB`) and `max-free` (`48 GiB`) and runs
 `nix-store --gc --max-freed` when disk usage hits `75%` down to `70%`.
 
+#### Work beside the owner
+
+By default a workstation is on or off. With `ownerBudgets` it takes less work while its owner uses
+it, and sheds one job at a time under pressure
+([how it works](design/008-placement.md#step-4-532--implemented-workstations)):
+
+```nix
+services.garimpo-worker = {
+  enable = true;
+  preset = "workstation";
+  serverUrl = "http://garimpo.tail174781.ts.net:50051";
+  tokenFile = config.sops.secrets.garimpo-worker-token.path;
+  owner = "alice";
+  ownerBudgets = {
+    away = { cores = 24; memoryMiB = 40960; maxJobs = 6; };
+    present = { cores = 8; memoryMiB = 12288; maxJobs = 2; };
+  };
+  availabilityGate = {
+    conflictUnits = [ "borgmatic.service" ];
+    vetoProcesses.exact = [ "obs" ];
+  };
+};
+```
+
+- Leave out `present` to take no jobs while the owner is there.
+- `pressure.<signal> = { hold = …; shed = …; }` changes a limit.
+- Builds go through `garimpo-nix-daemon.service`, at idle priority and inside `resources.memoryMax`.
+- The compositor must tell logind when the session is idle. GNOME does. For Hyprland or Sway, run
+  `swayidle -w idlehint 600`. Without it, the owner always counts as present.
+- `garimpo-worker-ctl pause [2h]`, `resume` and `status` work without `sudo` for `owner`.
+
+#### Mutation runs on a workstation
+
+A workstation with `ownerBudgets` can also take mutation and fuzz runs, in rootless Podman without
+network ([how it works](design/008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)):
+
+```nix
+services.garimpo-worker.batch = {
+  enable = true;
+  images = [
+    "ghcr.io/lorenzolfm/garimpo-mutants:main"
+    "ghcr.io/lorenzolfm/elo-mutants:main"
+  ];
+  registryAuthFile = config.sops.secrets.garimpo-registry-auth.path;
+};
+```
+
+1. Make a GitHub token that can only read packages. Put it in an `auth.json` for `ghcr.io`
+   (`skopeo login --authfile auth.json ghcr.io` writes one) and store that file as the secret
+   `garimpo-registry-auth`. Public images need no `registryAuthFile`.
+2. Rebuild, then check the images with `systemctl status garimpo-batch-images`. They are looked up
+   when the worker starts and every hour (`imagesCalendar`).
+3. On **Schedule**, make a schedule whose capacity unit is the **name of the worker**, for example
+   `desktop`. Its runs wait for that machine only. If it is off, paused or vetoed during the whole
+   slot, the schedule says so.
+
+A run needs its target's `cpu_millicores` and `memory_mib` free in the budget that applies, so pick an
+hour when you are away, or make the present budget large enough. Images and reports are in
+`/var/lib/garimpo-batch` (`batch.stateDir`), and reports are deleted after 14 days. `batch.enable`
+replaces `rootlessPodman.enable`, and the two can't be on together. macOS has no batch lane.
+
 Optional workstation overrides: `schedule.enable = true` (off-hours timer with systemd
 `ExecCondition`), `availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`,
 or `availabilityGate.vetoProcesses`.
 
 Rebuild with `sudo nixos-rebuild switch` and confirm the host appears on `/machines`.
+
+### Cgroups for Nix builds
+
+With `enableNix` (the default), the module turns on `nix.settings.use-cgroups`, so each Nix
+build runs in its own cgroup. The worker then reads the build's exact peak memory and CPU time
+from the kernel, which garimpo uses to size jobs. Without it, the worker samples the build's
+processes, and peak memory can be 5-10% off.
+
+`nix-daemon` refuses to start with `use-cgroups` unless the `cgroups` experimental feature is on.
+Nix has had the feature since 2.12, and it is still experimental in 2.36. The module adds
+`extra-experimental-features = cgroups` as the last line of `nix.extraOptions`, which keeps the
+features the host already sets in `nix.settings` or `nix.extraOptions`.
+
+To opt out, set `nix.settings.use-cgroups = false`. The feature stays on, but does nothing alone.
+`use-cgroups` is on by default only while the module's line is the last one, because a later
+`experimental-features` line would drop the feature. If the host replaces `nix.extraOptions` with
+`lib.mkForce` or adds lines after the module's, `use-cgroups` stays off by default. The macOS module
+sets neither, because macOS has no cgroups.
 
 ## 3. macOS (`darwinModules.garimpo-worker`)
 
@@ -128,6 +208,10 @@ services.garimpo-worker = {
   tokenFile = "/etc/garimpo-worker/token";
 };
 ```
+
+`ownerBudgets`, `pressure`, `owner` and `garimpo-worker-ctl` work as on NixOS. The gate then keeps
+only the AC power check. Builds go through a second `nix-daemon` that launchd runs at background
+priority. macOS can't cap the memory of builds, so keep the budgets well below the Mac's memory.
 
 Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 

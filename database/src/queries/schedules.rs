@@ -457,6 +457,9 @@ const _: () =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleLastRunLifecycle {
     Pending,
+    Waiting {
+        started_at: time::OffsetDateTime,
+    },
     Running {
         started_at: time::OffsetDateTime,
     },
@@ -472,6 +475,7 @@ pub enum ScheduleLastRunLifecycle {
     Cancelled {
         started_at: Option<time::OffsetDateTime>,
         finished_at: time::OffsetDateTime,
+        cancel_reason: Option<String>,
     },
 }
 
@@ -480,6 +484,7 @@ impl ScheduleLastRunLifecycle {
     pub const fn state(&self) -> crate::types::RunState {
         match self {
             Self::Pending => crate::types::RunState::Pending,
+            Self::Waiting { .. } => crate::types::RunState::Waiting,
             Self::Running { .. } => crate::types::RunState::Running,
             Self::Succeeded { .. } => crate::types::RunState::Succeeded,
             Self::Failed { .. } => crate::types::RunState::Failed,
@@ -491,7 +496,8 @@ impl ScheduleLastRunLifecycle {
     pub const fn started_at(&self) -> Option<time::OffsetDateTime> {
         match self {
             Self::Pending => None,
-            Self::Running { started_at }
+            Self::Waiting { started_at }
+            | Self::Running { started_at }
             | Self::Succeeded { started_at, .. }
             | Self::Failed { started_at, .. } => Some(*started_at),
             Self::Cancelled { started_at, .. } => *started_at,
@@ -501,7 +507,7 @@ impl ScheduleLastRunLifecycle {
     #[must_use]
     pub const fn finished_at(&self) -> Option<time::OffsetDateTime> {
         match self {
-            Self::Pending | Self::Running { .. } => None,
+            Self::Pending | Self::Waiting { .. } | Self::Running { .. } => None,
             Self::Succeeded { finished_at, .. }
             | Self::Failed { finished_at, .. }
             | Self::Cancelled { finished_at, .. } => Some(*finished_at),
@@ -511,11 +517,12 @@ impl ScheduleLastRunLifecycle {
     #[must_use]
     pub fn failure_reason(&self) -> Option<&str> {
         match self {
-            Self::Failed { failure_reason, .. } => failure_reason.as_deref(),
+            Self::Failed { failure_reason: reason, .. }
+            | Self::Cancelled { cancel_reason: reason, .. } => reason.as_deref(),
             Self::Pending
+            | Self::Waiting { .. }
             | Self::Running { .. }
-            | Self::Succeeded { .. }
-            | Self::Cancelled { .. } => None,
+            | Self::Succeeded { .. } => None,
         }
     }
 
@@ -525,6 +532,9 @@ impl ScheduleLastRunLifecycle {
     ) -> Result<Self, crate::Error> {
         match (run.state, run.started_at, run.finished_at) {
             (crate::types::RunState::Pending, None, None) => Ok(Self::Pending),
+            (crate::types::RunState::Waiting, Some(started_at), None) => {
+                Ok(Self::Waiting { started_at })
+            },
             (crate::types::RunState::Running, Some(started_at), None) => {
                 Ok(Self::Running { started_at })
             },
@@ -535,7 +545,7 @@ impl ScheduleLastRunLifecycle {
                 Ok(Self::Failed { started_at, finished_at, failure_reason })
             },
             (crate::types::RunState::Cancelled, started_at, Some(finished_at)) => {
-                Ok(Self::Cancelled { started_at, finished_at })
+                Ok(Self::Cancelled { started_at, finished_at, cancel_reason: failure_reason })
             },
             (state, started_at, finished_at) => {
                 Err(crate::Error::Query(diesel::result::Error::DeserializationError(
@@ -583,6 +593,41 @@ struct RunFailureJobRow {
     name: crate::types::JobName,
     state: crate::types::JobState,
     summary_markdown: Option<crate::types::SummaryMarkdown>,
+}
+
+async fn load_slot_end_reasons(
+    connection: &mut crate::ReadConnection<'_>,
+    runs: &std::collections::BTreeMap<crate::types::RunId, crate::queries::runs::RunRow>,
+) -> Result<std::collections::BTreeMap<crate::types::RunId, String>, crate::Error> {
+    let cancelled: Vec<crate::types::RunId> = runs
+        .values()
+        .filter(|run| run.state == crate::types::RunState::Cancelled)
+        .map(|run| run.id)
+        .collect();
+    if cancelled.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let count = u16::try_from(cancelled.len())
+        .unwrap_or_else(|_| unreachable!("bounded by SCHEDULES_LIMIT_MAX"));
+    let jobs: Vec<RunFailureJobRow> = crate::schema::jobs::table
+        .filter(crate::schema::jobs::run_id.eq_any(&cancelled))
+        .filter(
+            crate::schema::jobs::state
+                .eq_any([crate::types::JobState::Cancelled, crate::types::JobState::Preempted]),
+        )
+        .filter(crate::schema::jobs::summary_markdown.is_not_null())
+        .distinct_on(crate::schema::jobs::run_id)
+        .order((crate::schema::jobs::run_id.asc(), crate::schema::jobs::id.asc()))
+        .select(RunFailureJobRow::as_select())
+        .load_at_most(connection, count)
+        .await?;
+    Ok(jobs
+        .into_iter()
+        .filter_map(|job| {
+            let summary = job.summary_markdown.as_ref()?;
+            Some((job.run_id, extract_schedule_failure_reason(summary)?))
+        })
+        .collect())
 }
 
 pub async fn list_last_runs_for_schedules(
@@ -666,6 +711,7 @@ pub async fn list_last_runs_for_schedules(
             failure_reasons.insert(job.run_id, reason);
         }
     }
+    failure_reasons.extend(load_slot_end_reasons(connection, &runs_by_id).await?);
     let mut result = std::collections::BTreeMap::new();
     for (schedule_id, run_id) in schedule_to_run {
         let Some(run) = runs_by_id.get(&run_id) else {
@@ -1368,6 +1414,39 @@ pub async fn notify_run_changed(
     crate::listen::notify(connection, crate::listen::Channel::Watch, &payload).await
 }
 
+fn slot_end_summary(
+    attempt: crate::types::NonNegativeSmallint,
+    reason: &str,
+) -> crate::types::SummaryMarkdown {
+    let ended = if *attempt > 0 { "finished" } else { "started" };
+    let mut text = format!("Not {ended} before its slot ended: {reason}");
+    text.truncate(text.floor_char_boundary(SCHEDULE_FAILURE_REASON_BYTES_MAX));
+    crate::types::SummaryMarkdown::try_from(text)
+        .unwrap_or_else(|error| unreachable!("the text is bounded and not empty: {error}"))
+}
+
+async fn load_slot_end_summaries(
+    connection: &mut crate::ReadConnection<'_>,
+    jobs: &[crate::queries::runs::JobRow],
+) -> Result<
+    std::collections::BTreeMap<crate::types::JobId, crate::types::SummaryMarkdown>,
+    crate::Error,
+> {
+    let mut targets = Vec::new();
+    for job in jobs {
+        targets.extend(job.to_wait_target()?);
+    }
+    let reasons = crate::queries::ci_runs::load_job_wait_reasons(connection, &targets).await?;
+    Ok(jobs
+        .iter()
+        .filter(|job| job.state == crate::types::JobState::Queued)
+        .map(|job| {
+            let reason = reasons.get(&job.id).map_or("no worker took it", String::as_str);
+            (job.id, slot_end_summary(job.attempt, reason))
+        })
+        .collect())
+}
+
 pub async fn request_graceful_stop_for_run(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
@@ -1383,6 +1462,7 @@ pub async fn request_graceful_stop_for_run(
         .select(crate::queries::runs::JobRow::as_select())
         .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
         .await?;
+    let summaries = load_slot_end_summaries(connection, &jobs).await?;
 
     let mut cancelled = 0_usize;
     let mut moved_to_stopping = 0_usize;
@@ -1401,6 +1481,7 @@ pub async fn request_graceful_stop_for_run(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::summary_markdown.eq(summaries.get(&job.id)),
                     crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
@@ -1475,6 +1556,7 @@ pub async fn force_kill_run_for_slot(
         .select(crate::queries::runs::JobRow::as_select())
         .load_at_most(connection, crate::queries::runs::JOBS_PER_RUN_MAX)
         .await?;
+    let summaries = load_slot_end_summaries(connection, &jobs).await?;
 
     let mut cancelled = 0_usize;
     let mut preempted_count = 0_usize;
@@ -1493,6 +1575,7 @@ pub async fn force_kill_run_for_slot(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                    crate::schema::jobs::summary_markdown.eq(summaries.get(&job.id)),
                     crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
@@ -1505,6 +1588,8 @@ pub async fn force_kill_run_for_slot(
             crate::types::JobState::Leased
             | crate::types::JobState::Running
             | crate::types::JobState::Stopping => {
+                let summary =
+                    crate::queries::ci_runs::lost_batch_summary(connection, job.worker_id).await?;
                 let updated = diesel::update(
                     crate::schema::jobs::table.filter(
                         crate::schema::jobs::id
@@ -1515,6 +1600,7 @@ pub async fn force_kill_run_for_slot(
                 )
                 .set((
                     crate::schema::jobs::state.eq(crate::types::JobState::Preempted),
+                    crate::schema::jobs::summary_markdown.eq(Some(summary)),
                     crate::schema::jobs::lease_expires_at.eq(Option::<time::OffsetDateTime>::None),
                     crate::schema::jobs::finished_at.eq(Some(now)),
                     crate::schema::jobs::updated_at.eq(now),
@@ -1571,12 +1657,12 @@ async fn reconcile_terminal_run(
         .unwrap_or_else(|_| unreachable!("positive + 1 is positive"));
 
     match run.state {
-        crate::types::RunState::Pending => {
+        crate::types::RunState::Held | crate::types::RunState::Pending => {
             let updated = diesel::update(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq(crate::types::RunState::Pending))
+                        .and(crate::schema::runs::state.eq(run.state))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )
@@ -1594,7 +1680,7 @@ async fn reconcile_terminal_run(
             }
             Ok(updated > 0)
         },
-        crate::types::RunState::Running => {
+        crate::types::RunState::Waiting | crate::types::RunState::Running => {
             let jobs = crate::schema::jobs::table
                 .filter(crate::schema::jobs::run_id.eq(run.id))
                 .select(crate::queries::ci_runs::JobReconcileRow::as_select())
@@ -1609,7 +1695,7 @@ async fn reconcile_terminal_run(
                 crate::schema::runs::table.filter(
                     crate::schema::runs::id
                         .eq(run.id)
-                        .and(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                        .and(crate::schema::runs::state.eq(run.state))
                         .and(crate::schema::runs::version.eq(run.version)),
                 ),
             )
@@ -1634,6 +1720,19 @@ async fn reconcile_terminal_run(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_slot_end_summary_stays_bounded_when_many_workers_explain_the_wait() {
+        let attempt = |raw: i16| crate::types::NonNegativeSmallint::try_from(raw).unwrap();
+        assert_eq!(
+            super::slot_end_summary(attempt(0), "desktop is draining").as_str(),
+            "Not started before its slot ended: desktop is draining",
+        );
+        let reasons = "é: veto; ".repeat(crate::types::SUMMARY_MARKDOWN_BYTES_MAX);
+        let summary = super::slot_end_summary(attempt(1), &reasons);
+        assert!(summary.as_str().starts_with("Not finished before its slot ended: é: veto; "));
+        assert!(summary.as_str().len() <= super::SCHEDULE_FAILURE_REASON_BYTES_MAX);
+    }
+
     #[test]
     fn extract_schedule_failure_reason_takes_bounded_first_non_empty_line() {
         let multi = crate::types::SummaryMarkdown::try_from(
