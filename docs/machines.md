@@ -105,9 +105,11 @@ Nix has had the feature since 2.12, and it is still experimental in 2.36. The mo
 `extra-experimental-features = cgroups` as the last line of `nix.extraOptions`, which keeps the
 features the host already sets in `nix.settings` or `nix.extraOptions`.
 
-To opt out, set `nix.settings.use-cgroups = false`. If the host replaces `nix.extraOptions` with
-`lib.mkForce`, `use-cgroups` stays off by default. The macOS module sets neither, because macOS has
-no cgroups.
+To opt out, set `nix.settings.use-cgroups = false`. The feature stays on, but does nothing alone.
+`use-cgroups` is on by default only while the module's line is the last one, because a later
+`experimental-features` line would drop the feature. If the host replaces `nix.extraOptions` with
+`lib.mkForce` or adds lines after the module's, `use-cgroups` stays off by default. The macOS module
+sets neither, because macOS has no cgroups.
 
 ## 3. macOS (`darwinModules.garimpo-worker`)
 

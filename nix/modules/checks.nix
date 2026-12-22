@@ -1414,7 +1414,11 @@ let
         extraOptions = lib.mkAfter "experimental-features = nix-command flakes";
       };
       nixosCgroupsOffNix = nixosNixConfig { settings.use-cgroups = false; };
-      nixosForcedOptionsNix = nixosNixConfig { extraOptions = lib.mkForce ""; };
+      nixosNoFeatureNixes = map (extraOptions: nixosNixConfig { inherit extraOptions; }) [
+        (lib.mkForce "")
+        (lib.mkForce "# ${cgroupsFeature}")
+        (lib.mkOrder 3000 "experimental-features = nix-command flakes")
+      ];
       nixosWithoutNixNix =
         (evalNixos {
           services.garimpo-worker = {
@@ -1466,9 +1470,9 @@ let
         assert lib.assertMsg (
           !nixosCgroupsOffNix.settings.use-cgroups
         ) "a host must be able to turn use-cgroups off without mkForce";
-        assert lib.assertMsg (
-          !nixosForcedOptionsNix.settings.use-cgroups
-        ) "use-cgroups must stay off when the host drops the cgroups feature";
+        assert lib.assertMsg (lib.all (
+          nix: !nix.settings.use-cgroups
+        ) nixosNoFeatureNixes) "use-cgroups must stay off when the host drops the cgroups feature";
         assert lib.assertMsg (
           !(nixosWithoutNixNix.settings ? use-cgroups)
           && !lib.hasInfix cgroupsFeature nixosWithoutNixNix.extraOptions
