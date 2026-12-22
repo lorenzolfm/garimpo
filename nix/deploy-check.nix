@@ -81,7 +81,8 @@ let
     for pin in pins.copy():
         manifest, image = pin.split("=", 1)
         assert manifest.startswith("apps/garimpo/")
-        if manifest == "apps/garimpo/worker.yaml" and not os.environ.get("LEGACY_HOMELAB"):
+        mirrored = "--keep-observer" not in arguments and not os.environ.get("LEGACY_HOMELAB")
+        if manifest == "apps/garimpo/worker.yaml" and mirrored:
             pins.append(f"{os.environ['OBSERVER']}={image}")
     if merge == "refused":
         sys.exit("the pull request was refused")

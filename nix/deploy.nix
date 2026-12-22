@@ -28,6 +28,21 @@ let
     );
   inputs = {
     WORKER_INPUTS = inputsOf "worker" "nix/worker-image.nix";
+    OBSERVER_INPUTS = lib.concatStringsSep " " (
+      map
+        (
+          file:
+          assert lib.assertMsg (builtins.pathExists (
+            root + "/${file}"
+          )) "nix/deploy.nix: no observer source ${file}";
+          file
+        )
+        [
+          "worker/src/daemon_observer.rs"
+          "worker/src/headroom.rs"
+          "worker/src/resources.rs"
+        ]
+    );
     ANALYST_INPUTS = inputsOf "analyst" "nix/analyst-image.nix";
   };
   migrationsOnlyGrow = import ./migrations-only-grow.nix { inherit pkgs; };

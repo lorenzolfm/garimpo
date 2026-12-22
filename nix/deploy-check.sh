@@ -56,6 +56,7 @@ record proto proto/worker.proto
 git mv worker/src/lib.rs docs.md
 record moved
 record edited migrations/2026-01-01-000000-0000_one/up.sql
+record observer worker/src/daemon_observer.rs
 record tip frontend/a.ts
 git switch --quiet --create other "${commits[old]}"
 record unrelated frontend/b.ts
@@ -89,7 +90,7 @@ homelab() {
     pin '            reference' garimpo-worker "$2"
     echo '# see ghcr.io/lorenzolfm/garimpo-worker:main'
   } >apps/garimpo/worker.yaml
-  pin '          image' garimpo-worker "$2" >"$OBSERVER"
+  pin '          image' garimpo-worker "${4:-$2}" >"$OBSERVER"
   pin '          image' garimpo-analyst "$3" >apps/garimpo/analyst.yaml
   pin '          image' garimpo-site "$unknown" >apps/garimpo-site/app.yaml
   save
@@ -166,7 +167,7 @@ expect() {
   local found expected
   found="$(
     git -C "$work/homelab.git" grep -h --only-matching --extended-regexp \
-      'garimpo(-web|-worker|-analyst)?:[0-9a-f]{40}' main -- apps | sort --unique
+      'garimpo(-web|-worker|-analyst)?:[0-9a-f]{40}' main -- apps ":!$OBSERVER" | sort --unique
   )"
   expected="$(
     printf '%s\n' "garimpo:${commits[$1]}" "garimpo-web:${commits[$1]}" \
@@ -176,6 +177,14 @@ expect() {
     fail "status $status, expected $expected and found $found"
   fi
   expect_wait_for_new_worker
+}
+
+expect_observer() {
+  local found
+  found="$(git -C "$work/homelab.git" show "main:$OBSERVER")"
+  if [[ "$found" != *"garimpo-worker:${commits[$1]}@"* ]]; then
+    fail "expected the observer at $1 and found $found"
+  fi
 }
 
 expect_merges() {
@@ -290,9 +299,9 @@ expect_merges 1
 expect_published
 
 current="only the frontend changed, on the tip of main"
-homelab edited edited edited
+homelab observer observer observer
 deploy tip
-expect tip edited edited
+expect tip observer observer
 expect_merges 1
 expect_tags deployed "${commits[tip]}" "sha-${commits[tip]}" main
 
@@ -353,13 +362,7 @@ deploy runner
 expect runner runner old
 expect_merges 1
 
-expect_observer_moved() {
-  local worker_image observer_image
-  worker_image="$(git -C "$work/homelab.git" show main:apps/garimpo/worker.yaml | head -1)"
-  observer_image="$(git -C "$work/homelab.git" show "main:$OBSERVER")"
-  [ "$observer_image" = "$worker_image" ] || fail "the observer did not move with the worker"
-}
-expect_observer_moved
+expect_observer old
 
 current="the observer is still in homelab's apps/github-runner"
 OBSERVER=apps/github-runner/app.yaml
@@ -367,8 +370,29 @@ homelab migration old old
 deploy runner
 expect runner runner old
 expect_merges 1
-expect_observer_moved
+expect_observer old
 OBSERVER=apps/garimpo/nix-daemon.yaml
+
+current="the worker changed again and the observer lags behind it"
+homelab runner runner old old
+deploy proto
+expect proto proto proto
+expect_merges 1
+expect_observer old
+
+current="only the server changed and the observer lags behind the worker"
+homelab old old old base
+deploy server
+expect server old old
+expect_merges 1
+expect_observer base
+
+current="the observer changed"
+homelab edited edited edited old
+deploy observer
+expect observer observer edited
+expect_merges 1
+expect_observer observer
 
 current="the worker changed before homelab added the observer"
 homelab migration old old
@@ -494,10 +518,12 @@ edit "the worker's digests disagree" worker.yaml "2s/$digest/$other_digest/"
 refuse "homelab's pins of garimpo-worker disagree"
 edit "only the observer pins the worker" worker.yaml '1,3d'
 refuse 'apps/garimpo/worker.yaml in homelab does not pin garimpo-worker'
-edit "the observer commit differs" nix-daemon.yaml "s/${commits[old]}/${commits[base]}/"
-refuse "homelab's pins of garimpo-worker disagree"
-edit "the observer digest differs" nix-daemon.yaml "s/$digest/$other_digest/"
-refuse "homelab's pins of garimpo-worker disagree"
+edit "the observer is unrelated" nix-daemon.yaml "s/${commits[old]}/${commits[unrelated]}/"
+refuse 'homelab pins the observer at'
+edit "the observer has no digest" nix-daemon.yaml 's/@.*//'
+refuse 'a pin that is not <commit>@<digest>'
+edit "the observer's pins disagree" nix-daemon.yaml "\$a $(pin image garimpo-worker base)"
+refuse "homelab's pins of observer disagree"
 edit "the observer pins the server" nix-daemon.yaml "\$a $(pin image garimpo old)"
 refuse 'homelab pins garimpo outside'
 edit "another manifest pins the worker" ../garimpo-site/app.yaml \
@@ -545,7 +571,7 @@ for image in "${deployed[@]}"; do
 done
 
 current="a main tag fails"
-homelab edited edited edited
+homelab observer observer observer
 deploy tip FAIL_PUSH='/garimpo-web:main$'
 expect_stop refused
 
