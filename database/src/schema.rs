@@ -1845,6 +1845,7 @@ diesel::table! {
         cache_push_branches -> Nullable<Array<Nullable<Text>>>,
         config_sync_error -> Nullable<Text>,
         config_sync_error_at -> Nullable<Timestamptz>,
+        hold_bot_pull_requests -> Nullable<Tautology>,
     }
 }
 
@@ -1879,6 +1880,7 @@ diesel::table! {
     use super::sql_types::RunPriority;
     use super::sql_types::WebhookRole;
     use super::sql_types::Tautology;
+    use super::sql_types::NonNegativeBigint;
 
     runs (id) {
         id -> Int8,
@@ -1905,6 +1907,11 @@ diesel::table! {
         pr_sender_is_bot -> Nullable<Bool>,
         inputs_json -> Nullable<Jsonb>,
         pr_prior_human_push -> Nullable<Tautology>,
+        waiting_micros -> NonNegativeBigint,
+        running_micros -> NonNegativeBigint,
+        held_micros -> NonNegativeBigint,
+        state_since -> Timestamptz,
+        released_at -> Nullable<Timestamptz>,
     }
 }
 

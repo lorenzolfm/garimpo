@@ -83,6 +83,9 @@ CI pipeline (for example, `lorenzolfm/elo` builds `.#elo-fuzz-image` via `nix bu
    opt-in so homelab capacity stays predictable. These flags control starting runs only; pushing
    to `default_branch` still syncs `garimpo.toml` even when `on_push = false`.
 
+The operator can also [hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests) per
+project. This setting is in `projects.toml`, so a pull request can't change it.
+
 ## 5. `garimpo.toml` Schema Reference
 
 All tables enforce `#[serde(deny_unknown_fields)]` so typos are rejected at import time. The

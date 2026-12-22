@@ -10,7 +10,9 @@ pub fn format_timestamp(ts: Option<&prost_types::Timestamp>) -> Option<String> {
 #[must_use]
 pub fn run_state_label(raw: i32) -> &'static str {
     match crate::proto::RunState::try_from(raw) {
+        Ok(crate::proto::RunState::Held) => "held",
         Ok(crate::proto::RunState::Pending) => "pending",
+        Ok(crate::proto::RunState::Waiting) => "waiting",
         Ok(crate::proto::RunState::Running) => "running",
         Ok(crate::proto::RunState::Succeeded) => "succeeded",
         Ok(crate::proto::RunState::Failed) => "failed",

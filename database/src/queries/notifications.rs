@@ -1023,7 +1023,9 @@ impl ConcludedRunState {
         match state {
             crate::types::RunState::Succeeded => Self::Succeeded,
             crate::types::RunState::Failed => Self::Failed,
-            crate::types::RunState::Pending
+            crate::types::RunState::Held
+            | crate::types::RunState::Pending
+            | crate::types::RunState::Waiting
             | crate::types::RunState::Running
             | crate::types::RunState::Cancelled => {
                 unreachable!("previous concluded state query only selects Succeeded or Failed")

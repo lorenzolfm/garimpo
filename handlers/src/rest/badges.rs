@@ -97,7 +97,9 @@ fn status_presentation(state: Option<database::types::RunState>) -> (&'static st
         Some(database::types::RunState::Succeeded) => ("passing", COLOR_PASSING),
         Some(database::types::RunState::Failed) => ("failing", COLOR_FAILING),
         Some(database::types::RunState::Running) => ("running", COLOR_RUNNING),
+        Some(database::types::RunState::Waiting) => ("waiting", COLOR_PENDING),
         Some(database::types::RunState::Pending) => ("pending", COLOR_PENDING),
+        Some(database::types::RunState::Held) => ("held", COLOR_NEUTRAL),
         Some(database::types::RunState::Cancelled) => ("cancelled", COLOR_NEUTRAL),
         None => ("unknown", COLOR_NEUTRAL),
     }

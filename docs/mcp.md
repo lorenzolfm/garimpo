@@ -105,11 +105,16 @@ List CI runs newest-first with optional filters.
 | --- | --- | --- | --- | --- |
 | `project` | string | no | — | Project slug or `public_id` (UUIDv7). |
 | `branch` | string | no | — | Short branch name (e.g. `main`) or full ref (`refs/heads/main`). |
-| `state` | string | no | — | One of `pending`, `running`, `succeeded`, `failed`, `cancelled`. |
+| `state` | string | no | — | One of `held`, `pending`, `waiting`, `running`, `succeeded`, `failed`, `cancelled`. |
 | `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum runs to return. |
 
-**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at }], next_before_id }`.
+**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at, held_ms, waiting_ms, running_ms, state_since, released_at }], next_before_id }`.
+
+`held` waits for a person. `pending` has not started. `waiting` has started, but its jobs are all
+queued or finished. `running` has at least one job on a worker. `waiting_ms` covers `pending` and
+`waiting`. The times include the current state up to now. For a run that was never rerun after it
+finished, they add up to its wall time.
 
 ### `get_run`
 
@@ -319,6 +324,9 @@ Start a manual CI run for a verified, trusted GitHub push. Shares the rolling ho
 | `ref` | string | yes | Branch name (`main` or `refs/heads/main`) or full 40-char commit SHA. |
 
 **Preconditions:** Requires an enabled project, configured GitHub App + webhook, GitHub ref resolution matching the project repository, and a recorded signed push webhook from a sender still trusted by both `GITHUB_TRUSTED_SENDERS` and the project's trust policy. Explicit SHAs run under `refs/commits/<sha>`.
+
+If the commit has a [held run](gitops-runbook.md#hold-bot-pull-requests), `trigger_run` starts that
+run and returns its ID. It creates no second run, and doesn't need the recorded push.
 
 **Returns:** `{ run_id }`.
 

@@ -77,13 +77,19 @@ Inside a fuzz run, each target tracks its own state (`pending`, `running`, `comp
 fuzz run is preempted after one or more targets already crashed, the overall run ends as
 `preempted` while the per-target breakdown still surfaces every crash found.
 
+A CI run has its own states: `pending`, `waiting`, `running`, then `succeeded`, `failed` or
+`cancelled`. It is `running` while at least one job is on a worker, and `waiting` when it has started
+but all of its unfinished jobs are queued. It can move between the two many times. A project can also
+[hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests): such a run is `held` until a
+person asks for it, and no worker leases its jobs.
+
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow
 projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by age.
 
-Run priority is assigned when a run is created and never changes afterward. Pushes get `high`
-priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
+Run priority is assigned when a run is created. It changes only when a person starts a held run,
+which gives the run `normal` priority. Pushes get `high` priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
 and marks that open pull request as human-touched: later pushes by a `Bot` or an unknown sender
 type to the same pull request keep `normal` priority while it stays open. Closing the pull
 request clears that mark, and reopening it without a `User` sender starts fresh at `low`. Pull

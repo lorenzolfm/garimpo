@@ -31,6 +31,7 @@ pub struct Project {
     pub cache_push_branches: crate::types::ci::CachePushBranches,
     pub enabled: bool,
     pub managed_in_git: bool,
+    pub hold_bot_pull_requests: bool,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -88,6 +89,7 @@ struct ProjectRow {
     cache_push_branches: Option<crate::types::ci::CachePushBranches>,
     enabled: bool,
     managed_in_git: Option<crate::types::Tautology>,
+    hold_bot_pull_requests: Option<crate::types::Tautology>,
     created_at: time::OffsetDateTime,
     updated_at: time::OffsetDateTime,
 }
@@ -113,6 +115,7 @@ impl Project {
             cache_push_branches,
             enabled,
             managed_in_git,
+            hold_bot_pull_requests,
             created_at,
             updated_at,
         } = row;
@@ -143,6 +146,7 @@ impl Project {
             cache_push_branches: cache_push_branches.unwrap_or_default(),
             enabled,
             managed_in_git: managed_in_git.is_some(),
+            hold_bot_pull_requests: hold_bot_pull_requests.is_some(),
             created_at,
             updated_at,
         })
@@ -391,6 +395,7 @@ pub struct DeclaredProject {
     pub config_override_toml: Option<crate::types::ConfigToml>,
     pub cache_name: Option<crate::types::nix_cache::NixCacheName>,
     pub cache_push_branches: crate::types::ci::CachePushBranches,
+    pub hold_bot_pull_requests: bool,
     pub enabled: bool,
 }
 
@@ -695,6 +700,8 @@ pub async fn reconcile_git_projects(
                         .eq(Some(&entry.cache_push_branches)),
                     crate::schema::projects::enabled.eq(entry.enabled),
                     crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
+                    crate::schema::projects::hold_bot_pull_requests
+                        .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
                     crate::schema::projects::updated_at.eq(now),
                 ))
                 .returning(ProjectRow::as_select())
@@ -728,6 +735,8 @@ pub async fn reconcile_git_projects(
                             .eq(Some(&entry.cache_push_branches)),
                         crate::schema::projects::enabled.eq(entry.enabled),
                         crate::schema::projects::managed_in_git.eq(Some(crate::types::Tautology)),
+                        crate::schema::projects::hold_bot_pull_requests
+                            .eq(entry.hold_bot_pull_requests.then_some(crate::types::Tautology)),
                         crate::schema::projects::created_at.eq(now),
                         crate::schema::projects::updated_at.eq(now),
                     ))

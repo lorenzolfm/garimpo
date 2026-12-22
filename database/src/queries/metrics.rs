@@ -9,8 +9,13 @@ diesel::allow_columns_to_appear_in_same_group_by_clause!(
     crate::schema::jobs::name,
     crate::schema::jobs::state,
 );
+diesel::allow_columns_to_appear_in_same_group_by_clause!(
+    crate::schema::projects::slug,
+    crate::schema::runs::state,
+);
 
 pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
+pub const COUNTED_RUN_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const OVERDUE_AFTER_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 const WORKER_STATUS_COUNT_MAX: u16 = 5;
@@ -196,6 +201,7 @@ pub async fn count_jobs_by_state(
             crate::schema::projects::table
                 .on(crate::schema::runs::project_id.eq(crate::schema::projects::id)),
         )
+        .filter(crate::schema::runs::state.ne(crate::types::RunState::Held))
         .group_by((
             crate::schema::projects::slug,
             crate::schema::jobs::name,
@@ -230,6 +236,33 @@ pub async fn count_jobs_by_state(
         assert_eq!(groups.len(), usize::from(COUNTED_JOB_GROUPS_MAX.get()));
     }
     Ok(JobCounts { groups, more })
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+pub struct RunStateCount {
+    #[diesel(select_expression = crate::schema::projects::slug)]
+    #[diesel(select_expression_type = crate::schema::projects::slug)]
+    pub project_slug: crate::types::ProjectSlug,
+    pub state: crate::types::RunState,
+    #[diesel(select_expression = diesel::dsl::count_star())]
+    #[diesel(select_expression_type = diesel::dsl::count_star)]
+    pub runs: i64,
+}
+
+pub async fn count_unfinished_runs(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<RunStateCount>, crate::Error> {
+    crate::schema::runs::table
+        .inner_join(crate::schema::projects::table)
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED))
+        .group_by((crate::schema::projects::slug, crate::schema::runs::state))
+        .select(RunStateCount::as_select())
+        .order((crate::schema::projects::slug.asc(), crate::schema::runs::state.asc()))
+        .load_up_to(connection, COUNTED_RUN_GROUPS_MAX)
+        .await
 }
 
 pub async fn count_workers_by_status(
