@@ -462,6 +462,9 @@ let
   darwinStaticAssertions =
     assert hasCache darwinAgentCfg;
     assert lib.assertMsg (
+      !(darwinAgentCfg.nix.settings ? use-cgroups)
+    ) "darwin module must not set use-cgroups";
+    assert lib.assertMsg (
       darwinDefaultPkgName == "garimpo-worker"
     ) "darwin default package must be garimpo-worker";
     assert lib.assertMsg (
@@ -923,13 +926,19 @@ let
               type = lib.types.nullOr lib.types.str;
               default = null;
             };
-            nix.settings = lib.mkOption {
-              type = lib.types.attrsOf lib.types.anything;
-              default = { };
-            };
-            nix.package = lib.mkOption {
-              type = lib.types.package;
-              default = pkgs.nix;
+            nix = {
+              settings = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = pkgs.nix;
+              };
+              extraOptions = lib.mkOption {
+                type = lib.types.lines;
+                default = "";
+              };
             };
             users = lib.mkOption {
               type = lib.types.attrsOf lib.types.anything;
@@ -1385,6 +1394,41 @@ let
         };
       });
 
+      nixosNixConfig =
+        nix:
+        (evalNixos {
+          inherit nix;
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+          };
+        }).config.nix;
+      cgroupsFeature = "extra-experimental-features = cgroups";
+      hostFeatures = [
+        "nix-command"
+        "flakes"
+      ];
+      nixosHostFeaturesNix = nixosNixConfig {
+        settings.experimental-features = hostFeatures;
+        extraOptions = lib.mkAfter "experimental-features = nix-command flakes";
+      };
+      nixosCgroupsOffNix = nixosNixConfig { settings.use-cgroups = false; };
+      nixosNoFeatureNixes = map (extraOptions: nixosNixConfig { inherit extraOptions; }) [
+        (lib.mkForce "")
+        (lib.mkForce "# ${cgroupsFeature}")
+        (lib.mkOrder 3000 "experimental-features = nix-command flakes")
+      ];
+      nixosWithoutNixNix =
+        (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            enableNix = false;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+          };
+        }).config.nix;
+
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
       nixosAlwaysOnSlice = nixosAlwaysOnCfg.systemd.slices.garimpo-worker.sliceConfig;
@@ -1418,6 +1462,21 @@ let
 
       nixosStaticAssertions =
         assert hasCache nixosAlwaysOnCfg;
+        assert lib.assertMsg (
+          nixosHostFeaturesNix.settings.use-cgroups
+          && nixosHostFeaturesNix.settings.experimental-features == hostFeatures
+          && lib.hasSuffix cgroupsFeature (lib.trim nixosHostFeaturesNix.extraOptions)
+        ) "use-cgroups must add the cgroups feature after every feature the host sets";
+        assert lib.assertMsg (
+          !nixosCgroupsOffNix.settings.use-cgroups
+        ) "a host must be able to turn use-cgroups off without mkForce";
+        assert lib.assertMsg (lib.all (
+          nix: !nix.settings.use-cgroups
+        ) nixosNoFeatureNixes) "use-cgroups must stay off when the host drops the cgroups feature";
+        assert lib.assertMsg (
+          !(nixosWithoutNixNix.settings ? use-cgroups)
+          && !lib.hasInfix cgroupsFeature nixosWithoutNixNix.extraOptions
+        ) "enableNix = false must leave the host's cgroups settings alone";
         assert lib.assertMsg (
           nixosDefaultPkgName == "garimpo-worker"
         ) "default package must be garimpo-worker";
@@ -1692,6 +1751,15 @@ let
       invalidTzGateLauncher = gateLauncher invalidTzGateEval;
       missingNvidiaGateLauncher = gateLauncher missingNvidiaGateEval;
       desktopGate = nixosDesktopSvc.serviceConfig.ExecCondition;
+
+      bootProbe = pkgs.writeText "garimpo-boot-probe.nix" ''
+        derivation {
+          name = "garimpo-boot-probe";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          args = [ "-c" "echo built > $out" ];
+        }
+      '';
     in
     {
       nixosModule =
@@ -1845,6 +1913,41 @@ let
 
             touch "$out"
           '';
+
+      nixosModuleBoot = pkgs.testers.runNixOSTest {
+        name = "garimpo-nixos-module-boot";
+        requiredFeatures.kvm = false;
+
+        nodes.machine = {
+          imports = [ self.nixosModules.garimpo-worker ];
+          virtualisation = {
+            writableStore = true;
+            additionalPaths = [ bootProbe ];
+          };
+          nix = {
+            settings = {
+              experimental-features = hostFeatures;
+              substituters = lib.mkForce [ ];
+            };
+            extraOptions = "experimental-features = nix-command flakes";
+          };
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            nixGc.enable = false;
+          };
+        };
+
+        testScript = ''
+          machine.wait_for_unit("multi-user.target")
+          build = "NIX_REMOTE=daemon nix-build --no-out-link ${bootProbe}"
+          output = machine.succeed(f"su -s /bin/sh garimpo-worker -c '{build}'").strip()
+          assert machine.succeed(f"cat {output}").strip() == "built"
+          machine.succeed("systemctl is-active nix-daemon.service")
+          machine.succeed("grep -r nix-build-uid- /nix/var/nix/cgroups")
+        '';
+      };
     };
 in
 {
