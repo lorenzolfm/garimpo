@@ -914,6 +914,7 @@ let
     meta = {
       description = "Container entrypoint wrapper for garimpo fuzzing and mutation jobs";
       homepage = "https://github.com/lorenzolfm/garimpo";
+      license = pkgs.lib.licenses.asl20;
       mainProgram = "garimpo-job-run";
       platforms = systems;
     };
