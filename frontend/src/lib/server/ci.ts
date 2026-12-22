@@ -8,7 +8,7 @@ import type {
   StitchInsightView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type { CodeRuleView, PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -238,6 +238,7 @@ export function jobView(job: Job): JobView {
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
     waitReason: job.waitReason ?? null,
+    placement: job.placement ?? null,
     measuredSize:
       job.measuredSize === undefined
         ? null
@@ -569,9 +570,37 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+function codeRuleInput(rule: CodeRuleView) {
+  switch (rule.kind) {
+    case "any-run":
+      return { rule: { oneofKind: "anyRun" as const, anyRun: {} } };
+    case "person-pushed":
+      return { rule: { oneofKind: "personPushed" as const, personPushed: {} } };
+    case "named-projects":
+      return {
+        rule: { oneofKind: "namedProjects" as const, namedProjects: { projects: rule.projects } },
+      };
+  }
+}
+
+function codeRuleView(worker: Worker): CodeRuleView | undefined {
+  const rule = worker.codeRule?.rule;
+  switch (rule?.oneofKind) {
+    case "anyRun":
+      return { kind: "any-run", projects: [] };
+    case "personPushed":
+      return { kind: "person-pushed", projects: [] };
+    case "namedProjects":
+      return { kind: "named-projects", projects: rule.namedProjects.projects };
+    case undefined:
+      return undefined;
+  }
+}
+
 export type CreatePairingTokenInput = {
   machineName: string;
   labels: string[];
+  codeRule: CodeRuleView;
   ttlSeconds: number;
 };
 
@@ -582,6 +611,7 @@ export async function createPairingToken(
   const response = await unary(client, client.createPairingToken, {
     labels: input.labels,
     machineName: input.machineName,
+    codeRule: codeRuleInput(input.codeRule),
     ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
   });
   const expiresAt = iso(response.expiresAt);
@@ -610,6 +640,7 @@ export type UpdateWorkerInput = {
     memoryFloorMib?: number;
   };
   clearBudget?: boolean;
+  codeRule?: CodeRuleView;
 };
 
 export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
@@ -623,6 +654,7 @@ export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
     budgetLeasing: input.budgetLeasing,
     budget: input.budget,
     clearBudget: input.clearBudget ?? false,
+    codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
   });
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
@@ -776,6 +808,7 @@ export function workerView(worker: Worker): WorkerView {
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,

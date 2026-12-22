@@ -144,6 +144,28 @@ bounded aging, then `created_at` and `id`) governs which jobs are tried first, s
   job is active and aging did not decide the last lease. In fixed-slot mode (`K = 0`), this reduces
   identically to `(n + 1) * (2 * H + 1)` and `1 + n * (2 * H + 1)`.
 
+### Offers to a Better Worker
+
+The lease order decides which job a worker is considered for first. Placement
+([008-placement.md](008-placement.md#4-offers-how-long-a-worker-waits-for-a-better-one)) then decides
+whether this worker or a better one gets it. A job that is offered to a better worker is passed over
+by the worker that asked, which goes on with the next job in lease order.
+
+- **Bound:** an offer delays a job by at most 15 seconds per attempt, plus the time until the next
+  able worker asks. After that it is back in its place in the order for every able worker.
+- **Aging:** a job that has been ready for more than one hour is never offered. The aging bounds
+  above count leases of aged jobs, so offers do not change them.
+- **Lanes and slots:** offers reserve nothing. They take no slot in any lane, and each lane keeps
+  its limits.
+- **Budget skips:** passing over an offered job is not a skip and does not count toward `K`. If the
+  worker holds a reservation for the offered job, it keeps the reservation with the same count, and
+  the reservation doesn't block its other jobs while the offer lasts. The worker holds one
+  reservation, so skips of the next job are not counted until the offer ends.
+- **Deploy and batch jobs** are never offered.
+
+A job that every able worker's code rule refuses stays in the queue. It takes no turn from the jobs
+behind it, because the worker that refuses it never sees it.
+
 ### Dedicated Lanes
 
 A worker runs four bounded lanes concurrently so evaluations and cached builds do not queue behind

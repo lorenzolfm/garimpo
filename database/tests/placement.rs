@@ -1,0 +1,953 @@
+#![expect(
+    clippy::disallowed_types,
+    reason = "integration tests construct Database with a test clock"
+)]
+
+type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+const GIB: u32 = 1_024;
+
+struct Fleet {
+    test_database: database::testing::TestDatabase,
+    pool: database::Pool,
+    _close: database_runtime::Closer,
+    clock: std::sync::Arc<std::sync::Mutex<time::OffsetDateTime>>,
+    project: database::types::ProjectId,
+}
+
+#[derive(Clone, Copy)]
+struct Free {
+    memory_mib: u32,
+    cores: u32,
+    owner_active: bool,
+}
+
+const fn free(memory_gib: u32, cores: u32) -> Free {
+    Free { memory_mib: memory_gib * GIB, cores, owner_active: false }
+}
+
+fn build(name: &str) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    job(name, database::types::JobKind::NixBuild, vec!["nix".to_owned()])
+}
+
+fn job(
+    name: &str,
+    kind: database::types::JobKind,
+    labels: Vec<String>,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let name = database::types::JobName::try_from(name)?;
+    let depends_on = database::types::ci::JobDependencies::parse(Vec::new(), &name)?;
+    Ok(database::queries::ci_runs::NewJobSpec {
+        name,
+        kind,
+        depends_on,
+        required_arch: database::types::WorkerArch::X86_64,
+        required_labels: database::types::ci::Labels::parse(labels)?,
+        spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({}))?,
+        max_attempts: database::types::ci::MaxAttempts::try_new(1)?,
+    })
+}
+
+fn commit(seed: u32) -> Result<database::types::Commit, Box<dyn std::error::Error>> {
+    Ok(format!("{seed:040x}").parse()?)
+}
+
+impl Fleet {
+    async fn new() -> Result<Self, Box<dyn std::error::Error>> {
+        let test_database = database::testing::test_database().await;
+        let start = time::OffsetDateTime::from_unix_timestamp(1_797_076_800)?;
+        let clock = std::sync::Arc::new(std::sync::Mutex::new(start));
+        let shared = std::sync::Arc::clone(&clock);
+        let (database, close) = database_runtime::Database::build_with_clock(
+            test_database.database_url(),
+            database_runtime::PoolOptions::new(
+                "test",
+                std::num::NonZeroU16::new(4).ok_or("four connections")?,
+                database::WaitTimeout::new(std::time::Duration::from_secs(10))
+                    .ok_or("ten seconds")?,
+            ),
+            std::sync::Arc::new(move || {
+                *shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+            }),
+            database::Budgeting::WhenScoped,
+        );
+        let pool = database.pool();
+        let authors = database::types::ci::TrustedAuthors::parse(vec!["owner".to_owned()])?;
+        let input = database::queries::ci_projects::UpsertProjectInput {
+            slug: database::types::ProjectSlug::try_from("garimpo")?,
+            github_owner: database::types::GithubLogin::try_from("owner")?,
+            github_repo: database::types::GithubRepoName::try_from("garimpo")?,
+            github_repo_id: database::types::PositiveBigint::try_from(42)?,
+            installation_id: database::types::PositiveBigint::try_from(99)?,
+            create_only: false,
+            default_branch: None,
+            visibility: database::types::ProjectVisibility::Private,
+            mode: None,
+            trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
+            default_labels: database::types::ci::Labels::empty(),
+            config_override_toml: None,
+            cache_name: None,
+            enabled: true,
+        };
+        let outcome = pool
+            .write(async |connection| {
+                database::queries::ci_projects::upsert_project(connection, &input).await
+            })
+            .await?;
+        let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project) = outcome
+        else {
+            return Err(format!("expected upserted project, got {outcome:?}").into());
+        };
+        Ok(Self { test_database, pool, _close: close, clock, project: project.id })
+    }
+
+    fn advance(&self, seconds: u64) {
+        let mut now = self.clock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *now += std::time::Duration::from_secs(seconds);
+    }
+
+    async fn pair(
+        &self,
+        name: &str,
+        code_rule: &database::types::ci::CodeRule,
+    ) -> Result<database::types::WorkerId, Box<dyn std::error::Error>> {
+        let digest = |kind: &str| {
+            database::types::ci::CiTokenDigest::from_token_bytes(
+                format!("{kind}-{name}").as_bytes(),
+            )
+        };
+        let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(
+            std::time::Duration::from_mins(10),
+        )?;
+        let pairing_digest = digest("pair");
+        self.pool
+            .write(async |connection| {
+                database::queries::ci_workers::create_pairing_token(
+                    connection,
+                    &pairing_digest,
+                    &database::types::ci::Labels::empty(),
+                    code_rule,
+                    None,
+                    ttl,
+                )
+                .await
+            })
+            .await?;
+        let input = database::queries::ci_workers::PairWorkerInput {
+            pairing_token_digest: digest("pair"),
+            worker_token_digest: digest("bearer"),
+            name: database::types::WorkerName::try_from(name)?,
+            target: database::types::ci::WorkerTarget::X86_64Linux,
+            hardware: hardware()?,
+            capabilities: capabilities(),
+            labels: database::types::ci::Labels::parse(vec!["nix".to_owned(), name.to_owned()])?,
+            max_concurrency: database::types::ci::MaxConcurrency::try_new(4)?,
+            accepting_work: true,
+            budget: None,
+            supports_budget_leasing: true,
+        };
+        let paired = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_workers::pair_worker(connection, &input).await
+            })
+            .await?;
+        let database::queries::ci_workers::PairWorkerOutcome::Paired(worker) = paired else {
+            return Err(format!("expected paired worker, got {paired:?}").into());
+        };
+        assert_eq!(worker.code_rule, *code_rule);
+        Ok(worker.id)
+    }
+
+    async fn pair_any(
+        &self,
+        name: &str,
+    ) -> Result<database::types::WorkerId, Box<dyn std::error::Error>> {
+        self.pair(name, &database::types::ci::CodeRule::AnyRun).await
+    }
+
+    async fn update(
+        &self,
+        worker: database::types::WorkerId,
+        patch: database::queries::ci_workers::WorkerUpdate,
+    ) -> TestResult {
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_workers::update_worker(connection, worker, &patch).await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_workers::UpdateWorkerOutcome::Updated(_)));
+        Ok(())
+    }
+
+    async fn make_fallback(&self, worker: database::types::WorkerId) -> TestResult {
+        self.update(
+            worker,
+            database::queries::ci_workers::WorkerUpdate {
+                fallback: Some(true),
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn set_budget(
+        &self,
+        worker: database::types::WorkerId,
+        cores: u32,
+        memory_gib: u32,
+    ) -> TestResult {
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            cores * 1_000,
+            memory_gib * GIB,
+            Some(8),
+            Some(256),
+        )?;
+        self.update(
+            worker,
+            database::queries::ci_workers::WorkerUpdate {
+                scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                    budget,
+                    enable: Some(true),
+                },
+                ..Default::default()
+            },
+        )
+        .await
+    }
+
+    async fn heartbeat(&self, worker: database::types::WorkerId, free: Option<Free>) -> TestResult {
+        let headroom = free
+            .map(|free| {
+                database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+                    Some(free.cores * 1_000),
+                    Some(free.memory_mib),
+                    None,
+                    None,
+                    Some(free.owner_active),
+                )
+            })
+            .transpose()?
+            .flatten();
+        let hardware = hardware()?;
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                    connection,
+                    worker,
+                    hardware,
+                    capabilities(),
+                    true,
+                    None,
+                    None,
+                    headroom.as_ref(),
+                    true,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+        Ok(())
+    }
+
+    async fn pushed_by(&self, seed: u32, pusher: database::types::CommitPusher) -> TestResult {
+        let sha = commit(seed)?;
+        self.pool
+            .write(async |connection| {
+                database::queries::ci_runs::record_commit_push(
+                    connection,
+                    self.project,
+                    &sha,
+                    pusher,
+                )
+                .await
+            })
+            .await?;
+        Ok(())
+    }
+
+    async fn run(
+        &self,
+        seed: u32,
+        jobs: Vec<database::queries::ci_runs::NewJobSpec>,
+    ) -> Result<database::types::RunId, Box<dyn std::error::Error>> {
+        let input = database::queries::ci_runs::CreateRunInput {
+            project_id: self.project,
+            trigger: database::queries::ci_runs::RunTrigger::Manual {
+                base_sha: None,
+                inputs: database::types::ci::RunInputs::empty(),
+            },
+            ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+            head_sha: commit(seed)?,
+            actor: database::types::GithubActor::try_from("owner")?,
+            jobs,
+        };
+        let created = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::create_run(connection, &input).await
+            })
+            .await?;
+        let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+            return Err(format!("expected Created, got {created:?}").into());
+        };
+        Ok(run.run.id)
+    }
+
+    async fn ask_lane(
+        &self,
+        worker: database::types::WorkerId,
+        lane: database::queries::ci_runs::LeaseRequestLane,
+    ) -> Result<Option<Box<database::queries::ci_runs::LeasedJob>>, Box<dyn std::error::Error>>
+    {
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::lease_next_job_in_lane(connection, worker, ttl, lane)
+                    .await
+            })
+            .await?;
+        Ok(match outcome {
+            database::queries::ci_runs::LeaseJobOutcome::Leased(leased) => Some(leased),
+            database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob
+            | database::queries::ci_runs::LeaseJobOutcome::AtCapacity
+            | database::queries::ci_runs::LeaseJobOutcome::WorkerNotEligible => None,
+        })
+    }
+
+    async fn ask(
+        &self,
+        worker: database::types::WorkerId,
+    ) -> Result<Option<(String, String)>, Box<dyn std::error::Error>> {
+        let leased =
+            self.ask_lane(worker, database::queries::ci_runs::LeaseRequestLane::Build).await?;
+        Ok(leased.map(|leased| {
+            let placement = leased.job.placement.as_deref().unwrap_or_default().to_owned();
+            (leased.job.name.as_str().to_owned(), placement)
+        }))
+    }
+
+    async fn reserve(
+        &self,
+        worker: database::types::WorkerId,
+        job: &str,
+        skips: i16,
+    ) -> TestResult {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let reserved = client
+            .execute(
+                "UPDATE workers
+                    SET budget_reserved_job_id =
+                          (SELECT id FROM jobs WHERE name = $2::text AND state = 'queued'),
+                        budget_reserved_skips = $3::smallint
+                  WHERE id = $1",
+                &[&*worker, &job, &skips],
+            )
+            .await?;
+        assert_eq!(reserved, 1);
+        Ok(())
+    }
+
+    async fn reservation(
+        &self,
+        worker: database::types::WorkerId,
+    ) -> Result<Option<(String, i16)>, Box<dyn std::error::Error>> {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_database.url(), tokio_postgres::NoTls).await?;
+        drop(tokio::spawn(connection));
+        let row = client
+            .query_opt(
+                "SELECT jobs.name::text, workers.budget_reserved_skips::smallint
+                   FROM workers JOIN jobs ON jobs.id = workers.budget_reserved_job_id
+                  WHERE workers.id = $1",
+                &[&*worker],
+            )
+            .await?;
+        Ok(row.map(|row| (row.get(0), row.get(1))))
+    }
+
+    async fn cancel(&self, run: database::types::RunId) -> TestResult {
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::cancel_run(
+                    connection,
+                    run,
+                    database::types::RunCancelReason::UserRequested,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_runs::CancelRunOutcome::Cancelled(_)));
+        Ok(())
+    }
+
+    async fn rerun(&self, run: database::types::RunId) -> TestResult {
+        let mode = database::queries::ci_runs::RerunRunMode::All;
+        let outcome = self
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::rerun_run(connection, run, mode).await
+            })
+            .await?;
+        assert!(matches!(outcome, database::queries::ci_runs::RerunRunOutcome::Requeued(_)));
+        Ok(())
+    }
+
+    async fn waits(
+        &self,
+        run: database::types::RunId,
+    ) -> Result<Vec<Option<String>>, Box<dyn std::error::Error>> {
+        let found = self
+            .pool
+            .read(async |connection| database::queries::ci_runs::get_run(connection, run).await)
+            .await?
+            .ok_or("run not found")?;
+        Ok(found.jobs.iter().map(|job| found.wait_reasons.get(&job.id).cloned()).collect())
+    }
+
+    async fn succeeded_on(
+        &self,
+        worker: database::types::WorkerId,
+        seed: u32,
+        name: &str,
+        size: (u32, u32),
+    ) -> TestResult {
+        let run = self.run(seed, vec![build(name)?]).await?;
+        let found = self
+            .pool
+            .read(async |connection| database::queries::ci_runs::get_run(connection, run).await)
+            .await?
+            .ok_or("run not found")?;
+        let job = &found.jobs[0];
+        let usage = database::queries::job_resources::JobResourceUsage::try_from_raw(
+            Some(size.0 * GIB),
+            None,
+            Some(size.1 * 1_000),
+            Some(1_000),
+        )?;
+        let attempt = database::types::PositiveSmallint::try_from(1)?;
+        self.pool
+            .write(async |connection| {
+                let recorded_at = connection.now().get();
+                database::queries::job_resources::record_job_attempt_resources(
+                    connection,
+                    &database::queries::job_resources::RecordJobAttemptResourcesInput {
+                        job_id: job.id,
+                        attempt,
+                        project_id: self.project,
+                        job_name: &job.name,
+                        required_arch: job.required_arch,
+                        job_kind: job.kind,
+                        worker_id: worker,
+                        outcome:
+                            database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+                        is_default_branch: true,
+                        from_cache: false,
+                        usage,
+                        recorded_at,
+                    },
+                )
+                .await
+            })
+            .await?;
+        self.cancel(run).await
+    }
+}
+
+fn hardware() -> Result<database::queries::ci_workers::WorkerHardware, Box<dyn std::error::Error>> {
+    Ok(database::queries::ci_workers::WorkerHardware {
+        cpu_cores: database::types::PositiveInteger::try_from(32)?,
+        memory_mib: database::types::PositiveInteger::try_from(65_536)?,
+        disk_free_mib: database::types::NonNegativeBigint::try_from(200_000)?,
+    })
+}
+
+fn capabilities() -> database::types::ci::WorkerCapabilities {
+    database::types::ci::WorkerCapabilities::new(
+        database::types::ci::NixCapability::Available { eval_jobs: true },
+        true,
+        false,
+    )
+}
+
+#[tokio::test]
+async fn the_emptier_worker_gets_the_job_even_when_the_fuller_one_asks_first() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let empty = fleet.pair_any("empty").await?;
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+
+    assert_eq!(fleet.ask(full).await?, None);
+    assert_eq!(fleet.waits(run).await?, [Some("offered to empty for up to 15 s".to_owned())]);
+    let (name, placement) = fleet.ask(empty).await?.ok_or("the emptier worker gets the job")?;
+    assert_eq!(name, "test");
+    assert_eq!(placement, "best score: 7.0 job slots; next is full with 3.0 job slots");
+    assert_eq!(fleet.waits(run).await?, [None]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn work_that_a_better_worker_has_no_room_for_goes_to_the_worker_that_asks() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let empty = fleet.pair_any("empty").await?;
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(12, 12))).await?;
+    let names = ["a", "b", "c", "d"];
+    fleet.run(1, names.iter().map(|name| build(name)).collect::<Result<_, _>>()?).await?;
+
+    let (name, _) = fleet.ask(full).await?.ok_or("full must not sit idle")?;
+    assert_eq!(name, "c", "empty is ahead by two jobs, and ties at the third");
+    assert_eq!(fleet.ask(empty).await?.map(|(name, _)| name).as_deref(), Some("a"));
+    assert_eq!(fleet.ask(empty).await?.map(|(name, _)| name).as_deref(), Some("b"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_warm_store_wins_a_near_tie_and_loses_to_a_much_emptier_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let warm = fleet.pair_any("warm").await?;
+    let cold = fleet.pair_any("cold").await?;
+    fleet.succeeded_on(warm, 90, "test", (2, 2)).await?;
+
+    fleet.heartbeat(warm, Some(free(18, 18))).await?;
+    fleet.heartbeat(cold, Some(free(20, 20))).await?;
+    fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(cold).await?, None);
+    let (_, placement) = fleet.ask(warm).await?.ok_or("the warm store wins")?;
+    assert_eq!(
+        placement,
+        "best score: 10.0 job slots, warm store; next is cold with 9.0 job slots"
+    );
+
+    fleet.heartbeat(cold, Some(free(60, 60))).await?;
+    fleet.run(2, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(warm).await?, None);
+    assert!(fleet.ask(cold).await?.is_some());
+
+    fleet.advance(24 * 60 * 60 + 1);
+    fleet.heartbeat(warm, Some(free(18, 18))).await?;
+    fleet.heartbeat(cold, Some(free(20, 20))).await?;
+    fleet.run(3, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(warm).await?, None, "a store is warm for a day");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_refused_commit_never_reaches_the_restricted_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair("desktop", &database::types::ci::CodeRule::PersonPushed).await?;
+    let homelab = fleet.pair_any("homelab-2").await?;
+    fleet
+        .update(
+            homelab,
+            database::queries::ci_workers::WorkerUpdate {
+                paused: Some(true),
+                ..Default::default()
+            },
+        )
+        .await?;
+    fleet.pushed_by(1, database::types::CommitPusher::Bot).await?;
+    fleet.pushed_by(1, database::types::CommitPusher::Person).await?;
+    let by_bot = fleet.run(1, vec![build("bot")?]).await?;
+    let unseen = fleet.run(2, vec![build("unseen")?]).await?;
+
+    for _ in 0..5 {
+        fleet.heartbeat(desktop, Some(free(60, 32))).await?;
+        assert_eq!(fleet.ask(desktop).await?, None);
+        for lane in [
+            database::queries::ci_runs::LeaseRequestLane::Any,
+            database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+            database::queries::ci_runs::LeaseRequestLane::NixEval,
+        ] {
+            assert_eq!(fleet.ask_lane(desktop, lane).await?, None);
+        }
+        fleet.advance(20 * 60);
+    }
+    assert_eq!(
+        fleet.waits(by_bot).await?,
+        [Some(
+            "not taking jobs: homelab-2; desktop does not accept this commit: a bot pushed it"
+                .to_owned()
+        )]
+    );
+    assert_eq!(
+        fleet.waits(unseen).await?,
+        [Some(
+            "not taking jobs: homelab-2; desktop does not accept this commit: \
+             garimpo did not see who pushed it"
+                .to_owned()
+        )]
+    );
+
+    fleet.pushed_by(3, database::types::CommitPusher::Person).await?;
+    fleet.run(3, vec![build("person")?]).await?;
+    fleet.heartbeat(desktop, Some(free(60, 32))).await?;
+    let (name, _) = fleet.ask(desktop).await?.ok_or("a person's commit is accepted")?;
+    assert_eq!(name, "person");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_new_worker_accepts_nothing_until_the_operator_says_whose_code() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair("desktop", &database::types::ci::CodeRule::default()).await?;
+    fleet.pushed_by(1, database::types::CommitPusher::Person).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(worker).await?, None);
+    assert_eq!(
+        fleet.waits(run).await?,
+        [Some("desktop does not accept this commit: it accepts nothing yet".to_owned())]
+    );
+
+    let only = |slug: &str| -> Result<_, Box<dyn std::error::Error>> {
+        let projects = database::types::ci::CodeProjects::parse(vec![slug.to_owned()])?;
+        Ok(database::queries::ci_workers::WorkerUpdate {
+            code_rule: Some(database::types::ci::CodeRule::NamedProjects(projects)),
+            ..Default::default()
+        })
+    };
+    fleet.update(worker, only("elo")?).await?;
+    assert_eq!(fleet.ask(worker).await?, None);
+    fleet.update(worker, only("garimpo")?).await?;
+    assert!(fleet.ask(worker).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_is_not_starved_when_the_better_worker_never_asks() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let silent = fleet.pair_any("silent").await?;
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(silent, Some(free(32, 16))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+
+    for _ in 0..15 {
+        assert_eq!(fleet.ask(full).await?, None);
+        fleet.advance(1);
+    }
+    assert_eq!(fleet.waits(run).await?, [None]);
+    let (_, placement) = fleet.ask(full).await?.ok_or("any able worker takes it after 15 s")?;
+    assert_eq!(placement, "offered to silent, which did not take it within 15 s");
+    Ok(())
+}
+
+#[tokio::test]
+async fn unknown_and_stale_headroom_never_make_another_worker_wait() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let known = fleet.pair_any("known").await?;
+    let unknown = fleet.pair_any("unknown").await?;
+    fleet.run(1, vec![build("a")?]).await?;
+    let (_, placement) = fleet.ask(known).await?.ok_or("nobody knows better")?;
+    assert_eq!(placement, "took it first: headroom unknown");
+
+    fleet.heartbeat(unknown, Some(free(60, 32))).await?;
+    fleet.advance(31);
+    fleet.heartbeat(known, Some(free(8, 8))).await?;
+    fleet.run(2, vec![build("b")?, build("c")?]).await?;
+    assert_eq!(fleet.ask(unknown).await?, None, "a known headroom outranks a stale one");
+    let (_, placement) = fleet.ask(known).await?.ok_or("stale headroom does not count")?;
+    assert!(placement.ends_with("; headroom of unknown unknown"), "{placement}");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_owner_at_the_workstation_halves_its_headroom() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let homelab = fleet.pair_any("homelab-2").await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(homelab, Some(free(14, 14))).await?;
+    fleet.heartbeat(desktop, Some(Free { owner_active: true, ..free(22, 22) })).await?;
+    fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(desktop).await?, None);
+    let (_, placement) = fleet.ask(homelab).await?.ok_or("the owner keeps the desktop")?;
+    assert_eq!(
+        placement,
+        "best score: 6.0 job slots; next is desktop with 5.0 job slots, halved for its owner"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_tie_goes_to_the_fallback_worker() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let first = fleet.pair_any("first").await?;
+    let fallback = fleet.pair_any("steady").await?;
+    fleet.make_fallback(fallback).await?;
+    for worker in [first, fallback] {
+        fleet.heartbeat(worker, Some(free(16, 16))).await?;
+    }
+    fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(first).await?, None);
+    let (_, placement) = fleet.ask(fallback).await?.ok_or("the fallback keeps a tie")?;
+    assert_eq!(placement, "tie with first at 7.0 job slots, kept by the fallback worker");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_lease_goes_to_the_fallback_unless_it_refuses_the_commit() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let emptier = fleet.pair_any("emptier").await?;
+    let fallback = fleet.pair_any("steady").await?;
+    fleet.make_fallback(fallback).await?;
+    let batch = std::num::NonZeroU16::new(8).ok_or("eight leases")?;
+    let lose_and_retry = async |seed: u32| -> TestResult {
+        fleet.heartbeat(emptier, Some(free(60, 32))).await?;
+        fleet.heartbeat(fallback, Some(free(8, 8))).await?;
+        fleet.run(seed, vec![build("test")?]).await?;
+        assert!(fleet.ask(emptier).await?.is_some());
+        fleet.advance(61);
+        fleet
+            .pool
+            .write(async |connection| {
+                database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+            })
+            .await?;
+        fleet.heartbeat(emptier, Some(free(60, 32))).await?;
+        fleet.heartbeat(fallback, Some(free(8, 8))).await?;
+        Ok(())
+    };
+
+    lose_and_retry(1).await?;
+    assert_eq!(fleet.ask(emptier).await?, None);
+    let (_, placement) = fleet.ask(fallback).await?.ok_or("the fallback retries")?;
+    assert_eq!(placement, "only able worker online");
+
+    fleet
+        .update(
+            fallback,
+            database::queries::ci_workers::WorkerUpdate {
+                code_rule: Some(database::types::ci::CodeRule::PersonPushed),
+                ..Default::default()
+            },
+        )
+        .await?;
+    lose_and_retry(2).await?;
+    assert_eq!(fleet.ask(fallback).await?, None);
+    assert!(fleet.ask(emptier).await?.is_some(), "a fallback that refuses it is not waited for");
+    Ok(())
+}
+
+#[tokio::test]
+async fn budgets_say_what_is_missing_and_offer_what_does_not_fit() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let small = fleet.pair_any("small").await?;
+    let large = fleet.pair_any("large").await?;
+    fleet.succeeded_on(large, 90, "big", (6, 2)).await?;
+    fleet.set_budget(small, 8, 8).await?;
+    fleet.set_budget(large, 8, 8).await?;
+    fleet.heartbeat(small, Some(free(4, 8))).await?;
+    fleet.heartbeat(large, Some(free(4, 8))).await?;
+    let run = fleet.run(1, vec![build("big")?]).await?;
+    assert_eq!(fleet.ask(small).await?, None);
+    assert_eq!(fleet.ask(large).await?, None);
+    assert_eq!(
+        fleet.waits(run).await?,
+        [Some("no able worker has 6.0 GiB and 2.0 cores free".to_owned())]
+    );
+
+    fleet.heartbeat(large, Some(free(12, 8))).await?;
+    assert_eq!(fleet.ask(small).await?, None);
+    assert_eq!(fleet.waits(run).await?, [Some("offered to large for up to 15 s".to_owned())]);
+    let (name, placement) = fleet.ask(large).await?.ok_or("large has room")?;
+    assert_eq!((name.as_str(), placement.as_str()), ("big", "only able worker with room"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_worker_that_just_leased_counts_as_fuller_before_its_next_heartbeat() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let one = fleet.pair_any("one").await?;
+    let two = fleet.pair_any("two").await?;
+    fleet.set_budget(one, 16, 16).await?;
+    fleet.set_budget(two, 16, 16).await?;
+    fleet.heartbeat(one, Some(free(17, 16))).await?;
+    fleet.heartbeat(two, Some(free(16, 16))).await?;
+    fleet.run(1, vec![build("a")?, build("b")?]).await?;
+    assert_eq!(fleet.ask(one).await?.map(|(name, _)| name).as_deref(), Some("a"));
+    assert_eq!(fleet.ask(one).await?, None);
+    assert_eq!(fleet.ask(two).await?.map(|(name, _)| name).as_deref(), Some("b"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_evaluation_cannot_drop_the_labels_that_its_project_requires() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("homelab-2").await?;
+    let other = fleet.pair_any("desktop").await?;
+    let labels = vec!["nix".to_owned(), "homelab-2".to_owned()];
+    fleet.run(1, vec![job("eval", database::types::JobKind::NixEval, labels)?]).await?;
+    let lane = database::queries::ci_runs::LeaseRequestLane::NixEval;
+    let eval = fleet.ask_lane(worker, lane).await?.ok_or("the evaluation is leased")?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+    let reported = [job("test", database::types::JobKind::NixBuild, Vec::new())?];
+    let outcome = fleet
+        .pool
+        .write(async |connection| {
+            let renewed = database::queries::ci_runs::renew_lease(
+                connection,
+                worker,
+                eval.job.id,
+                eval.lease_id,
+                ttl,
+                true,
+            )
+            .await?;
+            assert!(matches!(
+                renewed,
+                database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+            ));
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker,
+                eval.job.id,
+                eval.lease_id,
+                &reported,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, .. } = outcome else {
+        return Err(format!("expected Inserted, got {outcome:?}").into());
+    };
+    assert_eq!(jobs[0].required_labels.to_strings(), ["nix", "homelab-2"]);
+    assert_eq!(fleet.ask(other).await?, None);
+    assert!(fleet.ask(worker).await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reservation_for_a_later_job_does_not_stop_the_job_ahead_of_it() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "large", (6, 4)).await?;
+    fleet.succeeded_on(worker, 91, "small", (1, 1)).await?;
+    fleet.set_budget(worker, 8, 8).await?;
+    fleet.heartbeat(worker, Some(free(16, 16))).await?;
+    fleet.run(1, vec![build("large")?, build("small")?]).await?;
+    fleet.reserve(worker, "small", 4).await?;
+
+    let (name, _) = fleet.ask(worker).await?.ok_or("the head of the queue fits")?;
+    assert_eq!(name, "large");
+    assert_eq!(fleet.reservation(worker).await?, Some(("small".to_owned(), 4)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_job_larger_than_the_budget_starts_only_at_the_head_of_the_queue() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let worker = fleet.pair_any("solo").await?;
+    fleet.succeeded_on(worker, 90, "head", (6, 2)).await?;
+    fleet.succeeded_on(worker, 91, "oversized", (12, 2)).await?;
+    fleet.succeeded_on(worker, 92, "small", (1, 1)).await?;
+    fleet.set_budget(worker, 8, 8).await?;
+    fleet.heartbeat(worker, Some(free(4, 8))).await?;
+    fleet.run(1, vec![build("head")?, build("oversized")?, build("small")?]).await?;
+
+    let (name, _) = fleet.ask(worker).await?.ok_or("the small job fits beside the queue")?;
+    assert_eq!(name, "small");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_rerun_of_an_offered_job_can_be_offered_again() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let full = fleet.pair_any("full").await?;
+    let empty = fleet.pair_any("empty").await?;
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+    let run = fleet.run(1, vec![build("test")?]).await?;
+    assert_eq!(fleet.ask(full).await?, None);
+    fleet.cancel(run).await?;
+    fleet.advance(20);
+    fleet.heartbeat(full, Some(free(8, 8))).await?;
+    fleet.heartbeat(empty, Some(free(32, 16))).await?;
+    fleet.rerun(run).await?;
+
+    assert_eq!(fleet.ask(full).await?, None, "the old offer belongs to the cancelled attempt");
+    assert_eq!(fleet.waits(run).await?, [Some("offered to empty for up to 15 s".to_owned())]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_reservation_keeps_its_count_while_its_job_is_offered() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let solo = fleet.pair_any("solo").await?;
+    let large = fleet.pair_any("large").await?;
+    for (seed, name, size) in [(90, "first", (2, 2)), (91, "second", (6, 2)), (92, "tiny", (1, 1))]
+    {
+        fleet.succeeded_on(large, seed, name, size).await?;
+    }
+    fleet.set_budget(solo, 8, 8).await?;
+    fleet.heartbeat(solo, Some(free(4, 8))).await?;
+    fleet.heartbeat(large, Some(free(60, 32))).await?;
+    let only_solo = |name: &str| {
+        let labels = vec!["nix".to_owned(), "solo".to_owned()];
+        job(name, database::types::JobKind::NixBuild, labels)
+    };
+    fleet.run(1, vec![build("first")?, only_solo("second")?, only_solo("tiny")?]).await?;
+    fleet.reserve(solo, "first", 3).await?;
+
+    assert_eq!(fleet.ask(solo).await?.map(|(name, _)| name).as_deref(), Some("tiny"));
+    assert_eq!(fleet.reservation(solo).await?, Some(("first".to_owned(), 3)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_migration_keeps_paired_workers_and_reads_pushers_from_earlier_runs() -> TestResult {
+    let fleet = Fleet::new().await?;
+    fleet.pair_any("homelab-2").await?;
+    fleet.run(1, vec![build("manual")?]).await?;
+    let (client, connection) =
+        tokio_postgres::connect(fleet.test_database.url(), tokio_postgres::NoTls).await?;
+    drop(tokio::spawn(connection));
+    client
+        .batch_execute(
+            "INSERT INTO runs (public_id, project_id, trigger_event, ref_name, head_sha, base_sha,
+               pr_number, actor, state, version, created_at, updated_at, pr_sender_is_bot)
+             SELECT uuidv7(), project_id, event::run_trigger_event, ref, repeat(digit, 40), base,
+               number, earlier.actor, state, version, created_at, updated_at, is_bot
+             FROM runs, (VALUES
+               ('push', 'refs/heads/main', 'a', NULL, NULL, 'owner', NULL),
+               ('push', 'refs/heads/main', 'b', NULL, NULL, 'stitch[bot]', NULL),
+               ('push', 'refs/heads/main', 'c', NULL, NULL, 'owner', NULL),
+               ('pull_request', 'refs/pull/1/head', 'c', repeat('f', 40), 1, 'stitch[bot]', TRUE),
+               ('push', 'refs/tags/v1', 'd', NULL, NULL, 'owner', NULL)
+             ) AS earlier (event, ref, digit, base, number, actor, is_bot)",
+        )
+        .await?;
+    let migration = [
+        include_str!("../../migrations/2026-12-22-000000-0000_cross_worker_placement/down.sql"),
+        include_str!("../../migrations/2026-12-22-000000-0000_cross_worker_placement/up.sql"),
+    ];
+    client.batch_execute(&format!("BEGIN; {} COMMIT;", migration.concat())).await?;
+
+    let pushers = client
+        .query("SELECT left(head_sha::text, 1), pusher::text FROM commit_pushes ORDER BY 1", &[])
+        .await?;
+    let pushers: Vec<(String, String)> =
+        pushers.iter().map(|row| (row.get(0), row.get(1))).collect();
+    let expected = [("a", "person"), ("b", "bot"), ("c", "bot")];
+    assert_eq!(pushers, expected.map(|(sha, pusher)| (sha.to_owned(), pusher.to_owned())));
+    let rules = client
+        .query(
+            "SELECT code_rule::text FROM workers
+             UNION ALL
+             SELECT code_rule::text || cardinality(code_projects) FROM pairing_tokens",
+            &[],
+        )
+        .await?;
+    let rules: Vec<String> = rules.iter().map(|row| row.get(0)).collect();
+    assert_eq!(rules, ["any_run", "named_projects0"]);
+    Ok(())
+}

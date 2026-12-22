@@ -163,6 +163,9 @@ async fn start_worker(
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some(name.to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -814,6 +817,14 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     assert_eq!(fuzz_still_queued.jobs[0].attempt, 0);
     no_batch_shutdown.cancel();
     no_batch_task.await.unwrap().unwrap();
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: ci_only.id,
+            paused: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
     let priority_ci_run = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -866,6 +877,9 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("priority-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1091,6 +1105,9 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("bounds-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2129,6 +2146,9 @@ esac
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("mut-diff-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2806,6 +2826,9 @@ ci_slot_weight = 3
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("slot-weight-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()

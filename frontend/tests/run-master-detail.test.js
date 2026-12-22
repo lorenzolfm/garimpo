@@ -442,7 +442,18 @@ describe("run detail master-detail SSR layout", () => {
       },
     ]);
     assert.match(gated, /waiting for macbook: root disk at 85%, limit 85%/);
-    assert.match(gated, /Job ios-build is waiting for a gated worker/);
+    assert.match(gated, /Job ios-build is waiting for a worker/);
+
+    const busy = "no able worker has 6.0 GiB and 2.0 cores free";
+    const shared = page([
+      { ...deploy, waitReason: busy },
+      { ...deploy, id: "303", name: "clippy", waitReason: busy },
+    ]);
+    assert.match(shared, /2 queued jobs are waiting for a worker/);
+    assert.match(shared, /deploy, clippy:/);
+
+    const placement = "best score: 11.2 job slots; next is desktop with 3.4 job slots";
+    assert.match(page([{ ...build, placement }]), /placement:[^]*best score: 11\.2 job slots/);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {

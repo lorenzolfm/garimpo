@@ -97,6 +97,7 @@ fn sample_job(
         replaced_by_run_id: None,
         public_id: Some("job_public_1".to_owned()),
         wait_reason: None,
+        placement: None,
         measured_size: None,
         expected_size: None,
         concurrency_group: None,

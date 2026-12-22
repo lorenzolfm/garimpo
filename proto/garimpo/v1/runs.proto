@@ -190,6 +190,7 @@ message DomainJob {
   optional string wait_reason = 20;
   optional JobResourceUsage measured_size = 21;
   optional JobExpectedSize expected_size = 22;
+  optional string placement = 23;
 }
 
 message JobArtifact {

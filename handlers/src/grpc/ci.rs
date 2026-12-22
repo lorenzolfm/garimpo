@@ -995,7 +995,42 @@ fn proto_worker(
         budget_leasing: worker.scheduling.is_budget_enabled(),
         budget: proto_worker_budget(worker.scheduling.budget()),
         supports_budget_leasing: worker.supports_budget_leasing,
+        code_rule: Some(proto_code_rule(&worker.code_rule)),
     }
+}
+
+fn proto_code_rule(rule: &database::types::ci::CodeRule) -> crate::proto::WorkerCodeRule {
+    let rule = match rule {
+        database::types::ci::CodeRule::AnyRun => crate::proto::worker_code_rule::Rule::AnyRun(()),
+        database::types::ci::CodeRule::PersonPushed => {
+            crate::proto::worker_code_rule::Rule::PersonPushed(())
+        },
+        database::types::ci::CodeRule::NamedProjects(projects) => {
+            crate::proto::worker_code_rule::Rule::NamedProjects(crate::proto::ProjectNames {
+                projects: projects.to_strings(),
+            })
+        },
+    };
+    crate::proto::WorkerCodeRule { rule: Some(rule) }
+}
+
+fn parse_code_rule(
+    rule: Option<crate::grpc::whole::public::WorkerCodeRule>,
+) -> Result<Option<database::types::ci::CodeRule>, tonic::Status> {
+    rule.map(|rule| match rule.rule {
+        crate::grpc::whole::public::worker_code_rule::Rule::AnyRun(()) => {
+            Ok(database::types::ci::CodeRule::AnyRun)
+        },
+        crate::grpc::whole::public::worker_code_rule::Rule::PersonPushed(()) => {
+            Ok(database::types::ci::CodeRule::PersonPushed)
+        },
+        crate::grpc::whole::public::worker_code_rule::Rule::NamedProjects(named) => {
+            database::types::ci::CodeProjects::parse(named.projects)
+                .map(database::types::ci::CodeRule::NamedProjects)
+                .map_err(|error| tonic::Status::invalid_argument(format!("code_rule: {error}")))
+        },
+    })
+    .transpose()
 }
 
 fn proto_arch(arch: database::types::WorkerArch) -> crate::proto::WorkerArch {
@@ -1562,6 +1597,7 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         updated_at: Some(crate::grpc::timestamp(job.updated_at)),
         public_id: Some(job.public_id.to_string()),
         wait_reason: None,
+        placement: job.placement.as_deref().map(str::to_owned),
         measured_size: None,
         expected_size: None,
         concurrency_group: job.concurrency.as_ref().map(|policy| policy.group.clone()),
@@ -3377,9 +3413,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         };
         let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(duration)
             .map_err(|error| tonic::Status::invalid_argument(format!("ttl: {error}")))?;
+        let code_rule = parse_code_rule(request.code_rule)?.unwrap_or_default();
         let issued = features::ci_workers::create_pairing_token(
             &self.state.database,
             &labels,
+            &code_rule,
             machine_name,
             ttl,
         )
@@ -3465,6 +3503,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             labels,
             drain: request.drain,
             fallback: None,
+            code_rule: parse_code_rule(request.code_rule)?,
             scheduling,
         };
         let (outcome, now) =
@@ -6190,6 +6229,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             concurrency: None,
             replaced_by_run_id: None,
@@ -6269,6 +6309,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             concurrency: None,
             replaced_by_run_id: None,

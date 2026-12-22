@@ -433,10 +433,40 @@ pub async fn fetch_snapshot(
     }
 }
 
+const SNAPSHOT_STALE_AFTER: std::time::Duration =
+    std::time::Duration::from_millis(SAMPLE_INTERVAL_MS_MAX * 2);
+const DIAGNOSTIC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchGap {
+    SnapshotUnavailable,
+    StaleSnapshot,
+    StaleHandlers,
+    NoHandler,
+    NoBuildLog,
+    NoBuildingLine,
+    NoMatchingLog,
+    NoResourceSamples,
+}
+
+#[derive(Default)]
+struct GapLog(std::collections::BTreeMap<MatchGap, std::time::Instant>);
+
+impl GapLog {
+    fn due(&mut self, reason: MatchGap, now: std::time::Instant) -> bool {
+        if self.0.get(&reason).is_some_and(|last| now.duration_since(*last) < DIAGNOSTIC_INTERVAL) {
+            return false;
+        }
+        self.0.insert(reason, now);
+        true
+    }
+}
+
 type HandlerKey = (std::num::NonZeroU64, std::num::NonZeroU64);
 
 #[derive(Debug, Default)]
 pub struct NixBuildObserverSession {
+    last_progress: Option<std::time::Instant>,
     baseline_recorded: bool,
     baseline_inactive_ids: std::collections::BTreeSet<HandlerKey>,
     seen_handlers: std::collections::BTreeMap<HandlerKey, ObservedHandler>,
@@ -458,6 +488,14 @@ impl NixBuildObserverSession {
 
     pub fn record_poll(&mut self, snapshot: ObserverSnapshot) {
         self.last_poll_timed_out = false;
+        if self.last_progress.is_none()
+            || self
+                .latest_instance_now_ms
+                .get(&snapshot.instance_id)
+                .is_none_or(|&previous| snapshot.now_ms > previous)
+        {
+            self.last_progress = Some(std::time::Instant::now());
+        }
         self.record_instance_now(snapshot.instance_id, snapshot.now_ms);
         for handler in snapshot.handlers {
             let key = (snapshot.instance_id, handler.id);
@@ -518,6 +556,42 @@ impl NixBuildObserverSession {
         observed_drvs: &std::collections::BTreeSet<String>,
         build_elapsed: std::time::Duration,
     ) -> (Option<u64>, Option<u64>) {
+        match self.match_build(primary_drv, observed_drvs, build_elapsed) {
+            Ok(handler) => (
+                (handler.peak_memory_bytes > 0)
+                    .then_some(handler.peak_memory_bytes.min(PEAK_MEMORY_BYTES_MAX)),
+                (handler.cpu_time_usec > 0).then_some(handler.cpu_time_usec.min(CPU_TIME_USEC_MAX)),
+            ),
+            Err(reason) => {
+                static LOG: std::sync::LazyLock<std::sync::Mutex<GapLog>> =
+                    std::sync::LazyLock::new(std::sync::Mutex::default);
+                if LOG
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .due(reason, std::time::Instant::now())
+                {
+                    tracing::info!(
+                        ?reason,
+                        handlers = self.seen_handlers.len(),
+                        derivations = observed_drvs.len(),
+                        "Nix build size unknown"
+                    );
+                }
+                (None, None)
+            },
+        }
+    }
+
+    fn match_build(
+        &self,
+        primary_drv: &str,
+        observed_drvs: &std::collections::BTreeSet<String>,
+        build_elapsed: std::time::Duration,
+    ) -> Result<&ObservedHandler, MatchGap> {
+        let progress = self.last_progress.ok_or(MatchGap::SnapshotUnavailable)?;
+        if progress.elapsed() >= SNAPSHOT_STALE_AFTER {
+            return Err(MatchGap::StaleSnapshot);
+        }
         let elapsed_ms = u64::try_from(build_elapsed.as_millis()).unwrap_or(u64::MAX);
         let max_stale_age_ms = elapsed_ms.saturating_add(STALE_HANDLER_MARGIN_MS);
         let candidates = self.seen_handlers.iter().filter_map(|(&(instance_id, _), handler)| {
@@ -531,12 +605,10 @@ impl NixBuildObserverSession {
             Some(handler)
         });
         match match_handler_from_iter(candidates, primary_drv, observed_drvs) {
-            Some(handler) => (
-                (handler.peak_memory_bytes > 0)
-                    .then_some(handler.peak_memory_bytes.min(PEAK_MEMORY_BYTES_MAX)),
-                (handler.cpu_time_usec > 0).then_some(handler.cpu_time_usec.min(CPU_TIME_USEC_MAX)),
-            ),
-            None => (None, None),
+            Err(MatchGap::NoHandler) if !self.seen_handlers.is_empty() => {
+                Err(MatchGap::StaleHandlers)
+            },
+            result => result,
         }
     }
 }
@@ -565,25 +637,34 @@ pub fn match_handler_for_build<'a>(
     primary_drv: &str,
     observed_drvs: &std::collections::BTreeSet<String>,
 ) -> Option<&'a ObservedHandler> {
-    match_handler_from_iter(handlers.values(), primary_drv, observed_drvs)
+    match_handler_from_iter(handlers.values(), primary_drv, observed_drvs).ok()
 }
 
 fn match_handler_from_iter<'a>(
     handlers: impl IntoIterator<Item = &'a ObservedHandler>,
     primary_drv: &str,
     observed_drvs: &std::collections::BTreeSet<String>,
-) -> Option<&'a ObservedHandler> {
+) -> Result<&'a ObservedHandler, MatchGap> {
     if observed_drvs.is_empty() {
-        return None;
+        return Err(MatchGap::NoBuildingLine);
     }
     let primary_was_built = observed_drvs.contains(primary_drv);
+    let mut gap = MatchGap::NoHandler;
     handlers
         .into_iter()
-        .filter(|handler| handler.peak_memory_bytes > 0 || handler.cpu_time_usec > 0)
         .filter_map(|handler| {
+            if handler.derivations.is_empty() {
+                gap = gap.max(MatchGap::NoBuildLog);
+                return None;
+            }
             let overlap =
                 handler.derivations.iter().filter(|drv| observed_drvs.contains(*drv)).count();
             if overlap == 0 {
+                gap = gap.max(MatchGap::NoMatchingLog);
+                return None;
+            }
+            if handler.peak_memory_bytes == 0 && handler.cpu_time_usec == 0 {
+                gap = MatchGap::NoResourceSamples;
                 return None;
             }
             let has_primary =
@@ -594,6 +675,7 @@ fn match_handler_from_iter<'a>(
             (has_primary, overlap, last_seen_ms, id)
         })
         .map(|(_, _, _, _, handler)| handler)
+        .ok_or(gap)
 }
 
 struct ActiveHandler {
@@ -1001,7 +1083,7 @@ fn scan_nix_daemon_processes(proc_root: &std::path::Path) -> ScannedDaemonProcs 
             continue;
         };
         let comm = comm_raw.trim();
-        if comm != "nix-daemon" && comm != "nix" {
+        if comm != "nix-daemon" && comm != "nix" && !is_daemon_worker(proc_root, pid, comm) {
             continue;
         }
         let Some(stat) = crate::resources::read_linux_proc_stat(proc_root, pid) else {
@@ -1009,7 +1091,7 @@ fn scan_nix_daemon_processes(proc_root: &std::path::Path) -> ScannedDaemonProcs 
         };
         let is_nix_daemon_comm = comm == "nix-daemon";
         let is_nix_daemon_subcmd =
-            !is_nix_daemon_comm && cmdline_is_nix_daemon_subcommand(proc_root, pid);
+            comm == "nix" && cmdline_is_nix_daemon_subcommand(proc_root, pid);
         candidates.push((pid, is_nix_daemon_comm, is_nix_daemon_subcmd, stat));
     }
 
@@ -1059,6 +1141,30 @@ fn read_bounded_proc_bytes(path: &std::path::Path, max_bytes: u64) -> Option<Vec
     let mut raw = Vec::new();
     file.take(max_bytes).read_to_end(&mut raw).ok()?;
     Some(raw)
+}
+
+fn is_daemon_worker(proc_root: &std::path::Path, pid: u32, comm: &str) -> bool {
+    if comm != "exe" && !comm.starts_with("nix-daemon.work") {
+        return false;
+    }
+    let Some(raw) = read_bounded_proc_bytes(
+        &proc_root.join(pid.to_string()).join("cmdline"),
+        CMDLINE_READ_MAX_BYTES,
+    ) else {
+        return false;
+    };
+    let mut args = raw.split(|&b| b == 0);
+    let Some(index) = args
+        .next()
+        .and_then(|arg| arg.rsplit(|&b| b == b'/').next())
+        .and_then(|name| name.strip_prefix(b"nix-daemon.worker-"))
+    else {
+        return false;
+    };
+    !index.is_empty()
+        && index.iter().all(u8::is_ascii_digit)
+        && args.next() == Some(b"--stdio".as_slice())
+        && args.any(|arg| arg == b"--process-ops")
 }
 
 fn cmdline_is_handler_fork(proc_root: &std::path::Path, pid: u32) -> bool {
@@ -1177,7 +1283,7 @@ fn is_pre_exec_daemon_fork(proc_root: &std::path::Path, pid: u32) -> bool {
             cmdline_is_handler_fork(proc_root, pid)
                 || cmdline_is_nix_daemon_subcommand(proc_root, pid)
         },
-        _ => false,
+        comm => is_daemon_worker(proc_root, pid, comm),
     }
 }
 
@@ -1389,6 +1495,32 @@ fn serialize_snapshot_bytes(snapshot: &ObserverSnapshot) -> std::sync::Arc<Vec<u
     }
 }
 
+#[derive(Clone)]
+struct PublishedSnapshot {
+    bytes: std::sync::Arc<Vec<u8>>,
+    sampled_ms: u64,
+    gap: Option<MatchGap>,
+}
+
+impl PublishedSnapshot {
+    fn new(snapshot: &ObserverSnapshot) -> Self {
+        let mut active = snapshot.handlers.iter().filter(|handler| handler.active).peekable();
+        let gap = if active.peek().is_none() {
+            Some(MatchGap::NoHandler)
+        } else if active.any(|handler| handler.derivations.is_empty()) {
+            Some(MatchGap::NoBuildLog)
+        } else {
+            None
+        };
+        Self { bytes: serialize_snapshot_bytes(snapshot), sampled_ms: snapshot.now_ms, gap }
+    }
+
+    fn fresh(&self, elapsed: std::time::Duration) -> Option<&Self> {
+        let age = elapsed.saturating_sub(std::time::Duration::from_millis(self.sampled_ms));
+        (age < SNAPSHOT_STALE_AFTER).then_some(self)
+    }
+}
+
 pub async fn serve_observer(
     config: ObserverConfig,
     shutdown: tokio_util::sync::CancellationToken,
@@ -1412,8 +1544,8 @@ pub async fn serve_observer(
         page_size,
         ticks_per_sec,
     );
-    let initial_bytes = serialize_snapshot_bytes(&state.snapshot());
-    let shared_payload = std::sync::Arc::new(std::sync::Mutex::new(initial_bytes));
+    let initial = PublishedSnapshot::new(&state.snapshot());
+    let shared_payload = std::sync::Arc::new(std::sync::Mutex::new(initial));
 
     tracing::info!(
         socket = %config.socket_path.display(),
@@ -1441,16 +1573,17 @@ pub async fn serve_observer(
                         page_size,
                         ticks_per_sec,
                     );
-                    let bytes = serialize_snapshot_bytes(&state.snapshot());
+                    let payload = PublishedSnapshot::new(&state.snapshot());
                     let mut guard = sampler_payload
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = bytes;
+                    *guard = payload;
                 },
             }
         }
     });
 
+    let mut gap_log = GapLog::default();
     let client_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CLIENTS));
     loop {
         tokio::select! {
@@ -1464,18 +1597,29 @@ pub async fn serve_observer(
                             drop(stream);
                             continue;
                         };
-                        let payload = {
-                            let guard = shared_payload
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            std::sync::Arc::clone(&guard)
+                        let snapshot = shared_payload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .fresh(started.elapsed())
+                            .cloned();
+                        let gap = match &snapshot {
+                            Some(snapshot) => snapshot.gap,
+                            None => Some(MatchGap::StaleSnapshot),
+                        };
+                        if let Some(reason) = gap
+                            && gap_log.due(reason, std::time::Instant::now())
+                        {
+                            tracing::info!(?reason, "nix-daemon observer snapshot gap");
+                        }
+                        let Some(snapshot) = snapshot else {
+                            continue;
                         };
                         tokio::spawn(async move {
                             let _permit = permit;
                             let write_res = tokio::time::timeout(
                                 CLIENT_WRITE_TIMEOUT,
                                 async {
-                                    stream.write_all(&payload).await?;
+                                    stream.write_all(&snapshot.bytes).await?;
                                     stream.shutdown().await
                                 },
                             )
@@ -1690,8 +1834,8 @@ mod tests {
             &proc_root,
             10,
             2,
-            "nix-daemon",
-            b"nix-daemon 0\0",
+            "exe",
+            b"nix-daemon.worker-0\0--stdio\0--force-trusted\0--log-format\0raw\0--process-ops\0",
             5,
             2,
             0,
@@ -1955,6 +2099,68 @@ mod tests {
     }
 
     #[test]
+    fn published_snapshot_expires_from_sample_time() {
+        let mut snapshot = super::ObserverState::new(None, None, None).snapshot();
+        snapshot.now_ms = 30_000;
+        let published = super::PublishedSnapshot::new(&snapshot);
+        let expires =
+            std::time::Duration::from_millis(snapshot.now_ms) + super::SNAPSHOT_STALE_AFTER;
+        let before = expires.checked_sub(std::time::Duration::from_millis(1)).unwrap();
+        let fresh = published.fresh(before).unwrap();
+        assert_eq!(super::parse_and_validate_snapshot(&fresh.bytes), Some(snapshot));
+        assert!(published.fresh(expires).is_none());
+    }
+
+    #[test]
+    fn observer_and_worker_diagnose_gaps_and_limit_each_reason() {
+        let mut log = super::GapLog::default();
+        let now = std::time::Instant::now();
+        assert!(log.due(super::MatchGap::NoHandler, now));
+        assert!(!log.due(super::MatchGap::NoHandler, now));
+        assert!(log.due(super::MatchGap::NoBuildLog, now));
+        assert!(log.due(super::MatchGap::NoHandler, now + super::DIAGNOSTIC_INTERVAL));
+
+        let mut session = super::NixBuildObserverSession::default();
+        let drv = sample_drv("gap");
+        let observed = std::collections::BTreeSet::from([drv.clone()]);
+        let elapsed = std::time::Duration::from_secs(1);
+        let mut snapshot = super::ObserverState::new(None, None, None).snapshot();
+        assert_eq!(
+            session.match_build(&drv, &observed, elapsed),
+            Err(super::MatchGap::SnapshotUnavailable)
+        );
+        session.record_poll(snapshot.clone());
+        assert_eq!(session.match_build(&drv, &observed, elapsed), Err(super::MatchGap::NoHandler));
+        assert_eq!(
+            super::PublishedSnapshot::new(&snapshot).fresh(elapsed).unwrap().gap,
+            Some(super::MatchGap::NoHandler)
+        );
+
+        snapshot
+            .handlers
+            .push(super::ActiveHandler::new(std::num::NonZeroU64::MIN, 0).to_observed(true));
+        session.record_poll(snapshot.clone());
+        assert_eq!(session.match_build(&drv, &observed, elapsed), Err(super::MatchGap::NoBuildLog));
+        let payload = super::PublishedSnapshot::new(&snapshot);
+        assert_eq!(payload.fresh(elapsed).unwrap().gap, Some(super::MatchGap::NoBuildLog));
+        let stale = super::SNAPSHOT_STALE_AFTER + elapsed;
+        assert!(payload.fresh(stale).is_none());
+
+        snapshot.handlers[0].derivations.push(drv.clone());
+        session.record_poll(snapshot.clone());
+        assert_eq!(
+            session.match_build(&drv, &observed, elapsed),
+            Err(super::MatchGap::NoResourceSamples)
+        );
+        session.last_progress = now.checked_sub(stale);
+        session.record_poll(snapshot);
+        assert_eq!(
+            session.match_build(&drv, &observed, stale),
+            Err(super::MatchGap::StaleSnapshot)
+        );
+    }
+
+    #[test]
     fn session_survives_observer_restart_and_evicts_stale_handlers() {
         let inst_a = std::num::NonZeroU64::new(10).unwrap();
         let inst_b = std::num::NonZeroU64::new(20).unwrap();
@@ -2016,6 +2222,10 @@ mod tests {
                 cpu_time_usec: 500_000,
             }],
         });
+        assert_eq!(
+            no_baseline.match_build(&drv, &observed, std::time::Duration::from_secs(1)),
+            Err(super::MatchGap::StaleHandlers)
+        );
         assert_eq!(
             no_baseline.match_totals(&drv, &observed, std::time::Duration::from_secs(1)),
             (None, None)
@@ -2176,6 +2386,21 @@ mod tests {
         let mut state = super::ObserverState::new(Some(1024 * super::MIB), Some(4_000), None);
         state.sample_once(&proc_root, &cgroup_root, 0, 4096, 100);
         assert_eq!(state.snapshot().handlers[0].peak_memory_bytes, 0);
+
+        for pid in [10, 11] {
+            let dir = proc_root.join(pid.to_string());
+            std::fs::write(dir.join("comm"), "exe\n").unwrap();
+            std::fs::write(
+                dir.join("cmdline"),
+                b"nix-daemon.worker-12\0--stdio\0--force-untrusted\0\
+                  --log-format\0raw\0--process-ops\0",
+            )
+            .unwrap();
+        }
+        state.sample_once(&proc_root, &cgroup_root, 50, 4096, 100);
+        assert_eq!(state.snapshot().handlers[0].peak_memory_bytes, 0);
+        std::fs::write(proc_root.join("11/cmdline"), b"other\0--stdio\0--process-ops\0").unwrap();
+        assert!(!super::is_pre_exec_daemon_fork(&proc_root, 11));
 
         write_proc_entry(
             &proc_root,

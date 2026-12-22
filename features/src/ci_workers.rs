@@ -47,17 +47,20 @@ pub struct IssuedPairingToken {
 pub async fn create_pairing_token(
     pool: &database::Pool,
     labels: &database::types::ci::Labels,
+    code_rule: &database::types::ci::CodeRule,
     machine_name: Option<database::types::WorkerName>,
     ttl: database::queries::ci_workers::PairingTokenTtl,
 ) -> Result<IssuedPairingToken, Error> {
     let (token, digest) = generate_token()?;
     let labels = labels.clone();
+    let code_rule = code_rule.clone();
     let created = pool
         .write(async move |connection| {
             database::queries::ci_workers::create_pairing_token(
                 connection,
                 &digest,
                 &labels,
+                &code_rule,
                 machine_name.as_ref(),
                 ttl,
             )
