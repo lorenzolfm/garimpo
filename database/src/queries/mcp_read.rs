@@ -149,6 +149,82 @@ pub struct WorkerSummaryRow {
     pub accepting_work: bool,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
+    pub gate_kind: Option<crate::types::WorkerGateKind>,
+    pub gate_reason: Option<crate::types::ci::GateReason>,
+    pub gated_since: Option<time::OffsetDateTime>,
+    pub headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    pub headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    pub headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    pub headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    pub headroom_owner_active: Option<bool>,
+    pub headroom_reported_at: Option<time::OffsetDateTime>,
+    pub budget_leasing_enabled: Option<crate::types::Tautology>,
+    pub supports_budget_leasing: Option<crate::types::Tautology>,
+    pub budget_cores_millicores: Option<crate::types::PositiveInteger>,
+    pub budget_memory_mib: Option<crate::types::PositiveInteger>,
+    pub budget_max_jobs: Option<crate::types::PositiveSmallint>,
+    pub budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
+    pub code_rule: crate::types::WorkerCodeRule,
+    pub code_projects: Option<crate::types::ci::CodeProjects>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerSummaryGate {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+    pub since: time::OffsetDateTime,
+}
+
+impl WorkerSummaryRow {
+    pub fn gate(&self) -> Result<Option<WorkerSummaryGate>, crate::Error> {
+        match (self.status, self.gate_kind, &self.gate_reason, self.gated_since) {
+            (crate::types::WorkerStatus::Gated, Some(kind), Some(reason), Some(since)) => {
+                Ok(Some(WorkerSummaryGate { kind, reason: reason.clone(), since }))
+            },
+            (
+                crate::types::WorkerStatus::Online
+                | crate::types::WorkerStatus::Offline
+                | crate::types::WorkerStatus::Draining
+                | crate::types::WorkerStatus::Revoked,
+                None,
+                None,
+                None,
+            ) => Ok(None),
+            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!(
+                    "worker {} has inconsistent status={:?} and gate columns",
+                    *self.id, self.status
+                )
+                .into(),
+            ))),
+        }
+    }
+
+    pub fn live_headroom(
+        &self,
+        now: time::OffsetDateTime,
+    ) -> Result<crate::queries::ci_workers::LiveWorkerHeadroom, crate::Error> {
+        let stored = crate::queries::ci_workers::StoredWorkerHeadroom::from_columns(
+            self.id,
+            self.headroom_cores_free_millicores,
+            self.headroom_memory_available_mib,
+            self.headroom_root_disk_free_mib,
+            self.headroom_nix_store_disk_free_mib,
+            self.headroom_owner_active,
+            self.headroom_reported_at,
+        )?;
+        Ok(crate::queries::ci_workers::LiveWorkerHeadroom::resolve(self.status, stored, now))
+    }
+
+    pub fn budget(&self) -> Result<Option<crate::queries::ci_workers::WorkerBudget>, crate::Error> {
+        crate::queries::ci_workers::WorkerBudget::from_columns(
+            self.id,
+            self.budget_cores_millicores,
+            self.budget_memory_mib,
+            self.budget_max_jobs,
+            self.budget_memory_floor_mib,
+        )
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

@@ -51,6 +51,9 @@ pub struct RunDetail {
     pub run: database::queries::ci_runs::RunRecord,
     pub jobs: Vec<database::queries::ci_runs::JobRecord>,
     pub deploy_waits: database::queries::ci_runs::DeployWaits,
+    pub wait_reasons: database::queries::ci_runs::JobWaitReasons,
+    pub measured_sizes: database::queries::job_resources::JobMeasuredSizes,
+    pub expected_sizes: database::queries::job_resources::JobExpectedSizes,
     pub annotations: Vec<database::queries::ci_runs::RunAnnotationRecord>,
     pub mcp_actions: Vec<database::queries::mcp_actions::RunAction>,
 }
@@ -72,6 +75,9 @@ pub async fn get_run(
                 run: run.run,
                 jobs: run.jobs,
                 deploy_waits: run.deploy_waits,
+                wait_reasons: run.wait_reasons,
+                measured_sizes: run.measured_sizes,
+                expected_sizes: run.expected_sizes,
                 annotations: run.annotations,
                 mcp_actions,
             };
@@ -376,12 +382,29 @@ pub async fn lease_job(
     worker_id: database::types::WorkerId,
     lease_ttl: database::queries::ci_runs::LeaseTtl,
 ) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
+    lease_job_in_lane(
+        pool,
+        cipher,
+        worker_id,
+        lease_ttl,
+        database::queries::ci_runs::LeaseRequestLane::Any,
+    )
+    .await
+}
+
+pub async fn lease_job_in_lane(
+    pool: &database::Pool,
+    cipher: std::sync::Arc<seal::Cipher>,
+    worker_id: database::types::WorkerId,
+    lease_ttl: database::queries::ci_runs::LeaseTtl,
+    lane: database::queries::ci_runs::LeaseRequestLane,
+) -> Result<LeaseAssignmentOutcome, crate::ci_projects::SecretError> {
     let secret_limit = std::num::NonZeroU16::new(crate::ci_projects::SECRETS_PER_PROJECT_MAX)
         .unwrap_or_else(|| unreachable!());
     let assignment = pool
         .write(async move |connection| {
             let (leased, replaced) = database::queries::ci_runs::lease_with_replacements(
-                connection, worker_id, lease_ttl,
+                connection, worker_id, lease_ttl, lane,
             )
             .await?;
             let mut concluded_run_ids = Vec::new();
@@ -805,6 +828,14 @@ pub async fn complete_job_with_summary(
 ) -> Result<database::queries::ci_runs::CompleteJobOutcome, database::Error> {
     let completion = completion.clone();
     let summary_json = summary_json.cloned();
+    let resource_report = worker_stats.map(|stats| {
+        let from_cache =
+            stats.nix_builds.is_some_and(|counts| counts.built() == 0 && counts.cached() > 0);
+        database::queries::ci_runs::JobAttemptResourceReport {
+            usage: stats.resources.unwrap_or_default(),
+            from_cache,
+        }
+    });
     let (outcome, completed_metrics) = pool
         .write(async move |connection| {
             let outcome = database::queries::ci_runs::complete_job_with_summary(
@@ -815,6 +846,7 @@ pub async fn complete_job_with_summary(
                 &completion,
                 summary_json.as_ref(),
                 root_flake_has_x86_64_linux_checks,
+                resource_report.as_ref(),
             )
             .await?;
             let mut completed_metrics = None;
@@ -1025,6 +1057,20 @@ pub async fn complete_job_with_summary(
         crate::metrics::record_terminal_events(&events);
         if let Some(worker_stats) = worker_stats {
             crate::metrics::record_worker_job_stats(worker_target.as_target(), worker_stats);
+            if let Some(usage) = worker_stats.resources
+                && let database::queries::ci_runs::CompleteJobOutcome::Completed { ref job, .. } =
+                    outcome
+            {
+                crate::metrics::record_job_resource_usage(
+                    crate::metrics::JobResourceMetricTarget {
+                        project_slug: worker_target.as_target().project_slug,
+                        job_kind: job.kind,
+                        required_arch: job.required_arch,
+                        worker_name: worker_target.as_target().worker_name,
+                    },
+                    &usage,
+                );
+            }
         }
     }
     Ok(outcome)
@@ -1078,11 +1124,17 @@ pub async fn release_lease(
     job_id: database::types::JobId,
     lease_id: database::types::LeaseId,
     mode: database::queries::ci_runs::ReleaseLeaseMode,
+    gate_release: Option<database::queries::ci_runs::GateReleaseInput>,
 ) -> Result<database::queries::ci_runs::ReleaseLeaseOutcome, database::Error> {
     let (outcome, project_slug, events) = pool
         .write(async move |connection| {
-            let outcome = database::queries::ci_runs::release_lease_with_mode(
-                connection, worker_id, job_id, lease_id, mode,
+            let outcome = database::queries::ci_runs::release_lease_with_gate(
+                connection,
+                worker_id,
+                job_id,
+                lease_id,
+                mode,
+                gate_release.as_ref(),
             )
             .await?;
             let (project_slug, events) = match &outcome {

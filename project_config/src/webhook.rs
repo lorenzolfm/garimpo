@@ -490,9 +490,15 @@ pub struct PushEvent {
     commit_sha: String,
     before_sha: Option<String>,
     sender_login: Option<String>,
+    sender_is_bot: Option<bool>,
 }
 
 impl PushEvent {
+    #[must_use]
+    pub const fn sender_is_bot(&self) -> Option<bool> {
+        self.sender_is_bot
+    }
+
     #[must_use]
     pub fn repo_url(&self) -> &str {
         &self.repo_url
@@ -1203,6 +1209,7 @@ fn parse_push_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, WebhookParse
         commit_sha,
         before_sha,
         sender_login,
+        sender_is_bot: sender_is_bot(raw.sender.as_ref()),
     })))
 }
 
@@ -1361,11 +1368,7 @@ fn parse_pull_request_payload(payload: &[u8]) -> Result<ParsedWebhookEvent, Webh
         commit_sha: head.sha,
         action,
         sender_login,
-        sender_is_bot: match raw.sender.and_then(|sender| sender.account_type).as_deref() {
-            Some("Bot") => Some(true),
-            Some("User") => Some(false),
-            _ => None,
-        },
+        sender_is_bot: sender_is_bot(raw.sender.as_ref()),
         author_login,
     }))))
 }
@@ -1544,6 +1547,14 @@ fn extract_optional_repo_id(
     match raw_id {
         None => Ok(None),
         Some(value) => std::num::NonZeroU64::new(value).map(Some).ok_or(error),
+    }
+}
+
+fn sender_is_bot(sender: Option<&RawSender>) -> Option<bool> {
+    match sender?.account_type.as_deref() {
+        Some("Bot") => Some(true),
+        Some("User") => Some(false),
+        _ => None,
     }
 }
 

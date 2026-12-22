@@ -354,6 +354,18 @@ fn parse_worker_stats(
         raw.log_bytes_lost.map(features::metrics::LogBytesLost::try_new).transpose().map_err(
             |error| tonic::Status::invalid_argument(format!("stats.log_bytes_lost: {error}")),
         )?;
+    let resources = raw
+        .resources
+        .map(|usage| {
+            database::queries::job_resources::JobResourceUsage::try_from_raw(
+                usage.peak_memory_mib,
+                usage.cpu_time_ms,
+                usage.cpu_cores_millicores,
+                usage.wall_time_ms,
+            )
+            .map_err(|error| tonic::Status::invalid_argument(format!("stats.resources: {error}")))
+        })
+        .transpose()?;
     Ok(features::metrics::WorkerJobStats {
         nix_builds,
         eval_cache_status,
@@ -362,6 +374,7 @@ fn parse_worker_stats(
         build_duration,
         upload_duration,
         log_bytes_lost,
+        resources,
     })
 }
 
@@ -709,22 +722,221 @@ fn parse_new_jobs(
     Ok(parsed)
 }
 
-fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto::Worker {
-    let (status, paused, accepting_work, revoked_at) = match worker.lifecycle {
-        database::queries::ci_workers::WorkerLifecycle::Online { paused, accepting_work } => {
-            (crate::proto::WorkerStatus::Online, paused, accepting_work, None)
+fn proto_worker_gate_kind(kind: database::types::WorkerGateKind) -> crate::proto::WorkerGateKind {
+    match kind {
+        database::types::WorkerGateKind::Disk => crate::proto::WorkerGateKind::Disk,
+        database::types::WorkerGateKind::Inhibit => crate::proto::WorkerGateKind::Inhibit,
+        database::types::WorkerGateKind::Power => crate::proto::WorkerGateKind::Power,
+        database::types::WorkerGateKind::Idle => crate::proto::WorkerGateKind::Idle,
+        database::types::WorkerGateKind::TimeWindow => crate::proto::WorkerGateKind::TimeWindow,
+        database::types::WorkerGateKind::Process => crate::proto::WorkerGateKind::Process,
+        database::types::WorkerGateKind::Gpu => crate::proto::WorkerGateKind::Gpu,
+        database::types::WorkerGateKind::Memory => crate::proto::WorkerGateKind::Memory,
+        database::types::WorkerGateKind::ConflictUnit => crate::proto::WorkerGateKind::ConflictUnit,
+        database::types::WorkerGateKind::Custom => crate::proto::WorkerGateKind::Custom,
+    }
+}
+
+fn parse_worker_gate_kind(
+    kind: crate::proto::WorkerGateKind,
+) -> Result<database::types::WorkerGateKind, tonic::Status> {
+    match kind {
+        crate::proto::WorkerGateKind::Disk => Ok(database::types::WorkerGateKind::Disk),
+        crate::proto::WorkerGateKind::Inhibit => Ok(database::types::WorkerGateKind::Inhibit),
+        crate::proto::WorkerGateKind::Power => Ok(database::types::WorkerGateKind::Power),
+        crate::proto::WorkerGateKind::Idle => Ok(database::types::WorkerGateKind::Idle),
+        crate::proto::WorkerGateKind::TimeWindow => Ok(database::types::WorkerGateKind::TimeWindow),
+        crate::proto::WorkerGateKind::Process => Ok(database::types::WorkerGateKind::Process),
+        crate::proto::WorkerGateKind::Gpu => Ok(database::types::WorkerGateKind::Gpu),
+        crate::proto::WorkerGateKind::Memory => Ok(database::types::WorkerGateKind::Memory),
+        crate::proto::WorkerGateKind::ConflictUnit => {
+            Ok(database::types::WorkerGateKind::ConflictUnit)
         },
+        crate::proto::WorkerGateKind::Custom => Ok(database::types::WorkerGateKind::Custom),
+        crate::proto::WorkerGateKind::Unspecified => {
+            Err(tonic::Status::invalid_argument("gate.kind must be a known WorkerGateKind"))
+        },
+    }
+}
+
+fn parse_worker_gate_report(
+    gate: Option<crate::grpc::whole::public::WorkerGateState>,
+) -> Result<Option<database::queries::ci_workers::WorkerGateReport>, tonic::Status> {
+    let Some(crate::grpc::whole::public::WorkerGateState { kind, reason, since }) = gate else {
+        return Ok(None);
+    };
+    if let Some(timestamp) = since {
+        tracing::trace!(
+            seconds = timestamp.seconds,
+            nanos = timestamp.nanos,
+            "worker supplied gate timestamp; server uses database time"
+        );
+    }
+    let kind = parse_worker_gate_kind(kind)?;
+    let reason = database::types::ci::GateReason::parse(&reason)
+        .map_err(|error| tonic::Status::invalid_argument(format!("gate.reason: {error}")))?;
+    Ok(Some(database::queries::ci_workers::WorkerGateReport { kind, reason }))
+}
+
+fn parse_worker_headroom_report(
+    headroom: Option<crate::grpc::whole::public::WorkerHeadroomReport>,
+) -> Result<Option<database::queries::ci_workers::WorkerHeadroom>, tonic::Status> {
+    let Some(report) = headroom else {
+        return Ok(None);
+    };
+    database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+        report.cores_free_millicores,
+        report.memory_available_mib,
+        report.root_disk_free_mib,
+        report.nix_store_disk_free_mib,
+        report.owner_active,
+    )
+    .map_err(|error| tonic::Status::invalid_argument(format!("headroom: {error}")))
+}
+
+fn parse_worker_budget(
+    budget: Option<crate::grpc::whole::public::WorkerBudget>,
+) -> Result<Option<database::queries::ci_workers::WorkerBudget>, tonic::Status> {
+    let Some(budget) = budget else {
+        return Ok(None);
+    };
+    let max_jobs = budget
+        .max_jobs
+        .map(|raw| {
+            u16::try_from(raw)
+                .map_err(|_| tonic::Status::invalid_argument("budget max_jobs must be in 1..=32"))
+        })
+        .transpose()?;
+    database::queries::ci_workers::WorkerBudget::try_from_raw(
+        budget.cores_millicores,
+        budget.memory_mib,
+        max_jobs,
+        budget.memory_floor_mib,
+    )
+    .map(Some)
+    .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
+}
+
+fn proto_worker_budget(
+    budget: Option<database::queries::ci_workers::WorkerBudget>,
+) -> Option<crate::proto::WorkerBudget> {
+    budget.map(|budget| crate::proto::WorkerBudget {
+        cores_millicores: budget.cores_millicores_u32(),
+        memory_mib: budget.memory_mib_u32(),
+        max_jobs: Some(u32::from(budget.max_jobs_u16())),
+        memory_floor_mib: Some(budget.memory_floor_mib_u32()),
+    })
+}
+
+fn proto_worker_headroom(
+    live: database::queries::ci_workers::LiveWorkerHeadroom,
+) -> Option<crate::proto::WorkerHeadroom> {
+    match live {
+        database::queries::ci_workers::LiveWorkerHeadroom::Unknown => None,
+        database::queries::ci_workers::LiveWorkerHeadroom::Stale { reported_at, .. } => {
+            Some(crate::proto::WorkerHeadroom {
+                cores_free_millicores: None,
+                memory_available_mib: None,
+                root_disk_free_mib: None,
+                nix_store_disk_free_mib: None,
+                owner_active: None,
+                reported_at: Some(crate::grpc::timestamp(reported_at)),
+                stale: true,
+            })
+        },
+        database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+            headroom, reported_at, ..
+        } => Some(crate::proto::WorkerHeadroom {
+            cores_free_millicores: headroom.cores_free_millicores().map(|v| {
+                u32::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
+            }),
+            memory_available_mib: headroom.memory_available_mib().map(|v| {
+                u32::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeInteger fits in u32"))
+            }),
+            root_disk_free_mib: headroom.root_disk_free_mib().map(|v| {
+                u64::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"))
+            }),
+            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib().map(|v| {
+                u64::try_from(*v).unwrap_or_else(|_| unreachable!("NonNegativeBigint fits in u64"))
+            }),
+            owner_active: headroom.owner_active(),
+            reported_at: Some(crate::grpc::timestamp(reported_at)),
+            stale: false,
+        }),
+    }
+}
+
+pub(super) fn proto_job_resource_usage(
+    usage: database::queries::job_resources::JobResourceUsage,
+) -> crate::proto::JobResourceUsage {
+    crate::proto::JobResourceUsage {
+        peak_memory_mib: usage.peak_memory_mib().map(|v| {
+            u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
+        }),
+        cpu_time_ms: usage.cpu_time_ms().map(|v| {
+            u64::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveBigint fits in u64"))
+        }),
+        cpu_cores_millicores: usage.cpu_cores_millicores().map(|v| {
+            u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"))
+        }),
+        wall_time_ms: usage.wall_time_ms().map(|v| {
+            u64::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveBigint fits in u64"))
+        }),
+    }
+}
+
+pub(super) fn proto_job_expected_size(
+    expected: database::queries::job_resources::JobExpectedSize,
+) -> crate::proto::JobExpectedSize {
+    let map_source = |source| match source {
+        database::queries::job_resources::ExpectedSizeSource::Default => {
+            crate::proto::JobExpectedSizeSource::Default.into()
+        },
+        database::queries::job_resources::ExpectedSizeSource::Measured => {
+            crate::proto::JobExpectedSizeSource::Measured.into()
+        },
+    };
+    crate::proto::JobExpectedSize {
+        memory_mib: expected.memory_mib(),
+        cores_millicores: expected.cores_millicores(),
+        memory_sample_count: expected.memory_sample_count(),
+        cores_sample_count: expected.cores_sample_count(),
+        memory_source: map_source(expected.memory_source()),
+        cores_source: map_source(expected.cores_source()),
+    }
+}
+
+fn proto_worker(
+    worker: &database::queries::ci_workers::Worker,
+    now: time::OffsetDateTime,
+) -> crate::proto::Worker {
+    let (status, paused, accepting_work, revoked_at, gate) = match &worker.lifecycle {
+        database::queries::ci_workers::WorkerLifecycle::Online { paused, accepting_work } => {
+            (crate::proto::WorkerStatus::Online, *paused, *accepting_work, None, None)
+        },
+        database::queries::ci_workers::WorkerLifecycle::Gated { paused, gate } => (
+            crate::proto::WorkerStatus::Gated,
+            *paused,
+            false,
+            None,
+            Some(crate::proto::WorkerGateState {
+                kind: proto_worker_gate_kind(gate.kind).into(),
+                reason: gate.reason.as_str().to_owned(),
+                since: Some(crate::grpc::timestamp(gate.since)),
+            }),
+        ),
         database::queries::ci_workers::WorkerLifecycle::Offline { paused } => {
-            (crate::proto::WorkerStatus::Offline, paused, false, None)
+            (crate::proto::WorkerStatus::Offline, *paused, false, None, None)
         },
         database::queries::ci_workers::WorkerLifecycle::Draining { paused } => {
-            (crate::proto::WorkerStatus::Draining, paused, false, None)
+            (crate::proto::WorkerStatus::Draining, *paused, false, None, None)
         },
         database::queries::ci_workers::WorkerLifecycle::Revoked { paused, revoked_at } => (
             crate::proto::WorkerStatus::Revoked,
-            paused,
+            *paused,
             false,
-            Some(crate::grpc::timestamp(revoked_at)),
+            Some(crate::grpc::timestamp(*revoked_at)),
+            None,
         ),
     };
     let os = match worker.target.os() {
@@ -777,7 +989,47 @@ fn proto_worker(worker: &database::queries::ci_workers::Worker) -> crate::proto:
             .blocked_ci_slots
             .as_ref()
             .map(|hold| hold.by().as_str().to_owned()),
+        gate,
+        headroom: proto_worker_headroom(worker.live_headroom(now)),
+        budget_leasing: worker.scheduling.is_budget_enabled(),
+        budget: proto_worker_budget(worker.scheduling.budget()),
+        supports_budget_leasing: worker.supports_budget_leasing,
+        code_rule: Some(proto_code_rule(&worker.code_rule)),
     }
+}
+
+fn proto_code_rule(rule: &database::types::ci::CodeRule) -> crate::proto::WorkerCodeRule {
+    let rule = match rule {
+        database::types::ci::CodeRule::AnyRun => crate::proto::worker_code_rule::Rule::AnyRun(()),
+        database::types::ci::CodeRule::PersonPushed => {
+            crate::proto::worker_code_rule::Rule::PersonPushed(())
+        },
+        database::types::ci::CodeRule::NamedProjects(projects) => {
+            crate::proto::worker_code_rule::Rule::NamedProjects(crate::proto::ProjectNames {
+                projects: projects.to_strings(),
+            })
+        },
+    };
+    crate::proto::WorkerCodeRule { rule: Some(rule) }
+}
+
+fn parse_code_rule(
+    rule: Option<crate::grpc::whole::public::WorkerCodeRule>,
+) -> Result<Option<database::types::ci::CodeRule>, tonic::Status> {
+    rule.map(|rule| match rule.rule {
+        crate::grpc::whole::public::worker_code_rule::Rule::AnyRun(()) => {
+            Ok(database::types::ci::CodeRule::AnyRun)
+        },
+        crate::grpc::whole::public::worker_code_rule::Rule::PersonPushed(()) => {
+            Ok(database::types::ci::CodeRule::PersonPushed)
+        },
+        crate::grpc::whole::public::worker_code_rule::Rule::NamedProjects(named) => {
+            database::types::ci::CodeProjects::parse(named.projects)
+                .map(database::types::ci::CodeRule::NamedProjects)
+                .map_err(|error| tonic::Status::invalid_argument(format!("code_rule: {error}")))
+        },
+    })
+    .transpose()
 }
 
 fn proto_arch(arch: database::types::WorkerArch) -> crate::proto::WorkerArch {
@@ -1337,12 +1589,19 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         finished_at,
         updated_at: Some(crate::grpc::timestamp(job.updated_at)),
         public_id: Some(job.public_id.to_string()),
+        wait_reason: None,
+        placement: job.placement.as_deref().map(str::to_owned),
+        measured_size: None,
+        expected_size: None,
     }
 }
 
 fn proto_run_jobs(
     run: &database::queries::ci_runs::RunRecord,
     jobs: &[database::queries::ci_runs::JobRecord],
+    wait_reasons: &database::queries::ci_runs::JobWaitReasons,
+    measured_sizes: &database::queries::job_resources::JobMeasuredSizes,
+    expected_sizes: &database::queries::job_resources::JobExpectedSizes,
 ) -> Vec<crate::proto::Job> {
     assert!(jobs.len() <= usize::from(database::queries::ci_runs::RUN_JOBS_MAX));
     let dependency_skipped = database::queries::ci_runs::dependency_skipped_job_ids(run, jobs);
@@ -1352,7 +1611,16 @@ fn proto_run_jobs(
             let mut mapped = proto_job(job);
             if dependency_skipped.contains(&job.id) {
                 mapped.state = crate::proto::JobState::Skipped.into();
+            } else {
+                mapped.wait_reason = wait_reasons.get(&job.id).cloned();
             }
+            mapped.measured_size =
+                measured_sizes.get(&job.id).copied().map(proto_job_resource_usage);
+            let expected = expected_sizes
+                .get(&(job.name.clone(), job.required_arch))
+                .copied()
+                .unwrap_or_else(database::queries::job_resources::JobExpectedSize::default_slot);
+            mapped.expected_size = Some(proto_job_expected_size(expected));
             mapped
         })
         .collect();
@@ -1465,7 +1733,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             .ok()
             .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
             .ok_or_else(|| tonic::Status::invalid_argument("max_concurrency must be in 1..=256"))?;
-        let outcome = features::ci_workers::pair_worker(
+        let budget = parse_worker_budget(request.budget)?;
+        let outcome = features::ci_workers::pair_worker_with_budget(
             &self.state.database,
             &request.pairing_token,
             name,
@@ -1475,13 +1744,15 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             labels,
             max_concurrency,
             request.accepting_work,
+            budget,
+            request.supports_budget_leasing,
         )
         .await
         .map_err(|error| worker_feature_status(&error))?;
         match outcome {
             features::ci_workers::PairOutcome::Paired { worker, bearer_token } => {
                 Ok(tonic::Response::new(crate::proto::PairResponse {
-                    worker: Some(proto_worker(&worker)),
+                    worker: Some(proto_worker(&worker, worker.last_heartbeat_at)),
                     bearer_token: (*bearer_token).clone(),
                 }))
             },
@@ -1500,6 +1771,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             },
             features::ci_workers::PairOutcome::TooManyLabels => {
                 Err(tonic::Status::invalid_argument("merged worker labels exceed 32"))
+            },
+            features::ci_workers::PairOutcome::DeployBudgetUnsupported => {
+                Err(tonic::Status::invalid_argument("deploy workers cannot use budget leasing"))
             },
         }
     }
@@ -1527,6 +1801,13 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         );
         let hardware = parse_hardware(&request.hardware)?;
         let capabilities = parse_capabilities(&request.capabilities)?;
+        let gate = parse_worker_gate_report(request.gate)?;
+        let headroom = parse_worker_headroom_report(request.headroom)?;
+        if gate.is_some() && request.accepting_work {
+            return Err(tonic::Status::invalid_argument(
+                "gated worker must not report accepting_work = true",
+            ));
+        }
         if request.rooted_run_ids.len() > usize::from(u16::MAX) {
             return Err(tonic::Status::invalid_argument("too many rooted runs"));
         }
@@ -1538,7 +1819,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     .map_err(|_| tonic::Status::invalid_argument("invalid rooted run id"))
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let (outcome, release) = features::ci_workers::heartbeat(
+        let (outcome, release) = features::ci_workers::heartbeat_with_budget(
             &self.state.database,
             worker.id,
             hardware,
@@ -1546,6 +1827,9 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             request.accepting_work,
             blocked_ci_slots,
             rooted_runs,
+            gate,
+            headroom,
+            request.supports_budget_leasing,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -1555,10 +1839,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                     worker.lifecycle,
                     database::queries::ci_workers::WorkerLifecycle::Draining { .. }
                 );
+                let build_concurrency_limit =
+                    u32::from(worker.effective_build_concurrency(worker.last_heartbeat_at));
                 Ok(tonic::Response::new(crate::proto::HeartbeatResponse {
                     release_rooted_run_ids: release.into_iter().map(|id| *id).collect(),
-                    worker: Some(proto_worker(&worker)),
+                    worker: Some(proto_worker(&worker, worker.last_heartbeat_at)),
                     drain_requested,
+                    dedicated_lanes: true,
+                    build_concurrency_limit: Some(build_concurrency_limit),
                 }))
             },
             database::queries::ci_workers::HeartbeatOutcome::NotFound
@@ -1593,11 +1881,24 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             };
             let lease_ttl = database::queries::ci_runs::LeaseTtl::try_new(ttl_duration)
                 .map_err(|error| tonic::Status::invalid_argument(format!("lease_ttl: {error}")))?;
-            let outcome = features::ci_runs::lease_job(
+            let lane = match request.lane.map(|input| input.lane) {
+                None => database::queries::ci_runs::LeaseRequestLane::Any,
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::Build(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::Build
+                },
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::NixEval(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::NixEval
+                },
+                Some(crate::grpc::whole::public::lease_lane_input::Lane::CachedBuild(())) => {
+                    database::queries::ci_runs::LeaseRequestLane::CachedBuild
+                },
+            };
+            let outcome = features::ci_runs::lease_job_in_lane(
                 &self.state.database,
                 std::sync::Arc::clone(&self.state.cipher),
                 worker.id,
                 lease_ttl,
+                lane,
             )
             .await
             .map_err(|error| secret_feature_status(&error, crate::grpc::retried_database_status))?;
@@ -1786,6 +2087,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
+                        assigned_cores: leased.assigned_cores.map(std::num::NonZeroU32::get),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -1896,17 +2198,57 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         async move {
             let lease_id = database::types::LeaseId::try_from(request.lease_id)
                 .map_err(|_| tonic::Status::invalid_argument("lease_id must be positive"))?;
-            let mode = if request.refund_attempt {
-                database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt
-            } else {
-                database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt
+            let mode = match (request.refund_attempt, request.require_build_slot) {
+                (false, false) => database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt,
+                (true, false) => database::queries::ci_runs::ReleaseLeaseMode::RefundAttempt,
+                (true, true) => database::queries::ci_runs::ReleaseLeaseMode::DemoteToBuildSlot,
+                (false, true) => {
+                    return Err(tonic::Status::invalid_argument(
+                        "require_build_slot requires refund_attempt",
+                    ));
+                },
             };
+            let gate_report = parse_worker_gate_report(request.gate_release)?;
+            let disk_free_mib = request
+                .disk_free_mib
+                .map(|raw| {
+                    i64::try_from(raw)
+                        .ok()
+                        .and_then(|value| database::types::NonNegativeBigint::try_from(value).ok())
+                        .ok_or_else(|| {
+                            tonic::Status::invalid_argument("disk_free_mib out of range")
+                        })
+                })
+                .transpose()?;
+            if gate_report.is_none() && disk_free_mib.is_some() {
+                return Err(tonic::Status::invalid_argument(
+                    "disk_free_mib requires a disk gate_release",
+                ));
+            }
+            if gate_report.is_some()
+                && mode != database::queries::ci_runs::ReleaseLeaseMode::ConsumeAttempt
+            {
+                return Err(tonic::Status::invalid_argument(
+                    "gate_release cannot be combined with refund_attempt or require_build_slot",
+                ));
+            }
+            let gate_release = gate_report
+                .map(|report| {
+                    database::queries::ci_runs::GateReleaseInput::try_new(
+                        report.kind,
+                        report.reason,
+                        disk_free_mib,
+                    )
+                    .map_err(|error| tonic::Status::invalid_argument(error.to_string()))
+                })
+                .transpose()?;
             match features::ci_runs::release_lease(
                 &self.state.database,
                 worker.id,
                 job_id,
                 lease_id,
                 mode,
+                gate_release,
             )
             .await
             .map_err(|error| crate::grpc::retried_database_status(&error))?
@@ -1920,7 +2262,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                 })),
                 database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported => {
                     Err(tonic::Status::invalid_argument(
-                        "refund_attempt is only valid for nix_eval jobs",
+                        "refund_attempt is only valid for nix_eval jobs or cached_build demotions",
                     ))
                 },
                 database::queries::ci_runs::ReleaseLeaseOutcome::StaleLease => {
@@ -3012,7 +3354,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const GET_PROJECT_PERFORMANCE_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const CREATE_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
-    const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
+    const SWEEP_INSIGHTS_TRANSACTIONS: database::Budget =
+        database::Budget::of(features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX);
     const HANDOFF_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const DISMISS_INSIGHT_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const LIST_WEBHOOK_DELIVERIES_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -3039,9 +3382,11 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         };
         let ttl = database::queries::ci_workers::PairingTokenTtl::try_new(duration)
             .map_err(|error| tonic::Status::invalid_argument(format!("ttl: {error}")))?;
+        let code_rule = parse_code_rule(request.code_rule)?.unwrap_or_default();
         let issued = features::ci_workers::create_pairing_token(
             &self.state.database,
             &labels,
+            &code_rule,
             machine_name,
             ttl,
         )
@@ -3063,11 +3408,12 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             features::ci_workers::LIST_LIMIT_DEFAULT,
             features::ci_workers::LIST_LIMIT_MAX,
         )?;
-        let workers = features::ci_workers::list_workers(&self.state.database, limit)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let (workers, now) =
+            features::ci_workers::list_workers_with_time(&self.state.database, limit)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListWorkersResponse {
-            workers: workers.iter().map(proto_worker).collect(),
+            workers: workers.iter().map(|worker| proto_worker(worker, now)).collect(),
         }))
     }
 
@@ -3094,21 +3440,53 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .map(|list| database::types::ci::Labels::parse(list.labels))
             .transpose()
             .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+        let budget = parse_worker_budget(request.budget)?;
+        let scheduling = match (request.clear_budget, budget, request.budget_leasing) {
+            (true, Some(_), _) => {
+                return Err(tonic::Status::invalid_argument(
+                    "cannot set budget and clear_budget together",
+                ));
+            },
+            (true, None, Some(true)) => {
+                return Err(tonic::Status::invalid_argument(
+                    "cannot enable budget_leasing and clear_budget together",
+                ));
+            },
+            (true, None, None | Some(false)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
+            },
+            (false, Some(budget), enable) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
+            },
+            (false, None, Some(true)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
+            },
+            (false, None, Some(false)) => {
+                database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
+            },
+            (false, None, None) => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
+        };
         let patch = database::queries::ci_workers::WorkerUpdate {
             paused: request.paused,
             max_concurrency,
             labels,
             drain: request.drain,
             fallback: None,
+            code_rule: parse_code_rule(request.code_rule)?,
+            scheduling,
         };
-        match features::ci_workers::update_worker(&self.state.database, worker_id, &patch)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?
-        {
+        let (outcome, now) =
+            features::ci_workers::update_worker_with_time(&self.state.database, worker_id, &patch)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
             database::queries::ci_workers::UpdateWorkerOutcome::Updated(worker) => {
                 Ok(tonic::Response::new(crate::proto::UpdateWorkerResponse {
-                    worker: Some(proto_worker(&worker)),
+                    worker: Some(proto_worker(&worker, now)),
                 }))
+            },
+            database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(reason) => {
+                Err(tonic::Status::invalid_argument(reason))
             },
             database::queries::ci_workers::UpdateWorkerOutcome::NotFound => {
                 Err(tonic::Status::not_found("worker not found"))
@@ -3125,13 +3503,14 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     ) -> Result<tonic::Response<crate::proto::RevokeWorkerResponse>, tonic::Status> {
         let worker_id = database::types::WorkerId::try_from(request.into_inner().worker_id)
             .map_err(|_| tonic::Status::invalid_argument("worker_id must be positive"))?;
-        match features::ci_workers::revoke_worker(&self.state.database, worker_id)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?
-        {
+        let (outcome, now) =
+            features::ci_workers::revoke_worker_with_time(&self.state.database, worker_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
             database::queries::ci_workers::RevokeWorkerOutcome::Revoked(worker) => {
                 Ok(tonic::Response::new(crate::proto::RevokeWorkerResponse {
-                    worker: Some(proto_worker(&worker)),
+                    worker: Some(proto_worker(&worker, now)),
                 }))
             },
             database::queries::ci_workers::RevokeWorkerOutcome::AlreadyRevoked => {
@@ -3739,7 +4118,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 features::ci_runs::GetRunOutcome::Found(found) => {
                     Ok(tonic::Response::new(crate::proto::GetRunResponse {
                         run: Some(proto_run(&found.run)),
-                        jobs: proto_run_jobs(&found.run, &found.jobs),
+                        jobs: proto_run_jobs(
+                            &found.run,
+                            &found.jobs,
+                            &found.wait_reasons,
+                            &found.measured_sizes,
+                            &found.expected_sizes,
+                        ),
                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(&found.deploy_waits),
                         mcp_actions: found
                             .mcp_actions
@@ -4032,7 +4417,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 database::queries::ci_runs::RerunRunOutcome::Requeued(requeued) => {
                     Ok(tonic::Response::new(crate::proto::RerunRunResponse {
                         run: Some(proto_run(&requeued.run)),
-                        jobs: proto_run_jobs(&requeued.run, &requeued.jobs),
+                        jobs: proto_run_jobs(
+                            &requeued.run,
+                            &requeued.jobs,
+                            &requeued.wait_reasons,
+                            &requeued.measured_sizes,
+                            &requeued.expected_sizes,
+                        ),
                     }))
                 },
                 database::queries::ci_runs::RerunRunOutcome::NotFound => {
@@ -4152,7 +4543,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
             let first_response = crate::proto::WatchRunResponse {
                 run: Some(proto_run(&first.run)),
-                jobs: proto_run_jobs(&first.run, &first.jobs),
+                jobs: proto_run_jobs(
+                    &first.run,
+                    &first.jobs,
+                    &first.wait_reasons,
+                    &first.measured_sizes,
+                    &first.expected_sizes,
+                ),
                 job_ids_waiting_for_deploy_worker: proto_deploy_waits(&first.deploy_waits),
                 annotations: first.annotations.iter().map(proto_run_annotation).collect(),
             };
@@ -4173,7 +4570,13 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                     let active = watcher.into_active();
                                     let response = crate::proto::WatchRunResponse {
                                         run: Some(proto_run(&next.run)),
-                                        jobs: proto_run_jobs(&next.run, &next.jobs),
+                                        jobs: proto_run_jobs(
+                                            &next.run,
+                                            &next.jobs,
+                                            &next.wait_reasons,
+                                            &next.measured_sizes,
+                                            &next.expected_sizes,
+                                        ),
                                         job_ids_waiting_for_deploy_worker: proto_deploy_waits(
                                             &next.deploy_waits,
                                         ),
@@ -5181,6 +5584,7 @@ fn proto_daily_duration(
 fn proto_worker_status(status: database::types::WorkerStatus) -> i32 {
     let value = match status {
         database::types::WorkerStatus::Online => crate::proto::WorkerStatus::Online,
+        database::types::WorkerStatus::Gated => crate::proto::WorkerStatus::Gated,
         database::types::WorkerStatus::Offline => crate::proto::WorkerStatus::Offline,
         database::types::WorkerStatus::Draining => crate::proto::WorkerStatus::Draining,
         database::types::WorkerStatus::Revoked => crate::proto::WorkerStatus::Revoked,
@@ -5793,6 +6197,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: finished_at,
@@ -5870,6 +6275,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: now,
@@ -5969,7 +6375,16 @@ mod tests {
             ),
         ];
 
-        let mapped_failed = super::proto_run_jobs(&failed_run, &jobs);
+        let empty_waits = database::queries::ci_runs::JobWaitReasons::new();
+        let empty_measured = database::queries::job_resources::JobMeasuredSizes::new();
+        let empty_expected = database::queries::job_resources::JobExpectedSizes::new();
+        let mapped_failed = super::proto_run_jobs(
+            &failed_run,
+            &jobs,
+            &empty_waits,
+            &empty_measured,
+            &empty_expected,
+        );
         assert_eq!(mapped_failed[0].state, i32::from(crate::proto::JobState::Failed));
         assert_eq!(mapped_failed[1].state, i32::from(crate::proto::JobState::Skipped));
         assert_eq!(mapped_failed[2].state, i32::from(crate::proto::JobState::Skipped));
@@ -5977,7 +6392,13 @@ mod tests {
         assert_eq!(mapped_failed[4].state, i32::from(crate::proto::JobState::Cancelled));
         assert_eq!(mapped_failed[5].state, i32::from(crate::proto::JobState::Cancelled));
 
-        let mapped_cancelled = super::proto_run_jobs(&cancelled_run, &jobs);
+        let mapped_cancelled = super::proto_run_jobs(
+            &cancelled_run,
+            &jobs,
+            &empty_waits,
+            &empty_measured,
+            &empty_expected,
+        );
         assert_eq!(mapped_cancelled[1].state, i32::from(crate::proto::JobState::Cancelled));
         assert_eq!(mapped_cancelled[2].state, i32::from(crate::proto::JobState::Skipped));
         assert_eq!(mapped_cancelled[4].state, i32::from(crate::proto::JobState::Cancelled));

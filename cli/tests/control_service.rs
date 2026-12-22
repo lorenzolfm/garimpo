@@ -93,6 +93,10 @@ fn sample_job(
         updated_at: Some(ts(1_766_000_090)),
         replaced_by_run_id: None,
         public_id: Some("job_public_1".to_owned()),
+        wait_reason: None,
+        placement: None,
+        measured_size: None,
+        expected_size: None,
     }
 }
 

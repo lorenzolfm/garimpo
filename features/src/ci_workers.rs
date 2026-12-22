@@ -47,17 +47,20 @@ pub struct IssuedPairingToken {
 pub async fn create_pairing_token(
     pool: &database::Pool,
     labels: &database::types::ci::Labels,
+    code_rule: &database::types::ci::CodeRule,
     machine_name: Option<database::types::WorkerName>,
     ttl: database::queries::ci_workers::PairingTokenTtl,
 ) -> Result<IssuedPairingToken, Error> {
     let (token, digest) = generate_token()?;
     let labels = labels.clone();
+    let code_rule = code_rule.clone();
     let created = pool
         .write(async move |connection| {
             database::queries::ci_workers::create_pairing_token(
                 connection,
                 &digest,
                 &labels,
+                &code_rule,
                 machine_name.as_ref(),
                 ttl,
             )
@@ -70,7 +73,7 @@ pub async fn create_pairing_token(
 #[must_use]
 pub enum PairOutcome {
     Paired {
-        worker: database::queries::ci_workers::Worker,
+        worker: Box<database::queries::ci_workers::Worker>,
         bearer_token: zeroize::Zeroizing<String>,
     },
     InvalidToken,
@@ -79,8 +82,13 @@ pub enum PairOutcome {
     MachineMismatch,
     NameTaken,
     TooManyLabels,
+    DeployBudgetUnsupported,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker pairing takes target, hardware, capabilities, labels, and concurrency"
+)]
 pub async fn pair_worker(
     pool: &database::Pool,
     pairing_token: &str,
@@ -91,6 +99,39 @@ pub async fn pair_worker(
     labels: database::types::ci::Labels,
     max_concurrency: database::types::ci::MaxConcurrency,
     accepting_work: bool,
+) -> Result<PairOutcome, Error> {
+    pair_worker_with_budget(
+        pool,
+        pairing_token,
+        name,
+        target,
+        hardware,
+        capabilities,
+        labels,
+        max_concurrency,
+        accepting_work,
+        None,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "worker pairing takes target, hardware, capabilities, labels, concurrency, and budget"
+)]
+pub async fn pair_worker_with_budget(
+    pool: &database::Pool,
+    pairing_token: &str,
+    name: database::types::WorkerName,
+    target: database::types::ci::WorkerTarget,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    labels: database::types::ci::Labels,
+    max_concurrency: database::types::ci::MaxConcurrency,
+    accepting_work: bool,
+    budget: Option<database::queries::ci_workers::WorkerBudget>,
+    supports_budget_leasing: bool,
 ) -> Result<PairOutcome, Error> {
     let (bearer_token, worker_token_digest) = generate_token()?;
     let pairing_token_digest =
@@ -105,6 +146,8 @@ pub async fn pair_worker(
         labels,
         max_concurrency,
         accepting_work,
+        budget,
+        supports_budget_leasing,
     };
     let paired = pool
         .write(async move |connection| {
@@ -113,7 +156,7 @@ pub async fn pair_worker(
         .await?;
     Ok(match paired {
         database::queries::ci_workers::PairWorkerOutcome::Paired(worker) => {
-            PairOutcome::Paired { worker, bearer_token }
+            PairOutcome::Paired { worker: Box::new(worker), bearer_token }
         },
         database::queries::ci_workers::PairWorkerOutcome::InvalidToken => PairOutcome::InvalidToken,
         database::queries::ci_workers::PairWorkerOutcome::TokenExpired => PairOutcome::TokenExpired,
@@ -126,6 +169,9 @@ pub async fn pair_worker(
         database::queries::ci_workers::PairWorkerOutcome::NameTaken => PairOutcome::NameTaken,
         database::queries::ci_workers::PairWorkerOutcome::TooManyLabels => {
             PairOutcome::TooManyLabels
+        },
+        database::queries::ci_workers::PairWorkerOutcome::DeployBudgetUnsupported => {
+            PairOutcome::DeployBudgetUnsupported
         },
     })
 }
@@ -155,6 +201,10 @@ pub async fn authenticate_worker(
     })
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat carries worker state, roots, gate, and live headroom"
+)]
 pub async fn heartbeat(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
@@ -163,18 +213,57 @@ pub async fn heartbeat(
     accepting_work: bool,
     blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
     rooted_runs: Vec<database::types::RunId>,
+    gate: Option<database::queries::ci_workers::WorkerGateReport>,
+    headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
+) -> Result<
+    (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
+    database::Error,
+> {
+    heartbeat_with_budget(
+        pool,
+        worker_id,
+        hardware,
+        capabilities,
+        accepting_work,
+        blocked_ci_slots,
+        rooted_runs,
+        gate,
+        headroom,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat carries worker state, roots, gate, live headroom, and budget capability"
+)]
+pub async fn heartbeat_with_budget(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    hardware: database::queries::ci_workers::WorkerHardware,
+    capabilities: database::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+    blocked_ci_slots: Option<database::queries::ci_workers::BlockedCiSlots>,
+    rooted_runs: Vec<database::types::RunId>,
+    gate: Option<database::queries::ci_workers::WorkerGateReport>,
+    headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
+    supports_budget_leasing: bool,
 ) -> Result<
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
     database::Error,
 > {
     pool.write(async move |connection| {
-        let outcome = database::queries::ci_workers::heartbeat(
+        let outcome = database::queries::ci_workers::heartbeat_with_gate_and_budget(
             connection,
             worker_id,
             hardware,
             capabilities,
             accepting_work,
             blocked_ci_slots.as_ref(),
+            gate.as_ref(),
+            headroom.as_ref(),
+            supports_budget_leasing,
         )
         .await?;
         if rooted_runs.is_empty()
@@ -203,6 +292,18 @@ pub async fn list_workers(
     .await
 }
 
+pub async fn list_workers_with_time(
+    pool: &database::Pool,
+    limit: std::num::NonZeroU16,
+) -> Result<(Vec<database::queries::ci_workers::Worker>, time::OffsetDateTime), database::Error> {
+    pool.read(async move |connection| {
+        let now = connection.now().get();
+        let workers = database::queries::ci_workers::list_workers(connection, limit).await?;
+        Ok((workers, now))
+    })
+    .await
+}
+
 pub async fn update_worker(
     pool: &database::Pool,
     worker_id: database::types::WorkerId,
@@ -211,6 +312,24 @@ pub async fn update_worker(
     let patch = patch.clone();
     pool.write(async move |connection| {
         database::queries::ci_workers::update_worker(connection, worker_id, &patch).await
+    })
+    .await
+}
+
+pub async fn update_worker_with_time(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    patch: &database::queries::ci_workers::WorkerUpdate,
+) -> Result<
+    (database::queries::ci_workers::UpdateWorkerOutcome, time::OffsetDateTime),
+    database::Error,
+> {
+    let patch = patch.clone();
+    pool.write(async move |connection| {
+        let now = connection.now().get();
+        let outcome =
+            database::queries::ci_workers::update_worker(connection, worker_id, &patch).await?;
+        Ok((outcome, now))
     })
     .await
 }
@@ -242,6 +361,27 @@ pub async fn revoke_worker(
         .await?;
     crate::metrics::record_terminal_events(&events);
     Ok(outcome)
+}
+
+pub async fn revoke_worker_with_time(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+) -> Result<
+    (database::queries::ci_workers::RevokeWorkerOutcome, time::OffsetDateTime),
+    database::Error,
+> {
+    let (outcome, now, events) = pool
+        .write(async move |connection| {
+            let now = connection.now().get();
+            let outcome =
+                database::queries::ci_workers::revoke_worker_detailed(connection, worker_id)
+                    .await?;
+            let (outcome, events) = finish_revoke(connection, outcome).await?;
+            Ok((outcome, now, events))
+        })
+        .await?;
+    crate::metrics::record_terminal_events(&events);
+    Ok((outcome, now))
 }
 
 pub async fn revoke_worker_by_name(

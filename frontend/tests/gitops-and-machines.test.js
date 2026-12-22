@@ -945,6 +945,7 @@ describe("machines page", () => {
     assert.equal(formatMib(512), "512 MiB");
     assert.equal(formatMib("2048"), "2.0 GiB");
     assert.equal(workerStatusTone("online"), "ok");
+    assert.equal(workerStatusTone("gated"), "warning");
     assert.equal(workerStatusTone("draining"), "warning");
     assert.equal(workerStatusTone("revoked"), "error");
     assert.equal(workerStatusTone("offline"), "neutral");
@@ -1120,7 +1121,7 @@ describe("machines page", () => {
     assert.match(body, /nixosModules\.garimpo-worker/);
     assert.match(body, /darwinModules\.garimpo-worker/);
     assert.match(body, /sops --set/);
-    assert.match(body, /availabilityGate\.enable = false/);
+    assert.doesNotMatch(body, /availabilityGate\.enable = false/);
     assert.match(body, /Always-on MacBook checklist/);
     assert.match(body, /sudo pmset -c sleep 0/);
     assert.match(body, /sudo pmset -c autorestart 1/);
@@ -1156,7 +1157,7 @@ describe("machines page", () => {
       "workstation",
     );
     assert.match(nixWorkstation, /preset = "workstation";/);
-    assert.match(nixWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(nixWorkstation, /availabilityGate\.enable = false;/);
 
     const macDedicated = machinesLib.buildWorkerDarwinSnippet(
       "macbook-m3",
@@ -1172,7 +1173,7 @@ describe("machines page", () => {
       "workstation",
     );
     assert.match(macWorkstation, /preset = "workstation";/);
-    assert.match(macWorkstation, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(macWorkstation, /availabilityGate\.enable = false;/);
     assert.doesNotMatch(macWorkstation, /user =/);
 
     assert.equal(
@@ -1263,13 +1264,27 @@ describe("machines page", () => {
         acceptingWork: false,
         maxConcurrency: 6,
       },
+      {
+        ...baseWorker,
+        id: "8",
+        status: "gated",
+        gate: {
+          kind: "disk",
+          reason: "root disk at 85%, limit 85%",
+          since: "2026-12-21T14:00:00.000Z",
+        },
+        paused: false,
+        acceptingWork: false,
+        maxConcurrency: 1,
+      },
     ]);
     assert.deepEqual(summary, {
       online: 3,
+      gated: 1,
       draining: 1,
       paused: 1,
       offline: 1,
-      totalSlots: 12,
+      totalSlots: 13,
       readySlots: 4,
     });
     assert.throws(
@@ -1356,6 +1371,10 @@ describe("machines page", () => {
       originalLabels: "nix, gpu",
       maxConcurrency: "3",
       labels: "nix,gpu",
+      originalCodeRule: "named-projects",
+      originalCodeProjects: "garimpo, elo",
+      codeRule: "named-projects",
+      codeProjects: "garimpo,elo",
     });
     const save = async () => {
       const callsBefore = rpc.mock.callCount();
@@ -1372,12 +1391,75 @@ describe("machines page", () => {
     assert.equal(slotsOnly.workerId, 7n);
     assert.equal(slotsOnly.maxConcurrency, 3);
     assert.equal(slotsOnly.labels, undefined);
+    assert.equal(slotsOnly.codeRule, undefined);
 
     fields.set("maxConcurrency", "2");
     fields.set("labels", "");
     const clearLabels = await save();
     assert.equal(clearLabels.maxConcurrency, undefined);
     assert.deepEqual(clearLabels.labels, { labels: [] });
+
+    fields.set("codeProjects", "");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "namedProjects", namedProjects: { projects: [] } },
+    });
+    fields.set("codeRule", "person-pushed");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "personPushed", personPushed: {} },
+    });
+
+    fields.set("codeProjects", "garimpo");
+    const contradictory = await machinesActions.update({
+      request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+    });
+    assert.equal(contradictory.status, 400);
+    assert.match(contradictory.data.fieldErrors.codeRule, /only with the “only projects” rule/);
+  });
+
+  it("shows whose code a machine accepts and pairs a new one with the strictest rule", () => {
+    assert.deepEqual(machinesLib.parseCodeRule("named-projects", " elo , garimpo "), {
+      ok: true,
+      value: { kind: "named-projects", projects: ["elo", "garimpo"] },
+    });
+    for (const [kind, projects] of [
+      ["", ""],
+      ["everything", ""],
+      ["named-projects", "elo, elo"],
+      ["named-projects", "Not A Slug"],
+      ["any-run", "elo"],
+    ]) {
+      assert.equal(machinesLib.parseCodeRule(kind, projects).ok, false);
+    }
+    const worker = {
+      id: "7",
+      name: "desktop",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["nix"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+    };
+    /** @param {unknown} codeRule */
+    const view = (codeRule) =>
+      render(machinesPage, {
+        props: {
+          data: {
+            controls: { pair: true, edit: null, drain: null, revoke: null },
+            workers: [{ ...worker, codeRule }],
+            problem: null,
+          },
+        },
+      }).body;
+    assert.match(view({ kind: "person-pushed", projects: [] }), /accepts commits a person pushed/);
+    assert.match(view({ kind: "any-run", projects: [] }), /accepts any run/);
+    assert.match(view({ kind: "named-projects", projects: ["elo"] }), /accepts only elo/);
+    const strict = view({ kind: "named-projects", projects: [] });
+    assert.match(strict, /accepts nothing yet/);
+    assert.match(strict, /<option value="named-projects" selected/);
   });
 
   it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
@@ -1816,9 +1898,49 @@ describe("machines page", () => {
     assert.match(body, />Copy command</);
     assert.match(body, />Copy token</);
     assert.match(body, />Dismiss</);
-    assert.match(body, /availabilityGate\.enable = false;/);
+    assert.doesNotMatch(body, /availabilityGate\.enable = false;/);
     assert.match(body, /--gate-cmd/);
     assert.match(body, /omit[\s\S]*user[\s\S]*nix-darwin/);
+  });
+
+  it("renders gated status and gate reason on /machines", () => {
+    const gatedWorker = {
+      id: "9",
+      name: "macbook",
+      status: /** @type {const} */ ("gated"),
+      gate: {
+        kind: "disk",
+        reason: "root disk at 85%, limit 85%",
+        since: "2026-12-21T14:00:00.000Z",
+      },
+      os: "macos",
+      arch: "aarch64",
+      cpuCores: 12,
+      memoryMib: 32768,
+      diskFreeMib: "68000",
+      capabilities: ["nix"],
+      labels: ["macbook"],
+      maxConcurrency: 1,
+      paused: false,
+      acceptingWork: false,
+      lastHeartbeatAt: "2026-12-21T14:10:00.000Z",
+      revokedAt: null,
+    };
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          workers: [gatedWorker],
+          problem: null,
+          controls: null,
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+        },
+        form: null,
+      },
+    });
+    assert.match(body, />gated</);
+    assert.match(body, /root disk at 85%, limit 85%/);
+    assert.doesNotMatch(body, /not accepting work/);
   });
 
   it("reports held CI slots in summarizeFleet and on /machines", () => {
@@ -1993,5 +2115,127 @@ describe("machines page", () => {
       machinesLib.workerScheduleHref("box/1 & 2"),
       "/schedule?machine=box%2F1%20%26%202",
     );
+  });
+
+  it("renders fresh, stale, and unknown worker headroom cleanly", () => {
+    const now = new Date("2026-12-21T16:00:00.000Z");
+    const fresh = machinesLib.formatWorkerHeadroom(
+      {
+        coresFreeMillicores: 4200,
+        memoryAvailableMib: 12288,
+        rootDiskFreeMib: "102400",
+        nixStoreDiskFreeMib: "81920",
+        ownerActive: false,
+        reportedAt: "2026-12-21T15:59:52.000Z",
+        stale: false,
+      },
+      now,
+    );
+    assert.equal(fresh.primary, "4.2c free · 12.0 GiB avail");
+    assert.match(fresh.secondary ?? "", /root 100\.0 GiB · store 80\.0 GiB · owner away · 8s ago/);
+    assert.equal(fresh.stale, false);
+    assert.equal(fresh.known, true);
+
+    const stale = machinesLib.formatWorkerHeadroom(
+      {
+        coresFreeMillicores: null,
+        memoryAvailableMib: null,
+        rootDiskFreeMib: null,
+        nixStoreDiskFreeMib: null,
+        ownerActive: null,
+        reportedAt: "2026-12-21T15:59:00.000Z",
+        stale: true,
+      },
+      now,
+    );
+    assert.equal(stale.primary, "unknown (stale)");
+    assert.equal(stale.secondary, "last reported 1m ago");
+    assert.equal(stale.stale, true);
+    assert.equal(stale.known, false);
+
+    const unknown = machinesLib.formatWorkerHeadroom(null, now);
+    assert.equal(unknown.primary, "unknown");
+    assert.equal(unknown.secondary, null);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "11",
+              name: "desktop",
+              status: "online",
+              headroom: {
+                coresFreeMillicores: 24000,
+                memoryAvailableMib: 49152,
+                rootDiskFreeMib: "204800",
+                nixStoreDiskFreeMib: "204800",
+                ownerActive: true,
+                reportedAt: "2026-12-21T15:59:55.000Z",
+                stale: false,
+              },
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 32,
+              memoryMib: 61440,
+              diskFreeMib: "204800",
+              capabilities: ["nix"],
+              labels: ["desktop"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, /24\.0c free · 48\.0 GiB avail/);
+    assert.match(body, /owner active/);
+  });
+
+  it("renders worker budget summary and Fixed slots rollback control on /machines", () => {
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [
+            {
+              id: "12",
+              name: "homelab-2",
+              status: "online",
+              headroom: null,
+              budgetLeasing: true,
+              budget: {
+                coresMillicores: 12000,
+                memoryMib: 12288,
+                maxJobs: 8,
+                memoryFloorMib: 2048,
+              },
+              supportsBudgetLeasing: true,
+              os: "linux",
+              arch: "x86_64",
+              cpuCores: 8,
+              memoryMib: 31928,
+              diskFreeMib: "200000",
+              capabilities: ["nix"],
+              labels: ["homelab-2"],
+              maxConcurrency: 4,
+              paused: false,
+              acceptingWork: true,
+              lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+              revokedAt: null,
+            },
+          ],
+        },
+      },
+    });
+    assert.match(body, /budget 12\.0c · 12\.0 GiB · max 8 · floor 2\.0 GiB/);
+    assert.match(body, /action="\?\/fixedSlots"/);
+    assert.match(body, /Switch homelab-2 to fixed slots/);
   });
 });

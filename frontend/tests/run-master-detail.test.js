@@ -8,6 +8,8 @@ let vite;
 let render;
 /** @type {typeof import("../src/lib/run-job-selection")} */
 let jobSelection;
+/** @type {typeof import("../src/lib/runs")} */
+let runsLib;
 /** @type {import("svelte").Component<any>} */
 let runDetailPage;
 
@@ -20,6 +22,9 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   jobSelection = /** @type {typeof import("../src/lib/run-job-selection")} */ (
     await vite.ssrLoadModule("/src/lib/run-job-selection.ts")
+  );
+  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
   );
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
 });
@@ -427,6 +432,28 @@ describe("run detail master-detail SSR layout", () => {
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);
     assert.match(queued, /Waiting for a worker…/);
+
+    const gated = page([
+      build,
+      {
+        ...deploy,
+        name: "ios-build",
+        waitReason: "waiting for macbook: root disk at 85%, limit 85%",
+      },
+    ]);
+    assert.match(gated, /waiting for macbook: root disk at 85%, limit 85%/);
+    assert.match(gated, /Job ios-build is waiting for a worker/);
+
+    const busy = "no able worker has 6.0 GiB and 2.0 cores free";
+    const shared = page([
+      { ...deploy, waitReason: busy },
+      { ...deploy, id: "303", name: "clippy", waitReason: busy },
+    ]);
+    assert.match(shared, /2 queued jobs are waiting for a worker/);
+    assert.match(shared, /deploy, clippy:/);
+
+    const placement = "best score: 11.2 job slots; next is desktop with 3.4 job slots";
+    assert.match(page([{ ...build, placement }]), /placement:[^]*best score: 11\.2 job slots/);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {
@@ -626,5 +653,67 @@ describe("run detail master-detail SSR layout", () => {
       },
     }).body;
     assert.doesNotMatch(noArtifactJobRender, /aria-label="Jump to .* for build-linux"/);
+  });
+
+  it("renders job measured size and expected size on the run detail page", () => {
+    const sizedJobs = [
+      {
+        id: "401",
+        name: "clippy",
+        kind: "nix_build",
+        state: "succeeded",
+        attempt: 1,
+        maxAttempts: 2,
+        workerId: "7",
+        exitCode: 0,
+        summary: null,
+        leaseExpiresAt: null,
+        createdAt: "2026-12-21T12:00:00.000Z",
+        updatedAt: "2026-12-21T12:00:40.000Z",
+        startedAt: "2026-12-21T12:00:05.000Z",
+        finishedAt: "2026-12-21T12:00:40.000Z",
+        dependsOn: [],
+        measuredSize: {
+          peakMemoryMib: 1536,
+          cpuTimeMs: "70000",
+          cpuCoresMillicores: 2000,
+          wallTimeMs: "35000",
+        },
+        expectedSize: {
+          memoryMib: 2048,
+          coresMillicores: 2500,
+          memorySampleCount: 12,
+          coresSampleCount: 12,
+          memorySource: "measured",
+          coresSource: "measured",
+        },
+      },
+    ];
+    const { body } = render(runDetailPage, {
+      props: {
+        data: {
+          pageTitle: "Run #241",
+          run: sampleRun,
+          jobs: sizedJobs,
+          stepArtifacts: [],
+          project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          workerNames: { 7: "homelab-2" },
+          mcpActions: [],
+          mutations: [],
+          fuzzSummaries: {},
+        },
+        form: null,
+      },
+    });
+    assert.match(body, /1\.5 GiB peak · cpu 1m 10s · 2\.0c · wall 35\.0s/);
+    assert.match(body, /2\.0 GiB · 2\.5c \(p90 of 12\)/);
+
+    const rounded = runsLib.formatJobMeasuredSize({
+      peakMemoryMib: 512,
+      cpuTimeMs: "119600",
+      cpuCoresMillicores: 1000,
+      wallTimeMs: "59960",
+    });
+    assert.equal(rounded, "512 MiB peak · cpu 2m 0s · 1.0c · wall 1m 0s");
   });
 });

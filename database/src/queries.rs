@@ -26,6 +26,7 @@ pub mod data_sources;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
+pub mod job_resources;
 pub mod key_checks;
 pub mod mcp_actions;
 pub mod mcp_read;
@@ -37,6 +38,7 @@ pub mod notifications;
 pub mod observability;
 pub mod outbox;
 pub mod performance;
+pub mod placement;
 pub mod projects;
 pub mod pull_requests;
 pub mod runs;
@@ -70,6 +72,17 @@ pub(crate) mod sql_functions {
         fn worker_rooted_nix_runs(
             target_worker: diesel::sql_types::BigInt,
         ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        fn worker_accepts_commit(
+            rule: crate::schema::sql_types::WorkerCodeRule,
+            named: diesel::sql_types::Nullable<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            >,
+            run_project_id: diesel::sql_types::BigInt,
+            run_head_sha: crate::schema::sql_types::GitCommit,
+        ) -> diesel::sql_types::Bool;
     }
 
     diesel::define_sql_function! {
@@ -122,6 +135,22 @@ pub(crate) mod sql_functions {
         fn max_non_negative_bigint(
             value: crate::schema::sql_types::NonNegativeBigint,
         ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "min"]
+        fn min_non_negative_bigint(
+            value: crate::schema::sql_types::NonNegativeBigint,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeBigint>;
+    }
+
+    diesel::define_sql_function! {
+        #[aggregate]
+        #[sql_name = "min"]
+        fn min_non_negative_integer(
+            value: crate::schema::sql_types::NonNegativeInteger,
+        ) -> diesel::sql_types::Nullable<crate::schema::sql_types::NonNegativeInteger>;
     }
 
     diesel::define_sql_function! {

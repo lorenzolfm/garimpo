@@ -356,6 +356,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(vec!["homelab".to_owned()]).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -1737,6 +1738,7 @@ async fn fuzz_mutation_and_insights_read_tools_return_bounded_structured_summari
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -2436,6 +2438,7 @@ memory_mib = 8192
         features::ci_workers::create_pairing_token(
             &pool,
             &database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
             Some(database::types::WorkerName::try_from("homelab-small").unwrap()),
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_mins(10),
@@ -2635,6 +2638,453 @@ memory_mib = 8192
     let recorded: i64 =
         client.query_one("SELECT count(*) FROM mcp_schedule_actions", &[]).await.unwrap().get(0);
     assert_eq!(recorded, 1);
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn mcp_surfaces_gated_worker_and_job_wait_reason() {
+    let test_database = database::testing::test_database().await;
+    let (pool, closer, _client) = pool_of(&test_database).await;
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::new(seal::testing::cipher()),
+    ));
+    let reader = mint_read_token(&pool, "inspect", "7d").await;
+
+    let features::projects::UpsertProjectOutcome::Upserted(project) = database::within(
+        database::Budget::of(1),
+        features::projects::upsert(
+            &pool,
+            database::queries::projects::UpsertProject {
+                slug: "mobile".parse().unwrap(),
+                github_owner: "lorenzolfm".parse().unwrap(),
+                github_repo: "mobile".parse().unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(777).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(888).unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                visibility: database::types::ProjectVisibility::Private,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected project to upsert");
+    };
+
+    let pairing = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &database::types::ci::Labels::parse(vec!["macbook".to_owned()]).unwrap(),
+            &database::types::ci::CodeRule::AnyRun,
+            Some(database::types::WorkerName::try_from("macbook").unwrap()),
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_mins(10),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } = database::within(
+        database::Budget::of(1),
+        features::ci_workers::pair_worker(
+            &pool,
+            pairing.token.as_str(),
+            database::types::WorkerName::try_from("macbook").unwrap(),
+            database::types::ci::WorkerTarget::Aarch64Darwin,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(12).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(68_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(1).unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected paired worker");
+    };
+
+    let (hb, _) = database::within(
+        database::Budget::of(1),
+        features::ci_workers::heartbeat(
+            &pool,
+            worker.id,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(12).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(68_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            false,
+            None,
+            Vec::new(),
+            Some(database::queries::ci_workers::WorkerGateReport {
+                kind: database::types::WorkerGateKind::Disk,
+                reason: database::types::ci::GateReason::parse("root disk at 85%, limit 85%")
+                    .unwrap(),
+            }),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+
+    let features::runs::TriggerRunOutcome::Created { run, .. } = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Manual,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "ios-check".parse().unwrap(),
+                    kind: database::types::JobKind::Step,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::Aarch64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected created run");
+    };
+
+    let all_workers =
+        tool_json(&call_tool(&router, &reader, "list_workers", serde_json::json!({})).await);
+    assert_eq!(all_workers["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(all_workers["workers"][0]["name"], serde_json::json!("macbook"));
+    assert_eq!(all_workers["workers"][0]["status"], serde_json::json!("gated"));
+    assert_eq!(all_workers["workers"][0]["online"], serde_json::json!(false));
+    assert_eq!(all_workers["workers"][0]["gate"]["kind"], serde_json::json!("disk"));
+    assert_eq!(
+        all_workers["workers"][0]["gate"]["reason"],
+        serde_json::json!("root disk at 85%, limit 85%")
+    );
+    assert!(all_workers["workers"][0]["gate"]["since"].is_string());
+
+    let online_only = tool_json(
+        &call_tool(&router, &reader, "list_workers", serde_json::json!({ "online_only": true }))
+            .await,
+    );
+    assert_eq!(online_only["workers"].as_array().unwrap().len(), 0);
+
+    let run_detail = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "get_run",
+            serde_json::json!({ "run_id": run.public_id.to_string() }),
+        )
+        .await,
+    );
+    assert_eq!(
+        run_detail["jobs"][0]["wait_reason"],
+        serde_json::json!("waiting for macbook: root disk at 85%, limit 85%")
+    );
+
+    closer.close();
+}
+
+#[tokio::test]
+async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
+    let test_db = database::testing::test_database().await;
+    let (pool, closer, pg) = pool_of(&test_db).await;
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let router = handlers::mcp::router(handlers::mcp::McpState::new(
+        pool.clone(),
+        std::sync::Arc::clone(&cipher),
+    ));
+    let reader = mint_read_token(&pool, "headroom-inspect", "7d").await;
+
+    let features::projects::UpsertProjectOutcome::Upserted(project) = database::within(
+        database::Budget::of(1),
+        features::projects::upsert(
+            &pool,
+            database::queries::projects::UpsertProject {
+                slug: "headroom-proj".parse().unwrap(),
+                github_owner: "lorenzolfm".parse().unwrap(),
+                github_repo: "headroom-proj".parse().unwrap(),
+                github_repo_id: database::types::PositiveBigint::try_from(91_001).unwrap(),
+                installation_id: database::types::PositiveBigint::try_from(91_002).unwrap(),
+                default_branch: database::types::NonEmptyText::try_from("main".to_owned()).unwrap(),
+                visibility: database::types::ProjectVisibility::Private,
+                trust_policy: database::types::ci::TrustPolicy::AnyAuthor,
+                default_labels: Vec::new(),
+                config_override_toml: None,
+                enabled: true,
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected project to upsert");
+    };
+    let pairing = database::within(
+        database::Budget::of(1),
+        features::ci_workers::create_pairing_token(
+            &pool,
+            &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
+            Some("desktop".parse().unwrap()),
+            database::queries::ci_workers::PairingTokenTtl::try_new(
+                std::time::Duration::from_mins(5),
+            )
+            .unwrap(),
+        ),
+    )
+    .await
+    .unwrap();
+    let features::ci_workers::PairOutcome::Paired { worker, .. } = database::within(
+        database::Budget::of(1),
+        features::ci_workers::pair_worker(
+            &pool,
+            pairing.token.as_str(),
+            "desktop".parse().unwrap(),
+            database::types::ci::WorkerTarget::X86_64Linux,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(32).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(61_440).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(200_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            database::types::ci::Labels::parse(vec!["desktop".to_owned()]).unwrap(),
+            database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected paired worker");
+    };
+
+    let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+        Some(24_000),
+        Some(48_000),
+        Some(200_000),
+        Some(180_000),
+        Some(true),
+    )
+    .unwrap();
+    let (hb, _) = database::within(
+        database::Budget::of(1),
+        features::ci_workers::heartbeat(
+            &pool,
+            worker.id,
+            database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(32).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(61_440).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(200_000).unwrap(),
+            },
+            database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: true },
+                false,
+                false,
+            ),
+            true,
+            None,
+            Vec::new(),
+            None,
+            headroom,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+
+    let workers_fresh =
+        tool_json(&call_tool(&router, &reader, "list_workers", serde_json::json!({})).await);
+    assert_eq!(workers_fresh["workers"][0]["headroom"]["stale"], serde_json::json!(false));
+    assert_eq!(
+        workers_fresh["workers"][0]["headroom"]["cores_free_millicores"],
+        serde_json::json!(24_000)
+    );
+    assert_eq!(
+        workers_fresh["workers"][0]["headroom"]["memory_available_mib"],
+        serde_json::json!(48_000)
+    );
+    assert_eq!(
+        workers_fresh["workers"][0]["headroom"]["nix_store_disk_free_mib"],
+        serde_json::json!(180_000)
+    );
+    assert_eq!(workers_fresh["workers"][0]["headroom"]["owner_active"], serde_json::json!(true));
+    assert!(workers_fresh["workers"][0]["headroom"]["age_seconds"].is_u64());
+
+    pg.execute("ALTER TABLE workers DISABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+    pg.execute(
+        "UPDATE workers \
+         SET created_at = created_at - INTERVAL '2 minutes', \
+             headroom_reported_at = headroom_reported_at - INTERVAL '45 seconds' \
+         WHERE id = $1",
+        &[&*worker.id],
+    )
+    .await
+    .unwrap();
+    pg.execute("ALTER TABLE workers ENABLE TRIGGER workers_revoked_is_terminal", &[])
+        .await
+        .unwrap();
+
+    let workers_stale =
+        tool_json(&call_tool(&router, &reader, "list_workers", serde_json::json!({})).await);
+    assert_eq!(workers_stale["workers"][0]["headroom"]["stale"], serde_json::json!(true));
+    assert_eq!(
+        workers_stale["workers"][0]["headroom"]["cores_free_millicores"],
+        serde_json::Value::Null
+    );
+    assert_eq!(
+        workers_stale["workers"][0]["headroom"]["memory_available_mib"],
+        serde_json::Value::Null
+    );
+    assert!(workers_stale["workers"][0]["headroom"]["age_seconds"].as_u64().unwrap() >= 31);
+
+    let features::runs::TriggerRunOutcome::Created { run, jobs, .. } = database::within(
+        database::Budget::of(1),
+        features::runs::trigger_run(
+            &pool,
+            features::runs::TriggerRunRequest {
+                project_public_id: project.public_id,
+                trigger_event: database::types::RunTriggerEvent::Manual,
+                ref_name: "refs/heads/main".parse().unwrap(),
+                head_sha: "ffffffffffffffffffffffffffffffffffffffff".parse().unwrap(),
+                base_sha: None,
+                pr_number: None,
+                actor: "lorenzolfm".parse().unwrap(),
+                jobs: vec![features::runs::TriggerJobSpec {
+                    name: "clippy".parse().unwrap(),
+                    kind: database::types::JobKind::NixBuild,
+                    target_public_id: None,
+                    depends_on: Vec::new(),
+                    required_arch: database::types::WorkerArch::X86_64,
+                    required_labels: Vec::new(),
+                    spec_json: serde_json::json!({}),
+                    max_attempts: database::types::PositiveSmallint::try_from(1).unwrap(),
+                }],
+            },
+        ),
+    )
+    .await
+    .unwrap() else {
+        panic!("expected created run");
+    };
+    let job_id = jobs[0].id;
+    let leased = Box::pin(database::within(
+        database::Budget::of(1),
+        features::ci_runs::lease_job(
+            &pool,
+            std::sync::Arc::clone(&cipher),
+            worker.id,
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(2))
+                .unwrap(),
+        ),
+    ))
+    .await
+    .unwrap();
+    let features::ci_runs::LeaseAssignmentOutcome::Assigned { leased, .. } = leased else {
+        panic!("expected leased job");
+    };
+    let renewed = database::within(
+        database::Budget::of(1),
+        features::ci_runs::renew_lease(
+            &pool,
+            worker.id,
+            job_id,
+            leased.lease_id,
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(2))
+                .unwrap(),
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    let stats = features::metrics::WorkerJobStats {
+        nix_builds: Some(features::metrics::NixBuildCounts::try_new(1, 0).unwrap()),
+        resources: Some(
+            database::queries::job_resources::JobResourceUsage::try_from_raw(
+                Some(3_072),
+                Some(12_000),
+                Some(3_000),
+                Some(4_000),
+            )
+            .unwrap(),
+        ),
+        ..Default::default()
+    };
+    let completed = database::within(
+        database::Budget::of(1),
+        features::ci_runs::complete_job(
+            &pool,
+            worker.id,
+            job_id,
+            leased.lease_id,
+            &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+            Some(&stats),
+            None,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let run_detail = tool_json(
+        &call_tool(
+            &router,
+            &reader,
+            "get_run",
+            serde_json::json!({ "run_id": run.public_id.to_string() }),
+        )
+        .await,
+    );
+    assert_eq!(run_detail["jobs"][0]["measured_size"]["peak_memory_mib"], serde_json::json!(3_072));
+    assert_eq!(run_detail["jobs"][0]["measured_size"]["cpu_time_ms"], serde_json::json!(12_000));
+    assert_eq!(
+        run_detail["jobs"][0]["measured_size"]["cpu_cores_millicores"],
+        serde_json::json!(3_000)
+    );
+    assert_eq!(run_detail["jobs"][0]["measured_size"]["wall_time_ms"], serde_json::json!(4_000));
+    assert_eq!(run_detail["jobs"][0]["expected_size"]["memory_mib"], serde_json::json!(3_072));
+    assert_eq!(
+        run_detail["jobs"][0]["expected_size"]["cores_millicores"],
+        serde_json::json!(3_000)
+    );
+    assert_eq!(
+        run_detail["jobs"][0]["expected_size"]["memory_source"],
+        serde_json::json!("measured")
+    );
 
     closer.close();
 }

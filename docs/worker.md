@@ -314,7 +314,7 @@ garimpo admin worker update --machine homelab-2 --fallback
 ```
 
 Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
-fallback worker that matches its architecture, labels, and capabilities while such a
+fallback worker that matches its architecture, labels, capabilities, and code rule while such a
 worker is online, not paused, and accepting work. If no matching fallback worker is
 online and accepting work, any matching worker can lease it so the job never gets stuck.
 
@@ -432,6 +432,85 @@ This doesn't protect files that steps share with the worker. A step with secrets
 
 Only code on a branch or tag that a secret's pattern matches can do this, so protect those branches
 and tags. Use a deploy worker for each project if the projects don't trust each other.
+
+## Dedicated evaluation and cached-build lanes
+
+When the server advertises `dedicated_lanes` in its heartbeat response, each non-deploy worker
+runs two small non-building lanes alongside its `--max-concurrency` CI build slots and optional
+batch lane:
+
+- **Evaluation lane (`nix_eval`, concurrency 1):** leases `nix_eval` jobs even while all CI build
+  slots are busy with long builds, bounded by `--memory-ceiling-mib` (default 8,192 MiB) and the
+  per-priority Nix root limits below.
+- **Cached-build lane (`cached_build`, concurrency 2):** leases `nix_build` jobs evaluated as
+  `local` or `cached` (with `rebuild = false`) even while all CI build slots are busy. The worker
+  verifies locally valid outputs via `nix-store --serve` (`QueryValidPaths`, locking enabled,
+  substitution disabled) without spawning `nix build`, and fetches remote cache hits only after a
+  `nix build --dry-run --no-link --max-jobs 0` pre-flight check confirms zero derivations to build
+  and a missing closure within 256 paths, 256 MiB download, and 1 GiB unpacked. If substitution is
+  unavailable, fails, or exceeds those bounds, the worker releases the lease with
+  `refund_attempt = true` and `require_build_slot = true` so the job runs once in a regular build
+  slot. Machine-origin checks and default-branch cache uploads still run on every cached hit.
+
+Deploy workers (`--label deploy`) never poll the evaluation or cached-build lanes. Older workers
+that omit the lane field in `LeaseJobRequest` keep leasing all supported CI kinds into their
+`--max-concurrency` slots during rolling upgrades, and newer workers fall back to the same
+behavior against an older server.
+
+## Whose code a worker accepts
+
+Each worker has a rule for whose code it runs. A newly paired worker accepts **nothing** until you
+set the rule, on its pairing token or later:
+
+```sh
+garimpo admin pairing-token create --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept-project elo --accept-project lune
+```
+
+- `--accept any-run`: every run that garimpo runs.
+- `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
+  whose pusher garimpo did not see.
+- `--accept-project <slug>`: every run of the named projects, whoever pushed it.
+- `--accept nothing`: no job at all.
+
+The rule covers every lane, including fuzzing and mutation, and applies from the next lease. A
+refused job waits for another worker and says why on its run page. `/machines` shows and changes the
+same rule. See [008-placement.md](design/008-placement.md#2-whose-code-a-worker-accepts) for how the
+pusher is known and what happens on the default branch.
+
+When several workers can take a job, it goes to the one with the most headroom left. A worker can
+wait up to 15 seconds for a better one
+([how the score works](design/008-placement.md#3-the-score)).
+
+## Budget-based build leasing
+
+By default, a worker leases build-lane jobs up to `--max-concurrency` fixed slots. An operator can
+switch any non-deploy worker to budget-based leasing so small builds run alongside long builds
+within a CPU and memory budget bounded by fresh live headroom (see
+[008-placement.md](design/008-placement.md#step-2-530--implemented-budget-based-leasing-on-one-worker)):
+
+```sh
+garimpo admin worker update --machine homelab-2 \
+  --budget-cores-millicores 12000 \
+  --budget-memory-mib 12288 \
+  --budget-max-jobs 8 \
+  --budget-memory-floor-mib 2048
+```
+
+To switch immediately back to fixed slots without a release or restart (keeping the saved budget so
+`--budget` can re-enable it, or `--clear-budget` to remove it):
+
+```sh
+garimpo admin worker update --machine homelab-2 --fixed-slots
+```
+
+The `/machines` page also shows each worker's configured budget and provides a one-click **Fixed
+slots** rollback control. For freshly paired workers, `garimpo-worker run` accepts
+`--budget-cores-millicores`, `--budget-memory-mib`, `--budget-max-jobs` (default `8`, max `32`),
+and `--budget-memory-floor-mib` (default `2048`). In budget mode, the server adjusts the worker's
+active build-lane concurrency via `HeartbeatResponse` and passes per-build `--cores` in each lease;
+deploy workers, older workers, and workers with stale or unknown headroom stay on fixed slots.
 
 ## Garbage collection during CI
 

@@ -187,6 +187,10 @@ message DomainJob {
   optional google.protobuf.Timestamp finished_at = 17;
   google.protobuf.Timestamp updated_at = 18;
   int64 id = 19;
+  optional string wait_reason = 20;
+  optional JobResourceUsage measured_size = 21;
+  optional JobExpectedSize expected_size = 22;
+  optional string placement = 23;
 }
 
 message JobArtifact {

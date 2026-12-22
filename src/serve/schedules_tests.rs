@@ -571,6 +571,9 @@ async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, 
             labels: vec![name.to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: Some(name.to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -603,6 +606,8 @@ async fn pair_batch_worker(grpc_url: &str, name: &str, batch_lane: Option<(u32, 
             labels: vec![name.to_owned()],
             max_concurrency: 2,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -663,6 +668,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .lease_job(with_worker_bearer(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                lane: None,
             },
             &worker_token,
         ))
@@ -738,6 +744,7 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
         .lease_job(with_worker_bearer(
             crate::proto::LeaseJobRequest {
                 lease_ttl: Some(prost_types::Duration { seconds: 120, nanos: 0 }),
+                lane: None,
             },
             &worker_token,
         ))
@@ -802,6 +809,9 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: Some("no-fuzz-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -833,6 +843,8 @@ async fn batch_lane_capacity_rejects_oversized_targets_on_config_sync_and_schedu
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
     else {
@@ -997,6 +1009,9 @@ memory_mib = 1536
                 blocked_ci_slots: 0,
                 blocked_ci_slots_by: None,
                 rooted_run_ids: Vec::new(),
+                gate: None,
+                headroom: None,
+                supports_budget_leasing: false,
             },
             &worker_token,
         ))

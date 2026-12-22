@@ -122,13 +122,21 @@ const _: () = assert!(
 pub enum Ending {
     Complete(crate::proto::complete_job_request::Outcome),
     RequeueNoNixRoots,
+    RequeueNeedsBuildSlot,
     Abandon(crate::process::StopCause),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildSlotMode {
+    BuildSlot,
+    CachedOnly,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunOutcome {
     Finished,
     RequeuedNoNixRoots,
+    RequeuedNeedsBuildSlot,
 }
 
 #[must_use]
@@ -206,7 +214,8 @@ fn stopped(cause: crate::process::StopCause, timeout: std::time::Duration) -> En
         ),
         crate::process::StopCause::Cancelled
         | crate::process::StopCause::LeaseLost
-        | crate::process::StopCause::Shutdown => Ending::Abandon(cause),
+        | crate::process::StopCause::Shutdown
+        | crate::process::StopCause::GateVetoed => Ending::Abandon(cause),
     }
 }
 
@@ -1513,6 +1522,7 @@ struct ExecutionStats {
     build_duration: Option<std::time::Duration>,
     nix_builds: Option<crate::proto::NixBuildCounts>,
     eval_cache_status: Option<crate::proto::EvalCacheStatusCounts>,
+    resources: Option<crate::resources::MeasuredResources>,
     flake: FlakeObservation,
     summary_json: Option<String>,
 }
@@ -2337,7 +2347,9 @@ async fn finish_mutation(
     checkout_duration: Option<std::time::Duration>,
 ) -> (Ending, ExecutionStats) {
     if let Some(
-        cause @ (crate::process::StopCause::Shutdown | crate::process::StopCause::LeaseLost),
+        cause @ (crate::process::StopCause::Shutdown
+        | crate::process::StopCause::GateVetoed
+        | crate::process::StopCause::LeaseLost),
     ) = batch.stopped_by
     {
         return (Ending::Abandon(cause), ExecutionStats::default());
@@ -2698,6 +2710,9 @@ async fn execute_batch(
             if stopper.is_shutdown() {
                 return (Ending::Abandon(crate::process::StopCause::Shutdown), stats);
             }
+            if stopper.is_gate_vetoed() {
+                return (Ending::Abandon(crate::process::StopCause::GateVetoed), stats);
+            }
             return (classify_batch_error(&spec, started.elapsed(), &error), stats);
         },
     };
@@ -2887,23 +2902,51 @@ enum NixBuildPlan {
     FromFlake { flake_attr: String, args: Vec<String> },
 }
 
-fn select_nix_build_plan(spec: &crate::nix::NixBuildJobSpec, drv_exists: bool) -> NixBuildPlan {
+fn select_nix_build_plan(
+    spec: &crate::nix::NixBuildJobSpec,
+    drv_exists: bool,
+    assigned_cores: Option<std::num::NonZeroU32>,
+) -> NixBuildPlan {
     assert_ne!(spec.drv_path, "");
     assert_ne!(spec.flake_attr, "");
     if drv_exists {
         NixBuildPlan::FromDrv {
             drv_path: spec.drv_path.clone(),
-            args: crate::nix::build_nix_build_args(&spec.drv_path, spec.rebuild),
+            args: crate::nix::build_nix_build_args(&spec.drv_path, spec.rebuild, assigned_cores),
         }
     } else {
         let mut args =
             vec!["build".to_owned(), "--no-link".to_owned(), "--print-build-logs".to_owned()];
+        if let Some(cores) = assigned_cores {
+            args.push("--cores".to_owned());
+            args.push(cores.get().to_string());
+        }
         if spec.rebuild {
             args.push("--rebuild".to_owned());
         }
         args.push(format!(".#{}", spec.flake_attr));
         NixBuildPlan::FromFlake { flake_attr: spec.flake_attr.clone(), args }
     }
+}
+
+fn append_nix_config_cores(
+    existing: Option<String>,
+    assigned_cores: Option<std::num::NonZeroU32>,
+) -> Option<String> {
+    let Some(cores) = assigned_cores else {
+        return existing;
+    };
+    let line = format!("cores = {}", cores.get());
+    Some(match existing {
+        Some(mut current) if !current.is_empty() => {
+            if !current.ends_with('\n') {
+                current.push('\n');
+            }
+            current.push_str(&line);
+            current
+        },
+        _ => line,
+    })
 }
 
 fn proto_worker_arch_from_nix_system(system: crate::NixSystem) -> crate::proto::WorkerArchInput {
@@ -3826,6 +3869,7 @@ async fn execute_nix_eval(
         };
 
         stats.eval_duration = Some(eval_result.duration);
+        stats.resources = eval_result.resources;
         let mut cache_counts = crate::pipeline::EvalCacheCounts::default();
         for found in &eval_result.discovered {
             cache_counts.record(found.cache_status);
@@ -4002,6 +4046,303 @@ async fn execute_nix_eval(
     )
 }
 
+const CACHED_DRY_RUN_OUTPUT_MAX_BYTES: usize = 512 * 1024;
+
+const _: () = assert!(CACHED_DRY_RUN_OUTPUT_MAX_BYTES > 0);
+
+fn cached_build_executed_argv(
+    nix_binary: &str,
+    outputs: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    assert!(!nix_binary.is_empty(), "nix binary path must be non-empty");
+    assert!(!outputs.is_empty(), "cached build executed argv requires outputs");
+    let mut argv = Vec::with_capacity(3 + outputs.len());
+    argv.push(nix_binary.to_owned());
+    argv.push("build".to_owned());
+    argv.push("--no-link".to_owned());
+    argv.extend(outputs.values().cloned());
+    argv
+}
+
+fn cached_success_ending(
+    command_text: &str,
+    mode_label: &str,
+    elapsed: &str,
+    outputs: &std::collections::BTreeMap<String, String>,
+) -> Ending {
+    let paths = crate::nix::format_cached_output_paths(outputs);
+    let summary = if paths.is_empty() {
+        format!("`{command_text}` succeeded ({mode_label} in {elapsed}).")
+    } else {
+        format!("`{command_text}` succeeded ({mode_label} in {elapsed}): {paths}.")
+    };
+    Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(
+        crate::proto::JobSucceededInput { summary_markdown: Some(summary) },
+    ))
+}
+
+async fn kill_and_reap_group(
+    group: &mut crate::process::ProcessGroupGuard,
+    child: &mut tokio::process::Child,
+    label: &str,
+) {
+    group.kill_now();
+    if let Err(error) = child.wait().await {
+        tracing::warn!(%error, label, "failed to reap child process");
+    }
+}
+
+async fn run_cached_dry_run(
+    nix_binary: &str,
+    targets: &[String],
+    cwd: &std::path::Path,
+    env: &[(String, String)],
+    stopper: &mut crate::process::Stopper,
+) -> Result<Result<(std::process::ExitStatus, Vec<u8>), String>, crate::process::StopCause> {
+    use tokio::io::AsyncReadExt as _;
+
+    assert!(!targets.is_empty(), "cached dry-run requires non-empty targets");
+    let args = crate::nix::build_nix_cached_dry_run_args(targets);
+    let mut child = match tokio::process::Command::new(nix_binary)
+        .args(&args)
+        .current_dir(cwd)
+        .env_clear()
+        .envs(env.iter().map(|(key, value)| (key.as_str(), value.as_str())))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(error) => return Ok(Err(format!("Could not start `{nix_binary}`: {error}"))),
+    };
+    let mut group = crate::process::ProcessGroupGuard::from_child(&child);
+    let Some(stderr_pipe) = child.stderr.take() else {
+        kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+        return Ok(Err("nix build --dry-run had no stderr pipe".to_owned()));
+    };
+    let read_limit =
+        u64::try_from(CACHED_DRY_RUN_OUTPUT_MAX_BYTES).unwrap_or(u64::MAX).saturating_add(1);
+    let mut stderr = Vec::new();
+    let work = async {
+        stderr_pipe.take(read_limit).read_to_end(&mut stderr).await?;
+        if stderr.len() > CACHED_DRY_RUN_OUTPUT_MAX_BYTES {
+            return Ok(None);
+        }
+        child.wait().await.map(Some)
+    };
+    let outcome = tokio::select! {
+        biased;
+        cause = stopper.wait() => {
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+            return Err(cause);
+        },
+        timed = tokio::time::timeout(crate::nix::CACHED_DRY_RUN_TIMEOUT, work) => timed,
+    };
+    match outcome {
+        Ok(Ok(Some(status))) => {
+            group.kill_now();
+            assert!(stderr.len() <= CACHED_DRY_RUN_OUTPUT_MAX_BYTES);
+            Ok(Ok((status, stderr)))
+        },
+        Ok(Ok(None)) => {
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+            Ok(Err(format!(
+                "nix build --dry-run stderr exceeded {CACHED_DRY_RUN_OUTPUT_MAX_BYTES} bytes"
+            )))
+        },
+        Ok(Err(error)) => {
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+            Ok(Err(format!("reading nix build --dry-run stderr failed: {error}")))
+        },
+        Err(_) => {
+            kill_and_reap_group(&mut group, &mut child, "nix build --dry-run").await;
+            Ok(Err(format!(
+                "nix build --dry-run timed out after {}s",
+                crate::nix::CACHED_DRY_RUN_TIMEOUT.as_secs()
+            )))
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "cached fetch shares execution context, roots, logs, and stopper"
+)]
+async fn execute_nix_cached_fetch(
+    context: &crate::agent::Context,
+    spec: &crate::nix::NixBuildJobSpec,
+    drv_present: bool,
+    scratch: &std::path::Path,
+    env: Vec<(String, String)>,
+    roots: crate::nix::roots::GcRoots,
+    command_text: &str,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+    mut stats: ExecutionStats,
+) -> (Ending, ExecutionStats) {
+    assert!(!spec.rebuild, "cached fetch must never run for rebuild jobs");
+    assert!(!spec.outputs.is_empty(), "cached fetch requires known output paths");
+    let targets: Vec<String> = if drv_present {
+        vec![format!("{}^*", spec.drv_path)]
+    } else {
+        spec.outputs.values().cloned().collect()
+    };
+    assert!(!targets.is_empty(), "cached fetch requires non-empty targets");
+    let dry_run =
+        match run_cached_dry_run(&context.options.nix_binary, &targets, scratch, &env, stopper)
+            .await
+        {
+            Ok(result) => result,
+            Err(cause) => return (stopped(cause, context.options.job_timeout), stats),
+        };
+    let (dry_status, dry_stderr) = match dry_run {
+        Ok(pair) => pair,
+        Err(reason) => {
+            logs.system(&format!(
+                "cached-lane dry-run failed ({reason}); requeuing for a build slot"
+            ))
+            .await;
+            return (Ending::RequeueNeedsBuildSlot, stats);
+        },
+    };
+    if !dry_status.success() {
+        if let Some(failure) =
+            detect_nix_daemon_failure(context.nix_daemon.as_ref(), &context.shutdown, &dry_stderr)
+                .await
+        {
+            return (infra_failed(failure.summary(command_text, "0.0s")), stats);
+        }
+        logs.system(&format!(
+            "cached-lane dry-run exited with {dry_status}; requeuing for a build slot"
+        ))
+        .await;
+        return (Ending::RequeueNeedsBuildSlot, stats);
+    }
+    let dry_stderr_text = String::from_utf8_lossy(&dry_stderr);
+    match crate::nix::parse_dry_run_fetch_plan(&dry_stderr_text) {
+        crate::nix::DryRunDecision::AlreadyLocal => {
+            logs.system(&format!(
+                "dry-run found outputs already local for `{}`; verifying with --max-jobs 0",
+                spec.flake_attr
+            ))
+            .await;
+        },
+        crate::nix::DryRunDecision::FetchAllowed(estimate) => {
+            logs.system(&format!(
+                "fetching {} path(s) from trusted cache for `{}` (download={}B, unpacked={}B)",
+                estimate.path_count,
+                spec.flake_attr,
+                estimate.download_bytes,
+                estimate.unpacked_bytes,
+            ))
+            .await;
+        },
+        crate::nix::DryRunDecision::NeedsBuild { reason }
+        | crate::nix::DryRunDecision::ExceedsBounds { reason, .. }
+        | crate::nix::DryRunDecision::UnrecognizedOutput { reason } => {
+            logs.system(&format!(
+                "cannot realize `{}` in cached lane ({reason}); requeuing for a build slot",
+                spec.flake_attr
+            ))
+            .await;
+            return (Ending::RequeueNeedsBuildSlot, stats);
+        },
+    }
+
+    let fetch_args = crate::nix::build_nix_cached_fetch_args(&targets);
+    let mut argv = Vec::with_capacity(1 + fetch_args.len());
+    argv.push(context.options.nix_binary.clone());
+    argv.extend(fetch_args);
+
+    let started = tokio::time::Instant::now();
+    let step = crate::process::Step {
+        argv: &argv,
+        cwd: scratch,
+        env: &env,
+        stdout: crate::upload::Stream::Stdout,
+        stderr: crate::upload::Stream::Stderr,
+        masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
+    };
+    let timed_end =
+        crate::process::run_with_timeout(&step, logs, stopper, crate::nix::CACHED_FETCH_TIMEOUT)
+            .await;
+    let fetch_elapsed = started.elapsed();
+    let elapsed = elapsed_text(fetch_elapsed);
+    let end = match timed_end {
+        crate::process::TimedStepEnd::Step(end) => end,
+        crate::process::TimedStepEnd::AttemptTimedOut { stderr_tail } => {
+            if let Some(failure) = detect_nix_daemon_failure(
+                context.nix_daemon.as_ref(),
+                &context.shutdown,
+                &stderr_tail,
+            )
+            .await
+            {
+                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            }
+            logs.system(&format!(
+                "cached-lane fetch timed out after {}s; requeuing for a build slot",
+                crate::nix::CACHED_FETCH_TIMEOUT.as_secs()
+            ))
+            .await;
+            return (Ending::RequeueNeedsBuildSlot, stats);
+        },
+    };
+    match end {
+        crate::process::StepEnd::Exited { status, .. } if status.success() => {
+            stats.build_duration = Some(fetch_elapsed);
+            stats.nix_builds = Some(crate::proto::NixBuildCounts { built: 0, cached: 1 });
+            stats.build_roots = Some(roots);
+            let executed_argv =
+                cached_build_executed_argv(&context.options.nix_binary, &spec.outputs);
+            stats.executed =
+                Some(ExecutedCommand { argv: executed_argv, cwd: scratch.to_path_buf(), env });
+            (cached_success_ending(command_text, "cached, fetched", &elapsed, &spec.outputs), stats)
+        },
+        crate::process::StepEnd::Exited { status, stderr_tail, .. } => {
+            if let Some(failure) = detect_nix_daemon_failure(
+                context.nix_daemon.as_ref(),
+                &context.shutdown,
+                &stderr_tail,
+            )
+            .await
+            {
+                return (infra_failed(failure.summary(command_text, &elapsed)), stats);
+            }
+            logs.system(&format!(
+                "cached-lane fetch failed ({status}) after {elapsed}; requeuing for a build slot"
+            ))
+            .await;
+            (Ending::RequeueNeedsBuildSlot, stats)
+        },
+        crate::process::StepEnd::SpawnFailed(error) => {
+            logs.system(&format!(
+                "could not start `{}` for cached fetch: {error}; requeuing for a build slot",
+                context.options.nix_binary
+            ))
+            .await;
+            (Ending::RequeueNeedsBuildSlot, stats)
+        },
+        crate::process::StepEnd::WaitFailed(error) => {
+            logs.system(&format!(
+                "lost track of cached fetch `{command_text}`: {error}; requeuing for a build slot"
+            ))
+            .await;
+            (Ending::RequeueNeedsBuildSlot, stats)
+        },
+        crate::process::StepEnd::Stopped(cause) => {
+            (stopped(cause, context.options.job_timeout), stats)
+        },
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "nix_build execution takes job context, assignment fields, mode, cores, and stopper"
+)]
 async fn execute_nix_build(
     context: &crate::agent::Context,
     runtime_env: &crate::secrets::WorkerRuntimeEnv,
@@ -4010,6 +4351,8 @@ async fn execute_nix_build(
     run: &crate::proto::Run,
     project: &crate::proto::Project,
     scratch: &std::path::Path,
+    mode: BuildSlotMode,
+    assigned_cores: Option<std::num::NonZeroU32>,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
 ) -> (Ending, ExecutionStats) {
@@ -4069,27 +4412,75 @@ async fn execute_nix_build(
             );
         },
     }
+    if mode == BuildSlotMode::CachedOnly && (spec.rebuild || spec.outputs.is_empty()) {
+        logs.system("job requires a build slot (rebuild requested or outputs unknown); requeuing")
+            .await;
+        return (Ending::RequeueNeedsBuildSlot, stats);
+    }
     if let Err(ending) = prepare_scratch(scratch) {
         return (ending, stats);
     }
 
     let scrubbed = scrubbed_job_env(runtime_env, &context.options.state_dir, scratch);
     let roots = crate::nix::roots::GcRoots::default();
-    let drv_exists = tokio::select! {
+    let protected = tokio::select! {
         cause = stopper.wait() => return (stopped(cause, context.options.job_timeout), stats),
-        result = roots.protect(&scrubbed, &spec.drv_path, &spec.outputs) => match result {
-            Ok(()) => true,
-            Err(crate::nix::NixError::MissingDerivation(_)) => false,
+        result = roots.protect_and_check(&scrubbed, &spec.drv_path, &spec.outputs) => match result {
+            Ok(protected) => protected,
             Err(error) => return (infra_failed(error.to_string()), stats),
         },
     };
     let env = scrubbed.into_vars();
-    let plan = select_nix_build_plan(&spec, drv_exists);
+    let command_text = format!("nix build .#{}", spec.flake_attr);
+
+    if !spec.rebuild && protected.all_outputs_local {
+        drop(clone_token);
+        let paths = crate::nix::format_cached_output_paths(&spec.outputs);
+        logs.system(&format!(
+            "all outputs already valid in local Nix store for `{}`: {paths}",
+            spec.flake_attr
+        ))
+        .await;
+        stats.build_duration = Some(std::time::Duration::ZERO);
+        stats.nix_builds = Some(crate::proto::NixBuildCounts { built: 0, cached: 1 });
+        stats.build_roots = Some(roots);
+        let executed_argv = cached_build_executed_argv(&context.options.nix_binary, &spec.outputs);
+        stats.executed =
+            Some(ExecutedCommand { argv: executed_argv, cwd: scratch.to_path_buf(), env });
+        return (
+            cached_success_ending(&command_text, "cached locally", "0.0s", &spec.outputs),
+            stats,
+        );
+    }
+
+    if mode == BuildSlotMode::CachedOnly {
+        drop(clone_token);
+        return execute_nix_cached_fetch(
+            context,
+            &spec,
+            protected.drv_present,
+            scratch,
+            env,
+            roots,
+            &command_text,
+            logs,
+            stopper,
+            stats,
+        )
+        .await;
+    }
+
+    let plan = select_nix_build_plan(&spec, protected.drv_present, assigned_cores);
+    let cores_note =
+        assigned_cores.map_or_else(String::new, |cores| format!(" (--cores {})", cores.get()));
     let (argv, cwd) = match plan {
         NixBuildPlan::FromDrv { drv_path, args } => {
             drop(clone_token);
-            logs.system(&format!("building derivation `{drv_path}` for `{}`", spec.flake_attr))
-                .await;
+            logs.system(&format!(
+                "building derivation `{drv_path}` for `{}`{cores_note}",
+                spec.flake_attr
+            ))
+            .await;
             let mut argv = Vec::with_capacity(1 + args.len());
             argv.push(context.options.nix_binary.clone());
             argv.extend(args);
@@ -4103,7 +4494,8 @@ async fn execute_nix_build(
                 );
             }
             logs.system(&format!(
-                "derivation `{}` not present locally; checking out {} to build `.#{flake_attr}`",
+                "derivation `{}` not present locally; checking out {} to build \
+                 `.#{flake_attr}`{cores_note}",
                 spec.drv_path, run.head_sha
             ))
             .await;
@@ -4131,7 +4523,6 @@ async fn execute_nix_build(
         },
     };
 
-    let command_text = format!("nix build .#{}", spec.flake_attr);
     let started = tokio::time::Instant::now();
     let step = crate::process::Step {
         argv: &argv,
@@ -4141,10 +4532,25 @@ async fn execute_nix_build(
         stderr: crate::upload::Stream::Stderr,
         masker: &std::sync::Arc::new(crate::secrets::SecretMasker::empty()),
     };
-    let end = crate::process::run(&step, logs, stopper).await;
+    let measure_target = match context.headroom.nix_daemon_observer() {
+        Some(socket) => crate::resources::MeasureTarget::NixBuildObserver(
+            crate::daemon_observer::NixBuildObserverTarget::new(
+                socket.to_path_buf(),
+                spec.drv_path.clone(),
+            ),
+        ),
+        None => crate::resources::MeasureTarget::NixBuild {
+            nix_daemon_cgroup: context
+                .headroom
+                .nix_daemon_cgroup()
+                .map(std::path::Path::to_path_buf),
+        },
+    };
+    let (end, measured) = crate::process::run_measured(&step, logs, stopper, measure_target).await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+        stats.resources = measured;
     }
     let elapsed = elapsed_text(build_elapsed);
     let ending = match end {
@@ -4934,10 +5340,17 @@ async fn execute_step(
         stderr: crate::upload::Stream::Stderr,
         masker,
     };
-    let end = crate::process::run(&step, logs, stopper).await;
+    let (end, measured) = crate::process::run_measured(
+        &step,
+        logs,
+        stopper,
+        crate::resources::MeasureTarget::ProcessTree,
+    )
+    .await;
     let build_elapsed = started.elapsed();
     if !matches!(end, crate::process::StepEnd::SpawnFailed(_)) {
         stats.build_duration = Some(build_elapsed);
+        stats.resources = measured;
     }
     let collected_summary = if matches!(end, crate::process::StepEnd::Exited { .. }) {
         let workspace = summary_workspace.clone();
@@ -5136,6 +5549,7 @@ fn apply_step_summary_to_ending(
             | crate::proto::complete_job_request::Outcome::Incomplete(_),
         )
         | Ending::RequeueNoNixRoots
+        | Ending::RequeueNeedsBuildSlot
         | Ending::Abandon(_) => return,
     };
     let base = summary_slot.as_deref().unwrap_or("");
@@ -5394,12 +5808,42 @@ fn substituter_config(assignment: &crate::proto::LeasedJobAssignment) -> Option<
     ))
 }
 
+#[cfg(test)]
 async fn execute(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
     clone_token: Option<crate::secrets::SecretValue>,
     job: &crate::proto::Job,
     scratch: &std::path::Path,
+    turn: &mut crate::local_work::Turn,
+    logs: &crate::upload::Sender,
+    stopper: &mut crate::process::Stopper,
+) -> (Ending, ExecutionStats) {
+    execute_in_mode(
+        context,
+        assignment,
+        clone_token,
+        job,
+        scratch,
+        BuildSlotMode::BuildSlot,
+        turn,
+        logs,
+        stopper,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "job dispatch passes assignment, scratch, slot mode, turn, logs, and stopper"
+)]
+async fn execute_in_mode(
+    context: &crate::agent::Context,
+    assignment: &crate::proto::LeasedJobAssignment,
+    clone_token: Option<crate::secrets::SecretValue>,
+    job: &crate::proto::Job,
+    scratch: &std::path::Path,
+    mode: BuildSlotMode,
     turn: &mut crate::local_work::Turn,
     logs: &crate::upload::Sender,
     stopper: &mut crate::process::Stopper,
@@ -5429,11 +5873,16 @@ async fn execute(
         run.head_sha
     ))
     .await;
+    let assigned_cores_max = crate::options::BUDGET_CORES_MILLICORES_MAX / 1_000;
+    let assigned_cores = (!context.options.is_deploy_worker())
+        .then_some(assignment.assigned_cores)
+        .flatten()
+        .and_then(|raw| std::num::NonZeroU32::new(raw.min(assigned_cores_max)));
     let mut runtime_env = context.runtime_env.clone();
     runtime_env.nix_config = if context.options.is_deploy_worker() {
         Some(DEPLOY_NIX_CONFIG.to_owned())
     } else {
-        substituter_config(assignment)
+        append_nix_config_cores(substituter_config(assignment), assigned_cores)
     };
     if runtime_env.nix_config.is_some()
         && !context.options.is_deploy_worker()
@@ -5477,6 +5926,8 @@ async fn execute(
                 run,
                 project,
                 scratch,
+                mode,
+                assigned_cores,
                 logs,
                 stopper,
             )
@@ -5526,7 +5977,12 @@ async fn execute(
     }
 }
 
+#[cfg(test)]
 fn ending_line(ending: &Ending) -> String {
+    ending_line_with_gate(ending, None)
+}
+
+fn ending_line_with_gate(ending: &Ending, gate_reason: Option<&str>) -> String {
     match ending {
         Ending::Complete(crate::proto::complete_job_request::Outcome::Succeeded(input)) => {
             format!("succeeded: {}", input.summary_markdown.as_deref().unwrap_or_default())
@@ -5555,8 +6011,17 @@ fn ending_line(ending: &Ending) -> String {
         Ending::RequeueNoNixRoots => {
             "no Nix root slot free; releasing lease back to queue".to_owned()
         },
+        Ending::RequeueNeedsBuildSlot => {
+            "cannot realize in cached lane; requeuing for a build slot".to_owned()
+        },
         Ending::Abandon(crate::process::StopCause::Shutdown) => {
             "stopped (Shutdown); releasing lease back to queue".to_owned()
+        },
+        Ending::Abandon(crate::process::StopCause::GateVetoed) => match gate_reason {
+            Some(reason) => {
+                format!("stopped (availability gate: {reason}); releasing lease back to queue")
+            },
+            None => "stopped (availability gate); releasing lease back to queue".to_owned(),
         },
         Ending::Abandon(cause) => format!("stopped ({cause:?}); not reporting an outcome"),
     }
@@ -5973,6 +6438,19 @@ fn resolve_ending_for_shutdown(ending: Ending, shutdown_cancelled: bool) -> Endi
     }
 }
 
+fn resolve_ending_for_gate(ending: Ending, gate_cancelled: bool) -> Ending {
+    if !gate_cancelled {
+        return ending;
+    }
+    match ending {
+        Ending::Complete(
+            crate::proto::complete_job_request::Outcome::Failed(_)
+            | crate::proto::complete_job_request::Outcome::InfraFailed(_),
+        ) => Ending::Abandon(crate::process::StopCause::GateVetoed),
+        other => other,
+    }
+}
+
 fn mask_ending(ending: Ending, masker: &crate::secrets::SecretMasker) -> Ending {
     if masker.is_empty() {
         return ending;
@@ -6038,6 +6516,7 @@ pub fn forget_caches(assignment: &mut crate::proto::LeasedJobAssignment) {
 enum ReleaseLeaseMode {
     ConsumeAttempt,
     RefundAttempt,
+    DemoteToBuildSlot,
 }
 
 pub async fn refuse(
@@ -6050,6 +6529,8 @@ pub async fn refuse(
             job.id,
             assignment.lease_id,
             ReleaseLeaseMode::ConsumeAttempt,
+            None,
+            None,
         )
         .await;
     }
@@ -6060,17 +6541,27 @@ async fn release_lease<B: JobBackend>(
     job_id: i64,
     lease_id: i64,
     mode: ReleaseLeaseMode,
+    gate_release: Option<crate::proto::WorkerGateState>,
+    disk_free_mib: Option<u64>,
 ) {
     assert!(job_id > 0);
     assert!(lease_id > 0);
-    let refund_attempt = match mode {
-        ReleaseLeaseMode::ConsumeAttempt => false,
-        ReleaseLeaseMode::RefundAttempt => true,
+    let (refund_attempt, require_build_slot) = match mode {
+        ReleaseLeaseMode::ConsumeAttempt => (false, false),
+        ReleaseLeaseMode::RefundAttempt => (true, false),
+        ReleaseLeaseMode::DemoteToBuildSlot => (true, true),
     };
-    let message = crate::proto::ReleaseLeaseRequest { job_id, lease_id, refund_attempt };
+    let message = crate::proto::ReleaseLeaseRequest {
+        job_id,
+        lease_id,
+        refund_attempt,
+        require_build_slot,
+        gate_release,
+        disk_free_mib,
+    };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
-        match backend.send_release_lease(message).await {
+        match backend.send_release_lease(message.clone()).await {
             Ok(response) => {
                 let job_state = response.job.map(|job| job.state);
                 let run_state = response.run.map(|run| run.state);
@@ -6217,10 +6708,21 @@ async fn check_origins(
     }
 }
 
+#[cfg(test)]
 async fn run_with_backend<B: JobBackend>(
+    context: &std::sync::Arc<crate::agent::Context>,
+    assignment: crate::proto::LeasedJobAssignment,
+    turn: crate::local_work::Turn,
+    backend: B,
+) -> RunOutcome {
+    run_with_backend_in_mode(context, assignment, turn, BuildSlotMode::BuildSlot, backend).await
+}
+
+async fn run_with_backend_in_mode<B: JobBackend>(
     context: &std::sync::Arc<crate::agent::Context>,
     mut assignment: crate::proto::LeasedJobAssignment,
     mut turn: crate::local_work::Turn,
+    mode: BuildSlotMode,
     backend: B,
 ) -> RunOutcome {
     let clone_token = assignment.clone_token.take().map(crate::secrets::SecretValue::new);
@@ -6239,7 +6741,15 @@ async fn run_with_backend<B: JobBackend>(
         {
             if cause == crate::process::StopCause::Shutdown {
                 tracing::info!("job stopped before starting; releasing lease back to queue");
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    None,
+                    None,
+                )
+                .await;
             } else {
                 tracing::info!(?cause, "job stopped before starting");
             }
@@ -6249,17 +6759,20 @@ async fn run_with_backend<B: JobBackend>(
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
         let keeper = backend.start_lease_keeper(job.id, lease_id, context.options.lease_ttl);
+        let gate_cancel = context.gate.job_cancel_token();
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
             tokio::time::Instant::now() + context.options.job_timeout,
             keeper,
-        );
-        let (raw_ending, exec_stats) = execute(
+        )
+        .with_gate_cancel(gate_cancel.token());
+        let (raw_ending, exec_stats) = execute_in_mode(
             context,
             &assignment,
             clone_token,
             &job,
             &scratch,
+            mode,
             &mut turn,
             &logs,
             &mut stopper,
@@ -6288,11 +6801,16 @@ async fn run_with_backend<B: JobBackend>(
             },
             _ => (raw_ending, None),
         };
-        let ending = mask_ending(
+        let resolved = resolve_ending_for_gate(
             resolve_ending_for_shutdown(raw_ending, context.shutdown.is_cancelled()),
-            &logs.masker(),
+            gate_cancel.is_cancelled(),
         );
-        let line = ending_line(&ending);
+        let ending = mask_ending(resolved, &logs.masker());
+        let gate_veto = (ending == Ending::Abandon(crate::process::StopCause::GateVetoed))
+            .then(|| gate_cancel.veto().or_else(|| context.gate.current_veto()))
+            .flatten();
+        let line =
+            ending_line_with_gate(&ending, gate_veto.as_ref().map(|veto| veto.reason.as_str()));
         tracing::info!(ending = line, "the job ended");
         logs.system(&line).await;
         let succeeded = matches!(
@@ -6356,7 +6874,12 @@ async fn run_with_backend<B: JobBackend>(
         }
         drop(turn);
         drop(logs);
-        let logs_wait = if ending == Ending::Abandon(crate::process::StopCause::Shutdown) {
+        let logs_wait = if matches!(
+            ending,
+            Ending::Abandon(
+                crate::process::StopCause::Shutdown | crate::process::StopCause::GateVetoed
+            )
+        ) {
             SHUTDOWN_LOGS_WAIT
         } else {
             LOGS_WAIT
@@ -6401,6 +6924,9 @@ async fn run_with_backend<B: JobBackend>(
                         FlakeObservation::Known(value) => Some(value),
                         FlakeObservation::Unknown | FlakeObservation::Probe(_) => None,
                     },
+                    resources: exec_stats
+                        .resources
+                        .and_then(crate::resources::MeasuredResources::to_proto),
                 };
                 let has_any_stat = stats.nix_builds.is_some()
                     || stats.eval_cache_status.is_some()
@@ -6409,7 +6935,8 @@ async fn run_with_backend<B: JobBackend>(
                     || stats.build_duration.is_some()
                     || stats.upload_duration.is_some()
                     || stats.log_bytes_lost.is_some()
-                    || stats.root_flake_has_x86_64_linux_checks.is_some();
+                    || stats.root_flake_has_x86_64_linux_checks.is_some()
+                    || stats.resources.is_some();
                 let reported = complete(
                     &backend,
                     job.id,
@@ -6422,11 +6949,70 @@ async fn run_with_backend<B: JobBackend>(
                 (reported, RunOutcome::Finished)
             },
             Ending::RequeueNoNixRoots => {
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::RefundAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::RefundAttempt,
+                    None,
+                    None,
+                )
+                .await;
                 (false, RunOutcome::RequeuedNoNixRoots)
             },
+            Ending::RequeueNeedsBuildSlot => {
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::DemoteToBuildSlot,
+                    None,
+                    None,
+                )
+                .await;
+                (false, RunOutcome::RequeuedNeedsBuildSlot)
+            },
             Ending::Abandon(crate::process::StopCause::Shutdown) => {
-                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt).await;
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    None,
+                    None,
+                )
+                .await;
+                (false, RunOutcome::Finished)
+            },
+            Ending::Abandon(crate::process::StopCause::GateVetoed) => {
+                remove_scratch(scratch.clone()).await;
+                let gate_release = gate_veto.as_ref().map(crate::gate::GateVeto::to_proto);
+                let disk_free_mib = if gate_veto
+                    .as_ref()
+                    .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
+                {
+                    match crate::agent::disk_free_mib(&context.options.state_dir) {
+                        Ok(free_mib) => Some(free_mib),
+                        Err(error) => {
+                            tracing::warn!(
+                                %error,
+                                "failed to read post-cleanup disk_free_mib for gate release"
+                            );
+                            None
+                        },
+                    }
+                } else {
+                    None
+                };
+                release_lease(
+                    &backend,
+                    job.id,
+                    lease_id,
+                    ReleaseLeaseMode::ConsumeAttempt,
+                    gate_release,
+                    disk_free_mib,
+                )
+                .await;
                 (false, RunOutcome::Finished)
             },
             Ending::Abandon(_) => (false, RunOutcome::Finished),
@@ -6470,8 +7056,9 @@ pub async fn run(
     context: &std::sync::Arc<crate::agent::Context>,
     assignment: crate::proto::LeasedJobAssignment,
     turn: crate::local_work::Turn,
+    mode: BuildSlotMode,
 ) -> RunOutcome {
-    run_with_backend(context, assignment, turn, context.client.clone()).await
+    run_with_backend_in_mode(context, assignment, turn, mode, context.client.clone()).await
 }
 
 #[cfg(test)]
@@ -7625,12 +8212,21 @@ mod tests {
             memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
             ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
             batch: None,
+            gate: None,
+            nix_gc: None,
+            nix_daemon_cgroup: None,
+            nix_daemon_observer: None,
+            owner_active_cmd: None,
+            budget: None,
         };
         let slots = crate::slots::SlotPool::new(options.max_concurrency, false);
+        let host = crate::HostInfo::detect().unwrap();
+        let headroom =
+            crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
             client,
             options,
-            host: crate::HostInfo::detect().unwrap(),
+            host,
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
             nix_daemon: None,
             nix_roots: tokio::sync::Mutex::default(),
@@ -7650,8 +8246,14 @@ mod tests {
             github_token: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes_wake: tokio::sync::Notify::new(),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots,
+            gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            headroom,
+            nix_gc: crate::nix_gc::NixGc::new(None),
+            has_nix: false,
         })
     }
 
@@ -7692,6 +8294,12 @@ mod tests {
                 memory_ceiling_mib: crate::nix::HOMELAB_2_NIX_DAEMON_CEILING,
                 ci_slot_memory_mib: crate::options::CI_SLOT_MEMORY_DEFAULT,
                 batch: None,
+                gate: None,
+                nix_gc: None,
+                nix_daemon_cgroup: None,
+                nix_daemon_observer: None,
+                owner_active_cmd: None,
+                budget: None,
             },
             host: crate::HostInfo::detect().unwrap(),
             runtime_env: crate::secrets::WorkerRuntimeEnv::from_host_minimal(),
@@ -7713,8 +8321,19 @@ mod tests {
             github_token: None,
             shutdown: tokio_util::sync::CancellationToken::new(),
             draining: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes: std::sync::atomic::AtomicBool::new(false),
+            dedicated_lanes_wake: tokio::sync::Notify::new(),
             active_jobs: std::sync::atomic::AtomicU32::new(0),
             slots: crate::slots::SlotPool::new(std::num::NonZeroU16::MIN, false),
+            gate: std::sync::Arc::new(crate::gate::GateController::new(None)),
+            headroom: crate::headroom::HeadroomSampler::new(
+                crate::HostInfo::detect().unwrap().cpu_cores().get(),
+                false,
+                None,
+                None,
+            ),
+            nix_gc: crate::nix_gc::NixGc::new(None),
+            has_nix: false,
         }
     }
 
@@ -7743,6 +8362,10 @@ mod tests {
                 lease_expires_at: None,
                 exit_code: None,
                 replaced_by_run_id: None,
+                wait_reason: None,
+                placement: None,
+                measured_size: None,
+                expected_size: None,
                 summary_markdown: None,
                 created_at: None,
                 started_at: None,
@@ -7804,6 +8427,7 @@ mod tests {
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -8705,6 +9329,10 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -8727,6 +9355,7 @@ command = "touch {dir}/late-started"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -8824,6 +9453,10 @@ command = "touch {dir}/late-started"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9036,7 +9669,7 @@ when.paths = ["docs/**"]
             required_system_features: Vec::new(),
         };
         assert_eq!(
-            crate::job::select_nix_build_plan(&spec, true),
+            crate::job::select_nix_build_plan(&spec, true, None),
             crate::job::NixBuildPlan::FromDrv {
                 drv_path: spec.drv_path.clone(),
                 args: vec![
@@ -9048,13 +9681,19 @@ when.paths = ["docs/**"]
             }
         );
         assert_eq!(
-            crate::job::select_nix_build_plan(&spec, false),
+            crate::job::select_nix_build_plan(
+                &spec,
+                false,
+                Some(std::num::NonZeroU32::new(2).unwrap()),
+            ),
             crate::job::NixBuildPlan::FromFlake {
                 flake_attr: spec.flake_attr.clone(),
                 args: vec![
                     "build".to_owned(),
                     "--no-link".to_owned(),
                     "--print-build-logs".to_owned(),
+                    "--cores".to_owned(),
+                    "2".to_owned(),
                     format!(".#{}", spec.flake_attr),
                 ],
             }
@@ -9152,6 +9791,10 @@ when.paths = ["docs/**"]
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9171,6 +9814,7 @@ when.paths = ["docs/**"]
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -9391,6 +10035,10 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9965,6 +10613,10 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -9984,6 +10636,7 @@ command = \"true\"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -11271,6 +11924,10 @@ command = \"true\"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11465,6 +12122,10 @@ command = "echo publish"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11484,6 +12145,7 @@ command = "echo publish"
             cache_push_name: None,
             cache_substituter: None,
             cache_machines: Vec::new(),
+            assigned_cores: None,
             cache_upstream_public_keys: Vec::new(),
             cache_push_branches: Vec::new(),
             log_positions: true,
@@ -11537,6 +12199,10 @@ command = "echo publish"
             lease_expires_at: None,
             github_check_run_id: None,
             replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            measured_size: None,
+            expected_size: None,
             summary_markdown: None,
             exit_code: None,
             created_at: None,
@@ -11719,6 +12385,10 @@ when.event = ["comment"]
                 lease_expires_at: None,
                 github_check_run_id: None,
                 replaced_by_run_id: None,
+                wait_reason: None,
+                placement: None,
+                measured_size: None,
+                expected_size: None,
                 summary_markdown: None,
                 exit_code: None,
                 created_at: None,
@@ -11738,6 +12408,7 @@ when.event = ["comment"]
                 cache_push_name: None,
                 cache_substituter: None,
                 cache_machines: Vec::new(),
+                assigned_cores: None,
                 cache_upstream_public_keys: Vec::new(),
                 cache_push_branches: Vec::new(),
                 log_positions: true,
@@ -11760,6 +12431,9 @@ when.event = ["comment"]
                 job_id: 501,
                 lease_id: 7,
                 refund_attempt: true,
+                require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             }]
         );
         assert!(!started_marker.exists());
@@ -11808,8 +12482,201 @@ when.event = ["comment"]
                 job_id: 502,
                 lease_id: 8,
                 refund_attempt: true,
+                require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             }]
         );
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test]
+    async fn cached_only_mode_handles_local_hit_bounded_fetch_and_demotions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-cached-build-lane-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&scratch));
+        let bin_dir = scratch.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+
+        let fake_nix = bin_dir.join("nix");
+        let args_log = scratch.join("nix-args.log");
+        let mode_file = scratch.join("nix-mode");
+        std::fs::write(
+            &fake_nix,
+            format!(
+                "#!/bin/sh\nset -eu\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 mode=$(cat '{}')\n\
+                 case \"$mode\" in\n\
+                   forbid)\n\
+                     echo 'nix should not be invoked for local hit' >&2\n\
+                     exit 99\n\
+                     ;;\n\
+                   small-fetch)\n\
+                     case \"$*\" in\n\
+                       *--dry-run*)\n\
+                         echo 'this path will be fetched (1.5 MiB download, 4.0 MiB unpacked):' \
+                           >&2\n\
+                         echo '  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy-out' >&2\n\
+                         exit 0\n\
+                         ;;\n\
+                       *--max-jobs\\ 0*)\n\
+                         echo 'copying path \
+                           /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy-out'\n\
+                         exit 0\n\
+                         ;;\n\
+                       *)\n\
+                         echo 'cached fetch must pass --max-jobs 0' >&2\n\
+                         exit 98\n\
+                         ;;\n\
+                     esac\n\
+                     ;;\n\
+                   too-large)\n\
+                     echo 'these 10 paths will be fetched \
+                       (300.0 MiB download, 1.5 GiB unpacked):' >&2\n\
+                     exit 0\n\
+                     ;;\n\
+                   needs-build)\n\
+                     echo 'this derivation will be built:' >&2\n\
+                     echo '  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy.drv' >&2\n\
+                     exit 0\n\
+                     ;;\n\
+                   huge-stderr)\n\
+                     dd if=/dev/zero bs=4096 count=140 2>/dev/null | tr '\\0' ' ' >&2\n\
+                     exit 0\n\
+                     ;;\n\
+                 esac\n",
+                args_log.display(),
+                mode_file.display(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_nix, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut context = test_context(
+            &scratch,
+            "file:///unused".to_owned(),
+            fake_nix.display().to_string(),
+            "nix-eval-jobs".to_owned(),
+        );
+        crate::nix::roots::install_fake_store(&bin_dir, &mut context.runtime_env).unwrap();
+        let context = std::sync::Arc::new(context);
+        let host = context.host.nix_system();
+        let drv_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy.drv";
+        let out_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-clippy-out";
+
+        let make_assignment = |job_id: i64, lease_id: i64, cache_status, rebuild| {
+            let mut outputs = std::collections::BTreeMap::new();
+            outputs.insert("out".to_owned(), out_path.to_owned());
+            let spec = crate::nix::NixBuildJobSpec {
+                flake_ref: ".".to_owned(),
+                flake_attr: format!("checks.{host}.clippy"),
+                drv_path: drv_path.to_owned(),
+                derivation_name: "clippy".to_owned(),
+                system: host.as_str().to_owned(),
+                outputs,
+                cache_status,
+                rebuild,
+                required_system_features: Vec::new(),
+            };
+            let mut assignment = test_assignment(job_id, lease_id, 77, &"a".repeat(40), None);
+            let job = assignment.job.as_mut().unwrap();
+            job.name = "clippy".to_owned();
+            job.kind = i32::from(crate::proto::JobKind::NixBuild);
+            job.spec_json = serde_json::to_string(&spec).unwrap();
+            assignment
+        };
+
+        std::fs::write(bin_dir.join("present-paths"), format!("{drv_path}\n{out_path}\n")).unwrap();
+        std::fs::write(&mode_file, "forbid").unwrap();
+        let local_backend = MockJobBackend::default();
+        let local_outcome = crate::job::run_with_backend_in_mode(
+            &context,
+            make_assignment(601, 1, crate::nix::EvalCacheStatus::Local, false),
+            context.local_work.share().await,
+            crate::job::BuildSlotMode::CachedOnly,
+            local_backend.clone(),
+        )
+        .await;
+        assert_eq!(local_outcome, crate::job::RunOutcome::Finished);
+        assert!(!args_log.exists(), "local store hit must not spawn nix build");
+        assert_eq!(local_backend.released_requests(), []);
+        let completed = local_backend.completed_requests();
+        assert_eq!(completed.len(), 1);
+        assert_eq!(
+            completed[0].stats.as_ref().and_then(|s| s.nix_builds),
+            Some(crate::proto::NixBuildCounts { built: 0, cached: 1 })
+        );
+        let Some(crate::proto::complete_job_request::Outcome::Succeeded(ref ok)) =
+            completed[0].outcome
+        else {
+            panic!("expected Succeeded outcome");
+        };
+        let summary_text = ok.summary_markdown.as_deref().unwrap();
+        assert!(summary_text.contains("cached locally"), "{summary_text}");
+        assert!(summary_text.contains(out_path), "{summary_text}");
+
+        std::fs::write(bin_dir.join("present-paths"), format!("{drv_path}\n")).unwrap();
+        std::fs::write(&mode_file, "small-fetch").unwrap();
+        let fetch_backend = MockJobBackend::default();
+        let fetch_outcome = crate::job::run_with_backend_in_mode(
+            &context,
+            make_assignment(602, 2, crate::nix::EvalCacheStatus::Cached, false),
+            context.local_work.share().await,
+            crate::job::BuildSlotMode::CachedOnly,
+            fetch_backend.clone(),
+        )
+        .await;
+        assert_eq!(fetch_outcome, crate::job::RunOutcome::Finished);
+        assert_eq!(fetch_backend.released_requests(), []);
+        let fetch_completed = fetch_backend.completed_requests();
+        assert_eq!(fetch_completed.len(), 1);
+        assert_eq!(
+            fetch_completed[0].stats.as_ref().and_then(|s| s.nix_builds),
+            Some(crate::proto::NixBuildCounts { built: 0, cached: 1 })
+        );
+        let Some(crate::proto::complete_job_request::Outcome::Succeeded(ref ok)) =
+            fetch_completed[0].outcome
+        else {
+            panic!("expected Succeeded outcome for bounded fetch");
+        };
+        let fetch_summary = ok.summary_markdown.as_deref().unwrap();
+        assert!(fetch_summary.contains("cached, fetched"), "{fetch_summary}");
+        assert!(fetch_summary.contains(out_path), "{fetch_summary}");
+
+        for (job_id, lease_id, mode, rebuild) in [
+            (603, 3, "too-large", false),
+            (604, 4, "needs-build", false),
+            (605, 5, "forbid", true),
+            (606, 6, "huge-stderr", false),
+        ] {
+            std::fs::write(&mode_file, mode).unwrap();
+            let demote_backend = MockJobBackend::default();
+            let outcome = crate::job::run_with_backend_in_mode(
+                &context,
+                make_assignment(job_id, lease_id, crate::nix::EvalCacheStatus::Cached, rebuild),
+                context.local_work.share().await,
+                crate::job::BuildSlotMode::CachedOnly,
+                demote_backend.clone(),
+            )
+            .await;
+            assert_eq!(outcome, crate::job::RunOutcome::RequeuedNeedsBuildSlot);
+            assert_eq!(demote_backend.completed_requests(), []);
+            assert_eq!(
+                demote_backend.released_requests(),
+                vec![crate::proto::ReleaseLeaseRequest {
+                    job_id,
+                    lease_id,
+                    refund_attempt: true,
+                    require_build_slot: true,
+                    gate_release: None,
+                    disk_free_mib: None,
+                }]
+            );
+        }
 
         std::fs::remove_dir_all(&scratch).unwrap();
     }

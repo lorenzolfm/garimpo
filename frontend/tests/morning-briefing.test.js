@@ -236,6 +236,7 @@ describe("deriveMorningBriefing", () => {
             makeWorker({ id: "5", status: "revoked", maxConcurrency: 16 }),
             makeWorker({ id: "6", status: "unknown", maxConcurrency: 3 }),
             makeWorker({ id: "7", status: "online", maxConcurrency: Number.NaN }),
+            makeWorker({ id: "8", status: "gated", maxConcurrency: 1, acceptingWork: false }),
           ],
         },
       }),
@@ -245,10 +246,11 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.capacity.status, "ok");
     assert.deepEqual(derived.capacity.data, {
       online: 3,
+      gated: 1,
       offline: 2,
       draining: 1,
-      totalWorkers: 6,
-      totalSlots: 23,
+      totalWorkers: 7,
+      totalSlots: 24,
       onlineSlots: 6,
     });
   });

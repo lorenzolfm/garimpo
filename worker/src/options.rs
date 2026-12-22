@@ -8,6 +8,15 @@ pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1
 pub const JOB_TIMEOUT_DEFAULT: std::time::Duration = std::time::Duration::from_hours(3);
 pub const JOB_TIMEOUT_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const MAX_CONCURRENCY_MAX: u16 = 256;
+pub const BUDGET_CORES_MILLICORES_MIN: u32 = 1_000;
+pub const BUDGET_CORES_MILLICORES_MAX: u32 = 256_000;
+pub const BUDGET_MEMORY_MIB_MIN: u32 = 256;
+pub const BUDGET_MEMORY_MIB_MAX: u32 = 16_777_216;
+pub const BUDGET_MAX_JOBS_DEFAULT: u16 = 8;
+pub const BUDGET_MAX_JOBS_MAX: u16 = 32;
+pub const BUDGET_MEMORY_FLOOR_MIB_MIN: u32 = 256;
+pub const BUDGET_MEMORY_FLOOR_MIB_DEFAULT: u32 = 2_048;
+pub const BUDGET_MEMORY_FLOOR_MIB_MAX: u32 = 16_777_216;
 pub const CI_SLOT_MEMORY_MIB_DEFAULT: u32 = 2_048;
 pub const CI_SLOT_MEMORY_MIB_MIN: u32 = 64;
 pub const CI_SLOT_MEMORY_MIB_MAX: u32 = 1_048_576;
@@ -26,6 +35,15 @@ pub const DEPLOY_LABEL: &str = "deploy";
 const _: () = assert!(LEASE_TTL_MIN.as_secs() <= LEASE_TTL_DEFAULT.as_secs());
 const _: () = assert!(LEASE_TTL_DEFAULT.as_secs() <= LEASE_TTL_MAX.as_secs());
 const _: () = assert!(JOB_TIMEOUT_DEFAULT.as_secs() <= JOB_TIMEOUT_MAX.as_secs());
+const _: () = assert!(BUDGET_CORES_MILLICORES_MIN > 0);
+const _: () = assert!(BUDGET_CORES_MILLICORES_MIN <= BUDGET_CORES_MILLICORES_MAX);
+const _: () = assert!(BUDGET_MEMORY_MIB_MIN > 0);
+const _: () = assert!(BUDGET_MEMORY_MIB_MIN <= BUDGET_MEMORY_MIB_MAX);
+const _: () = assert!(BUDGET_MAX_JOBS_DEFAULT > 0);
+const _: () = assert!(BUDGET_MAX_JOBS_DEFAULT <= BUDGET_MAX_JOBS_MAX);
+const _: () = assert!(BUDGET_MEMORY_FLOOR_MIB_MIN > 0);
+const _: () = assert!(BUDGET_MEMORY_FLOOR_MIB_MIN <= BUDGET_MEMORY_FLOOR_MIB_DEFAULT);
+const _: () = assert!(BUDGET_MEMORY_FLOOR_MIB_DEFAULT <= BUDGET_MEMORY_FLOOR_MIB_MAX);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN > 0);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_MIN <= CI_SLOT_MEMORY_MIB_DEFAULT);
 const _: () = assert!(CI_SLOT_MEMORY_MIB_DEFAULT <= CI_SLOT_MEMORY_MIB_MAX);
@@ -43,6 +61,14 @@ pub const CI_SLOT_MEMORY_DEFAULT: std::num::NonZeroU32 =
     std::num::NonZeroU32::MIN.saturating_add(CI_SLOT_MEMORY_MIB_DEFAULT - 1);
 
 const _: () = assert!(CI_SLOT_MEMORY_DEFAULT.get() == CI_SLOT_MEMORY_MIB_DEFAULT);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BudgetConfig {
+    pub cores_millicores: std::num::NonZeroU32,
+    pub memory_mib: std::num::NonZeroU32,
+    pub max_jobs: std::num::NonZeroU16,
+    pub memory_floor_mib: std::num::NonZeroU32,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BatchConfig {
@@ -70,6 +96,12 @@ pub struct RunOptions {
     pub memory_ceiling_mib: std::num::NonZeroU32,
     pub ci_slot_memory_mib: std::num::NonZeroU32,
     pub batch: Option<BatchConfig>,
+    pub gate: Option<crate::gate::GateConfig>,
+    pub nix_gc: Option<crate::nix_gc::NixGcConfig>,
+    pub nix_daemon_cgroup: Option<std::path::PathBuf>,
+    pub nix_daemon_observer: Option<std::path::PathBuf>,
+    pub owner_active_cmd: Option<std::path::PathBuf>,
+    pub budget: Option<BudgetConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,6 +153,18 @@ struct Given {
     batch_max_cpu_millicores: Option<String>,
     batch_max_memory_mib: Option<String>,
     podman_bin: Option<String>,
+    gate_cmd: Option<String>,
+    gate_interval_secs: Option<String>,
+    hysteresis_secs: Option<String>,
+    nix_gc_trigger_disk_percent: Option<String>,
+    nix_gc_target_disk_percent: Option<String>,
+    nix_daemon_cgroup: Option<String>,
+    nix_daemon_observer: Option<String>,
+    owner_active_cmd: Option<String>,
+    budget_cores_millicores: Option<String>,
+    budget_memory_mib: Option<String>,
+    budget_max_jobs: Option<String>,
+    budget_memory_floor_mib: Option<String>,
 }
 
 fn set_once(
@@ -193,6 +237,18 @@ impl RunOptions {
                 "--batch-max-cpu-millicores" => "--batch-max-cpu-millicores",
                 "--batch-max-memory-mib" => "--batch-max-memory-mib",
                 "--podman-bin" => "--podman-bin",
+                "--gate-cmd" => "--gate-cmd",
+                "--gate-interval-secs" => "--gate-interval-secs",
+                "--hysteresis-secs" => "--hysteresis-secs",
+                "--nix-gc-trigger-disk-percent" => "--nix-gc-trigger-disk-percent",
+                "--nix-gc-target-disk-percent" => "--nix-gc-target-disk-percent",
+                "--nix-daemon-cgroup" => "--nix-daemon-cgroup",
+                "--nix-daemon-observer" => "--nix-daemon-observer",
+                "--owner-active-cmd" => "--owner-active-cmd",
+                "--budget-cores-millicores" => "--budget-cores-millicores",
+                "--budget-memory-mib" => "--budget-memory-mib",
+                "--budget-max-jobs" => "--budget-max-jobs",
+                "--budget-memory-floor-mib" => "--budget-memory-floor-mib",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -225,6 +281,28 @@ impl RunOptions {
                     set_once(&mut given.batch_max_memory_mib, name, value)?;
                 },
                 "--podman-bin" => set_once(&mut given.podman_bin, name, value)?,
+                "--gate-cmd" => set_once(&mut given.gate_cmd, name, value)?,
+                "--gate-interval-secs" => set_once(&mut given.gate_interval_secs, name, value)?,
+                "--hysteresis-secs" => set_once(&mut given.hysteresis_secs, name, value)?,
+                "--nix-gc-trigger-disk-percent" => {
+                    set_once(&mut given.nix_gc_trigger_disk_percent, name, value)?;
+                },
+                "--nix-gc-target-disk-percent" => {
+                    set_once(&mut given.nix_gc_target_disk_percent, name, value)?;
+                },
+                "--nix-daemon-cgroup" => set_once(&mut given.nix_daemon_cgroup, name, value)?,
+                "--nix-daemon-observer" => {
+                    set_once(&mut given.nix_daemon_observer, name, value)?;
+                },
+                "--owner-active-cmd" => set_once(&mut given.owner_active_cmd, name, value)?,
+                "--budget-cores-millicores" => {
+                    set_once(&mut given.budget_cores_millicores, name, value)?;
+                },
+                "--budget-memory-mib" => set_once(&mut given.budget_memory_mib, name, value)?,
+                "--budget-max-jobs" => set_once(&mut given.budget_max_jobs, name, value)?,
+                "--budget-memory-floor-mib" => {
+                    set_once(&mut given.budget_memory_floor_mib, name, value)?;
+                },
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -374,6 +452,44 @@ impl RunOptions {
                     reason: "must be whole MiB in 64..=1048576",
                 })?,
         };
+        let gate = parse_gate_config(
+            given.gate_cmd,
+            given.gate_interval_secs.as_deref(),
+            given.hysteresis_secs.as_deref(),
+        )?;
+        let nix_gc = parse_nix_gc_config(
+            given.nix_gc_trigger_disk_percent.as_deref(),
+            given.nix_gc_target_disk_percent.as_deref(),
+        )?;
+        let nix_daemon_cgroup = given
+            .nix_daemon_cgroup
+            .map(|raw| absolute_path("--nix-daemon-cgroup", raw))
+            .transpose()?;
+        let nix_daemon_observer = given
+            .nix_daemon_observer
+            .map(|raw| {
+                let path = absolute_path("--nix-daemon-observer", raw)?;
+                if path.file_name().is_none() {
+                    return Err(OptionError::Invalid {
+                        flag: "--nix-daemon-observer",
+                        reason: "must name a socket file",
+                    });
+                }
+                Ok(path)
+            })
+            .transpose()?;
+        let owner_active_cmd = given
+            .owner_active_cmd
+            .map(|raw| absolute_path("--owner-active-cmd", raw))
+            .transpose()?;
+        let is_deploy = given.labels.iter().any(|label| label == DEPLOY_LABEL);
+        let budget = parse_budget_config(
+            given.budget_cores_millicores.as_deref(),
+            given.budget_memory_mib.as_deref(),
+            given.budget_max_jobs.as_deref(),
+            given.budget_memory_floor_mib.as_deref(),
+            is_deploy,
+        )?;
         Ok(Self {
             server,
             name,
@@ -391,7 +507,165 @@ impl RunOptions {
             memory_ceiling_mib,
             ci_slot_memory_mib,
             batch,
+            gate,
+            nix_gc,
+            nix_daemon_cgroup,
+            nix_daemon_observer,
+            owner_active_cmd,
+            budget,
         })
+    }
+}
+
+fn parse_budget_config(
+    cores_raw: Option<&str>,
+    memory_raw: Option<&str>,
+    max_jobs_raw: Option<&str>,
+    floor_raw: Option<&str>,
+    is_deploy: bool,
+) -> Result<Option<BudgetConfig>, OptionError> {
+    if cores_raw.is_none() && memory_raw.is_none() && max_jobs_raw.is_none() && floor_raw.is_none()
+    {
+        return Ok(None);
+    }
+    if is_deploy {
+        return Err(OptionError::Invalid {
+            flag: "--budget-cores-millicores",
+            reason: "deploy workers cannot use budget leasing",
+        });
+    }
+    let cores_text = cores_raw.ok_or(OptionError::Invalid {
+        flag: "--budget-cores-millicores",
+        reason: "must be set alongside --budget-memory-mib",
+    })?;
+    let memory_text = memory_raw.ok_or(OptionError::Invalid {
+        flag: "--budget-memory-mib",
+        reason: "must be set alongside --budget-cores-millicores",
+    })?;
+    let cores_millicores = cores_text
+        .parse::<std::num::NonZeroU32>()
+        .ok()
+        .filter(|v| (BUDGET_CORES_MILLICORES_MIN..=BUDGET_CORES_MILLICORES_MAX).contains(&v.get()))
+        .ok_or(OptionError::Invalid {
+            flag: "--budget-cores-millicores",
+            reason: "must be whole millicores in 1000..=256000",
+        })?;
+    let memory_mib = memory_text
+        .parse::<std::num::NonZeroU32>()
+        .ok()
+        .filter(|v| (BUDGET_MEMORY_MIB_MIN..=BUDGET_MEMORY_MIB_MAX).contains(&v.get()))
+        .ok_or(OptionError::Invalid {
+            flag: "--budget-memory-mib",
+            reason: "must be whole MiB in 256..=16777216",
+        })?;
+    let max_jobs = match max_jobs_raw {
+        None => std::num::NonZeroU16::new(BUDGET_MAX_JOBS_DEFAULT)
+            .unwrap_or_else(|| unreachable!("BUDGET_MAX_JOBS_DEFAULT is positive")),
+        Some(raw) => raw
+            .parse::<std::num::NonZeroU16>()
+            .ok()
+            .filter(|v| v.get() <= BUDGET_MAX_JOBS_MAX)
+            .ok_or(OptionError::Invalid {
+                flag: "--budget-max-jobs",
+                reason: "must be in 1..=32",
+            })?,
+    };
+    let memory_floor_mib = match floor_raw {
+        None => std::num::NonZeroU32::new(BUDGET_MEMORY_FLOOR_MIB_DEFAULT)
+            .unwrap_or_else(|| unreachable!("BUDGET_MEMORY_FLOOR_MIB_DEFAULT is positive")),
+        Some(raw) => raw
+            .parse::<std::num::NonZeroU32>()
+            .ok()
+            .filter(|v| {
+                (BUDGET_MEMORY_FLOOR_MIB_MIN..=BUDGET_MEMORY_FLOOR_MIB_MAX).contains(&v.get())
+            })
+            .ok_or(OptionError::Invalid {
+                flag: "--budget-memory-floor-mib",
+                reason: "must be whole MiB in 256..=16777216",
+            })?,
+    };
+    Ok(Some(BudgetConfig { cores_millicores, memory_mib, max_jobs, memory_floor_mib }))
+}
+
+fn parse_gate_config(
+    gate_cmd: Option<String>,
+    gate_interval_secs: Option<&str>,
+    hysteresis_secs: Option<&str>,
+) -> Result<Option<crate::gate::GateConfig>, OptionError> {
+    let Some(raw_cmd) = gate_cmd else {
+        if gate_interval_secs.is_some() {
+            return Err(OptionError::Invalid {
+                flag: "--gate-interval-secs",
+                reason: "requires --gate-cmd",
+            });
+        }
+        if hysteresis_secs.is_some() {
+            return Err(OptionError::Invalid {
+                flag: "--hysteresis-secs",
+                reason: "requires --gate-cmd",
+            });
+        }
+        return Ok(None);
+    };
+    let command = absolute_path("--gate-cmd", raw_cmd)?;
+    let interval = match gate_interval_secs {
+        None => crate::gate::GATE_INTERVAL_DEFAULT,
+        Some(raw) => seconds(
+            "--gate-interval-secs",
+            raw,
+            crate::gate::GATE_INTERVAL_MIN,
+            crate::gate::GATE_INTERVAL_MAX,
+            "must be whole seconds in 1..=3600",
+        )?,
+    };
+    let hysteresis = match hysteresis_secs {
+        None => crate::gate::GATE_HYSTERESIS_DEFAULT,
+        Some(raw) => seconds(
+            "--hysteresis-secs",
+            raw,
+            std::time::Duration::ZERO,
+            crate::gate::GATE_HYSTERESIS_MAX,
+            "must be whole seconds in 0..=86400",
+        )?,
+    };
+    Ok(Some(crate::gate::GateConfig { command, interval, hysteresis }))
+}
+
+fn parse_nix_gc_config(
+    trigger_raw: Option<&str>,
+    target_raw: Option<&str>,
+) -> Result<Option<crate::nix_gc::NixGcConfig>, OptionError> {
+    match (trigger_raw, target_raw) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err(OptionError::Invalid {
+            flag: "--nix-gc-target-disk-percent",
+            reason: "requires --nix-gc-trigger-disk-percent",
+        }),
+        (Some(trigger_str), target_opt) => {
+            let trigger: u8 = trigger_str.parse().map_err(|_| OptionError::Invalid {
+                flag: "--nix-gc-trigger-disk-percent",
+                reason: "must be an integer in 2..=99",
+            })?;
+            if !(2..=99).contains(&trigger) {
+                return Err(OptionError::Invalid {
+                    flag: "--nix-gc-trigger-disk-percent",
+                    reason: "must be an integer in 2..=99",
+                });
+            }
+            let target: u8 = match target_opt {
+                None => trigger.saturating_sub(5).max(1),
+                Some(raw) => raw.parse().map_err(|_| OptionError::Invalid {
+                    flag: "--nix-gc-target-disk-percent",
+                    reason: "must be an integer in 1..<trigger>",
+                })?,
+            };
+            crate::nix_gc::NixGcConfig::try_new(trigger, target).map(Some).ok_or(
+                OptionError::Invalid {
+                    flag: "--nix-gc-target-disk-percent",
+                    reason: "must be an integer in 1..<trigger>",
+                },
+            )
+        },
     }
 }
 
@@ -789,6 +1063,134 @@ mod tests {
             assert!(
                 matches!(refused(extra), crate::options::OptionError::Invalid { .. }),
                 "{extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn gate_and_nix_gc_flags_parse_and_reject_invalid_combinations() {
+        let mut args = REQUIRED.to_vec();
+        args.extend([
+            "--gate-cmd",
+            "/nix/store/abc-gate/bin/gate",
+            "--gate-interval-secs",
+            "5",
+            "--hysteresis-secs",
+            "120",
+            "--nix-gc-trigger-disk-percent",
+            "75",
+            "--nix-gc-target-disk-percent",
+            "70",
+        ]);
+        let parsed = parse(&args).unwrap();
+        assert_eq!(
+            parsed.gate,
+            Some(crate::gate::GateConfig {
+                command: std::path::PathBuf::from("/nix/store/abc-gate/bin/gate"),
+                interval: std::time::Duration::from_secs(5),
+                hysteresis: std::time::Duration::from_secs(120),
+            })
+        );
+        assert_eq!(parsed.nix_gc, crate::nix_gc::NixGcConfig::try_new(75, 70));
+
+        let mut default_args = REQUIRED.to_vec();
+        default_args.extend([
+            "--gate-cmd",
+            "/usr/local/bin/gate",
+            "--nix-gc-trigger-disk-percent",
+            "75",
+        ]);
+        let defaults = parse(&default_args).unwrap();
+        assert_eq!(
+            defaults.gate,
+            Some(crate::gate::GateConfig {
+                command: std::path::PathBuf::from("/usr/local/bin/gate"),
+                interval: crate::gate::GATE_INTERVAL_DEFAULT,
+                hysteresis: crate::gate::GATE_HYSTERESIS_DEFAULT,
+            })
+        );
+        assert_eq!(defaults.nix_gc, crate::nix_gc::NixGcConfig::try_new(75, 70));
+
+        for invalid in [
+            &["--gate-cmd", "relative/gate.sh"][..],
+            &["--gate-interval-secs", "10"][..],
+            &["--hysteresis-secs", "30"][..],
+            &["--gate-cmd", "/bin/true", "--gate-interval-secs", "0"][..],
+            &["--gate-cmd", "/bin/true", "--hysteresis-secs", "86401"][..],
+            &["--nix-gc-target-disk-percent", "70"][..],
+            &["--nix-gc-trigger-disk-percent", "1"][..],
+            &["--nix-gc-trigger-disk-percent", "100"][..],
+            &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "75"][..],
+            &["--nix-gc-trigger-disk-percent", "75", "--nix-gc-target-disk-percent", "80"][..],
+            &["--nix-daemon-observer", "relative/observer.sock"][..],
+            &["--nix-daemon-observer", "/"][..],
+            &["--nix-daemon-observer", "/tmp/.."][..],
+        ] {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(invalid);
+            assert!(
+                matches!(parse(&arguments), Err(crate::options::OptionError::Invalid { .. })),
+                "{invalid:?}"
+            );
+        }
+
+        let mut obs_args = REQUIRED.to_vec();
+        obs_args.extend(["--nix-daemon-observer", "/nix/var/nix/daemon-socket/observer.sock"]);
+        let obs_parsed = parse(&obs_args).unwrap();
+        assert_eq!(
+            obs_parsed.nix_daemon_observer,
+            Some(std::path::PathBuf::from("/nix/var/nix/daemon-socket/observer.sock"))
+        );
+
+        let mut budget_args = REQUIRED.to_vec();
+        budget_args.extend([
+            "--budget-cores-millicores",
+            "12000",
+            "--budget-memory-mib",
+            "12288",
+            "--budget-max-jobs",
+            "8",
+            "--budget-memory-floor-mib",
+            "2048",
+        ]);
+        let budget_parsed = parse(&budget_args).unwrap();
+        assert_eq!(
+            budget_parsed.budget,
+            Some(crate::options::BudgetConfig {
+                cores_millicores: std::num::NonZeroU32::new(12_000).unwrap(),
+                memory_mib: std::num::NonZeroU32::new(12_288).unwrap(),
+                max_jobs: std::num::NonZeroU16::new(8).unwrap(),
+                memory_floor_mib: std::num::NonZeroU32::new(2_048).unwrap(),
+            })
+        );
+
+        for invalid_budget in [
+            &["--budget-cores-millicores", "12000"][..],
+            &["--budget-memory-mib", "12288"][..],
+            &["--budget-cores-millicores", "500", "--budget-memory-mib", "12288"][..],
+            &["--budget-cores-millicores", "12000", "--budget-memory-mib", "128"][..],
+            &[
+                "--budget-cores-millicores",
+                "12000",
+                "--budget-memory-mib",
+                "12288",
+                "--budget-max-jobs",
+                "33",
+            ][..],
+            &[
+                "--label",
+                "deploy",
+                "--budget-cores-millicores",
+                "12000",
+                "--budget-memory-mib",
+                "12288",
+            ][..],
+        ] {
+            let mut arguments = REQUIRED.to_vec();
+            arguments.extend(invalid_budget);
+            assert!(
+                matches!(parse(&arguments), Err(crate::options::OptionError::Invalid { .. })),
+                "{invalid_budget:?}"
             );
         }
     }

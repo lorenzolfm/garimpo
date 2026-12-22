@@ -13,7 +13,7 @@ diesel::allow_columns_to_appear_in_same_group_by_clause!(
 pub const COUNTED_JOB_GROUPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1024).unwrap();
 pub const OVERDUE_AFTER_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const OVERDUE_AFTER_MAX: std::time::Duration = std::time::Duration::from_hours(24);
-const WORKER_STATUS_COUNT_MAX: u16 = 4;
+const WORKER_STATUS_COUNT_MAX: u16 = 5;
 pub const COUNTED_WORKERS_MAX: u16 = 256;
 const LOOKUP_IDS_MAX: u16 = 512;
 
@@ -55,6 +55,12 @@ pub struct WorkerStatusCount {
 pub struct WorkerBlockedCiSlots {
     pub worker_name: crate::types::WorkerName,
     pub blocked_ci_slots: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerHeadroomMetric {
+    pub worker_name: crate::types::WorkerName,
+    pub live: crate::queries::ci_workers::LiveWorkerHeadroom,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +164,20 @@ struct WorkerBlockedCiSlotsRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerHeadroomMetricRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    status: crate::types::WorkerStatus,
+    headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_owner_active: Option<bool>,
+    headroom_reported_at: Option<time::OffsetDateTime>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
 struct RunProjectSlugRow {
     id: crate::types::RunId,
@@ -257,11 +277,41 @@ pub async fn list_worker_blocked_ci_slots(
                             .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
                     })
                     .min(max_blocked),
-                crate::types::WorkerStatus::Offline | crate::types::WorkerStatus::Revoked => 0,
+                crate::types::WorkerStatus::Gated
+                | crate::types::WorkerStatus::Offline
+                | crate::types::WorkerStatus::Revoked => 0,
             };
             WorkerBlockedCiSlots { worker_name: row.name, blocked_ci_slots }
         })
         .collect())
+}
+
+pub async fn list_worker_headroom(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<WorkerHeadroomMetric>, crate::Error> {
+    let now = connection.now().get();
+    let rows: Vec<WorkerHeadroomMetricRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
+        .select(WorkerHeadroomMetricRow::as_select())
+        .order(crate::schema::workers::id.asc())
+        .load_at_most(connection, COUNTED_WORKERS_MAX)
+        .await?;
+    assert!(rows.len() <= usize::from(COUNTED_WORKERS_MAX));
+    let mut results = Vec::with_capacity(rows.len());
+    for row in rows {
+        let stored = crate::queries::ci_workers::StoredWorkerHeadroom::from_columns(
+            row.id,
+            row.headroom_cores_free_millicores,
+            row.headroom_memory_available_mib,
+            row.headroom_root_disk_free_mib,
+            row.headroom_nix_store_disk_free_mib,
+            row.headroom_owner_active,
+            row.headroom_reported_at,
+        )?;
+        let live = crate::queries::ci_workers::LiveWorkerHeadroom::resolve(row.status, stored, now);
+        results.push(WorkerHeadroomMetric { worker_name: row.name, live });
+    }
+    Ok(results)
 }
 
 pub async fn count_overdue_job_leases(

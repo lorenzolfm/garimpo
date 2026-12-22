@@ -10,6 +10,27 @@ enum WorkerStatus {
   WORKER_STATUS_OFFLINE = 2;
   WORKER_STATUS_DRAINING = 3;
   WORKER_STATUS_REVOKED = 4;
+  WORKER_STATUS_GATED = 5;
+}
+
+enum WorkerGateKind {
+  WORKER_GATE_KIND_UNSPECIFIED = 0;
+  WORKER_GATE_KIND_DISK = 1;
+  WORKER_GATE_KIND_INHIBIT = 2;
+  WORKER_GATE_KIND_POWER = 3;
+  WORKER_GATE_KIND_IDLE = 4;
+  WORKER_GATE_KIND_TIME_WINDOW = 5;
+  WORKER_GATE_KIND_PROCESS = 6;
+  WORKER_GATE_KIND_GPU = 7;
+  WORKER_GATE_KIND_MEMORY = 8;
+  WORKER_GATE_KIND_CONFLICT_UNIT = 9;
+  WORKER_GATE_KIND_CUSTOM = 10;
+}
+
+message WorkerGateState {
+  WorkerGateKind kind = 1;
+  string reason = 2;
+  optional google.protobuf.Timestamp since = 3;
 }
 
 enum WorkerOs {
@@ -166,6 +187,53 @@ message WorkerHardware {
   uint64 disk_free_mib = 3;
 }
 
+message WorkerHeadroomReport {
+  optional uint32 cores_free_millicores = 1;
+  optional uint32 memory_available_mib = 2;
+  optional uint64 root_disk_free_mib = 3;
+  optional uint64 nix_store_disk_free_mib = 4;
+  optional bool owner_active = 5;
+}
+
+message WorkerHeadroom {
+  optional uint32 cores_free_millicores = 1;
+  optional uint32 memory_available_mib = 2;
+  optional uint64 root_disk_free_mib = 3;
+  optional uint64 nix_store_disk_free_mib = 4;
+  optional bool owner_active = 5;
+  optional google.protobuf.Timestamp reported_at = 6;
+  bool stale = 7;
+}
+
+message WorkerBudget {
+  uint32 cores_millicores = 1;
+  uint32 memory_mib = 2;
+  optional uint32 max_jobs = 3;
+  optional uint32 memory_floor_mib = 4;
+}
+
+message JobResourceUsage {
+  optional uint32 peak_memory_mib = 1;
+  optional uint64 cpu_time_ms = 2;
+  optional uint32 cpu_cores_millicores = 3;
+  optional uint64 wall_time_ms = 4;
+}
+
+enum JobExpectedSizeSource {
+  JOB_EXPECTED_SIZE_SOURCE_UNSPECIFIED = 0;
+  JOB_EXPECTED_SIZE_SOURCE_DEFAULT = 1;
+  JOB_EXPECTED_SIZE_SOURCE_MEASURED = 2;
+}
+
+message JobExpectedSize {
+  uint32 memory_mib = 1;
+  uint32 cores_millicores = 2;
+  uint32 memory_sample_count = 3;
+  uint32 cores_sample_count = 4;
+  JobExpectedSizeSource memory_source = 5;
+  JobExpectedSizeSource cores_source = 6;
+}
+
 message WorkerTargetInput {
   oneof target {
     google.protobuf.Empty x86_64_linux = 1;
@@ -228,6 +296,24 @@ message Worker {
   optional google.protobuf.Timestamp revoked_at = 14;
   uint32 blocked_ci_slots = 15;
   optional string blocked_ci_slots_by = 16;
+  optional WorkerGateState gate = 17;
+  optional WorkerHeadroom headroom = 18;
+  bool budget_leasing = 19;
+  optional WorkerBudget budget = 20;
+  bool supports_budget_leasing = 21;
+  WorkerCodeRule code_rule = 22;
+}
+
+message ProjectNames {
+  repeated string projects = 1;
+}
+
+message WorkerCodeRule {
+  oneof rule {
+    google.protobuf.Empty any_run = 1;
+    google.protobuf.Empty person_pushed = 2;
+    ProjectNames named_projects = 3;
+  }
 }
 
 message TrustPolicy {
@@ -317,6 +403,10 @@ message Job {
   google.protobuf.Timestamp updated_at = 21;
   optional string public_id = 22;
   optional int64 replaced_by_run_id = 23;
+  optional string wait_reason = 24;
+  optional JobResourceUsage measured_size = 25;
+  optional JobExpectedSize expected_size = 26;
+  optional string placement = 27;
 }
 
 message JobLogChunk {

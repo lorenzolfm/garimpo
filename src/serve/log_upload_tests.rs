@@ -49,6 +49,9 @@ impl Server {
                 labels: Vec::new(),
                 ttl: None,
                 machine_name: None,
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await?
             .into_inner();
@@ -77,6 +80,8 @@ impl Server {
                 labels: Vec::new(),
                 max_concurrency: 1,
                 accepting_work: true,
+                budget: None,
+                supports_budget_leasing: false,
             })
             .await?
             .into_inner();
@@ -151,6 +156,7 @@ impl Server {
             .await?;
         let request = self.authorized(garimpo_worker::proto::LeaseJobRequest {
             lease_ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
+            lane: None,
         });
         let assignment =
             self.worker.lease_job(request).await?.into_inner().assignment.ok_or("no lease")?;

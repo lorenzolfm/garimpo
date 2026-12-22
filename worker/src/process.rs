@@ -18,11 +18,13 @@ pub enum StopCause {
     Cancelled,
     LeaseLost,
     Shutdown,
+    GateVetoed,
     TimedOut,
 }
 
 pub struct Stopper {
     shutdown: tokio_util::sync::CancellationToken,
+    gate_cancel: Option<tokio_util::sync::CancellationToken>,
     deadline: tokio::time::Instant,
     keeper: Option<tokio::task::JoinHandle<StopCause>>,
     cause: Option<StopCause>,
@@ -34,7 +36,13 @@ impl Stopper {
         deadline: tokio::time::Instant,
         keeper: tokio::task::JoinHandle<StopCause>,
     ) -> Self {
-        Self { shutdown, deadline, keeper: Some(keeper), cause: None }
+        Self { shutdown, gate_cancel: None, deadline, keeper: Some(keeper), cause: None }
+    }
+
+    #[must_use]
+    pub fn with_gate_cancel(mut self, gate_cancel: tokio_util::sync::CancellationToken) -> Self {
+        self.gate_cancel = Some(gate_cancel);
+        self
     }
 
     pub fn tighten_deadline(&mut self, deadline: tokio::time::Instant) {
@@ -53,6 +61,12 @@ impl Stopper {
     #[must_use]
     pub fn is_shutdown(&self) -> bool {
         self.shutdown.is_cancelled() || self.cause == Some(StopCause::Shutdown)
+    }
+
+    #[must_use]
+    pub fn is_gate_vetoed(&self) -> bool {
+        self.gate_cancel.as_ref().is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            || self.cause == Some(StopCause::GateVetoed)
     }
 
     pub async fn check_stopped(&mut self) -> Option<StopCause> {
@@ -86,9 +100,16 @@ impl Stopper {
             return cause;
         }
         let shutdown = &self.shutdown;
+        let gate_cancel = self.gate_cancel.as_ref();
         let keeper = &mut self.keeper;
         let cause = tokio::select! {
             () = shutdown.cancelled() => StopCause::Shutdown,
+            () = async {
+                match gate_cancel {
+                    Some(token) => token.cancelled().await,
+                    None => std::future::pending().await,
+                }
+            } => StopCause::GateVetoed,
             joined = async {
                 match keeper.as_mut() {
                     Some(handle) => handle.await,
@@ -282,12 +303,14 @@ async fn read_into(
     logs: crate::upload::Sender,
     masker: std::sync::Arc<crate::secrets::SecretMasker>,
     tail_cap: Option<std::num::NonZeroUsize>,
+    observed_drvs: Option<std::sync::Arc<std::sync::Mutex<crate::daemon_observer::ObservedDrvSet>>>,
 ) -> Vec<u8> {
     let mut stream_masker = masker.new_stream();
     let mut times = ReadTimes::default();
     let mut buffer = zeroize::Zeroizing::new(vec![0_u8; READ_BYTES]);
     let mut tail =
         tail_cap.map_or_else(Vec::new, |cap| Vec::with_capacity(cap.get().min(READ_BYTES)));
+    let mut drv_scanner = observed_drvs.map(crate::daemon_observer::StderrDrvLineScanner::new);
     loop {
         match reader.read(&mut buffer).await {
             Ok(0) => break,
@@ -295,6 +318,9 @@ async fn read_into(
                 times.pending.push_back((read, crate::upload::receipt_time()));
                 let redacted = stream_masker
                     .push_tracking(&buffer[..read], |offset, len| times.replaced(offset, len));
+                if let Some(scanner) = drv_scanner.as_mut() {
+                    scanner.push(&redacted);
+                }
                 if let Some(cap) = tail_cap {
                     push_bounded_tail(&mut tail, &redacted, cap);
                 }
@@ -307,6 +333,10 @@ async fn read_into(
         }
     }
     let final_bytes = stream_masker.finish_tracking(|offset, len| times.replaced(offset, len));
+    if let Some(scanner) = drv_scanner.as_mut() {
+        scanner.push(&final_bytes);
+        scanner.finish();
+    }
     if let Some(cap) = tail_cap {
         push_bounded_tail(&mut tail, &final_bytes, cap);
     }
@@ -380,7 +410,8 @@ async fn run_inner(
     logs: &crate::upload::Sender,
     stopper: &mut Stopper,
     timeout: Option<std::time::Duration>,
-) -> TimedStepEnd {
+    measure: Option<crate::resources::MeasureTarget>,
+) -> (TimedStepEnd, Option<crate::resources::MeasuredResources>) {
     if let Some(limit) = timeout {
         assert!(!limit.is_zero(), "step attempt timeout must be positive");
     }
@@ -400,15 +431,25 @@ async fn run_inner(
         .spawn();
     let mut child = match spawned {
         Ok(child) => child,
-        Err(error) => return TimedStepEnd::Step(StepEnd::SpawnFailed(error)),
+        Err(error) => return (TimedStepEnd::Step(StepEnd::SpawnFailed(error)), None),
     };
+    let child_pid = child.id();
     let group =
-        child.id().and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
+        child_pid.and_then(|id| i32::try_from(id).ok()).and_then(rustix::process::Pid::from_raw);
     let Some(group) = group else {
-        return TimedStepEnd::Step(StepEnd::WaitFailed(std::io::Error::other(
-            "the spawned job has no pid",
-        )));
+        return (
+            TimedStepEnd::Step(StepEnd::WaitFailed(std::io::Error::other(
+                "the spawned job has no pid",
+            ))),
+            None,
+        );
     };
+    let observed_drvs = measure.as_ref().and_then(crate::resources::MeasureTarget::observed_drvs);
+    let uses_remote_observer =
+        measure.as_ref().is_some_and(crate::resources::MeasureTarget::uses_remote_observer);
+    let sampler = measure
+        .zip(child_pid)
+        .map(|(target, pid)| crate::resources::ResourceSampler::start(pid, target));
     let stdout_reader = child.stdout.take().map(|stdout| {
         tokio::spawn(read_into(
             stdout,
@@ -416,6 +457,7 @@ async fn run_inner(
             logs.clone(),
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
+            None,
         ))
     });
     let stderr_reader = child.stderr.take().map(|stderr| {
@@ -425,6 +467,7 @@ async fn run_inner(
             logs.clone(),
             step.masker.clone(),
             Some(STDERR_TAIL_CAP),
+            observed_drvs,
         ))
     });
     let attempt_deadline = timeout.map(|limit| tokio::time::Instant::now() + limit);
@@ -447,14 +490,33 @@ async fn run_inner(
             Ok(status) if !status.success() && stopper.is_shutdown() => {
                 RawEnd::Stopped(StopCause::Shutdown)
             },
+            Ok(status) if !status.success() && stopper.is_gate_vetoed() => {
+                RawEnd::Stopped(StopCause::GateVetoed)
+            },
             Ok(status) => RawEnd::Exited(status),
             Err(error) => RawEnd::WaitFailed(error),
         },
     };
-    signal_group(group, rustix::process::Signal::KILL);
-    let (stdout_tail, stderr_tail) =
-        drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
-    match raw_end {
+    let (stdout_tail, stderr_tail, measured) = if uses_remote_observer {
+        signal_group(group, rustix::process::Signal::KILL);
+        let (stdout_tail, stderr_tail) =
+            drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+        let measured = match sampler {
+            Some(sampler) => Some(sampler.finish().await),
+            None => None,
+        };
+        (stdout_tail, stderr_tail, measured)
+    } else {
+        let measured = match sampler {
+            Some(sampler) => Some(sampler.finish().await),
+            None => None,
+        };
+        signal_group(group, rustix::process::Signal::KILL);
+        let (stdout_tail, stderr_tail) =
+            drain_readers(stdout_reader, stderr_reader, READERS_WAIT).await;
+        (stdout_tail, stderr_tail, measured)
+    };
+    let end = match raw_end {
         RawEnd::Exited(status) => {
             TimedStepEnd::Step(StepEnd::Exited { status, stdout_tail, stderr_tail })
         },
@@ -464,14 +526,30 @@ async fn run_inner(
             Some(cause) => TimedStepEnd::Step(StepEnd::Stopped(cause)),
             None => TimedStepEnd::AttemptTimedOut { stderr_tail },
         },
-    }
+    };
+    (end, measured)
 }
 
 pub async fn run(step: &Step<'_>, logs: &crate::upload::Sender, stopper: &mut Stopper) -> StepEnd {
-    match run_inner(step, logs, stopper, None).await {
+    match run_inner(step, logs, stopper, None, None).await.0 {
         TimedStepEnd::Step(end) => end,
         TimedStepEnd::AttemptTimedOut { .. } => {
             unreachable!("run without timeout cannot produce AttemptTimedOut")
+        },
+    }
+}
+
+pub async fn run_measured(
+    step: &Step<'_>,
+    logs: &crate::upload::Sender,
+    stopper: &mut Stopper,
+    target: crate::resources::MeasureTarget,
+) -> (StepEnd, Option<crate::resources::MeasuredResources>) {
+    let (end, measured) = run_inner(step, logs, stopper, None, Some(target)).await;
+    match end {
+        TimedStepEnd::Step(end) => (end, measured),
+        TimedStepEnd::AttemptTimedOut { .. } => {
+            unreachable!("run_measured without timeout cannot produce AttemptTimedOut")
         },
     }
 }
@@ -483,7 +561,7 @@ pub async fn run_with_timeout(
     timeout: std::time::Duration,
 ) -> TimedStepEnd {
     assert!(!timeout.is_zero(), "run_with_timeout requires a positive timeout");
-    run_inner(step, logs, stopper, Some(timeout)).await
+    run_inner(step, logs, stopper, Some(timeout), None).await.0
 }
 
 #[derive(Debug)]
@@ -823,5 +901,140 @@ mod tests {
                 crate::process::StopCause::Shutdown
             ))
         ));
+    }
+
+    #[tokio::test]
+    async fn run_measured_with_absent_stalled_or_garbage_observer_leaves_job_unaffected() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let id = uuid::Uuid::new_v4().as_simple().to_string();
+        let dir = std::env::temp_dir().join(format!("pm-obs-{}", &id[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let drv = "/nix/store/11111111111111111111111111111111-fault-test.drv";
+        let script = format!("printf \"building '{drv}'...\\n\" >&2; exit 0");
+        let argv = ["sh".to_owned(), "-c".to_owned(), script];
+        let env = [("PATH".to_owned(), crate::secrets::WorkerRuntimeEnv::from_host_minimal().path)];
+        let masker = std::sync::Arc::new(crate::secrets::SecretMasker::empty());
+        let step = crate::process::Step {
+            argv: &argv,
+            cwd: std::path::Path::new("/"),
+            env: &env,
+            stdout: crate::upload::Stream::Stdout,
+            stderr: crate::upload::Stream::Stderr,
+            masker: &masker,
+        };
+
+        let missing_sock = dir.join("missing.sock");
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(missing_sock, drv.to_owned()),
+            ),
+        )
+        .await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+
+        let garbage_sock = dir.join("garbage.sock");
+        let garbage_listener = tokio::net::UnixListener::bind(&garbage_sock).unwrap();
+        let garbage_stop = tokio_util::sync::CancellationToken::new();
+        let garbage_stop_bg = garbage_stop.clone();
+        let garbage_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = garbage_stop_bg.cancelled() => break,
+                    accepted = garbage_listener.accept() => {
+                        if let Ok((mut conn, _)) = accepted {
+                            let _ = conn.write_all(b"{{{nonsense\n").await;
+                        }
+                    },
+                }
+            }
+        });
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(garbage_sock, drv.to_owned()),
+            ),
+        )
+        .await;
+        garbage_stop.cancel();
+        let _ = garbage_task.await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+
+        let stall_sock = dir.join("stall.sock");
+        let stall_listener = tokio::net::UnixListener::bind(&stall_sock).unwrap();
+        let stall_stop = tokio_util::sync::CancellationToken::new();
+        let stall_stop_bg = stall_stop.clone();
+        let stall_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    () = stall_stop_bg.cancelled() => break,
+                    accepted = stall_listener.accept() => {
+                        if let Ok((conn, _)) = accepted {
+                            held.push(conn);
+                        }
+                    },
+                }
+            }
+            drop(held);
+        });
+        let (logs, _rx) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            tokio::time::Instant::now() + std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let started = std::time::Instant::now();
+        let (end, measured) = crate::process::run_measured(
+            &step,
+            &logs,
+            &mut stopper,
+            crate::resources::MeasureTarget::NixBuildObserver(
+                crate::daemon_observer::NixBuildObserverTarget::new(stall_sock, drv.to_owned()),
+            ),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        stall_stop.cancel();
+        let _ = stall_task.await;
+        assert!(matches!(end, crate::process::StepEnd::Exited { status, .. } if status.success()));
+        let measured = measured.unwrap();
+        assert_eq!(measured.peak_memory_mib, None);
+        assert_eq!(measured.cpu_time_ms, None);
+        assert_eq!(measured.cpu_cores_millicores, None);
+        assert!(measured.wall_time_ms.is_some());
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "stalled observer must not delay a fast build; elapsed={elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

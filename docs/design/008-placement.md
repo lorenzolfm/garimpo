@@ -1,0 +1,652 @@
+# Resource-Aware Placement and Live Headroom
+
+This document specifies the design for placing jobs across all able workers by live
+resources (issue #528) and tracks which parts exist after each step.
+
+For lease priority, aging, dedicated lanes, Nix roots, and slot booking, see
+[002-slots-and-runs.md](002-slots-and-runs.md).
+
+## Problem
+
+Garimpo originally placed jobs with fixed per-worker slot counts and first-come pull
+leasing:
+
+- **Fixed slots ignore job size and live load.** `homelab-2` runs four builds at once
+  whether they are 21-second lints or multi-gigabyte Rust builds. Four lints wait behind
+  four long builds; raising fixed slots to six stalled the node on memory on 2026-12-19.
+- **No worker headroom telemetry.** Workers reported static totals (`WorkerHardware`:
+  total cores, total RAM, state-dir free disk), never free cores or available memory now.
+- **First-come pull never compares workers.** A job went to whichever matching worker
+  asked first, and projects pinned `default_labels = ["homelab-2"]`, leaving faster
+  workstations (such as the 32-thread / 60 GiB desktop) idle.
+- **All-or-nothing workstation gates.** Workstations stopped every job on the first key
+  press and ran nothing while the owner worked, even when mostly idle, while host Nix
+  daemon builds ran outside the worker unit's `Nice` / memory limits.
+
+Measured on 2026-12-21 after dedicated eval and cached-build lanes (#524): real builds and
+steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for a
+`homelab-2` build slot.
+
+## Design Principles
+
+1. **Hard rules come first and are never traded for speed.** Architecture and OS,
+   capabilities, required labels, deploy-worker isolation (#464), and each worker's rule
+   for whose code it accepts are strict eligibility filters.
+2. **Every job has a measured size.** Garimpo learns each job's peak memory and cores from
+   its own past default-branch measurements on workers, with a safe default for unseen
+   jobs. Nothing a pull request controls can lower a job's expected size.
+3. **Every worker reports live headroom.** Heartbeats carry free cores, available memory,
+   root and Nix store free disk, owner presence, and gate refusal state. Stale reports
+   count as unknown, never as free.
+4. **Budget-based concurrency replaces fixed slots.** A worker accepts jobs that fit its
+   configured CPU/memory budget minus active expected sizes, bounded by live headroom.
+5. **Best able worker at start time.** Ready jobs go to the able worker with the most
+   headroom remaining after placing the job, plus a bounded store-warmth bonus and an
+   owner-present penalty, decided when the job starts.
+6. **Personal machines back off in steps.** Workstations carry separate away and present
+   budgets, stop taking new jobs before shedding the cheapest-to-redo job under pressure,
+   and run Nix builds at low CPU/IO priority inside memory bounds.
+7. **No work is lost.** Shed or lost jobs return to the queue and run on any able worker.
+8. **Everything is visible.** Per worker: live headroom, headroom age, owner activity,
+   and gate reason. Per job: measured attempt size, expected size, wait reason, and
+   placement decision.
+
+## Rollout Status
+
+| Step | Issue | Scope | Status |
+| --- | --- | --- | --- |
+| 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
+| 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
+| 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
+| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
+| 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
+| 5 | #533 | Mutation runs on the desktop batch lane | Planned |
+
+After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
+configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
+workers with stale or unknown headroom remain on fixed slots.
+
+---
+
+## Step 1 (#529 — Implemented): Live Headroom and Job Sizing
+
+### 1. Worker Live Headroom
+
+Workers attach an optional `WorkerHeadroomReport` to every `HeartbeatRequest` (every 10s).
+An older worker that omits `headroom` continues to work; its headroom reads as unknown.
+
+#### Memory Available (`memory_available_mib`)
+
+- **Linux:** Takes the minimum (tightest bound) of:
+  1. Host `MemAvailable` from `/proc/meminfo` (kernel reclaimable-aware available memory).
+  2. The worker's own cgroup v2 effective available memory, walking ancestors from
+     `/proc/self/cgroup` (`0::...`) up to `/sys/fs/cgroup` (bounded depth 32). At each
+     ancestor with a finite `memory.max` or `memory.high`, effective limit is
+     `min(memory.max, memory.high)` and working set is
+     `memory.current - inactive_file` (from `memory.stat`, matching cAdvisor working set so
+     reclaimable page cache does not falsely trigger zero headroom). Available is
+     `limit - working_set`.
+  3. The Nix daemon cgroup's effective available memory (checked at `--nix-daemon-cgroup`
+     when set, or auto-probed at `/sys/fs/cgroup/system.slice/nix-daemon.service` when Nix
+     is enabled).
+  4. When `--nix-daemon-observer <socket>` is configured (Step 1b / #536), the remote Nix
+     daemon pod's available memory reported by `garimpo-worker observe-nix-daemon`
+     (`daemon_memory_limit - sum(Pss)` across the daemon and all its descendants, including
+     non-Garimpo builds such as GitHub runner jobs, with `VmRSS` fallback or cgroup v2 when
+     `--daemon-cgroup` is set). The daemon container's memory limit is supplied via the
+     Kubernetes Downward API (`resourceFieldRef` targeting `nix-daemon`), requiring no host
+     `/sys` or cgroup mounts.
+  Reporting against the tightest limit ensures containerized workers such as `homelab-2`
+  (Kubernetes pod `resources.limits.memory` for both the worker and the Nix daemon pod) and
+  cgroup-limited Nix daemons never report the host node's unreserved total as free.
+- **macOS:** Reads `vm_stat` and computes
+  `(Pages free + Pages inactive + Pages speculative) * page_size`, avoiding double-counting
+  purgeable pages that overlap inactive pages.
+
+#### CPU Cores Free (`cores_free_millicores`)
+
+Reported in millicores (`1000` = 1.0 core), matching `BatchLaneCapacity` and `garimpo.toml`.
+
+- **Linux:** Takes the minimum of host free millicores, worker cgroup free millicores, and
+  Nix daemon cgroup free millicores:
+  - *Host free cores:* Computed from the `/proc/stat` `(idle + iowait) / total` tick delta
+    between heartbeats (`host_cores * 1000 * delta_idle / delta_total`). On the very first
+    heartbeat before a delta exists, falls back to `/proc/loadavg` 1-minute load
+    (`max(0, host_cores - load1)`). Unlike load average alone—which includes uninterruptible
+    disk sleep (`D` state) and decays slowly—`/proc/stat` deltas reflect actual CPU
+    headroom over the 10-second heartbeat window.
+  - *Pressure Stall Information (PSI):* When `/proc/pressure/cpu` reports `some avg10 > 0`,
+    host free millicores are scaled by `(100 - avg10) / 100` so scheduler contention
+    conservatively discounts apparent idle gaps.
+  - *Cgroup accounting:* When the worker cgroup or Nix daemon cgroup has a finite `cpu.max`
+    (`quota / period`), free millicores equal
+    `limit_millicores - (delta_usage_usec * 1000 / elapsed_usec)` from `cpu.stat`.
+  - *Remote Nix daemon observer (`--nix-daemon-observer`):* When configured, also takes the
+    minimum with the daemon pod's free millicores (`daemon_cpu_limit_millicores - used`,
+    where `used` is computed over a 10-second sliding window of monotonic inclusive ticks
+    across the daemon tree, counting GitHub runner builds as well). If the observer is
+    absent, slow (> 500 ms), or invalid, the worker falls back to local bounds cleanly.
+- **macOS:** Computes `max(0, host_cores - load1)` from `sysctl -n vm.loadavg`.
+
+#### Disk Free, Owner Presence, and Gate Refusal
+
+- **Disk free:** `statvfs("/")` (`root_disk_free_mib`) and `statvfs("/nix/store")`
+  (`nix_store_disk_free_mib`, omitted if `/nix/store` does not exist).
+- **Owner presence (`owner_active`):**
+  1. If `--owner-active-cmd <path>` is configured, uses its exit status (`0` = active,
+     `1` = away, other/timeout = unknown).
+  2. Else if the availability gate is currently vetoed with `WorkerGateKind::Idle`, reports
+     `true`.
+  3. Else on Linux, reads `/run/systemd/seats/seat0` and the active session file in
+     `/run/systemd/sessions/` (no subprocess): headless servers and containers without
+     `seat0` report `false`; an active local user session (`STATE=active`, `CLASS=user`,
+     `REMOTE=no`) reports `true`, otherwise `false`.
+  4. On macOS, parses `HIDIdleTime` from `ioreg -c IOHIDSystem`: idle `< 300s` reports
+     `true`, `>= 300s` reports `false`, unavailable reports unknown.
+- **Gate refusal:** Already reported once via `WorkerGateState { kind, reason, since }`
+  (#526 / #527) on `HeartbeatRequest`, `Worker`, MCP `list_workers`, and `/machines`.
+
+#### Server Storage and Staleness Rule
+
+The server stores `headroom_reported_at` using its own **database clock** (immune to worker
+clock skew) alongside the five headroom columns on `workers`, constrained by
+`workers_headroom_consistent` and `workers_timestamps_ordered`.
+
+- **Staleness age (`WORKER_HEADROOM_MAX_AGE`):** **`30 seconds`** (three 10-second
+  heartbeat intervals, below the 35-second `WORKER_OFFLINE_AFTER_DEFAULT` offline timeout).
+- Any report older than 30 seconds—or any worker in `offline` status—resolves to
+  `LiveWorkerHeadroom::Stale`: all resource values (`cores_free_millicores`,
+  `memory_available_mib`, disk, `owner_active`) read as **unknown (`null`)**, never as
+  free, while `reported_at`, `age_seconds`, and `stale: true` remain visible for diagnosis.
+- Workers that are `revoked` (which clears `headroom_reported_at`) or have never sent
+  headroom (such as older versions during a rolling upgrade) resolve to
+  `LiveWorkerHeadroom::Unknown`.
+
+### 2. Per-Job Attempt Resource Measurement
+
+Each finished or retried non-infrastructure job attempt inserts a row into
+`job_attempt_resources (job_id, attempt)` holding:
+
+- `peak_memory_mib` (`positive_integer`, nullable, `1..=1_048_576`)
+- `cpu_time_ms` (`positive_bigint`, nullable, `1..=5_529_600_000`)
+- `cpu_cores_millicores` (`positive_integer`, nullable, `1..=256_000`; computed as
+  `ceil(cpu_time_ms * 1000 / wall_time_ms)`)
+- `wall_time_ms` (`positive_bigint`, nullable, `1..=172_800_000`; falls back to server
+  `finished_at - started_at`)
+
+Every measured column uses a strictly positive SQL domain (`>= 1`) and `NULL` for unknown,
+making it impossible to record an unmeasured size as `0`.
+
+#### Measuring Nix Builds (`nix-daemon`) and Error Bounds
+
+Because `nix build` delegates compilation to `nix-daemon`, measuring only the `nix` CLI
+client process would grossly under-report build size. The worker uses a three-tier
+strategy:
+
+1. **Tier 1 — Per-build cgroup v2 (`nix.settings.use-cgroups = true`, Linux):**
+   `nixosModules.garimpo-worker` enables `nix.settings.use-cgroups = lib.mkDefault true`.
+   While `nix build` runs, the worker locates the forked `nix-daemon <client-pid>` handler
+   process (checking `nix-daemon`'s `cgroup.procs` first, then `/proc`), walks its
+   descendants via `/proc/<pid>/task/*/children`, and follows any `nix-build-*` path from
+   `/proc/<pid>/cgroup`. It reads kernel-maintained `memory.peak` (fallback
+   `memory.current`) and `cpu.stat` `usage_usec`.
+   - **Accuracy:** Exact to the kernel page (4 KiB) for peak memory and microsecond for CPU
+     time (**< 1% error**, including brief spikes and short-lived compiler processes).
+2. **Tier 2 — `nix-daemon` descendant tree sampling (Linux `use-cgroups = false` or
+   macOS):**
+   When no `nix-build-*` cgroup exists, the worker samples the descendant tree of the
+   matched `nix-daemon <client-pid>` handler every 150 ms on Linux (via
+   `/proc/<pid>/task/*/children`, reading `stat` and `status`) or every 500 ms on macOS
+   (via `ps`). Peak memory takes `max(sum(VmRSS), max(VmHWM))`; CPU time combines live
+   subtree `utime + stime + cutime + cstime` roll-up with tracked per-`(pid, starttime)`
+   peaks.
+   - **Accuracy:** Peak memory within **~5–10%** for workloads lasting >= 150 ms (500 ms on
+     macOS); single-process spikes are exact via `VmHWM` on Linux, while multi-process
+     spikes shorter than one sample tick can be under-counted. CPU time is within one
+     sample tick (**<= 150 ms** Linux, **<= 500 ms** macOS; **< 2%** on builds >= 10 s).
+3. **Tier 3 — Cross-pod Nix daemon observer (`--nix-daemon-observer <socket>`, Step 1b /
+   #536, e.g. `homelab-2`):**
+   When the worker and `nix-daemon` run in separate Kubernetes pods (sibling PID
+   namespaces), `SO_PEERCRED` reports client PID `0` to the daemon. Older handlers can
+   appear as `nix-daemon 0`, so the worker cannot match by peer PID. A small
+   read-only sidecar (`garimpo-worker observe-nix-daemon`, reusing the `garimpo-worker`
+   image) runs beside `nix-daemon` in the daemon's pod (which already enables
+   `shareProcessNamespace: true` as user 1001 with no added capabilities or host mounts):
+   - Every 150 ms, the observer scans `/proc` for direct children of `nix-daemon` or
+     `nix daemon`. On Nix 2.36 a handler can have `comm` equal to `exe` and run as
+     `nix-daemon.worker-0 --stdio --force-trusted --log-format raw --process-ops`.
+     The observer measures each handler's builder descendants (`VmRSS`/`VmHWM` and
+     `utime + stime + cutime + cstime` with reaped-child roll-up from the handler's own
+     `cutime + cstime`, excluding the idle handler's own RSS), and reads the derivation
+     paths currently built by that handler from `/proc/<handler>/fd` build log targets
+     (`.../drvs/<2>/<30>-<name>.drv(.bz2)?`, relying on Nix's default
+     `keep-build-log = true`). Completed handlers stay in a bounded 5-minute buffer.
+   - While `nix build --no-link --print-build-logs` runs, the worker captures validated
+     top-level `building '/nix/store/....drv'...` and
+     `checking outputs of '/nix/store/....drv'...` lines from stderr (rejecting
+     `<drv>> `-prefixed builder output) and matches them against the observer's handler
+     snapshots taken during the build window.
+   - **Concurrent and shared derivations (lock-owner attribution):** Two builds running at
+     once on the same daemon have separate handler processes and are measured independently.
+     Each derivation is counted solely on the handler that acquired its output lock and
+     actually built it (emitting `building '<drv>'`):
+     - *Shared dependency:* counted on the job whose handler built the dependency; a
+       concurrent job that waits on the lock records only the derivations its own handler
+       built.
+     - *Shared top-level derivation:* counted on the job whose handler built it; a
+       concurrent waiter emits no `building` line and records unknown (`NULL`) for memory,
+       CPU time, and cores rather than double-counting.
+     - *GitHub runner builds:* counted in the daemon pod's headroom use, and never matched
+       to a Garimpo job's size (even if both request the same derivation concurrently).
+   - If a builder such as Postgres becomes a child of the pod's PID 1, prior samples
+     still contribute to the job's peak and CPU totals. Later usage falls outside the
+     handler tree and the daemon tree used for headroom. Cgroup headroom still includes
+     that usage if the process stays in the measured cgroup.
+   - The observer reports gaps on socket reads, including idle periods with no active
+     handler and handlers without a build log. Only the worker knows which build it
+     tried to match. It logs the reason when measurement fails. Both limit each reason
+     to once per minute. After 10 seconds without snapshot progress (twice the maximum
+     sample interval), the observer closes the socket without sending stale build or
+     headroom data. The worker also discards measurements after 10 seconds without
+     progress. It reports expired handlers separately when a fresh snapshot contains
+     only handlers that finished before the build window.
+   - **Accuracy:** Matches Tier 2 on Linux — peak memory within **~5–10%** for workloads
+     lasting >= 150 ms (exact to the page for single-process spikes via `VmHWM`); CPU time
+     within one sample tick (**<= 150 ms**, **< 2%** on builds >= 10 s).
+   - **Fail-open fallback:** When `--nix-daemon-observer` is unset, or the observer socket
+     is missing, incompatible (version mismatch), stalled (> 500 ms), or returns malformed
+     or out-of-bounds data, peak memory, CPU time, and cores are recorded as **unknown
+     (`NULL`)** (never zero, never the tiny `nix` CLI client's RSS) and the job runs
+     unaffected and undelayed.
+
+Direct child jobs (`step` and `nix_eval`) run in the worker's own process group and are
+always measured via `/proc/<pid>/task/*/children` (Linux) or `ps` (macOS) with the Tier 2
+accuracy bounds above. Batch jobs (`fuzz` and `mutation`, executed via the batch runner)
+record `wall_time_ms` from the server fallback until batch runner instrumentation lands in
+Step 5.
+
+#### Privacy and Confinement
+
+No command lines, file paths, or environment variables ever leave the worker or are logged
+by the measurer. `/proc/<pid>/cmdline` (and macOS `ps` `args`) is only matched in-memory
+to identify daemon and handler PIDs, including the numbered Nix 2.36 worker command
+above, and is immediately discarded.
+
+The cross-pod observer (`observe-nix-daemon`) binds its Unix socket with mode `0600` by
+default and is strictly read-only at the protocol level: it never reads input bytes from
+clients, writes a bounded JSON snapshot containing only protocol version, monotonic
+timestamps, resource numbers, and validated `/nix/store/<hash>-<name>.drv` derivation
+paths, and closes the connection. No command lines, environment variables, PIDs, or build
+logs leave the daemon pod. Because pull-request builds run as the same user under
+`sandbox = false`, the worker validates and bounds every field from the observer, rejects
+forged builder-prefixed stderr lines, and keeps Step 1's rule that only default-branch
+attempts set expected sizes.
+
+### 3. Expected Job Size Rule and Anti-Gaming
+
+Every job has a computed expected size for its `(project_id, job_name, required_arch)` key:
+
+- **Attempts included:** The most recent **`20`** (`EXPECTED_SIZE_WINDOW`) attempts in
+  `job_attempt_resources` matching `(project_id, job_name, required_arch)` that satisfy all
+  of:
+  1. `outcome = 'succeeded'` (failed/aborted attempts can exit early with tiny memory and
+     must never shrink expected size),
+  2. `is_default_branch = true` (default-branch non-PR runs only),
+  3. `from_cache = false` (cached `nix_build` hits never shrink real build estimates),
+  4. `recorded_at >= now - 30 days` (`EXPECTED_SIZE_LOOKBACK_DAYS`).
+- **Statistic:** Nearest-rank **p90** (`index = ceil(0.90 * n) - 1` on sorted ascending
+  non-null samples), computed independently for `peak_memory_mib` and
+  `cpu_cores_millicores`. For `n = 1`, p90 is that sample; for `n = 20`, it is the 18th
+  largest value—providing a conservative safety envelope while tolerating isolated outliers.
+- **Default for unseen jobs (or an unmeasured dimension):** **`2,048 MiB` memory** and
+  **`2,000 millicores` (2.0 cores)** (`DEFAULT_EXPECTED_MEMORY_MIB`,
+  `DEFAULT_EXPECTED_CORES_MILLICORES`), matching one current CI slot share
+  (`CI_SLOT_MEMORY_MIB_DEFAULT`).
+- **Anti-gaming:** Sizes come strictly from OS/kernel measurement on the worker—never from
+  `ci.toml`, flake outputs, or job logs—and pull-request runs (`is_default_branch = false`)
+  never enter the expected-size baseline. Nothing a pull request controls can lower a job's
+  expected size.
+
+### 4. Measurement Overhead
+
+- **Per heartbeat (every 10 s):**
+  - Linux: ~6–10 procfs/sysfs/`statvfs` reads, zero subprocesses — **< 0.5 ms per
+    heartbeat (< 0.005% CPU)**.
+  - macOS: `vm_stat`, `sysctl -n vm.loadavg`, `ioreg -c IOHIDSystem`, and two `statvfs`
+    calls — **~10 ms per heartbeat (~0.1% CPU)**.
+- **Per running job:**
+  - Linux: `O(job_processes)` via `/proc/<pid>/task/*/children` every 150 ms (~0.15 ms per
+    tick, **< 0.1% of one core**; ~0.03 ms per tick when reading cgroups).
+  - macOS: `ps` every 500 ms (~2–3 ms per tick, **~0.5% of one core**).
+- **Cross-pod Nix daemon observer sidecar (`observe-nix-daemon`):**
+  - Runs on a single-threaded Tokio runtime (`1` thread): measured **~7.5 MiB VmRSS**
+    (**~5.3 MiB PSS**, **~0.6 MiB private anonymous**) and **< 10 millicores** CPU
+    (`16 MiB` / `10m` Kubernetes request, `64 MiB` / `100m` limit).
+  - Worker polls the observer over Unix domain socket once per heartbeat and every 1 s
+    during a Nix build (< 0.5 ms per read, 500 ms hard timeout).
+
+### 5. Visibility and Bounded-Cardinality Metrics
+
+- **MCP `list_workers` & `/machines`:** Show each worker's live headroom (free cores,
+  available memory, root and Nix store free disk, owner activity), report age, stale/unknown
+  status, and active gate refusal reason.
+- **MCP `get_run` & `/runs/[id]`:** Show each job's measured attempt size (peak memory,
+  CPU time, cores, wall time; unknown when unmeasured) alongside its expected size (memory,
+  cores, sample count, and `measured` vs `default` source).
+- **Metrics (bounded labels only):**
+  - Worker headroom observable gauges (label `worker.name`, plus `disk.mount` in
+    `{"root", "nix_store"}`; stale or unknown workers omit free-resource points so stale
+    headroom never exports as free):
+    `garimpo.worker.headroom.cores_free`, `garimpo.worker.headroom.memory_available`,
+    `garimpo.worker.headroom.disk_free`, `garimpo.worker.headroom.owner_active`,
+    `garimpo.worker.headroom.age`.
+  - Job size histograms (labels `project.slug`, `job.kind`, `worker.arch`, `worker.name` —
+    `check.name` is intentionally omitted because job names are chosen in pull requests):
+    `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores`.
+
+---
+
+## Step 2 (#530 — Implemented): Budget-Based Leasing on One Worker
+
+### 1. Operator-Configured Worker Budget and Free-Capacity Formula
+
+Each non-deploy worker can carry an operator-configured build-lane budget stored on `workers`:
+
+- **`budget_cores_millicores`** (`1,000..=256,000` millicores),
+- **`budget_memory_mib`** (`256..=16,777,216` MiB),
+- **`budget_max_jobs`** (`1..=32`, default `8`): hard maximum concurrent build-lane jobs,
+- **`budget_memory_floor_mib`** (`256..=16,777,216` MiB, default `2,048` MiB): live available
+  memory floor below which the worker takes no new build job.
+
+Budget leasing activates on the `build` lane only when **all** of the following hold:
+
+1. `budget_leasing_enabled` is set and the worker is not a deploy worker (`deploy` label is
+   rejected at the database constraint, handler, CLI, and worker levels).
+2. The worker advertises `supports_budget_leasing = true` in `HeartbeatRequest` (older workers
+   omit this field and continue using fixed slots unchanged).
+3. The worker's live headroom is **fresh** (`<= 30s` old) and includes both
+   `cores_free_millicores` and `memory_available_mib`. If headroom is unknown or stale, leasing
+   falls back to fixed slots (`max_concurrency`, reduced by `blocked_ci_slots`).
+
+When a job is leased under budget mode, its resolved `(leased_expected_memory_mib,
+leased_expected_cores_millicores)` is snapshotted on the `jobs` row (and cleared on requeue/rerun).
+Free capacity for the next build job is:
+
+- `budget_free_mem = budget_memory_mib - sum(active build expected memory)`
+- `budget_free_cores = budget_cores_millicores - sum(active build expected cores)`
+- `unobserved_mem`, `unobserved_cores`: sum over active build jobs not yet reflected in the last
+  heartbeat (`started_at IS NULL` or `started_at >= headroom_reported_at`), preventing bursts
+  between 10-second heartbeats from over-drawing live headroom without double-counting already
+  running jobs
+- `headroom_free_mem = live_memory_available_mib - budget_memory_floor_mib - unobserved_mem`
+- `headroom_free_cores = live_cores_free_millicores - unobserved_cores`
+- `free_mem = min(budget_free_mem, headroom_free_mem)`
+- `free_cores = min(budget_free_cores, headroom_free_cores)`
+
+### 2. Unseen Jobs Default to One Fixed-Slot Share
+
+For any dimension (`memory` or `cores`) that has no measured default-branch baseline yet, budget
+leasing resolves the unseen job to that worker's share of one fixed slot:
+
+`slot_share = worker_default_slot_share(budget_dimension, max_concurrency)`
+
+which is `floor(budget_dimension / max_concurrency)` (falling back to `ceil` only in tiny
+degenerate budgets where `(max_concurrency + 1) * floor <= budget_dimension`). Thus, on any
+configured budget, at most `max_concurrency` unseen jobs fit at once, so unknown jobs behave like
+fixed slots.
+
+### 3. Hard Bounds
+
+Every bound is explicit and enforced in Postgres, server leasing, and the worker:
+
+1. **Maximum concurrent build jobs:** `budget_max_jobs` (default `8`, hard ceiling `32`). While a
+   heavy batch job holds `blocked_ci_slots > 0`, active build jobs are further capped at
+   `min(budget_max_jobs, max(1, max_concurrency - blocked_ci_slots))`, preserving the held-slot
+   bound. Dedicated `nix_eval` (1), `cached_build` (2), and `batch` (1) lanes keep their bounds.
+2. **Oversized jobs still run alone:** A job whose expected memory exceeds `budget_memory_mib` or
+   whose expected cores exceed `budget_cores_millicores` starts when it is head-of-line, zero build
+   jobs are active on the worker, and `live_memory_available_mib >= budget_memory_floor_mib`. While
+   it runs, `budget_free` is zero so no second build job starts alongside it.
+3. **Anti-starvation reservation and wait bound:** Up to `K = 4`
+   (`WORKER_BUDGET_RESERVATION_AFTER_SKIPS`) smaller non-aged-promoted jobs may backfill past a
+   blocked head-of-line job `J0` (scanning at most `BUDGET_CANDIDATE_SCAN_MAX = 64` eligible queued
+   jobs in exact [002-slots-and-runs.md](002-slots-and-runs.md) lease order). On the 4th skip, a
+   hard reservation activates for `J0`: zero further build jobs are leased until active builds
+   finish and `J0` fits (or drain to zero for an oversized `J0`). Once `J0` reaches head-of-line
+   with available memory above the floor, it starts within at most `4` additional leases and one
+   drain wave of at most `budget_max_jobs` active builds. See
+   [002-slots-and-runs.md](002-slots-and-runs.md#budget-based-build-leasing-and-skipping) for the
+   full interaction with priority and the updated aging bound `(n + 1) * (2 * H + 5)`.
+4. **Memory floor:** Whenever fresh `live_memory_available_mib < budget_memory_floor_mib` (default
+   `2,048 MiB`), the worker leases **no** new build job—not even a tiny or solo oversized job.
+
+### 4. Dynamic Per-Build `--cores`
+
+When leasing a build-lane job under budget mode, the server computes:
+
+`assigned_cores = clamp(ceil(expected_cores_millicores / 1000), 1, max(1, floor(budget_cores_millicores / 1000)))`
+
+and delivers it in `LeasedJobAssignment.assigned_cores`:
+
+- Every build receives at least `1` core (never `0`, which tells Nix to use all host cores) and at
+  most the worker's whole-core budget.
+- For `nix_build` jobs on the build lane, `garimpo-worker` passes `--cores <assigned_cores>` to
+  `nix build` (overriding `/etc/nix/nix.conf` for both derivation and flake fallback builds).
+- For `step` jobs on non-deploy workers, `garimpo-worker` appends `cores = <assigned_cores>` to
+  `NIX_CONFIG`.
+- In fixed-slot mode, on deploy workers, or against older servers, `assigned_cores` is unset and
+  `/etc/nix/nix.conf` controls build parallelism unchanged.
+
+### 5. Outgrowing Expected Size
+
+- **The running job itself:** Not killed for exceeding its expected size; it runs to completion
+  (subject to normal timeouts and OS/cgroup limits) and records its actual peak memory and cores.
+- **Sibling and subsequent jobs on the worker:** Already-running jobs continue undisturbed. Every
+  10 seconds, `HeadroomSampler` (and the Nix daemon observer on `homelab-2`) reports lower live
+  `memory_available_mib` and `cores_free_millicores`, immediately shrinking `free_mem` and
+  `free_cores` for new leases and pausing all new build leases if live memory drops below
+  `budget_memory_floor_mib`.
+- **Next attempts:** Expected size combines the 20-sample default-branch `p90` with an immediate
+  upward ratchet from the single most recent non-cached default-branch attempt (any terminal
+  outcome: `succeeded`, `failed`, `timed_out`, etc.), so a job that outgrows its baseline updates
+  its expected size on the very next attempt rather than waiting for 3 runs to move p90. Failed
+  attempts can only raise expected size, never lower it. When a specific job retries
+  (`attempt >= 2`), including on a pull request, leasing takes the maximum of the default-branch
+  baseline and that job's own prior-attempt peaks without altering any other run's baseline.
+
+### 6. Switching Back to Fixed Slots Without a Release
+
+Operators can configure a budget or switch a worker back to fixed slots immediately with zero
+release or worker restart:
+
+- CLI: `garimpo admin worker update --machine <name> --fixed-slots` (preserves saved budget so
+  `--budget` can re-enable it; `--clear-budget` removes it).
+- Web UI: `/machines` "Fixed slots" button calls `ControlService.UpdateWorker(budget_leasing=false)`.
+- The server switches the worker's next `LeaseJob` to fixed-slot mode immediately and advertises
+  the new `build_concurrency_limit` in `HeartbeatResponse` so the worker adjusts its active build
+  poller permits within one 10-second heartbeat without interrupting in-flight jobs.
+
+---
+
+## Step 3 (#531 — Implemented): Cross-Worker Placement and Code Rules
+
+A worker still asks for work. When it asks, the server compares it with every other worker that
+could take the job, from the state in the database at that moment. Nothing is decided at
+evaluation time.
+
+### 1. Which Workers Are Able
+
+Speed never overrides these rules. A worker is able to run a job when all of them hold:
+
+- its architecture and OS, capabilities, and labels match (labels only ever narrow the choice),
+- its **code rule** accepts the commit,
+- it is not a deploy worker (#464), and it did not give this job back because of its gate,
+- it is online, not paused, and accepting work,
+- for a job that lost a lease, it is a fallback worker, if any able worker is one (#462).
+
+An evaluation cannot widen where its jobs run: each job it reports also gets the labels that the
+evaluation itself required.
+
+### 2. Whose Code a Worker Accepts
+
+The operator sets one rule per worker, on `/machines` or with `garimpo admin worker update`:
+
+| Rule | CLI | Accepts |
+| --- | --- | --- |
+| `any_run` | `--accept any-run` | Every run that garimpo runs at all |
+| `person_pushed` | `--accept person-pushed` | Commits that a person pushed |
+| `named_projects` | `--accept-project <slug>` (repeatable) | Every run of the named projects |
+
+`named_projects` with an empty list (`--accept nothing`) accepts nothing. It is the most
+restrictive choice, and each newly paired worker starts there unless its pairing token says
+otherwise. Workers that were paired before this step keep `any_run`.
+
+**Who pushed a commit** is a fact about the commit, stored in `commit_pushes`. Run priority plays
+no part: since #521 a bot's push to a pull request that a person has touched keeps `normal`
+priority, and it is still the bot's code.
+
+- Garimpo records the sender type of each branch `push` and each `synchronize` of a pull request:
+  `User` is a person, `Bot` is a bot, anything else is unknown.
+- The **first** push of a commit in a project counts, and the row is immutable. A person who
+  reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
+- `person_pushed` refuses a commit whose pusher is unknown.
+- A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
+- The commit author and message, which the pushed code controls, are never read.
+- "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
+
+**The default branch follows the same rule.** A merge made by a person on GitHub creates a new
+commit (merge, squash, or rebase) that this person pushed, so `person_pushed` accepts it, also
+when the pull request was a bot's: the person who merged it took responsibility for it. A bot's
+own merge or push to the default branch stays the bot's, and so does a bot's commit that reaches
+the default branch by fast-forward.
+
+A refused job is never handed out, even when every other worker is down. The filter is in the
+query that finds jobs for a worker (`worker_accepts_commit`), so it covers every lane and batch
+jobs. The job waits and says why. A code rule doesn't change what a worker may publish to a
+cache, or how its paths are trusted.
+
+### 3. The Score
+
+The score is the number of default job slots (2,048 MiB and 2.0 cores each) that a worker has left
+**after** it takes the job:
+
+```
+left  = headroom - expected size of the job
+slots = min(left.memory / 2,048 MiB, left.cores / 2.0)     floored to 0.1
+score = slots / 2   when the owner is present
+      + 2.0         when the store is warm
+```
+
+- **Headroom** is the last heartbeat's free memory and cores, minus jobs leased since then that it
+  cannot show yet. For a worker on a budget it is the budget's free capacity (Step 2).
+- **Expected size** comes from Step 1. A cached build counts as size zero.
+- **Owner present:** a workstation counts for half (`PLACEMENT_OWNER_PRESENT_DIVISOR`). It still
+  wins when it has more than twice as much room.
+- **Warm store:** worth 2.0 slots (`PLACEMENT_WARM_BONUS_TENTHS`), so warm beats slightly emptier
+  and never beats much emptier. Garimpo does not ask workers what their store holds. It treats a
+  store as warm when the worker evaluated this run, or finished the same job of the same project
+  and architecture successfully in the last 24 hours (`WARM_STORE_MAX_AGE`). This is a guess:
+  garbage collection can empty a store sooner. A wrong guess costs downloads and nothing else.
+- **Ties** go to the fallback worker (#462), then to the worker that asked.
+
+Batch jobs (fuzzing and mutation) and deploy jobs are not scored. The first able worker gets them.
+
+### 4. Offers: How Long a Worker Waits for a Better One
+
+The queue is still pulled, so garimpo cannot push a job to the best worker. Instead, when a worker
+asks and a better able worker **has room now**, the job is _offered_ to the better one: the asking
+worker does not get it and is given the next job in lease order that is its own.
+
+- **Bound:** an offer lasts at most **15 seconds** (`OFFER_MAX`) per attempt. Workers poll more
+  often than that, so a healthy worker takes its offer. After it, the first able worker with room
+  that asks gets the job. An attempt has one offer, which is never extended or passed on.
+- **Several jobs at once:** each offer uses up room on the better worker for the rest of that
+  request, so a long queue is shared out and does not all wait for one machine.
+- **No room elsewhere:** a better worker without room makes nobody wait.
+- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
+  A worker whose own headroom is unknown yields to any able worker with known headroom and room,
+  for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
+
+[002-slots-and-runs.md](002-slots-and-runs.md#offers-to-a-better-worker) says how offers meet the
+lease order, aging, and budget reservations.
+
+### 5. What You Can See
+
+- Each job shows the worker it ran on and what decided it (`jobs.placement`, on the run page and as
+  `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is homelab-2 with 3.0
+  job slots`, `tie with desktop at 7.0 job slots, kept by the fallback worker`, or
+  `offered to desktop, which did not take it within 15 s`.
+- Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
+  `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
+  `offered to desktop for up to 15 s`.
+- Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
+  `code_rule` and `code_projects` in MCP `list_workers`.
+
+### 6. Unpinning Projects (for `lorenzolfm/homelab`)
+
+`apps/garimpo/projects.yaml` pins every project except `lune` through `[defaults]`
+`default_labels = ["homelab-2"]`. A project loses its pin when its own `[[projects]]` entry says
+`default_labels = []`. The defaults keep the pin until the last project has moved.
+
+**Before the first project moves:**
+
+1. Set the rules. Workers that exist today are on `any_run`:
+
+   ```sh
+   garimpo admin worker update --machine homelab-2 --accept any-run --fallback
+   garimpo admin worker update --machine macbook --accept person-pushed
+   ```
+
+2. Pair the desktop with `--accept person-pushed` on its pairing token (Step 4). Until it is
+   paired, `homelab-2` is the only x86_64 CI worker, and removing a pin changes nothing for x86_64
+   jobs. `lune` has no pin, so its jobs are the first that the desktop gets.
+
+**Order**, one project per pull request, each after a day of runs of the one before:
+
+| # | Project | Why here |
+| --- | --- | --- |
+| 1 | `serialmint` | Public, and has a garimpo cache to download from |
+| 2 | `elo` | The same |
+| 3 | `garimpo` | Has a cache and the largest closure. A mistake here slows its own fix |
+| 4 | `despesas` | No garimpo cache, so a cold store builds what `cache.nixos.org` lacks |
+| 5 | `palheiro` | The same |
+| 6 | `hohoyou` | The same, and its collaborators' pushes count as a person's |
+
+Then set `default_labels = []` in `[defaults]` and drop the per-project lines. For `hohoyou`, decide
+first whether collaborators' code may run on a personal machine. If not, keep its pin.
+
+**What the first job costs on a cold store.** It downloads the project's toolchain and
+dependencies. For garimpo, the dev shell closure is 5.7 GiB unpacked, of which the Rust toolchain
+is 2.0 GiB (measured on 2026-12-21); at 100 MiB/s that is about one minute, and more on a slow
+link. A project without a garimpo cache also compiles its dependencies once. The cost is paid once
+per machine, then the warm bonus keeps later runs of the same job there while the scores are close.
+It is paid again after garbage collection.
+
+**Going back** needs no release:
+
+- One project: put `default_labels = ["homelab-2"]` back in its entry. New runs are pinned. Jobs
+  that were already created keep their labels, so rerun with a new push if they must move.
+- One machine, at once: `garimpo admin worker update --machine desktop --pause`, or
+  `--accept nothing`. Running jobs finish.
+
+---
+
+## Planned Steps (Steps 4–5)
+
+### Step 4 (#532 — Planned): Stepped Workstation Host Behaviour
+
+- Workstations define two budgets (`owner_away` and `owner_present`, which may be zero) and
+  apply the active budget based on `owner_active`.
+- Under resource pressure (available memory, disk, and kernel CPU/memory/IO PSI with
+  hysteresis), the worker first stops leasing new jobs, then sheds the single cheapest-to-
+  redo job (returning it to the queue without consuming an attempt and holding it off that
+  worker briefly), stopping everything at once only on hard owner vetoes.
+- CI builds through the host Nix daemon run inside low CPU/IO priority and memory bounds
+  (via cgroups on NixOS; QoS/nice/`nixCores` on macOS), and the desktop joins as a worker.
+
+### Step 5 (#533 — Planned): Mutation Runs on the Desktop Batch Lane
+
+- The desktop NixOS worker offers a confined batch lane (rootless Podman) respecting
+  workstation budgets, low priority, and hard vetoes, preserving partial mutant counts when
+  stopped, and taking over the daily mutation schedules from `homelab-2`.

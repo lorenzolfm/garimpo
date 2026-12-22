@@ -85,6 +85,7 @@ async fn pair_named_worker(
             connection,
             &pairing_digest,
             &token_labels,
+            &database::types::ci::CodeRule::AnyRun,
             None,
             ttl,
         )
@@ -101,6 +102,8 @@ async fn pair_named_worker(
         labels: database::types::ci::Labels::empty(),
         max_concurrency: database::types::ci::MaxConcurrency::try_new(max_concurrency)?,
         accepting_work: true,
+        budget: None,
+        supports_budget_leasing: false,
     };
     let paired = pool
         .write(async |connection| {
@@ -181,6 +184,7 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                 connection,
                 &token_digest,
                 &token_labels,
+                &database::types::ci::CodeRule::AnyRun,
                 None,
                 ttl,
             )
@@ -200,6 +204,8 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
         labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
         max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
         accepting_work: true,
+        budget: None,
+        supports_budget_leasing: false,
     };
     let paired = setup
         .database
@@ -275,6 +281,8 @@ async fn pairing_token_is_single_use_and_worker_lifecycle_transitions_cleanly() 
                     labels: None,
                     drain: Some(true),
                     fallback: None,
+                    code_rule: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
             .await
@@ -1467,6 +1475,7 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
                     connection,
                     digest,
                     &empty_labels,
+                    &database::types::ci::CodeRule::AnyRun,
                     None,
                     ttl,
                 )
@@ -1494,6 +1503,8 @@ async fn concurrent_pairing_with_same_worker_name_yields_name_taken_not_error() 
                 labels: database::types::ci::Labels::empty(),
                 max_concurrency: database::types::ci::MaxConcurrency::try_new(2).unwrap(),
                 accepting_work: true,
+                budget: None,
+                supports_budget_leasing: false,
             };
             barrier.wait().await;
             pool.write(async move |connection| {
@@ -1809,6 +1820,7 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
                 connection,
                 &digest,
                 &labels,
+                &database::types::ci::CodeRule::AnyRun,
                 Some(&machine),
                 ttl,
             )
@@ -1847,13 +1859,14 @@ async fn pairing_token_machine_name_is_immutable_and_enforced_by_store_trigger()
     let mismatch_err = client
         .execute(
             "INSERT INTO workers (
-               name, paired_from_token_id, token_sha256, status, os, arch,
+               code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
                cpu_cores, memory_mib, disk_free_mib,
                cap_nix, cap_nix_eval_jobs, cap_podman, cap_docker,
                labels, max_concurrency, paused, accepting_work,
                created_at, last_heartbeat_at
              ) VALUES (
-               'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux', 'x86_64',
+               'any_run', 'wrong-host', $1, decode(repeat('07', 32), 'hex'), 'online', 'linux',
+               'x86_64',
                4, 8192, 1000,
                true, false, false, false, '{}', 1, false, true,
                now(), now()
@@ -2508,6 +2521,7 @@ async fn pair_worker_with_caps(
             connection,
             &pairing_digest,
             &token_labels,
+            &database::types::ci::CodeRule::AnyRun,
             None,
             ttl,
         )
@@ -2524,6 +2538,8 @@ async fn pair_worker_with_caps(
         labels: database::types::ci::Labels::empty(),
         max_concurrency: database::types::ci::MaxConcurrency::try_new(max_concurrency)?,
         accepting_work: true,
+        budget: None,
+        supports_budget_leasing: false,
     };
     let paired = pool
         .write(async |connection| {
@@ -2735,8 +2751,9 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     assert_eq!(first_leased.job.name.as_str(), "first-free");
     let fast_summary = recorded.last_write_transaction().unwrap();
     assert_eq!(
-        fast_summary.select_count, 4,
-        "fast path should issue 4 SELECTs (worker, active leases, locked candidate, pg_notify)",
+        fast_summary.select_count, 6,
+        "fast path should issue 6 SELECTs (worker, active leases, candidates, fleet, \
+         locked candidate, pg_notify)",
     );
 
     setup.advance(std::time::Duration::from_secs(1));
@@ -2783,7 +2800,7 @@ async fn lease_next_job_selects_first_unblocked_without_extra_dependency_queries
     };
     assert_eq!(middle_leased.job.name.as_str(), "middle-free");
     let middle_summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(middle_summary.select_count, 4, "dependency checks belong in the candidate query");
+    assert_eq!(middle_summary.select_count, 6, "dependency checks belong in the candidate query");
 }
 
 #[tokio::test]
@@ -3062,7 +3079,7 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
     };
     assert_eq!(leased.job.name.as_str(), "tail-ready");
     let summary = recorded.last_write_transaction().unwrap();
-    assert_eq!(summary.select_count, 4, "no extra SELECTs for blocked jobs");
+    assert_eq!(summary.select_count, 6, "no extra SELECTs for blocked jobs");
 }
 
 #[tokio::test]
@@ -9063,6 +9080,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 },
                 Some(&summary_json),
                 None,
+                None,
             )
             .await
         })
@@ -9083,6 +9101,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                     summary_markdown: Some(summary_md.clone()),
                 },
                 Some(&summary_json),
+                None,
                 None,
             )
             .await
@@ -10133,6 +10152,8 @@ async fn set_worker_fallback(
                     labels: None,
                     drain: None,
                     fallback: Some(fallback),
+                    code_rule: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
             .await
@@ -10459,6 +10480,8 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
             .await
@@ -10479,6 +10502,8 @@ async fn lost_lease_retry_routes_to_fallback_unless_fallback_is_unavailable()
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             )
             .await
@@ -10965,5 +10990,2004 @@ async fn rerun_job_with_options_enforces_scope_and_active_dependent_guard()
     assert_eq!(requeued_dependents[0].name.as_str(), "deploy");
     let after_cascade = read_run(pool, run.run.id).await?;
     assert_eq!(after_cascade.jobs[2].lifecycle.state(), database::types::JobState::Succeeded);
+    Ok(())
+}
+
+fn nix_build_spec(
+    name: &str,
+    cache_status: Option<&str>,
+    rebuild: Option<bool>,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let mut job = job_spec(name, database::types::JobKind::NixBuild, vec![], 1)?;
+    let mut map = serde_json::Map::new();
+    map.insert("flake_ref".to_owned(), serde_json::json!("."));
+    map.insert("flake_attr".to_owned(), serde_json::json!(format!("checks.x86_64-linux.{name}")));
+    map.insert(
+        "drv_path".to_owned(),
+        serde_json::json!(format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{name}.drv")),
+    );
+    map.insert("derivation_name".to_owned(), serde_json::json!(name));
+    map.insert("system".to_owned(), serde_json::json!("x86_64-linux"));
+    map.insert(
+        "outputs".to_owned(),
+        serde_json::json!({
+            "out": format!("/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-{name}")
+        }),
+    );
+    if let Some(status) = cache_status {
+        map.insert("cache_status".to_owned(), serde_json::json!(status));
+    }
+    if let Some(rebuild) = rebuild {
+        map.insert("rebuild".to_owned(), serde_json::json!(rebuild));
+    }
+    job.spec_json = database::types::ci::JobSpecJson::try_new(serde_json::Value::Object(map))?;
+    Ok(job)
+}
+
+async fn lease_in_lane(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    ttl: database::queries::ci_runs::LeaseTtl,
+    lane: database::queries::ci_runs::LeaseRequestLane,
+) -> Result<database::queries::ci_runs::LeaseJobOutcome, Box<dyn std::error::Error>> {
+    Ok(pool
+        .write(async |connection| {
+            database::queries::ci_runs::lease_next_job_in_lane(connection, worker_id, ttl, lane)
+                .await
+        })
+        .await?)
+}
+
+#[tokio::test]
+async fn cached_run_finishes_while_four_long_builds_hold_all_build_slots()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(180))?;
+
+    let long_run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        1,
+        vec![
+            nix_build_spec("long-1", Some("not_built"), Some(false))?,
+            nix_build_spec("long-2", Some("not_built"), Some(false))?,
+            nix_build_spec("long-3", Some("not_built"), Some(false))?,
+            nix_build_spec("long-4", Some("not_built"), Some(false))?,
+            nix_build_spec("long-5", Some("not_built"), Some(false))?,
+        ],
+    )
+    .await?;
+
+    let mut held_builds = Vec::new();
+    for _ in 0..4 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::Build,
+        )
+        .await?
+        else {
+            panic!("expected build slot lease");
+        };
+        assert_eq!(leased.lease_lane, database::types::JobLeaseLane::Build);
+        let renewed = pool
+            .write(async |connection| {
+                database::queries::ci_runs::renew_lease(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    ttl,
+                    true,
+                )
+                .await
+            })
+            .await?;
+        assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+        held_builds.push(leased.job.id);
+    }
+    assert_eq!(
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity
+    );
+
+    let cached_run = run_on_ref(
+        pool,
+        project.id,
+        pull_request_trigger()?,
+        "refs/pull/524/head",
+        2,
+        vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
+    )
+    .await?;
+    let extra_eval_run = run_on_ref(
+        pool,
+        project.id,
+        pull_request_trigger()?,
+        "refs/pull/525/head",
+        3,
+        vec![job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?],
+    )
+    .await?;
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval_lease) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?
+    else {
+        panic!("expected nix_eval to start while all 4 build slots are held");
+    };
+    assert_eq!(eval_lease.run.id, cached_run.run.id);
+    assert_eq!(eval_lease.lease_lane, database::types::JobLeaseLane::NixEval);
+    assert_eq!(
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "at most one nix_eval runs at once"
+    );
+
+    let eval_started = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker.id,
+                eval_lease.job.id,
+                eval_lease.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(eval_started, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+
+    let evaluated_jobs = vec![
+        nix_build_spec("fmt-rust", Some("local"), Some(false))?,
+        nix_build_spec("fmt-nix", Some("local"), Some(false))?,
+        nix_build_spec("clippy", Some("cached"), Some(false))?,
+        nix_build_spec("web-check", Some("cached"), Some(false))?,
+    ];
+    let reported = pool
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs(
+                connection,
+                worker.id,
+                eval_lease.job.id,
+                eval_lease.lease_id,
+                &evaluated_jobs,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(reported, database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }));
+
+    let eval_done = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                eval_lease.job.id,
+                eval_lease.lease_id,
+                &database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(eval_done, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(first_cached) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("expected first cached build lease while build slots are full");
+    };
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(second_cached) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("expected second cached build lease up to lane concurrency 2");
+    };
+    assert_eq!(first_cached.lease_lane, database::types::JobLeaseLane::CachedBuild);
+    assert_eq!(second_cached.lease_lane, database::types::JobLeaseLane::CachedBuild);
+    assert_eq!(
+        lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+        )
+        .await?,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "cached_build lane must cap concurrency at 2"
+    );
+
+    succeed_leased_job(pool, worker.id, first_cached.job.id, first_cached.lease_id, ttl).await?;
+    succeed_leased_job(pool, worker.id, second_cached.job.id, second_cached.lease_id, ttl).await?;
+
+    for _ in 0..2 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(cached) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+        )
+        .await?
+        else {
+            panic!("expected remaining cached build lease");
+        };
+        assert_eq!(cached.run.id, cached_run.run.id);
+        succeed_leased_job(pool, worker.id, cached.job.id, cached.lease_id, ttl).await?;
+    }
+
+    let finished_cached = read_run(pool, cached_run.run.id).await?;
+    assert_eq!(finished_cached.run.lifecycle.state(), database::types::RunState::Succeeded);
+    assert_eq!(finished_cached.jobs.len(), 5);
+    assert!(
+        finished_cached
+            .jobs
+            .iter()
+            .all(|job| job.lifecycle.state() == database::types::JobState::Succeeded)
+    );
+
+    let still_busy = read_run(pool, long_run.run.id).await?;
+    assert_eq!(still_busy.run.lifecycle.state(), database::types::RunState::Running);
+    for held_id in held_builds {
+        let job = still_busy.jobs.iter().find(|job| job.id == held_id).unwrap();
+        assert_eq!(job.lifecycle.state(), database::types::JobState::Running);
+    }
+
+    let perf_jobs = pool
+        .read(async |connection| {
+            let now = connection.now().get();
+            database::queries::performance::list_project_jobs_in_window(
+                connection,
+                project.id,
+                now - time::Duration::hours(1),
+                now + time::Duration::hours(1),
+            )
+            .await
+        })
+        .await?;
+    let cached_perf: Vec<_> = perf_jobs
+        .iter()
+        .filter(|job| {
+            job.run_id == cached_run.run.id && job.kind == database::types::JobKind::NixBuild
+        })
+        .collect();
+    assert_eq!(cached_perf.len(), 4);
+    assert!(cached_perf.iter().all(|job| job.output_existed && job.started_at.is_some()));
+
+    let next_eval =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?;
+    assert!(matches!(
+        next_eval,
+        database::queries::ci_runs::LeaseJobOutcome::Leased(ref leased)
+            if leased.run.id == extra_eval_run.run.id
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn cached_build_lane_demotes_to_build_slot_and_enforces_partition_and_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 8).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+
+    let run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        10,
+        vec![
+            nix_build_spec("local-ok", Some("local"), Some(false))?,
+            nix_build_spec("cached-demote", Some("cached"), Some(false))?,
+            nix_build_spec("not-built", Some("not_built"), Some(false))?,
+            nix_build_spec("unknown-status", Some("unknown"), None)?,
+            nix_build_spec("no-status", None, None)?,
+            nix_build_spec("rebuild-local", Some("local"), Some(true))?,
+            ci_step("ci-step", vec![], 1, serde_json::json!({}))?,
+        ],
+    )
+    .await?;
+
+    let mut cached_leased = Vec::new();
+    while let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    {
+        cached_leased.push(leased);
+    }
+    let cached_names: Vec<&str> = cached_leased.iter().map(|l| l.job.name.as_str()).collect();
+    assert_eq!(cached_names, vec!["local-ok", "cached-demote"]);
+
+    let demote_target = &cached_leased[1];
+    let demoted = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker.id,
+                demote_target.job.id,
+                demote_target.lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::DemoteToBuildSlot,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::ReleaseLeaseOutcome::Requeued { job: demoted_job, .. } =
+        demoted
+    else {
+        panic!("expected demoted job to be requeued, got {demoted:?}");
+    };
+    assert_eq!(*demoted_job.attempt, 0);
+    assert_eq!(demoted_job.max_attempts.get(), 1);
+
+    assert_eq!(
+        lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+        )
+        .await?,
+        database::queries::ci_runs::LeaseJobOutcome::NoEligibleJob,
+        "demoted job must never be leased in cached_build again"
+    );
+
+    let mut build_leased = Vec::new();
+    while let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    {
+        build_leased.push(leased);
+    }
+    let build_names: Vec<&str> = build_leased.iter().map(|l| l.job.name.as_str()).collect();
+    assert_eq!(
+        build_names,
+        vec![
+            "cached-demote",
+            "not-built",
+            "unknown-status",
+            "no-status",
+            "rebuild-local",
+            "ci-step"
+        ]
+    );
+
+    let rejected_demote = pool
+        .write(async |connection| {
+            database::queries::ci_runs::release_lease_with_mode(
+                connection,
+                worker.id,
+                build_leased[0].job.id,
+                build_leased[0].lease_id,
+                database::queries::ci_runs::ReleaseLeaseMode::DemoteToBuildSlot,
+            )
+            .await
+        })
+        .await?;
+    assert_eq!(rejected_demote, database::queries::ci_runs::ReleaseLeaseOutcome::RefundUnsupported);
+
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(connection);
+    let step_id = run.jobs.iter().find(|job| job.name.as_str() == "ci-step").unwrap().id;
+    let err = client
+        .execute("UPDATE jobs SET require_build_slot = TRUE WHERE id = $1", &[&*step_id])
+        .await
+        .unwrap_err();
+    assert_eq!(err.as_db_error().and_then(|e| e.constraint()), Some("jobs_state_transition"));
+    let unset_err = client
+        .execute("UPDATE jobs SET require_build_slot = NULL WHERE id = $1", &[&*demoted_job.id])
+        .await
+        .unwrap_err();
+    assert_eq!(unset_err.as_db_error().and_then(|e| e.constraint()), Some("jobs_state_transition"));
+    let unleased_run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        2,
+        vec![job_spec("never-leased", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let unleased_id = unleased_run.jobs[0].id;
+    let cancel_lane_err = client
+        .execute(
+            "UPDATE jobs SET state = 'cancelled', finished_at = NOW(), lease_lane = 'build' \
+             WHERE id = $1",
+            &[&*unleased_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        cancel_lane_err.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_state_transition")
+    );
+    let insert_lane_public_id = database::types::Uuidv7::new(setup.database.now()).to_string();
+    let insert_lane_err = client
+        .execute(
+            "INSERT INTO jobs ( \
+               public_id, run_id, name, kind, depends_on, required_arch, required_labels, \
+               spec_json, state, attempt, max_attempts, worker_id, lease_lane, lease_id, \
+               summary_json, created_at, finished_at, updated_at \
+             ) \
+             SELECT \
+               $1::text::uuid, run_id, 'cancelled-with-lane', kind, depends_on, required_arch, \
+               required_labels, spec_json, 'cancelled', 0, max_attempts, NULL, 'build', 0, \
+               summary_json, created_at, created_at, updated_at \
+             FROM jobs WHERE id = $2",
+            &[&insert_lane_public_id, &*unleased_id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        insert_lane_err.as_db_error().and_then(|e| e.constraint()),
+        Some("jobs_lease_lane_requires_worker")
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn dedicated_lanes_preserve_priority_aging_roots_batch_holds_and_legacy_workers()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let worker = fuzz_capable_worker(pool, "homelab-2", "nix", 4).await?;
+    let (legacy, _) = pair_named_worker(pool, "macbook-old", vec!["legacy".into()], 2).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(60))?;
+
+    let mut legacy_eval = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?;
+    legacy_eval.required_labels = database::types::ci::Labels::parse(vec!["legacy".into()])?;
+    let mut legacy_cached = nix_build_spec("cached-job", Some("local"), Some(false))?;
+    legacy_cached.required_labels = database::types::ci::Labels::parse(vec!["legacy".into()])?;
+    run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        20,
+        vec![legacy_eval, legacy_cached],
+    )
+    .await?;
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(old_first) =
+        lease_in_lane(pool, legacy.id, ttl, database::queries::ci_runs::LeaseRequestLane::Any)
+            .await?
+    else {
+        panic!("legacy worker must lease eval");
+    };
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(old_second) =
+        lease_in_lane(pool, legacy.id, ttl, database::queries::ci_runs::LeaseRequestLane::Any)
+            .await?
+    else {
+        panic!("legacy worker must lease cached build into its build slot");
+    };
+    assert_eq!(old_first.lease_lane, database::types::JobLeaseLane::Build);
+    assert_eq!(old_second.lease_lane, database::types::JobLeaseLane::Build);
+    assert_eq!(
+        lease_in_lane(pool, legacy.id, ttl, database::queries::ci_runs::LeaseRequestLane::Any)
+            .await?,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity
+    );
+
+    let bot_pr_trigger = |pr: i32| database::queries::ci_runs::RunTrigger::PullRequest {
+        sender_is_bot: Some(true),
+        pr_number: database::types::PositiveInteger::try_from(pr).unwrap(),
+        base_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
+    };
+    let low_aged = run_on_ref(
+        pool,
+        project.id,
+        bot_pr_trigger(101),
+        "refs/pull/101/head",
+        21,
+        vec![nix_build_spec("aged-low-1", Some("local"), Some(false))?],
+    )
+    .await?;
+    let low_aged_2 = run_on_ref(
+        pool,
+        project.id,
+        bot_pr_trigger(102),
+        "refs/pull/102/head",
+        22,
+        vec![nix_build_spec("aged-low-2", Some("local"), Some(false))?],
+    )
+    .await?;
+
+    setup.advance(std::time::Duration::from_secs(3605));
+
+    let high_cached = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        23,
+        vec![nix_build_spec("high-cached", Some("local"), Some(false))?],
+    )
+    .await?;
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(first) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("expected aged low cached job to promote once");
+    };
+    assert_eq!(first.run.id, low_aged.run.id);
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(second) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("expected high cached job next after aging promotion");
+    };
+    assert_eq!(second.run.id, high_cached.run.id);
+    succeed_leased_job(pool, worker.id, first.job.id, first.lease_id, ttl).await?;
+    succeed_leased_job(pool, worker.id, second.job.id, second.lease_id, ttl).await?;
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(third) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("expected second aged low job after high completed");
+    };
+    assert_eq!(third.run.id, low_aged_2.run.id);
+    succeed_leased_job(pool, worker.id, third.job.id, third.lease_id, ttl).await?;
+
+    let batch_run = run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        24,
+        vec![job_spec("mutate", database::types::JobKind::Mutation, vec![], 1)?],
+    )
+    .await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(batch_lease) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    else {
+        panic!("expected batch lease when build queue is empty");
+    };
+    assert_eq!(batch_lease.run.id, batch_run.run.id);
+    assert_eq!(batch_lease.lease_lane, database::types::JobLeaseLane::Batch);
+
+    let held = database::queries::ci_workers::BlockedCiSlots::try_new(
+        3,
+        database::types::JobName::try_from("mutation:garimpo-mutants")?,
+    )?;
+    let beat = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat(
+                connection,
+                worker.id,
+                worker.hardware,
+                worker.capabilities,
+                true,
+                Some(&held),
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(beat, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+
+    run_on_ref(
+        pool,
+        project.id,
+        push_trigger(),
+        "refs/heads/main",
+        25,
+        vec![
+            nix_build_spec("real-1", Some("not_built"), Some(false))?,
+            nix_build_spec("real-2", Some("not_built"), Some(false))?,
+            job_spec("eval-during-batch", database::types::JobKind::NixEval, vec![], 1)?,
+            nix_build_spec("cached-during-batch", Some("local"), Some(false))?,
+        ],
+    )
+    .await?;
+
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(real_one) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    else {
+        panic!("one CI build slot stays available during heavy batch");
+    };
+    assert_eq!(real_one.job.name.as_str(), "real-1");
+    assert_eq!(
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "heavy batch hold must still cap build slots at 1"
+    );
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval_during) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?
+    else {
+        panic!("nix_eval still runs during heavy batch hold");
+    };
+    assert_eq!(eval_during.job.name.as_str(), "eval-during-batch");
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(cached_during) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("cached_build still runs during heavy batch hold");
+    };
+    assert_eq!(cached_during.job.name.as_str(), "cached-during-batch");
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_homelab_2_burst_measures_queue_skip_share_and_cached_run_latency()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct ReplayStats {
+        total_nix_builds: usize,
+        skipped_build_queue: usize,
+        cached_run_wall_secs: Vec<u64>,
+        eval_wait_secs: Vec<u64>,
+    }
+
+    async fn run_replay(
+        use_dedicated_lanes: bool,
+    ) -> Result<ReplayStats, Box<dyn std::error::Error>> {
+        let setup = Setup::new().await;
+        let pool = &setup.database;
+        let project = create_sample_project(pool).await?;
+        let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".into()], 4).await?;
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(3600))?;
+
+        let mut active: Vec<(
+            u64,
+            database::types::JobId,
+            database::types::LeaseId,
+            database::types::RunId,
+            database::types::JobKind,
+        )> = Vec::new();
+        let mut run_jobs_plan: std::collections::BTreeMap<
+            database::types::RunId,
+            Vec<database::queries::ci_runs::NewJobSpec>,
+        > = std::collections::BTreeMap::new();
+        let mut cached_run_ids = std::collections::BTreeSet::new();
+        let mut run_created_at: std::collections::BTreeMap<database::types::RunId, u64> =
+            std::collections::BTreeMap::new();
+        let mut run_finished_at: std::collections::BTreeMap<database::types::RunId, u64> =
+            std::collections::BTreeMap::new();
+        let mut job_durations: std::collections::BTreeMap<(database::types::RunId, String), u64> =
+            std::collections::BTreeMap::new();
+        let mut eval_created_at: std::collections::BTreeMap<database::types::JobId, u64> =
+            std::collections::BTreeMap::new();
+        let mut eval_wait_secs = Vec::new();
+        let mut total_nix_builds = 0_usize;
+        let mut skipped_build_queue = 0_usize;
+
+        let mut now_sec: u64 = 0;
+
+        let human_pr = |pr: i32| database::queries::ci_runs::RunTrigger::PullRequest {
+            sender_is_bot: Some(false),
+            pr_number: database::types::PositiveInteger::try_from(pr).unwrap(),
+            base_sha: database::types::Commit::try_from("b".repeat(40)).unwrap(),
+        };
+
+        for run_idx in 0_usize..10 {
+            let is_heavy = run_idx < 4;
+            let pr_num = i32::try_from(500 + run_idx).unwrap();
+            if is_heavy {
+                let real_builds = if run_idx < 3 { 5 } else { 4 };
+                let cached_builds = 10 - real_builds;
+                let mut jobs = Vec::with_capacity(10);
+                for j in 0..real_builds {
+                    jobs.push(nix_build_spec(
+                        &format!("build-{j}"),
+                        Some("not_built"),
+                        Some(false),
+                    )?);
+                }
+                for j in 0..cached_builds {
+                    jobs.push(nix_build_spec(&format!("cached-{j}"), Some("local"), Some(false))?);
+                }
+                let created = run_on_ref(
+                    pool,
+                    project.id,
+                    human_pr(pr_num),
+                    &format!("refs/pull/{pr_num}/head"),
+                    100 + run_idx,
+                    jobs,
+                )
+                .await?;
+                let run_id = created.run.id;
+                run_created_at.insert(run_id, now_sec);
+                for j in 0..real_builds {
+                    job_durations.insert((run_id, format!("build-{j}")), 240);
+                    total_nix_builds += 1;
+                }
+                for j in 0..cached_builds {
+                    job_durations.insert((run_id, format!("cached-{j}")), 1);
+                    total_nix_builds += 1;
+                }
+            } else {
+                let eval_job = job_spec("nix-eval", database::types::JobKind::NixEval, vec![], 1)?;
+                let created = run_on_ref(
+                    pool,
+                    project.id,
+                    human_pr(pr_num),
+                    &format!("refs/pull/{pr_num}/head"),
+                    100 + run_idx,
+                    vec![eval_job],
+                )
+                .await?;
+                let run_id = created.run.id;
+                run_created_at.insert(run_id, now_sec);
+                eval_created_at.insert(created.jobs[0].id, now_sec);
+                cached_run_ids.insert(run_id);
+                let mut children = Vec::with_capacity(10);
+                for j in 0..10 {
+                    let name = format!("cached-{j}");
+                    let status = if j < 8 { "local" } else { "cached" };
+                    children.push(nix_build_spec(&name, Some(status), Some(false))?);
+                    job_durations.insert((run_id, name), if j < 8 { 1 } else { 3 });
+                    total_nix_builds += 1;
+                }
+                run_jobs_plan.insert(run_id, children);
+            }
+        }
+
+        let lanes: &[database::queries::ci_runs::LeaseRequestLane] = if use_dedicated_lanes {
+            &[
+                database::queries::ci_runs::LeaseRequestLane::NixEval,
+                database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+                database::queries::ci_runs::LeaseRequestLane::Build,
+            ]
+        } else {
+            &[database::queries::ci_runs::LeaseRequestLane::Any]
+        };
+
+        for _tick in 0..5000 {
+            let mut leased_any = true;
+            while leased_any {
+                leased_any = false;
+                for &lane in lanes {
+                    while let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) =
+                        lease_in_lane(pool, worker.id, ttl, lane).await?
+                    {
+                        leased_any = true;
+                        let started = pool
+                            .write(async |connection| {
+                                database::queries::ci_runs::renew_lease(
+                                    connection,
+                                    worker.id,
+                                    leased.job.id,
+                                    leased.lease_id,
+                                    ttl,
+                                    true,
+                                )
+                                .await
+                            })
+                            .await?;
+                        assert!(matches!(
+                            started,
+                            database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+                        ));
+                        if leased.lease_lane == database::types::JobLeaseLane::CachedBuild {
+                            skipped_build_queue += 1;
+                        }
+                        if leased.job.kind == database::types::JobKind::NixEval
+                            && let Some(&created_at) = eval_created_at.get(&leased.job.id)
+                        {
+                            eval_wait_secs.push(now_sec.saturating_sub(created_at));
+                        }
+                        let dur = if leased.job.kind == database::types::JobKind::NixEval {
+                            15
+                        } else {
+                            *job_durations
+                                .get(&(leased.run.id, leased.job.name.as_str().to_owned()))
+                                .unwrap_or(&1)
+                        };
+                        active.push((
+                            now_sec + dur,
+                            leased.job.id,
+                            leased.lease_id,
+                            leased.run.id,
+                            leased.job.kind,
+                        ));
+                    }
+                }
+            }
+
+            if active.is_empty() {
+                break;
+            }
+            let next_finish = active.iter().map(|entry| entry.0).min().unwrap();
+            let delta = next_finish.saturating_sub(now_sec);
+            if delta > 0 {
+                setup.advance(std::time::Duration::from_secs(delta));
+                now_sec = next_finish;
+            }
+            let mut remaining = Vec::new();
+            let mut finishing = Vec::new();
+            for entry in active {
+                if entry.0 <= now_sec {
+                    finishing.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            active = remaining;
+
+            for (_, job_id, lease_id, run_id, kind) in finishing {
+                if kind == database::types::JobKind::NixEval
+                    && let Some(specs) = run_jobs_plan.remove(&run_id)
+                {
+                    let reported = pool
+                        .write(async |connection| {
+                            database::queries::ci_runs::report_eval_jobs(
+                                connection, worker.id, job_id, lease_id, &specs,
+                            )
+                            .await
+                        })
+                        .await?;
+                    assert!(matches!(
+                        reported,
+                        database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { .. }
+                    ));
+                }
+                let completed = pool
+                    .write(async |connection| {
+                        database::queries::ci_runs::complete_job(
+                            connection,
+                            worker.id,
+                            job_id,
+                            lease_id,
+                            &database::queries::ci_runs::JobCompletion::Succeeded {
+                                summary_markdown: None,
+                            },
+                            None,
+                        )
+                        .await
+                    })
+                    .await?;
+                if let database::queries::ci_runs::CompleteJobOutcome::Completed { run, .. } =
+                    completed
+                    && run.lifecycle.state() == database::types::RunState::Succeeded
+                {
+                    run_finished_at.insert(run.id, now_sec);
+                }
+            }
+        }
+
+        let mut cached_run_wall_secs = Vec::new();
+        for run_id in cached_run_ids {
+            let started = run_created_at[&run_id];
+            let finished = run_finished_at[&run_id];
+            cached_run_wall_secs.push(finished.saturating_sub(started));
+        }
+        cached_run_wall_secs.sort_unstable();
+        eval_wait_secs.sort_unstable();
+        Ok(ReplayStats {
+            total_nix_builds,
+            skipped_build_queue,
+            cached_run_wall_secs,
+            eval_wait_secs,
+        })
+    }
+
+    let baseline = run_replay(false).await?;
+    let dedicated = run_replay(true).await?;
+
+    assert_eq!(baseline.total_nix_builds, 100);
+    assert_eq!(dedicated.total_nix_builds, 100);
+    assert_eq!(baseline.skipped_build_queue, 0);
+    assert_eq!(dedicated.skipped_build_queue, 81);
+
+    let baseline_max_cached_run = *baseline.cached_run_wall_secs.last().unwrap();
+    let dedicated_max_cached_run = *dedicated.cached_run_wall_secs.last().unwrap();
+    let baseline_max_eval_wait = *baseline.eval_wait_secs.last().unwrap();
+    let dedicated_max_eval_wait = *dedicated.eval_wait_secs.last().unwrap();
+
+    assert!(
+        baseline_max_cached_run >= 480,
+        "baseline cached runs must queue behind heavy builds (got {baseline_max_cached_run}s)"
+    );
+    assert!(
+        dedicated_max_cached_run < 120,
+        "dedicated lanes must finish all cached runs without waiting for heavy builds \
+         (got {dedicated_max_cached_run}s)"
+    );
+    assert!(
+        dedicated_max_eval_wait < baseline_max_eval_wait,
+        "eval wait must drop sharply ({dedicated_max_eval_wait}s vs {baseline_max_eval_wait}s)"
+    );
+    assert_eq!(baseline.cached_run_wall_secs, [1080, 1094, 1108, 1122, 1136, 1150]);
+    assert_eq!(dedicated.cached_run_wall_secs, [22, 37, 52, 67, 82, 97]);
+    assert_eq!(baseline.eval_wait_secs, [976, 991, 1006, 1021, 1036, 1051]);
+    assert_eq!(dedicated.eval_wait_secs, [0, 15, 30, 45, 60, 75]);
+    Ok(())
+}
+
+async fn send_budget_heartbeat(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    cores_free_millicores: u32,
+    memory_available_mib: u32,
+    blocked: Option<&database::queries::ci_workers::BlockedCiSlots>,
+    supports_budget_leasing: bool,
+) -> Result<database::queries::ci_workers::Worker, Box<dyn std::error::Error>> {
+    let hw = hardware()?;
+    let headroom = database::queries::ci_workers::WorkerHeadroom::try_from_raw(
+        Some(cores_free_millicores),
+        Some(memory_available_mib),
+        Some(200_000),
+        Some(200_000),
+        Some(false),
+    )?;
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat_with_gate_and_budget(
+                connection,
+                worker_id,
+                hw,
+                database::types::ci::WorkerCapabilities::new(
+                    database::types::ci::NixCapability::Available { eval_jobs: true },
+                    true,
+                    false,
+                )
+                .with_fuzz(true),
+                true,
+                blocked,
+                None,
+                headroom.as_ref(),
+                supports_budget_leasing,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::HeartbeatOutcome::Recorded(worker) = outcome else {
+        return Err(format!("expected Recorded heartbeat outcome, got {outcome:?}").into());
+    };
+    Ok(worker)
+}
+
+async fn seed_default_branch_job_size(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+    job_name: &str,
+    peak_memory_mib: u32,
+    cpu_cores_millicores: u32,
+    outcome: database::queries::job_resources::RecordableAttemptOutcome,
+    sha_seed: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let created = create_run_with_jobs(
+        pool,
+        project_id,
+        sha_seed,
+        vec![nix_build_spec(job_name, Some("not_built"), Some(false))?],
+    )
+    .await?;
+    let job = &created.jobs[0];
+    let attempt = database::types::PositiveSmallint::try_from(1)?;
+    let usage = database::queries::job_resources::JobResourceUsage::try_from_raw(
+        Some(peak_memory_mib),
+        Some(u64::from(cpu_cores_millicores) * 10),
+        Some(cpu_cores_millicores),
+        Some(10_000),
+    )?;
+    pool.write(async |connection| {
+        let now = connection.now().get();
+        database::queries::job_resources::record_job_attempt_resources(
+            connection,
+            &database::queries::job_resources::RecordJobAttemptResourcesInput {
+                job_id: job.id,
+                attempt,
+                project_id,
+                job_name: &job.name,
+                required_arch: job.required_arch,
+                job_kind: job.kind,
+                worker_id,
+                outcome,
+                is_default_branch: true,
+                from_cache: false,
+                usage,
+                recorded_at: now,
+            },
+        )
+        .await
+    })
+    .await?;
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                created.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rollback()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let (deploy_worker, _) =
+        pair_named_worker(pool, "homelab-2-deploy", vec!["deploy".to_owned()], 1).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
+
+    let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+        12_000,
+        12_288,
+        Some(8),
+        Some(2_048),
+    )?;
+    let deploy_rejection = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                deploy_worker.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                        budget,
+                        enable: Some(true),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await?;
+    assert!(
+        matches!(
+            deploy_rejection,
+            database::queries::ci_workers::UpdateWorkerOutcome::InvalidScheduling(_)
+        ),
+        "deploy worker must reject budget leasing, got {deploy_rejection:?}"
+    );
+
+    let (pg_client, pg_connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await?;
+    tokio::spawn(pg_connection);
+    let deploy_saved_budget_err = pg_client
+        .execute(
+            "UPDATE workers SET budget_cores_millicores = 12000, budget_memory_mib = 12288, \
+             budget_max_jobs = 8, budget_memory_floor_mib = 2048 WHERE id = $1",
+            &[&*deploy_worker.id],
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        deploy_saved_budget_err.as_db_error().and_then(|e| e.constraint()),
+        Some("workers_budget_leasing_requires_budget"),
+        "Postgres must forbid even a saved budget on a deploy worker"
+    );
+
+    let updated = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                worker.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                        budget,
+                        enable: Some(true),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::UpdateWorkerOutcome::Updated(updated_worker) = updated
+    else {
+        panic!("expected worker update to succeed");
+    };
+    assert!(updated_worker.scheduling.is_budget_enabled());
+    assert_eq!(
+        updated_worker.effective_build_concurrency(updated_worker.last_heartbeat_at),
+        4,
+        "older worker without supports_budget_leasing must stay on fixed slots"
+    );
+
+    let fresh_worker = send_budget_heartbeat(pool, worker.id, 12_000, 14_336, None, true).await?;
+    assert_eq!(
+        fresh_worker.effective_build_concurrency(fresh_worker.last_heartbeat_at),
+        8,
+        "worker with supports_budget_leasing and fresh headroom must advertise budget_max_jobs"
+    );
+
+    let unseen_run = create_run_with_jobs(
+        pool,
+        project.id,
+        10,
+        (0..5)
+            .map(|i| nix_build_spec(&format!("unseen-{i}"), Some("not_built"), Some(false)))
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+    .await?;
+    let mut unseen_leases = Vec::new();
+    for _ in 0..4 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::Build,
+        )
+        .await?
+        else {
+            panic!("expected 4 unseen jobs to fit in 4 fixed-slot shares");
+        };
+        assert_eq!(leased.assigned_cores.map(std::num::NonZeroU32::get), Some(3));
+        unseen_leases.push(leased);
+    }
+    let fifth =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        fifth,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "5th unseen job must not exceed budget (4 * 3072 = 12288 MiB)"
+    );
+    for leased in unseen_leases {
+        let _ = pool
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &database::queries::ci_runs::JobCompletion::Cancelled {
+                        summary_markdown: None,
+                    },
+                    None,
+                )
+                .await
+            })
+            .await?;
+    }
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                unseen_run.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "huge-build",
+        16_384,
+        14_000,
+        database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+        20,
+    )
+    .await?;
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "tiny-lint",
+        256,
+        500,
+        database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+        21,
+    )
+    .await?;
+
+    send_budget_heartbeat(pool, worker.id, 12_000, 1_500, None, true).await?;
+    let floor_run = create_run_with_jobs(
+        pool,
+        project.id,
+        22,
+        vec![
+            nix_build_spec("huge-build", Some("not_built"), Some(false))?,
+            nix_build_spec("tiny-lint", Some("not_built"), Some(false))?,
+            nix_build_spec("cached-ok", Some("cached"), Some(false))?,
+            custom_job_spec(
+                "eval-ok",
+                database::types::JobKind::NixEval,
+                vec![],
+                database::types::WorkerArch::X86_64,
+                vec!["nix".to_owned()],
+            )?,
+        ],
+    )
+    .await?;
+    let under_floor =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        under_floor,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "worker below memory floor (1500 < 2048 MiB) must take no new build job"
+    );
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval_leased) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?
+    else {
+        panic!("dedicated nix_eval lane must remain unaffected by build budget floor");
+    };
+    assert_eq!(eval_leased.job.name.as_str(), "eval-ok");
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(cached_leased) = lease_in_lane(
+        pool,
+        worker.id,
+        ttl,
+        database::queries::ci_runs::LeaseRequestLane::CachedBuild,
+    )
+    .await?
+    else {
+        panic!("dedicated cached_build lane must remain unaffected by build budget floor");
+    };
+    assert_eq!(cached_leased.job.name.as_str(), "cached-ok");
+    for leased in [eval_leased, cached_leased] {
+        let _ = pool
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &database::queries::ci_runs::JobCompletion::Cancelled {
+                        summary_markdown: None,
+                    },
+                    None,
+                )
+                .await
+            })
+            .await?;
+    }
+
+    send_budget_heartbeat(pool, worker.id, 12_000, 14_336, None, true).await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(huge_leased) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    else {
+        panic!("oversized job must run alone when idle and above memory floor");
+    };
+    assert_eq!(huge_leased.job.name.as_str(), "huge-build");
+    assert_eq!(
+        huge_leased.assigned_cores.map(std::num::NonZeroU32::get),
+        Some(12),
+        "oversized job assigned_cores must clamp to worker core budget"
+    );
+    let alongside_huge =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        alongside_huge,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "no second job may start alongside an oversized job"
+    );
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                huge_leased.job.id,
+                huge_leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Cancelled { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(tiny_leased) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    else {
+        panic!("tiny-lint should start after huge-build completes");
+    };
+    assert_eq!(tiny_leased.job.name.as_str(), "tiny-lint");
+    assert_eq!(tiny_leased.assigned_cores.map(std::num::NonZeroU32::get), Some(1));
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::complete_job(
+                connection,
+                worker.id,
+                tiny_leased.job.id,
+                tiny_leased.lease_id,
+                &database::queries::ci_runs::JobCompletion::Cancelled { summary_markdown: None },
+                None,
+            )
+            .await
+        })
+        .await?;
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                floor_run.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+
+    let blocked = database::queries::ci_workers::BlockedCiSlots::try_new(
+        2,
+        database::types::JobName::try_from("mutants")?,
+    )?;
+    let batch_run = create_run_with_jobs(
+        pool,
+        project.id,
+        24,
+        vec![custom_job_spec(
+            "mutants",
+            database::types::JobKind::Mutation,
+            vec![],
+            database::types::WorkerArch::X86_64,
+            vec!["nix".to_owned()],
+        )?],
+    )
+    .await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(batch_leased) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Any)
+            .await?
+    else {
+        panic!("expected heavy batch job to lease in Batch lane");
+    };
+    assert_eq!(batch_leased.lease_lane, database::types::JobLeaseLane::Batch);
+    let held_run = create_run_with_jobs(
+        pool,
+        project.id,
+        25,
+        vec![
+            nix_build_spec("tiny-lint", Some("not_built"), Some(false))?,
+            nix_build_spec("tiny-lint", Some("not_built"), Some(false)).map(|mut s| {
+                s.name = database::types::JobName::try_from("tiny-lint-2").unwrap();
+                s
+            })?,
+            nix_build_spec("tiny-lint", Some("not_built"), Some(false)).map(|mut s| {
+                s.name = database::types::JobName::try_from("tiny-lint-3").unwrap();
+                s
+            })?,
+        ],
+    )
+    .await?;
+    send_budget_heartbeat(pool, worker.id, 12_000, 14_336, Some(&blocked), true).await?;
+    let mut held_leases = Vec::new();
+    for _ in 0..2 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::Build,
+        )
+        .await?
+        else {
+            panic!("2 tiny jobs should lease under blocked_ci_slots=2");
+        };
+        held_leases.push(leased);
+    }
+    let third_held =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        third_held,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "3rd build must not lease when heavy batch holds 2 of 4 CI slots"
+    );
+    held_leases.push(batch_leased);
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                batch_run.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    for leased in held_leases {
+        let _ = pool
+            .write(async |connection| {
+                database::queries::ci_runs::complete_job(
+                    connection,
+                    worker.id,
+                    leased.job.id,
+                    leased.lease_id,
+                    &database::queries::ci_runs::JobCompletion::Cancelled {
+                        summary_markdown: None,
+                    },
+                    None,
+                )
+                .await
+            })
+            .await?;
+    }
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_runs::cancel_run(
+                connection,
+                held_run.run.id,
+                database::types::RunCancelReason::UserRequested,
+            )
+            .await
+        })
+        .await?;
+    send_budget_heartbeat(pool, worker.id, 12_000, 14_336, None, true).await?;
+
+    for idx in 0..10_usize {
+        seed_default_branch_job_size(
+            pool,
+            project.id,
+            worker.id,
+            "grow-job",
+            1_024,
+            1_000,
+            database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+            30 + idx,
+        )
+        .await?;
+    }
+    setup.advance(std::time::Duration::from_secs(5));
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "grow-job",
+        7_000,
+        3_500,
+        database::queries::job_resources::RecordableAttemptOutcome::Failed,
+        45,
+    )
+    .await?;
+    let expected_grown: std::collections::BTreeMap<_, _> = pool
+        .read(async |connection| {
+            database::queries::job_resources::load_expected_sizes(
+                connection,
+                project.id,
+                &[(
+                    database::types::JobName::try_from("grow-job").unwrap(),
+                    database::types::WorkerArch::X86_64,
+                )],
+            )
+            .await
+        })
+        .await?;
+    let grown_size = expected_grown
+        .get(&(
+            database::types::JobName::try_from("grow-job").unwrap(),
+            database::types::WorkerArch::X86_64,
+        ))
+        .unwrap();
+    assert_eq!(
+        grown_size.memory_mib(),
+        7_000,
+        "outgrowing job must immediately update expected memory for the next attempt"
+    );
+    assert_eq!(
+        grown_size.cores_millicores(),
+        3_500,
+        "outgrowing job must immediately update expected cores for the next attempt"
+    );
+
+    let rolled_back = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                worker.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    scheduling:
+                        database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots,
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await?;
+    let database::queries::ci_workers::UpdateWorkerOutcome::Updated(fixed_worker) = rolled_back
+    else {
+        panic!("switching back to fixed slots must succeed without a release");
+    };
+    assert!(!fixed_worker.scheduling.is_budget_enabled());
+    assert_eq!(fixed_worker.scheduling.budget(), Some(budget));
+    assert_eq!(fixed_worker.effective_build_concurrency(fixed_worker.last_heartbeat_at), 4);
+
+    let small_burst = create_run_with_jobs(
+        pool,
+        project.id,
+        50,
+        (0..5)
+            .map(|i| {
+                nix_build_spec("tiny-lint", Some("not_built"), Some(false)).map(|mut s| {
+                    s.name =
+                        database::types::JobName::try_from(format!("fixed-check-{i}")).unwrap();
+                    s
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?,
+    )
+    .await?;
+    let mut fixed_leases = Vec::new();
+    for _ in 0..4 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::Build,
+        )
+        .await?
+        else {
+            panic!("fixed slots must lease 4 jobs");
+        };
+        assert_eq!(leased.assigned_cores, None, "fixed-slot mode must not override nix.conf cores");
+        fixed_leases.push(leased);
+    }
+    let fifth_fixed =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(fifth_fixed, database::queries::ci_runs::LeaseJobOutcome::AtCapacity);
+    let _ = (small_burst, fixed_leases);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_leasing_burst_short_builds_run_alongside_long_without_starving_large()
+-> Result<(), Box<dyn std::error::Error>> {
+    struct BurstMetrics {
+        short_waits: Vec<u64>,
+        large_wait: u64,
+        peak_concurrent_builds: usize,
+        peak_active_memory_mib: u32,
+        peak_active_cores_millicores: u32,
+        makespan_secs: u64,
+    }
+
+    async fn run_burst(budget_mode: bool) -> Result<BurstMetrics, Box<dyn std::error::Error>> {
+        let setup = Setup::new().await;
+        let pool = &setup.database;
+        let project = create_sample_project(pool).await?;
+        let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+        let ttl =
+            database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(10))?;
+
+        let budget_cores = 12_000_u32;
+        let budget_mem = 12_288_u32;
+        let budget_max_jobs = 8_u16;
+        let budget_floor = 2_048_u32;
+        if budget_mode {
+            let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+                budget_cores,
+                budget_mem,
+                Some(budget_max_jobs),
+                Some(budget_floor),
+            )?;
+            let _ = pool
+                .write(async |connection| {
+                    database::queries::ci_workers::update_worker(
+                        connection,
+                        worker.id,
+                        &database::queries::ci_workers::WorkerUpdate {
+                            scheduling:
+                                database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                                    budget,
+                                    enable: Some(true),
+                                },
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                })
+                .await?;
+        }
+
+        let profiles: &[(&str, u32, u32, u64)] = &[
+            ("long-rust-a", 2_560, 2_500, 300),
+            ("long-rust-b", 2_560, 2_500, 300),
+            ("long-rust-c", 2_560, 2_500, 300),
+            ("long-rust-d", 2_560, 2_500, 300),
+            ("large-suite", 6_144, 4_000, 180),
+            ("short-lint-0", 384, 600, 20),
+            ("short-lint-1", 384, 600, 20),
+            ("short-lint-2", 384, 600, 20),
+            ("short-lint-3", 384, 600, 20),
+            ("short-lint-4", 384, 600, 20),
+            ("short-lint-5", 384, 600, 20),
+            ("short-lint-6", 384, 600, 20),
+            ("short-lint-7", 384, 600, 20),
+            ("short-lint-8", 384, 600, 20),
+            ("short-lint-9", 384, 600, 20),
+            ("short-lint-10", 384, 600, 20),
+            ("short-lint-11", 384, 600, 20),
+        ];
+        for (idx, &(name, mem, cores, _)) in profiles.iter().enumerate() {
+            seed_default_branch_job_size(
+                pool,
+                project.id,
+                worker.id,
+                name,
+                mem,
+                cores,
+                database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+                100 + idx,
+            )
+            .await?;
+        }
+
+        let specs: Vec<_> = profiles
+            .iter()
+            .map(|&(name, _, _, _)| nix_build_spec(name, Some("not_built"), Some(false)))
+            .collect::<Result<Vec<_>, _>>()?;
+        let _burst_run = create_run_with_jobs(pool, project.id, 200, specs).await?;
+
+        let profile_map: std::collections::BTreeMap<&str, (u32, u32, u64)> =
+            profiles.iter().map(|&(name, mem, cores, dur)| (name, (mem, cores, dur))).collect();
+
+        let mut now_sec: u64 = 0;
+        let mut active: Vec<(
+            u64,
+            database::types::JobId,
+            database::types::LeaseId,
+            String,
+            u32,
+            u32,
+        )> = Vec::new();
+        let mut short_waits = Vec::new();
+        let mut large_wait = None;
+        let mut peak_concurrent_builds = 0_usize;
+        let mut peak_active_memory_mib = 0_u32;
+        let mut peak_active_cores_millicores = 0_u32;
+
+        for _step in 0..500 {
+            let used_mem: u32 = active.iter().map(|entry| entry.4).sum();
+            let used_cores: u32 = active.iter().map(|entry| entry.5).sum();
+            let live_mem = 16_384_u32.saturating_sub(used_mem);
+            let live_cores = 18_000_u32.saturating_sub(used_cores);
+            send_budget_heartbeat(pool, worker.id, live_cores, live_mem, None, budget_mode).await?;
+
+            while let database::queries::ci_runs::LeaseJobOutcome::Leased(leased) = lease_in_lane(
+                pool,
+                worker.id,
+                ttl,
+                database::queries::ci_runs::LeaseRequestLane::Build,
+            )
+            .await?
+            {
+                let started = pool
+                    .write(async |connection| {
+                        database::queries::ci_runs::renew_lease(
+                            connection,
+                            worker.id,
+                            leased.job.id,
+                            leased.lease_id,
+                            ttl,
+                            true,
+                        )
+                        .await
+                    })
+                    .await?;
+                assert!(matches!(
+                    started,
+                    database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }
+                ));
+                let name = leased.job.name.as_str().to_owned();
+                let &(mem, cores, dur) = profile_map.get(name.as_str()).unwrap();
+                if name.starts_with("short-lint-") {
+                    short_waits.push(now_sec);
+                } else if name == "large-suite" {
+                    large_wait = Some(now_sec);
+                }
+                active.push((now_sec + dur, leased.job.id, leased.lease_id, name, mem, cores));
+
+                let cur_mem: u32 = active.iter().map(|entry| entry.4).sum();
+                let cur_cores: u32 = active.iter().map(|entry| entry.5).sum();
+                peak_concurrent_builds = peak_concurrent_builds.max(active.len());
+                peak_active_memory_mib = peak_active_memory_mib.max(cur_mem);
+                peak_active_cores_millicores = peak_active_cores_millicores.max(cur_cores);
+                if budget_mode {
+                    assert!(
+                        active.len() <= usize::from(budget_max_jobs),
+                        "active builds {} exceeded budget_max_jobs {budget_max_jobs}",
+                        active.len()
+                    );
+                    assert!(
+                        cur_mem <= budget_mem,
+                        "sum of active expected memory {cur_mem} exceeded budget {budget_mem}"
+                    );
+                    assert!(
+                        cur_cores <= budget_cores,
+                        "sum of active expected cores {cur_cores} exceeded budget {budget_cores}"
+                    );
+                }
+            }
+
+            if active.is_empty() {
+                break;
+            }
+            let next_finish = active.iter().map(|entry| entry.0).min().unwrap();
+            let delta = next_finish.saturating_sub(now_sec);
+            if delta > 0 {
+                setup.advance(std::time::Duration::from_secs(delta));
+                now_sec = next_finish;
+            }
+            let mut remaining = Vec::new();
+            let mut finishing = Vec::new();
+            for entry in active {
+                if entry.0 <= now_sec {
+                    finishing.push(entry);
+                } else {
+                    remaining.push(entry);
+                }
+            }
+            active = remaining;
+            for (_, job_id, lease_id, _, _, _) in finishing {
+                let _ = pool
+                    .write(async |connection| {
+                        database::queries::ci_runs::complete_job(
+                            connection,
+                            worker.id,
+                            job_id,
+                            lease_id,
+                            &database::queries::ci_runs::JobCompletion::Succeeded {
+                                summary_markdown: None,
+                            },
+                            None,
+                        )
+                        .await
+                    })
+                    .await?;
+            }
+        }
+
+        short_waits.sort_unstable();
+        Ok(BurstMetrics {
+            short_waits,
+            large_wait: large_wait.expect("large-suite must run and not starve"),
+            peak_concurrent_builds,
+            peak_active_memory_mib,
+            peak_active_cores_millicores,
+            makespan_secs: now_sec,
+        })
+    }
+
+    let fixed = run_burst(false).await?;
+    let budget = run_burst(true).await?;
+
+    assert_eq!(fixed.short_waits.len(), 12);
+    assert_eq!(budget.short_waits.len(), 12);
+    assert_eq!(fixed.peak_concurrent_builds, 4);
+    assert!(
+        budget.peak_concurrent_builds > 4 && budget.peak_concurrent_builds <= 8,
+        "budget mode must run short builds alongside long builds (peak {})",
+        budget.peak_concurrent_builds
+    );
+    assert!(budget.peak_active_memory_mib <= 12_288);
+    assert!(budget.peak_active_cores_millicores <= 12_000);
+
+    let fixed_short_p50 = fixed.short_waits[fixed.short_waits.len() / 2];
+    let budget_short_p50 = budget.short_waits[budget.short_waits.len() / 2];
+    let fixed_short_p90 = fixed.short_waits[(fixed.short_waits.len() * 9) / 10];
+    let budget_short_p90 = budget.short_waits[(budget.short_waits.len() * 9) / 10];
+    let short_started_during_long = budget.short_waits.iter().filter(|&&w| w < 300).count();
+
+    assert_eq!(
+        fixed.short_waits.iter().filter(|&&w| w < 300).count(),
+        0,
+        "under fixed slots, zero short builds start before the first long build ends"
+    );
+    assert!(
+        short_started_during_long >= 4,
+        "under budget mode, short builds must start while long builds run \
+         (started during long: {short_started_during_long}, waits: {:?})",
+        budget.short_waits
+    );
+    assert!(
+        budget.large_wait <= 300,
+        "large-suite must not be starved (started at {}s, fixed was {}s)",
+        budget.large_wait,
+        fixed.large_wait
+    );
+    assert!(
+        budget_short_p50 < fixed_short_p50 && budget_short_p90 < fixed_short_p90,
+        "budget mode must cut short-build wait vs fixed slots (p50 {budget_short_p50}s vs \
+         {fixed_short_p50}s, p90 {budget_short_p90}s vs {fixed_short_p90}s)"
+    );
+    assert_eq!(fixed.short_waits[0], 300);
+    assert_eq!(fixed_short_p50, 340);
+    assert_eq!(fixed_short_p90, 360);
+    assert_eq!(fixed.short_waits[fixed.short_waits.len() - 1], 360);
+    assert_eq!(fixed.large_wait, 300);
+    assert_eq!(fixed.makespan_secs, 480);
+
+    assert_eq!(budget.short_waits[0], 0);
+    assert_eq!(budget_short_p50, 300);
+    assert_eq!(budget_short_p90, 300);
+    assert_eq!(budget.short_waits[budget.short_waits.len() - 1], 320);
+    assert_eq!(short_started_during_long, 4);
+    assert_eq!(budget.large_wait, 300);
+    assert_eq!(budget.peak_concurrent_builds, 8);
+    assert_eq!(budget.peak_active_memory_mib, 11_392);
+    assert_eq!(budget.peak_active_cores_millicores, 11_800);
+    assert_eq!(budget.makespan_secs, 480);
+    Ok(())
+}
+
+#[tokio::test]
+async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "homelab-2", vec!["nix".to_owned()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_mins(5))?;
+    let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+        10_000,
+        10_000,
+        Some(8),
+        Some(2_048),
+    )?;
+    let _ = pool
+        .write(async |connection| {
+            database::queries::ci_workers::update_worker(
+                connection,
+                worker.id,
+                &database::queries::ci_workers::WorkerUpdate {
+                    scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
+                        budget,
+                        enable: Some(true),
+                    },
+                    ..Default::default()
+                },
+            )
+            .await
+        })
+        .await?;
+
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "occupier",
+        6_000,
+        4_000,
+        database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+        300,
+    )
+    .await?;
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "reserved-head",
+        6_000,
+        4_000,
+        database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+        301,
+    )
+    .await?;
+    seed_default_branch_job_size(
+        pool,
+        project.id,
+        worker.id,
+        "tiny-backfill",
+        500,
+        500,
+        database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+        302,
+    )
+    .await?;
+
+    let batch_run = create_run_with_jobs(
+        pool,
+        project.id,
+        310,
+        vec![custom_job_spec(
+            "mutants",
+            database::types::JobKind::Mutation,
+            vec![],
+            database::types::WorkerArch::X86_64,
+            vec!["nix".to_owned()],
+        )?],
+    )
+    .await?;
+    send_budget_heartbeat(pool, worker.id, 10_000, 1_500, None, true).await?;
+    let under_floor =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        under_floor,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "below memory floor must block batch jobs as well as build jobs"
+    );
+
+    send_budget_heartbeat(pool, worker.id, 12_000, 14_000, None, true).await?;
+    let mut specs = vec![
+        nix_build_spec("occupier", Some("not_built"), Some(false))?,
+        nix_build_spec("reserved-head", Some("not_built"), Some(false))?,
+    ];
+    for idx in 0..5 {
+        let mut s = nix_build_spec("tiny-backfill", Some("not_built"), Some(false))?;
+        s.name = database::types::JobName::try_from(format!("tiny-backfill-{idx}"))?;
+        seed_default_branch_job_size(
+            pool,
+            project.id,
+            worker.id,
+            s.name.as_str(),
+            500,
+            500,
+            database::queries::job_resources::RecordableAttemptOutcome::Succeeded,
+            320 + idx,
+        )
+        .await?;
+        specs.push(s);
+    }
+    let _ci_run = create_run_with_jobs(pool, project.id, 330, specs).await?;
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(occ) =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?
+    else {
+        panic!("occupier must lease first");
+    };
+    assert_eq!(occ.job.name.as_str(), "occupier");
+    for idx in 0..4 {
+        let database::queries::ci_runs::LeaseJobOutcome::Leased(bf) = lease_in_lane(
+            pool,
+            worker.id,
+            ttl,
+            database::queries::ci_runs::LeaseRequestLane::Build,
+        )
+        .await?
+        else {
+            panic!("backfill {idx} must lease");
+        };
+        assert_eq!(bf.job.name.as_str(), format!("tiny-backfill-{idx}"));
+    }
+    let while_reserved =
+        lease_in_lane(pool, worker.id, ttl, database::queries::ci_runs::LeaseRequestLane::Build)
+            .await?;
+    assert_eq!(
+        while_reserved,
+        database::queries::ci_runs::LeaseJobOutcome::AtCapacity,
+        "hard reservation draining for reserved-head must not lease a batch job"
+    );
+    let _ = batch_run;
     Ok(())
 }

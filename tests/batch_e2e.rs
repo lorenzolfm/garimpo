@@ -275,6 +275,7 @@ async fn pair_nix_worker(
     let issued = features::ci_workers::create_pairing_token(
         pool,
         &database::types::ci::Labels::empty(),
+        &database::types::ci::CodeRule::AnyRun,
         None,
         database::queries::ci_workers::PairingTokenTtl::try_new(std::time::Duration::from_secs(
             600,
@@ -308,7 +309,7 @@ async fn pair_nix_worker(
     else {
         panic!("worker pairing must succeed");
     };
-    worker
+    *worker
 }
 
 fn nix_step_job(name: &str) -> database::queries::ci_runs::NewJobSpec {
@@ -406,6 +407,7 @@ async fn batch_e2e_sees_worker_cache_hit_and_phase_timing_metrics_and_handles_ol
                 .unwrap(),
         ),
         log_bytes_lost: Some(features::metrics::LogBytesLost::try_new(1_024).unwrap()),
+        resources: None,
     };
     let completed = features::ci_runs::complete_job(
         &pool,

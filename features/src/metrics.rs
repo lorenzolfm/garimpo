@@ -17,12 +17,23 @@ pub const WORKER_EVAL_CACHE: &str = "garimpo.worker.eval.cache";
 pub const WORKER_PHASE_DURATION: &str = "garimpo.worker.phase.duration";
 pub const WORKER_LOG_BYTES_LOST: &str = "garimpo.worker.log.bytes_lost";
 pub const WORKER_CI_SLOTS_BLOCKED: &str = "garimpo.worker.ci_slots.blocked";
+pub const WORKER_HEADROOM_CORES_FREE: &str = "garimpo.worker.headroom.cores_free";
+pub const WORKER_HEADROOM_MEMORY_AVAILABLE: &str = "garimpo.worker.headroom.memory_available";
+pub const WORKER_HEADROOM_DISK_FREE: &str = "garimpo.worker.headroom.disk_free";
+pub const WORKER_HEADROOM_OWNER_ACTIVE: &str = "garimpo.worker.headroom.owner_active";
+pub const WORKER_HEADROOM_AGE: &str = "garimpo.worker.headroom.age";
+pub const JOB_PEAK_MEMORY: &str = "garimpo.job.peak_memory";
+pub const JOB_CPU_TIME: &str = "garimpo.job.cpu_time";
+pub const JOB_CPU_CORES: &str = "garimpo.job.cpu_cores";
 
 pub const ATTR_PROJECT_SLUG: &str = "project.slug";
 pub const ATTR_CHECK_NAME: &str = "check.name";
 pub const ATTR_WORKER_NAME: &str = "worker.name";
 pub const ATTR_JOB_STATE: &str = "job.state";
+pub const ATTR_JOB_KIND: &str = "job.kind";
+pub const ATTR_WORKER_ARCH: &str = "worker.arch";
 pub const ATTR_WORKER_STATUS: &str = "worker.status";
+pub const ATTR_DISK_MOUNT: &str = "disk.mount";
 pub const ATTR_WEBHOOK_RESULT: &str = "webhook.result";
 pub const ATTR_CHECK_RUN_STAGE: &str = "check_run.stage";
 pub const ATTR_NIX_BUILD_RESULT: &str = "nix.build.result";
@@ -41,6 +52,16 @@ pub const WORKER_PHASE_DURATION_BUCKETS: [f64; 16] = [
     0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0,
     14400.0,
 ];
+
+pub const JOB_PEAK_MEMORY_BUCKETS: [f64; 13] = [
+    16.0, 32.0, 64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0, 16384.0, 32768.0,
+    65536.0,
+];
+
+pub const JOB_CPU_TIME_BUCKETS: [f64; 12] =
+    [0.1, 0.5, 1.0, 5.0, 15.0, 30.0, 60.0, 180.0, 600.0, 1800.0, 3600.0, 14400.0];
+
+pub const JOB_CPU_CORES_BUCKETS: [f64; 10] = [0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 
 pub const WORKER_NIX_BUILDS_MAX: u32 = 65_536;
 pub const WORKER_EVAL_DERIVATIONS_MAX: u32 = 65_536;
@@ -74,6 +95,9 @@ const fn buckets_are_strictly_increasing_positive(buckets: &[f64]) -> bool {
 const _: () = assert!(buckets_are_strictly_increasing_positive(&QUEUE_WAIT_BUCKETS));
 const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_RUN_DURATION_BUCKETS));
 const _: () = assert!(buckets_are_strictly_increasing_positive(&WORKER_PHASE_DURATION_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_PEAK_MEMORY_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_CPU_TIME_BUCKETS));
+const _: () = assert!(buckets_are_strictly_increasing_positive(&JOB_CPU_CORES_BUCKETS));
 const _: () = assert!(WORKER_NIX_BUILDS_MAX > 0);
 const _: () = assert!(WORKER_EVAL_DERIVATIONS_MAX > 0);
 const _: () = assert!(WORKER_PHASE_DURATION_MAX.as_secs() > 0);
@@ -355,6 +379,7 @@ pub struct WorkerJobStats {
     pub build_duration: Option<PhaseDuration>,
     pub upload_duration: Option<PhaseDuration>,
     pub log_bytes_lost: Option<LogBytesLost>,
+    pub resources: Option<database::queries::job_resources::JobResourceUsage>,
 }
 
 impl WorkerJobStats {
@@ -367,7 +392,16 @@ impl WorkerJobStats {
             && self.build_duration.is_none()
             && self.upload_duration.is_none()
             && self.log_bytes_lost.is_none()
+            && self.resources.is_none()
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobResourceMetricTarget<'a> {
+    pub project_slug: &'a database::types::ProjectSlug,
+    pub job_kind: database::types::JobKind,
+    pub required_arch: database::types::WorkerArch,
+    pub worker_name: &'a database::types::WorkerName,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -402,6 +436,9 @@ struct Instruments {
     worker_eval_cache: opentelemetry::metrics::Counter<u64>,
     worker_phase_duration: opentelemetry::metrics::Histogram<f64>,
     worker_log_bytes_lost: opentelemetry::metrics::Counter<u64>,
+    job_peak_memory: opentelemetry::metrics::Histogram<f64>,
+    job_cpu_time: opentelemetry::metrics::Histogram<f64>,
+    job_cpu_cores: opentelemetry::metrics::Histogram<f64>,
 }
 
 fn instruments() -> &'static Instruments {
@@ -484,6 +521,31 @@ fn instruments() -> &'static Instruments {
             .with_description("Job log bytes dropped on workers before reaching the server")
             .with_unit("By")
             .build();
+        let job_peak_memory = meter
+            .f64_histogram(JOB_PEAK_MEMORY)
+            .with_description(
+                "Measured peak memory per job attempt, by project, job kind, arch, and worker",
+            )
+            .with_unit("MiBy")
+            .with_boundaries(JOB_PEAK_MEMORY_BUCKETS.to_vec())
+            .build();
+        let job_cpu_time = meter
+            .f64_histogram(JOB_CPU_TIME)
+            .with_description(
+                "Measured CPU time per job attempt, by project, job kind, arch, and worker",
+            )
+            .with_unit("s")
+            .with_boundaries(JOB_CPU_TIME_BUCKETS.to_vec())
+            .build();
+        let job_cpu_cores = meter
+            .f64_histogram(JOB_CPU_CORES)
+            .with_description(
+                "Measured average CPU cores used per job attempt, by project, job kind, arch, \
+                 and worker",
+            )
+            .with_unit("{core}")
+            .with_boundaries(JOB_CPU_CORES_BUCKETS.to_vec())
+            .build();
         Instruments {
             nar_upload_duration,
             nar_upload_throughput,
@@ -497,6 +559,9 @@ fn instruments() -> &'static Instruments {
             worker_eval_cache,
             worker_phase_duration,
             worker_log_bytes_lost,
+            job_peak_memory,
+            job_cpu_time,
+            job_cpu_cores,
         }
     })
 }
@@ -902,6 +967,45 @@ pub fn record_worker_job_stats(target: WorkerStatsTarget<'_>, stats: &WorkerJobS
     }
 }
 
+pub fn record_job_resource_usage(
+    target: JobResourceMetricTarget<'_>,
+    usage: &database::queries::job_resources::JobResourceUsage,
+) {
+    if usage.peak_memory_mib().is_none()
+        && usage.cpu_time_ms().is_none()
+        && usage.cpu_cores_millicores().is_none()
+    {
+        return;
+    }
+    let attributes = [
+        opentelemetry::KeyValue::new(ATTR_PROJECT_SLUG, (**target.project_slug).to_owned()),
+        opentelemetry::KeyValue::new(ATTR_JOB_KIND, target.job_kind.as_str()),
+        opentelemetry::KeyValue::new(ATTR_WORKER_ARCH, target.required_arch.as_str()),
+        opentelemetry::KeyValue::new(ATTR_WORKER_NAME, (**target.worker_name).to_owned()),
+    ];
+    let metrics = instruments();
+    if let Some(peak_mib) = usage.peak_memory_mib() {
+        let value = f64::from(*peak_mib);
+        assert!(value.is_finite() && value > 0.0);
+        metrics.job_peak_memory.record(value, &attributes);
+    }
+    if let Some(cpu_ms) = usage.cpu_time_ms() {
+        #[expect(
+            clippy::as_conversions,
+            clippy::cast_precision_loss,
+            reason = "cpu_time_ms is bounded by JOB_CPU_TIME_MS_MAX (< 2^33), exact in f64"
+        )]
+        let seconds = (*cpu_ms as f64) / 1000.0;
+        assert!(seconds.is_finite() && seconds > 0.0);
+        metrics.job_cpu_time.record(seconds, &attributes);
+    }
+    if let Some(cores_mc) = usage.cpu_cores_millicores() {
+        let cores = f64::from(*cores_mc) / 1000.0;
+        assert!(cores.is_finite() && cores > 0.0);
+        metrics.job_cpu_cores.record(cores, &attributes);
+    }
+}
+
 pub type JobGaugePoint =
     (database::types::ProjectSlug, database::types::JobName, database::types::JobState);
 
@@ -1005,9 +1109,22 @@ pub struct DomainGauges {
     workers: opentelemetry::metrics::Gauge<u64>,
     worker_ci_slots_blocked: opentelemetry::metrics::Gauge<u64>,
     pull_requests: opentelemetry::metrics::Gauge<u64>,
+    headroom_state:
+        std::sync::Arc<std::sync::Mutex<Vec<database::queries::metrics::WorkerHeadroomMetric>>>,
+    _headroom_cores_free: opentelemetry::metrics::ObservableGauge<f64>,
+    _headroom_memory_available: opentelemetry::metrics::ObservableGauge<u64>,
+    _headroom_disk_free: opentelemetry::metrics::ObservableGauge<u64>,
+    _headroom_owner_active: opentelemetry::metrics::ObservableGauge<u64>,
+    _headroom_age: opentelemetry::metrics::ObservableGauge<u64>,
     shown_jobs: std::collections::BTreeSet<JobGaugePoint>,
     shown_workers: std::collections::BTreeSet<database::types::WorkerName>,
     shown_pull_requests: std::collections::BTreeSet<PullRequestGaugePoint>,
+}
+
+impl Drop for DomainGauges {
+    fn drop(&mut self) {
+        self.headroom_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    }
 }
 
 impl Default for DomainGauges {
@@ -1059,12 +1176,177 @@ impl DomainGauges {
                  from the leader alone",
             )
             .build();
+        let headroom_state: std::sync::Arc<
+            std::sync::Mutex<Vec<database::queries::metrics::WorkerHeadroomMetric>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cores_state = std::sync::Arc::clone(&headroom_state);
+        let headroom_cores_free = meter
+            .f64_observable_gauge(WORKER_HEADROOM_CORES_FREE)
+            .with_unit("{core}")
+            .with_description(
+                "Fresh live CPU cores free per worker (omitted when stale or unknown)",
+            )
+            .with_callback(move |observer| {
+                let guard = cores_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.iter() {
+                    if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                        headroom, ..
+                    } = entry.live
+                        && let Some(cores_mc) = headroom.cores_free_millicores()
+                    {
+                        observer.observe(
+                            f64::from(*cores_mc) / 1000.0,
+                            &[opentelemetry::KeyValue::new(
+                                ATTR_WORKER_NAME,
+                                (*entry.worker_name).to_owned(),
+                            )],
+                        );
+                    }
+                }
+            })
+            .build();
+        let mem_state = std::sync::Arc::clone(&headroom_state);
+        let headroom_memory_available = meter
+            .u64_observable_gauge(WORKER_HEADROOM_MEMORY_AVAILABLE)
+            .with_unit("MiBy")
+            .with_description(
+                "Fresh live memory available per worker in MiB (omitted when stale or unknown)",
+            )
+            .with_callback(move |observer| {
+                let guard = mem_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.iter() {
+                    if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                        headroom, ..
+                    } = entry.live
+                        && let Some(mem_mib) = headroom.memory_available_mib()
+                        && let Ok(value) = u64::try_from(*mem_mib)
+                    {
+                        observer.observe(
+                            value,
+                            &[opentelemetry::KeyValue::new(
+                                ATTR_WORKER_NAME,
+                                (*entry.worker_name).to_owned(),
+                            )],
+                        );
+                    }
+                }
+            })
+            .build();
+        let disk_state = std::sync::Arc::clone(&headroom_state);
+        let headroom_disk_free = meter
+            .u64_observable_gauge(WORKER_HEADROOM_DISK_FREE)
+            .with_unit("MiBy")
+            .with_description(
+                "Fresh live free disk space per worker and mount in MiB \
+                 (omitted when stale or unknown)",
+            )
+            .with_callback(move |observer| {
+                let guard = disk_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.iter() {
+                    if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                        headroom,
+                        ..
+                    } = entry.live
+                    {
+                        if let Some(root) = headroom.root_disk_free_mib()
+                            && let Ok(value) = u64::try_from(*root)
+                        {
+                            observer.observe(
+                                value,
+                                &[
+                                    opentelemetry::KeyValue::new(
+                                        ATTR_WORKER_NAME,
+                                        (*entry.worker_name).to_owned(),
+                                    ),
+                                    opentelemetry::KeyValue::new(ATTR_DISK_MOUNT, "root"),
+                                ],
+                            );
+                        }
+                        if let Some(nix_store) = headroom.nix_store_disk_free_mib()
+                            && let Ok(value) = u64::try_from(*nix_store)
+                        {
+                            observer.observe(
+                                value,
+                                &[
+                                    opentelemetry::KeyValue::new(
+                                        ATTR_WORKER_NAME,
+                                        (*entry.worker_name).to_owned(),
+                                    ),
+                                    opentelemetry::KeyValue::new(ATTR_DISK_MOUNT, "nix_store"),
+                                ],
+                            );
+                        }
+                    }
+                }
+            })
+            .build();
+        let owner_state = std::sync::Arc::clone(&headroom_state);
+        let headroom_owner_active = meter
+            .u64_observable_gauge(WORKER_HEADROOM_OWNER_ACTIVE)
+            .with_unit("{state}")
+            .with_description(
+                "Whether a worker's owner is active (1) or away (0) when headroom is fresh",
+            )
+            .with_callback(move |observer| {
+                let guard = owner_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.iter() {
+                    if let database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                        headroom, ..
+                    } = entry.live
+                        && let Some(owner_active) = headroom.owner_active()
+                    {
+                        observer.observe(
+                            u64::from(owner_active),
+                            &[opentelemetry::KeyValue::new(
+                                ATTR_WORKER_NAME,
+                                (*entry.worker_name).to_owned(),
+                            )],
+                        );
+                    }
+                }
+            })
+            .build();
+        let age_state = std::sync::Arc::clone(&headroom_state);
+        let headroom_age = meter
+            .u64_observable_gauge(WORKER_HEADROOM_AGE)
+            .with_unit("s")
+            .with_description("Seconds since each worker last reported live headroom")
+            .with_callback(move |observer| {
+                let guard = age_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                for entry in guard.iter() {
+                    let age_seconds = match entry.live {
+                        database::queries::ci_workers::LiveWorkerHeadroom::Unknown => continue,
+                        database::queries::ci_workers::LiveWorkerHeadroom::Stale {
+                            age_seconds,
+                            ..
+                        }
+                        | database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                            age_seconds,
+                            ..
+                        } => age_seconds,
+                    };
+                    observer.observe(
+                        age_seconds,
+                        &[opentelemetry::KeyValue::new(
+                            ATTR_WORKER_NAME,
+                            (*entry.worker_name).to_owned(),
+                        )],
+                    );
+                }
+            })
+            .build();
         Self {
             jobs,
             leases_overdue,
             workers,
             worker_ci_slots_blocked,
             pull_requests,
+            headroom_state,
+            _headroom_cores_free: headroom_cores_free,
+            _headroom_memory_available: headroom_memory_available,
+            _headroom_disk_free: headroom_disk_free,
+            _headroom_owner_active: headroom_owner_active,
+            _headroom_age: headroom_age,
             shown_jobs: std::collections::BTreeSet::new(),
             shown_workers: std::collections::BTreeSet::new(),
             shown_pull_requests: std::collections::BTreeSet::new(),
@@ -1076,6 +1358,7 @@ impl DomainGauges {
         jobs: database::queries::metrics::JobCounts,
         workers: &[database::queries::metrics::WorkerStatusCount],
         blocked_slots: &[database::queries::metrics::WorkerBlockedCiSlots],
+        headroom: &[database::queries::metrics::WorkerHeadroomMetric],
         overdue_leases: database::queries::metrics::OverdueJobLeases,
         pull_requests: &[database::queries::pull_requests::PullRequestAuthorCount],
     ) {
@@ -1140,6 +1423,16 @@ impl DomainGauges {
             .map(|entry| (entry.project_slug.clone(), entry.author.clone(), entry.state))
             .take(SHOWN_PULL_REQUESTS_MAX)
             .collect();
+
+        let mut guard =
+            self.headroom_state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        guard.extend(
+            headroom
+                .iter()
+                .take(usize::from(database::queries::metrics::COUNTED_WORKERS_MAX))
+                .cloned(),
+        );
     }
 }
 
@@ -1147,12 +1440,13 @@ pub async fn sample_domain_gauges(
     pool: &database::Pool,
     gauges: &mut DomainGauges,
 ) -> Result<(), database::Error> {
-    let (jobs, workers, blocked_slots, overdue_leases, pull_requests) = pool
+    let (jobs, workers, blocked_slots, headroom, overdue_leases, pull_requests) = pool
         .read(async move |connection| {
             let jobs = database::queries::metrics::count_jobs_by_state(connection).await?;
             let workers = database::queries::metrics::count_workers_by_status(connection).await?;
             let blocked_slots =
                 database::queries::metrics::list_worker_blocked_ci_slots(connection).await?;
+            let headroom = database::queries::metrics::list_worker_headroom(connection).await?;
             let overdue_leases = database::queries::metrics::count_overdue_job_leases(
                 connection,
                 OVERDUE_LEASE_AFTER,
@@ -1160,10 +1454,10 @@ pub async fn sample_domain_gauges(
             .await?;
             let pull_requests =
                 database::queries::pull_requests::count_pull_requests_by_author(connection).await?;
-            Ok((jobs, workers, blocked_slots, overdue_leases, pull_requests))
+            Ok((jobs, workers, blocked_slots, headroom, overdue_leases, pull_requests))
         })
         .await?;
-    gauges.record(jobs, &workers, &blocked_slots, overdue_leases, &pull_requests);
+    gauges.record(jobs, &workers, &blocked_slots, &headroom, overdue_leases, &pull_requests);
     Ok(())
 }
 
@@ -1246,7 +1540,7 @@ mod tests {
     }
 
     #[test]
-    fn worker_gauge_always_emits_all_four_statuses() {
+    fn worker_gauge_always_emits_all_five_statuses() {
         let counts = [database::queries::metrics::WorkerStatusCount {
             status: database::types::WorkerStatus::Online,
             workers: 3,
@@ -1259,6 +1553,7 @@ mod tests {
                 (database::types::WorkerStatus::Offline, 0),
                 (database::types::WorkerStatus::Draining, 0),
                 (database::types::WorkerStatus::Revoked, 0),
+                (database::types::WorkerStatus::Gated, 0),
             ])
         );
     }

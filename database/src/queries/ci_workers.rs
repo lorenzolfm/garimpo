@@ -6,6 +6,513 @@ use diesel::query_dsl::QueryDsl as _;
 pub const PAIRING_TOKEN_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const PAIRING_TOKEN_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(24);
 pub const WORKER_OFFLINE_AFTER_DEFAULT: std::time::Duration = std::time::Duration::from_secs(35);
+pub const WORKER_HEADROOM_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(30);
+pub const WORKER_HEADROOM_CORES_MILLICORES_MAX: i32 = 256_000;
+pub const WORKER_HEADROOM_MEMORY_MIB_MAX: i32 = 16_777_216;
+pub const WORKER_BUDGET_CORES_MILLICORES_MIN: i32 = 1_000;
+pub const WORKER_BUDGET_CORES_MILLICORES_MAX: i32 = WORKER_HEADROOM_CORES_MILLICORES_MAX;
+pub const WORKER_BUDGET_MEMORY_MIB_MIN: i32 = 256;
+pub const WORKER_BUDGET_MEMORY_MIB_MAX: i32 = WORKER_HEADROOM_MEMORY_MIB_MAX;
+pub const WORKER_BUDGET_MAX_JOBS_DEFAULT: i16 = 8;
+pub const WORKER_BUDGET_MAX_JOBS_MAX: i16 = 32;
+pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN: i32 = 256;
+pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT: i32 = 2_048;
+pub const WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX: i32 = WORKER_HEADROOM_MEMORY_MIB_MAX;
+pub const WORKER_BUDGET_RESERVATION_AFTER_SKIPS: i16 = 4;
+pub const DISK_CLEAR_HEADROOM_MIB: i64 = 5 * 1024;
+pub const WORKER_DISK_GATE_ALERT_AFTER_DEFAULT: std::time::Duration =
+    std::time::Duration::from_mins(15);
+
+const _: () = assert!(!WORKER_HEADROOM_MAX_AGE.is_zero());
+const _: () = assert!(WORKER_HEADROOM_MAX_AGE.as_secs() <= WORKER_OFFLINE_AFTER_DEFAULT.as_secs());
+const _: () = assert!(WORKER_HEADROOM_CORES_MILLICORES_MAX > 0);
+const _: () = assert!(WORKER_HEADROOM_MEMORY_MIB_MAX > 0);
+const _: () = assert!(WORKER_BUDGET_CORES_MILLICORES_MIN > 0);
+const _: () = assert!(WORKER_BUDGET_CORES_MILLICORES_MIN <= WORKER_BUDGET_CORES_MILLICORES_MAX);
+const _: () = assert!(WORKER_BUDGET_MEMORY_MIB_MIN > 0);
+const _: () = assert!(WORKER_BUDGET_MEMORY_MIB_MIN <= WORKER_BUDGET_MEMORY_MIB_MAX);
+const _: () = assert!(WORKER_BUDGET_MAX_JOBS_DEFAULT > 0);
+const _: () = assert!(WORKER_BUDGET_MAX_JOBS_DEFAULT <= WORKER_BUDGET_MAX_JOBS_MAX);
+const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN > 0);
+const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN <= WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT);
+const _: () = assert!(WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT <= WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX);
+const _: () = assert!(WORKER_BUDGET_RESERVATION_AFTER_SKIPS > 0);
+const _: () = assert!(DISK_CLEAR_HEADROOM_MIB > 0);
+const _: () = assert!(!WORKER_DISK_GATE_ALERT_AFTER_DEFAULT.is_zero());
+
+#[must_use]
+pub fn worker_default_slot_share(budget: u32, fixed_slots: u16) -> u32 {
+    assert!(budget > 0, "worker budget dimension must be positive");
+    assert!(fixed_slots > 0, "worker fixed_slots must be positive");
+    let slots = u32::from(fixed_slots);
+    let floor = budget / slots;
+    let share = if floor > 0 && u64::from(floor) * u64::from(slots + 1) > u64::from(budget) {
+        floor
+    } else {
+        budget.div_ceil(slots).max(1)
+    };
+    assert!(share > 0, "default slot share must be positive");
+    assert!(
+        u64::from(share) * u64::from(slots + 1) > u64::from(budget),
+        "more than fixed_slots unknown jobs must never fit in budget"
+    );
+    share
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerBudget {
+    cores_millicores: crate::types::PositiveInteger,
+    memory_mib: crate::types::PositiveInteger,
+    max_jobs: crate::types::PositiveSmallint,
+    memory_floor_mib: crate::types::PositiveInteger,
+}
+
+impl WorkerBudget {
+    pub fn try_from_raw(
+        cores_millicores: u32,
+        memory_mib: u32,
+        max_jobs: Option<u16>,
+        memory_floor_mib: Option<u32>,
+    ) -> Result<Self, crate::types::ci::InvalidValue> {
+        let cores = i32::try_from(cores_millicores)
+            .ok()
+            .filter(|&v| {
+                (WORKER_BUDGET_CORES_MILLICORES_MIN..=WORKER_BUDGET_CORES_MILLICORES_MAX)
+                    .contains(&v)
+            })
+            .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
+            .ok_or_else(|| {
+                crate::types::ci::InvalidValue::new(
+                    "budget cores_millicores must be in 1000..=256000",
+                )
+            })?;
+        let memory = i32::try_from(memory_mib)
+            .ok()
+            .filter(|&v| (WORKER_BUDGET_MEMORY_MIB_MIN..=WORKER_BUDGET_MEMORY_MIB_MAX).contains(&v))
+            .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
+            .ok_or_else(|| {
+                crate::types::ci::InvalidValue::new("budget memory_mib must be in 256..=16777216")
+            })?;
+        let max_jobs_raw = max_jobs
+            .map_or(Some(WORKER_BUDGET_MAX_JOBS_DEFAULT), |v| i16::try_from(v).ok())
+            .filter(|&v| (1..=WORKER_BUDGET_MAX_JOBS_MAX).contains(&v))
+            .and_then(|v| crate::types::PositiveSmallint::try_from(v).ok())
+            .ok_or_else(|| {
+                crate::types::ci::InvalidValue::new("budget max_jobs must be in 1..=32")
+            })?;
+        let floor_raw = memory_floor_mib
+            .map_or(Some(WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT), |v| i32::try_from(v).ok())
+            .filter(|&v| {
+                (WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN..=WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX)
+                    .contains(&v)
+            })
+            .and_then(|v| crate::types::PositiveInteger::try_from(v).ok())
+            .ok_or_else(|| {
+                crate::types::ci::InvalidValue::new(
+                    "budget memory_floor_mib must be in 256..=16777216",
+                )
+            })?;
+        Ok(Self {
+            cores_millicores: cores,
+            memory_mib: memory,
+            max_jobs: max_jobs_raw,
+            memory_floor_mib: floor_raw,
+        })
+    }
+
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        cores_millicores: Option<crate::types::PositiveInteger>,
+        memory_mib: Option<crate::types::PositiveInteger>,
+        max_jobs: Option<crate::types::PositiveSmallint>,
+        memory_floor_mib: Option<crate::types::PositiveInteger>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let corrupt = |detail: &str| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has invalid budget columns: {detail}", *worker_id).into(),
+            ))
+        };
+        match (cores_millicores, memory_mib, max_jobs, memory_floor_mib) {
+            (None, None, None, None) => Ok(None),
+            (Some(cores), Some(mem), Some(jobs), Some(floor)) => {
+                if !(WORKER_BUDGET_CORES_MILLICORES_MIN..=WORKER_BUDGET_CORES_MILLICORES_MAX)
+                    .contains(&*cores)
+                {
+                    return Err(corrupt("budget_cores_millicores out of range"));
+                }
+                if !(WORKER_BUDGET_MEMORY_MIB_MIN..=WORKER_BUDGET_MEMORY_MIB_MAX).contains(&*mem) {
+                    return Err(corrupt("budget_memory_mib out of range"));
+                }
+                if *jobs > WORKER_BUDGET_MAX_JOBS_MAX {
+                    return Err(corrupt("budget_max_jobs out of range"));
+                }
+                if !(WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN..=WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX)
+                    .contains(&*floor)
+                {
+                    return Err(corrupt("budget_memory_floor_mib out of range"));
+                }
+                Ok(Some(Self {
+                    cores_millicores: cores,
+                    memory_mib: mem,
+                    max_jobs: jobs,
+                    memory_floor_mib: floor,
+                }))
+            },
+            _ => Err(corrupt("budget fields must all be present or all NULL")),
+        }
+    }
+
+    #[must_use]
+    pub const fn cores_millicores(self) -> crate::types::PositiveInteger {
+        self.cores_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_mib(self) -> crate::types::PositiveInteger {
+        self.memory_mib
+    }
+
+    #[must_use]
+    pub const fn max_jobs(self) -> crate::types::PositiveSmallint {
+        self.max_jobs
+    }
+
+    #[must_use]
+    pub const fn memory_floor_mib(self) -> crate::types::PositiveInteger {
+        self.memory_floor_mib
+    }
+
+    #[must_use]
+    pub fn cores_millicores_u32(self) -> u32 {
+        u32::try_from(*self.cores_millicores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+    }
+
+    #[must_use]
+    pub fn memory_mib_u32(self) -> u32 {
+        u32::try_from(*self.memory_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+    }
+
+    #[must_use]
+    pub fn max_jobs_u16(self) -> u16 {
+        u16::try_from(*self.max_jobs)
+            .unwrap_or_else(|_| unreachable!("PositiveSmallint is positive"))
+    }
+
+    #[must_use]
+    pub fn memory_floor_mib_u32(self) -> u32 {
+        u32::try_from(*self.memory_floor_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger is positive"))
+    }
+
+    #[must_use]
+    pub fn default_slot_memory_mib(self, fixed_slots: crate::types::ci::MaxConcurrency) -> u32 {
+        let slots = u16::try_from(fixed_slots.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+        worker_default_slot_share(self.memory_mib_u32(), slots)
+    }
+
+    #[must_use]
+    pub fn default_slot_cores_millicores(
+        self,
+        fixed_slots: crate::types::ci::MaxConcurrency,
+    ) -> u32 {
+        let slots = u16::try_from(fixed_slots.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+        worker_default_slot_share(self.cores_millicores_u32(), slots)
+    }
+
+    #[must_use]
+    pub fn assigned_build_cores(self, expected_cores_millicores: u32) -> std::num::NonZeroU32 {
+        assert!(expected_cores_millicores > 0, "expected cores must be positive");
+        let budget_whole_cores = (self.cores_millicores_u32() / 1_000).max(1);
+        let assigned = expected_cores_millicores.div_ceil(1_000).clamp(1, budget_whole_cores);
+        assert!(assigned >= 1);
+        assert!(assigned <= budget_whole_cores);
+        std::num::NonZeroU32::new(assigned)
+            .unwrap_or_else(|| unreachable!("clamped assigned cores is >= 1"))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerBudgetReservation {
+    pub job_id: crate::types::JobId,
+    pub skips: crate::types::PositiveSmallint,
+}
+
+impl WorkerBudgetReservation {
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        job_id: Option<crate::types::JobId>,
+        skips: Option<crate::types::PositiveSmallint>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let corrupt = |detail: &str| {
+            crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has invalid budget reservation: {detail}", *worker_id).into(),
+            ))
+        };
+        match (job_id, skips) {
+            (None, None) => Ok(None),
+            (Some(job_id), Some(skips)) => {
+                if *skips > WORKER_BUDGET_RESERVATION_AFTER_SKIPS {
+                    return Err(corrupt("budget_reserved_skips exceeds maximum"));
+                }
+                Ok(Some(Self { job_id, skips }))
+            },
+            _ => Err(corrupt("budget_reserved_job_id and budget_reserved_skips must be paired")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkerScheduling {
+    FixedSlots { saved_budget: Option<WorkerBudget> },
+    Budget { budget: WorkerBudget, reservation: Option<WorkerBudgetReservation> },
+}
+
+impl WorkerScheduling {
+    #[must_use]
+    pub const fn is_budget_enabled(self) -> bool {
+        matches!(self, Self::Budget { .. })
+    }
+
+    #[must_use]
+    pub const fn budget(self) -> Option<WorkerBudget> {
+        match self {
+            Self::FixedSlots { saved_budget } => saved_budget,
+            Self::Budget { budget, .. } => Some(budget),
+        }
+    }
+
+    #[must_use]
+    pub fn effective_build_concurrency(
+        self,
+        max_concurrency: crate::types::ci::MaxConcurrency,
+        supports_budget_leasing: bool,
+        has_fresh_budget_headroom: bool,
+    ) -> u16 {
+        let fixed = u16::try_from(max_concurrency.get())
+            .unwrap_or_else(|_| unreachable!("MaxConcurrency is positive"));
+        match self {
+            Self::Budget { budget, .. } if supports_budget_leasing && has_fresh_budget_headroom => {
+                budget.max_jobs_u16()
+            },
+            Self::FixedSlots { .. } | Self::Budget { .. } => fixed,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerHeadroom {
+    cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    owner_active: Option<bool>,
+}
+
+impl WorkerHeadroom {
+    #[must_use]
+    pub const fn cores_free_millicores(self) -> Option<crate::types::NonNegativeInteger> {
+        self.cores_free_millicores
+    }
+
+    #[must_use]
+    pub const fn memory_available_mib(self) -> Option<crate::types::NonNegativeInteger> {
+        self.memory_available_mib
+    }
+
+    #[must_use]
+    pub const fn root_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.root_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn nix_store_disk_free_mib(self) -> Option<crate::types::NonNegativeBigint> {
+        self.nix_store_disk_free_mib
+    }
+
+    #[must_use]
+    pub const fn owner_active(self) -> Option<bool> {
+        self.owner_active
+    }
+
+    pub fn try_from_raw(
+        cores_free_millicores: Option<u32>,
+        memory_available_mib: Option<u32>,
+        root_disk_free_mib: Option<u64>,
+        nix_store_disk_free_mib: Option<u64>,
+        owner_active: Option<bool>,
+    ) -> Result<Option<Self>, crate::types::ci::InvalidValue> {
+        let cores_free_millicores = cores_free_millicores
+            .map(|raw| {
+                let value = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= WORKER_HEADROOM_CORES_MILLICORES_MAX)
+                    .ok_or_else(|| {
+                        crate::types::ci::InvalidValue::new(
+                            "cores_free_millicores must be in 0..=256000",
+                        )
+                    })?;
+                crate::types::NonNegativeInteger::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("cores_free_millicores invalid")
+                })
+            })
+            .transpose()?;
+        let memory_available_mib = memory_available_mib
+            .map(|raw| {
+                let value = i32::try_from(raw)
+                    .ok()
+                    .filter(|&v| v <= WORKER_HEADROOM_MEMORY_MIB_MAX)
+                    .ok_or_else(|| {
+                        crate::types::ci::InvalidValue::new(
+                            "memory_available_mib must be in 0..=16777216",
+                        )
+                    })?;
+                crate::types::NonNegativeInteger::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("memory_available_mib invalid")
+                })
+            })
+            .transpose()?;
+        let root_disk_free_mib = root_disk_free_mib
+            .map(|raw| {
+                let value = i64::try_from(raw).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("root_disk_free_mib out of range")
+                })?;
+                crate::types::NonNegativeBigint::try_from(value)
+                    .map_err(|_| crate::types::ci::InvalidValue::new("root_disk_free_mib invalid"))
+            })
+            .transpose()?;
+        let nix_store_disk_free_mib = nix_store_disk_free_mib
+            .map(|raw| {
+                let value = i64::try_from(raw).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("nix_store_disk_free_mib out of range")
+                })?;
+                crate::types::NonNegativeBigint::try_from(value).map_err(|_| {
+                    crate::types::ci::InvalidValue::new("nix_store_disk_free_mib invalid")
+                })
+            })
+            .transpose()?;
+        if cores_free_millicores.is_none()
+            && memory_available_mib.is_none()
+            && root_disk_free_mib.is_none()
+            && nix_store_disk_free_mib.is_none()
+            && owner_active.is_none()
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            cores_free_millicores,
+            memory_available_mib,
+            root_disk_free_mib,
+            nix_store_disk_free_mib,
+            owner_active,
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoredWorkerHeadroom {
+    pub headroom: WorkerHeadroom,
+    pub reported_at: time::OffsetDateTime,
+}
+
+impl StoredWorkerHeadroom {
+    pub fn from_columns(
+        worker_id: crate::types::WorkerId,
+        cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+        memory_available_mib: Option<crate::types::NonNegativeInteger>,
+        root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+        nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+        owner_active: Option<bool>,
+        reported_at: Option<time::OffsetDateTime>,
+    ) -> Result<Option<Self>, crate::Error> {
+        let any_field = cores_free_millicores.is_some()
+            || memory_available_mib.is_some()
+            || root_disk_free_mib.is_some()
+            || nix_store_disk_free_mib.is_some()
+            || owner_active.is_some();
+        if cores_free_millicores.is_some_and(|v| *v > WORKER_HEADROOM_CORES_MILLICORES_MAX)
+            || memory_available_mib.is_some_and(|v| *v > WORKER_HEADROOM_MEMORY_MIB_MAX)
+        {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has out-of-range headroom columns", *worker_id).into(),
+            )));
+        }
+        match (reported_at, any_field) {
+            (None, false) => Ok(None),
+            (Some(reported_at), true) => Ok(Some(Self {
+                headroom: WorkerHeadroom {
+                    cores_free_millicores,
+                    memory_available_mib,
+                    root_disk_free_mib,
+                    nix_store_disk_free_mib,
+                    owner_active,
+                },
+                reported_at,
+            })),
+            _ => Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("worker {} has inconsistent headroom columns", *worker_id).into(),
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveWorkerHeadroom {
+    Unknown,
+    Stale { reported_at: time::OffsetDateTime, age_seconds: u64 },
+    Fresh { headroom: WorkerHeadroom, reported_at: time::OffsetDateTime, age_seconds: u64 },
+}
+
+impl LiveWorkerHeadroom {
+    #[must_use]
+    pub fn resolve(
+        status: crate::types::WorkerStatus,
+        stored: Option<StoredWorkerHeadroom>,
+        now: time::OffsetDateTime,
+    ) -> Self {
+        let Some(stored) = stored else {
+            return Self::Unknown;
+        };
+        let delta = (now - stored.reported_at).max(time::Duration::ZERO);
+        let age_seconds = u64::try_from(delta.whole_seconds()).unwrap_or(u64::MAX);
+        let max_age = time::Duration::try_from(WORKER_HEADROOM_MAX_AGE)
+            .unwrap_or_else(|_| unreachable!("WORKER_HEADROOM_MAX_AGE fits in time::Duration"));
+        if matches!(
+            status,
+            crate::types::WorkerStatus::Offline | crate::types::WorkerStatus::Revoked
+        ) || delta > max_age
+        {
+            Self::Stale { reported_at: stored.reported_at, age_seconds }
+        } else {
+            Self::Fresh { headroom: stored.headroom, reported_at: stored.reported_at, age_seconds }
+        }
+    }
+
+    #[must_use]
+    pub const fn fresh(self) -> Option<WorkerHeadroom> {
+        match self {
+            Self::Fresh { headroom, .. } => Some(headroom),
+            Self::Unknown | Self::Stale { .. } => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerGateReport {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerGateState {
+    pub kind: crate::types::WorkerGateKind,
+    pub reason: crate::types::ci::GateReason,
+    pub since: time::OffsetDateTime,
+    pub disk_alerted_at: Option<time::OffsetDateTime>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PairingTokenTtl(std::time::Duration);
@@ -38,9 +545,10 @@ pub struct WorkerHardware {
     pub disk_free_mib: crate::types::NonNegativeBigint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerLifecycle {
     Online { paused: bool, accepting_work: bool },
+    Gated { paused: bool, gate: Box<WorkerGateState> },
     Offline { paused: bool },
     Draining { paused: bool },
     Revoked { paused: bool, revoked_at: time::OffsetDateTime },
@@ -48,9 +556,10 @@ pub enum WorkerLifecycle {
 
 impl WorkerLifecycle {
     #[must_use]
-    pub const fn status(self) -> crate::types::WorkerStatus {
+    pub const fn status(&self) -> crate::types::WorkerStatus {
         match self {
             Self::Online { .. } => crate::types::WorkerStatus::Online,
+            Self::Gated { .. } => crate::types::WorkerStatus::Gated,
             Self::Offline { .. } => crate::types::WorkerStatus::Offline,
             Self::Draining { .. } => crate::types::WorkerStatus::Draining,
             Self::Revoked { .. } => crate::types::WorkerStatus::Revoked,
@@ -58,25 +567,40 @@ impl WorkerLifecycle {
     }
 
     #[must_use]
-    pub const fn paused(self) -> bool {
+    pub const fn paused(&self) -> bool {
         match self {
             Self::Online { paused, .. }
+            | Self::Gated { paused, .. }
             | Self::Offline { paused }
             | Self::Draining { paused }
-            | Self::Revoked { paused, .. } => paused,
+            | Self::Revoked { paused, .. } => *paused,
         }
     }
 
     #[must_use]
-    pub const fn accepting_work(self) -> bool {
+    pub const fn accepting_work(&self) -> bool {
         match self {
-            Self::Online { accepting_work, .. } => accepting_work,
-            Self::Offline { .. } | Self::Draining { .. } | Self::Revoked { .. } => false,
+            Self::Online { accepting_work, .. } => *accepting_work,
+            Self::Gated { .. }
+            | Self::Offline { .. }
+            | Self::Draining { .. }
+            | Self::Revoked { .. } => false,
         }
     }
 
     #[must_use]
-    pub const fn is_schedulable(self) -> bool {
+    pub fn gate(&self) -> Option<&WorkerGateState> {
+        match self {
+            Self::Gated { gate, .. } => Some(gate.as_ref()),
+            Self::Online { .. }
+            | Self::Offline { .. }
+            | Self::Draining { .. }
+            | Self::Revoked { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_schedulable(&self) -> bool {
         matches!(self, Self::Online { paused: false, accepting_work: true })
     }
 }
@@ -150,11 +674,15 @@ pub struct Worker {
     pub lifecycle: WorkerLifecycle,
     pub target: crate::types::ci::WorkerTarget,
     pub hardware: WorkerHardware,
+    pub headroom: Option<Box<StoredWorkerHeadroom>>,
     pub capabilities: crate::types::ci::WorkerCapabilities,
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
-    pub blocked_ci_slots: Option<BlockedCiSlots>,
+    pub blocked_ci_slots: Option<Box<BlockedCiSlots>>,
+    pub scheduling: Box<WorkerScheduling>,
+    pub supports_budget_leasing: bool,
     pub fallback: bool,
+    pub code_rule: crate::types::ci::CodeRule,
     pub created_at: time::OffsetDateTime,
     pub last_heartbeat_at: time::OffsetDateTime,
 }
@@ -191,6 +719,26 @@ struct WorkerRow {
     created_at: time::OffsetDateTime,
     last_heartbeat_at: time::OffsetDateTime,
     revoked_at: Option<time::OffsetDateTime>,
+    gate_kind: Option<crate::types::WorkerGateKind>,
+    gate_reason: Option<crate::types::ci::GateReason>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_gate_alerted_at: Option<time::OffsetDateTime>,
+    headroom_cores_free_millicores: Option<crate::types::NonNegativeInteger>,
+    headroom_memory_available_mib: Option<crate::types::NonNegativeInteger>,
+    headroom_root_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_nix_store_disk_free_mib: Option<crate::types::NonNegativeBigint>,
+    headroom_owner_active: Option<bool>,
+    headroom_reported_at: Option<time::OffsetDateTime>,
+    budget_leasing_enabled: Option<crate::types::Tautology>,
+    supports_budget_leasing: Option<crate::types::Tautology>,
+    budget_cores_millicores: Option<crate::types::PositiveInteger>,
+    budget_memory_mib: Option<crate::types::PositiveInteger>,
+    budget_max_jobs: Option<crate::types::PositiveSmallint>,
+    budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
+    budget_reserved_job_id: Option<crate::types::JobId>,
+    budget_reserved_skips: Option<crate::types::PositiveSmallint>,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
 }
 
 impl Worker {
@@ -221,6 +769,26 @@ impl Worker {
             created_at,
             last_heartbeat_at,
             revoked_at,
+            gate_kind,
+            gate_reason,
+            gated_since,
+            disk_gate_alerted_at,
+            headroom_cores_free_millicores,
+            headroom_memory_available_mib,
+            headroom_root_disk_free_mib,
+            headroom_nix_store_disk_free_mib,
+            headroom_owner_active,
+            headroom_reported_at,
+            budget_leasing_enabled,
+            supports_budget_leasing,
+            budget_cores_millicores,
+            budget_memory_mib,
+            budget_max_jobs,
+            budget_memory_floor_mib,
+            budget_reserved_job_id,
+            budget_reserved_skips,
+            code_rule,
+            code_projects,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -246,18 +814,46 @@ impl Worker {
                 .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
         let capabilities = crate::types::ci::WorkerCapabilities::new(nix, cap_podman, cap_docker)
             .with_batch(batch);
+        let gate_clear = gate_kind.is_none()
+            && gate_reason.is_none()
+            && gated_since.is_none()
+            && disk_gate_alerted_at.is_none();
         let lifecycle = match (status, accepting_work, revoked_at) {
-            (crate::types::WorkerStatus::Online, accepting_work, None) => {
+            (crate::types::WorkerStatus::Online, accepting_work, None) if gate_clear => {
                 WorkerLifecycle::Online { paused, accepting_work }
             },
-            (crate::types::WorkerStatus::Offline, false, None) => {
+            (crate::types::WorkerStatus::Gated, false, None) => {
+                match (gate_kind, gate_reason, gated_since) {
+                    (Some(kind), Some(reason), Some(since))
+                        if disk_gate_alerted_at.is_none()
+                            || kind == crate::types::WorkerGateKind::Disk =>
+                    {
+                        WorkerLifecycle::Gated {
+                            paused,
+                            gate: Box::new(WorkerGateState {
+                                kind,
+                                reason,
+                                since,
+                                disk_alerted_at: disk_gate_alerted_at,
+                            }),
+                        }
+                    },
+                    _ => {
+                        return Err(corrupt(format!(
+                            "worker {} has gated status with invalid gate columns",
+                            *id,
+                        )));
+                    },
+                }
+            },
+            (crate::types::WorkerStatus::Offline, false, None) if gate_clear => {
                 WorkerLifecycle::Offline { paused }
             },
-            (crate::types::WorkerStatus::Draining, false, None) => {
+            (crate::types::WorkerStatus::Draining, false, None) if gate_clear => {
                 WorkerLifecycle::Draining { paused }
             },
             (crate::types::WorkerStatus::Revoked, false, Some(revoked_at))
-                if fallback.is_none() =>
+                if fallback.is_none() && gate_clear =>
             {
                 WorkerLifecycle::Revoked { paused, revoked_at }
             },
@@ -286,20 +882,88 @@ impl Worker {
                 )));
             },
         };
+        let headroom = StoredWorkerHeadroom::from_columns(
+            id,
+            headroom_cores_free_millicores,
+            headroom_memory_available_mib,
+            headroom_root_disk_free_mib,
+            headroom_nix_store_disk_free_mib,
+            headroom_owner_active,
+            headroom_reported_at,
+        )?
+        .map(Box::new);
+        let stored_budget = WorkerBudget::from_columns(
+            id,
+            budget_cores_millicores,
+            budget_memory_mib,
+            budget_max_jobs,
+            budget_memory_floor_mib,
+        )?;
+        let reservation = WorkerBudgetReservation::from_columns(
+            id,
+            budget_reserved_job_id,
+            budget_reserved_skips,
+        )?;
+        let scheduling = match (budget_leasing_enabled, stored_budget, reservation) {
+            (Some(_), Some(budget), reservation)
+                if !labels.reserve_for_deploys()
+                    && !matches!(lifecycle, WorkerLifecycle::Revoked { .. }) =>
+            {
+                WorkerScheduling::Budget { budget, reservation }
+            },
+            (None, saved_budget, None)
+                if saved_budget.is_none() || !labels.reserve_for_deploys() =>
+            {
+                WorkerScheduling::FixedSlots { saved_budget }
+            },
+            _ => {
+                return Err(corrupt(format!(
+                    "worker {} has inconsistent budget leasing columns",
+                    *id,
+                )));
+            },
+        };
+        let code_rule = crate::types::ci::CodeRule::from_columns(code_rule, code_projects)
+            .map_err(|error| corrupt(format!("worker {}: {error}", *id)))?;
         Ok(Self {
             id,
             name,
             lifecycle,
             target,
             hardware: WorkerHardware { cpu_cores, memory_mib, disk_free_mib },
+            headroom,
             capabilities,
             labels,
             max_concurrency,
-            blocked_ci_slots,
+            blocked_ci_slots: blocked_ci_slots.map(Box::new),
+            scheduling: Box::new(scheduling),
+            supports_budget_leasing: supports_budget_leasing.is_some(),
             fallback: fallback.is_some(),
+            code_rule,
             created_at,
             last_heartbeat_at,
         })
+    }
+
+    #[must_use]
+    pub fn has_fresh_budget_headroom(&self, now: time::OffsetDateTime) -> bool {
+        self.live_headroom(now).fresh().is_some_and(|headroom| {
+            headroom.cores_free_millicores().is_some() && headroom.memory_available_mib().is_some()
+        })
+    }
+
+    #[must_use]
+    pub fn effective_build_concurrency(&self, now: time::OffsetDateTime) -> u16 {
+        self.scheduling.effective_build_concurrency(
+            self.max_concurrency,
+            self.supports_budget_leasing,
+            self.has_fresh_budget_headroom(now),
+        )
+    }
+
+    #[must_use]
+    pub fn live_headroom(&self, now: time::OffsetDateTime) -> LiveWorkerHeadroom {
+        LiveWorkerHeadroom::resolve(self.lifecycle.status(), self.headroom.as_deref().copied(), now)
     }
 }
 
@@ -313,6 +977,7 @@ pub async fn create_pairing_token(
     connection: &mut crate::WriteConnection<'_>,
     token_digest: &crate::types::ci::CiTokenDigest,
     labels: &crate::types::ci::Labels,
+    code_rule: &crate::types::ci::CodeRule,
     machine_name: Option<&crate::types::WorkerName>,
     ttl: PairingTokenTtl,
 ) -> Result<CreatedPairingToken, crate::Error> {
@@ -323,6 +988,8 @@ pub async fn create_pairing_token(
             .values((
                 crate::schema::pairing_tokens::token_sha256.eq(token_digest),
                 crate::schema::pairing_tokens::labels.eq(labels),
+                crate::schema::pairing_tokens::code_rule.eq(code_rule.kind()),
+                crate::schema::pairing_tokens::code_projects.eq(code_rule.projects()),
                 crate::schema::pairing_tokens::created_at.eq(now),
                 crate::schema::pairing_tokens::expires_at.eq(expires_at),
                 crate::schema::pairing_tokens::consumed_at.eq(None::<time::OffsetDateTime>),
@@ -345,6 +1012,8 @@ pub struct PairWorkerInput {
     pub labels: crate::types::ci::Labels,
     pub max_concurrency: crate::types::ci::MaxConcurrency,
     pub accepting_work: bool,
+    pub budget: Option<WorkerBudget>,
+    pub supports_budget_leasing: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -357,6 +1026,7 @@ pub enum PairWorkerOutcome {
     MachineMismatch,
     NameTaken,
     TooManyLabels,
+    DeployBudgetUnsupported,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
@@ -367,6 +1037,8 @@ struct PairingTokenRow {
     expires_at: time::OffsetDateTime,
     consumed_at: Option<time::OffsetDateTime>,
     machine_name: Option<crate::types::WorkerName>,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
 }
 
 fn map_worker_name_conflict(error: crate::Error) -> crate::Error {
@@ -410,6 +1082,9 @@ pub async fn pair_worker(
     let Ok(merged_labels) = token.labels.merge_unique(&input.labels) else {
         return Ok(PairWorkerOutcome::TooManyLabels);
     };
+    if merged_labels.reserve_for_deploys() && input.budget.is_some() {
+        return Ok(PairWorkerOutcome::DeployBudgetUnsupported);
+    }
 
     let active_named: Option<crate::types::WorkerId> = crate::schema::workers::table
         .filter(crate::schema::workers::name.eq(&input.name))
@@ -434,6 +1109,18 @@ pub async fn pair_worker(
         return Ok(PairWorkerOutcome::TokenAlreadyConsumed);
     }
 
+    let budget_enabled = input.budget.is_some().then_some(crate::types::Tautology);
+    let supports_budget = (input.supports_budget_leasing || input.budget.is_some())
+        .then_some(crate::types::Tautology);
+    let (budget_cores, budget_mem, budget_max_jobs, budget_floor) =
+        input.budget.map_or((None, None, None, None), |budget| {
+            (
+                Some(budget.cores_millicores()),
+                Some(budget.memory_mib()),
+                Some(budget.max_jobs()),
+                Some(budget.memory_floor_mib()),
+            )
+        });
     let row: WorkerRow = diesel::insert_into(crate::schema::workers::table)
         .values((
             crate::schema::workers::name.eq(&input.name),
@@ -464,6 +1151,21 @@ pub async fn pair_worker(
             crate::schema::workers::created_at.eq(now),
             crate::schema::workers::last_heartbeat_at.eq(now),
             crate::schema::workers::revoked_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+            crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+            crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+            crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::workers::budget_leasing_enabled.eq(budget_enabled),
+            crate::schema::workers::supports_budget_leasing.eq(supports_budget),
+            crate::schema::workers::budget_cores_millicores.eq(budget_cores),
+            crate::schema::workers::budget_memory_mib.eq(budget_mem),
+            crate::schema::workers::budget_max_jobs.eq(budget_max_jobs),
+            crate::schema::workers::budget_memory_floor_mib.eq(budget_floor),
+            crate::schema::workers::budget_reserved_job_id.eq(None::<crate::types::JobId>),
+            crate::schema::workers::budget_reserved_skips
+                .eq(None::<crate::types::PositiveSmallint>),
+            crate::schema::workers::code_rule.eq(token.code_rule),
+            crate::schema::workers::code_projects.eq(token.code_projects.as_ref()),
         ))
         .returning(WorkerRow::as_select())
         .get_one(connection)
@@ -498,8 +1200,12 @@ pub enum HeartbeatOutcome {
 struct WorkerHeartbeatRow {
     status: crate::types::WorkerStatus,
     max_concurrency: crate::types::ci::MaxConcurrency,
+    gate_kind: Option<crate::types::WorkerGateKind>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_gate_alerted_at: Option<time::OffsetDateTime>,
 }
 
+#[cfg(feature = "testing")]
 pub async fn heartbeat(
     connection: &mut crate::WriteConnection<'_>,
     worker_id: crate::types::WorkerId,
@@ -507,6 +1213,64 @@ pub async fn heartbeat(
     capabilities: crate::types::ci::WorkerCapabilities,
     accepting_work: bool,
     blocked_ci_slots: Option<&BlockedCiSlots>,
+) -> Result<HeartbeatOutcome, crate::Error> {
+    heartbeat_with_gate_and_budget(
+        connection,
+        worker_id,
+        hardware,
+        capabilities,
+        accepting_work,
+        blocked_ci_slots,
+        None,
+        None,
+        false,
+    )
+    .await
+}
+
+#[cfg(feature = "testing")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat updates worker state, gate, and headroom atomically"
+)]
+pub async fn heartbeat_with_gate(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    hardware: WorkerHardware,
+    capabilities: crate::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+    blocked_ci_slots: Option<&BlockedCiSlots>,
+    gate: Option<&WorkerGateReport>,
+    headroom: Option<&WorkerHeadroom>,
+) -> Result<HeartbeatOutcome, crate::Error> {
+    heartbeat_with_gate_and_budget(
+        connection,
+        worker_id,
+        hardware,
+        capabilities,
+        accepting_work,
+        blocked_ci_slots,
+        gate,
+        headroom,
+        false,
+    )
+    .await
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "heartbeat updates worker state, gate, headroom, and budget capability atomically"
+)]
+pub async fn heartbeat_with_gate_and_budget(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    hardware: WorkerHardware,
+    capabilities: crate::types::ci::WorkerCapabilities,
+    accepting_work: bool,
+    blocked_ci_slots: Option<&BlockedCiSlots>,
+    gate: Option<&WorkerGateReport>,
+    headroom: Option<&WorkerHeadroom>,
+    supports_budget_leasing: bool,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
@@ -518,16 +1282,64 @@ pub async fn heartbeat(
     let Some(current) = current else {
         return Ok(HeartbeatOutcome::NotFound);
     };
-    let (next_status, next_accepting) = match current.status {
-        crate::types::WorkerStatus::Online | crate::types::WorkerStatus::Offline => {
-            (crate::types::WorkerStatus::Online, accepting_work)
-        },
-        crate::types::WorkerStatus::Draining => (crate::types::WorkerStatus::Draining, false),
-        crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
-    };
+    let (next_status, next_accepting, next_kind, next_reason, next_since, next_alerted) =
+        match current.status {
+            crate::types::WorkerStatus::Online
+            | crate::types::WorkerStatus::Offline
+            | crate::types::WorkerStatus::Gated => match gate {
+                Some(report) => {
+                    let same_kind = current.status == crate::types::WorkerStatus::Gated
+                        && current.gate_kind == Some(report.kind);
+                    let since = if same_kind {
+                        current.gated_since.unwrap_or_else(|| now.get())
+                    } else {
+                        now.get()
+                    };
+                    let alerted = if same_kind && report.kind == crate::types::WorkerGateKind::Disk
+                    {
+                        current.disk_gate_alerted_at
+                    } else {
+                        None
+                    };
+                    (
+                        crate::types::WorkerStatus::Gated,
+                        false,
+                        Some(report.kind),
+                        Some(&report.reason),
+                        Some(since),
+                        alerted,
+                    )
+                },
+                None => {
+                    (crate::types::WorkerStatus::Online, accepting_work, None, None, None, None)
+                },
+            },
+            crate::types::WorkerStatus::Draining => {
+                (crate::types::WorkerStatus::Draining, false, None, None, None, None)
+            },
+            crate::types::WorkerStatus::Revoked => return Ok(HeartbeatOutcome::Revoked),
+        };
     let clamped_blocked =
         blocked_ci_slots.and_then(|hold| hold.clamp_for_concurrency(current.max_concurrency));
     let (blocked_count, blocked_by) = blocked_ci_slots_columns(clamped_blocked.as_ref());
+    let (
+        next_headroom_cores,
+        next_headroom_mem,
+        next_headroom_root_disk,
+        next_headroom_nix_disk,
+        next_headroom_owner,
+        next_headroom_reported_at,
+    ) = match headroom {
+        Some(report) => (
+            report.cores_free_millicores(),
+            report.memory_available_mib(),
+            report.root_disk_free_mib(),
+            report.nix_store_disk_free_mib(),
+            report.owner_active(),
+            Some(now.get()),
+        ),
+        None => (None, None, None, None, None, None),
+    };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -551,10 +1363,42 @@ pub async fn heartbeat(
         crate::schema::workers::blocked_ci_slots.eq(blocked_count),
         crate::schema::workers::blocked_ci_slots_by.eq(blocked_by),
         crate::schema::workers::last_heartbeat_at.eq(now),
+        crate::schema::workers::gate_kind.eq(next_kind),
+        crate::schema::workers::gate_reason.eq(next_reason),
+        crate::schema::workers::gated_since.eq(next_since),
+        crate::schema::workers::disk_gate_alerted_at.eq(next_alerted),
+        crate::schema::workers::headroom_cores_free_millicores.eq(next_headroom_cores),
+        crate::schema::workers::headroom_memory_available_mib.eq(next_headroom_mem),
+        crate::schema::workers::headroom_root_disk_free_mib.eq(next_headroom_root_disk),
+        crate::schema::workers::headroom_nix_store_disk_free_mib.eq(next_headroom_nix_disk),
+        crate::schema::workers::headroom_owner_active.eq(next_headroom_owner),
+        crate::schema::workers::headroom_reported_at.eq(next_headroom_reported_at),
+        crate::schema::workers::supports_budget_leasing
+            .eq(supports_budget_leasing.then_some(crate::types::Tautology)),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
     .await?;
+    if next_status == crate::types::WorkerStatus::Online
+        && let Some(threshold_raw) = (*hardware.disk_free_mib).checked_sub(DISK_CLEAR_HEADROOM_MIB)
+        && let Ok(threshold) = crate::types::NonNegativeBigint::try_from(threshold_raw)
+    {
+        diesel::delete(
+            crate::schema::job_worker_gate_releases::table
+                .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
+                .filter(
+                    crate::schema::job_worker_gate_releases::gate_kind
+                        .eq(crate::types::WorkerGateKind::Disk),
+                )
+                .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null())
+                .filter(
+                    crate::schema::job_worker_gate_releases::baseline_disk_free_mib
+                        .le(Some(threshold)),
+                ),
+        )
+        .execute_any(connection)
+        .await?;
+    }
     Ok(HeartbeatOutcome::Recorded(Worker::from_row(row)?))
 }
 
@@ -688,19 +1532,35 @@ pub async fn list_active_batch_fleet(
     Ok(ActiveBatchFleet { lane_workers, has_unreported_worker })
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WorkerSchedulingUpdate {
+    #[default]
+    Keep,
+    SetBudget {
+        budget: WorkerBudget,
+        enable: Option<bool>,
+    },
+    EnableBudget,
+    SwitchToFixedSlots,
+    ClearBudget,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WorkerUpdate {
     pub paused: Option<bool>,
     pub max_concurrency: Option<crate::types::ci::MaxConcurrency>,
     pub labels: Option<crate::types::ci::Labels>,
     pub drain: Option<bool>,
     pub fallback: Option<bool>,
+    pub code_rule: Option<crate::types::ci::CodeRule>,
+    pub scheduling: WorkerSchedulingUpdate,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum UpdateWorkerOutcome {
     Updated(Worker),
+    InvalidScheduling(&'static str),
     NotFound,
     Revoked,
 }
@@ -728,9 +1588,10 @@ pub async fn update_worker(
     let next_labels = patch.labels.as_ref().unwrap_or(&current.labels);
     let next_fallback =
         patch.fallback.unwrap_or(current.fallback).then_some(crate::types::Tautology);
+    let next_code_rule = patch.code_rule.as_ref().unwrap_or(&current.code_rule);
     let now = connection.now();
-    let (next_status, next_accepting) = match (current.lifecycle, patch.drain) {
-        (_, Some(true)) => (crate::types::WorkerStatus::Draining, false),
+    let (next_status, next_accepting, keep_gate) = match (&current.lifecycle, patch.drain) {
+        (_, Some(true)) => (crate::types::WorkerStatus::Draining, false, false),
         (WorkerLifecycle::Draining { .. }, Some(false)) => {
             let stale_cutoff = now.get() - WORKER_OFFLINE_AFTER_DEFAULT;
             let status = if current.last_heartbeat_at < stale_cutoff {
@@ -738,15 +1599,72 @@ pub async fn update_worker(
             } else {
                 crate::types::WorkerStatus::Online
             };
-            (status, false)
+            (status, false, false)
         },
-        (lifecycle, _) => (lifecycle.status(), lifecycle.accepting_work()),
+        (WorkerLifecycle::Gated { .. }, _) => (crate::types::WorkerStatus::Gated, false, true),
+        (lifecycle, _) => (lifecycle.status(), lifecycle.accepting_work(), false),
+    };
+    let (next_gate_kind, next_gate_reason, next_gated_since, next_disk_alerted) = if keep_gate {
+        match current.lifecycle.gate() {
+            Some(gate) => {
+                (Some(gate.kind), Some(&gate.reason), Some(gate.since), gate.disk_alerted_at)
+            },
+            None => unreachable!("Gated lifecycle always carries WorkerGateState"),
+        }
+    } else {
+        (None, None, None, None)
     };
     let next_blocked = current
         .blocked_ci_slots
         .as_ref()
         .and_then(|hold| hold.clamp_for_concurrency(next_max_concurrency));
     let (next_blocked_count, next_blocked_by) = blocked_ci_slots_columns(next_blocked.as_ref());
+    let (next_budget_enabled, next_budget, keep_reservation) = match patch.scheduling {
+        WorkerSchedulingUpdate::Keep => (
+            current.scheduling.is_budget_enabled(),
+            current.scheduling.budget(),
+            current.scheduling.is_budget_enabled(),
+        ),
+        WorkerSchedulingUpdate::SetBudget { budget, enable } => {
+            let enabled = enable.unwrap_or_else(|| current.scheduling.is_budget_enabled());
+            (enabled, Some(budget), enabled && current.scheduling.is_budget_enabled())
+        },
+        WorkerSchedulingUpdate::EnableBudget => {
+            let Some(existing) = current.scheduling.budget() else {
+                return Ok(UpdateWorkerOutcome::InvalidScheduling(
+                    "cannot enable budget leasing without a configured budget",
+                ));
+            };
+            (true, Some(existing), current.scheduling.is_budget_enabled())
+        },
+        WorkerSchedulingUpdate::SwitchToFixedSlots => (false, current.scheduling.budget(), false),
+        WorkerSchedulingUpdate::ClearBudget => (false, None, false),
+    };
+    if next_labels.reserve_for_deploys() && (next_budget_enabled || next_budget.is_some()) {
+        return Ok(UpdateWorkerOutcome::InvalidScheduling(
+            "deploy workers cannot use budget leasing",
+        ));
+    }
+    let (next_budget_cores, next_budget_mem, next_budget_max_jobs, next_budget_floor) = next_budget
+        .map_or((None, None, None, None), |budget| {
+            (
+                Some(budget.cores_millicores()),
+                Some(budget.memory_mib()),
+                Some(budget.max_jobs()),
+                Some(budget.memory_floor_mib()),
+            )
+        });
+    let (next_reserved_job, next_reserved_skips) = if keep_reservation {
+        match *current.scheduling {
+            WorkerScheduling::Budget { reservation: Some(reservation), .. } => {
+                (Some(reservation.job_id), Some(reservation.skips))
+            },
+            WorkerScheduling::Budget { reservation: None, .. }
+            | WorkerScheduling::FixedSlots { .. } => (None, None),
+        }
+    } else {
+        (None, None)
+    };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
@@ -761,6 +1679,20 @@ pub async fn update_worker(
         crate::schema::workers::blocked_ci_slots_by.eq(next_blocked_by),
         crate::schema::workers::labels.eq(next_labels),
         crate::schema::workers::fallback.eq(next_fallback),
+        crate::schema::workers::gate_kind.eq(next_gate_kind),
+        crate::schema::workers::gate_reason.eq(next_gate_reason),
+        crate::schema::workers::gated_since.eq(next_gated_since),
+        crate::schema::workers::disk_gate_alerted_at.eq(next_disk_alerted),
+        crate::schema::workers::budget_leasing_enabled
+            .eq(next_budget_enabled.then_some(crate::types::Tautology)),
+        crate::schema::workers::budget_cores_millicores.eq(next_budget_cores),
+        crate::schema::workers::budget_memory_mib.eq(next_budget_mem),
+        crate::schema::workers::budget_max_jobs.eq(next_budget_max_jobs),
+        crate::schema::workers::budget_memory_floor_mib.eq(next_budget_floor),
+        crate::schema::workers::budget_reserved_job_id.eq(next_reserved_job),
+        crate::schema::workers::budget_reserved_skips.eq(next_reserved_skips),
+        crate::schema::workers::code_rule.eq(next_code_rule.kind()),
+        crate::schema::workers::code_projects.eq(next_code_rule.projects()),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
@@ -847,6 +1779,7 @@ pub async fn revoke_worker_detailed(
         },
         Some(
             crate::types::WorkerStatus::Online
+            | crate::types::WorkerStatus::Gated
             | crate::types::WorkerStatus::Offline
             | crate::types::WorkerStatus::Draining,
         ) => {},
@@ -864,9 +1797,32 @@ pub async fn revoke_worker_detailed(
         crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
         crate::schema::workers::fallback.eq(None::<crate::types::Tautology>),
         crate::schema::workers::revoked_at.eq(Some(now.get())),
+        crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+        crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+        crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::headroom_cores_free_millicores
+            .eq(None::<crate::types::NonNegativeInteger>),
+        crate::schema::workers::headroom_memory_available_mib
+            .eq(None::<crate::types::NonNegativeInteger>),
+        crate::schema::workers::headroom_root_disk_free_mib
+            .eq(None::<crate::types::NonNegativeBigint>),
+        crate::schema::workers::headroom_nix_store_disk_free_mib
+            .eq(None::<crate::types::NonNegativeBigint>),
+        crate::schema::workers::headroom_owner_active.eq(None::<bool>),
+        crate::schema::workers::headroom_reported_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::budget_leasing_enabled.eq(None::<crate::types::Tautology>),
+        crate::schema::workers::budget_reserved_job_id.eq(None::<crate::types::JobId>),
+        crate::schema::workers::budget_reserved_skips.eq(None::<crate::types::PositiveSmallint>),
     ))
     .returning(WorkerRow::as_select())
     .get_one(connection)
+    .await?;
+    diesel::delete(
+        crate::schema::job_worker_gate_releases::table
+            .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id)),
+    )
+    .execute_any(connection)
     .await?;
     let released = crate::queries::ci_runs::release_worker_leases(connection, worker_id).await?;
     Ok(RevokeWorkerDetailedOutcome::Revoked {
@@ -908,9 +1864,10 @@ pub async fn mark_stale_workers_offline(
     batch: std::num::NonZeroU16,
 ) -> Result<usize, crate::Error> {
     let cutoff = connection.now().get() - offline_after;
+    let active_statuses = [crate::types::WorkerStatus::Online, crate::types::WorkerStatus::Gated];
     let ids: Vec<crate::types::WorkerId> = crate::schema::workers::table
         .select(crate::schema::workers::id)
-        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
+        .filter(crate::schema::workers::status.eq_any(active_statuses))
         .filter(crate::schema::workers::last_heartbeat_at.lt(cutoff))
         .order(crate::schema::workers::last_heartbeat_at.asc())
         .for_update()
@@ -924,15 +1881,149 @@ pub async fn mark_stale_workers_offline(
     diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq_any(&ids))
-            .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online)),
+            .filter(crate::schema::workers::status.eq_any(active_statuses)),
     )
     .set((
         crate::schema::workers::status.eq(crate::types::WorkerStatus::Offline),
         crate::schema::workers::accepting_work.eq(false),
         crate::schema::workers::blocked_ci_slots.eq(None::<crate::types::PositiveSmallint>),
         crate::schema::workers::blocked_ci_slots_by.eq(None::<crate::types::JobName>),
+        crate::schema::workers::gate_kind.eq(None::<crate::types::WorkerGateKind>),
+        crate::schema::workers::gate_reason.eq(None::<crate::types::ci::GateReason>),
+        crate::schema::workers::gated_since.eq(None::<time::OffsetDateTime>),
+        crate::schema::workers::disk_gate_alerted_at.eq(None::<time::OffsetDateTime>),
     ))
     .execute_exact(connection, ids.len())
     .await?;
     Ok(ids.len())
+}
+
+pub async fn list_non_revoked_workers(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<Worker>, crate::Error> {
+    let rows: Vec<WorkerRow> = crate::schema::workers::table
+        .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked))
+        .select(WorkerRow::as_select())
+        .order(crate::schema::workers::name.asc())
+        .load_up_to(connection, ACTIVE_BATCH_WORKERS_MAX_NZ)
+        .await?;
+    rows.into_iter().map(Worker::from_row).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiskGatedWorkerAlert {
+    pub worker_id: crate::types::WorkerId,
+    pub worker_name: crate::types::WorkerName,
+    pub reason: crate::types::ci::GateReason,
+    pub gated_since: time::OffsetDateTime,
+    pub disk_free_mib: crate::types::NonNegativeBigint,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct DiskGatedWorkerRow {
+    id: crate::types::WorkerId,
+    name: crate::types::WorkerName,
+    gate_reason: Option<crate::types::ci::GateReason>,
+    gated_since: Option<time::OffsetDateTime>,
+    disk_free_mib: crate::types::NonNegativeBigint,
+}
+
+pub async fn claim_workers_for_disk_gate_alert(
+    connection: &mut crate::WriteConnection<'_>,
+    gated_for: std::time::Duration,
+    batch: std::num::NonZeroU16,
+) -> Result<Vec<DiskGatedWorkerAlert>, crate::Error> {
+    let now = connection.now();
+    let cutoff = now.get() - gated_for;
+    let ids: Vec<crate::types::WorkerId> = crate::schema::workers::table
+        .select(crate::schema::workers::id)
+        .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Gated))
+        .filter(crate::schema::workers::gate_kind.eq(Some(crate::types::WorkerGateKind::Disk)))
+        .filter(crate::schema::workers::disk_gate_alerted_at.is_null())
+        .filter(crate::schema::workers::gated_since.le(Some(cutoff)))
+        .order((crate::schema::workers::gated_since.asc(), crate::schema::workers::id.asc()))
+        .for_update()
+        .skip_locked()
+        .load_page(connection, batch)
+        .await?
+        .into_rows();
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let count =
+        u16::try_from(ids.len()).unwrap_or_else(|_| unreachable!("batch page size fits in u16"));
+    let rows: Vec<DiskGatedWorkerRow> = diesel::update(
+        crate::schema::workers::table
+            .filter(crate::schema::workers::id.eq_any(&ids))
+            .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Gated))
+            .filter(crate::schema::workers::gate_kind.eq(Some(crate::types::WorkerGateKind::Disk)))
+            .filter(crate::schema::workers::disk_gate_alerted_at.is_null()),
+    )
+    .set(crate::schema::workers::disk_gate_alerted_at.eq(Some(now.get())))
+    .returning(DiskGatedWorkerRow::as_select())
+    .get_exact(connection, count)
+    .await?;
+    let mut alerts = Vec::with_capacity(rows.len());
+    for row in rows {
+        let (Some(reason), Some(gated_since)) = (row.gate_reason, row.gated_since) else {
+            return Err(crate::Error::Query(diesel::result::Error::DeserializationError(
+                format!("disk-gated worker {} missing gate_reason or gated_since", *row.id).into(),
+            )));
+        };
+        assert!(gated_since <= now.get());
+        alerts.push(DiskGatedWorkerAlert {
+            worker_id: row.id,
+            worker_name: row.name,
+            reason,
+            gated_since,
+            disk_free_mib: row.disk_free_mib,
+        });
+    }
+    assert!(alerts.len() <= usize::from(batch.get()));
+    Ok(alerts)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn worker_default_slot_share_matches_fixed_slot_capacity() {
+        assert_eq!(crate::queries::ci_workers::worker_default_slot_share(12_288, 4), 3_072);
+        assert_eq!(crate::queries::ci_workers::worker_default_slot_share(12_000, 4), 3_000);
+        assert_eq!(crate::queries::ci_workers::worker_default_slot_share(10_000, 3), 3_333);
+        assert_eq!(crate::queries::ci_workers::worker_default_slot_share(257, 256), 2);
+    }
+
+    #[test]
+    fn worker_budget_validates_bounds_and_computes_assigned_cores() {
+        assert!(
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(999, 4_096, None, None).is_err()
+        );
+        assert!(
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(4_000, 255, None, None).is_err()
+        );
+        assert!(
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(4_000, 4_096, Some(0), None)
+                .is_err()
+        );
+        assert!(
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(4_000, 4_096, Some(33), None)
+                .is_err()
+        );
+        assert!(
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(4_000, 4_096, None, Some(255))
+                .is_err()
+        );
+
+        let budget =
+            crate::queries::ci_workers::WorkerBudget::try_from_raw(12_000, 12_288, None, None)
+                .unwrap();
+        assert_eq!(budget.max_jobs_u16(), 8);
+        assert_eq!(budget.memory_floor_mib_u32(), 2_048);
+        assert_eq!(budget.assigned_build_cores(350).get(), 1);
+        assert_eq!(budget.assigned_build_cores(1_000).get(), 1);
+        assert_eq!(budget.assigned_build_cores(1_001).get(), 2);
+        assert_eq!(budget.assigned_build_cores(3_000).get(), 3);
+        assert_eq!(budget.assigned_build_cores(20_000).get(), 12);
+    }
 }

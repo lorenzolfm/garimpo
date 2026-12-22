@@ -2,6 +2,7 @@ use sha2::Digest as _;
 
 pub const LABEL_SIZE_MAX: usize = 64;
 pub const LABELS_COUNT_MAX: usize = 32;
+pub const CODE_PROJECTS_COUNT_MAX: usize = 64;
 pub const TRUSTED_AUTHORS_COUNT_MAX: usize = 64;
 pub const JOB_DEPENDENCIES_COUNT_MAX: usize = 64;
 pub const WORKER_MAX_CONCURRENCY_MAX: i16 = 256;
@@ -24,10 +25,79 @@ const _: () = assert!(RUN_INPUTS_JSON_BYTES_MAX > 0);
 const _: () = assert!(RUN_INPUT_NAME_LEN_MAX > 0);
 pub const PROJECT_SECRET_PLAINTEXT_BYTES_MAX: usize = 65_536;
 pub const CI_TOKEN_TEXT_BYTES_MAX: usize = 256;
+pub const WORKER_GATE_REASON_BYTES_MAX: usize = 256;
 pub const CI_TOKEN_BYTES: usize = 32;
 pub const CI_TOKEN_DIGEST_BYTES: usize = 32;
 
+const _: () = assert!(WORKER_GATE_REASON_BYTES_MAX > 0);
 const _: () = assert!(size_of::<sha2::digest::Output<sha2::Sha256>>() == CI_TOKEN_DIGEST_BYTES);
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Text)]
+pub struct GateReason(String);
+
+impl GateReason {
+    pub fn parse(raw: &str) -> Result<Self, InvalidValue> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(InvalidValue::new("gate reason must not be empty"));
+        }
+        if trimmed.len() > WORKER_GATE_REASON_BYTES_MAX {
+            return Err(InvalidValue::new("gate reason must be at most 256 bytes"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(InvalidValue::new("gate reason must not contain control characters"));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn into_string(self) -> String {
+        self.0
+    }
+}
+
+impl std::fmt::Display for GateReason {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg> for GateReason {
+    fn to_sql<'bytes>(
+        &'bytes self,
+        out: &mut diesel::serialize::Output<'bytes, '_, diesel::pg::Pg>,
+    ) -> diesel::serialize::Result {
+        <str as diesel::serialize::ToSql<diesel::sql_types::Text, diesel::pg::Pg>>::to_sql(
+            &self.0, out,
+        )
+    }
+}
+
+impl diesel::deserialize::FromSql<diesel::sql_types::Text, diesel::pg::Pg> for GateReason {
+    fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
+        let raw = <String as diesel::deserialize::FromSql<
+            diesel::sql_types::Text,
+            diesel::pg::Pg,
+        >>::from_sql(bytes)?;
+        Self::parse(&raw).map_err(Into::into)
+    }
+}
 
 macro_rules! sql_enum {
     (
@@ -880,6 +950,126 @@ impl Labels {
 }
 
 text_array_sql!(Labels, "labels", Labels::parse);
+
+#[derive(
+    Debug,
+    Default,
+    Clone,
+    PartialEq,
+    Eq,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>)]
+pub struct CodeProjects(Vec<crate::types::ProjectSlug>);
+
+impl CodeProjects {
+    pub fn parse(items: Vec<String>) -> Result<Self, InvalidValue> {
+        parse_unique_items(
+            items,
+            CODE_PROJECTS_COUNT_MAX,
+            "at most 64 accepted projects are allowed",
+            "duplicate accepted project",
+            |item| {
+                crate::types::ProjectSlug::try_from(item)
+                    .map_err(|_| InvalidValue("an accepted project is not a valid project slug"))
+            },
+        )
+        .map(Self)
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[crate::types::ProjectSlug] {
+        &self.0
+    }
+
+    #[must_use]
+    pub fn to_strings(&self) -> Vec<String> {
+        self.0.iter().map(|slug| slug.as_str().to_owned()).collect()
+    }
+}
+
+text_array_sql!(CodeProjects, "code_projects", CodeProjects::parse);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CodeRule {
+    AnyRun,
+    PersonPushed,
+    NamedProjects(CodeProjects),
+}
+
+impl Default for CodeRule {
+    fn default() -> Self {
+        Self::NamedProjects(CodeProjects::default())
+    }
+}
+
+impl CodeRule {
+    #[must_use]
+    pub const fn kind(&self) -> crate::types::WorkerCodeRule {
+        match self {
+            Self::AnyRun => crate::types::WorkerCodeRule::AnyRun,
+            Self::PersonPushed => crate::types::WorkerCodeRule::PersonPushed,
+            Self::NamedProjects(_) => crate::types::WorkerCodeRule::NamedProjects,
+        }
+    }
+
+    #[must_use]
+    pub const fn projects(&self) -> Option<&CodeProjects> {
+        match self {
+            Self::AnyRun | Self::PersonPushed => None,
+            Self::NamedProjects(projects) => Some(projects),
+        }
+    }
+
+    pub fn from_columns(
+        kind: crate::types::WorkerCodeRule,
+        projects: Option<CodeProjects>,
+    ) -> Result<Self, InvalidValue> {
+        match (kind, projects) {
+            (crate::types::WorkerCodeRule::AnyRun, None) => Ok(Self::AnyRun),
+            (crate::types::WorkerCodeRule::PersonPushed, None) => Ok(Self::PersonPushed),
+            (crate::types::WorkerCodeRule::NamedProjects, Some(projects)) => {
+                Ok(Self::NamedProjects(projects))
+            },
+            (
+                crate::types::WorkerCodeRule::AnyRun | crate::types::WorkerCodeRule::PersonPushed,
+                Some(_),
+            )
+            | (crate::types::WorkerCodeRule::NamedProjects, None) => {
+                Err(InvalidValue("only the named_projects code rule carries a project list"))
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn accepts(
+        &self,
+        project: &crate::types::ProjectSlug,
+        pusher: crate::types::CommitPusher,
+    ) -> bool {
+        match self {
+            Self::AnyRun => true,
+            Self::PersonPushed => pusher == crate::types::CommitPusher::Person,
+            Self::NamedProjects(projects) => projects.0.contains(project),
+        }
+    }
+}
+
+impl std::fmt::Display for CodeRule {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::AnyRun => formatter.write_str("any run"),
+            Self::PersonPushed => formatter.write_str("commits a person pushed"),
+            Self::NamedProjects(projects) if projects.0.is_empty() => {
+                formatter.write_str("nothing")
+            },
+            Self::NamedProjects(projects) => {
+                write!(formatter, "projects {}", projects.to_strings().join(", "))
+            },
+        }
+    }
+}
 
 #[derive(
     Debug,

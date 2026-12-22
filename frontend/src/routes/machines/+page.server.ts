@@ -1,6 +1,7 @@
 import * as env from "$app/env/private";
 import {
   PAIRING_TTL_DEFAULT,
+  parseCodeRule,
   parseLabelsInput,
   parseMachineName,
   parseMaxConcurrency,
@@ -77,6 +78,8 @@ export const actions = {
       machineName: rawMachineName,
       labels: text(form, "labels"),
       ttl: rawTtl,
+      codeRule: text(form, "codeRule"),
+      codeProjects: text(form, "codeProjects"),
     };
 
     const parsedName = parseMachineName(rawMachineName);
@@ -106,11 +109,21 @@ export const actions = {
         values,
       });
     }
+    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    if (!parsedRule.ok) {
+      return fail(400, {
+        action: "pair" as const,
+        ok: false as const,
+        problem: parsedRule.problem,
+        values,
+      });
+    }
 
     try {
       const pairing = await createPairingToken({
         machineName: parsedName.value,
         labels: parsedLabels.value,
+        codeRule: parsedRule.value,
         ttlSeconds: parsedTtl.value,
       });
       return {
@@ -238,6 +251,10 @@ export const actions = {
       originalSlots: text(form, "originalSlots"),
       originalLabels: text(form, "originalLabels"),
       labels: text(form, "labels"),
+      codeRule: text(form, "codeRule"),
+      codeProjects: text(form, "codeProjects"),
+      originalCodeRule: text(form, "originalCodeRule"),
+      originalCodeProjects: text(form, "originalCodeProjects"),
     };
 
     const workerId = parseId(rawWorkerId);
@@ -247,17 +264,19 @@ export const actions = {
         ok: false as const,
         workerId: rawWorkerId,
         problem: "Invalid worker id.",
-        fieldErrors: {} as { maxConcurrency?: string; labels?: string },
+        fieldErrors: {} as { maxConcurrency?: string; labels?: string; codeRule?: string },
         values,
       });
     }
 
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
     const parsedLabels = parseLabelsInput(rawLabels);
-    if (!parsedSlots.ok || !parsedLabels.ok) {
+    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok) {
       const fieldErrors = {
         maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
         labels: parsedLabels.ok ? undefined : parsedLabels.problem,
+        codeRule: parsedRule.ok ? undefined : parsedRule.problem,
       };
       const problem = "Check the worker settings below.";
       return fail(400, {
@@ -277,7 +296,11 @@ export const actions = {
         form.get("originalLabels") === parsedLabels.value.join(", ")
           ? undefined
           : parsedLabels.value;
-      const updated = await updateWorker({ workerId, maxConcurrency, labels });
+      const keepsRule =
+        values.originalCodeRule === parsedRule.value.kind &&
+        values.originalCodeProjects === parsedRule.value.projects.join(", ");
+      const codeRule = keepsRule ? undefined : parsedRule.value;
+      const updated = await updateWorker({ workerId, maxConcurrency, labels, codeRule });
       return { action: "update" as const, ok: true as const, worker: workerView(updated) };
     } catch (caught) {
       console.error("UpdateWorker (update) failed:", caught);
@@ -286,8 +309,38 @@ export const actions = {
         ok: false as const,
         workerId: rawWorkerId,
         problem: grpcProblem(caught),
-        fieldErrors: {} as { maxConcurrency?: string; labels?: string },
+        fieldErrors: {} as { maxConcurrency?: string; labels?: string; codeRule?: string },
         values,
+      });
+    }
+  },
+
+  fixedSlots: async ({ request }) => {
+    const form = await request.formData();
+    const rawWorkerId = text(form, "workerId");
+    const workerId = parseId(rawWorkerId);
+    if (workerId === null) {
+      return fail(400, {
+        action: "fixedSlots" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: "Invalid worker id.",
+      });
+    }
+    try {
+      const updated = await updateWorker({ workerId, budgetLeasing: false });
+      return {
+        action: "fixedSlots" as const,
+        ok: true as const,
+        worker: workerView(updated),
+      };
+    } catch (caught) {
+      console.error("UpdateWorker (fixedSlots) failed:", caught);
+      return fail(errorStatus(caught), {
+        action: "fixedSlots" as const,
+        ok: false as const,
+        workerId: rawWorkerId,
+        problem: grpcProblem(caught),
       });
     }
   },

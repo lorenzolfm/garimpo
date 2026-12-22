@@ -131,6 +131,9 @@ pub enum ListRunsOutcome {
 pub struct JobWithWorker {
     pub job: database::queries::runs::JobRow,
     pub worker_name: Option<database::types::WorkerName>,
+    pub wait_reason: Option<String>,
+    pub measured_size: Option<database::queries::job_resources::JobResourceUsage>,
+    pub expected_size: database::queries::job_resources::JobExpectedSize,
 }
 
 #[must_use]
@@ -166,6 +169,7 @@ pub struct WorkerActiveJob {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkerWithJobs {
     pub worker: database::queries::mcp_read::WorkerSummaryRow,
+    pub headroom: database::queries::ci_workers::LiveWorkerHeadroom,
     pub current_jobs: Vec<WorkerActiveJob>,
 }
 
@@ -604,12 +608,44 @@ pub async fn get_run(
             .into_iter()
             .map(|row| (row.id, row.name))
             .collect();
+        let wait_targets: Vec<database::queries::ci_runs::JobWaitTarget> = job_rows
+            .iter()
+            .map(database::queries::runs::JobRow::to_wait_target)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .flatten()
+            .collect();
+        let mut wait_reasons =
+            database::queries::ci_runs::load_job_wait_reasons(connection, &wait_targets).await?;
+        let measured_targets: Vec<(database::types::JobId, database::types::NonNegativeSmallint)> =
+            job_rows.iter().map(|job| (job.id, job.attempt)).collect();
+        let expected_keys: Vec<(database::types::JobName, database::types::WorkerArch)> =
+            job_rows.iter().map(|job| (job.name.clone(), job.required_arch)).collect();
+        let mut measured_sizes = database::queries::job_resources::load_measured_sizes_for_jobs(
+            connection,
+            &measured_targets,
+        )
+        .await?;
+        let expected_sizes = database::queries::job_resources::load_expected_sizes(
+            connection,
+            run.project_id,
+            &expected_keys,
+        )
+        .await?;
         let jobs = job_rows
             .into_iter()
             .map(|job| {
                 let worker_name =
                     job.worker_id.and_then(|worker_id| worker_names.get(&worker_id).cloned());
-                JobWithWorker { job, worker_name }
+                let wait_reason = wait_reasons.remove(&job.id);
+                let measured_size = measured_sizes.remove(&job.id);
+                let expected_size = expected_sizes
+                    .get(&(job.name.clone(), job.required_arch))
+                    .copied()
+                    .unwrap_or_else(
+                        database::queries::job_resources::JobExpectedSize::default_slot,
+                    );
+                JobWithWorker { job, worker_name, wait_reason, measured_size, expected_size }
             })
             .collect();
         let artifacts =
@@ -781,13 +817,15 @@ pub async fn list_workers(
                 .or_default()
                 .push(WorkerActiveJob { job, run_public_id });
         }
+        let now = connection.now().get();
         let workers = worker_rows
             .into_iter()
             .map(|worker| {
+                let headroom = worker.live_headroom(now)?;
                 let current_jobs = jobs_by_worker.remove(&worker.id).unwrap_or_default();
-                WorkerWithJobs { worker, current_jobs }
+                Ok(WorkerWithJobs { worker, headroom, current_jobs })
             })
-            .collect();
+            .collect::<Result<Vec<_>, database::Error>>()?;
         Ok(ListWorkersPage { workers, next_after_id })
     })
     .await

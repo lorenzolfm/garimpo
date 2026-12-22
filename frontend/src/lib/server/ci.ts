@@ -8,7 +8,7 @@ import type {
   StitchInsightView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type { CodeRuleView, PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -78,6 +78,7 @@ import {
   InsightMetric,
   InsightOptionEffort,
   InsightSignalKind,
+  JobExpectedSizeSource,
   JobKind,
   JobLogStream,
   JobState,
@@ -90,6 +91,7 @@ import {
   RunTriggerEvent,
   WebhookDeliveryStatus,
   WorkerArch,
+  WorkerGateKind,
   WorkerOs,
   WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
@@ -214,6 +216,17 @@ export async function getDispatchInputs(
   return response.inputs.map(dispatchInputSpecView);
 }
 
+function expectedSizeSourceName(source: JobExpectedSizeSource): "default" | "measured" | "unknown" {
+  switch (source) {
+    case JobExpectedSizeSource.DEFAULT:
+      return "default";
+    case JobExpectedSizeSource.MEASURED:
+      return "measured";
+    default:
+      return "unknown";
+  }
+}
+
 export function jobView(job: Job): JobView {
   return {
     id: job.id.toString(),
@@ -224,6 +237,34 @@ export function jobView(job: Job): JobView {
     attempt: job.attempt,
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
+    waitReason: job.waitReason ?? null,
+    placement: job.placement ?? null,
+    measuredSize:
+      job.measuredSize === undefined
+        ? null
+        : {
+            peakMemoryMib: job.measuredSize.peakMemoryMib ?? null,
+            cpuTimeMs:
+              job.measuredSize.cpuTimeMs === undefined
+                ? null
+                : job.measuredSize.cpuTimeMs.toString(),
+            cpuCoresMillicores: job.measuredSize.cpuCoresMillicores ?? null,
+            wallTimeMs:
+              job.measuredSize.wallTimeMs === undefined
+                ? null
+                : job.measuredSize.wallTimeMs.toString(),
+          },
+    expectedSize:
+      job.expectedSize === undefined
+        ? null
+        : {
+            memoryMib: job.expectedSize.memoryMib,
+            coresMillicores: job.expectedSize.coresMillicores,
+            memorySampleCount: job.expectedSize.memorySampleCount,
+            coresSampleCount: job.expectedSize.coresSampleCount,
+            memorySource: expectedSizeSourceName(job.expectedSize.memorySource),
+            coresSource: expectedSizeSourceName(job.expectedSize.coresSource),
+          },
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
@@ -529,9 +570,37 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+function codeRuleInput(rule: CodeRuleView) {
+  switch (rule.kind) {
+    case "any-run":
+      return { rule: { oneofKind: "anyRun" as const, anyRun: {} } };
+    case "person-pushed":
+      return { rule: { oneofKind: "personPushed" as const, personPushed: {} } };
+    case "named-projects":
+      return {
+        rule: { oneofKind: "namedProjects" as const, namedProjects: { projects: rule.projects } },
+      };
+  }
+}
+
+function codeRuleView(worker: Worker): CodeRuleView | undefined {
+  const rule = worker.codeRule?.rule;
+  switch (rule?.oneofKind) {
+    case "anyRun":
+      return { kind: "any-run", projects: [] };
+    case "personPushed":
+      return { kind: "person-pushed", projects: [] };
+    case "namedProjects":
+      return { kind: "named-projects", projects: rule.namedProjects.projects };
+    case undefined:
+      return undefined;
+  }
+}
+
 export type CreatePairingTokenInput = {
   machineName: string;
   labels: string[];
+  codeRule: CodeRuleView;
   ttlSeconds: number;
 };
 
@@ -542,6 +611,7 @@ export async function createPairingToken(
   const response = await unary(client, client.createPairingToken, {
     labels: input.labels,
     machineName: input.machineName,
+    codeRule: codeRuleInput(input.codeRule),
     ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
   });
   const expiresAt = iso(response.expiresAt);
@@ -562,6 +632,15 @@ export type UpdateWorkerInput = {
   maxConcurrency?: number;
   labels?: string[];
   drain?: boolean;
+  budgetLeasing?: boolean;
+  budget?: {
+    coresMillicores: number;
+    memoryMib: number;
+    maxJobs?: number;
+    memoryFloorMib?: number;
+  };
+  clearBudget?: boolean;
+  codeRule?: CodeRuleView;
 };
 
 export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
@@ -572,6 +651,10 @@ export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
     maxConcurrency: input.maxConcurrency,
     labels: input.labels === undefined ? undefined : { labels: input.labels },
     drain: input.drain,
+    budgetLeasing: input.budgetLeasing,
+    budget: input.budget,
+    clearBudget: input.clearBudget ?? false,
+    codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
   });
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
@@ -670,6 +753,8 @@ function workerStatusName(status: WorkerStatus): WorkerStatusName {
   switch (status) {
     case WorkerStatus.ONLINE:
       return "online";
+    case WorkerStatus.GATED:
+      return "gated";
     case WorkerStatus.OFFLINE:
       return "offline";
     case WorkerStatus.DRAINING:
@@ -686,6 +771,44 @@ export function workerView(worker: Worker): WorkerView {
     id: worker.id.toString(),
     name: worker.name,
     status: workerStatusName(worker.status),
+    gate:
+      worker.gate === undefined
+        ? null
+        : {
+            kind: enumName(WorkerGateKind, worker.gate.kind),
+            reason: worker.gate.reason,
+            since: iso(worker.gate.since),
+          },
+    headroom:
+      worker.headroom === undefined
+        ? null
+        : {
+            coresFreeMillicores: worker.headroom.coresFreeMillicores ?? null,
+            memoryAvailableMib: worker.headroom.memoryAvailableMib ?? null,
+            rootDiskFreeMib:
+              worker.headroom.rootDiskFreeMib === undefined
+                ? null
+                : worker.headroom.rootDiskFreeMib.toString(),
+            nixStoreDiskFreeMib:
+              worker.headroom.nixStoreDiskFreeMib === undefined
+                ? null
+                : worker.headroom.nixStoreDiskFreeMib.toString(),
+            ownerActive: worker.headroom.ownerActive ?? null,
+            reportedAt: iso(worker.headroom.reportedAt),
+            stale: worker.headroom.stale,
+          },
+    budgetLeasing: worker.budgetLeasing,
+    budget:
+      worker.budget === undefined
+        ? null
+        : {
+            coresMillicores: worker.budget.coresMillicores,
+            memoryMib: worker.budget.memoryMib,
+            maxJobs: worker.budget.maxJobs ?? 0,
+            memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
+          },
+    supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,

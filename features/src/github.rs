@@ -2975,6 +2975,31 @@ async fn ingest_github_webhook_inner(
     Ok((outcome, project_slug, superseded_events))
 }
 
+fn pushed_commit(
+    event: &project_config::WebhookEvent,
+) -> Option<(database::types::Commit, database::types::CommitPusher)> {
+    let (commit_sha, sender_is_bot) = match event {
+        project_config::WebhookEvent::Push(push) if !push.is_tag() => {
+            (push.commit_sha(), push.sender_is_bot())
+        },
+        project_config::WebhookEvent::PullRequest(pull_request)
+            if pull_request.action() == project_config::PullRequestAction::Synchronize =>
+        {
+            (pull_request.commit_sha(), pull_request.sender_is_bot())
+        },
+        project_config::WebhookEvent::Push(_)
+        | project_config::WebhookEvent::PullRequest(_)
+        | project_config::WebhookEvent::CheckRerun(_)
+        | project_config::WebhookEvent::IssueComment(_) => return None,
+    };
+    let pusher = match sender_is_bot {
+        Some(false) => database::types::CommitPusher::Person,
+        Some(true) => database::types::CommitPusher::Bot,
+        None => database::types::CommitPusher::Unknown,
+    };
+    Some((commit_sha.parse().ok()?, pusher))
+}
+
 async fn evaluate_parsed_webhook_in_tx(
     connection: &mut database::WriteConnection<'_>,
     delivery_id_ref: &database::queries::github_webhook_deliveries::WebhookDeliveryId,
@@ -3199,6 +3224,13 @@ async fn evaluate_parsed_webhook_in_tx(
         .map(database::types::GithubActor::as_str)
         .collect();
     let trust = project_config::evaluate_webhook_trust(event, &effective_trusted, false);
+    if let Some((head_sha, pusher)) = pushed_commit(event)
+        && (trust == project_config::TrustCheck::Trusted
+            || pusher != database::types::CommitPusher::Person)
+    {
+        database::queries::ci_runs::record_commit_push(connection, project.id, &head_sha, pusher)
+            .await?;
+    }
     let mut parsed_comment_command: Option<CommentTriggerCommand> = None;
     let sync_config = match event {
         project_config::WebhookEvent::Push(push) => {
@@ -4391,6 +4423,7 @@ mod tests {
                     attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
                     max_attempts: database::types::ci::MaxAttempts::DEFAULT,
                     lost_on_workers: None,
+                    placement: None,
                     github_check_run_id: None,
                     lifecycle,
                     created_at: now,
@@ -4757,6 +4790,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(1).unwrap(),
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: now,
@@ -4919,6 +4953,7 @@ mod tests {
             attempt: database::types::NonNegativeSmallint::try_from(1).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
             lost_on_workers: None,
+            placement: None,
             github_check_run_id: None,
             created_at: now,
             updated_at: now,
@@ -5251,6 +5286,7 @@ memory_mib = 512
         let issued = crate::ci_workers::create_pairing_token(
             pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 std::time::Duration::from_secs(600),

@@ -22,6 +22,8 @@
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
     DEFAULT_WORKER_SERVER_URL,
+    CODE_PROJECTS_INPUT_MAX,
+    CODE_RULE_DEFAULT,
     LABELS_INPUT_MAX,
     MACOS_ALWAYS_ON_AC_COMMANDS,
     MACOS_ALWAYS_ON_ALL_COMMANDS,
@@ -34,9 +36,12 @@
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
+    formatCodeRule,
     formatExpiryCountdown,
     formatMib,
     formatRelativeTime,
+    formatWorkerBudget,
+    formatWorkerHeadroom,
     isHttpsServerUrl,
     isPairingTokenExpired,
     nextRevokeFocusTargetId,
@@ -56,6 +61,7 @@
   const machineColumns: DataTableColumns = [
     { label: "Machine", class: "whitespace-nowrap" },
     { label: "Status", class: "whitespace-nowrap" },
+    { label: "Headroom", class: "whitespace-nowrap" },
     { label: "Hardware", class: "whitespace-nowrap" },
     { label: "Slots", class: "whitespace-nowrap" },
     { label: "Labels", class: "whitespace-nowrap" },
@@ -77,6 +83,10 @@
         labels: string;
         originalSlots: string;
         originalLabels: string;
+        codeRule: string;
+        codeProjects: string;
+        originalCodeRule: string;
+        originalCodeProjects: string;
       }
     | { kind: "drain"; id: string }
     | { kind: "revoke"; id: string };
@@ -84,6 +94,8 @@
   function editRow(worker: WorkerView): Extract<Row, { kind: "edit" }> {
     const slots = String(worker.maxConcurrency);
     const labels = worker.labels.join(", ");
+    const rule = worker.codeRule ?? CODE_RULE_DEFAULT;
+    const projects = rule.projects.join(", ");
     return {
       kind: "edit",
       id: worker.id,
@@ -91,6 +103,10 @@
       labels,
       originalSlots: slots,
       originalLabels: labels,
+      codeRule: rule.kind,
+      codeProjects: projects,
+      originalCodeRule: rule.kind,
+      originalCodeProjects: projects,
     };
   }
 
@@ -105,6 +121,10 @@
           labels: form.values.labels,
           originalSlots: form.values.originalSlots,
           originalLabels: form.values.originalLabels,
+          codeRule: form.values.codeRule,
+          codeProjects: form.values.codeProjects,
+          originalCodeRule: form.values.originalCodeRule,
+          originalCodeProjects: form.values.originalCodeProjects,
         };
       }
       if (form.action === "drain") {
@@ -149,6 +169,12 @@
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
   let pairLabels = $state(untrack(() => (failure?.action === "pair" ? failure.values.labels : "")));
+  let pairCodeRule = $state<string>(
+    untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
+  );
+  let pairCodeProjects = $state(
+    untrack(() => (failure?.action === "pair" ? failure.values.codeProjects : "")),
+  );
   let pairTtl = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
   );
@@ -308,6 +334,8 @@
               pairingToken = result.data.pairing;
               pairMachineName = "";
               pairLabels = "";
+              pairCodeRule = CODE_RULE_DEFAULT.kind;
+              pairCodeProjects = "";
               pairTtl = PAIRING_TTL_DEFAULT;
               nextFocusId = isPairingTokenExpired(result.data.pairing.expiresAt)
                 ? "mint-fresh-token-btn"
@@ -404,6 +432,12 @@
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
 </script>
+
+{#snippet codeRuleOptions()}
+  <option value="named-projects">only projects</option>
+  <option value="person-pushed">person-pushed commits</option>
+  <option value="any-run">any run</option>
+{/snippet}
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
@@ -528,6 +562,45 @@
             >
               {pending?.action === "pair" ? "Creating…" : "Create token"}
             </Button>
+          </div>
+
+          <div class="space-y-1.5 md:col-span-4">
+            <label
+              for="machine-code-rule"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Accepts
+            </label>
+            <Select
+              id="machine-code-rule"
+              name="codeRule"
+              size="sm"
+              disabled={pending?.action === "pair"}
+              bind:value={pairCodeRule}
+              class="font-mono"
+            >
+              {@render codeRuleOptions()}
+            </Select>
+          </div>
+
+          <div class="space-y-1.5 md:col-span-6">
+            <label
+              for="machine-code-projects"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Accepted projects
+            </label>
+            <TextInput
+              id="machine-code-projects"
+              name="codeProjects"
+              type="text"
+              size="sm"
+              mono
+              placeholder="blank accepts nothing"
+              maxlength={CODE_PROJECTS_INPUT_MAX}
+              disabled={pending?.action === "pair"}
+              bind:value={pairCodeProjects}
+            />
           </div>
         </form>
 
@@ -794,12 +867,10 @@
                 </div>
 
                 <p class="text-xs text-fg-secondary">
-                  Note: <code class="font-mono text-fg-primary">preset = "workstation"</code>
-                  enables <code class="font-mono text-fg-primary">availabilityGate.enable</code>
-                  (<code class="font-mono text-fg-primary">--gate-cmd</code>). Keep
-                  <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
-                  until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
-                  <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                  <code class="font-mono text-fg-primary">preset = "workstation"</code> enables
+                  <code class="font-mono text-fg-primary">availabilityGate.enable</code>
+                  (passing <code class="font-mono text-fg-primary">--gate-cmd</code>) with 80% lease
+                  / 85% stop disk limits and automatic Nix store GC.
                 </p>
               </div>
 
@@ -855,16 +926,11 @@
                     <code class={inlineCodeClass}>alwaysOn = true</code>
                     (<code class={inlineCodeClass}>caffeinate -s -i</code>). For
                     <code class={inlineCodeClass}>preset = "workstation"</code>, omit
-                    <code class={inlineCodeClass}>user</code> on nix-darwin and set
-                    <code class={inlineCodeClass}>availabilityGate.enable = false;</code> until
-                    <code class={inlineCodeClass}>--gate-cmd</code> is supported.
+                    <code class={inlineCodeClass}>user</code> on nix-darwin.
                   {:else}
-                    <code class="font-mono text-fg-primary">preset = "workstation"</code> runs as a
-                    user agent (omit <code class={inlineCodeClass}>user</code> on nix-darwin) with
-                    AC power, idle, and disk gates. Keep
-                    <code class="font-mono text-fg-primary">availabilityGate.enable = false;</code>
-                    until <code class="font-mono text-fg-primary">garimpo-worker</code> supports
-                    <code class="font-mono text-fg-primary">--gate-cmd</code>.
+                    <code class={inlineCodeClass}>preset = "workstation"</code> runs as a launchd
+                    agent with AC power, idle, and 80% / 85% disk gates plus Nix store GC (omit
+                    <code class={inlineCodeClass}>user</code> on nix-darwin).
                   {/if}
                 </p>
 
@@ -974,7 +1040,7 @@
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
@@ -984,6 +1050,17 @@
               ]}
             >
               {fleet.online}
+            </dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Gated</dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.gated > 0 ? "text-status-warning-text" : "text-fg-primary",
+              ]}
+            >
+              {fleet.gated}
             </dd>
           </div>
           <div class="space-y-0.5">
@@ -1040,6 +1117,8 @@
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
         {@const heldSlots = formatBlockedCiSlots(worker)}
+        {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
+        {@const budgetSummary = formatWorkerBudget(worker)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1072,7 +1151,7 @@
               {#if worker.paused}
                 <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
               {/if}
-              {#if canManage(worker) && !worker.acceptingWork}
+              {#if canManage(worker) && !worker.acceptingWork && worker.status !== "gated"}
                 <StatusBadge
                   tone={worker.status === "online" ? "warning" : "neutral"}
                   label="not accepting work"
@@ -1081,6 +1160,34 @@
                 />
               {/if}
             </div>
+            {#if worker.gate}
+              <div class="mt-1 font-mono text-[11px] text-status-warning-text">
+                {worker.gate.reason}
+                {#if worker.gate.since}
+                  <span class="text-fg-muted">
+                    · since <Timestamp iso={worker.gate.since} />
+                  </span>
+                {/if}
+              </div>
+            {/if}
+          </td>
+          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs">
+            <div
+              class={[
+                headroomSummary.stale
+                  ? "text-status-warning-text"
+                  : headroomSummary.known
+                    ? "text-fg-primary"
+                    : "text-fg-muted",
+              ]}
+            >
+              {headroomSummary.primary}
+            </div>
+            {#if headroomSummary.secondary}
+              <div class="text-[11px] text-fg-muted">
+                {headroomSummary.secondary}
+              </div>
+            {/if}
           </td>
           <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
             <div>
@@ -1101,6 +1208,9 @@
             ]}
           >
             <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
+            {#if budgetSummary}
+              <div class="mt-0.5 text-[11px] text-fg-muted">{budgetSummary}</div>
+            {/if}
             {#if heldSlots}
               <div class="mt-0.5 text-[11px]">
                 <a
@@ -1118,6 +1228,11 @@
 
           <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
+            {#if worker.codeRule}
+              <div class="mt-0.5 text-[11px] text-fg-muted">
+                accepts {formatCodeRule(worker.codeRule)}
+              </div>
+            {/if}
           </td>
 
           <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
@@ -1275,6 +1390,29 @@
                   </Button>
                 {/if}
 
+                {#if worker.budgetLeasing}
+                  <form
+                    method="POST"
+                    action="?/fixedSlots"
+                    class="inline"
+                    use:enhance={submit({ action: "fixedSlots", id: worker.id })}
+                  >
+                    <HiddenInput name="workerId" value={worker.id} />
+                    <Button
+                      type="submit"
+                      variant="secondary"
+                      size="sm"
+                      disabled={busy}
+                      aria-label={`Switch ${worker.name} to fixed slots`}
+                      class={compactRowButtonClass}
+                    >
+                      {pending?.action === "fixedSlots" && pending.id === worker.id
+                        ? "Switching…"
+                        : "Fixed slots"}
+                    </Button>
+                  </form>
+                {/if}
+
                 <Button
                   id={`edit-btn-${worker.id}`}
                   type="submit"
@@ -1313,7 +1451,7 @@
 
         {#if row?.kind === "edit" && isEditing}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
-            <td colspan="7" class="px-4 py-3">
+            <td colspan="8" class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"
@@ -1322,6 +1460,8 @@
               >
                 <HiddenInput name="originalSlots" value={row.originalSlots} />
                 <HiddenInput name="originalLabels" value={row.originalLabels} />
+                <HiddenInput name="originalCodeRule" value={row.originalCodeRule} />
+                <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
                 <HiddenInput name="workerId" value={worker.id} />
                 <div class="flex flex-wrap items-center justify-between gap-4">
                   <div class="flex flex-wrap items-center gap-4">
@@ -1361,6 +1501,35 @@
                         class="max-w-64"
                       />
                     </div>
+                    <div class="flex items-center gap-2">
+                      <label for={`edit-code-rule-${worker.id}`} class={editLabelClass}>
+                        Accepts
+                      </label>
+                      <Select
+                        id={`edit-code-rule-${worker.id}`}
+                        name="codeRule"
+                        size="sm"
+                        disabled={busy}
+                        bind:value={row.codeRule}
+                        class="font-mono"
+                      >
+                        {@render codeRuleOptions()}
+                      </Select>
+                      <TextInput
+                        id={`edit-code-projects-${worker.id}`}
+                        name="codeProjects"
+                        type="text"
+                        size="sm"
+                        mono
+                        placeholder="blank accepts nothing"
+                        aria-label={`Projects that ${worker.name} accepts`}
+                        disabled={busy}
+                        maxlength={CODE_PROJECTS_INPUT_MAX}
+                        bind:value={row.codeProjects}
+                        aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                        class="max-w-64"
+                      />
+                    </div>
                   </div>
 
                   <div class="flex items-center gap-2">
@@ -1393,7 +1562,7 @@
                 </div>
 
                 {#if activeEditErrors}
-                  {@const { labels, maxConcurrency } = activeEditErrors.fieldErrors}
+                  {@const { labels, maxConcurrency, codeRule } = activeEditErrors.fieldErrors}
                   <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
                       <p>{maxConcurrency}</p>
@@ -1401,7 +1570,10 @@
                     {#if labels}
                       <p>{labels}</p>
                     {/if}
-                    {#if !maxConcurrency && !labels}
+                    {#if codeRule}
+                      <p>{codeRule}</p>
+                    {/if}
+                    {#if !maxConcurrency && !labels && !codeRule}
                       <p>{activeEditErrors.problem}</p>
                     {/if}
                   </div>

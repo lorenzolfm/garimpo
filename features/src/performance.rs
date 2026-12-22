@@ -782,6 +782,63 @@ fn compute_machine_overall_utilisation(
 }
 
 #[must_use]
+pub(crate) fn compute_daily_check_durations(
+    jobs: &[database::queries::performance::PerformanceJob],
+    window_start: time::OffsetDateTime,
+    window_end: time::OffsetDateTime,
+) -> std::collections::BTreeMap<String, Vec<DailyDurationPoint>> {
+    assert!(window_end >= window_start);
+    let day_keys = build_day_keys(window_start, window_end);
+    let mut check_names: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut check_durations_by_day: std::collections::BTreeMap<
+        &str,
+        std::collections::BTreeMap<time::Date, Vec<f64>>,
+    > = std::collections::BTreeMap::new();
+
+    for job in jobs {
+        let name = job.name.as_str();
+        let day = job.created_at.date();
+        let class = classify_job_outcome(job.state, job.summary_markdown.as_deref());
+        if !matches!(class, JobOutcomeClass::Pending | JobOutcomeClass::Cancelled)
+            && let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at)
+        {
+            let secs = non_negative_seconds(started_at, finished_at);
+            check_names.insert(name);
+            check_durations_by_day.entry(name).or_default().entry(day).or_default().push(secs);
+        }
+        if matches!(
+            class,
+            JobOutcomeClass::Succeeded
+                | JobOutcomeClass::InfrastructureFailure(_)
+                | JobOutcomeClass::CodeFailure
+        ) {
+            check_names.insert(name);
+        }
+    }
+
+    check_names
+        .into_iter()
+        .map(|check_name| {
+            let per_day = check_durations_by_day.get(check_name);
+            let daily = day_keys
+                .iter()
+                .map(|&date| {
+                    let day_samples =
+                        per_day.and_then(|map| map.get(&date)).map_or(&[][..], Vec::as_slice);
+                    DailyDurationPoint {
+                        date,
+                        sample_count: u32_count(day_samples.len()),
+                        p50_seconds: percentile(day_samples, 0.50),
+                        p95_seconds: percentile(day_samples, 0.95),
+                    }
+                })
+                .collect();
+            (check_name.to_owned(), daily)
+        })
+        .collect()
+}
+
+#[must_use]
 pub fn compute_project_performance(
     project: database::queries::ci_projects::Project,
     runs: &[database::queries::performance::PerformanceRun],

@@ -621,6 +621,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
                     crate::process::StopCause::TimedOut => runner::JobState::TimedOut,
                     crate::process::StopCause::Cancelled
                     | crate::process::StopCause::Shutdown
+                    | crate::process::StopCause::GateVetoed
                     | crate::process::StopCause::LeaseLost => runner::JobState::Cancelled,
                 });
                 break;
@@ -645,6 +646,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         Some(
             crate::process::StopCause::Cancelled
                 | crate::process::StopCause::Shutdown
+                | crate::process::StopCause::GateVetoed
                 | crate::process::StopCause::LeaseLost
         )
     );

@@ -142,6 +142,24 @@ export function runPriorityLabel(run: RunView): string {
   if (run.prSenderIsBot === true) return `${label} (bot sender)`;
   return `${label} (sender type unavailable)`;
 }
+export type JobResourceUsageView = {
+  peakMemoryMib: number | null;
+  cpuTimeMs: string | null;
+  cpuCoresMillicores: number | null;
+  wallTimeMs: string | null;
+};
+
+export type JobExpectedSizeSourceName = "default" | "measured" | "unknown";
+
+export type JobExpectedSizeView = {
+  memoryMib: number;
+  coresMillicores: number;
+  memorySampleCount: number;
+  coresSampleCount: number;
+  memorySource: JobExpectedSizeSourceName;
+  coresSource: JobExpectedSizeSourceName;
+};
+
 export type JobView = {
   id: string;
   publicId?: string | null;
@@ -151,6 +169,10 @@ export type JobView = {
   attempt: number;
   maxAttempts: number;
   workerId: string | null;
+  waitReason?: string | null;
+  placement?: string | null;
+  measuredSize?: JobResourceUsageView | null;
+  expectedSize?: JobExpectedSizeView | null;
   exitCode: number | null;
   summary: string | null;
   replacedByRunId?: string;
@@ -171,6 +193,104 @@ export function deployWaitText(jobs: readonly JobView[]): string | null {
   return names.length === 1
     ? `Step ${names[0]} waits for a deploy worker.`
     : `Steps ${names.join(", ")} wait for a deploy worker.`;
+}
+
+export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
+  return jobs.filter(
+    (job) =>
+      job.state === "queued" &&
+      job.waitReason !== undefined &&
+      job.waitReason !== null &&
+      job.waitReason.trim().length > 0,
+  );
+}
+
+export type WaitGroup = { reason: string; names: string[] };
+
+export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const job of queuedWaitJobs(jobs)) {
+    const reason = job.waitReason ?? "";
+    const names = groups.get(reason);
+    if (names === undefined) {
+      groups.set(reason, [job.name]);
+    } else {
+      names.push(job.name);
+    }
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names }));
+}
+
+function formatSizeMib(mib: number): string {
+  if (!Number.isFinite(mib) || mib <= 0) {
+    return "unknown";
+  }
+  return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`;
+}
+
+function formatSizeCores(millicores: number): string {
+  if (!Number.isFinite(millicores) || millicores <= 0) {
+    return "unknown";
+  }
+  return `${(millicores / 1000).toFixed(1)}c`;
+}
+
+function formatSizeMillis(rawMs: string | null): string {
+  if (rawMs === null) {
+    return "unknown";
+  }
+  const ms = Number(rawMs);
+  if (!Number.isFinite(ms) || ms <= 0) {
+    return "unknown";
+  }
+  if (ms < 1000) {
+    return `${Math.round(ms)}ms`;
+  }
+  if (ms < 59_950) {
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+  const totalSeconds = Math.round(ms / 1000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const remSeconds = totalSeconds % 60;
+  return `${minutes}m ${remSeconds}s`;
+}
+
+export function formatJobMeasuredSize(usage: JobResourceUsageView | null | undefined): string {
+  if (usage === null || usage === undefined) {
+    return "unknown";
+  }
+  const mem =
+    usage.peakMemoryMib === null ? "mem unknown" : `${formatSizeMib(usage.peakMemoryMib)} peak`;
+  const cpu = usage.cpuTimeMs === null ? "cpu unknown" : `cpu ${formatSizeMillis(usage.cpuTimeMs)}`;
+  const cores =
+    usage.cpuCoresMillicores === null ? "cores unknown" : formatSizeCores(usage.cpuCoresMillicores);
+  const wall =
+    usage.wallTimeMs === null ? "wall unknown" : `wall ${formatSizeMillis(usage.wallTimeMs)}`;
+  return `${mem} · ${cpu} · ${cores} · ${wall}`;
+}
+
+export function formatJobExpectedSize(expected: JobExpectedSizeView | null | undefined): string {
+  if (expected === null || expected === undefined) {
+    return "unknown";
+  }
+  const memOrigin =
+    expected.memorySource === "measured"
+      ? `p90 of ${expected.memorySampleCount}`
+      : expected.memorySource;
+  const coresOrigin =
+    expected.coresSource === "measured"
+      ? `p90 of ${expected.coresSampleCount}`
+      : expected.coresSource;
+  if (memOrigin === coresOrigin) {
+    return (
+      `${formatSizeMib(expected.memoryMib)} · ` +
+      `${formatSizeCores(expected.coresMillicores)} (${memOrigin})`
+    );
+  }
+  return (
+    `${formatSizeMib(expected.memoryMib)} (${memOrigin}) · ` +
+    `${formatSizeCores(expected.coresMillicores)} (${coresOrigin})`
+  );
 }
 
 export type LogStreamName = "stdout" | "stderr" | "system";

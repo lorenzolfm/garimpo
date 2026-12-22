@@ -14,6 +14,12 @@ pub const DEFAULT_NIX_EVAL_TIMEOUT_SECS: u64 = 600;
 pub const DEFAULT_NIX_BUILD_TIMEOUT_SECS: u64 = 1_800;
 pub const MAX_EVAL_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EVAL_JOBS: usize = 4_096;
+pub const CACHED_FETCH_PATHS_MAX: u64 = 256;
+pub const CACHED_FETCH_DOWNLOAD_BYTES_MAX: u64 = 256 * 1024 * 1024;
+pub const CACHED_FETCH_UNPACKED_BYTES_MAX: u64 = 1024 * 1024 * 1024;
+pub const CACHED_DRY_RUN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+pub const CACHED_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(5);
+const CACHED_OUTPUT_SUMMARY_PATHS_MAX: usize = 8;
 
 const STDERR_READ_CHUNK_BYTES: usize = 8 * 1024;
 const STDERR_TAIL_MAX_BYTES: usize = 8 * 1024;
@@ -31,6 +37,12 @@ const _: () = assert!(HOMELAB_2_NIX_DAEMON_CEILING_MIB >= DEFAULT_WORKER_MEMORY_
 const _: () = assert!(MAX_EVAL_WORKERS > 0);
 const _: () = assert!(MAX_EVAL_LINE_BYTES > 0);
 const _: () = assert!(MAX_EVAL_JOBS > 0);
+const _: () = assert!(CACHED_FETCH_PATHS_MAX > 0);
+const _: () = assert!(CACHED_FETCH_DOWNLOAD_BYTES_MAX > 0);
+const _: () = assert!(CACHED_FETCH_UNPACKED_BYTES_MAX >= CACHED_FETCH_DOWNLOAD_BYTES_MAX);
+const _: () = assert!(!CACHED_DRY_RUN_TIMEOUT.is_zero());
+const _: () = assert!(!CACHED_FETCH_TIMEOUT.is_zero());
+const _: () = assert!(CACHED_OUTPUT_SUMMARY_PATHS_MAX > 0);
 const _: () = assert!(STDERR_READ_CHUNK_BYTES > 0);
 const _: () = assert!(STDERR_TAIL_CAP.get() == STDERR_TAIL_MAX_BYTES);
 const _: () = assert!(TEMP_DIR_CREATE_ATTEMPTS_MAX > 0);
@@ -480,6 +492,7 @@ pub struct NixEvalResult {
     pub eval_errors: Vec<EvalAttrError>,
     pub duration: std::time::Duration,
     pub gc_roots: roots::GcRoots,
+    pub resources: Option<crate::resources::MeasuredResources>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -604,14 +617,276 @@ pub fn build_nix_eval_jobs_args(
 }
 
 #[must_use]
-pub fn build_nix_build_args(drv_path: &str, rebuild: bool) -> Vec<String> {
+pub fn build_nix_build_args(
+    drv_path: &str,
+    rebuild: bool,
+    cores: Option<std::num::NonZeroU32>,
+) -> Vec<String> {
     let mut args =
         vec!["build".to_owned(), "--no-link".to_owned(), "--print-build-logs".to_owned()];
+    if let Some(cores) = cores {
+        args.push("--cores".to_owned());
+        args.push(cores.get().to_string());
+    }
     if rebuild {
         args.push("--rebuild".to_owned());
     }
     args.push(format!("{drv_path}^*"));
     args
+}
+
+#[must_use]
+pub fn build_nix_cached_dry_run_args(targets: &[String]) -> Vec<String> {
+    assert!(!targets.is_empty(), "cached dry-run requires at least one Nix target");
+    let mut args = Vec::with_capacity(8 + targets.len());
+    args.extend([
+        "build".to_owned(),
+        "--dry-run".to_owned(),
+        "--no-link".to_owned(),
+        "--max-jobs".to_owned(),
+        "0".to_owned(),
+        "--log-format".to_owned(),
+        "raw".to_owned(),
+        "--".to_owned(),
+    ]);
+    args.extend(targets.iter().cloned());
+    args
+}
+
+#[must_use]
+pub fn build_nix_cached_fetch_args(targets: &[String]) -> Vec<String> {
+    assert!(!targets.is_empty(), "cached fetch requires at least one Nix target");
+    let mut args = Vec::with_capacity(6 + targets.len());
+    args.extend([
+        "build".to_owned(),
+        "--no-link".to_owned(),
+        "--max-jobs".to_owned(),
+        "0".to_owned(),
+        "--print-build-logs".to_owned(),
+        "--".to_owned(),
+    ]);
+    args.extend(targets.iter().cloned());
+    args
+}
+
+#[must_use]
+pub fn format_cached_output_paths(outputs: &std::collections::BTreeMap<String, String>) -> String {
+    if outputs.is_empty() {
+        return String::new();
+    }
+    if outputs.len() == 1
+        && let Some(path) = outputs.values().next()
+    {
+        return format!("`{path}`");
+    }
+    let mut parts: Vec<String> = outputs
+        .iter()
+        .take(CACHED_OUTPUT_SUMMARY_PATHS_MAX)
+        .map(|(name, path)| format!("`{name}`=`{path}`"))
+        .collect();
+    if outputs.len() > CACHED_OUTPUT_SUMMARY_PATHS_MAX {
+        parts.push(format!("+{} more", outputs.len() - CACHED_OUTPUT_SUMMARY_PATHS_MAX));
+    }
+    parts.join(", ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FetchEstimate {
+    pub path_count: u64,
+    pub download_bytes: u64,
+    pub unpacked_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DryRunDecision {
+    AlreadyLocal,
+    FetchAllowed(FetchEstimate),
+    NeedsBuild { reason: String },
+    ExceedsBounds { estimate: FetchEstimate, reason: String },
+    UnrecognizedOutput { reason: String },
+}
+
+#[must_use]
+pub fn parse_nix_size_bytes(raw: &str) -> Option<u64> {
+    let mut parts = raw.split_whitespace();
+    let number = parts.next()?;
+    let unit = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let multiplier: u128 = match unit {
+        "B" => 1,
+        "KiB" => 1_024,
+        "MiB" => 1_024 * 1_024,
+        "GiB" => 1_024 * 1_024 * 1_024,
+        "TiB" => 1_024 * 1_024 * 1_024 * 1_024,
+        "KB" => 1_000,
+        "MB" => 1_000 * 1_000,
+        "GB" => 1_000 * 1_000 * 1_000,
+        "TB" => 1_000 * 1_000 * 1_000 * 1_000,
+        _ => return None,
+    };
+    let (whole_str, frac_str) = match number.split_once('.') {
+        Some((whole, frac)) => (whole, Some(frac)),
+        None => (number, None),
+    };
+    if whole_str.is_empty() || !whole_str.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let whole = whole_str.parse::<u128>().ok()?;
+    let mut total = whole.checked_mul(multiplier)?;
+    if let Some(frac) = frac_str {
+        if frac.is_empty() || frac.len() > 9 || !frac.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        let frac_value = frac.parse::<u128>().ok()?;
+        let digits = u32::try_from(frac.len()).ok()?;
+        let scale = 10_u128.checked_pow(digits)?;
+        let extra = frac_value.checked_mul(multiplier)?.div_ceil(scale);
+        total = total.checked_add(extra)?;
+    }
+    u64::try_from(total).ok()
+}
+
+fn parse_fetch_header(line: &str) -> Option<(u64, Option<u64>, Option<u64>)> {
+    const FETCH_SIZE_PARTS_MAX: usize = 2;
+
+    let trimmed = line.trim();
+    let (count, rest) = if let Some(rest) = trimmed.strip_prefix("this path will be fetched") {
+        (1_u64, rest)
+    } else {
+        let after_these = trimmed.strip_prefix("these ")?;
+        let (digits, after_digits) = after_these.split_once(' ')?;
+        let count = digits.parse::<u64>().ok().filter(|&value| value > 0)?;
+        let rest = after_digits.strip_prefix("paths will be fetched")?;
+        (count, rest)
+    };
+    let rest = rest.trim();
+    let rest = rest.strip_suffix(':')?;
+    if rest.is_empty() {
+        return Some((count, None, None));
+    }
+    let inner = rest.strip_prefix('(')?.strip_suffix(')')?;
+    let mut download_bytes = None;
+    let mut unpacked_bytes = None;
+    let mut part_count = 0_usize;
+    for part in inner.split(',') {
+        part_count += 1;
+        if part_count > FETCH_SIZE_PARTS_MAX {
+            return None;
+        }
+        let segment = part.trim();
+        if let Some(size_str) = segment.strip_suffix(" download") {
+            if download_bytes.is_some() {
+                return None;
+            }
+            download_bytes = Some(parse_nix_size_bytes(size_str)?);
+        } else {
+            let size_str = segment.strip_suffix(" unpacked")?;
+            if unpacked_bytes.is_some() {
+                return None;
+            }
+            unpacked_bytes = Some(parse_nix_size_bytes(size_str)?);
+        }
+    }
+    Some((count, download_bytes, unpacked_bytes))
+}
+
+#[must_use]
+pub fn parse_dry_run_fetch_plan(stderr: &str) -> DryRunDecision {
+    let mut fetch_header: Option<(u64, Option<u64>, Option<u64>)> = None;
+    let mut listed_fetch_paths: u64 = 0;
+    let mut in_fetch_list = false;
+    let mut unexpected_line: Option<String> = None;
+
+    for raw_line in stderr.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            in_fetch_list = false;
+            continue;
+        }
+        if in_fetch_list && trimmed.starts_with("/nix/store/") {
+            listed_fetch_paths = listed_fetch_paths.saturating_add(1);
+            continue;
+        }
+        if trimmed.contains("will be built")
+            || trimmed.contains("don't know how to build")
+            || trimmed.starts_with("error:")
+        {
+            return DryRunDecision::NeedsBuild { reason: trimmed.to_owned() };
+        }
+        if let Some(header) = parse_fetch_header(trimmed) {
+            if fetch_header.is_some() {
+                return DryRunDecision::UnrecognizedOutput {
+                    reason: "multiple fetch headers in nix build --dry-run output".to_owned(),
+                };
+            }
+            fetch_header = Some(header);
+            in_fetch_list = true;
+            continue;
+        }
+        in_fetch_list = false;
+        if trimmed.starts_with("warning:")
+            || trimmed.starts_with("querying info about ")
+            || trimmed.starts_with("evaluating ")
+        {
+            continue;
+        }
+        if unexpected_line.is_none() {
+            unexpected_line = Some(trimmed.to_owned());
+        }
+    }
+
+    if let Some(line) = unexpected_line {
+        return DryRunDecision::UnrecognizedOutput {
+            reason: format!("unexpected nix build --dry-run output: {line}"),
+        };
+    }
+
+    let Some((header_count, download_bytes, unpacked_bytes)) = fetch_header else {
+        return DryRunDecision::AlreadyLocal;
+    };
+
+    let (Some(download_bytes), Some(unpacked_bytes)) = (download_bytes, unpacked_bytes) else {
+        return DryRunDecision::UnrecognizedOutput {
+            reason: "nix build --dry-run omitted closure download or unpacked size".to_owned(),
+        };
+    };
+
+    let path_count = header_count.max(listed_fetch_paths);
+    assert!(path_count > 0, "parsed fetch header count must be positive");
+    let estimate = FetchEstimate { path_count, download_bytes, unpacked_bytes };
+    if path_count > CACHED_FETCH_PATHS_MAX {
+        return DryRunDecision::ExceedsBounds {
+            estimate,
+            reason: format!(
+                "closure fetch requires {path_count} paths, exceeding cached-lane limit of \
+                 {CACHED_FETCH_PATHS_MAX}"
+            ),
+        };
+    }
+    if download_bytes > CACHED_FETCH_DOWNLOAD_BYTES_MAX {
+        return DryRunDecision::ExceedsBounds {
+            estimate,
+            reason: format!(
+                "closure download size ({download_bytes} bytes) exceeds cached-lane limit of \
+                 {CACHED_FETCH_DOWNLOAD_BYTES_MAX} bytes"
+            ),
+        };
+    }
+    if unpacked_bytes > CACHED_FETCH_UNPACKED_BYTES_MAX {
+        return DryRunDecision::ExceedsBounds {
+            estimate,
+            reason: format!(
+                "closure unpacked size ({unpacked_bytes} bytes) exceeds cached-lane limit of \
+                 {CACHED_FETCH_UNPACKED_BYTES_MAX} bytes"
+            ),
+        };
+    }
+    assert!(estimate.path_count <= CACHED_FETCH_PATHS_MAX);
+    assert!(estimate.download_bytes <= CACHED_FETCH_DOWNLOAD_BYTES_MAX);
+    assert!(estimate.unpacked_bytes <= CACHED_FETCH_UNPACKED_BYTES_MAX);
+    DryRunDecision::FetchAllowed(estimate)
 }
 
 #[derive(serde::Deserialize)]
@@ -811,6 +1086,7 @@ struct TargetEvalOutput {
     index: usize,
     discovered: Vec<DiscoveredNixJob>,
     errors: Vec<EvalAttrError>,
+    resources: Option<crate::resources::MeasuredResources>,
 }
 
 enum TargetEvalOutcome {
@@ -838,6 +1114,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
         .map_err(NixError::Io)?;
     #[cfg(unix)]
     let mut group_guard = crate::process::ProcessGroupGuard::from_child(&child);
+    let sampler = child.id().map(|pid| {
+        crate::resources::ResourceSampler::start(pid, crate::resources::MeasureTarget::ProcessTree)
+    });
 
     let mut stderr_task = AbortOnDrop::new(tokio::spawn(async move {
         let mut reader = stderr;
@@ -931,6 +1210,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
     let (target_discovered, target_errors) = match raced {
         Some(Ok(Ok(pair))) => pair,
         Some(Ok(Err(error))) => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -939,6 +1221,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             return Err(error);
         },
         Some(Err(_)) => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -950,6 +1235,9 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             });
         },
         None => {
+            if let Some(sampler) = sampler {
+                sampler.stop().await;
+            }
             stderr_task.abort();
             #[cfg(unix)]
             group_guard.kill_now();
@@ -958,11 +1246,16 @@ async fn evaluate_single_target(task: EvalTargetTask) -> Result<TargetEvalOutcom
             return Ok(TargetEvalOutcome::Cancelled);
         },
     };
+    let resources = match sampler {
+        Some(sampler) => Some(sampler.finish().await),
+        None => None,
+    };
 
     Ok(TargetEvalOutcome::Completed(TargetEvalOutput {
         index: task.index,
         discovered: target_discovered,
         errors: target_errors,
+        resources,
     }))
 }
 
@@ -1072,9 +1365,20 @@ async fn evaluate_once(
     let mut eval_errors = Vec::new();
     let mut seen_flake_attrs = std::collections::BTreeSet::new();
     let mut total_records: usize = 0;
+    let mut target_peak_memories_mib: Vec<u32> = Vec::with_capacity(completed_targets.len());
+    let mut sum_cpu_time_ms: Option<u64> = None;
 
     for (expected_index, output) in completed_targets.into_iter().enumerate() {
         assert_eq!(output.index, expected_index, "sorted targets match 0..targets.len()");
+        if let Some(res) = output.resources {
+            if let Some(mem) = res.peak_memory_mib {
+                target_peak_memories_mib.push(mem);
+            }
+            if let Some(cpu) = res.cpu_time_ms {
+                sum_cpu_time_ms =
+                    Some(sum_cpu_time_ms.map_or(cpu, |prev| prev.saturating_add(cpu)));
+            }
+        }
         let target_attr_root = targets[expected_index].attr_root();
         for job in output.discovered {
             total_records += 1;
@@ -1102,7 +1406,22 @@ async fn evaluate_once(
         }
     }
 
-    Ok(NixEvalResult { discovered, eval_errors, duration: started.elapsed(), gc_roots })
+    let duration = started.elapsed();
+    target_peak_memories_mib.sort_unstable_by(|a, b| b.cmp(a));
+    let concurrent_peak_memory_bytes = (!target_peak_memories_mib.is_empty()).then(|| {
+        target_peak_memories_mib
+            .iter()
+            .take(max_parallel.get())
+            .fold(0_u64, |sum, &mib| sum.saturating_add(u64::from(mib)))
+            .saturating_mul(1024 * 1024)
+    });
+    let resources = Some(crate::resources::MeasuredResources::from_raw(
+        concurrent_peak_memory_bytes,
+        sum_cpu_time_ms.map(|ms| ms.saturating_mul(1_000)),
+        duration,
+    ));
+
+    Ok(NixEvalResult { discovered, eval_errors, duration, gc_roots, resources })
 }
 
 enum BoundedLine {
@@ -1203,7 +1522,7 @@ pub async fn build_derivation(
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, executor_config.log_budget);
     recorder.push_system_line(masker, &format!("building {} ({})", job.flake_attr, job.drv_path));
 
-    let args = build_nix_build_args(&job.drv_path, job.rebuild);
+    let args = build_nix_build_args(&job.drv_path, job.rebuild, None);
     let started = std::time::Instant::now();
     let crate::process::PipedChild { mut child, stdout, stderr } =
         crate::process::spawn_scrubbed_piped(
@@ -1348,12 +1667,27 @@ mod tests {
         );
 
         assert_eq!(
-            crate::nix::build_nix_build_args("/nix/store/abc.drv", false),
+            crate::nix::build_nix_build_args("/nix/store/abc.drv", false, None),
             vec!["build", "--no-link", "--print-build-logs", "/nix/store/abc.drv^*"]
         );
         assert_eq!(
-            crate::nix::build_nix_build_args("/nix/store/abc.drv", true),
+            crate::nix::build_nix_build_args("/nix/store/abc.drv", true, None),
             vec!["build", "--no-link", "--print-build-logs", "--rebuild", "/nix/store/abc.drv^*"]
+        );
+        assert_eq!(
+            crate::nix::build_nix_build_args(
+                "/nix/store/abc.drv",
+                false,
+                Some(std::num::NonZeroU32::new(4).unwrap()),
+            ),
+            vec![
+                "build",
+                "--no-link",
+                "--print-build-logs",
+                "--cores",
+                "4",
+                "/nix/store/abc.drv^*"
+            ]
         );
     }
 
@@ -1968,5 +2302,165 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
         .unwrap();
         assert_eq!(outcome.status, crate::nix::NixBuildStatus::Succeeded { cached: true });
         assert!(ran.exists(), "non-local NIX_REMOTE must still invoke nix build");
+    }
+
+    #[test]
+    fn parse_nix_size_bytes_handles_iec_si_and_rejects_invalid() {
+        assert_eq!(crate::nix::parse_nix_size_bytes("0 B"), Some(0));
+        assert_eq!(crate::nix::parse_nix_size_bytes("512 B"), Some(512));
+        assert_eq!(crate::nix::parse_nix_size_bytes("73.5 KiB"), Some(75_264));
+        assert_eq!(crate::nix::parse_nix_size_bytes("10.9 MiB"), Some(11_429_479));
+        assert_eq!(crate::nix::parse_nix_size_bytes("0.00 MiB"), Some(0));
+        assert_eq!(crate::nix::parse_nix_size_bytes("1 GiB"), Some(1_073_741_824));
+        assert_eq!(crate::nix::parse_nix_size_bytes("1.5 MB"), Some(1_500_000));
+        assert_eq!(crate::nix::parse_nix_size_bytes("-1 MiB"), None);
+        assert_eq!(crate::nix::parse_nix_size_bytes("10 XB"), None);
+        assert_eq!(crate::nix::parse_nix_size_bytes("10. MiB"), None);
+        assert_eq!(crate::nix::parse_nix_size_bytes("10 MiB extra"), None);
+    }
+
+    #[test]
+    fn parse_dry_run_fetch_plan_enforces_bounds_and_fails_closed() {
+        assert_eq!(
+            crate::nix::parse_dry_run_fetch_plan(""),
+            crate::nix::DryRunDecision::AlreadyLocal
+        );
+        assert_eq!(
+            crate::nix::parse_dry_run_fetch_plan("warning: Git tree '/tmp/repo' is dirty\n"),
+            crate::nix::DryRunDecision::AlreadyLocal
+        );
+
+        let single = "this path will be fetched (73.5 KiB download, 197.5 KiB unpacked):\n  \
+                      /nix/store/5yk9i4x442q0gi3xhjwlkmzq30m8dxmr-xgcc-16.2.0-libgcc\n";
+        assert_eq!(
+            crate::nix::parse_dry_run_fetch_plan(single),
+            crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
+                path_count: 1,
+                download_bytes: 75_264,
+                unpacked_bytes: 202_240,
+            })
+        );
+
+        let multi = "these 2 paths will be fetched (10.9 MiB download, 49.6 MiB unpacked):\n  \
+                     /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a\n  \
+                     /nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(multi),
+            crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
+                path_count: 2,
+                download_bytes: 11_429_479,
+                unpacked_bytes: 52_009_370,
+            })
+        ));
+
+        let too_many_paths =
+            "these 257 paths will be fetched (10.0 MiB download, 20.0 MiB unpacked):\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(too_many_paths),
+            crate::nix::DryRunDecision::ExceedsBounds { .. }
+        ));
+
+        let too_large_download =
+            "these 4 paths will be fetched (256.1 MiB download, 300.0 MiB unpacked):\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(too_large_download),
+            crate::nix::DryRunDecision::ExceedsBounds { .. }
+        ));
+
+        let too_large_unpacked =
+            "these 4 paths will be fetched (100.0 MiB download, 1.1 GiB unpacked):\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(too_large_unpacked),
+            crate::nix::DryRunDecision::ExceedsBounds { .. }
+        ));
+
+        let needs_build = "these 1 derivations will be built:\n  /nix/store/abc-foo.drv\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(needs_build),
+            crate::nix::DryRunDecision::NeedsBuild { .. }
+        ));
+
+        let unknown_path = "don't know how to build these paths:\n  /nix/store/abc-missing-out\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(unknown_path),
+            crate::nix::DryRunDecision::NeedsBuild { .. }
+        ));
+
+        let missing_sizes = "these 2 paths will be fetched:\n  /nix/store/abc-a\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(missing_sizes),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let download_only =
+            "these 2 paths will be fetched (10.0 MiB download):\n  /nix/store/abc-a\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(download_only),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let unpacked_only =
+            "these 2 paths will be fetched (10.0 MiB unpacked):\n  /nix/store/abc-a\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(unpacked_only),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let duplicate_download =
+            "these 2 paths will be fetched (1.0 MiB download, 2.0 MiB download):\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(duplicate_download),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let with_extra = concat!(
+            "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n",
+            "  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a\n",
+            "some unrecognized trailing section\n",
+        );
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(with_extra),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let path_with_phrase = concat!(
+            "this path will be fetched (1.0 MiB download, 2.0 MiB unpacked):\n",
+            "  /nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-will-be-built\n",
+        );
+        assert_eq!(
+            crate::nix::parse_dry_run_fetch_plan(path_with_phrase),
+            crate::nix::DryRunDecision::FetchAllowed(crate::nix::FetchEstimate {
+                path_count: 1,
+                download_bytes: 1_048_576,
+                unpacked_bytes: 2_097_152,
+            })
+        );
+
+        let mystery = "something unexpected from nix\n";
+        assert!(matches!(
+            crate::nix::parse_dry_run_fetch_plan(mystery),
+            crate::nix::DryRunDecision::UnrecognizedOutput { .. }
+        ));
+
+        let targets = vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-out".to_owned()];
+        let dry_args = crate::nix::build_nix_cached_dry_run_args(&targets);
+        assert_eq!(dry_args[dry_args.len() - 2], "--");
+        let fetch_args = crate::nix::build_nix_cached_fetch_args(&targets);
+        assert_eq!(fetch_args[fetch_args.len() - 2], "--");
+    }
+
+    #[test]
+    fn format_cached_output_paths_formats_single_multi_and_truncated_outputs() {
+        let mut single = std::collections::BTreeMap::new();
+        single.insert("out".to_owned(), "/nix/store/abc-out".to_owned());
+        assert_eq!(crate::nix::format_cached_output_paths(&single), "`/nix/store/abc-out`");
+
+        let mut multi = std::collections::BTreeMap::new();
+        multi.insert("dev".to_owned(), "/nix/store/abc-dev".to_owned());
+        multi.insert("out".to_owned(), "/nix/store/abc-out".to_owned());
+        assert_eq!(
+            crate::nix::format_cached_output_paths(&multi),
+            "`dev`=`/nix/store/abc-dev`, `out`=`/nix/store/abc-out`"
+        );
     }
 }

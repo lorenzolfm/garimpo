@@ -150,6 +150,10 @@ pub mod sql_types {
     pub struct ClientAddress;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "commit_pusher"))]
+    pub struct CommitPusher;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_error"))]
     pub struct CronError;
 
@@ -276,6 +280,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_kind"))]
     pub struct JobKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "job_lease_lane"))]
+    pub struct JobLeaseLane;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_log_chunk_data"))]
@@ -584,6 +592,14 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_arch"))]
     pub struct WorkerArch;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_code_rule"))]
+    pub struct WorkerCodeRule;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_gate_kind"))]
+    pub struct WorkerGateKind;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_os"))]
@@ -939,6 +955,19 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::GitCommit;
+    use super::sql_types::CommitPusher;
+
+    commit_pushes (project_id, head_sha) {
+        project_id -> Int8,
+        head_sha -> GitCommit,
+        pusher -> CommitPusher,
+        recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::CronKey;
     use super::sql_types::PositiveInteger;
     use super::sql_types::CronOutcome;
@@ -1197,6 +1226,35 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::JobName;
+    use super::sql_types::WorkerArch;
+    use super::sql_types::JobKind;
+    use super::sql_types::JobState;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::PositiveBigint;
+
+    job_attempt_resources (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> PositiveSmallint,
+        project_id -> Int8,
+        job_name -> JobName,
+        required_arch -> WorkerArch,
+        job_kind -> JobKind,
+        worker_id -> Int8,
+        outcome -> JobState,
+        is_default_branch -> Bool,
+        from_cache -> Bool,
+        peak_memory_mib -> Nullable<PositiveInteger>,
+        cpu_time_ms -> Nullable<PositiveBigint>,
+        cpu_cores_millicores -> Nullable<PositiveInteger>,
+        wall_time_ms -> Nullable<PositiveBigint>,
+        recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::JobLogStream;
     use super::sql_types::JobLogChunkData;
@@ -1229,6 +1287,24 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::WorkerGateKind;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::NonNegativeBigint;
+
+    job_worker_gate_releases (job_id, worker_id, gate_kind) {
+        job_id -> Int8,
+        worker_id -> Int8,
+        gate_kind -> WorkerGateKind,
+        reason -> Text,
+        release_count -> PositiveSmallint,
+        held_at -> Nullable<Timestamptz>,
+        baseline_disk_free_mib -> Nullable<NonNegativeBigint>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::JobName;
     use super::sql_types::JobKind;
@@ -1241,6 +1317,9 @@ diesel::table! {
     use super::sql_types::CiSummaryMarkdown;
     use super::sql_types::Tautology;
     use super::sql_types::RunPriority;
+    use super::sql_types::JobLeaseLane;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::NonEmptyText;
 
     jobs (id) {
         id -> Int8,
@@ -1275,6 +1354,13 @@ diesel::table! {
         retry_at -> Nullable<Timestamptz>,
         lost_on_workers -> Nullable<Array<Nullable<Text>>>,
         lost_lease_terminal -> Nullable<Tautology>,
+        lease_lane -> Nullable<JobLeaseLane>,
+        require_build_slot -> Nullable<Tautology>,
+        leased_expected_memory_mib -> Nullable<PositiveInteger>,
+        leased_expected_cores_millicores -> Nullable<PositiveInteger>,
+        offered_at -> Nullable<Timestamptz>,
+        offered_to_worker_id -> Nullable<Int8>,
+        placement -> Nullable<NonEmptyText>,
     }
 }
 
@@ -1539,6 +1625,7 @@ diesel::table! {
     use super::sql_types::Sha256;
     use super::sql_types::Tautology;
     use super::sql_types::CiWorkerName;
+    use super::sql_types::WorkerCodeRule;
 
     pairing_tokens (id) {
         id -> Int8,
@@ -1549,6 +1636,8 @@ diesel::table! {
         consumed_at -> Nullable<Timestamptz>,
         consumed -> Nullable<Tautology>,
         machine_name -> Nullable<CiWorkerName>,
+        code_rule -> WorkerCodeRule,
+        code_projects -> Nullable<Array<Nullable<Text>>>,
     }
 }
 
@@ -2017,6 +2106,9 @@ diesel::table! {
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::PositiveSmallint;
     use super::sql_types::JobName;
+    use super::sql_types::WorkerGateKind;
+    use super::sql_types::NonNegativeInteger;
+    use super::sql_types::WorkerCodeRule;
 
     workers (id) {
         id -> Int8,
@@ -2049,6 +2141,28 @@ diesel::table! {
         fallback -> Nullable<Tautology>,
         batch_max_cpu_millicores -> Nullable<PositiveInteger>,
         batch_max_memory_mib -> Nullable<PositiveInteger>,
+        last_eval_lease_promoted -> Nullable<Tautology>,
+        last_cached_lease_promoted -> Nullable<Tautology>,
+        gate_kind -> Nullable<WorkerGateKind>,
+        gate_reason -> Nullable<Text>,
+        gated_since -> Nullable<Timestamptz>,
+        disk_gate_alerted_at -> Nullable<Timestamptz>,
+        headroom_cores_free_millicores -> Nullable<NonNegativeInteger>,
+        headroom_memory_available_mib -> Nullable<NonNegativeInteger>,
+        headroom_root_disk_free_mib -> Nullable<NonNegativeBigint>,
+        headroom_nix_store_disk_free_mib -> Nullable<NonNegativeBigint>,
+        headroom_owner_active -> Nullable<Bool>,
+        headroom_reported_at -> Nullable<Timestamptz>,
+        budget_leasing_enabled -> Nullable<Tautology>,
+        supports_budget_leasing -> Nullable<Tautology>,
+        budget_cores_millicores -> Nullable<PositiveInteger>,
+        budget_memory_mib -> Nullable<PositiveInteger>,
+        budget_max_jobs -> Nullable<PositiveSmallint>,
+        budget_memory_floor_mib -> Nullable<PositiveInteger>,
+        budget_reserved_job_id -> Nullable<Int8>,
+        budget_reserved_skips -> Nullable<PositiveSmallint>,
+        code_rule -> WorkerCodeRule,
+        code_projects -> Nullable<Array<Nullable<Text>>>,
     }
 }
 
@@ -2069,6 +2183,7 @@ diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
+diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
@@ -2081,10 +2196,14 @@ diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
+diesel::joinable!(job_attempt_resources -> jobs (job_id));
+diesel::joinable!(job_attempt_resources -> projects (project_id));
+diesel::joinable!(job_attempt_resources -> workers (worker_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
+diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
+diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
 diesel::joinable!(jobs -> targets (target_id));
-diesel::joinable!(jobs -> workers (worker_id));
 diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_observability_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));

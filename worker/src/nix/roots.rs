@@ -6,6 +6,12 @@ const SERVER_MAGIC: u64 = 0x5452_eecb;
 const SERVE_VERSION: u64 = 0x205;
 const QUERY_VALID_PATHS: u64 = 1;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProtectedPaths {
+    pub drv_present: bool,
+    pub all_outputs_local: bool,
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct GcRoots(std::sync::Arc<tokio::sync::Mutex<Option<Session>>>);
 
@@ -16,21 +22,37 @@ impl GcRoots {
         drv_path: &str,
         outputs: &std::collections::BTreeMap<String, String>,
     ) -> Result<(), super::NixError> {
+        let protected = self.protect_and_check(env, drv_path, outputs).await?;
+        if !protected.drv_present {
+            return Err(super::NixError::MissingDerivation(drv_path.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn protect_and_check(
+        &self,
+        env: &crate::secrets::ScrubbedEnv,
+        drv_path: &str,
+        outputs: &std::collections::BTreeMap<String, String>,
+    ) -> Result<ProtectedPaths, super::NixError> {
+        super::validate_store_path(drv_path)?;
         let io_error = |error: std::io::Error| super::NixError::RootSession(error.to_string());
         let mut guard = self.0.lock().await;
         let session = match guard.as_mut() {
             Some(session) => session,
             None => guard.insert(Session::open(env).await.map_err(io_error)?),
         };
-        let present = session.lock_path(drv_path).await.map_err(io_error)?;
+        let drv_present = session.lock_path(drv_path).await.map_err(io_error)?;
+        let mut all_outputs_local = !outputs.is_empty();
         for path in outputs.values() {
             super::validate_store_path(path)?;
-            session.lock_path(path).await.map_err(io_error)?;
+            let valid = session.lock_path(path).await.map_err(io_error)?;
+            all_outputs_local &= valid;
         }
-        if !present {
-            return Err(super::NixError::MissingDerivation(drv_path.to_owned()));
+        if outputs.is_empty() {
+            assert!(!all_outputs_local);
         }
-        Ok(())
+        Ok(ProtectedPaths { drv_present, all_outputs_local })
     }
 }
 
@@ -231,7 +253,14 @@ while true; do
   [ -s "$TMPDIR/header" ] || exit 0
   size=$(od -An -tu8 -j8 "$TMPDIR/header")
   dd bs=1 count=$(( (size + 7) / 8 * 8 )) of="$TMPDIR/path" 2>/dev/null
-  if [ -f "${0%/*}/missing" ]; then
+  if [ -f "${0%/*}/present-paths" ]; then
+    queried=$(dd bs=1 count="$size" if="$TMPDIR/path" 2>/dev/null)
+    if grep -Fxq -- "$queried" "${0%/*}/present-paths"; then
+      cat "$TMPDIR/header" "$TMPDIR/path"
+    else
+      printf '\000\000\000\000\000\000\000\000'
+    fi
+  elif [ -f "${0%/*}/missing" ]; then
     printf '\000\000\000\000\000\000\000\000'
   else
     cat "$TMPDIR/header" "$TMPDIR/path"

@@ -509,6 +509,9 @@ impl CacheGrpcHarness {
                 labels: labels.clone(),
                 ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                 machine_name: Some(name.to_owned()),
+                code_rule: Some(crate::proto::WorkerCodeRule {
+                    rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                }),
             })
             .await
             .unwrap()
@@ -537,6 +540,8 @@ impl CacheGrpcHarness {
                 labels,
                 max_concurrency: 2,
                 accepting_work: true,
+                budget: None,
+                supports_budget_leasing: false,
             })
             .await
             .unwrap()
@@ -638,7 +643,10 @@ impl CacheGrpcHarness {
 
     async fn lease_job(&mut self, bearer: &str) -> crate::proto::LeasedJobAssignment {
         self.worker
-            .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, bearer))
+            .lease_job(bearer_request(
+                crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+                bearer,
+            ))
             .await
             .unwrap()
             .into_inner()
@@ -2426,8 +2434,9 @@ async fn a_step_with_secrets_waits_for_a_deploy_worker_that_gets_no_cache() {
         .await;
     let run_id = triggered.run.unwrap().id;
     let job_id = triggered.jobs[0].id;
-    let lease =
-        |bearer: &str| bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, bearer);
+    let lease = |bearer: &str| {
+        bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None, lane: None }, bearer)
+    };
     let skipped = harness.worker.lease_job(lease(&ordinary)).await.unwrap().into_inner();
     assert!(skipped.assignment.is_none());
     let request = crate::proto::GetRunRequest { run_id };
@@ -2606,6 +2615,9 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
             labels: Vec::new(),
             ttl: None,
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2629,6 +2641,12 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch: None,
+        gate: None,
+        nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
+        owner_active_cmd: None,
+        nix_gc: None,
+        budget: None,
     };
     let worker = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
         options,
@@ -2652,6 +2670,10 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
             max_concurrency: None,
             labels: Some(crate::proto::LabelList { labels: Vec::new() }),
             drain: None,
+            budget_leasing: None,
+            budget: None,
+            clear_budget: false,
+            code_rule: None,
         })
         .await
         .unwrap();

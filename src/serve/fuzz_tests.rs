@@ -163,6 +163,9 @@ async fn start_worker(
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some(name.to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -188,6 +191,12 @@ async fn start_worker(
         memory_ceiling_mib: garimpo_worker::nix::HOMELAB_2_NIX_DAEMON_CEILING,
         ci_slot_memory_mib: garimpo_worker::options::CI_SLOT_MEMORY_DEFAULT,
         batch,
+        gate: None,
+        nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
+        owner_active_cmd: None,
+        nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_shutdown = shutdown.clone();
@@ -808,6 +817,14 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     assert_eq!(fuzz_still_queued.jobs[0].attempt, 0);
     no_batch_shutdown.cancel();
     no_batch_task.await.unwrap().unwrap();
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: ci_only.id,
+            paused: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
     let priority_ci_run = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -860,6 +877,9 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("priority-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -887,6 +907,8 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -894,8 +916,10 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     let probe_bearer = paired_probe.bearer_token;
 
     let mut probe = async || {
-        let request =
-            bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &probe_bearer);
+        let request = bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &probe_bearer,
+        );
         tokio::time::timeout(std::time::Duration::from_secs(5), worker_client.lease_job(request))
             .await
             .expect("lease poll must skip busy rows")
@@ -931,6 +955,9 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
+                require_build_slot: false,
+                gate_release: None,
+                disk_free_mib: None,
             },
             &probe_bearer,
         ))
@@ -1078,6 +1105,9 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("bounds-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1105,6 +1135,8 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             labels: Vec::new(),
             max_concurrency: 1,
             accepting_work: true,
+            budget: None,
+            supports_budget_leasing: false,
         })
         .await
         .unwrap()
@@ -1112,7 +1144,10 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
     let bearer = paired.bearer_token;
 
     let leased = worker_client
-        .lease_job(bearer_request(crate::proto::LeaseJobRequest { lease_ttl: None }, &bearer))
+        .lease_job(bearer_request(
+            crate::proto::LeaseJobRequest { lease_ttl: None, lane: None },
+            &bearer,
+        ))
         .await
         .unwrap()
         .into_inner()
@@ -2111,6 +2146,9 @@ esac
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("mut-diff-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2141,6 +2179,12 @@ esac
             max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
+        gate: None,
+        nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
+        owner_active_cmd: None,
+        nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(
@@ -2782,6 +2826,9 @@ ci_slot_weight = 3
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("slot-weight-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2813,6 +2860,12 @@ ci_slot_weight = 3
             max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
+        gate: None,
+        nix_daemon_cgroup: None,
+        nix_daemon_observer: None,
+        owner_active_cmd: None,
+        nix_gc: None,
+        budget: None,
     };
     let shutdown = tokio_util::sync::CancellationToken::new();
     let worker_task = tokio::spawn(garimpo_worker::agent::serve_with_runtime(

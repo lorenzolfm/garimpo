@@ -967,6 +967,24 @@ pub(crate) struct ListRunsOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpJobResourceUsageOutput {
+    pub(crate) peak_memory_mib: Option<u32>,
+    pub(crate) cpu_time_ms: Option<u64>,
+    pub(crate) cpu_cores_millicores: Option<u32>,
+    pub(crate) wall_time_ms: Option<u64>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpJobExpectedSizeOutput {
+    pub(crate) memory_mib: u32,
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_sample_count: u32,
+    pub(crate) cores_sample_count: u32,
+    pub(crate) memory_source: String,
+    pub(crate) cores_source: String,
+}
+
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpJobOutput {
     pub(crate) id: i64,
     pub(crate) public_id: String,
@@ -981,6 +999,10 @@ pub(crate) struct McpJobOutput {
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
     pub(crate) summary_markdown: Option<String>,
+    pub(crate) wait_reason: Option<String>,
+    pub(crate) placement: Option<String>,
+    pub(crate) measured_size: Option<McpJobResourceUsageOutput>,
+    pub(crate) expected_size: McpJobExpectedSizeOutput,
     pub(crate) created_at: String,
     pub(crate) started_at: Option<String>,
     pub(crate) stopping_at: Option<String>,
@@ -1063,11 +1085,49 @@ pub(crate) struct McpWorkerCapabilitiesOutput {
 }
 
 #[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerGateOutput {
+    pub(crate) kind: String,
+    pub(crate) reason: String,
+    pub(crate) since: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerHeadroomOutput {
+    pub(crate) cores_free_millicores: Option<u32>,
+    pub(crate) memory_available_mib: Option<u32>,
+    pub(crate) root_disk_free_mib: Option<u64>,
+    pub(crate) nix_store_disk_free_mib: Option<u64>,
+    pub(crate) owner_active: Option<bool>,
+    pub(crate) reported_at: String,
+    pub(crate) age_seconds: u64,
+    pub(crate) stale: bool,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub(crate) struct McpWorkerBudgetOutput {
+    pub(crate) cores_millicores: u32,
+    pub(crate) memory_mib: u32,
+    pub(crate) max_jobs: u16,
+    pub(crate) memory_floor_mib: u32,
+}
+
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "MCP JSON worker summary wire payload exposes independent boolean flags"
+)]
+#[derive(Debug, serde::Serialize)]
 pub(crate) struct McpWorkerOutput {
     pub(crate) id: i64,
     pub(crate) name: String,
     pub(crate) online: bool,
     pub(crate) status: String,
+    pub(crate) gate: Option<McpWorkerGateOutput>,
+    pub(crate) headroom: Option<McpWorkerHeadroomOutput>,
+    pub(crate) budget_leasing: bool,
+    pub(crate) budget: Option<McpWorkerBudgetOutput>,
+    pub(crate) supports_budget_leasing: bool,
+    pub(crate) code_rule: String,
+    pub(crate) code_projects: Option<Vec<String>>,
     pub(crate) os: String,
     pub(crate) arch: String,
     pub(crate) cpu_cores: i32,
@@ -2021,6 +2081,50 @@ pub(crate) async fn execute(
                                             .summary_markdown
                                             .map(database::types::SummaryMarkdown::into_string)
                                     }),
+                                wait_reason: item.wait_reason,
+                                placement: item.job.placement.as_deref().map(str::to_owned),
+                                measured_size: item.measured_size.map(|usage| {
+                                    McpJobResourceUsageOutput {
+                                        peak_memory_mib: usage.peak_memory_mib().map(|v| {
+                                            u32::try_from(*v).unwrap_or_else(|_| {
+                                                unreachable!("PositiveInteger fits in u32")
+                                            })
+                                        }),
+                                        cpu_time_ms: usage.cpu_time_ms().map(|v| {
+                                            u64::try_from(*v).unwrap_or_else(|_| {
+                                                unreachable!("PositiveBigint fits in u64")
+                                            })
+                                        }),
+                                        cpu_cores_millicores: usage.cpu_cores_millicores().map(
+                                            |v| {
+                                                u32::try_from(*v).unwrap_or_else(|_| {
+                                                    unreachable!("PositiveInteger fits in u32")
+                                                })
+                                            },
+                                        ),
+                                        wall_time_ms: usage.wall_time_ms().map(|v| {
+                                            u64::try_from(*v).unwrap_or_else(|_| {
+                                                unreachable!("PositiveBigint fits in u64")
+                                            })
+                                        }),
+                                    }
+                                }),
+                                expected_size: McpJobExpectedSizeOutput {
+                                    memory_mib: item.expected_size.memory_mib(),
+                                    cores_millicores: item.expected_size.cores_millicores(),
+                                    memory_sample_count: item.expected_size.memory_sample_count(),
+                                    cores_sample_count: item.expected_size.cores_sample_count(),
+                                    memory_source: item
+                                        .expected_size
+                                        .memory_source()
+                                        .as_str()
+                                        .to_owned(),
+                                    cores_source: item
+                                        .expected_size
+                                        .cores_source()
+                                        .as_str()
+                                        .to_owned(),
+                                },
                                 created_at: format_timestamp(item.job.created_at),
                                 started_at: item.job.started_at.map(format_timestamp),
                                 stopping_at: item.job.stopping_at.map(format_timestamp),
@@ -2103,15 +2207,88 @@ pub(crate) async fn execute(
             let page = features::mcp::list_workers(pool, visibility, after_id, limit)
                 .await
                 .map_err(ToolCallError::Database)?;
-            let output = ListWorkersOutput {
-                workers: page
-                    .workers
-                    .into_iter()
-                    .map(|item| McpWorkerOutput {
+            let workers = page
+                .workers
+                .into_iter()
+                .map(|item| {
+                    let gate = item.worker.gate().map_err(ToolCallError::Database)?.map(|gate| {
+                        McpWorkerGateOutput {
+                            kind: gate.kind.as_str().to_owned(),
+                            reason: gate.reason.into_string(),
+                            since: format_timestamp(gate.since),
+                        }
+                    });
+                    let headroom = match item.headroom {
+                        database::queries::ci_workers::LiveWorkerHeadroom::Unknown => None,
+                        database::queries::ci_workers::LiveWorkerHeadroom::Stale {
+                            reported_at,
+                            age_seconds,
+                        } => Some(McpWorkerHeadroomOutput {
+                            cores_free_millicores: None,
+                            memory_available_mib: None,
+                            root_disk_free_mib: None,
+                            nix_store_disk_free_mib: None,
+                            owner_active: None,
+                            reported_at: format_timestamp(reported_at),
+                            age_seconds,
+                            stale: true,
+                        }),
+                        database::queries::ci_workers::LiveWorkerHeadroom::Fresh {
+                            headroom,
+                            reported_at,
+                            age_seconds,
+                        } => Some(McpWorkerHeadroomOutput {
+                            cores_free_millicores: headroom.cores_free_millicores().map(|v| {
+                                u32::try_from(*v).unwrap_or_else(|_| {
+                                    unreachable!("NonNegativeInteger fits in u32")
+                                })
+                            }),
+                            memory_available_mib: headroom.memory_available_mib().map(|v| {
+                                u32::try_from(*v).unwrap_or_else(|_| {
+                                    unreachable!("NonNegativeInteger fits in u32")
+                                })
+                            }),
+                            root_disk_free_mib: headroom.root_disk_free_mib().map(|v| {
+                                u64::try_from(*v).unwrap_or_else(|_| {
+                                    unreachable!("NonNegativeBigint fits in u64")
+                                })
+                            }),
+                            nix_store_disk_free_mib: headroom.nix_store_disk_free_mib().map(|v| {
+                                u64::try_from(*v).unwrap_or_else(|_| {
+                                    unreachable!("NonNegativeBigint fits in u64")
+                                })
+                            }),
+                            owner_active: headroom.owner_active(),
+                            reported_at: format_timestamp(reported_at),
+                            age_seconds,
+                            stale: false,
+                        }),
+                    };
+                    let budget =
+                        item.worker.budget().map_err(ToolCallError::Database)?.map(|budget| {
+                            McpWorkerBudgetOutput {
+                                cores_millicores: budget.cores_millicores_u32(),
+                                memory_mib: budget.memory_mib_u32(),
+                                max_jobs: budget.max_jobs_u16(),
+                                memory_floor_mib: budget.memory_floor_mib_u32(),
+                            }
+                        });
+                    Ok(McpWorkerOutput {
                         id: *item.worker.id,
                         name: item.worker.name.into_string(),
                         online: item.worker.status == database::types::WorkerStatus::Online,
                         status: item.worker.status.as_str().to_owned(),
+                        gate,
+                        headroom,
+                        budget_leasing: item.worker.budget_leasing_enabled.is_some(),
+                        budget,
+                        supports_budget_leasing: item.worker.supports_budget_leasing.is_some(),
+                        code_rule: item.worker.code_rule.as_str().to_owned(),
+                        code_projects: item
+                            .worker
+                            .code_projects
+                            .as_ref()
+                            .map(database::types::ci::CodeProjects::to_strings),
                         os: item.worker.os.as_str().to_owned(),
                         arch: item.worker.arch.as_str().to_owned(),
                         cpu_cores: *item.worker.cpu_cores,
@@ -2143,9 +2320,10 @@ pub(crate) async fn execute(
                         created_at: format_timestamp(item.worker.created_at),
                         last_heartbeat_at: format_timestamp(item.worker.last_heartbeat_at),
                     })
-                    .collect(),
-                next_after_id: page.next_after_id.map(|id| *id),
-            };
+                })
+                .collect::<Result<Vec<_>, ToolCallError>>()?;
+            let output =
+                ListWorkersOutput { workers, next_after_id: page.next_after_id.map(|id| *id) };
             Ok(serde_json::to_value(output)
                 .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
         },

@@ -7,7 +7,9 @@ fuzzing and mutation testing, specifies behavior at the edges (overrunning a slo
 and crashes), and records the contract of the pure `scheduler` crate (issues #1 and #9).
 
 The v1 model favors simplicity and predictable scheduling while keeping clean seams so planned
-extensions fit without redefining core terms.
+extensions fit without redefining core terms. For the resource-aware placement design across
+workers (live worker headroom, per-job sizing, and planned budget-based placement), see
+[008-placement.md](008-placement.md).
 
 ## Core Definitions
 
@@ -97,13 +99,120 @@ higher-priority work, with these limits:
 - Aging never decides two leases in a row. After an aged job moves up, the next lease goes by the
   run's own priority. On a worker with one slot, aged and high-priority jobs therefore alternate.
 
-CI jobs and batch jobs are separate queues, and each queue applies these rules on its own.
+CI build slots, Nix evaluations, cached Nix builds, and batch jobs are separate queues (lanes), and
+each queue applies these rules on its own.
 
 This gives a bound. Suppose no job stays active for more than `H` later leases from its queue, with
 `H` at least 1. Once a job is aged and `n` older jobs wait ahead of it in the same queue, it is
 leased within `(n + 1) * (2 * H + 1)` leases. If no aged job is active and aging did not decide the
 last lease, `1 + n * (2 * H + 1)` leases are enough. The bound does not cover a shadow project's job
 while gate work is ready.
+
+### Budget-Based Build Leasing and Skipping
+
+When a non-deploy worker uses budget-based leasing on the `build` lane (see
+[008-placement.md](008-placement.md)), the same lease order (gate before shadow, priority with
+bounded aging, then `created_at` and `id`) governs which jobs are tried first, scanning at most
+`64` eligible queued build jobs (`BUDGET_CANDIDATE_SCAN_MAX`):
+
+- **Head-of-line first:** The highest-order eligible job `J0` is always leased if its expected
+  size fits in both free budget and fresh live headroom, or if `J0` exceeds the worker's whole
+  budget and no other build job is active (provided live available memory is at or above the
+  worker's memory floor).
+- **Bounded backfilling (`K = 4` skips):** If `J0` does not fit right now, smaller jobs behind `J0`
+  are tried in exact lease order so small jobs can run while long builds occupy most of the budget.
+  The worker tracks `(budget_reserved_job_id, budget_reserved_skips)` for the blocked head-of-line
+  job. At most `K = 4` (`WORKER_BUDGET_RESERVATION_AFTER_SKIPS`) smaller jobs may bypass `J0`. Once
+  `4` jobs have skipped `J0`, a **hard reservation** holds for `J0`: the worker leases zero further
+  build jobs until active build jobs finish and `J0` fits (or all active builds drain to zero for
+  an oversized `J0`). At that point at most `budget_max_jobs` (hard cap `32`, default `8`) active
+  builds are running, so once `J0` reaches the head of the queue (with available memory above the
+  floor) it starts within at most `4` additional leases and one drain wave of the currently running
+  builds.
+- **Interaction with priority and aging:** A job behind `J0` that is aged and has priority lower
+  than `high` (so leasing it would use aging or lower the worker's aging ceiling) never backfills
+  past a blocked head-of-line job; it runs when it reaches head-of-line. Consequently, backfilling
+  never consumes the single active aging slot or flips `last_ci_lease_promoted` away from a blocked
+  aged head-of-line job. Because an aged head-of-line job already has effective priority `high` and
+  an older `created_at` than any newly arriving job, at most `K = 4` non-aged jobs can bypass it
+  before the hard reservation drains active jobs and leases it.
+- **Updated aging bound:** Under budget-based leasing (with live available memory at or above the
+  memory floor), each head-of-line aged turn adds at most `K = 4` backfilled leases before the aged
+  job itself is leased. With `H >= 1` as above and `n` older jobs waiting ahead of an aged job in
+  the `build` queue, it is leased within `(n + 1) * (2 * H + K + 1)` leases (for `K = 4`,
+  `(n + 1) * (2 * H + 5)`), or `(K + 1) + n * (2 * H + K + 1)` (`5 + n * (2 * H + 5)`) if no aged
+  job is active and aging did not decide the last lease. In fixed-slot mode (`K = 0`), this reduces
+  identically to `(n + 1) * (2 * H + 1)` and `1 + n * (2 * H + 1)`.
+
+### Offers to a Better Worker
+
+The lease order decides which job a worker is considered for first. Placement
+([008-placement.md](008-placement.md#4-offers-how-long-a-worker-waits-for-a-better-one)) then decides
+whether this worker or a better one gets it. A job that is offered to a better worker is passed over
+by the worker that asked, which goes on with the next job in lease order.
+
+- **Bound:** an offer delays a job by at most 15 seconds per attempt, plus the time until the next
+  able worker asks. After that it is back in its place in the order for every able worker.
+- **Aging:** a job that has been ready for more than one hour is never offered. The aging bounds
+  above count leases of aged jobs, so offers do not change them.
+- **Lanes and slots:** offers reserve nothing. They take no slot in any lane, and each lane keeps
+  its limits.
+- **Budget skips:** passing over an offered job is not a skip and does not count toward `K`. If the
+  worker holds a reservation for the offered job, it keeps the reservation with the same count, and
+  the reservation doesn't block its other jobs while the offer lasts. The worker holds one
+  reservation, so skips of the next job are not counted until the offer ends.
+- **Deploy and batch jobs** are never offered.
+
+A job that every able worker's code rule refuses stays in the queue. It takes no turn from the jobs
+behind it, because the worker that refuses it never sees it.
+
+### Dedicated Lanes
+
+A worker runs four bounded lanes concurrently so evaluations and cached builds do not queue behind
+long builds:
+
+- **Build lane (`build`):** runs real `nix_build` jobs (those evaluated as `not_built` or
+  `unknown`, those with `rebuild = true`, and those demoted via `require_build_slot`) and all
+  `ci.toml` `step` jobs.
+  - In **fixed-slot mode** (the default, and always used for deploy workers, older workers, or
+    workers with unknown/stale headroom), concurrency is `max_concurrency`, reduced by
+    `blocked_ci_slots` during a heavy batch job (minimum `1`).
+  - In **budget mode**, concurrency is governed by the worker's operator-configured CPU/memory
+    budget and fresh live headroom up to `budget_max_jobs` (default `8`, maximum `32`), pausing
+    below `budget_memory_floor_mib` (default `2,048 MiB`). While a heavy batch job holds
+    `blocked_ci_slots > 0`, active build jobs are additionally capped at
+    `max(1, max_concurrency - blocked_ci_slots)`, preserving the exact held-slot bound.
+- **Evaluation lane (`nix_eval`, concurrency 1):** runs at most one `nix_eval` at a time per
+  capable non-deploy worker, independent of busy build slots or held CI slots. Evaluation memory is
+  bounded by the worker's `EvalLimits` (`--memory-ceiling-mib`, default 8,192 MiB ceiling with a
+  25% headroom reserve -> at most 6,144 MiB across 3 sub-workers of 2,048 MiB each, or smaller when
+  configured for the worker pod's limit, alongside `homelab-2`'s 16 GiB shared Nix daemon). Because
+  at most one evaluation runs at once (down from up to `max_concurrency` previously), peak
+  evaluation memory does not increase.
+- **Cached-build lane (`cached_build`, concurrency 2):** runs `nix_build` jobs evaluated as `local`
+  or `cached` with `rebuild = false` and `require_build_slot` unset, independent of busy build
+  slots. The worker decides "already exists" using its own Nix daemon and trusted caches—never from
+  PR-controlled `ci.toml`, flake outputs, or logs:
+  - When `nix-store --serve` (`QueryValidPaths`, locking enabled, substitution disabled) confirms
+    every output path is already valid in the local Nix store, the job succeeds immediately without
+    spawning `nix build`, while still running machine-origin checks and default-branch cache
+    uploads/pinning.
+  - When outputs must be fetched from a trusted cache, the worker first runs
+    `nix build --dry-run --no-link --max-jobs 0 --log-format raw` (30s timeout) and only fetches
+    when zero derivations would be built and the missing closure is within the fetch bounds (at
+    most 256 paths, 256 MiB download, and 1 GiB unpacked, 5m timeout), then realizes with
+    `--max-jobs 0` so the cached lane can never build.
+  - If any output is missing from trusted caches, exceeds the fetch bounds, or fails substitution,
+    the worker releases the lease with `refund_attempt = true` and `require_build_slot = true`.
+    Postgres enforces that `require_build_slot` is monotonic and excludes the job from
+    `cached_build`, so it runs once in a regular build slot and cannot loop.
+- **Batch lane (`batch`, concurrency 1):** runs `fuzz` and `mutation` jobs, yielding to ready build
+  slots when CI build capacity is free and holding CI build slots during heavy batch jobs as before.
+
+Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
+poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
+continue leasing all supported CI kinds into their `max_concurrency` build slots, and new workers
+only activate dedicated lanes once the server advertises `dedicated_lanes` in `HeartbeatResponse`.
 
 ### Nix Roots
 

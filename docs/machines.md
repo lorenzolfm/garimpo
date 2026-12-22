@@ -11,13 +11,15 @@ one-time pairing token and enabling `services.garimpo-worker` with a role preset
 | --- | --- | --- |
 | `maxConcurrency` | `2` | `1` |
 | `availabilityGate.enable` | `false` | `true` |
-| `availabilityGate.maxRootDiskPercent` | unchanged | `85` |
+| `availabilityGate.maxRootDiskPercent` | unchanged | `85` (stops running job) |
+| `availabilityGate.leaseMaxRootDiskPercent` | unchanged | `80` (refuses new leases) |
+| `nixGc` (`min-free` / `max-free`) | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` | `16 GiB` / `48 GiB`, GC at `75%` -> `70%` |
 | NixOS CPU/IO priority | `CPUWeight = 100`, `IOWeight = 100`, `Nice = 0` | `CPUWeight = 10`, `IOWeight = 10`, `Nice = 19`, `idle` scheduling |
 | NixOS `schedule.enable` | `false` | `false` (retries via availability gate timer) |
 | macOS `mode` | `"daemon"` (`launchd.daemons`) | `"agent"` (`launchd.user.agents`) |
 | macOS `alwaysOn` | `true` (`caffeinate -s -i`) | `false` |
 | macOS QoS & Nix caps | `Standard`, `Nice = 0`, uncapped Nix | `Background`, `Nice = 19`, `LowPriorityIO`, `nixCores = 4`, `nixMaxJobs = 1` |
-| macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 85% disk |
+| macOS gate defaults | disabled | AC power (`pmset`), 10m idle (`ioreg`), 80% lease / 85% stop disk |
 
 Leave `preset = null` (the default) to keep every option at its plain module default.
 Any option set by a preset can be overridden directly in your host config.
@@ -76,17 +78,20 @@ services.garimpo-worker = {
 };
 ```
 
-Note: `preset = "workstation"` enables `availabilityGate.enable = true`, which passes
-`--gate-cmd` to `garimpo-worker` in addition to the systemd `ExecCondition` check. Until
-`garimpo-worker` supports `--gate-cmd`, override `availabilityGate.enable = false;` if
-you want workstation CPU/IO priority without the gate flag.
+`preset = "workstation"` enables `availabilityGate.enable = true`. The worker stays
+connected and heartbeats its `gated` state and reason when a check vetoes (instead of
+appearing `online` or silently failing to start). Disk gating uses two ceilings with
+5 percentage points of headroom: `leaseMaxRootDiskPercent` (default `80%`, or
+`maxRootDiskPercent - 5`) refuses new leases, and `maxRootDiskPercent` (default `85%`)
+stops a running job. To keep the Nix store bounded without removing profiles or GC roots,
+`nixGc` configures `nix.settings.min-free` (`16 GiB`) and `max-free` (`48 GiB`) and runs
+`nix-store --gc --max-freed` when disk usage hits `75%` down to `70%`.
 
-Optional workstation overrides: `schedule.enable = true` (off-hours timer),
-`availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`, or
-`availabilityGate.vetoProcesses`.
+Optional workstation overrides: `schedule.enable = true` (off-hours timer with systemd
+`ExecCondition`), `availabilityGate.nvidia.enable = true`, `rootlessPodman.enable = true`,
+or `availabilityGate.vetoProcesses`.
 
-Rebuild with `sudo nixos-rebuild switch` and confirm the host appears online on
-`/machines`.
+Rebuild with `sudo nixos-rebuild switch` and confirm the host appears on `/machines`.
 
 ## 3. macOS (`darwinModules.garimpo-worker`)
 
@@ -111,7 +116,9 @@ services.garimpo-worker = {
 ### Daily-driver MacBook
 
 `preset = "workstation"` defaults to `mode = "agent"` with AC power, 10-minute HID
-idle, and 85% disk gates enabled (ensure `tokenFile` is readable by the logged-in user):
+idle, 80% lease / 85% stop disk gates, and automatic Nix store GC (`75%` -> `70%`, plus
+`min-free = 16 GiB` / `max-free = 48 GiB`) enabled (ensure `tokenFile` is readable by
+the logged-in user):
 
 ```nix
 services.garimpo-worker = {
@@ -122,11 +129,7 @@ services.garimpo-worker = {
 };
 ```
 
-As on NixOS, `availabilityGate.enable = true` passes `--gate-cmd` to `garimpo-worker`;
-override `availabilityGate.enable = false;` until `garimpo-worker` parses `--gate-cmd`.
-
-Rebuild with `sudo darwin-rebuild switch` and confirm the host appears online on
-`/machines`.
+Rebuild with `sudo darwin-rebuild switch` and confirm the host appears on `/machines`.
 
 ## Always-On MacBook Checklist
 

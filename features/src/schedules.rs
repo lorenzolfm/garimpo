@@ -2413,6 +2413,7 @@ memory_mib = 1024
         let token = crate::ci_workers::create_pairing_token(
             &harness.pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
@@ -2844,6 +2845,7 @@ memory_mib = 1024
         let token = crate::ci_workers::create_pairing_token(
             &harness.pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
@@ -3520,22 +3522,23 @@ memory_mib = 4096
             .client
             .batch_execute(
                 "INSERT INTO pairing_tokens (
-                   token_sha256, labels, created_at, expires_at, consumed_at
+                   code_rule, token_sha256, labels, created_at, expires_at, consumed_at
                  ) VALUES (
-                   decode(repeat('44', 32), 'hex'),
+                   'any_run', decode(repeat('44', 32), 'hex'),
                    ARRAY[]::text[],
                    '2026-12-16 00:00:00+00',
                    '2026-12-16 01:00:00+00',
                    '2026-12-16 00:05:00+00'
                  );
                  INSERT INTO workers (
-                   name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
+                   code_rule, name, paired_from_token_id, token_sha256, status, os, arch, cpu_cores,
                    memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
                    cap_docker, labels, max_concurrency, paused, accepting_work,
                    created_at, last_heartbeat_at, revoked_at
                  )
                  SELECT
-                   'worker-shard-test', id, decode(repeat('55', 32), 'hex'), 'online', 'linux',
+                   'any_run', 'worker-shard-test', id, decode(repeat('55', 32), 'hex'),
+                   'online', 'linux',
                    'x86_64', 8, 16384, 102400, TRUE, TRUE, TRUE, FALSE, ARRAY[]::text[],
                    4, FALSE, TRUE, '2026-12-16 00:05:00+00', '2026-12-16 00:05:00+00', NULL
                  FROM pairing_tokens WHERE consumed_at IS NOT NULL;",
@@ -3774,6 +3777,7 @@ memory_mib = 4096
         let token = crate::ci_workers::create_pairing_token(
             &harness.pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
@@ -4017,6 +4021,7 @@ memory_mib = 4096
         let token = crate::ci_workers::create_pairing_token(
             &harness.pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
@@ -4124,6 +4129,7 @@ memory_mib = 4096
         let token = crate::ci_workers::create_pairing_token(
             pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             None,
             database::queries::ci_workers::PairingTokenTtl::try_new(
                 crate::ci_workers::PAIRING_TOKEN_TTL_DEFAULT,
@@ -4202,7 +4208,7 @@ memory_mib = 4096
         let completed = pool
             .write(async move |connection| {
                 database::queries::ci_runs::complete_job_with_summary(
-                    connection, worker_id, job_id, lease_id, &outcome, None, None,
+                    connection, worker_id, job_id, lease_id, &outcome, None, None, None,
                 )
                 .await
             })

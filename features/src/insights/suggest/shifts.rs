@@ -43,6 +43,15 @@ impl Shift {
         found
     }
 
+    pub(super) fn of_jobs(jobs: &[&crate::insights::suggest::holds::FinishedJob]) -> Option<Self> {
+        let samples = jobs
+            .iter()
+            .filter(|job| job.passed && !job.cached)
+            .map(|job| (job.started_at, job.seconds()))
+            .collect();
+        Self::latest(samples, time::Duration::ZERO)
+    }
+
     pub(super) fn of_check(
         inputs: &crate::insights::suggest::SuggestionInputs,
         check: &str,
@@ -77,22 +86,35 @@ impl Shift {
 
 impl CurrentCheck {
     pub(super) fn all(inputs: &crate::insights::suggest::SuggestionInputs) -> Vec<Self> {
-        inputs.check_duration_series.iter().map(|series| Self::of(inputs, series)).collect()
+        let mut jobs_by_check: std::collections::BTreeMap<
+            &str,
+            Vec<&crate::insights::suggest::holds::FinishedJob>,
+        > = std::collections::BTreeMap::new();
+        for run in &inputs.completed_runs {
+            for job in &run.jobs {
+                jobs_by_check.entry(job.check_name.as_str()).or_default().push(job);
+            }
+        }
+        inputs
+            .check_duration_series
+            .iter()
+            .map(|series| {
+                let jobs =
+                    jobs_by_check.get(series.check_name.as_str()).map_or(&[][..], Vec::as_slice);
+                Self::of(jobs, series)
+            })
+            .collect()
     }
 
     fn of(
-        inputs: &crate::insights::suggest::SuggestionInputs,
+        jobs: &[&crate::insights::suggest::holds::FinishedJob],
         series: &crate::performance::CheckDurationSeries,
     ) -> Self {
         let mut series = series.clone();
-        let shift = Shift::of_check(inputs, &series.check_name);
+        let shift = Shift::of_jobs(jobs);
         if let Some(shift) = &shift {
-            let recent: Vec<_> = inputs
-                .completed_runs
-                .iter()
-                .flat_map(|run| &run.jobs)
-                .filter(|job| job.check_name == series.check_name && job.started_at >= shift.since)
-                .collect();
+            let recent: Vec<_> =
+                jobs.iter().copied().filter(|job| job.started_at >= shift.since).collect();
             let seconds: Vec<f64> = recent.iter().map(|job| job.seconds()).collect();
             let cached = recent.iter().filter(|job| job.cached).count();
             assert!(seconds.len() - cached >= RECENT_RUNS_MIN);

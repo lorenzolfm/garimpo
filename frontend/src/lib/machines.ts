@@ -1,11 +1,48 @@
 import type { StatusTone } from "$lib/components/ui";
 
-export type WorkerStatusName = "online" | "offline" | "draining" | "revoked" | "unknown";
+export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
+
+export type WorkerGateView = {
+  kind: string;
+  reason: string;
+  since: string | null;
+};
+
+export type WorkerHeadroomView = {
+  coresFreeMillicores: number | null;
+  memoryAvailableMib: number | null;
+  rootDiskFreeMib: string | null;
+  nixStoreDiskFreeMib: string | null;
+  ownerActive: boolean | null;
+  reportedAt: string | null;
+  stale: boolean;
+};
+
+export type WorkerBudgetView = {
+  coresMillicores: number;
+  memoryMib: number;
+  maxJobs: number;
+  memoryFloorMib: number;
+};
+
+export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
+export type CodeRuleKind = (typeof CODE_RULE_KINDS)[number];
+
+export type CodeRuleView = {
+  kind: CodeRuleKind;
+  projects: string[];
+};
 
 export type WorkerView = {
   id: string;
   name: string;
   status: WorkerStatusName;
+  gate?: WorkerGateView | null;
+  headroom?: WorkerHeadroomView | null;
+  budgetLeasing?: boolean;
+  budget?: WorkerBudgetView | null;
+  supportsBudgetLeasing?: boolean;
+  codeRule?: CodeRuleView;
   os: string;
   arch: string;
   cpuCores: number;
@@ -44,6 +81,7 @@ export type OnboardingPreset = "dedicated" | "workstation";
 
 export type FleetSummary = {
   online: number;
+  gated: number;
   draining: number;
   paused: number;
   offline: number;
@@ -67,6 +105,10 @@ export const MACOS_ALWAYS_ON_ALL_COMMANDS = [
   MACOS_ALWAYS_ON_AC_COMMANDS,
   MACOS_ALWAYS_ON_VERIFY_COMMANDS,
 ].join("\n");
+
+export const CODE_PROJECTS_COUNT_MAX = 64;
+export const CODE_PROJECTS_INPUT_MAX = CODE_PROJECTS_COUNT_MAX * (WORKER_NAME_SIZE_MAX + 2);
+export const CODE_RULE_DEFAULT: CodeRuleView = { kind: "named-projects", projects: [] };
 
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
@@ -120,6 +162,49 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
     seen.add(label);
   }
   return { ok: true, value: items };
+}
+
+export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+  const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
+  if (kind === undefined) {
+    return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
+    return { ok: false, problem: "Accepted projects input is too long." };
+  }
+  const projects = rawProjects
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (kind !== "named-projects") {
+    return projects.length === 0
+      ? { ok: true, value: { kind, projects } }
+      : { ok: false, problem: "Projects can be named only with the “only projects” rule." };
+  }
+  if (projects.length > CODE_PROJECTS_COUNT_MAX) {
+    return { ok: false, problem: `At most ${CODE_PROJECTS_COUNT_MAX} projects are allowed.` };
+  }
+  const invalid = projects.find(
+    (slug) => slug.length > WORKER_NAME_SIZE_MAX || !WORKER_NAME_PATTERN.test(slug),
+  );
+  if (invalid !== undefined) {
+    return { ok: false, problem: `Invalid project slug "${invalid}".` };
+  }
+  if (new Set(projects).size !== projects.length) {
+    return { ok: false, problem: "Accepted projects must be unique." };
+  }
+  return { ok: true, value: { kind, projects } };
+}
+
+export function formatCodeRule(rule: CodeRuleView): string {
+  switch (rule.kind) {
+    case "any-run":
+      return "any run";
+    case "person-pushed":
+      return "commits a person pushed";
+    case "named-projects":
+      return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
+  }
 }
 
 const SLOTS_RANGE_PROBLEM =
@@ -182,6 +267,7 @@ export function workerStatusTone(status: WorkerStatusName): StatusTone {
   switch (status) {
     case "online":
       return "ok";
+    case "gated":
     case "draining":
       return "warning";
     case "revoked":
@@ -204,6 +290,89 @@ export function formatMib(mib: number | string): string {
     return `${(value / 1024).toFixed(1)} GiB`;
   }
   return `${value} MiB`;
+}
+
+export function formatMillicores(millicores: number | null | undefined): string {
+  if (
+    millicores === null ||
+    millicores === undefined ||
+    !Number.isFinite(millicores) ||
+    millicores < 0
+  ) {
+    return "unknown";
+  }
+  return `${(millicores / 1000).toFixed(1)}c`;
+}
+
+export type WorkerHeadroomSummary = {
+  primary: string;
+  secondary: string | null;
+  stale: boolean;
+  known: boolean;
+};
+
+export function formatWorkerHeadroom(
+  headroom: WorkerHeadroomView | null | undefined,
+  now: Date = new Date(),
+): WorkerHeadroomSummary {
+  if (headroom === null || headroom === undefined) {
+    return { primary: "unknown", secondary: null, stale: false, known: false };
+  }
+  const age = formatRelativeTime(headroom.reportedAt, now);
+  if (headroom.stale) {
+    return {
+      primary: "unknown (stale)",
+      secondary: headroom.reportedAt !== null ? `last reported ${age}` : null,
+      stale: true,
+      known: false,
+    };
+  }
+  const cores =
+    headroom.coresFreeMillicores === null
+      ? "cores unknown"
+      : `${formatMillicores(headroom.coresFreeMillicores)} free`;
+  const mem =
+    headroom.memoryAvailableMib === null
+      ? "mem unknown"
+      : `${formatMib(headroom.memoryAvailableMib)} avail`;
+  const details: string[] = [];
+  if (headroom.rootDiskFreeMib !== null) {
+    details.push(`root ${formatMib(headroom.rootDiskFreeMib)}`);
+  }
+  if (headroom.nixStoreDiskFreeMib !== null) {
+    details.push(`store ${formatMib(headroom.nixStoreDiskFreeMib)}`);
+  }
+  if (headroom.ownerActive !== null) {
+    details.push(headroom.ownerActive ? "owner active" : "owner away");
+  }
+  if (headroom.reportedAt !== null) {
+    details.push(age);
+  }
+  return {
+    primary: `${cores} · ${mem}`,
+    secondary: details.length > 0 ? details.join(" · ") : null,
+    stale: false,
+    known: true,
+  };
+}
+
+export function formatWorkerBudget(
+  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing">,
+): string | null {
+  if (worker.budget === null || worker.budget === undefined) {
+    return null;
+  }
+  const summary =
+    `${formatMillicores(worker.budget.coresMillicores)} · ` +
+    `${formatMib(worker.budget.memoryMib)} · max ${worker.budget.maxJobs} · ` +
+    `floor ${formatMib(worker.budget.memoryFloorMib)}`;
+  if (!worker.budgetLeasing) {
+    return `fixed slots (saved ${summary})`;
+  }
+  if (worker.supportsBudgetLeasing === false) {
+    return `budget waiting on worker upgrade (${summary})`;
+  }
+  return `budget ${summary}`;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {
@@ -511,11 +680,8 @@ export function buildWorkerNixosSnippet(
     `  preset = "${validPreset}";`,
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
+    "};",
   ];
-  if (validPreset === "workstation") {
-    lines.push("  availabilityGate.enable = false;");
-  }
-  lines.push("};");
   return lines.join("\n");
 }
 
@@ -538,9 +704,6 @@ export function buildWorkerDarwinSnippet(
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
-  if (validPreset === "workstation") {
-    lines.push("  availabilityGate.enable = false;");
-  }
   lines.push("};");
   return lines.join("\n");
 }
@@ -587,7 +750,12 @@ export function effectiveBlockedCiSlots(
 }
 
 export function canManageWorker(worker: Pick<WorkerView, "status">): boolean {
-  return worker.status === "online" || worker.status === "offline" || worker.status === "draining";
+  return (
+    worker.status === "online" ||
+    worker.status === "gated" ||
+    worker.status === "offline" ||
+    worker.status === "draining"
+  );
 }
 
 export function nextRevokeFocusTargetId(
@@ -648,6 +816,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     `workers count ${workers.length} exceeds bound ${FLEET_SUMMARY_WORKERS_MAX}`,
   );
   let online = 0;
+  let gated = 0;
   let draining = 0;
   let paused = 0;
   let offline = 0;
@@ -669,6 +838,13 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         if (!worker.paused && worker.acceptingWork) {
           readySlots += Math.max(0, worker.maxConcurrency - effectiveBlockedCiSlots(worker));
         }
+        break;
+      case "gated":
+        gated += 1;
+        if (worker.paused) {
+          paused += 1;
+        }
+        totalSlots += worker.maxConcurrency;
         break;
       case "draining":
         draining += 1;
@@ -694,8 +870,8 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
 
   assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
   assertInvariant(
-    online + draining + offline <= workers.length,
+    online + gated + draining + offline <= workers.length,
     "active status counts must not exceed worker count",
   );
-  return { online, draining, paused, offline, totalSlots, readySlots };
+  return { online, gated, draining, paused, offline, totalSlots, readySlots };
 }

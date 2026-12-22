@@ -44,9 +44,13 @@
   import {
     buildRunsUrl,
     formatDuration,
+    formatJobExpectedSize,
+    formatJobMeasuredSize,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    groupWaitReasons,
+    queuedWaitJobs,
     runPriorityLabel,
     shortSha,
     stateTone,
@@ -207,6 +211,7 @@
 
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
+  const waitingJobs = $derived(queuedWaitJobs(jobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -1279,6 +1284,24 @@
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
     </AlertBanner>
   {/if}
+  {#if waitingJobs.length > 0}
+    <AlertBanner
+      tone="warning"
+      title={waitingJobs.length === 1
+        ? `Job ${waitingJobs[0].name} is waiting for a worker`
+        : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      class="wrap-anywhere"
+    >
+      <ul class="space-y-1 font-mono text-xs">
+        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
+          <li>
+            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
+            {" "}{group.reason}
+          </li>
+        {/each}
+      </ul>
+    </AlertBanner>
+  {/if}
   {#if cargoCacheSummary}
     {@const firstCacheJob = cargoCacheSummary.jobs[0].job}
     {@const work = externalWork(cargoCacheSummary.totalExternal)}
@@ -1602,6 +1625,11 @@
           <span class="truncate">· {sidebarWorker}</span>
         {/if}
       </div>
+      {#if job.state === "queued" && job.waitReason}
+        <p class="truncate font-mono text-[11px] text-status-warning-text" title={job.waitReason}>
+          {job.waitReason}
+        </p>
+      {/if}
     </Button>
   {/snippet}
 
@@ -1892,6 +1920,38 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.placement}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
+                     text-[11px] text-fg-secondary"
+            >
+              <span class="text-fg-muted">placement:</span>
+              {selectedJob.placement}
+            </p>
+          {/if}
+          {#if selectedJob.measuredSize || selectedJob.expectedSize}
+            <div
+              class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle
+                     bg-surface-subtle/60 px-5 py-2 font-mono text-[11px] text-fg-secondary"
+            >
+              <span>
+                <span class="text-fg-muted">measured:</span>
+                {formatJobMeasuredSize(selectedJob.measuredSize)}
+              </span>
+              <span>
+                <span class="text-fg-muted">expected:</span>
+                {formatJobExpectedSize(selectedJob.expectedSize)}
+              </span>
+            </div>
+          {/if}
+          {#if selectedJob.state === "queued" && selectedJob.waitReason}
+            <div
+              class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5
+                     font-mono text-xs text-status-warning-text"
+            >
+              {selectedJob.waitReason}
+            </div>
+          {/if}
           {#if selectedJob.replacedByRunId}
             <a
               class="block px-4 py-3 text-xs text-accent hover:underline"

@@ -21,10 +21,14 @@ const MIB: u64 = 1024 * 1024;
 pub const FLAKE_CACHE_ENTRIES_MAX: usize = 512;
 pub const FLAKE_PROBE_CONCURRENCY_MAX: usize = 2;
 const FLAKE_PROBE_TASKS_MAX: usize = 8;
+pub const NIX_EVAL_LANES: u16 = 1;
+pub const NIX_CACHED_BUILD_LANES: u16 = 2;
 
 const _: () = assert!(FLAKE_CACHE_ENTRIES_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX <= FLAKE_PROBE_TASKS_MAX);
+const _: () = assert!(NIX_EVAL_LANES > 0);
+const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -325,9 +329,15 @@ pub struct Context {
     pub github_token: Option<Token>,
     pub shutdown: tokio_util::sync::CancellationToken,
     pub draining: std::sync::atomic::AtomicBool,
+    pub dedicated_lanes: std::sync::atomic::AtomicBool,
+    pub dedicated_lanes_wake: tokio::sync::Notify,
     pub active_jobs: std::sync::atomic::AtomicU32,
     pub slots: std::sync::Arc<crate::slots::SlotPool>,
     pub local_work: crate::local_work::LocalWork,
+    pub gate: std::sync::Arc<crate::gate::GateController>,
+    pub headroom: crate::headroom::HeadroomSampler,
+    pub nix_gc: crate::nix_gc::NixGc,
+    pub has_nix: bool,
 }
 
 impl Context {
@@ -462,7 +472,7 @@ async fn memory_mib() -> Result<u32, std::io::Error> {
         .ok_or_else(|| std::io::Error::other("memory size out of range"))
 }
 
-fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
+pub(crate) fn disk_free_mib(path: &std::path::Path) -> Result<u64, std::io::Error> {
     let stat = rustix::fs::statvfs(path)?;
     Ok(stat.f_bavail.saturating_mul(stat.f_frsize) / MIB)
 }
@@ -679,6 +689,13 @@ async fn credential(
         labels: options.labels.clone(),
         max_concurrency: u32::from(options.max_concurrency.get()),
         accepting_work: true,
+        budget: options.budget.map(|budget| crate::proto::WorkerBudget {
+            cores_millicores: budget.cores_millicores.get(),
+            memory_mib: budget.memory_mib.get(),
+            max_jobs: Some(u32::from(budget.max_jobs.get())),
+            memory_floor_mib: Some(budget.memory_floor_mib.get()),
+        }),
+        supports_budget_leasing: !options.is_deploy_worker(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let paired = client.pair(request).await.map_err(Error::Pair)?.into_inner();
@@ -704,17 +721,41 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
         (has_capacity, roots.snapshot())
     };
     let blocked = context.slots.blocked_snapshot();
+    let veto = context.gate.current_veto();
+    let headroom = context.headroom.sample(veto.as_ref()).await;
+    let accepting_work =
+        !context.draining.load(std::sync::atomic::Ordering::Relaxed) && veto.is_none();
     let mut request = tonic::Request::new(crate::proto::HeartbeatRequest {
         hardware: Some(hardware),
         capabilities: Some(capabilities),
-        accepting_work: !context.draining.load(std::sync::atomic::Ordering::Relaxed),
+        accepting_work,
         active_jobs: context.active_jobs.load(std::sync::atomic::Ordering::Relaxed),
         blocked_ci_slots: u32::from(blocked.blocked_ci_slots),
         blocked_ci_slots_by: blocked.held_by,
         rooted_run_ids: rooted.keys().copied().collect(),
+        gate: veto.as_ref().map(crate::gate::GateVeto::to_proto),
+        headroom,
+        supports_budget_leasing: !context.options.is_deploy_worker(),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();
+    if !context.options.is_deploy_worker()
+        && let Some(raw_limit) = response.build_concurrency_limit
+    {
+        let limit = u16::try_from(raw_limit).unwrap_or(u16::MAX);
+        if let Some(applied) = context.slots.set_ci_concurrency_limit(limit) {
+            tracing::info!(
+                build_concurrency_limit = applied,
+                "updated build concurrency limit from server heartbeat"
+            );
+        }
+    }
+    let had_dedicated_lanes = context
+        .dedicated_lanes
+        .swap(response.dedicated_lanes, std::sync::atomic::Ordering::Relaxed);
+    if response.dedicated_lanes && !had_dedicated_lanes {
+        context.dedicated_lanes_wake.notify_waiters();
+    }
     let capacity_restored = {
         let mut roots = context.nix_roots.lock().await;
         roots.release(&rooted, &response.release_rooted_run_ids);
@@ -753,8 +794,9 @@ async fn heartbeats(context: std::sync::Arc<Context>, probe: Probe) -> Result<()
     }
 }
 
-async fn lease(
+async fn lease_in_lane(
     context: &Context,
+    lane: Option<crate::proto::lease_lane_input::Lane>,
 ) -> Result<Option<crate::proto::LeasedJobAssignment>, tonic::Status> {
     let ttl = context.options.lease_ttl;
     let mut request = tonic::Request::new(crate::proto::LeaseJobRequest {
@@ -762,9 +804,29 @@ async fn lease(
             seconds: i64::try_from(ttl.as_secs()).unwrap_or(i64::MAX),
             nanos: 0,
         }),
+        lane: lane.map(|lane| crate::proto::LeaseLaneInput { lane: Some(lane) }),
     });
     request.set_timeout(RPC_TIMEOUT);
     Ok(context.client.clone().lease_job(request).await?.into_inner().assignment)
+}
+
+async fn wait_dedicated_lanes(context: &Context) -> bool {
+    loop {
+        if context.shutdown.is_cancelled() {
+            return false;
+        }
+        let notified = context.dedicated_lanes_wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed) {
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => return false,
+            () = notified => {},
+        }
+    }
 }
 
 async fn pause(context: &Context, duration: std::time::Duration) {
@@ -774,10 +836,58 @@ async fn pause(context: &Context, duration: std::time::Duration) {
     }
 }
 
+async fn gate_monitor(context: std::sync::Arc<Context>) {
+    let Some(interval) = context.gate.interval() else {
+        return;
+    };
+    loop {
+        tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => return,
+            () = tokio::time::sleep(interval) => {},
+        }
+        let has_active = context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) > 0;
+        let changed = context.gate.poll_once(has_active).await;
+        if changed {
+            context.request_heartbeat();
+        }
+        if context.has_nix
+            && context.active_jobs.load(std::sync::atomic::Ordering::Relaxed) == 0
+            && context
+                .gate
+                .current_veto()
+                .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
+        {
+            let collected = context
+                .nix_gc
+                .maybe_collect(
+                    &context.options.state_dir,
+                    &context.runtime_env,
+                    "nix-store",
+                    &context.shutdown,
+                )
+                .await;
+            if collected {
+                let rechecked = context.gate.poll_once(false).await;
+                if rechecked {
+                    context.request_heartbeat();
+                }
+            }
+        }
+    }
+}
+
 async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> {
     while !context.shutdown.is_cancelled() {
         if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
             pause(&context, context.poll_every).await;
+            continue;
+        }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
             continue;
         }
         if !context.nix_daemon_ready(slot).await {
@@ -792,13 +902,19 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
             () = context.shutdown.cancelled() => break,
             turn = context.local_work.share() => turn,
         };
-        if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
+        {
             drop(turn);
             drop(permit);
             pause(&context, context.poll_every).await;
             continue;
         }
-        match lease(&context).await {
+        let lane = context
+            .dedicated_lanes
+            .load(std::sync::atomic::Ordering::Relaxed)
+            .then_some(crate::proto::lease_lane_input::Lane::Build(()));
+        match lease_in_lane(&context, lane).await {
             Ok(Some(mut assignment)) => {
                 if context.options.is_deploy_worker() {
                     if let Some(reason) = crate::job::deploy_refusal(&assignment) {
@@ -820,10 +936,27 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                 }
                 let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
                 context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let outcome = crate::job::run(&context, assignment, turn).await;
+                let outcome = crate::job::run(
+                    &context,
+                    assignment,
+                    turn,
+                    crate::job::BuildSlotMode::BuildSlot,
+                )
+                .await;
                 context.local_work.reap_if_idle();
                 context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 drop(permit);
+                if context.has_nix {
+                    context
+                        .nix_gc
+                        .maybe_collect(
+                            &context.options.state_dir,
+                            &context.runtime_env,
+                            "nix-store",
+                            &context.shutdown,
+                        )
+                        .await;
+                }
                 if job_kind == Some(crate::proto::JobKind::NixBuild)
                     && !context.nix_roots.lock().await.is_empty()
                 {
@@ -842,6 +975,186 @@ async fn slot(context: std::sync::Arc<Context>, slot: u16) -> Result<(), Error> 
                 drop(turn);
                 drop(permit);
                 tracing::warn!(slot, %status, "leasing a job failed; trying again");
+                pause(&context, RETRY_AFTER).await;
+            },
+        }
+    }
+    Ok(())
+}
+
+async fn eval_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(), Error> {
+    while !context.shutdown.is_cancelled() {
+        if !wait_dedicated_lanes(&context).await {
+            break;
+        }
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
+            continue;
+        }
+        if !context.nix_daemon_ready(lane_slot).await {
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        if !context.nix_roots.lock().await.has_capacity() {
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        let turn = tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => break,
+            turn = context.local_work.share() => turn,
+        };
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
+        {
+            drop(turn);
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        match lease_in_lane(&context, Some(crate::proto::lease_lane_input::Lane::NixEval(()))).await
+        {
+            Ok(Some(assignment)) => {
+                let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
+                if job_kind != Some(crate::proto::JobKind::NixEval) {
+                    tracing::error!(
+                        lane_slot,
+                        ?job_kind,
+                        "garimpo leased a non-eval job to the nix_eval lane; releasing lease"
+                    );
+                    drop(turn);
+                    crate::job::refuse(&context, &assignment).await;
+                    pause(&context, context.poll_every).await;
+                    continue;
+                }
+                context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let outcome = crate::job::run(
+                    &context,
+                    assignment,
+                    turn,
+                    crate::job::BuildSlotMode::BuildSlot,
+                )
+                .await;
+                context.local_work.reap_if_idle();
+                context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if outcome == crate::job::RunOutcome::RequeuedNoNixRoots {
+                    pause(&context, context.poll_every).await;
+                }
+            },
+            Ok(None) => {
+                drop(turn);
+                pause(&context, context.poll_every).await;
+            },
+            Err(status) => {
+                drop(turn);
+                tracing::warn!(lane_slot, %status, "leasing a nix_eval job failed; trying again");
+                pause(&context, RETRY_AFTER).await;
+            },
+        }
+    }
+    Ok(())
+}
+
+async fn cached_build_lane(context: std::sync::Arc<Context>, lane_slot: u16) -> Result<(), Error> {
+    while !context.shutdown.is_cancelled() {
+        if !wait_dedicated_lanes(&context).await {
+            break;
+        }
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed) {
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        if context.gate.is_vetoed() {
+            context
+                .gate
+                .wait_until_available_or_shutdown(&context.shutdown, context.poll_every)
+                .await;
+            continue;
+        }
+        if !context.nix_daemon_ready(lane_slot).await {
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        let turn = tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => break,
+            turn = context.local_work.share() => turn,
+        };
+        if context.draining.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed)
+            || !context.gate.check_before_lease(&context.heartbeat_wake).await
+        {
+            drop(turn);
+            pause(&context, context.poll_every).await;
+            continue;
+        }
+        match lease_in_lane(&context, Some(crate::proto::lease_lane_input::Lane::CachedBuild(())))
+            .await
+        {
+            Ok(Some(assignment)) => {
+                let job_kind = assignment.job.as_ref().map(crate::proto::Job::kind);
+                if job_kind != Some(crate::proto::JobKind::NixBuild) {
+                    tracing::error!(
+                        lane_slot,
+                        ?job_kind,
+                        "garimpo leased a non-build job to the cached_build lane; releasing lease"
+                    );
+                    drop(turn);
+                    crate::job::refuse(&context, &assignment).await;
+                    pause(&context, context.poll_every).await;
+                    continue;
+                }
+                context.active_jobs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let outcome = crate::job::run(
+                    &context,
+                    assignment,
+                    turn,
+                    crate::job::BuildSlotMode::CachedOnly,
+                )
+                .await;
+                context.local_work.reap_if_idle();
+                context.active_jobs.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                if context.has_nix && outcome == crate::job::RunOutcome::Finished {
+                    context
+                        .nix_gc
+                        .maybe_collect(
+                            &context.options.state_dir,
+                            &context.runtime_env,
+                            "nix-store",
+                            &context.shutdown,
+                        )
+                        .await;
+                }
+                if outcome == crate::job::RunOutcome::Finished
+                    && !context.nix_roots.lock().await.is_empty()
+                {
+                    context.request_heartbeat();
+                }
+                if outcome == crate::job::RunOutcome::RequeuedNeedsBuildSlot {
+                    tracing::debug!(
+                        lane_slot,
+                        "demoted cached_build lease back to regular build slot queue"
+                    );
+                }
+            },
+            Ok(None) => {
+                drop(turn);
+                pause(&context, context.poll_every).await;
+            },
+            Err(status) => {
+                drop(turn);
+                tracing::warn!(
+                    lane_slot,
+                    %status,
+                    "leasing a cached nix_build job failed; trying again"
+                );
                 pause(&context, RETRY_AFTER).await;
             },
         }
@@ -942,7 +1255,29 @@ pub async fn serve_with_runtime(
     let bearer = credential(&options, &channel, probe).await?;
     let github_token = options.github_token_file.as_deref().map(read_token).transpose()?;
     let git_cache_dir = options.state_dir.join(CACHE_DIR).join(GIT_CACHE_DIR);
-    let slots_pool = crate::slots::SlotPool::new(options.max_concurrency, batch_lane.is_some());
+    let max_poller_slots = if options.is_deploy_worker() {
+        options.max_concurrency
+    } else {
+        std::num::NonZeroU16::new(
+            options.max_concurrency.get().max(crate::options::BUDGET_MAX_JOBS_MAX),
+        )
+        .unwrap_or_else(|| unreachable!("BUDGET_MAX_JOBS_MAX is positive"))
+    };
+    let slots_pool = crate::slots::SlotPool::with_poller_cap(
+        options.max_concurrency,
+        max_poller_slots,
+        batch_lane.is_some(),
+    );
+    let gate = std::sync::Arc::new(crate::gate::GateController::new(options.gate.clone()));
+    let headroom = crate::headroom::HeadroomSampler::new(
+        host.cpu_cores().get(),
+        probe.nix,
+        options.nix_daemon_cgroup.clone(),
+        options.owner_active_cmd.clone(),
+    )
+    .with_nix_daemon_observer(options.nix_daemon_observer.clone());
+    let nix_gc = crate::nix_gc::NixGc::new(options.nix_gc);
+    gate.check_initial().await;
     let context = std::sync::Arc::new(Context {
         client: crate::proto::worker_service_client::WorkerServiceClient::with_interceptor(
             channel, bearer,
@@ -963,10 +1298,16 @@ pub async fn serve_with_runtime(
         flake_probes: FlakeProbeTasks::default(),
         github_token,
         draining: std::sync::atomic::AtomicBool::new(false),
+        dedicated_lanes: std::sync::atomic::AtomicBool::new(false),
+        dedicated_lanes_wake: tokio::sync::Notify::new(),
         shutdown,
         active_jobs: std::sync::atomic::AtomicU32::new(0),
         slots: slots_pool,
         local_work,
+        gate,
+        headroom,
+        nix_gc,
+        has_nix: probe.nix,
         options,
     });
     loop {
@@ -992,11 +1333,24 @@ pub async fn serve_with_runtime(
     } else {
         context.options.max_concurrency.get()
     };
+    let poller_slots = if context.batch.is_some() {
+        max_poller_slots.get().saturating_add(1)
+    } else {
+        max_poller_slots.get()
+    };
+    let eval_lanes =
+        if probe.nix_eval_jobs && !context.options.is_deploy_worker() { NIX_EVAL_LANES } else { 0 };
+    let cached_lanes =
+        if probe.nix && !context.options.is_deploy_worker() { NIX_CACHED_BUILD_LANES } else { 0 };
     tracing::info!(
         name = context.options.name,
         server = context.options.server,
         slots = total_slots,
         ci_slots = context.options.max_concurrency.get(),
+        budget_slots_cap = max_poller_slots.get(),
+        eval_lanes,
+        cached_build_lanes = cached_lanes,
+        dedicated_lanes = context.dedicated_lanes.load(std::sync::atomic::Ordering::Relaxed),
         ci_slot_memory_mib = context.options.ci_slot_memory_mib.get(),
         command = context.options.command.join(" "),
         nix = probe.nix,
@@ -1007,11 +1361,24 @@ pub async fn serve_with_runtime(
         "garimpo-worker is online and leasing jobs"
     );
     let mut slots = tokio::task::JoinSet::new();
-    for index in 0..total_slots {
+    for index in 0..poller_slots {
         slots.spawn(slot(std::sync::Arc::clone(&context), index));
+    }
+    for index in 0..eval_lanes {
+        slots.spawn(eval_lane(std::sync::Arc::clone(&context), poller_slots.saturating_add(index)));
+    }
+    for index in 0..cached_lanes {
+        slots.spawn(cached_build_lane(
+            std::sync::Arc::clone(&context),
+            poller_slots.saturating_add(eval_lanes).saturating_add(index),
+        ));
     }
     let mut beating = tokio::task::JoinSet::new();
     beating.spawn(heartbeats(std::sync::Arc::clone(&context), probe));
+    let gate_task = context
+        .gate
+        .is_configured()
+        .then(|| tokio::spawn(gate_monitor(std::sync::Arc::clone(&context))));
     let mut slot_result = Ok(());
     while let Some(joined) = slots.join_next().await {
         if let Err(error) = joined.map_err(Error::Task).flatten() {
@@ -1020,6 +1387,9 @@ pub async fn serve_with_runtime(
         }
     }
     context.shutdown.cancel();
+    if let Some(task) = gate_task {
+        task.await.map_err(Error::Task)?;
+    }
     context.flake_probes.drain().await;
     assert_eq!(beating.len(), 1, "beating JoinSet must hold the heartbeat task");
     let Some(joined) = beating.join_next().await else {
