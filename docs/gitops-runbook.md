@@ -93,6 +93,7 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[defaults]` | `trusted_authors` | No | — | Non-empty list of GitHub logins trusted to trigger runs. |
 | `[defaults]` | `allow_forks` | No | `false` | Fail-closed default: `false`. |
 | `[defaults]` | `default_labels` | No | `[]` | Default worker labels required by jobs. |
+| `[defaults]` | `hold_bot_pull_requests` | No | `false` | Default for `hold_bot_pull_requests` of each project. |
 | `[defaults]` | `cache` | No | — | Default Garimpo binary cache name, e.g. `"main"`. |
 | `[[projects]]` | `repo` | **Yes** | — | `"owner/name"` format. |
 | `[[projects]]` | `github_repo_id` | No | Auto-resolved | Optional positive numeric GitHub repository ID; resolved from the GitHub App installation and logged when omitted. |
@@ -101,10 +102,11 @@ WHERE EXISTS (SELECT FROM unnest(trusted_authors) AS author WHERE author LIKE '%
 | `[[projects]]` | `trusted_authors` | Unless in `[defaults]` | `[defaults]` | Must be non-empty (fail-closed). |
 | `[[projects]]` | `enabled` | No | `true` | Set `false` to disable without removing the block. |
 | `[[projects]]` | `visibility` | No | `[defaults]` | `"public"` or `"private"`. |
-| `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing and yield worker capacity to gating projects. |
+| `[[projects]]` | `mode` | No | `[defaults]` | `"gate"` or `"shadow"`. Shadow projects never leave a Check Run pending or failing, except for a held run, and yield worker capacity to gating projects. |
 | `[[projects]]` | `default_branch` | No | `[defaults]` | Bare name for CI and config sync. |
 | `[[projects]]` | `default_labels` | No | `[defaults]` | Unique worker labels (at most 32). |
 | `[[projects]]` | `allow_forks` | No | `[defaults]` | Boolean. |
+| `[[projects]]` | `hold_bot_pull_requests` | No | `[defaults]` | Hold runs that a bot starts on a pull request. See [below](#hold-bot-pull-requests). |
 | `[[projects]]` | `cache` | No | `[defaults]` | Cache name or `""` to disable uploads. |
 | `[[projects]]` | `cache_push_branches` | No | `[]` | Additional trusted push branches. |
 | `[[projects]]` | `config_override_toml` | No | — | Inline project or CI config. |
@@ -122,6 +124,34 @@ The default branch supplies the synced `garimpo.toml`. Its [push triggers](../RE
 additional branches and restrict tags. A `garimpo.toml` override replaces those triggers and
 leaves the worker's repository `ci.toml` in use. A `ci.toml` override supplies the worker's steps
 and Nix settings while the server continues to use the synced triggers.
+
+### Hold Bot Pull Requests
+
+With `hold_bot_pull_requests = true`, a bot's push to a pull request records a **held** run. A held
+run uses no worker slot, no evaluation and no Nix root. Its `garimpo / all` check stays queued and
+says that it waits for a person, so branch protection doesn't pass. Pushes to other branches, and
+pull requests that a person pushes to, run as usual.
+
+A held run starts when a person does one of these:
+
+- Pushes to the pull request's branch. This starts a new run and supersedes the held one.
+- Presses **Run now** on the run's page, or runs the held commit from `/projects`.
+- Calls the MCP tool [`trigger_run`](mcp.md#trigger_run) with the held commit or its branch.
+- Comments `/garimpo run`, and nothing else, on the pull request.
+
+The started run is the same run, at the priority of a person's run. Its wait counts from that moment.
+
+For the comment, the GitHub App must subscribe to the **Issue comment** event and have read access
+to issues or pull requests. garimpo checks the webhook's signature, then that:
+
+- The sender is a GitHub user and not a bot, and wrote the comment.
+- GitHub reports them as `OWNER`, `MEMBER` or `COLLABORATOR` of the repository.
+- They are in both `GITHUB_TRUSTED_SENDERS` and the project's `trusted_authors`.
+
+garimpo ignores any other comment, and edits. A newer push from a bot supersedes the held run, so
+each pull request has at most one. Turning the setting on also holds the pending bot runs of the
+project. Runs that have started continue. Turning it off doesn't start held runs: start them as
+above, or push again.
 
 ---
 

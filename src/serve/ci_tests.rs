@@ -818,7 +818,7 @@ async fn a_lease_carries_its_project_and_the_reaper_ends_it_as_worker_lost_past_
         assert_eq!(reaped.expired_leases, 1);
         let got =
             control.get_run(crate::proto::GetRunRequest { run_id }).await.unwrap().into_inner();
-        assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+        assert_eq!(got.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
         assert_eq!(got.jobs[0].state, i32::from(crate::proto::JobState::Queued));
 
         let next = worker_client
@@ -2531,7 +2531,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
     assert_eq!(reopened.jobs.len(), 2);
     for job in &reopened.jobs {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
@@ -2603,7 +2603,7 @@ async fn control_rerun_run_maps_outcomes_and_enqueues_github_check_run() {
         .await
         .unwrap()
         .into_inner();
-    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(reopened_all.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
     for job in &reopened_all.jobs {
         assert_eq!(job.state, i32::from(crate::proto::JobState::Queued));
     }
@@ -3211,7 +3211,7 @@ async fn grpc_release_lease_refund_attempt_requeues_nix_eval_and_rejects_steps()
     assert_eq!(released_job.state, i32::from(crate::proto::JobState::Queued));
     assert_eq!(released_job.attempt, 0);
     assert_eq!(released_job.max_attempts, 1);
-    assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Running));
+    assert_eq!(released.run.unwrap().state, i32::from(crate::proto::RunState::Waiting));
 
     let step_lease = worker_client
         .lease_job(bearer_request(

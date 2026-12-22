@@ -82,6 +82,7 @@ struct RawProjectDefaults {
     allow_forks: Option<bool>,
     default_labels: Option<Vec<String>>,
     cache: Option<String>,
+    hold_bot_pull_requests: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -102,6 +103,7 @@ struct RawDeclaredProject {
     cache: Option<String>,
     #[serde(default)]
     cache_push_branches: Vec<String>,
+    hold_bot_pull_requests: Option<bool>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -178,6 +180,7 @@ pub fn parse_projects_toml(
         })
         .transpose()?;
     let default_allow_forks = parsed.defaults.allow_forks.unwrap_or(false);
+    let default_hold = parsed.defaults.hold_bot_pull_requests.unwrap_or(false);
     let default_labels = match parsed.defaults.default_labels {
         Some(raw_labels) => database::types::ci::Labels::parse(raw_labels)
             .map_err(|error| invalid_field("defaults.default_labels", error.to_string()))?,
@@ -289,6 +292,7 @@ pub fn parse_projects_toml(
             config_override_toml,
             cache_name,
             cache_push_branches,
+            hold_bot_pull_requests: entry.hold_bot_pull_requests.unwrap_or(default_hold),
             enabled,
         });
     }
@@ -333,7 +337,19 @@ pub async fn reconcile_declared_projects(
     let outcome = pool
         .write(async move |connection| {
             let declared = std::sync::Arc::clone(&declared);
-            database::queries::ci_projects::reconcile_git_projects(connection, &declared).await
+            let outcome =
+                database::queries::ci_projects::reconcile_git_projects(connection, &declared)
+                    .await?;
+            if let database::queries::ci_projects::ReconcileGitProjectsOutcome::Reconciled {
+                upserted,
+                ..
+            } = &outcome
+            {
+                for project in upserted.iter().filter(|project| project.hold_bot_pull_requests) {
+                    crate::github::hold_pending_bot_runs(connection, project).await?;
+                }
+            }
+            Ok(outcome)
         })
         .await?;
     match outcome {
@@ -828,6 +844,26 @@ enabled = false
         assert_eq!(declared[1].mode, database::types::ProjectMode::Gate);
         assert!(!declared[1].enabled);
         assert_eq!(declared[1].default_labels.to_strings(), ["nix"]);
+    }
+
+    #[test]
+    fn bot_pull_requests_are_held_only_where_a_project_asks_for_it() {
+        let parse = |default: &str, first: &str| {
+            let raw = format!(
+                "[defaults]\ntrusted_authors = [\"lorenzolfm\"]\n{default}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/elo\"\ngithub_repo_id = 1\n{first}\n\
+                 [[projects]]\nrepo = \"lorenzolfm/lune\"\ngithub_repo_id = 2\n"
+            );
+            let declared = crate::ci_projects::parse_projects_toml(&raw).unwrap();
+            [0, 1].map(|index| declared.as_slice()[index].hold_bot_pull_requests)
+        };
+        assert_eq!(parse("", ""), [false, false]);
+        assert_eq!(parse("", "hold_bot_pull_requests = true"), [true, false]);
+        assert_eq!(parse("hold_bot_pull_requests = true", ""), [true, true]);
+        assert_eq!(
+            parse("hold_bot_pull_requests = true", "hold_bot_pull_requests = false"),
+            [false, true]
+        );
     }
 
     #[test]

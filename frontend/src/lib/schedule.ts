@@ -145,7 +145,8 @@ export interface ShardCycleCoverageView {
   coveredShards: number[];
 }
 
-export type RunStateName = "pending" | "running" | "succeeded" | "failed" | "cancelled";
+export type RunStateName =
+  "held" | "pending" | "waiting" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface ScheduleLastRunView {
   runId: string;

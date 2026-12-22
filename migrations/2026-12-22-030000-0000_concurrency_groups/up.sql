@@ -29,7 +29,7 @@ ALTER TABLE runs
 
 CREATE INDEX runs_active_concurrency_group_idx
   ON runs (project_id, concurrency_group)
-  WHERE concurrency_group IS NOT NULL AND state IN ('pending', 'running');
+  WHERE concurrency_group IS NOT NULL AND state IN ('pending', 'waiting', 'running');
 
 CREATE OR REPLACE FUNCTION runs_check_supersession() RETURNS TRIGGER LANGUAGE plpgsql AS $$
 BEGIN
@@ -106,7 +106,7 @@ RETURNS INTEGER LANGUAGE sql STABLE AS $$
   FROM runs r
   WHERE r.project_id = p_project_id
     AND r.concurrency_group = p_group
-    AND r.state IN ('pending', 'running')
+    AND r.state IN ('pending', 'waiting', 'running')
     AND r.id <> p_run_id
     AND (
       r.id < p_run_id
@@ -137,7 +137,7 @@ RETURNS BIGINT LANGUAGE sql STABLE AS $$
     AND j2.kind = 'step'
     AND j2.run_id > j1.run_id
     AND j2.state = 'queued'
-    AND r2.state IN ('pending', 'running')
+    AND r2.state IN ('pending', 'waiting', 'running')
     AND (j2.retry_at IS NULL OR j2.retry_at <= at_time)
     AND (
       cardinality(job_secret_names(j2.kind, j2.spec_json)) = 0

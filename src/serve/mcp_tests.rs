@@ -615,7 +615,7 @@ async fn all_read_tools_work_with_filters_caps_paging_and_never_leak_secrets() {
             &router,
             &token,
             "list_runs",
-            serde_json::json!({ "project": "garimpo", "branch": "main", "state": "running" }),
+            serde_json::json!({ "project": "garimpo", "branch": "main", "state": "waiting" }),
         )
         .await,
     );
@@ -3044,7 +3044,7 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
         ),
         ..Default::default()
     };
-    let completed = database::within(
+    let completed = Box::pin(database::within(
         database::Budget::of(1),
         features::ci_runs::complete_job(
             &pool,
@@ -3055,7 +3055,7 @@ async fn mcp_list_workers_and_get_run_expose_headroom_and_job_sizes() {
             Some(&stats),
             None,
         ),
-    )
+    ))
     .await
     .unwrap();
     assert!(matches!(completed, database::queries::ci_runs::CompleteJobOutcome::Completed { .. }));
