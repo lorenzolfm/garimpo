@@ -5690,16 +5690,17 @@ when.status = "always"
                     .await
                     .unwrap()
                     .into_inner();
-                let lint_done =
-                    run.jobs.iter().any(|job| job.name == "lint" && job.finished_at.is_some());
-                if lint_done {
+                let finished = |name: &str| {
+                    run.jobs.iter().any(|job| job.name == name && job.finished_at.is_some())
+                };
+                if finished("nix-eval") && finished("lint") {
                     return run;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         })
         .await
-        .unwrap_or_else(|_| panic!("{branch}: the lint step did not finish"));
+        .unwrap_or_else(|_| panic!("{branch}: nix-eval and the lint step did not finish"));
         let run = result.run.unwrap();
         let ios = result.jobs.iter().find(|job| job.name == "ios").unwrap();
         assert_eq!(result.jobs.iter().any(|job| job.name == "ios-upload"), selected, "{branch}");

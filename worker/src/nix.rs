@@ -11,7 +11,6 @@ pub const DEFAULT_WORKER_MEMORY_MIB: u32 = 2_048;
 pub const MIN_WORKER_MEMORY_MIB: u32 = 512;
 pub const MAX_EVAL_WORKERS: u16 = 8;
 pub const DEFAULT_NIX_EVAL_TIMEOUT_SECS: u64 = 600;
-pub const DEFAULT_NIX_BUILD_TIMEOUT_SECS: u64 = 1_800;
 pub const MAX_EVAL_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_EVAL_JOBS: usize = 4_096;
 pub const CACHED_FETCH_PATHS_MAX: u64 = 256;
@@ -286,6 +285,21 @@ pub struct NixBuildJobSpec {
     pub cache_status: EvalCacheStatus,
     pub rebuild: bool,
     pub required_system_features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<crate::config::JobTimeout>,
+}
+
+#[must_use]
+pub fn build_time_limit(
+    flake_attr: &str,
+    configured: Option<crate::config::JobTimeout>,
+) -> std::time::Duration {
+    let default = if flake_attr.starts_with("checks.") {
+        crate::config::JobTimeout::DEFAULT_CHECK
+    } else {
+        crate::config::JobTimeout::DEFAULT_BUILD
+    };
+    configured.unwrap_or(default).as_duration()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -315,6 +329,7 @@ pub struct DiscoveredNixJob {
     pub outputs: std::collections::BTreeMap<String, String>,
     pub cache_status: EvalCacheStatus,
     pub rebuild: bool,
+    pub timeout_secs: Option<crate::config::JobTimeout>,
     pub required_system_features: Vec<String>,
     pub eval_stats: Option<EvalStats>,
 }
@@ -335,6 +350,7 @@ impl DiscoveredNixJob {
             cache_status: self.cache_status,
             rebuild: self.rebuild,
             required_system_features: self.required_system_features.clone(),
+            timeout_secs: self.timeout_secs,
         };
         let spec_json = serde_json::to_string(&spec)
             .map_err(|error| NixError::ReporterFailed(error.to_string()))?;
@@ -463,7 +479,6 @@ pub struct NixExecutorConfig {
     pub nix_eval_jobs_binary: String,
     pub eval_limits: EvalLimits,
     pub eval_timeout: std::time::Duration,
-    pub build_timeout: std::time::Duration,
     pub check_cache_status: bool,
     pub runtime_env: crate::secrets::WorkerRuntimeEnv,
     pub log_budget: crate::logs::LogBudget,
@@ -478,7 +493,6 @@ impl NixExecutorConfig {
             nix_eval_jobs_binary: "nix-eval-jobs".to_owned(),
             eval_limits,
             eval_timeout: std::time::Duration::from_secs(DEFAULT_NIX_EVAL_TIMEOUT_SECS),
-            build_timeout: std::time::Duration::from_secs(DEFAULT_NIX_BUILD_TIMEOUT_SECS),
             check_cache_status: true,
             runtime_env,
             log_budget: crate::logs::LogBudget::default(),
@@ -990,6 +1004,7 @@ pub fn parse_eval_job_line(
     let short_name = flake_attr.rsplit('.').next().unwrap_or(&job_name).to_owned();
     let derivation_name = raw.name.unwrap_or_else(|| short_name.clone());
     let rebuild = nix_config.should_rebuild(&flake_attr, system);
+    let timeout_secs = nix_config.timeout_secs_for(&flake_attr, system);
 
     Ok(ParsedEvalLine::Job(DiscoveredNixJob {
         job_name,
@@ -1001,9 +1016,21 @@ pub fn parse_eval_job_line(
         outputs: raw.outputs,
         cache_status,
         rebuild,
+        timeout_secs,
         required_system_features: raw.required_system_features,
         eval_stats: raw.stats,
     }))
+}
+
+#[must_use]
+pub fn job_aliases(discovered: &[DiscoveredNixJob]) -> std::collections::BTreeMap<&str, &str> {
+    let mut aliases = std::collections::BTreeMap::new();
+    for job in discovered {
+        aliases.insert(job.job_name.as_str(), job.job_name.as_str());
+        aliases.insert(job.flake_attr.as_str(), job.job_name.as_str());
+        aliases.entry(job.short_name.as_str()).or_insert(job.job_name.as_str());
+    }
+    aliases
 }
 
 const EVAL_TARGET_CONCURRENCY_MAX: u16 = 4;
@@ -1530,6 +1557,7 @@ pub async fn build_derivation(
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, executor_config.log_budget);
     recorder.push_system_line(masker, &format!("building {} ({})", job.flake_attr, job.drv_path));
 
+    let time_limit = build_time_limit(&job.flake_attr, job.timeout_secs);
     let args = build_nix_build_args(&job.drv_path, job.rebuild, None);
     let started = std::time::Instant::now();
     let crate::process::PipedChild { mut child, stdout, stderr } =
@@ -1542,16 +1570,10 @@ pub async fn build_derivation(
         )
         .map_err(NixError::Io)?;
 
-    let exit = crate::logs::record_child_output(
-        &mut child,
-        stdout,
-        stderr,
-        masker,
-        &recorder,
-        executor_config.build_timeout,
-    )
-    .await
-    .map_err(|error| NixError::Io(error.to_string()))?;
+    let exit =
+        crate::logs::record_child_output(&mut child, stdout, stderr, masker, &recorder, time_limit)
+            .await
+            .map_err(|error| NixError::Io(error.to_string()))?;
     let status = match exit {
         crate::logs::ChildExit::Exited(exit_status) => {
             if exit_status.success() {
@@ -1565,7 +1587,7 @@ pub async fn build_derivation(
         crate::logs::ChildExit::TimedOut => {
             recorder.push_system_line(
                 masker,
-                &format!("build timed out after {}s", executor_config.build_timeout.as_secs()),
+                &format!("build timed out after {}s", time_limit.as_secs()),
             );
             NixBuildStatus::TimedOut
         },
@@ -1709,6 +1731,11 @@ mod tests {
                 crate::config::FlakeAttr::parse("packages.{system}.image").unwrap(),
             ],
             rebuild_outputs: vec![crate::config::FlakeAttr::parse("default").unwrap()],
+            timeout_secs: std::collections::BTreeMap::from([(
+                crate::config::FlakeAttr::parse("default").unwrap(),
+                crate::config::JobTimeout::try_from(5_400).unwrap(),
+            )]),
+            deploy_gate_exempt: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         };
@@ -1734,6 +1761,7 @@ mod tests {
         assert_eq!(job.flake_attr, "checks.x86_64-linux.clippy");
         assert_eq!(job.cache_status, crate::nix::EvalCacheStatus::Cached);
         assert!(!job.rebuild);
+        assert_eq!(job.timeout_secs, None);
 
         let pkg_target =
             crate::nix::EvalTarget::ExtraOutput("packages.x86_64-linux.default".to_owned());
@@ -1760,6 +1788,13 @@ mod tests {
         let spec: serde_json::Value = serde_json::from_str(&report.spec_json).unwrap();
         assert_eq!(spec["cache_status"], "not_built");
         assert_eq!(spec["rebuild"], true);
+        assert_eq!(spec["timeout_secs"], 5_400);
+        for secs in [0, crate::config::MAX_JOB_TIMEOUT_SECS + 1] {
+            let mut out_of_range = spec.clone();
+            out_of_range["timeout_secs"] = secs.into();
+            let parsed = serde_json::from_value::<crate::nix::NixBuildJobSpec>(out_of_range);
+            assert!(parsed.unwrap_err().to_string().contains("must be within"), "{secs}");
+        }
         for (status, stored) in [
             (crate::nix::EvalCacheStatus::Local, "local"),
             (crate::nix::EvalCacheStatus::Cached, "cached"),
@@ -2086,6 +2121,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             outputs,
             cache_status: crate::nix::EvalCacheStatus::Local,
             rebuild: false,
+            timeout_secs: None,
             required_system_features: Vec::new(),
             eval_stats: None,
         };
@@ -2138,6 +2174,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             outputs,
             cache_status: crate::nix::EvalCacheStatus::Local,
             rebuild: true,
+            timeout_secs: None,
             required_system_features: Vec::new(),
             eval_stats: None,
         };
@@ -2311,6 +2348,7 @@ echo '{"attr":"a","drvPath":"/nix/store/a.drv","outputs":{"out":"/nix/store/a"}}
             outputs,
             cache_status: crate::nix::EvalCacheStatus::Local,
             rebuild: false,
+            timeout_secs: None,
             required_system_features: Vec::new(),
             eval_stats: None,
         };

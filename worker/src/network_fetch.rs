@@ -418,7 +418,7 @@ github.com:443 after 134028 ms: Could not connect to server
     fn stopper() -> crate::process::Stopper {
         crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_hours(2),
+            std::time::Duration::from_hours(2),
             tokio::spawn(std::future::pending()),
         )
     }
@@ -473,7 +473,7 @@ github.com:443 after 134028 ms: Could not connect to server
         let (logs, _receiver) = crate::upload::channel();
         let mut stopper = crate::process::Stopper::new(
             tokio_util::sync::CancellationToken::new(),
-            tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+            std::time::Duration::from_secs(2),
             tokio::spawn(std::future::pending()),
         );
         let started = tokio::time::Instant::now();

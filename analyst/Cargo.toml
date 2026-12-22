@@ -2,6 +2,7 @@
 name = "garimpo-analyst"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Pull-based runner that lets a subscription's agent analyze a project for garimpo"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false

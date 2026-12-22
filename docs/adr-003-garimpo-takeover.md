@@ -106,7 +106,7 @@ Because the old product was already called `garimpo`, the rename removes transla
 
 Consequences to expect:
 
-- The name `lorenzolfm/garimpo` moves from a public repo to a private one. Anyone holding a link to the old public repo gets a 404 instead of a redirect.
+- The name `lorenzolfm/garimpo` moves from a public repo to a private one. Anyone holding a link to the old public repo gets a 404 instead of a redirect. (Update: this repository has been public since 2026-12-22, so the link opens it.)
 - After step 3, text such as `garimpo#13` or `lorenzolfm/garimpo/issues/13` in commit messages, the old repo's docs, and this repo's issue bodies (#29 mentions `garimpo#39`) points at this repo's issue 13. Rewrite such links to the holding name, or accept that they are wrong.
 
 ---
@@ -302,7 +302,7 @@ Issue bodies here that still describe garimpo as a separate service and need rew
 
 - **Push vs pull execution.** The old `runner` assumes the control plane creates K8s Jobs and shares a PVC with them. Here the worker leases jobs (#13) and may run on another machine. The K8s backend moves into `garimpo-worker`, which then needs namespace-scoped `jobs` RBAC. The worker's own pod must stay unreachable from job pods; the deny-all job `NetworkPolicy` covers that. Corpus transfer (#22 §3) replaces the shared filesystem. This is the largest adaptation in #30.
 - **State model growth.** #12's job state machine gains `stopping`, `crashed`, `incomplete` and `preempted`. Each needs CHECKs and fenced transitions, which #12's acceptance criteria already require for the existing states.
-- **Visibility.** The `garimpo` name moves from a public repo to a private one (§3.2).
+- **Visibility.** The `garimpo` name moves from a public repo to a private one (§3.2). This repository has been public since 2026-12-22.
 - **Stale links.** Cross-references to `garimpo#N` written before the rename resolve to the wrong repo afterwards (§3.2).
 
 **Exit hatch.** The pure crates have no dependency on this repo's server. If batch work ever needs to split off again, `scheduler`, `artifacts` and `runner` can move out with it, as they are moving in now.

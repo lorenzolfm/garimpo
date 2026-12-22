@@ -94,7 +94,10 @@ let
 in
 pkgs.writeShellApplication {
   name = "dev";
-  meta.description = "garimpo build recipes on the flake-pinned toolchain";
+  meta = {
+    description = "garimpo build recipes on the flake-pinned toolchain";
+    license = pkgs.lib.licenses.asl20;
+  };
   text = ''
     paint() {
       if [ -t "$1" ] && [ -z "''${NO_COLOR:-}" ]; then
