@@ -380,9 +380,10 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 
 1. Reads the pins in homelab's `main` and decides what to move. The server and the web app always
    move, together. The worker and the analyst move only when their inputs changed since the commit
-   homelab pins for them. Homelab's `image_deploy.py` mirrors the worker pin from
-   `apps/garimpo/worker.yaml` to the observer in `apps/github-runner/app.yaml` in the same commit.
-   The observer must match the worker's commit and digest whenever present.
+   homelab pins for them. The Nix daemon observer in `apps/github-runner/app.yaml` runs the worker
+   image, but a new pin there restarts the daemon and fails every build in it. So it moves with the
+   worker only when `OBSERVER_INPUTS` (`nix/deploy.nix`) changed since the observer's own pin. If
+   not, the step passes `--keep-observer` to homelab's `image_deploy.py`.
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
