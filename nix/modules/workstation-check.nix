@@ -170,6 +170,17 @@ let
     };
   };
 
+  awayBudget = {
+    inherit cores;
+    memoryMiB = 768;
+    maxJobs = 3;
+  };
+
+  shareMachine = {
+    imports = [ machine ];
+    services.garimpo-worker.ownerBudgets.present = pkgs.lib.mkForce awayBudget;
+  };
+
   batchMachine = {
     imports = [ machine ];
     virtualisation.diskSize = pkgs.lib.mkForce 6144;
@@ -236,11 +247,7 @@ let
       owner = "alice";
       ownerActiveCommand = ownerActive;
       ownerBudgets = {
-        away = {
-          inherit cores;
-          memoryMiB = 768;
-          maxJobs = 3;
-        };
+        away = awayBudget;
         present = {
           cores = 1;
           memoryMiB = 256;
@@ -332,6 +339,13 @@ let
         done = json.loads(machine.succeed(f"{command} ${python}/bin/python3 ${spin}"))
         print(done)
         return done
+
+
+    def spin_without_builds():
+        machine.succeed("systemctl freeze garimpo-nix-daemon.service")
+        done = spin()
+        machine.succeed("systemctl thaw garimpo-nix-daemon.service")
+        return done
   '';
 
   boot =
@@ -344,7 +358,7 @@ let
     };
 in
 {
-  nixosWorkstationShare = boot "garimpo-workstation-share" machine ''
+  nixosWorkstationShare = boot "garimpo-workstation-share" shareMachine ''
     machine.wait_for_unit("multi-user.target")
     machine.wait_for_unit("garimpo-worker.service")
 
@@ -353,8 +367,6 @@ in
         machine.wait_until_succeeds(owner)
         machine.succeed("systemctl stop getty@tty1.service autovt@tty1.service")
         machine.wait_until_succeeds(f"code=0; {owner} || code=$?; [ $code -eq 1 ]")
-
-    alone = spin()
 
     with subtest("a build over the memory limit dies alone"):
         first, hungry = queue(), queue(HUNGRY)
@@ -367,11 +379,11 @@ in
         assert int(kills) >= 1, kills
 
     with subtest("a build past its time limit ends, and frees its slot and its Nix build"):
-        before = builds()
+        earlier = builds()
         stuck = queue("echo waiting; while :; do :; done", timeout_secs=20)
         filler = queue()
         wait_for("a full worker", lambda: running() == [first, stuck, filler])
-        wait_for("the stuck build", lambda: len(builds()) > len(before) + 1)
+        wait_for("the stuck build", lambda: len(builds()) > len(earlier) + 1)
         waiting = queue(timeout_secs=20)
         wait_for("the end of the stuck job", lambda: stuck not in running())
         done = next(event for event in events("completed") if event["job"] == stuck)
@@ -400,10 +412,12 @@ in
         machine.fail("su alice -s /bin/sh -c 'test -w /run/garimpo-nix-daemon/socket'")
 
     with subtest("a program of the owner keeps its speed while CI builds"):
+        before = spin_without_builds()
         beside = spin()
+        after = spin_without_builds()
         assert running() == [first, second, third], running()
         cpu_share = beside["owner_cpu"] / (beside["owner_cpu"] + beside["ci_cpu"])
-        speed = beside["loops"] / alone["loops"]
+        speed = beside["loops"] / min(before["loops"], after["loops"])
         print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
         assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
         assert cpu_share >= 0.9, cpu_share
