@@ -286,21 +286,20 @@ pub struct NixBuildJobSpec {
     pub rebuild: bool,
     pub required_system_features: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<std::num::NonZeroU32>,
+    pub timeout_secs: Option<crate::config::JobTimeout>,
 }
 
 #[must_use]
 pub fn build_time_limit(
     flake_attr: &str,
-    configured_secs: Option<std::num::NonZeroU32>,
+    configured: Option<crate::config::JobTimeout>,
 ) -> std::time::Duration {
-    let default_secs = if flake_attr.starts_with("checks.") {
-        crate::config::DEFAULT_CHECK_TIMEOUT_SECS
+    let default = if flake_attr.starts_with("checks.") {
+        crate::config::JobTimeout::DEFAULT_CHECK
     } else {
-        crate::config::DEFAULT_BUILD_TIMEOUT_SECS
+        crate::config::JobTimeout::DEFAULT_BUILD
     };
-    let secs = configured_secs.map_or(default_secs, std::num::NonZeroU32::get);
-    std::time::Duration::from_secs(u64::from(secs))
+    configured.unwrap_or(default).as_duration()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -330,7 +329,7 @@ pub struct DiscoveredNixJob {
     pub outputs: std::collections::BTreeMap<String, String>,
     pub cache_status: EvalCacheStatus,
     pub rebuild: bool,
-    pub timeout_secs: Option<std::num::NonZeroU32>,
+    pub timeout_secs: Option<crate::config::JobTimeout>,
     pub required_system_features: Vec<String>,
     pub eval_stats: Option<EvalStats>,
 }
@@ -1723,7 +1722,7 @@ mod tests {
             rebuild_outputs: vec![crate::config::FlakeAttr::parse("default").unwrap()],
             timeout_secs: std::collections::BTreeMap::from([(
                 crate::config::FlakeAttr::parse("default").unwrap(),
-                std::num::NonZeroU32::new(5_400).unwrap(),
+                crate::config::JobTimeout::try_from(5_400).unwrap(),
             )]),
             eval_workers: None,
             max_memory_size_mib: None,
@@ -1778,6 +1777,12 @@ mod tests {
         assert_eq!(spec["cache_status"], "not_built");
         assert_eq!(spec["rebuild"], true);
         assert_eq!(spec["timeout_secs"], 5_400);
+        for secs in [0, crate::config::MAX_JOB_TIMEOUT_SECS + 1] {
+            let mut out_of_range = spec.clone();
+            out_of_range["timeout_secs"] = secs.into();
+            let parsed = serde_json::from_value::<crate::nix::NixBuildJobSpec>(out_of_range);
+            assert!(parsed.unwrap_err().to_string().contains("must be within"), "{secs}");
+        }
         for (status, stored) in [
             (crate::nix::EvalCacheStatus::Local, "local"),
             (crate::nix::EvalCacheStatus::Cached, "cached"),

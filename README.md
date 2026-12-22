@@ -110,7 +110,9 @@ timeout_secs = 5400
 ```
 
 A name under `nix.timeout_secs` is the full flake attribute, which wins, or its last part, which
-covers the check and the package of that name. The evaluation log lists names that match no job.
+covers the check and the package of that name. An attribute that names its system wins over one
+with `{system}`. At most 256 names can have a limit. The log of each evaluation lists the names that
+match no job of its system.
 Upgrade every worker before using `nix.timeout_secs`, because older workers reject the key.
 [Time limits](docs/worker.md#time-limits) has the measurements behind the defaults.
 

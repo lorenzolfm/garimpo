@@ -3866,7 +3866,7 @@ async fn execute_nix_eval(
             });
             for output in unused {
                 logs.system(&format!(
-                    "nix.timeout_secs sets a limit for `{output}`, which is not a job of this run"
+                    "nix.timeout_secs limits `{output}`, which matches no {host_system} job"
                 ))
                 .await;
             }
@@ -12784,7 +12784,7 @@ command = "echo publish"
     }
 
     async fn run_limited_build(
-        timeout_secs: Option<std::num::NonZeroU32>,
+        timeout_secs: Option<crate::config::JobTimeout>,
         build: &str,
     ) -> (crate::proto::complete_job_request::Outcome, std::path::PathBuf) {
         let scratch =
@@ -12836,7 +12836,7 @@ command = "echo publish"
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_build_past_its_limit_times_out_with_its_last_lines_and_leaves_no_process() {
-        let limit = std::num::NonZeroU32::new(2);
+        let limit = crate::config::JobTimeout::try_from(2).ok();
         let build = "echo waiting for a child >&2\nsleep 600 &\necho $! > \"$0-child\"\nwait";
         let (outcome, scratch) = Box::pin(run_limited_build(limit, build)).await;
         let crate::proto::complete_job_request::Outcome::TimedOut(input) = outcome else {
@@ -12854,7 +12854,7 @@ command = "echo publish"
 
     #[tokio::test]
     async fn a_build_under_its_limit_is_unaffected() {
-        for limit in [None, std::num::NonZeroU32::new(60)] {
+        for limit in [None, crate::config::JobTimeout::try_from(60).ok()] {
             let (outcome, scratch) = Box::pin(run_limited_build(limit, "echo built >&2")).await;
             assert!(
                 matches!(outcome, crate::proto::complete_job_request::Outcome::Succeeded(_)),
