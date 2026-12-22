@@ -326,43 +326,33 @@ pub async fn run_batch_command(
     }
 }
 
-fn validate_spec_layout(
-    spec: &runner::RunSpec,
-) -> Result<
-    (
-        artifacts::layout::RelativePath,
-        artifacts::layout::RelativePath,
-        artifacts::layout::RelativePath,
-    ),
-    BatchError,
-> {
+struct BatchDirs {
+    corpus: artifacts::layout::RelativePath,
+    crashes: artifacts::layout::RelativePath,
+    reports: artifacts::layout::RelativePath,
+}
+
+fn validate_spec_layout(spec: &runner::RunSpec) -> Result<BatchDirs, BatchError> {
     let run_id_str = spec.run_id.to_string();
     let layout =
         artifacts::layout::Layout::for_project(&spec.project_slug).map_err(BatchError::Layout)?;
-    let corpus_rel = layout.corpus_dir(&spec.target_name).map_err(BatchError::Layout)?;
-    let crashes_rel = layout.crashes_dir(&run_id_str).map_err(BatchError::Layout)?;
-    let reports_rel = layout.report_dir(&run_id_str).map_err(BatchError::Layout)?;
-    Ok((corpus_rel, crashes_rel, reports_rel))
+    let corpus = layout.corpus_dir(&spec.target_name).map_err(BatchError::Layout)?;
+    let crashes = layout.crashes_dir(&run_id_str).map_err(BatchError::Layout)?;
+    let reports = layout.report_dir(&run_id_str).map_err(BatchError::Layout)?;
+    Ok(BatchDirs { corpus, crashes, reports })
 }
 
 fn prepare_batch_dirs(
     spec: &runner::RunSpec,
     data_root: &std::path::Path,
-) -> Result<
-    (
-        artifacts::layout::RelativePath,
-        artifacts::layout::RelativePath,
-        artifacts::layout::RelativePath,
-    ),
-    BatchError,
-> {
-    let (corpus_rel, crashes_rel, reports_rel) = validate_spec_layout(spec)?;
-    for rel in [&corpus_rel, &crashes_rel, &reports_rel] {
+) -> Result<BatchDirs, BatchError> {
+    let dirs = validate_spec_layout(spec)?;
+    for rel in [&dirs.corpus, &dirs.crashes, &dirs.reports] {
         verify_no_symlink_components(data_root, rel.as_str())?;
         std::fs::create_dir_all(data_root.join(rel.as_str()))
             .map_err(|source| BatchError::Io { context: "create batch artifact dir", source })?;
     }
-    Ok((corpus_rel, crashes_rel, reports_rel))
+    Ok(dirs)
 }
 
 pub async fn execute_batch_job<R: runner::Runner>(
@@ -382,7 +372,7 @@ pub async fn execute_batch_job_with_schedule<R: runner::Runner>(
     schedule: PollSchedule,
 ) -> Result<BatchExecutionReport, BatchError> {
     schedule.assert_valid();
-    drop(prepare_batch_dirs(spec, data_root)?);
+    prepare_batch_dirs(spec, data_root)?;
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
     collect_after_submit(backend, spec, handle, data_root, schedule).await
@@ -673,7 +663,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
     stopper: &mut crate::process::Stopper,
 ) -> Result<StreamedBatchReport, BatchError> {
     schedule.assert_valid();
-    let (corpus_rel, crashes_rel, _reports_rel) = prepare_batch_dirs(spec, data_root)?;
+    let dirs = prepare_batch_dirs(spec, data_root)?;
 
     let handle = backend.submit(spec).await.map_err(BatchError::Runner)?;
     let mut log_failures = LogReadFailures::new(handle.clone());
@@ -719,7 +709,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
             state,
             stopped_by,
             logs: logs_text,
-            corpus_dir: corpus_rel.as_str().to_owned(),
+            corpus_dir: dirs.corpus.as_str().to_owned(),
             corpus_files: 0,
             corpus_total_bytes: 0,
             crashes: Vec::new(),
@@ -737,8 +727,8 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         .and_then(|report| report.crash_kind)
         .unwrap_or(artifacts::libfuzzer::CrashKind::Crash);
     let scan_root = data_root.to_path_buf();
-    let scan_corpus_rel = corpus_rel.as_str().to_owned();
-    let scan_crashes_rel = crashes_rel.as_str().to_owned();
+    let scan_corpus_rel = dirs.corpus.as_str().to_owned();
+    let scan_crashes_rel = dirs.crashes.as_str().to_owned();
     let (corpus_files, corpus_total_bytes, crashes) = tokio::task::spawn_blocking(move || {
         verify_no_symlink_components(&scan_root, &scan_corpus_rel)?;
         verify_no_symlink_components(&scan_root, &scan_crashes_rel)?;
@@ -759,7 +749,7 @@ pub async fn execute_leased_batch_job<R: runner::Runner>(
         state,
         stopped_by,
         logs: logs_text,
-        corpus_dir: corpus_rel.as_str().to_owned(),
+        corpus_dir: dirs.corpus.as_str().to_owned(),
         corpus_files,
         corpus_total_bytes,
         crashes,
@@ -795,13 +785,13 @@ async fn collect_after_submit<R: runner::Runner>(
     }
     let logs = String::from_utf8_lossy(&log_bytes).into_owned();
 
-    let (corpus_rel, crashes_rel, _reports_rel) = validate_spec_layout(spec)?;
-    verify_no_symlink_components(data_root, corpus_rel.as_str())?;
-    verify_no_symlink_components(data_root, crashes_rel.as_str())?;
+    let dirs = validate_spec_layout(spec)?;
+    verify_no_symlink_components(data_root, dirs.corpus.as_str())?;
+    verify_no_symlink_components(data_root, dirs.crashes.as_str())?;
 
-    let corpus_path = data_root.join(corpus_rel.as_str());
+    let corpus_path = data_root.join(dirs.corpus.as_str());
     let corpus_files = count_regular_files(&corpus_path)?;
-    let crashes = scan_crashes(data_root, &data_root.join(crashes_rel.as_str()))?;
+    let crashes = scan_crashes(data_root, &data_root.join(dirs.crashes.as_str()))?;
     let libfuzzer_report = if spec.kind == runner::RunKind::Fuzz {
         Some(artifacts::libfuzzer::parse_log(&logs))
     } else {
@@ -812,7 +802,7 @@ async fn collect_after_submit<R: runner::Runner>(
         handle: handle.as_str().to_owned(),
         state,
         logs,
-        corpus_dir: corpus_rel.as_str().to_owned(),
+        corpus_dir: dirs.corpus.as_str().to_owned(),
         corpus_files,
         crashes,
         libfuzzer_report,
@@ -939,7 +929,7 @@ pub(crate) fn collect_mutation(
     allow_missing_outcomes: bool,
 ) -> Result<MutationArtifacts, BatchError> {
     assert_eq!(spec.kind, runner::RunKind::Mutation);
-    let (_, _, directory) = validate_spec_layout(spec)?;
+    let directory = validate_spec_layout(spec)?.reports;
     let read = |name: &str, limit: usize| {
         let relative = format!("{directory}/{name}");
         verify_no_symlink_components(root, &relative)?;
@@ -1405,7 +1395,7 @@ mod tests {
         let mut spec = sample_spec(30);
         spec.kind = runner::RunKind::Mutation;
         let root = std::env::temp_dir().join(spec.run_id.to_string());
-        let (_, _, directory) = crate::batch::validate_spec_layout(&spec).unwrap();
+        let directory = crate::batch::validate_spec_layout(&spec).unwrap().reports;
         let dir = root.join(directory.as_str());
         std::fs::create_dir_all(&dir).unwrap();
         let inventory = dir.join("mutants.json");
@@ -2219,7 +2209,8 @@ mod tests {
                 crate::batch::RecordedCrash {
                     relative_path: "projects/demo/crashes/run1/crash-a".to_owned(),
                     size_bytes: 12,
-                    sha256_hex: crate::batch::hash_crash_payload(b"beta-payload").sha256_hex,
+                    sha256_hex: "3baf89640a80492f8875fb50360a1c9d64ac051169ec6916e4fe5a8578859e27"
+                        .to_owned(),
                 },
                 crate::batch::RecordedCrash {
                     relative_path: "projects/demo/crashes/run1/crash-z".to_owned(),
