@@ -1562,6 +1562,7 @@ fn load_or_zero_config(
         },
         crate::config::ConfigLoadOutcome::NoConfig => Ok(crate::config::CiConfig {
             nix: crate::config::NixConfig { enabled: false, ..crate::config::NixConfig::default() },
+            concurrency: None,
             inputs: project_config::DispatchInputSpecs::default(),
             steps: Vec::new(),
         }),

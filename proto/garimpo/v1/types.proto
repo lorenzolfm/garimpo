@@ -364,6 +364,9 @@ message Run {
   optional bool pr_sender_is_bot = 20;
   map<string, string> inputs = 21;
   optional bool pr_prior_human_push = 22;
+  optional string concurrency_group = 23;
+  optional uint32 concurrency_limit = 24;
+  optional bool cancel_in_progress = 25;
 }
 
 message Job {
@@ -393,6 +396,9 @@ message Job {
   optional string wait_reason = 24;
   optional JobResourceUsage measured_size = 25;
   optional JobExpectedSize expected_size = 26;
+  optional string concurrency_group = 27;
+  optional uint32 concurrency_limit = 28;
+  optional bool cancel_in_progress = 29;
 }
 
 message JobLogChunk {

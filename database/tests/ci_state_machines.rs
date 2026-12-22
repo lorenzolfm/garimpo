@@ -12980,3 +12980,460 @@ async fn budget_leasing_memory_floor_and_hard_reservation_block_batch_jobs()
     let _ = batch_run;
     Ok(())
 }
+
+fn step_concurrency_spec(
+    name: &str,
+    depends_on: Vec<&str>,
+    group: &str,
+    limit: u16,
+    cancel_in_progress: bool,
+) -> Result<database::queries::ci_runs::NewJobSpec, Box<dyn std::error::Error>> {
+    let job_name = database::types::JobName::try_from(name)?;
+    let deps = database::types::ci::JobDependencies::parse(
+        depends_on.into_iter().map(str::to_owned).collect(),
+        &job_name,
+    )?;
+    Ok(database::queries::ci_runs::NewJobSpec {
+        name: job_name,
+        kind: database::types::JobKind::Step,
+        depends_on: deps,
+        required_arch: database::types::WorkerArch::X86_64,
+        required_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])?,
+        spec_json: database::types::ci::JobSpecJson::try_new(serde_json::json!({
+            "ci_toml_step": name,
+            "concurrency": {
+                "group": group,
+                "limit": limit,
+                "cancel_in_progress": cancel_in_progress,
+            }
+        }))?,
+        max_attempts: database::types::ci::MaxAttempts::try_new(1)?,
+    })
+}
+
+async fn create_evaluated_concurrency_run(
+    pool: &database::Pool,
+    project_id: database::types::ProjectId,
+    worker_id: database::types::WorkerId,
+    ref_name: &str,
+    sha_seed: usize,
+    run_concurrency: Option<database::queries::ci_runs::ConcurrencyPolicy>,
+    reported_jobs: Vec<database::queries::ci_runs::NewJobSpec>,
+) -> Result<
+    (database::queries::ci_runs::RunWithJobs, database::queries::ci_runs::ReportEvalJobsOutcome),
+    Box<dyn std::error::Error>,
+> {
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+    let eval_spec = job_spec("eval", database::types::JobKind::NixEval, vec![], 1)?;
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id,
+        trigger: database::queries::ci_runs::RunTrigger::Push { base_sha: None },
+        ref_name: database::types::GitRefName::try_from(ref_name)?,
+        head_sha: format!("{sha_seed:040x}").parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs: vec![eval_spec],
+    };
+    let created = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?;
+    let database::queries::ci_runs::CreateRunOutcome::Created(run) = created else {
+        return Err(format!("expected Created, got {created:?}").into());
+    };
+    let database::queries::ci_runs::LeaseJobOutcome::Leased(eval_lease) =
+        lease_in_lane(pool, worker_id, ttl, database::queries::ci_runs::LeaseRequestLane::NixEval)
+            .await?
+    else {
+        return Err("expected to lease nix_eval job".into());
+    };
+    let renewed = pool
+        .write(async |connection| {
+            database::queries::ci_runs::renew_lease(
+                connection,
+                worker_id,
+                eval_lease.job.id,
+                eval_lease.lease_id,
+                ttl,
+                true,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(renewed, database::queries::ci_runs::RenewLeaseOutcome::Renewed { .. }));
+    assert_eq!(eval_lease.run.id, run.run.id);
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_runs::report_eval_jobs_with_concurrency(
+                connection,
+                worker_id,
+                eval_lease.job.id,
+                eval_lease.lease_id,
+                &reported_jobs,
+                run_concurrency.as_ref(),
+            )
+            .await
+        })
+        .await?;
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let _ = finish_step(pool, worker_id, &eval_lease, success).await?;
+    let refreshed = read_run(pool, run.run.id).await?;
+    Ok((refreshed, outcome))
+}
+
+#[tokio::test]
+async fn concurrency_step_limit_one_serializes_across_names_branches_and_projects()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project_a = create_sample_project(pool).await?;
+    let authors = database::types::ci::TrustedAuthors::parse(vec!["lorenzolfm".to_owned()])?;
+    let project_b_input = database::queries::ci_projects::UpsertProjectInput {
+        slug: database::types::ProjectSlug::try_from("other-repo")?,
+        github_owner: database::types::GithubLogin::try_from("lorenzolfm")?,
+        github_repo: database::types::GithubRepoName::try_from("other")?,
+        github_repo_id: database::types::PositiveBigint::try_from(43)?,
+        installation_id: database::types::PositiveBigint::try_from(99)?,
+        create_only: false,
+        default_branch: None,
+        visibility: database::types::ProjectVisibility::Private,
+        mode: None,
+        trust_policy: database::types::ci::TrustPolicy::trusted_only(authors),
+        default_labels: database::types::ci::Labels::parse(vec!["nix".to_owned()])?,
+        config_override_toml: None,
+        cache_name: None,
+        enabled: true,
+    };
+    let database::queries::ci_projects::UpsertProjectOutcome::Upserted(project_b) = pool
+        .write(async |connection| {
+            database::queries::ci_projects::upsert_project(connection, &project_b_input).await
+        })
+        .await?
+    else {
+        panic!("expected upserted second project");
+    };
+
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let first_a_run = create_evaluated_concurrency_run(
+        pool,
+        project_a.id,
+        worker.id,
+        "refs/heads/main",
+        101,
+        None,
+        vec![step_concurrency_spec("deploy-a", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?
+    .0;
+    let second_a_run = create_evaluated_concurrency_run(
+        pool,
+        project_a.id,
+        worker.id,
+        "refs/heads/release",
+        102,
+        None,
+        vec![step_concurrency_spec("deploy-b", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?
+    .0;
+    let other_project_run = create_evaluated_concurrency_run(
+        pool,
+        project_b.id,
+        worker.id,
+        "refs/heads/main",
+        103,
+        None,
+        vec![step_concurrency_spec("deploy-c", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?
+    .0;
+
+    let first = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(first.run.id, first_a_run.run.id);
+
+    let second = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(
+        second.run.id, other_project_run.run.id,
+        "a different project using the same group must not be blocked"
+    );
+
+    assert!(
+        next_lease(pool, worker.id).await?.is_none(),
+        "second step in same project and group must wait even with different name and branch"
+    );
+
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let _ = finish_step(pool, worker.id, &first, success.clone()).await?;
+
+    let third = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(third.run.id, second_a_run.run.id);
+    assert_eq!(third.job.name.as_str(), "deploy-b");
+    let _ = finish_step(pool, worker.id, &second, success.clone()).await?;
+    let _ = finish_step(pool, worker.id, &third, success).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrency_step_limit_two_runs_two_and_leases_third_after_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let mut run_ids = Vec::new();
+    for seed in 201..=203 {
+        let (run, _) = create_evaluated_concurrency_run(
+            pool,
+            project.id,
+            worker.id,
+            "refs/heads/main",
+            seed,
+            None,
+            vec![step_concurrency_spec("e2e", vec![], "staging-e2e", 2, false)?],
+        )
+        .await?;
+        run_ids.push(run.run.id);
+    }
+
+    let first = lease_and_start_job(pool, worker.id, ttl).await?;
+    let second = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(first.run.id, run_ids[0]);
+    assert_eq!(second.run.id, run_ids[1]);
+    assert!(
+        next_lease(pool, worker.id).await?.is_none(),
+        "third job in limit-2 group must wait until one active job finishes"
+    );
+
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let _ = finish_step(pool, worker.id, &first, success.clone()).await?;
+
+    let third = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(third.run.id, run_ids[2]);
+    let _ = finish_step(pool, worker.id, &second, success.clone()).await?;
+    let _ = finish_step(pool, worker.id, &third, success).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrency_step_cancel_in_progress_cancels_older_active_and_records_replacer()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let (older_run, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/main",
+        301,
+        None,
+        vec![step_concurrency_spec("preview", vec![], "preview-env", 1, true)?],
+    )
+    .await?;
+    let active = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(active.run.id, older_run.run.id);
+
+    let (newer_run, report_outcome) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/main",
+        302,
+        None,
+        vec![step_concurrency_spec("preview", vec![], "preview-env", 1, true)?],
+    )
+    .await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted {
+        cancelled_group_jobs, ..
+    } = report_outcome
+    else {
+        panic!("expected Inserted, got {report_outcome:?}");
+    };
+    assert_eq!(cancelled_group_jobs.len(), 1);
+    assert_eq!(cancelled_group_jobs[0].job_id, active.job.id);
+    assert_eq!(cancelled_group_jobs[0].run_id, older_run.run.id);
+
+    let older_after = read_run(pool, older_run.run.id).await?;
+    let older_preview = older_after.jobs.iter().find(|job| job.name.as_str() == "preview").unwrap();
+    assert_eq!(older_preview.lifecycle.state(), database::types::JobState::Cancelled);
+    assert_eq!(older_preview.replaced_by_run_id, Some(newer_run.run.id));
+
+    let leased_newer = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(leased_newer.run.id, newer_run.run.id);
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrency_step_cancel_false_preserves_active_and_coalesces_queued()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let (run1, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/main",
+        401,
+        None,
+        vec![step_concurrency_spec("deploy", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?;
+    let active = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(active.run.id, run1.run.id);
+
+    let (run2, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/main",
+        402,
+        None,
+        vec![step_concurrency_spec("deploy", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?;
+    let (run3, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/main",
+        403,
+        None,
+        vec![step_concurrency_spec("deploy", vec![], "prod-deploy", 1, false)?],
+    )
+    .await?;
+
+    assert!(next_lease(pool, worker.id).await?.is_none());
+    let active_check = read_run(pool, run1.run.id).await?;
+    assert_eq!(active_check.run.lifecycle.state(), database::types::RunState::Running);
+
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let _ = finish_step(pool, worker.id, &active, success.clone()).await?;
+
+    let next = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(next.run.id, run3.run.id);
+    let _ = finish_step(pool, worker.id, &next, success).await?;
+
+    let run2_after = read_run(pool, run2.run.id).await?;
+    let skipped = run2_after.jobs.iter().find(|job| job.name.as_str() == "deploy").unwrap();
+    assert!(matches!(
+        skipped.lifecycle,
+        database::queries::ci_runs::JobLifecycle::Skipped {
+            reason: database::queries::ci_runs::SkipReason::Replaced(by),
+            ..
+        } if by == run3.run.id
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn concurrency_run_level_cancels_or_queues_and_preserves_webhook_opt_out()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let cancel_policy =
+        database::queries::ci_runs::ConcurrencyPolicy::try_new("pr-group".to_owned(), 1, true)?;
+    let (old_pr, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/feat-a",
+        501,
+        Some(cancel_policy.clone()),
+        vec![job_spec("check", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let old_check = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(old_check.run.id, old_pr.run.id);
+
+    let (new_pr, report_outcome) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/feat-b",
+        502,
+        Some(cancel_policy),
+        vec![job_spec("check", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { superseded_runs, .. } =
+        report_outcome
+    else {
+        panic!("expected Inserted, got {report_outcome:?}");
+    };
+    let superseded_ids: Vec<_> = superseded_runs.iter().map(|run| run.run.run.id).collect();
+    assert_eq!(superseded_ids, vec![old_pr.run.id]);
+    let old_pr_after = read_run(pool, old_pr.run.id).await?;
+    assert!(matches!(
+        old_pr_after.run.lifecycle,
+        database::queries::ci_runs::RunLifecycle::Cancelled {
+            reason: database::queries::ci_runs::RunCancellation::Superseded {
+                by_run_id: Some(by),
+            },
+            ..
+        } if by == new_pr.run.id
+    ));
+    let new_check = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(new_check.run.id, new_pr.run.id);
+    let success = database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None };
+    let _ = finish_step(pool, worker.id, &new_check, success.clone()).await?;
+
+    let queue_policy = database::queries::ci_runs::ConcurrencyPolicy::try_new(
+        "release-queue".to_owned(),
+        1,
+        false,
+    )?;
+    let (rel1, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/release",
+        503,
+        Some(queue_policy.clone()),
+        vec![job_spec("build", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+    let rel1_build = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(rel1_build.run.id, rel1.run.id);
+
+    let (rel2, _) = create_evaluated_concurrency_run(
+        pool,
+        project.id,
+        worker.id,
+        "refs/heads/release",
+        504,
+        Some(queue_policy),
+        vec![job_spec("build", database::types::JobKind::Step, vec![], 1)?],
+    )
+    .await?;
+
+    let superseded = supersede(pool, rel2.run.id, "refs/heads/release", None).await?;
+    assert!(
+        superseded.is_empty(),
+        "run with cancel_in_progress = false must not be cancelled by webhook supersession"
+    );
+
+    assert!(
+        next_lease(pool, worker.id).await?.is_none(),
+        "second run in limit-1 run concurrency group must wait for first run to finish"
+    );
+    let _ = finish_step(pool, worker.id, &rel1_build, success.clone()).await?;
+    let rel2_build = lease_and_start_job(pool, worker.id, ttl).await?;
+    assert_eq!(rel2_build.run.id, rel2.run.id);
+    let _ = finish_step(pool, worker.id, &rel2_build, success).await?;
+    Ok(())
+}

@@ -68,6 +68,34 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        fn int4(
+            value: diesel::sql_types::Nullable<crate::schema::sql_types::PositiveSmallint>,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Integer>;
+    }
+
+    diesel::define_sql_function! {
+        fn active_concurrency_group_jobs(
+            project_id: diesel::sql_types::BigInt,
+            group_name: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        fn active_concurrency_group_runs(
+            project_id: diesel::sql_types::BigInt,
+            group_name: diesel::sql_types::Text,
+            run_id: diesel::sql_types::BigInt,
+        ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        fn ready_concurrency_successor(
+            candidate: diesel::sql_types::BigInt,
+            at_time: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::BigInt>;
+    }
+
+    diesel::define_sql_function! {
         fn worker_rooted_nix_runs(
             target_worker: diesel::sql_types::BigInt,
         ) -> diesel::sql_types::Integer;

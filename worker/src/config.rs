@@ -19,6 +19,9 @@ pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 pub const MAX_WHEN_PATHS: usize = 64;
+pub const DEFAULT_CONCURRENCY_LIMIT: u16 = 1;
+pub const MAX_CONCURRENCY_LIMIT: u16 = 16;
+pub const MAX_CONCURRENCY_GROUP_LEN: usize = 128;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
@@ -27,6 +30,9 @@ const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
+const _: () = assert!(DEFAULT_CONCURRENCY_LIMIT > 0);
+const _: () = assert!(DEFAULT_CONCURRENCY_LIMIT <= MAX_CONCURRENCY_LIMIT);
+const _: () = assert!(MAX_CONCURRENCY_GROUP_LEN > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
 const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
@@ -81,6 +87,8 @@ pub enum ConfigError {
     UnknownDependency { step: String, dependency: String },
     DependencyCycle(Vec<String>),
     InvalidDispatchInput(project_config::DispatchInputError),
+    InvalidConcurrencyGroup { target: String, value: String, reason: &'static str },
+    InvalidConcurrencyLimit { target: String, limit: u32, max: u16 },
 }
 
 impl std::fmt::Display for ConfigError {
@@ -188,6 +196,12 @@ impl std::fmt::Display for ConfigError {
                 write!(f, "dependency cycle detected among steps: {}", nodes.join(" -> "))
             },
             Self::InvalidDispatchInput(error) => write!(f, "{error}"),
+            Self::InvalidConcurrencyGroup { target, value, reason } => {
+                write!(f, "{target} has invalid concurrency group {value:?}: {reason}")
+            },
+            Self::InvalidConcurrencyLimit { target, limit, max } => {
+                write!(f, "{target} concurrency limit={limit} must be within 1..={max}")
+            },
         }
     }
 }
@@ -1041,12 +1055,146 @@ pub struct ArtifactDownloadSpec {
     pub path: Option<ArtifactTargetPath>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ConcurrencyGroupTemplate(String);
+
+impl ConcurrencyGroupTemplate {
+    pub fn parse(target: &str, raw: &str) -> Result<Self, ConfigError> {
+        if raw.is_empty() || raw.len() > MAX_CONCURRENCY_GROUP_LEN {
+            return Err(ConfigError::InvalidConcurrencyGroup {
+                target: target.to_owned(),
+                value: raw.to_owned(),
+                reason: "must be 1..=128 characters",
+            });
+        }
+        let mut rest = raw;
+        while let Some(open) = rest.find('{') {
+            let prefix = &rest[..open];
+            if !is_valid_concurrency_group_fragment(prefix) {
+                return Err(ConfigError::InvalidConcurrencyGroup {
+                    target: target.to_owned(),
+                    value: raw.to_owned(),
+                    reason: "must contain only ASCII alphanumeric or ._-:/ characters",
+                });
+            }
+            let after_open = &rest[open + 1..];
+            let Some((placeholder, after_close)) = after_open.split_once('}') else {
+                return Err(ConfigError::InvalidConcurrencyGroup {
+                    target: target.to_owned(),
+                    value: raw.to_owned(),
+                    reason: "unterminated template placeholder",
+                });
+            };
+            if !matches!(placeholder, "ref" | "branch" | "event") {
+                return Err(ConfigError::InvalidConcurrencyGroup {
+                    target: target.to_owned(),
+                    value: raw.to_owned(),
+                    reason: "only {ref}, {branch}, and {event} placeholders are permitted",
+                });
+            }
+            rest = after_close;
+        }
+        if rest.contains('}') {
+            return Err(ConfigError::InvalidConcurrencyGroup {
+                target: target.to_owned(),
+                value: raw.to_owned(),
+                reason: "unexpected '}' in concurrency group",
+            });
+        }
+        if !is_valid_concurrency_group_fragment(rest) {
+            return Err(ConfigError::InvalidConcurrencyGroup {
+                target: target.to_owned(),
+                value: raw.to_owned(),
+                reason: "must contain only ASCII alphanumeric or ._-:/ characters",
+            });
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn resolve(&self, target: &str, context: &RunContext) -> Result<String, ConfigError> {
+        let branch = context.branch_name().unwrap_or(context.ref_name.as_str());
+        let resolved = self
+            .0
+            .replace("{ref}", &context.ref_name)
+            .replace("{branch}", branch)
+            .replace("{event}", context.event.as_str());
+        if resolved.is_empty() || resolved.len() > MAX_CONCURRENCY_GROUP_LEN {
+            return Err(ConfigError::InvalidConcurrencyGroup {
+                target: target.to_owned(),
+                value: resolved,
+                reason: "resolved concurrency group must be 1..=128 characters",
+            });
+        }
+        if !is_valid_concurrency_group_fragment(&resolved) {
+            return Err(ConfigError::InvalidConcurrencyGroup {
+                target: target.to_owned(),
+                value: resolved,
+                reason: "resolved concurrency group must contain only ASCII alphanumeric or ._-:/",
+            });
+        }
+        Ok(resolved)
+    }
+}
+
+fn is_valid_concurrency_group_fragment(fragment: &str) -> bool {
+    fragment
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConcurrencyLimit(u16);
+
+impl ConcurrencyLimit {
+    pub fn from_u32(target: &str, raw: u32) -> Result<Self, ConfigError> {
+        let Ok(value) = u16::try_from(raw) else {
+            return Err(ConfigError::InvalidConcurrencyLimit {
+                target: target.to_owned(),
+                limit: raw,
+                max: MAX_CONCURRENCY_LIMIT,
+            });
+        };
+        if value == 0 || value > MAX_CONCURRENCY_LIMIT {
+            return Err(ConfigError::InvalidConcurrencyLimit {
+                target: target.to_owned(),
+                limit: raw,
+                max: MAX_CONCURRENCY_LIMIT,
+            });
+        }
+        Ok(Self(value))
+    }
+
+    #[must_use]
+    pub const fn get(self) -> u16 {
+        self.0
+    }
+}
+
+impl Default for ConcurrencyLimit {
+    fn default() -> Self {
+        Self(DEFAULT_CONCURRENCY_LIMIT)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcurrencyConfig {
+    pub group: ConcurrencyGroupTemplate,
+    pub limit: ConcurrencyLimit,
+    pub cancel_in_progress: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StepConfig {
     pub name: StepName,
     pub group: Option<StepName>,
     pub needs: Vec<StepName>,
     pub when: StepCondition,
+    pub concurrency: Option<ConcurrencyConfig>,
     pub arch: Option<StepArch>,
     pub labels: Vec<Label>,
     pub timeout: StepTimeout,
@@ -1071,6 +1219,7 @@ impl StepConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CiConfig {
     pub nix: NixConfig,
+    pub concurrency: Option<ConcurrencyConfig>,
     pub inputs: project_config::DispatchInputSpecs,
     pub steps: Vec<StepConfig>,
 }
@@ -1087,6 +1236,7 @@ impl CiConfig {
     pub fn zero_config_flake(host_system: crate::NixSystem) -> Self {
         Self {
             nix: NixConfig { enabled: true, systems: vec![host_system], ..NixConfig::default() },
+            concurrency: None,
             inputs: project_config::DispatchInputSpecs::default(),
             steps: Vec::new(),
         }
@@ -1314,6 +1464,10 @@ impl CiConfig {
             Some(raw_nix) => parse_nix_config(raw_nix)?,
             None => NixConfig::default(),
         };
+        let concurrency = match raw.concurrency {
+            Some(raw_concurrency) => Some(parse_concurrency_config("ci.toml", &raw_concurrency)?),
+            None => None,
+        };
         let inputs = project_config::validate_dispatch_inputs(raw.inputs)
             .map_err(ConfigError::InvalidDispatchInput)?;
 
@@ -1380,7 +1534,7 @@ impl CiConfig {
             step.needs = resolved_needs;
         }
 
-        let config = Self { nix, inputs, steps };
+        let config = Self { nix, concurrency, inputs, steps };
         config.validate_artifact_downloads()?;
         if config.nix.enabled {
             drop(config.topological_order()?);
@@ -1809,12 +1963,19 @@ fn parse_step_config(
     }
     let artifacts = parse_step_artifacts(name.as_str(), raw.artifacts)?;
     let download_artifacts = parse_step_download_artifacts(name.as_str(), raw.download_artifacts)?;
+    let concurrency = match raw.concurrency {
+        Some(raw_concurrency) => {
+            Some(parse_concurrency_config(&format!("step {:?}", name.as_str()), &raw_concurrency)?)
+        },
+        None => None,
+    };
 
     Ok(StepConfig {
         name,
         group,
         needs,
         when,
+        concurrency,
         arch,
         labels,
         timeout,
@@ -1828,6 +1989,15 @@ fn parse_step_config(
         artifacts,
         download_artifacts,
     })
+}
+
+fn parse_concurrency_config(
+    target: &str,
+    raw: &RawConcurrencyConfig,
+) -> Result<ConcurrencyConfig, ConfigError> {
+    let group = ConcurrencyGroupTemplate::parse(target, &raw.group)?;
+    let limit = ConcurrencyLimit::from_u32(target, raw.limit)?;
+    Ok(ConcurrencyConfig { group, limit, cancel_in_progress: raw.cancel_in_progress })
 }
 
 fn validate_relative_workspace_path(
@@ -2089,10 +2259,25 @@ const fn default_true() -> bool {
     true
 }
 
+fn default_concurrency_limit() -> u32 {
+    u32::from(DEFAULT_CONCURRENCY_LIMIT)
+}
+
+#[derive(Clone, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawConcurrencyConfig {
+    group: String,
+    #[serde(default = "default_concurrency_limit")]
+    limit: u32,
+    #[serde(default)]
+    cancel_in_progress: bool,
+}
+
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawCiConfig {
     nix: Option<RawNixConfig>,
+    concurrency: Option<RawConcurrencyConfig>,
     #[serde(default)]
     inputs: std::collections::BTreeMap<String, project_config::RawDispatchInput>,
     #[serde(default)]
@@ -2121,6 +2306,7 @@ struct RawStepConfig {
     #[serde(default)]
     needs: Vec<String>,
     when: Option<RawStepCondition>,
+    concurrency: Option<RawConcurrencyConfig>,
     arch: Option<String>,
     #[serde(default)]
     labels: Vec<String>,
@@ -2150,6 +2336,7 @@ impl RawStepConfig {
             name: _,
             needs,
             when,
+            concurrency,
             arch,
             labels,
             timeout_secs: _,
@@ -2173,6 +2360,9 @@ impl RawStepConfig {
         if let Some(RawStepCondition { branch, event: _, status: _, paths }) = when {
             templates.extend(branch);
             templates.extend(paths.iter_mut().flatten());
+        }
+        if let Some(RawConcurrencyConfig { group, limit: _, cancel_in_progress: _ }) = concurrency {
+            templates.push(group);
         }
         templates.extend(arch);
         templates.extend(labels);
@@ -3699,5 +3889,120 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn parses_run_and_step_concurrency_with_defaults_and_matrix_interpolation() {
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+[concurrency]
+group = "ci-{branch}-{event}"
+cancel_in_progress = true
+
+[[steps]]
+name = "deploy"
+command = "true"
+concurrency = { group = "prod-deploy" }
+
+[[steps]]
+name = "e2e"
+command = "true"
+concurrency = { group = "staging-e2e-{matrix.shard}", limit = 2, cancel_in_progress = false }
+[steps.matrix]
+shard = ["a", "b"]
+"#,
+        )
+        .unwrap();
+
+        let run_conc = config.concurrency.as_ref().unwrap();
+        assert_eq!(run_conc.group.as_str(), "ci-{branch}-{event}");
+        assert_eq!(run_conc.limit.get(), 1);
+        assert!(run_conc.cancel_in_progress);
+        let run_ctx = crate::config::RunContext {
+            ref_name: "refs/heads/main".to_owned(),
+            event: crate::config::TriggerEvent::Push,
+            inputs: std::collections::BTreeMap::new(),
+        };
+        assert_eq!(run_conc.group.resolve("concurrency", &run_ctx).unwrap(), "ci-main-push");
+
+        let deploy = config.steps.iter().find(|step| step.name.as_str() == "deploy").unwrap();
+        let deploy_conc = deploy.concurrency.as_ref().unwrap();
+        assert_eq!(deploy_conc.group.as_str(), "prod-deploy");
+        assert_eq!(deploy_conc.limit.get(), 1);
+        assert!(!deploy_conc.cancel_in_progress);
+
+        let e2e_groups: Vec<(&str, u16, bool)> = config
+            .steps
+            .iter()
+            .filter(|step| step.name.as_str().starts_with("e2e/"))
+            .map(|step| {
+                let conc = step.concurrency.as_ref().unwrap();
+                (conc.group.as_str(), conc.limit.get(), conc.cancel_in_progress)
+            })
+            .collect();
+        assert_eq!(e2e_groups, vec![("staging-e2e-a", 2, false), ("staging-e2e-b", 2, false)]);
+    }
+
+    #[test]
+    fn rejects_invalid_concurrency_configs_and_unknown_keys() {
+        let unknown_run_key = crate::config::CiConfig::parse_toml(
+            r#"
+[concurrency]
+group = "ci"
+bogus = true
+"#,
+        );
+        assert!(matches!(unknown_run_key, Err(crate::config::ConfigError::InvalidToml(_))));
+
+        let unknown_step_key = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "deploy"
+command = "true"
+concurrency = { group = "prod-deploy", bogus = 1 }
+"#,
+        );
+        assert!(matches!(unknown_step_key, Err(crate::config::ConfigError::InvalidToml(_))));
+
+        for bad_limit in [0, crate::config::MAX_CONCURRENCY_LIMIT + 1] {
+            let toml = format!(
+                "[[steps]]\nname = \"deploy\"\ncommand = \"true\"\n\
+                 concurrency = {{ group = \"prod\", limit = {bad_limit} }}\n"
+            );
+            let parsed = crate::config::CiConfig::parse_toml(&toml);
+            assert!(
+                matches!(parsed, Err(crate::config::ConfigError::InvalidConcurrencyLimit { .. })),
+                "limit {bad_limit}"
+            );
+        }
+
+        let too_long = "a".repeat(crate::config::MAX_CONCURRENCY_GROUP_LEN + 1);
+        for bad_group in ["", "has space", "bad$char", "{unknown}", too_long.as_str()] {
+            let parsed = crate::config::CiConfig::parse_toml(&format!(
+                "[concurrency]\ngroup = \"{bad_group}\"\n"
+            ));
+            assert!(
+                matches!(parsed, Err(crate::config::ConfigError::InvalidConcurrencyGroup { .. })),
+                "group {bad_group}"
+            );
+        }
+    }
+
+    #[test]
+    fn repo_ci_toml_declares_prod_deploy_concurrency_without_legacy_env() {
+        let config = crate::config::CiConfig::parse_toml(include_str!("../../ci.toml")).unwrap();
+        let deploy = config.steps.iter().find(|step| step.name.as_str() == "deploy").unwrap();
+        let deploy_conc = deploy.concurrency.as_ref().unwrap();
+        assert_eq!(deploy_conc.group.as_str(), "prod-deploy");
+        assert_eq!(deploy_conc.limit.get(), 1);
+        assert!(!deploy_conc.cancel_in_progress);
+        assert!(deploy.env.keys().all(|key| key.as_str() != "GARIMPO_SKIP_IF_NEWER_READY"));
+
+        let publish =
+            config.steps.iter().find(|step| step.name.as_str() == "publish-batch-images").unwrap();
+        let publish_conc = publish.concurrency.as_ref().unwrap();
+        assert_eq!(publish_conc.group.as_str(), "prod-deploy");
+        assert_eq!(publish_conc.limit.get(), 1);
+        assert!(!publish_conc.cancel_in_progress);
     }
 }

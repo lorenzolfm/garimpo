@@ -299,6 +299,92 @@ impl RecordedRunTrigger {
     }
 }
 
+pub const CONCURRENCY_GROUP_MAX_LEN: usize = 128;
+pub const CONCURRENCY_LIMIT_MAX: i16 = 16;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConcurrencyPolicy {
+    pub group: String,
+    pub limit: crate::types::PositiveSmallint,
+    pub cancel_in_progress: bool,
+}
+
+impl ConcurrencyPolicy {
+    pub fn try_new(
+        group: String,
+        limit: i16,
+        cancel_in_progress: bool,
+    ) -> Result<Self, &'static str> {
+        if group.is_empty() || group.len() > CONCURRENCY_GROUP_MAX_LEN {
+            return Err("concurrency group must be 1..=128 characters");
+        }
+        if !group
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/'))
+        {
+            return Err("concurrency group must contain only ASCII alphanumeric or ._-:/");
+        }
+        if !(1..=CONCURRENCY_LIMIT_MAX).contains(&limit) {
+            return Err("concurrency limit must be within 1..=16");
+        }
+        let limit = crate::types::PositiveSmallint::try_from(limit)
+            .map_err(|_| "concurrency limit must be positive")?;
+        Ok(Self { group, limit, cancel_in_progress })
+    }
+
+    fn from_columns(
+        label: &str,
+        id: i64,
+        group: Option<String>,
+        limit: Option<crate::types::PositiveSmallint>,
+        cancel_in_progress: Option<bool>,
+    ) -> Result<Option<Self>, String> {
+        match (group, limit, cancel_in_progress) {
+            (None, None, None) => Ok(None),
+            (Some(group), Some(limit), Some(cancel_in_progress)) => {
+                Self::try_new(group, *limit, cancel_in_progress)
+                    .map(Some)
+                    .map_err(|reason| format!("{label} {id} has invalid concurrency: {reason}"))
+            },
+            _ => Err(format!("{label} {id} has inconsistent concurrency columns")),
+        }
+    }
+
+    pub fn from_spec_json(spec: &serde_json::Value) -> Result<Option<Self>, &'static str> {
+        let Some(raw) = spec.get("concurrency") else {
+            return Ok(None);
+        };
+        let Some(object) = raw.as_object() else {
+            return Err("concurrency must be a JSON object");
+        };
+        if object
+            .keys()
+            .any(|key| !matches!(key.as_str(), "group" | "limit" | "cancel_in_progress"))
+        {
+            return Err("concurrency contains unknown field");
+        }
+        let Some(group) = object.get("group").and_then(serde_json::Value::as_str) else {
+            return Err("concurrency.group must be a string");
+        };
+        let limit = match object.get("limit") {
+            None => 1_i16,
+            Some(value) => {
+                let Some(raw_limit) = value.as_i64() else {
+                    return Err("concurrency.limit must be an integer");
+                };
+                i16::try_from(raw_limit).map_err(|_| "concurrency.limit out of range")?
+            },
+        };
+        let cancel_in_progress = match object.get("cancel_in_progress") {
+            None => false,
+            Some(value) => {
+                value.as_bool().ok_or("concurrency.cancel_in_progress must be a boolean")?
+            },
+        };
+        Self::try_new(group.to_owned(), limit, cancel_in_progress).map(Some)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
@@ -313,6 +399,7 @@ pub struct RunRecord {
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
+    pub concurrency: Option<ConcurrencyPolicy>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -338,6 +425,9 @@ struct RunRow {
     version: crate::types::PositiveBigint,
     root_flake_has_x86_64_linux_checks: Option<bool>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
+    concurrency_group: Option<String>,
+    concurrency_limit: Option<crate::types::PositiveSmallint>,
+    cancel_in_progress: Option<bool>,
     created_at: time::OffsetDateTime,
     started_at: Option<time::OffsetDateTime>,
     finished_at: Option<time::OffsetDateTime>,
@@ -366,6 +456,9 @@ impl RunRecord {
             version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
+            concurrency_group,
+            concurrency_limit,
+            cancel_in_progress,
             created_at,
             started_at,
             finished_at,
@@ -484,6 +577,14 @@ impl RunRecord {
             },
             _ => return Err(corrupt(format!("run {} has inconsistent state={state:?}", *id))),
         };
+        let concurrency = ConcurrencyPolicy::from_columns(
+            "run",
+            *id,
+            concurrency_group,
+            concurrency_limit,
+            cancel_in_progress,
+        )
+        .map_err(corrupt)?;
         Ok(Self {
             id,
             public_id,
@@ -497,6 +598,7 @@ impl RunRecord {
             version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
+            concurrency,
             created_at,
             updated_at,
         })
@@ -705,6 +807,8 @@ pub struct JobRecord {
     pub max_attempts: crate::types::ci::MaxAttempts,
     pub lost_on_workers: Option<crate::types::ci::LostWorkers>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
+    pub replaced_by_run_id: Option<crate::types::RunId>,
+    pub concurrency: Option<ConcurrencyPolicy>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }
@@ -778,6 +882,9 @@ struct JobRow {
     lease_id: crate::types::NonNegativeBigint,
     lease_expires_at: Option<time::OffsetDateTime>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
+    concurrency_group: Option<String>,
+    concurrency_limit: Option<crate::types::PositiveSmallint>,
+    cancel_in_progress: Option<bool>,
     summary_markdown: Option<crate::types::SummaryMarkdown>,
     exit_code: Option<i32>,
     created_at: time::OffsetDateTime,
@@ -814,6 +921,9 @@ impl JobRecord {
             lease_id,
             lease_expires_at,
             github_check_run_id,
+            concurrency_group,
+            concurrency_limit,
+            cancel_in_progress,
             summary_markdown,
             exit_code,
             created_at,
@@ -1190,6 +1300,14 @@ impl JobRecord {
                 }
             },
         };
+        let concurrency = ConcurrencyPolicy::from_columns(
+            "job",
+            *id,
+            concurrency_group,
+            concurrency_limit,
+            cancel_in_progress,
+        )
+        .map_err(corrupt)?;
         Ok(Self {
             id,
             public_id,
@@ -1205,6 +1323,8 @@ impl JobRecord {
             max_attempts,
             lost_on_workers,
             github_check_run_id,
+            replaced_by_run_id,
+            concurrency,
             created_at,
             updated_at,
         })
@@ -1751,6 +1871,14 @@ async fn insert_jobs(
             } else {
                 (crate::types::JobState::Queued, None, None)
             };
+            let concurrency =
+                ConcurrencyPolicy::from_spec_json(job.spec_json.as_value()).ok().flatten();
+            let (concurrency_group, concurrency_limit, cancel_in_progress) = match concurrency {
+                Some(policy) => {
+                    (Some(policy.group), Some(policy.limit), Some(policy.cancel_in_progress))
+                },
+                None => (None, None, None),
+            };
             (
                 crate::schema::jobs::public_id.eq(job_public_id),
                 crate::schema::jobs::run_id.eq(run_id),
@@ -1777,6 +1905,9 @@ async fn insert_jobs(
                 crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(finished_at),
                 crate::schema::jobs::updated_at.eq(now),
+                crate::schema::jobs::concurrency_group.eq(concurrency_group),
+                crate::schema::jobs::concurrency_limit.eq(concurrency_limit),
+                crate::schema::jobs::cancel_in_progress.eq(cancel_in_progress),
             )
         })
         .collect();
@@ -2940,6 +3071,11 @@ async fn superseded_run_ids(
             crate::schema::runs::state
                 .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
         )
+        .filter(
+            crate::schema::runs::concurrency_group
+                .is_null()
+                .or(crate::schema::runs::cancel_in_progress.eq(Some(true))),
+        )
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
         .load_page(connection, SUPERSEDED_RUNS_PAGE)
@@ -3153,6 +3289,9 @@ struct EligibleJob {
     required_arch: crate::types::WorkerArch,
     attempt: crate::types::NonNegativeSmallint,
     lease_id: crate::types::NonNegativeBigint,
+    concurrency_group: Option<String>,
+    concurrency_limit: Option<crate::types::PositiveSmallint>,
+    cancel_in_progress: Option<bool>,
     #[diesel(embed)]
     run: RunRow,
     #[diesel(
@@ -3539,6 +3678,32 @@ async fn find_eligible_jobs(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
                     (!deploys).into_sql::<diesel::sql_types::Bool>().and(declares_no_secrets()),
                 ),
+            )
+            .filter(
+                crate::schema::jobs::concurrency_group.is_null().or(
+                    crate::queries::sql_functions::active_concurrency_group_jobs(
+                        crate::schema::runs::project_id,
+                        crate::schema::jobs::concurrency_group.assume_not_null(),
+                    )
+                    .nullable()
+                    .lt(crate::queries::sql_functions::int4(
+                        crate::schema::jobs::concurrency_limit,
+                    )),
+                ),
+            )
+            .filter(
+                crate::schema::runs::concurrency_group
+                    .is_null()
+                    .or(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
+                    .or(crate::queries::sql_functions::active_concurrency_group_runs(
+                        crate::schema::runs::project_id,
+                        crate::schema::runs::concurrency_group.assume_not_null(),
+                        crate::schema::runs::id,
+                    )
+                    .nullable()
+                    .lt(crate::queries::sql_functions::int4(
+                        crate::schema::runs::concurrency_limit,
+                    ))),
             )
     };
     let deploy_labels = vec![Some(crate::types::ci::DEPLOY_LABEL)];
@@ -4469,23 +4634,31 @@ async fn lease_job_inner(
                         else {
                             break None;
                         };
-                        if !worker.labels.reserve_for_deploys()
-                            || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
+                        let replacement = if candidate.concurrency_group.is_some()
+                            && candidate.concurrency_limit.map(|l| *l) == Some(1)
+                            && candidate.cancel_in_progress == Some(false)
                         {
-                            break Some(ChosenLease {
-                                candidate,
-                                ceiling,
-                                assigned_lane: crate::types::JobLeaseLane::Build,
-                                budget_footprint: None,
-                            });
-                        }
-                        let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
-                            .filter(crate::schema::jobs::id.eq(candidate.id))
-                            .select(crate::queries::sql_functions::ready_successor(
-                                crate::schema::jobs::id,
-                            ))
-                            .load_one(connection)
-                            .await?;
+                            crate::schema::jobs::table
+                                .filter(crate::schema::jobs::id.eq(candidate.id))
+                                .select(crate::queries::sql_functions::ready_concurrency_successor(
+                                    crate::schema::jobs::id,
+                                    now.get(),
+                                ))
+                                .load_one(connection)
+                                .await?
+                        } else if worker.labels.reserve_for_deploys()
+                            && candidate.run.trigger_event == crate::types::RunTriggerEvent::Push
+                        {
+                            crate::schema::jobs::table
+                                .filter(crate::schema::jobs::id.eq(candidate.id))
+                                .select(crate::queries::sql_functions::ready_successor(
+                                    crate::schema::jobs::id,
+                                ))
+                                .load_one(connection)
+                                .await?
+                        } else {
+                            None
+                        };
                         let Some(replacement) = replacement else {
                             break Some(ChosenLease {
                                 candidate,
@@ -4831,8 +5004,16 @@ pub async fn renew_lease(
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use]
 pub enum ReportEvalJobsOutcome {
-    Inserted { jobs: Vec<JobRecord>, run: Box<RunRecord> },
-    AlreadyReported { jobs: Vec<JobRecord>, run: Box<RunRecord> },
+    Inserted {
+        jobs: Vec<JobRecord>,
+        run: Box<RunRecord>,
+        superseded_runs: Vec<SupersededRun>,
+        cancelled_group_jobs: Vec<TerminatedJobRef>,
+    },
+    AlreadyReported {
+        jobs: Vec<JobRecord>,
+        run: Box<RunRecord>,
+    },
     StaleLease,
     NotEvalJob,
     InvalidDag,
@@ -4986,8 +5167,20 @@ pub async fn report_eval_jobs(
     lease_id: crate::types::LeaseId,
     new_jobs: &[NewJobSpec],
 ) -> Result<ReportEvalJobsOutcome, crate::Error> {
+    report_eval_jobs_with_concurrency(connection, worker_id, eval_job_id, lease_id, new_jobs, None)
+        .await
+}
+
+pub async fn report_eval_jobs_with_concurrency(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    eval_job_id: crate::types::JobId,
+    lease_id: crate::types::LeaseId,
+    new_jobs: &[NewJobSpec],
+    run_concurrency: Option<&ConcurrencyPolicy>,
+) -> Result<ReportEvalJobsOutcome, crate::Error> {
     let now = connection.now();
-    let Some(run_row) =
+    let Some(mut run_row) =
         lock_run_for_worker_lease(connection, worker_id, eval_job_id, lease_id).await?
     else {
         return Ok(ReportEvalJobsOutcome::StaleLease);
@@ -5029,9 +5222,182 @@ pub async fn report_eval_jobs(
     if !validate_dag(&existing_pairs, new_jobs) {
         return Ok(ReportEvalJobsOutcome::InvalidDag);
     }
+    if let Some(policy) = run_concurrency {
+        run_row = diesel::update(
+            crate::schema::runs::table.filter(crate::schema::runs::id.eq(eval_row.run_id)),
+        )
+        .set((
+            crate::schema::runs::concurrency_group.eq(Some(&policy.group)),
+            crate::schema::runs::concurrency_limit.eq(Some(policy.limit)),
+            crate::schema::runs::cancel_in_progress.eq(Some(policy.cancel_in_progress)),
+            crate::schema::runs::updated_at.eq(now),
+        ))
+        .returning(RunRow::as_select())
+        .get_one(connection)
+        .await?;
+    }
     let inserted = insert_jobs(connection, eval_row.run_id, new_jobs).await?;
     let run = bump_run_version_locked(connection, &run_row).await?;
-    Ok(ReportEvalJobsOutcome::Inserted { jobs: inserted, run: Box::new(run) })
+    let mut superseded_runs = Vec::new();
+    if let Some(policy) = run_concurrency
+        && policy.cancel_in_progress
+    {
+        superseded_runs =
+            cancel_older_concurrency_runs(connection, &run, policy.group.as_str()).await?;
+    }
+    let cancelled_group_jobs = cancel_older_concurrency_jobs(connection, &run, &inserted).await?;
+    Ok(ReportEvalJobsOutcome::Inserted {
+        jobs: inserted,
+        run: Box::new(run),
+        superseded_runs,
+        cancelled_group_jobs,
+    })
+}
+
+async fn cancel_older_concurrency_runs(
+    connection: &mut crate::WriteConnection<'_>,
+    replacing: &RunRecord,
+    group: &str,
+) -> Result<Vec<SupersededRun>, crate::Error> {
+    let summary = crate::types::SummaryMarkdown::try_from(format!(
+        "Superseded by run #{} in concurrency group `{group}`.",
+        *replacing.id,
+    ))
+    .unwrap_or_else(|error| unreachable!("concurrency summary is short text: {error}"));
+    let mut cancelled = Vec::new();
+    let mut after: Option<crate::types::RunId> = None;
+    loop {
+        let page: crate::Page<crate::types::RunId> = crate::schema::runs::table
+            .filter(crate::schema::runs::project_id.eq(replacing.project_id))
+            .filter(crate::schema::runs::concurrency_group.eq(Some(group)))
+            .filter(crate::schema::runs::id.lt(replacing.id))
+            .filter(crate::schema::runs::id.gt(after.as_deref().copied().unwrap_or(0)))
+            .filter(
+                crate::schema::runs::state
+                    .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
+            )
+            .select(crate::schema::runs::id)
+            .order(crate::schema::runs::id.asc())
+            .load_page(connection, SUPERSEDED_RUNS_PAGE)
+            .await?;
+        for &older_run_id in page.rows() {
+            assert_ne!(older_run_id, replacing.id);
+            if let CancelRunDetailedOutcome::Cancelled { run, newly_cancelled } =
+                apply_cancellation(
+                    connection,
+                    older_run_id,
+                    Cancellation::SupersededBy { run_id: replacing.id, summary: &summary },
+                )
+                .await?
+            {
+                cancelled.push(SupersededRun { run, newly_cancelled });
+            }
+            after = Some(older_run_id);
+        }
+        if page.more_after().is_none() {
+            return Ok(cancelled);
+        }
+    }
+}
+
+async fn cancel_older_concurrency_jobs(
+    connection: &mut crate::WriteConnection<'_>,
+    replacing: &RunRecord,
+    inserted: &[JobRecord],
+) -> Result<Vec<TerminatedJobRef>, crate::Error> {
+    let groups: std::collections::BTreeSet<&str> = inserted
+        .iter()
+        .filter(|job| !job.lifecycle.is_terminal())
+        .filter_map(|job| {
+            job.concurrency
+                .as_ref()
+                .filter(|policy| policy.cancel_in_progress)
+                .map(|policy| policy.group.as_str())
+        })
+        .collect();
+    if groups.is_empty() {
+        return Ok(Vec::new());
+    }
+    let now = connection.now();
+    let active_states = [
+        crate::types::JobState::Queued,
+        crate::types::JobState::Leased,
+        crate::types::JobState::Running,
+        crate::types::JobState::Stopping,
+    ];
+    let mut terminated = Vec::new();
+    for group in groups {
+        let older_run_ids: Vec<crate::types::RunId> = crate::schema::jobs::table
+            .inner_join(crate::schema::runs::table)
+            .filter(crate::schema::runs::project_id.eq(replacing.project_id))
+            .filter(crate::schema::jobs::run_id.lt(replacing.id))
+            .filter(crate::schema::jobs::concurrency_group.eq(Some(group)))
+            .filter(crate::schema::jobs::state.eq_any(active_states))
+            .select(crate::schema::jobs::run_id)
+            .distinct()
+            .order(crate::schema::jobs::run_id.asc())
+            .load_at_most(connection, RUN_JOBS_MAX)
+            .await?;
+        let summary = crate::types::SummaryMarkdown::try_from(format!(
+            "Cancelled by newer run #{} in concurrency group `{group}`.",
+            *replacing.id,
+        ))
+        .unwrap_or_else(|error| unreachable!("concurrency summary is short text: {error}"));
+        for older_run_id in older_run_ids {
+            let Some(older_run_row): Option<RunRow> = crate::schema::runs::table
+                .filter(crate::schema::runs::id.eq(older_run_id))
+                .select(RunRow::as_select())
+                .for_update()
+                .load_at_most_one(connection)
+                .await?
+            else {
+                continue;
+            };
+            let cancelled_rows: Vec<JobRow> = diesel::update(
+                crate::schema::jobs::table
+                    .filter(crate::schema::jobs::run_id.eq(older_run_id))
+                    .filter(crate::schema::jobs::concurrency_group.eq(Some(group)))
+                    .filter(crate::schema::jobs::state.eq_any(active_states)),
+            )
+            .set((
+                crate::schema::jobs::state.eq(crate::types::JobState::Cancelled),
+                crate::schema::jobs::replaced_by_run_id.eq(Some(replacing.id)),
+                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::finished_at.eq(Some(now.get())),
+                crate::schema::jobs::summary_markdown.eq(Some(&summary)),
+                crate::schema::jobs::updated_at.eq(now),
+            ))
+            .returning(JobRow::as_select())
+            .get_at_most(connection, RUN_JOBS_MAX)
+            .await?;
+            if cancelled_rows.is_empty() {
+                continue;
+            }
+            for row in cancelled_rows {
+                let record = JobRecord::from_row(row)?;
+                let worker = match record.lifecycle {
+                    JobLifecycle::Cancelled { leased_by, started_at, .. } => leased_by
+                        .map(|(worker_id, _)| TerminatedJobWorker { worker_id, started_at }),
+                    _ => None,
+                };
+                terminated.push(TerminatedJobRef {
+                    job_id: record.id,
+                    run_id: record.run_id,
+                    job_name: record.name,
+                    state: crate::types::TerminalJobState::Cancelled,
+                    worker,
+                    finished_at: now.get(),
+                    trigger_event: older_run_row.trigger_event,
+                    github_check_run_id: record.github_check_run_id,
+                });
+            }
+            let (_reconciled, cascaded) =
+                reconcile_run_state_locked(connection, older_run_row, None).await?;
+            terminated.extend(cascaded);
+        }
+    }
+    Ok(terminated)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -7259,6 +7625,11 @@ impl NewJobSpec {
                 return false;
             }
         }
+        let has_concurrency = match ConcurrencyPolicy::from_spec_json(spec) {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(_) => return false,
+        };
         if let Some(opt_in) = spec.get("skip_if_newer_ready") {
             if !opt_in.is_boolean() {
                 return false;
@@ -7269,7 +7640,8 @@ impl NewJobSpec {
             if secrets.is_empty() || !secrets.iter().all(serde_json::Value::is_string) {
                 return false;
             }
-        } else if spec.get("allow_failure").is_none()
+        } else if !has_concurrency
+            && spec.get("allow_failure").is_none()
             && spec.get("when_status").is_none()
             && spec.get("retries").is_none()
         {

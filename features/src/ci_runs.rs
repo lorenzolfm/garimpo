@@ -733,43 +733,100 @@ pub async fn report_eval_jobs(
     lease_id: database::types::LeaseId,
     new_jobs: &[database::queries::ci_runs::NewJobSpec],
 ) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
+    report_eval_jobs_with_concurrency(pool, worker_id, eval_job_id, lease_id, new_jobs, None).await
+}
+
+pub async fn report_eval_jobs_with_concurrency(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    eval_job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    new_jobs: &[database::queries::ci_runs::NewJobSpec],
+    run_concurrency: Option<database::queries::ci_runs::ConcurrencyPolicy>,
+) -> Result<database::queries::ci_runs::ReportEvalJobsOutcome, database::Error> {
     let new_jobs = new_jobs.to_vec();
-    let (outcome, project_slug) = pool
+    let (outcome, project_slug, terminal_events) = pool
         .write(async move |connection| {
-            let outcome = database::queries::ci_runs::report_eval_jobs(
+            let outcome = database::queries::ci_runs::report_eval_jobs_with_concurrency(
                 connection,
                 worker_id,
                 eval_job_id,
                 lease_id,
                 &new_jobs,
+                run_concurrency.as_ref(),
             )
             .await?;
+            let mut events = Vec::new();
             let inserted = match &outcome {
-                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { jobs, run } => {
-                    Some((jobs, run))
-                },
+                database::queries::ci_runs::ReportEvalJobsOutcome::Inserted {
+                    jobs,
+                    run,
+                    superseded_runs,
+                    cancelled_group_jobs,
+                } => Some((jobs, run, superseded_runs, cancelled_group_jobs)),
                 _ => None,
             };
-            if let Some((jobs, run)) = inserted
-                && (crate::github::is_github_triggered(run.trigger.event())
-                    || run.github_check_run_id.is_some())
-            {
-                let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = jobs
-                    .iter()
-                    .map(|job| {
-                        let stage = if job.lifecycle.is_terminal() {
-                            crate::github::CheckRunStage::Completed
-                        } else {
-                            crate::github::CheckRunStage::Queued
-                        };
-                        (job.id, stage)
-                    })
-                    .collect();
-                crate::github::enqueue_check_run_reports(connection, &reports).await?;
-                report_deploy_waits(connection, jobs.iter().map(|job| (run.id, job.name.clone())))
+            if let Some((jobs, run, superseded_runs, cancelled_group_jobs)) = inserted {
+                if crate::github::is_github_triggered(run.trigger.event())
+                    || run.github_check_run_id.is_some()
+                {
+                    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> = jobs
+                        .iter()
+                        .map(|job| {
+                            let stage = if job.lifecycle.is_terminal() {
+                                crate::github::CheckRunStage::Completed
+                            } else {
+                                crate::github::CheckRunStage::Queued
+                            };
+                            (job.id, stage)
+                        })
+                        .collect();
+                    crate::github::enqueue_check_run_reports(connection, &reports).await?;
+                    report_deploy_waits(
+                        connection,
+                        jobs.iter().map(|job| (run.id, job.name.clone())),
+                    )
                     .await?;
+                }
+                for superseded in superseded_runs {
+                    let cancelled_events = conclude_cancelled_run(
+                        connection,
+                        &superseded.run,
+                        &superseded.newly_cancelled,
+                    )
+                    .await?;
+                    events.extend(cancelled_events);
+                }
+                if !cancelled_group_jobs.is_empty() {
+                    let reports: Vec<(database::types::JobId, crate::github::CheckRunStage)> =
+                        cancelled_group_jobs
+                            .iter()
+                            .filter(|job| {
+                                crate::github::is_github_triggered(job.trigger_event)
+                                    || job.github_check_run_id.is_some()
+                            })
+                            .map(|job| (job.job_id, crate::github::CheckRunStage::Completed))
+                            .collect();
+                    crate::github::enqueue_check_run_reports(connection, &reports).await?;
+                    let lookups: Vec<crate::metrics::TerminalJobLookup> = cancelled_group_jobs
+                        .iter()
+                        .map(|job| crate::metrics::TerminalJobLookup {
+                            check_name: job.job_name.clone(),
+                            state: job.state,
+                            worker: job.worker,
+                            finished_at: job.finished_at,
+                        })
+                        .collect();
+                    let job_events = crate::metrics::resolve_project_terminal_events(
+                        connection,
+                        run.project_id,
+                        &lookups,
+                    )
+                    .await?;
+                    events.extend(job_events);
+                }
             }
-            let project_slug = if let Some((_, run)) = inserted {
+            let project_slug = if let Some((_, run, _, _)) = inserted {
                 Some(
                     database::queries::metrics::get_project_slug(connection, run.project_id)
                         .await?,
@@ -777,7 +834,7 @@ pub async fn report_eval_jobs(
             } else {
                 None
             };
-            Ok((outcome, project_slug))
+            Ok((outcome, project_slug, events))
         })
         .await?;
     if let database::queries::ci_runs::ReportEvalJobsOutcome::Inserted { ref run, .. } = outcome {
@@ -787,6 +844,7 @@ pub async fn report_eval_jobs(
             span.record("project", &*slug);
         }
     }
+    crate::metrics::record_terminal_events(&terminal_events);
     Ok(outcome)
 }
 

@@ -60,6 +60,9 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         superseded_by_run_id: None,
         public_id: None,
         inputs: std::collections::HashMap::new(),
+        concurrency_group: None,
+        concurrency_limit: None,
+        cancel_in_progress: None,
     }
 }
 
@@ -96,6 +99,9 @@ fn sample_job(
         wait_reason: None,
         measured_size: None,
         expected_size: None,
+        concurrency_group: None,
+        concurrency_limit: None,
+        cancel_in_progress: None,
     }
 }
 

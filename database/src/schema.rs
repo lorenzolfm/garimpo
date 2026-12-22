@@ -1336,6 +1336,9 @@ diesel::table! {
         require_build_slot -> Nullable<Tautology>,
         leased_expected_memory_mib -> Nullable<PositiveInteger>,
         leased_expected_cores_millicores -> Nullable<PositiveInteger>,
+        concurrency_group -> Nullable<Text>,
+        concurrency_limit -> Nullable<PositiveSmallint>,
+        cancel_in_progress -> Nullable<Bool>,
     }
 }
 
@@ -1851,6 +1854,7 @@ diesel::table! {
     use super::sql_types::RunPriority;
     use super::sql_types::WebhookRole;
     use super::sql_types::Tautology;
+    use super::sql_types::PositiveSmallint;
 
     runs (id) {
         id -> Int8,
@@ -1877,6 +1881,9 @@ diesel::table! {
         pr_sender_is_bot -> Nullable<Bool>,
         inputs_json -> Nullable<Jsonb>,
         pr_prior_human_push -> Nullable<Tautology>,
+        concurrency_group -> Nullable<Text>,
+        concurrency_limit -> Nullable<PositiveSmallint>,
+        cancel_in_progress -> Nullable<Bool>,
     }
 }
 

@@ -31,7 +31,7 @@ command = [
 
 [[steps]]
 name = "deploy"
-env = { GARIMPO_SKIP_IF_NEWER_READY = "true" }
+concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
 when.event = ["push"]
 when.branch = ["main"]
 arch = "x86_64-linux"
@@ -83,6 +83,7 @@ command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
 name = "publish-batch-images"
+concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
 when.event = ["schedule", "workflow_dispatch"]
 when.branch = ["main"]
 arch = "x86_64-linux"
