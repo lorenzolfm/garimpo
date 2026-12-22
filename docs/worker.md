@@ -314,7 +314,7 @@ garimpo admin worker update --machine homelab-2 --fallback
 ```
 
 Clear the flag with `--no-fallback`. A CI job requeued after a lost lease goes only to a
-fallback worker that matches its architecture, labels, and capabilities while such a
+fallback worker that matches its architecture, labels, capabilities, and code rule while such a
 worker is online, not paused, and accepting work. If no matching fallback worker is
 online and accepting work, any matching worker can lease it so the job never gets stuck.
 
@@ -456,6 +456,32 @@ Deploy workers (`--label deploy`) never poll the evaluation or cached-build lane
 that omit the lane field in `LeaseJobRequest` keep leasing all supported CI kinds into their
 `--max-concurrency` slots during rolling upgrades, and newer workers fall back to the same
 behavior against an older server.
+
+## Whose code a worker accepts
+
+Each worker has a rule for whose code it runs. A newly paired worker accepts **nothing** until you
+set the rule, on its pairing token or later:
+
+```sh
+garimpo admin pairing-token create --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept person-pushed
+garimpo admin worker update --machine desktop --accept-project elo --accept-project lune
+```
+
+- `--accept any-run`: every run that garimpo runs.
+- `--accept person-pushed`: only commits that a person pushed, never one that a bot pushed or
+  whose pusher garimpo did not see.
+- `--accept-project <slug>`: every run of the named projects, whoever pushed it.
+- `--accept nothing`: no job at all.
+
+The rule covers every lane, including fuzzing and mutation, and applies from the next lease. A
+refused job waits for another worker and says why on its run page. `/machines` shows and changes the
+same rule. See [008-placement.md](design/008-placement.md#2-whose-code-a-worker-accepts) for how the
+pusher is known and what happens on the default branch.
+
+When several workers can take a job, it goes to the one with the most headroom left. A worker can
+wait up to 15 seconds for a better one
+([how the score works](design/008-placement.md#3-the-score)).
 
 ## Budget-based build leasing
 

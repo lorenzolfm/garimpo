@@ -110,6 +110,7 @@ pub struct JobRow {
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,
     pub worker_id: Option<crate::types::WorkerId>,
+    pub placement: Option<crate::types::NonEmptyText>,
     pub lease_id: crate::types::NonNegativeBigint,
     pub lease_expires_at: Option<time::OffsetDateTime>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,

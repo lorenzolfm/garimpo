@@ -58,11 +58,11 @@ steps in human runs waited 3.0 minutes at the median and 10.8 minutes at p90 for
 | 1 | #529 | Live worker headroom, per-attempt job sizing, expected size, visibility, metrics | **Implemented** |
 | 1b | #536 | Cross-pod Nix daemon observer for headroom and build sizing (`homelab-2`) | **Implemented** |
 | 2 | #530 | Budget-based leasing on one worker, dynamic `--cores`, starvation bounds | **Implemented** |
-| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | Planned |
+| 3 | #531 | Cross-worker placement scoring, code-acceptance rules, project unpinning | **Implemented** |
 | 4 | #532 | Two-budget workstations, stepped shedding, low-priority Nix builds, desktop joins | Planned |
 | 5 | #533 | Mutation runs on the desktop batch lane | Planned |
 
-After Steps 1, 1b, and 2 (#529, #536, #530), workers stay in fixed-slot mode until an operator
+After Steps 1, 1b, 2, and 3 (#529, #536, #530, #531), workers stay in fixed-slot mode until an operator
 configures and enables a CPU/memory budget on that worker. Deploy workers, older workers, and
 workers with stale or unknown headroom remain on fixed slots.
 
@@ -468,20 +468,171 @@ release or worker restart:
 
 ---
 
-## Planned Steps (Steps 3–5)
+## Step 3 (#531 — Implemented): Cross-Worker Placement and Code Rules
 
-### Step 3 (#531 — Planned): Cross-Worker Placement and Code Acceptance Rules
+A worker still asks for work. When it asks, the server compares it with every other worker that
+could take the job, from the state in the database at that moment. Nothing is decided at
+evaluation time.
 
-- Hard eligibility comes first: architecture/OS, capabilities, required labels, deploy
-  isolation, and each worker's code-acceptance policy (`any`, `human_pushed_only` judged on
-  the commit rather than run priority, or `named_projects`; new workers default to the most
-  restrictive setting).
-- Among able workers with room, placement prefers the worker with the highest remaining
-  headroom score after placing the job, plus a bounded store-warmth bonus and an
-  owner-present penalty, with ties going to the fallback worker (#462).
-- In the pull model, a suboptimal worker defers briefly for a better able worker up to a
-  bounded wait so jobs never starve when the better worker does not poll.
-- Projects gradually drop `default_labels = ["homelab-2"]` once placement is verified.
+### 1. Which Workers Are Able
+
+Speed never overrides these rules. A worker is able to run a job when all of them hold:
+
+- its architecture and OS, capabilities, and labels match (labels only ever narrow the choice),
+- its **code rule** accepts the commit,
+- it is not a deploy worker (#464), and it did not give this job back because of its gate,
+- it is online, not paused, and accepting work,
+- for a job that lost a lease, it is a fallback worker, if any able worker is one (#462).
+
+An evaluation cannot widen where its jobs run: each job it reports also gets the labels that the
+evaluation itself required.
+
+### 2. Whose Code a Worker Accepts
+
+The operator sets one rule per worker, on `/machines` or with `garimpo admin worker update`:
+
+| Rule | CLI | Accepts |
+| --- | --- | --- |
+| `any_run` | `--accept any-run` | Every run that garimpo runs at all |
+| `person_pushed` | `--accept person-pushed` | Commits that a person pushed |
+| `named_projects` | `--accept-project <slug>` (repeatable) | Every run of the named projects |
+
+`named_projects` with an empty list (`--accept nothing`) accepts nothing. It is the most
+restrictive choice, and each newly paired worker starts there unless its pairing token says
+otherwise. Workers that were paired before this step keep `any_run`.
+
+**Who pushed a commit** is a fact about the commit, stored in `commit_pushes`. Run priority plays
+no part: since #521 a bot's push to a pull request that a person has touched keeps `normal`
+priority, and it is still the bot's code.
+
+- Garimpo records the sender type of each branch `push` and each `synchronize` of a pull request:
+  `User` is a person, `Bot` is a bot, anything else is unknown.
+- The **first** push of a commit in a project counts, and the row is immutable. A person who
+  reopens a bot's pull request, reruns it, or fast-forwards a branch to it does not make it theirs.
+- `person_pushed` refuses a commit whose pusher is unknown.
+- A push by a `User` that the project does not trust is not recorded, so it cannot claim a commit.
+- The commit author and message, which the pushed code controls, are never read.
+- "A person" is any `User` that the project trusts, so it includes a trusted collaborator.
+
+**The default branch follows the same rule.** A merge made by a person on GitHub creates a new
+commit (merge, squash, or rebase) that this person pushed, so `person_pushed` accepts it, also
+when the pull request was a bot's: the person who merged it took responsibility for it. A bot's
+own merge or push to the default branch stays the bot's, and so does a bot's commit that reaches
+the default branch by fast-forward.
+
+A refused job is never handed out, even when every other worker is down. The filter is in the
+query that finds jobs for a worker (`worker_accepts_commit`), so it covers every lane and batch
+jobs. The job waits and says why. A code rule doesn't change what a worker may publish to a
+cache, or how its paths are trusted.
+
+### 3. The Score
+
+The score is the number of default job slots (2,048 MiB and 2.0 cores each) that a worker has left
+**after** it takes the job:
+
+```
+left  = headroom - expected size of the job
+slots = min(left.memory / 2,048 MiB, left.cores / 2.0)     floored to 0.1
+score = slots / 2   when the owner is present
+      + 2.0         when the store is warm
+```
+
+- **Headroom** is the last heartbeat's free memory and cores, minus jobs leased since then that it
+  cannot show yet. For a worker on a budget it is the budget's free capacity (Step 2).
+- **Expected size** comes from Step 1. A cached build counts as size zero.
+- **Owner present:** a workstation counts for half (`PLACEMENT_OWNER_PRESENT_DIVISOR`). It still
+  wins when it has more than twice as much room.
+- **Warm store:** worth 2.0 slots (`PLACEMENT_WARM_BONUS_TENTHS`), so warm beats slightly emptier
+  and never beats much emptier. Garimpo does not ask workers what their store holds. It treats a
+  store as warm when the worker evaluated this run, or finished the same job of the same project
+  and architecture successfully in the last 24 hours (`WARM_STORE_MAX_AGE`). This is a guess:
+  garbage collection can empty a store sooner. A wrong guess costs downloads and nothing else.
+- **Ties** go to the fallback worker (#462), then to the worker that asked.
+
+Batch jobs (fuzzing and mutation) and deploy jobs are not scored. The first able worker gets them.
+
+### 4. Offers: How Long a Worker Waits for a Better One
+
+The queue is still pulled, so garimpo cannot push a job to the best worker. Instead, when a worker
+asks and a better able worker **has room now**, the job is _offered_ to the better one: the asking
+worker does not get it and is given the next job in lease order that is its own.
+
+- **Bound:** an offer lasts at most **15 seconds** (`OFFER_MAX`) per attempt. Workers poll more
+  often than that, so a healthy worker takes its offer. After it, the first able worker with room
+  that asks gets the job. An attempt has one offer, which is never extended or passed on.
+- **Several jobs at once:** each offer uses up room on the better worker for the rest of that
+  request, so a long queue is shared out and does not all wait for one machine.
+- **No room elsewhere:** a better worker without room makes nobody wait.
+- **Aged jobs** (ready for more than one hour) are never offered. The first able worker gets them.
+- **Unknown or stale headroom** (older than 30 seconds, Step 1) never makes another worker wait.
+  A worker whose own headroom is unknown yields to any able worker with known headroom and room,
+  for the same 15 seconds. If nobody's headroom is known, the first worker that asks gets the job.
+
+[002-slots-and-runs.md](002-slots-and-runs.md#offers-to-a-better-worker) says how offers meet the
+lease order, aging, and budget reservations.
+
+### 5. What You Can See
+
+- Each job shows the worker it ran on and what decided it (`jobs.placement`, on the run page and as
+  `placement` in MCP `get_run`), for example `best score: 7.0 job slots; next is homelab-2 with 3.0
+  job slots`, `tie with desktop at 7.0 job slots, kept by the fallback worker`, or
+  `offered to desktop, which did not take it within 15 s`.
+- Each waiting job shows what it waits for: `no able worker has 6.0 GiB and 2.0 cores free`,
+  `desktop does not accept this commit: a bot pushed it`, `not taking jobs: homelab-2`, or
+  `offered to desktop for up to 15 s`.
+- Each worker shows its code rule on `/machines`, in `garimpo admin worker list`, and as
+  `code_rule` and `code_projects` in MCP `list_workers`.
+
+### 6. Unpinning Projects (for `lorenzolfm/homelab`)
+
+`apps/garimpo/projects.yaml` pins every project except `lune` through `[defaults]`
+`default_labels = ["homelab-2"]`. A project loses its pin when its own `[[projects]]` entry says
+`default_labels = []`. The defaults keep the pin until the last project has moved.
+
+**Before the first project moves:**
+
+1. Set the rules. Workers that exist today are on `any_run`:
+
+   ```sh
+   garimpo admin worker update --machine homelab-2 --accept any-run --fallback
+   garimpo admin worker update --machine macbook --accept person-pushed
+   ```
+
+2. Pair the desktop with `--accept person-pushed` on its pairing token (Step 4). Until it is
+   paired, `homelab-2` is the only x86_64 CI worker, and removing a pin changes nothing for x86_64
+   jobs. `lune` has no pin, so its jobs are the first that the desktop gets.
+
+**Order**, one project per pull request, each after a day of runs of the one before:
+
+| # | Project | Why here |
+| --- | --- | --- |
+| 1 | `serialmint` | Public, and has a garimpo cache to download from |
+| 2 | `elo` | The same |
+| 3 | `garimpo` | Has a cache and the largest closure. A mistake here slows its own fix |
+| 4 | `despesas` | No garimpo cache, so a cold store builds what `cache.nixos.org` lacks |
+| 5 | `palheiro` | The same |
+| 6 | `hohoyou` | The same, and its collaborators' pushes count as a person's |
+
+Then set `default_labels = []` in `[defaults]` and drop the per-project lines. For `hohoyou`, decide
+first whether collaborators' code may run on a personal machine. If not, keep its pin.
+
+**What the first job costs on a cold store.** It downloads the project's toolchain and
+dependencies. For garimpo, the dev shell closure is 5.7 GiB unpacked, of which the Rust toolchain
+is 2.0 GiB (measured on 2026-12-21); at 100 MiB/s that is about one minute, and more on a slow
+link. A project without a garimpo cache also compiles its dependencies once. The cost is paid once
+per machine, then the warm bonus keeps later runs of the same job there while the scores are close.
+It is paid again after garbage collection.
+
+**Going back** needs no release:
+
+- One project: put `default_labels = ["homelab-2"]` back in its entry. New runs are pinned. Jobs
+  that were already created keep their labels, so rerun with a new push if they must move.
+- One machine, at once: `garimpo admin worker update --machine desktop --pause`, or
+  `--accept nothing`. Running jobs finish.
+
+---
+
+## Planned Steps (Steps 4–5)
 
 ### Step 4 (#532 — Planned): Stepped Workstation Host Behaviour
 

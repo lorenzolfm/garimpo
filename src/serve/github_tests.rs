@@ -1210,6 +1210,9 @@ async fn setup_push_worker(harness: &WalkingHarness) -> (ControlClient, WorkerCl
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1715,6 +1718,9 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1984,6 +1990,9 @@ async fn clone_token_failure_requeues_lease_and_worker_revocation_completes_chec
                     labels: vec!["homelab-2".to_owned()],
                     ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
                     machine_name: None,
+                    code_rule: Some(crate::proto::WorkerCodeRule {
+                        rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+                    }),
                 })
                 .await
                 .unwrap()
@@ -2309,6 +2318,9 @@ installation_id = 777001
             labels: vec!["homelab-2".to_owned(), "nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2528,6 +2540,9 @@ github_repo_id = 620001
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2977,6 +2992,9 @@ repo = \"lorenzolfm/unseen\"
             labels: vec!["nix".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 300, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3301,6 +3319,9 @@ github_repo_id = 810002
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -3701,6 +3722,9 @@ async fn matching_webhooks_deduplicate_and_manual_runs_stay_independent() {
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -4179,6 +4203,83 @@ default_labels = ["homelab-2"]
     assert_eq!(run.priority(), crate::proto::RunPriority::Normal);
     assert_eq!(run.pr_sender_is_bot, Some(true));
     assert_eq!(run.pr_prior_human_push, Some(true));
+}
+
+#[tokio::test]
+async fn the_first_push_of_a_commit_says_whether_a_person_or_a_bot_pushed_it() {
+    let bot = "google-labs-stitch[bot]";
+    let person = "lorenzolfm";
+    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let projects = format!(
+        r#"
+[[projects]]
+repo = "lorenzolfm/garimpo"
+github_repo_id = {REPO_ID}
+installation_id = {INSTALLATION_ID}
+trusted_authors = ["{bot}", "{person}"]
+"#
+    );
+    let outcome = database::within(
+        database::Budget::of(1),
+        features::ci_projects::reconcile_projects_toml(&harness.public_db.pool(), &projects),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(outcome, features::ci_projects::ReconcileProjectsOutcome::Reconciled(_)));
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let pusher = async |digit: &str| -> Option<String> {
+        client
+            .query_opt(
+                "SELECT pusher::text FROM commit_pushes WHERE head_sha = $1::text::git_commit",
+                &[&digit.repeat(40)],
+            )
+            .await
+            .unwrap()
+            .map(|row| row.get(0))
+    };
+    let push = |branch: &str, login: &str, kind: Option<&str>, digit: &str| {
+        let body = push_payload(REPO_ID, login, branch, &digit.repeat(40));
+        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        if let Some(kind) = kind {
+            body["sender"]["type"] = kind.into();
+        }
+        serde_json::to_vec(&body).unwrap()
+    };
+    let pull_request = |action: &str, login: &str, kind: &str, digit: &str| {
+        let head = serde_json::json!({ "id": REPO_ID, "owner": { "login": person } });
+        let sha = digit.repeat(40);
+        let body = pr_payload(REPO_ID, &head, login, bot, 10, &sha, &"b".repeat(40));
+        let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        body["action"] = action.into();
+        body["sender"]["type"] = kind.into();
+        serde_json::to_vec(&body).unwrap()
+    };
+
+    let by_stranger = pull_request("synchronize", "stranger", "User", "7");
+    let (status, _) = post_webhook(&harness, "pull_request", by_stranger).await;
+    assert_eq!(status, 403, "a stranger's push starts nothing");
+    assert_eq!(pusher("7").await, None, "a stranger's push cannot claim a commit");
+
+    for (event, body, digit, expected) in [
+        ("push", push("fix", bot, Some("Bot"), "1"), "1", Some("bot")),
+        ("pull_request", pull_request("opened", person, "User", "1"), "1", Some("bot")),
+        ("pull_request", pull_request("synchronize", person, "User", "2"), "2", Some("person")),
+        ("pull_request", pull_request("synchronize", bot, "Bot", "3"), "3", Some("bot")),
+        ("pull_request", pull_request("closed", bot, "Bot", "3"), "3", Some("bot")),
+        ("pull_request", pull_request("reopened", person, "User", "4"), "4", None),
+        ("push", push("main", person, Some("User"), "3"), "3", Some("bot")),
+        ("push", push("main", person, Some("User"), "5"), "5", Some("person")),
+        ("push", push("fix", bot, Some("Bot"), "5"), "5", Some("person")),
+        ("push", push("main", person, None, "6"), "6", Some("unknown")),
+        ("pull_request", pull_request("synchronize", bot, "Bot", "7"), "7", Some("bot")),
+    ] {
+        let (status, _) = post_webhook(&harness, event, body).await;
+        assert!(status.is_success(), "{event} of {digit} returned {status}");
+        assert_eq!(pusher(digit).await.as_deref(), expected, "{event} of {digit}");
+    }
 }
 
 #[tokio::test]
@@ -5316,6 +5417,9 @@ async fn spawn_test_worker(
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -6249,6 +6353,9 @@ async fn pr_webhook_fans_out_jobs_with_per_job_check_runs_and_ordered_aggregate_
             labels: vec!["homelab-2".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
