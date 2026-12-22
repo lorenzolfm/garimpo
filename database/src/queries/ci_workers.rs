@@ -1458,6 +1458,7 @@ pub async fn heartbeat_with_gate_and_budget(
                         .eq(crate::types::WorkerGateKind::Disk),
                 )
                 .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null())
+                .filter(crate::schema::job_worker_gate_releases::held_until.is_null())
                 .filter(
                     crate::schema::job_worker_gate_releases::baseline_disk_free_mib
                         .le(Some(threshold)),

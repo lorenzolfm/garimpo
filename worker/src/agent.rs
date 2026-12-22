@@ -895,18 +895,33 @@ async fn check_owner(context: &Context) -> bool {
 }
 
 async fn owner_monitor(context: std::sync::Arc<Context>) {
+    tokio::join!(watch_owner(&context), collect_garbage_for_workstation(&context));
+}
+
+async fn watch_owner(context: &Context) {
     loop {
         tokio::select! {
             biased;
             () = context.shutdown.cancelled() => return,
             () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
         }
-        if check_owner(&context).await {
+        if check_owner(context).await {
             context.request_heartbeat();
         }
-        if context.workstation.is_some() {
-            collect_garbage_when_idle(&context).await;
+    }
+}
+
+async fn collect_garbage_for_workstation(context: &Context) {
+    if context.workstation.is_none() {
+        return;
+    }
+    loop {
+        tokio::select! {
+            biased;
+            () = context.shutdown.cancelled() => return,
+            () = tokio::time::sleep(crate::workstation::CHECK_EVERY) => {},
         }
+        collect_garbage_when_idle(context).await;
     }
 }
 

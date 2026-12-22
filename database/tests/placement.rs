@@ -285,15 +285,24 @@ impl Fleet {
         &self,
         worker: database::types::WorkerId,
     ) -> Result<i16, Box<dyn std::error::Error>> {
+        self.shed_for(worker, database::types::WorkerGateKind::Memory, None).await
+    }
+
+    async fn shed_for(
+        &self,
+        worker: database::types::WorkerId,
+        kind: database::types::WorkerGateKind,
+        disk_free_mib: Option<i64>,
+    ) -> Result<i16, Box<dyn std::error::Error>> {
         let leased = self
             .ask_lane(worker, database::queries::ci_runs::LeaseRequestLane::Build)
             .await?
             .ok_or("the worker takes the job before it sheds it")?;
         let gate = database::queries::ci_runs::GateReleaseInput::try_new(
             database::queries::ci_runs::GateStop::Shed,
-            database::types::WorkerGateKind::Memory,
+            kind,
             database::types::ci::GateReason::parse("low memory")?,
-            None,
+            disk_free_mib.map(database::types::NonNegativeBigint::try_from).transpose()?,
         )?;
         let lease = leased.lease_id;
         let outcome = self
@@ -1046,6 +1055,22 @@ async fn a_shed_job_keeps_its_attempts_and_stays_away_from_its_worker_for_a_whil
     fleet.heartbeat(homelab, Some(free(8, 4))).await?;
     let (name, _) = fleet.ask(homelab).await?.ok_or("any other worker takes it at once")?;
     assert_eq!(name, "test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_disk_that_recovers_does_not_end_the_hold_of_a_shed_job() -> TestResult {
+    let fleet = Fleet::new().await?;
+    let desktop = fleet.pair_any("desktop").await?;
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    fleet.run(1, vec![build("test")?]).await?;
+    let full = Some(10_000);
+    fleet.shed_for(desktop, database::types::WorkerGateKind::Disk, full).await?;
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    assert_eq!(fleet.ask(desktop).await?, None, "the disk has room again, but the hold stays");
+    fleet.advance(10 * 60);
+    fleet.heartbeat(desktop, Some(free(32, 16))).await?;
+    assert!(fleet.ask(desktop).await?.is_some());
     Ok(())
 }
 

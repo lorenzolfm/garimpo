@@ -569,7 +569,7 @@ let
       && darwinBudgetedGate.maxRootDiskPercent == null
       && darwinBudgetedGate.requireAcPower
     ) "with budgets, a Mac's gate must keep only the hard vetoes";
-    assert lib.assertMsg (lib.hasInfix "chown alice /var/run/garimpo-worker" darwinActivation)
+    assert lib.assertMsg (lib.hasInfix "chown alice /var/db/garimpo-worker" darwinActivation)
       "the owner must own the pause directory in daemon mode";
     assert lib.assertMsg (
       !(darwinAgentCfg.nix.settings ? use-cgroups)

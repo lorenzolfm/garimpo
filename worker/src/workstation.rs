@@ -5,7 +5,7 @@ pub const SETTLE_AFTER_SHED: std::time::Duration = std::time::Duration::from_sec
 pub const SHED_AFTER_CHECKS: u8 = 2;
 const PAUSE_FILE_BYTES_MAX: usize = 64;
 const PERCENT_MAX: u32 = 100;
-const LOAD_PERCENT_MAX: u32 = 10_000;
+pub(crate) const LOAD_PERCENT_MAX: u32 = 10_000;
 
 const _: () = assert!(!CHECK_EVERY.is_zero());
 const _: () = assert!(CHECK_EVERY.as_secs() < SETTLE_AFTER_SHED.as_secs());
@@ -191,6 +191,7 @@ pub struct Config {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Lane {
     Build,
+    Batch,
     CachedBuild,
     Eval,
 }
@@ -201,12 +202,32 @@ pub struct JobSize {
     pub cores_millicores: u32,
 }
 
+impl JobSize {
+    const fn fits_alone(self, budget: &crate::options::BudgetConfig) -> bool {
+        self.memory_mib <= budget.memory_mib.get()
+            && self.cores_millicores <= budget.cores_millicores.get()
+    }
+}
+
 struct RunningJob {
     job_id: i64,
     lane: Lane,
     size: Option<JobSize>,
     started: tokio::time::Instant,
     cancel: crate::gate::GateCancelToken,
+}
+
+impl RunningJob {
+    fn shed(&self, veto: &crate::gate::GateVeto) {
+        tracing::warn!(
+            job_id = self.job_id,
+            ran_secs = self.started.elapsed().as_secs(),
+            reason = %veto.reason,
+            "shedding a job"
+        );
+        self.cancel.shed(veto.clone());
+        assert!(self.cancel.is_cancelled());
+    }
 }
 
 #[derive(Default)]
@@ -281,14 +302,22 @@ impl RunningJobs {
         let Some(job) = cheapest else {
             return false;
         };
-        tracing::warn!(
-            job_id = job.job_id,
-            ran_secs = job.started.elapsed().as_secs(),
-            reason = %veto.reason,
-            "shedding the job that is cheapest to redo"
-        );
-        job.cancel.shed(veto.clone());
+        job.shed(veto);
         true
+    }
+
+    fn shed_larger_than(
+        &self,
+        budget: &crate::options::BudgetConfig,
+        veto: &crate::gate::GateVeto,
+    ) {
+        let inner = self.lock();
+        inner
+            .jobs
+            .values()
+            .filter(|job| job.lane == Lane::Build && !job.cancel.is_cancelled())
+            .filter(|job| job.size.is_some_and(|size| !size.fits_alone(budget)))
+            .for_each(|job| job.shed(veto));
     }
 
     fn shed_all(&self, veto: &crate::gate::GateVeto) {
@@ -311,6 +340,7 @@ impl RunningJobs {
     }
 
     fn shed_to_fit(&self, budget: &crate::options::BudgetConfig, veto: &crate::gate::GateVeto) {
+        self.shed_larger_than(budget, veto);
         while self.exceeds(budget) {
             assert!(self.shed_cheapest(veto), "an exceeded budget has a build to shed");
         }
@@ -736,6 +766,35 @@ mod tests {
         assert!(!is_shed(&oldest));
         assert_eq!(machine.hold_kind(), None, "new jobs still fit the present budget");
         drop((oldest, middle, newest));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_returning_owner_keeps_a_new_job_that_fits_beside_an_old_one_that_never_can() {
+        let share = crate::workstation::PresentBudget::Share(budget(4, 8_192, 2));
+        let mut machine = Machine::new(share);
+        machine.leave();
+        let too_big = machine.run(1, size(8, 4_096));
+        tokio::time::advance(std::time::Duration::from_mins(5)).await;
+        let fits = machine.run(2, size(2, 4_096));
+        machine.check(Some(true), &[]);
+        assert!(is_shed(&too_big));
+        assert!(!is_shed(&fits));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_job_takes_no_room_from_builds_as_on_the_server() {
+        let share = crate::workstation::PresentBudget::Share(budget(4, 8_192, 1));
+        let mut machine = Machine::new(share);
+        machine.leave();
+        let build = machine.run(1, size(2, 4_096));
+        let batch = machine.jobs.register(
+            &machine.gate.job_cancel_token(),
+            2,
+            crate::workstation::Lane::Batch,
+            None,
+        );
+        machine.check(Some(true), &[]);
+        assert!(!is_shed(&build) && !is_shed(&batch));
     }
 
     #[tokio::test(start_paused = true)]

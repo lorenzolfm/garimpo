@@ -655,8 +655,10 @@ of Step 2. An operator can't change a budget that the owner sets, but can still 
 `--fixed-slots`, pause the worker, or change its code rule. While the owner is present, a job larger
 than the budget never starts, not even alone.
 
-When the owner comes back and the running builds don't fit the present budget, the worker gives back
-one after the other, in the order of the next section, until the rest fits. What fits goes on.
+When the owner comes back and the running builds don't fit the present budget, the worker first gives
+back each build that is larger than that budget by itself. Then it gives back one after the other, in
+the order of the next section, until the rest fits. What fits goes on. Batch jobs don't count, as on
+the server.
 
 **Who is there.** On NixOS, the module asks logind: the owner is away when every user session with a
 seat or a terminal is idle or locked. The compositor must report idleness, as GNOME and
@@ -679,8 +681,8 @@ The worker reads these signals every 5 seconds:
 1. **Hold:** from the first limit the worker takes no new job. Running jobs go on. It takes jobs
    again once every signal has stayed clear for 1 minute.
 2. **Shed:** after two checks in a row at the second limit, it gives back the job that is cheapest to
-   redo, then looks again after 20 seconds. Builds go before evaluations and downloads, and among
-   builds the one that started last goes first, because it loses the least work.
+   redo, then looks again after 20 seconds. Builds go first, then batch jobs, downloads and
+   evaluations, and among builds the one that started last goes first, because it loses the least work.
 3. **Stop everything:** only for the owner's hard vetoes, which are the availability gate's checks (a
    game, a recording, a backup, `systemd-inhibit`, the GPU, battery power) and a pause. The gate is
    checked every 5 seconds, 15 with the GPU check and on macOS.

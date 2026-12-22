@@ -6590,6 +6590,9 @@ const fn running_lane(
 ) -> crate::workstation::Lane {
     match (kind, mode) {
         (crate::proto::JobKind::NixEval, _) => crate::workstation::Lane::Eval,
+        (crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation, _) => {
+            crate::workstation::Lane::Batch
+        },
         (_, BuildSlotMode::CachedOnly) => crate::workstation::Lane::CachedBuild,
         (_, BuildSlotMode::BuildSlot) => crate::workstation::Lane::Build,
     }

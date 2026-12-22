@@ -16,7 +16,7 @@ let
   nixDaemon = cfg.nixDaemon.enable;
   nixDaemonSocket = "/var/run/garimpo-nix-daemon/socket";
   nixPackage = config.nix.package or pkgs.nix;
-  pauseDir = "/var/run/garimpo-worker";
+  pauseDir = "/var/db/garimpo-worker";
   pauseFileExpr =
     if cfg.mode == "daemon" then
       lib.escapeShellArg "${pauseDir}/pause"
@@ -43,7 +43,9 @@ let
     inherit (gate) inhibitFile;
     gatePath = if gate.enable then gatePath else null;
     startIfStopped = ''
-      /bin/launchctl kickstart "${launchdTarget}"
+      if ! /bin/launchctl kickstart "${launchdTarget}"; then
+        echo "could not start ${launchdTarget}; if it is stopped, start it as root" >&2
+      fi
     '';
     showService = ''
       /bin/launchctl print "${launchdTarget}" || true

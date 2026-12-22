@@ -5,7 +5,6 @@ pub(crate) const CORES_MILLICORES_MAX: u32 = 256_000;
 pub(crate) const MEMORY_MIB_MAX: u32 = 16_777_216;
 const OWNER_IDLE_THRESHOLD_SECS: u64 = 300;
 const OWNER_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-const LOAD_PERCENT_MAX: u32 = 10_000;
 const DEFAULT_NIX_DAEMON_CGROUP: &str = "/sys/fs/cgroup/system.slice/nix-daemon.service";
 
 const _: () = assert!(CGROUP_ANCESTOR_DEPTH_MAX > 0);
@@ -713,7 +712,7 @@ fn parse_macos_memory_stall(text: &str) -> Option<u32> {
 
 fn parse_macos_load_percent(host_cores: u32, text: &str) -> Option<u32> {
     let load = parse_macos_load1(text)?;
-    Some(whole_percent(load * 100.0 / f64::from(host_cores), LOAD_PERCENT_MAX))
+    Some(whole_percent(load * 100.0 / f64::from(host_cores), crate::workstation::LOAD_PERCENT_MAX))
 }
 
 async fn macos_pressure(host_cores: u32) -> crate::workstation::Readings {

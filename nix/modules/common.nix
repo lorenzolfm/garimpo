@@ -1066,9 +1066,13 @@ let
 
         write_pause() {
           mkdir -p "$(dirname "$pause_file")"
-          printf '%s' "$1" > "$pause_file.new"
-          chmod 0644 "$pause_file.new"
-          mv -f "$pause_file.new" "$pause_file"
+          rm -f "$pause_file.new"
+          (
+            umask 022
+            set -o noclobber
+            printf '%s' "$1" > "$pause_file.new"
+          )
+          mv -fT "$pause_file.new" "$pause_file"
         }
 
         pause() {

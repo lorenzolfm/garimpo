@@ -261,7 +261,7 @@ let
     gatePath = if gate.enable then gatePath else null;
     runtimeInputs = [ pkgs.systemd ];
     pauseFileExpr = lib.escapeShellArg pauseFile;
-    startIfStopped = ''
+    startIfStopped = lib.optionalString (!sched.enable) ''
       if ! systemctl is-active --quiet garimpo-worker.service; then
         systemctl start garimpo-worker.service
       fi
