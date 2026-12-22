@@ -41,7 +41,7 @@ impl Fake {
             self.0.join("claude").to_str().unwrap().to_owned(),
             Some("sonnet".to_owned()),
             environment.unwrap(),
-            self.0.join("work"),
+            garimpo_analyst::work_dir::WorkRoot::open(self.0.join("work")).unwrap(),
         )
     }
 
@@ -202,7 +202,7 @@ async fn claude_uses_private_work_root_and_ignores_predicted_temp_path() {
     };
     assert_eq!(result_json, r#"{"summary":"ok"}"#);
 
-    let work_root = fake.0.join("work");
+    let work_root = fake.0.join("work").canonicalize().unwrap();
     assert_eq!(std::fs::metadata(&work_root).unwrap().permissions().mode() & 0o777, 0o700);
     let cwd = std::path::PathBuf::from(fake.wrote("cwd").trim());
     assert_eq!(cwd.parent(), Some(work_root.as_path()));

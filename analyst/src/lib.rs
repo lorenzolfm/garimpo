@@ -4,6 +4,7 @@ pub mod credential;
 pub mod harness;
 pub mod options;
 mod process;
+pub mod work_dir;
 
 #[expect(
     clippy::pedantic,
@@ -26,6 +27,7 @@ pub enum Error {
     Endpoint(tonic::transport::Error),
     Credential(crate::credential::Error),
     Refused(tonic::Status),
+    WorkRoot(std::path::PathBuf, std::io::Error),
     Home,
 }
 
@@ -42,6 +44,9 @@ impl std::fmt::Display for Error {
                  credential from --state-dir and pair again",
                 status.message()
             ),
+            Self::WorkRoot(path, error) => {
+                write!(formatter, "failed to use {} for work: {error}", path.display())
+            },
             Self::Home => {
                 formatter.write_str("HOME isn't set, and a harness finds its login through it")
             },
@@ -67,6 +72,9 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
     runtime.block_on(async move {
         let stop = stop_on_signals()?;
         let channel = channel(&options.server)?;
+        let work_path = options.state_dir.join("work");
+        let work_root = crate::work_dir::WorkRoot::open(work_path.clone())
+            .map_err(|error| Error::WorkRoot(work_path, error))?;
         let paired = crate::credential::load_or_pair(
             &options.state_dir,
             options.token_file.as_deref(),
@@ -77,8 +85,6 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let Some(bearer) = paired.await.map_err(Error::Credential)? else {
             return Ok(());
         };
-        let work_root = options.state_dir.join("work");
-        crate::process::clean_work_root(&work_root);
         let harnesses: Vec<Box<dyn crate::harness::Harness>> =
             vec![Box::new(crate::claude::Claude::new(
                 options.claude_binary,
