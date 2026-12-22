@@ -31,6 +31,8 @@ let
       readonly FUZZ_MERGE_MARGIN_SECONDS=15
       readonly LIBFUZZER_INTERRUPTED_EXIT=72
       readonly CHILD_TERM_GRACE_POLLS=50
+      readonly SNAPSHOT_FIRST_SECONDS=1
+      readonly SNAPSHOT_MAX_SECONDS=32
 
       die() {
         local code="$1"
@@ -443,6 +445,45 @@ let
         fi
       }
 
+      snapshot_json() {
+        local src="$1" dst="$2" staged="$run_tmp/snapshot.json"
+        if [ -L "$src" ] || [ ! -f "$src" ]; then
+          return 0
+        fi
+        cp --no-dereference -- "$src" "$staged"
+        if tail --lines=1 -- "$staged" \
+          | grep --text --quiet --extended-regexp '^([[{].*)?[]}]$'; then
+          atomic_copy "$staged" "$dst"
+        fi
+        rm --force -- "$staged"
+      }
+
+      snapshot_mutation_outputs() {
+        local src_dir="$1/mutants.out" report_dir="$2" list_file diff_file count=0
+        if [ -L "$src_dir" ] || [ ! -f "$src_dir/outcomes.json" ]; then
+          return 0
+        fi
+        if [ ! -f "$report_dir/mutants.json" ]; then
+          snapshot_json "$src_dir/mutants.json" "$report_dir/mutants.json"
+        fi
+        if [ -d "$src_dir/diff" ] && [ ! -L "$src_dir/diff" ]; then
+          list_file="$(mktemp "$run_tmp/snapshot-list.XXXXXX")"
+          find -P "$src_dir/diff" -mindepth 1 -maxdepth 1 -type f -name '*.diff' -print0 \
+            > "$list_file"
+          while IFS= read -r -d "" diff_file; do
+            count=$((count + 1))
+            if [ "$count" -gt "$MUTATION_DIFFS_MAX" ]; then
+              break
+            fi
+            if [ ! -e "$report_dir/diff/''${diff_file##*/}" ]; then
+              atomic_copy "$diff_file" "$report_dir/diff/''${diff_file##*/}"
+            fi
+          done < "$list_file"
+          rm --force -- "$list_file"
+        fi
+        snapshot_json "$src_dir/outcomes.json" "$report_dir/outcomes.json"
+      }
+
       if [ "$#" -gt 0 ] && [ "$1" = "--" ]; then
         shift
       fi
@@ -546,6 +587,37 @@ let
 
         fuzz_term_after=$((fuzz_budget + fuzz_child_grace))
         fuzz_merge_deadline=$((SECONDS + total + FUZZ_MERGE_MARGIN_SECONDS))
+      }
+
+      start_snapshots() {
+        local out_root="$1" report_dir="$2"
+        (
+          sleep_pid=""
+          is_stopping=0
+          on_snapshots_stop() {
+            is_stopping=1
+            if [ -n "$sleep_pid" ]; then
+              kill -TERM "$sleep_pid" 2>/dev/null || true
+            fi
+          }
+          trap - EXIT
+          trap on_snapshots_stop TERM INT
+          pause="$SNAPSHOT_FIRST_SECONDS"
+          while [ "$is_stopping" -eq 0 ]; do
+            sleep "$pause" &
+            sleep_pid=$!
+            wait "$sleep_pid" 2>/dev/null || true
+            sleep_pid=""
+            if [ "$is_stopping" -eq 0 ]; then
+              snapshot_mutation_outputs "$out_root" "$report_dir"
+            fi
+            pause=$((pause * 2))
+            if [ "$pause" -gt "$SNAPSHOT_MAX_SECONDS" ]; then
+              pause="$SNAPSHOT_MAX_SECONDS"
+            fi
+          done
+        ) &
+        watchdog_pid=$!
       }
 
       stop_watchdog() {
@@ -824,8 +896,10 @@ let
         kill "-$termination_signal" "$child_pid" 2>/dev/null || true
       fi
 
+      start_snapshots "$mutants_out" "$report_dir"
       wait_for_child "$child_pid"
       child_pid=""
+      stop_watchdog
 
       copy_mutation_outputs "$mutants_out" "$report_dir"
       if [ "$termination_signal" = "INT" ]; then
@@ -1038,6 +1112,18 @@ let
         printf '{"outcomes":[{"scenario":"Baseline","summary":"Success"}]}\n' \
           > "$out_dir/mutants.out/outcomes.json"
         : > "$MOCK_READY_FILE"
+        sleep 60
+        ;;
+      killed)
+        mkdir --parents "$out_dir/mutants.out/diff"
+        printf '[\n  {}\n]' > "$out_dir/mutants.out/mutants.json"
+        printf -- '--- kept\n' > "$out_dir/mutants.out/diff/0001.diff"
+        printf '{\n  "outcomes": [\n    {}\n  ]\n}' > "$out_dir/mutants.out/outcomes.json"
+        until [ -f "$MOCK_COPIED_FILE" ]; do
+          sleep 0.05
+        done
+        printf '{\n  "outcomes": [\n    {}' > "$out_dir/mutants.out/outcomes.json"
+        printf -- '--- later\n' > "$out_dir/mutants.out/diff/0002.diff"
         sleep 60
         ;;
       *)
@@ -1509,6 +1595,36 @@ let
             fail "partial outcomes.json not copied after killing stubborn child"
         }
 
+        test_mutation_keeps_results_when_killed() {
+          local root data tmp report pid status=0
+          root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-killed.XXXXXX")"
+          data="$root/data"
+          tmp="$root/tmp"
+          report="$data/projects/elo/reports/mut-killed-1"
+          mkdir --parents "$data" "$tmp"
+
+          TMPDIR="$tmp" \
+          GARIMPO_RUN_ID="mut-killed-1" \
+          GARIMPO_PROJECT="elo" \
+          GARIMPO_TARGET="elo-mutants" \
+          GARIMPO_KIND="mutation" \
+          GARIMPO_COMMIT_SHA="a1b2c3d" \
+          GARIMPO_DATA_DIR="$data" \
+          MOCK_MODE="killed" \
+          MOCK_COPIED_FILE="$report/outcomes.json" \
+            garimpo-job-run ${mockMutants} &
+          pid=$!
+
+          wait_for_file "$report/diff/0002.diff"
+          kill -KILL "$pid"
+          wait "$pid" || status=$?
+
+          assert_eq "$status" "137" "killed mutation exit code"
+          assert_eq "$(tail --lines=1 "$report/outcomes.json")" "}" "snapshot of whole outcomes"
+          [ -f "$report/mutants.json" ] || fail "snapshot has no mutants.json"
+          [ -f "$report/diff/0001.diff" ] || fail "snapshot has no diff"
+        }
+
         test_mutation_staged_source_and_cargo_home() {
           local root data tmp img_ws args_log status=0
           root="$(mktemp --directory "$NIX_BUILD_TOP/mutants-staged.XXXXXX")"
@@ -1671,6 +1787,7 @@ let
         test_mutation_outputs_and_cargo_subcommand
         test_mutation_sigterm_forwarding
         test_mutation_sigterm_stubborn_child
+        test_mutation_keeps_results_when_killed
         test_mutation_staged_source_and_cargo_home
         test_invalid_inputs_never_touch_data
 
