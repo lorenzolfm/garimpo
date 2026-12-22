@@ -124,7 +124,9 @@ Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
 | --- | --- | --- | --- |
 | `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
 
-**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+
+`network_failure` is `true` if the job [failed only on a network fetch](worker.md#network-failures).
 
 ### `job_log`
 

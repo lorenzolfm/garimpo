@@ -1006,6 +1006,7 @@ pub(crate) struct McpJobOutput {
     pub(crate) max_attempts: i16,
     pub(crate) worker_name: Option<String>,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) network_failure: bool,
     pub(crate) summary_markdown: Option<String>,
     pub(crate) wait_reason: Option<String>,
     pub(crate) placement: Option<String>,
@@ -2094,6 +2095,7 @@ pub(crate) async fn execute(
                                     .worker_name
                                     .map(database::types::WorkerName::into_string),
                                 exit_code: item.job.exit_code,
+                                network_failure: item.job.network_failure.is_some(),
                                 summary_markdown: skipped
                                     .map(database::queries::ci_runs::SkipReason::describe)
                                     .or_else(|| {

@@ -138,6 +138,7 @@ pub struct JobRow {
     pub stopping_at: Option<time::OffsetDateTime>,
     pub finished_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
+    pub network_failure: Option<crate::types::Tautology>,
 }
 
 impl JobRow {

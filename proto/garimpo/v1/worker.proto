@@ -21,6 +21,7 @@ service WorkerService {
   rpc UploadJobArtifact(stream UploadJobArtifactRequest) returns (UploadJobArtifactResponse);
   rpc ListUpstreamArtifacts(ListUpstreamArtifactsRequest) returns (ListUpstreamArtifactsResponse);
   rpc GetUpstreamArtifact(GetUpstreamArtifactRequest) returns (stream GetUpstreamArtifactResponse);
+  rpc GetFlakeInput(GetFlakeInputRequest) returns (stream GetFlakeInputResponse);
   rpc UpsertRunAnnotations(UpsertRunAnnotationsRequest) returns (UpsertRunAnnotationsResponse);
 }
 
@@ -193,6 +194,7 @@ message JobTimedOutInput {
 
 message JobInfraFailedInput {
   optional string summary_markdown = 1;
+  bool network_failure = 2;
 }
 
 message JobIncompleteInput {
@@ -373,6 +375,24 @@ message GetUpstreamArtifactRequest {
 message GetUpstreamArtifactResponse {
   oneof payload {
     UpstreamJobArtifact artifact = 1;
+    bytes chunk = 2;
+  }
+}
+
+message GetFlakeInputRequest {
+  int64 job_id = 1;
+  int64 lease_id = 2;
+  string store_path = 3;
+}
+
+message FlakeInputNar {
+  uint64 nar_size = 1;
+  uint64 file_size = 2;
+}
+
+message GetFlakeInputResponse {
+  oneof payload {
+    FlakeInputNar nar = 1;
     bytes chunk = 2;
   }
 }

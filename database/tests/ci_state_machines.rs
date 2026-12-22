@@ -6175,8 +6175,8 @@ async fn infra_failure_requeues_within_max_attempts_and_terminates_as_worker_los
                 worker.id,
                 second_lease.job.id,
                 second_lease.lease_id,
-                &database::queries::ci_runs::JobCompletion::InfraFailed {
-                    summary_markdown: Some(infra_summary.clone()),
+                &database::queries::ci_runs::JobCompletion::NetworkFailed {
+                    summary_markdown: infra_summary.clone(),
                 },
                 None,
             )
@@ -6197,12 +6197,13 @@ async fn infra_failure_requeues_within_max_attempts_and_terminates_as_worker_los
     assert_eq!(cascaded.len(), 1);
     assert_eq!(cascaded[0].job_name.as_str(), "after-build");
     assert_eq!(cascaded[0].state, database::types::TerminalJobState::Cancelled);
+    assert!(exhausted.failed_on_the_network());
     let database::queries::ci_runs::JobLifecycle::WorkerLost {
-        reason: database::queries::ci_runs::WorkerLostReason::InfraFailed { summary_markdown },
+        reason: database::queries::ci_runs::WorkerLostReason::NetworkFailed { summary_markdown },
         ..
     } = exhausted.lifecycle
     else {
-        panic!("expected WorkerLost InfraFailed lifecycle");
+        panic!("expected WorkerLost NetworkFailed lifecycle");
     };
     assert_eq!(summary_markdown, infra_summary);
 
