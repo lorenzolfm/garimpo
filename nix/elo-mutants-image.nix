@@ -23,7 +23,8 @@ let
   workspace = pkgs.runCommand "elo-mutants-workspace" { nativeBuildInputs = tools; } ''
     mkdir -p "$out/workspace"
     cd "$out/workspace"
-    cp -r --no-preserve=mode ${src}/{.cargo,.config,src,tests,data,Cargo.*,build.rs,README.md} .
+    cp -r --no-preserve=mode ${src}/{.cargo,.config,src,tests,data,docs,site} .
+    cp --no-preserve=mode ${src}/{Cargo.*,build.rs,README.md} .
     mkdir fuzz
     cp -r --no-preserve=mode ${src}/fuzz/corpus fuzz/
     cp ${vendor}/config.toml .cargo/config.toml
