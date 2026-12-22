@@ -126,7 +126,8 @@ class ControlPlane:
 
 
 def nix_build(job_id, spec):
-    return {
+    limit = {"timeout_secs": spec["timeout_secs"]} if "timeout_secs" in spec else {}
+    return limit | {
         "flake_ref": ".",
         "flake_attr": f"checks.{spec['system']}.job-{job_id}",
         "drv_path": spec["drv"],

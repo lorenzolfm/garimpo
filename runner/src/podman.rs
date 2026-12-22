@@ -440,7 +440,7 @@ fn parse_inspect_state(raw: &str) -> Result<crate::spec::JobState, crate::error:
     match *status {
         "created" | "initialized" | "configured" => Ok(crate::spec::JobState::Pending),
         "running" | "stopping" | "paused" => Ok(crate::spec::JobState::Running),
-        "exited" => {
+        "exited" | "stopped" => {
             if exit_code == 0 {
                 Ok(crate::spec::JobState::Succeeded)
             } else {
@@ -452,7 +452,7 @@ fn parse_inspect_state(raw: &str) -> Result<crate::spec::JobState, crate::error:
                 Ok(crate::spec::JobState::Failed { exit_code: Some(exit_code), reason })
             }
         },
-        "stopped" | "removing" => Ok(crate::spec::JobState::Cancelled),
+        "removing" => Ok(crate::spec::JobState::Cancelled),
         other => Err(crate::error::RunnerError::Parse {
             context: "podman inspect status",
             message: format!("unknown container state {other:?}"),
@@ -745,6 +745,13 @@ mod tests {
             crate::podman::parse_inspect_state("exited|137|true").unwrap(),
             crate::spec::JobState::Failed { exit_code: Some(137), reason: "OOMKilled".to_owned() },
         );
+        for ended in ["0|false", "2|false", "137|true"] {
+            assert_eq!(
+                crate::podman::parse_inspect_state(&format!("stopped|{ended}")).unwrap(),
+                crate::podman::parse_inspect_state(&format!("exited|{ended}")).unwrap(),
+                "a container that Podman hasn't cleaned up yet has already ended: {ended}",
+            );
+        }
         assert_eq!(
             crate::podman::parse_inspect_state("exited|2|true").unwrap(),
             crate::spec::JobState::Failed {
@@ -753,7 +760,7 @@ mod tests {
             },
         );
         assert_eq!(
-            crate::podman::parse_inspect_state("stopped|0|false").unwrap(),
+            crate::podman::parse_inspect_state("removing|0|false").unwrap(),
             crate::spec::JobState::Cancelled,
         );
         assert!(crate::podman::parse_inspect_state("bogus").is_err());

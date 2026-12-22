@@ -363,6 +363,32 @@ Each lease says whether the server stores chunks by offset. Against an older ser
 the worker sends no offsets and tries each upload once. An older worker sends no
 offsets, and garimpo appends its chunks as they arrive.
 
+## Time limits
+
+The worker limits the wall time of each attempt. At the limit it stops the job's processes, so the
+Nix daemon drops the build, and reports the job as `timed_out`. That frees the slot.
+
+| Job | Default limit | p99 of 30 days | Slower than 30 minutes |
+| --- | --- | --- | --- |
+| Flake check | 45 minutes | 12.0 minutes | 0 of about 14,400 |
+| Other flake output | 45 minutes | 10.6 minutes | 2 of about 2,000 |
+| Step in `ci.toml` | 30 minutes | 9.3 minutes | 0 of about 5,100 |
+| Evaluation | 30 minutes | 1.3 minutes | 0 of about 3,100 |
+
+A default is three times the p99, rounded up to 15 minutes, and at least 30 minutes. The numbers
+are from `garimpo_job_run_duration_seconds` on 2026-12-22, interpolated within its buckets. They
+leave out jobs that ended within a second, which are mostly cached, and the retired
+`nix-flake-check` step, which built a whole flake. Two outputs took between 30 and 60 minutes, so
+give an output that may take that long its own limit.
+
+- `nix.timeout_secs` and a step's `timeout_secs` [set a limit per job](../README.md). The limit of
+  an evaluation is fixed, and each `nix-eval-jobs` call in it also stops after 10 minutes.
+- The limit of a build covers its checkout and the tries after a network failure. The limit of a
+  step starts after its checkout. Uploads of a finished job's outputs have their own limits.
+- `--job-timeout-secs`, 3 hours by default, caps every limit. It is the only limit of the worker's
+  own command, which runs for a project without `ci.toml` and may build a whole flake.
+- Fuzz and mutation runs use the duration of their slot instead.
+
 ## Network failures
 
 A job that fails only because Nix couldn't download something, or because `cargo deny` couldn't fetch

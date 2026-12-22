@@ -94,6 +94,28 @@ For immediate retries, `max_attempts` still accepts 1 to 100 including the first
 Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or
 timeout stays visible and counts as success for dependencies and the run.
 
+Every job has a time limit. A step gets 30 minutes, and a flake check or another flake output gets
+45. A job that reaches its limit is stopped, ends as timed out with the limit and the last lines of
+its log in its summary, and fails the run. To change a limit, set 1 to 14400 seconds:
+
+```toml
+[nix.timeout_secs]
+nixosModuleBoot = 5400
+"packages.{system}.image" = 3600
+
+[[steps]]
+name = "deploy"
+command = "./scripts/deploy.sh"
+timeout_secs = 5400
+```
+
+A name under `nix.timeout_secs` is the full flake attribute, which wins, or its last part, which
+covers the check and the package of that name. An attribute that names its system wins over one
+with `{system}`. At most 256 names can have a limit. The log of each evaluation lists the names that
+match no job of its system.
+Upgrade every worker before using `nix.timeout_secs`, because older workers reject the key.
+[Time limits](docs/worker.md#time-limits) has the measurements behind the defaults.
+
 To give a step project secrets, add them on the project's Secrets tab and list their names:
 
 ```toml
