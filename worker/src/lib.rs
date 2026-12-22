@@ -43,6 +43,7 @@ pub mod publish;
 pub mod resources;
 pub mod slots;
 pub mod upload;
+pub mod workstation;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 

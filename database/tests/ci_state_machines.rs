@@ -11977,7 +11977,11 @@ async fn send_budget_heartbeat(
                 blocked,
                 None,
                 headroom.as_ref(),
-                supports_budget_leasing,
+                if supports_budget_leasing {
+                    database::queries::ci_workers::WorkerBudgetReport::Supported
+                } else {
+                    database::queries::ci_workers::WorkerBudgetReport::Unsupported
+                },
             )
             .await
         })
@@ -12161,7 +12165,10 @@ async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rol
         else {
             panic!("expected 4 unseen jobs to fit in 4 fixed-slot shares");
         };
-        assert_eq!(leased.assigned_cores.map(std::num::NonZeroU32::get), Some(3));
+        assert_eq!(
+            leased.budget_footprint.map(|footprint| footprint.assigned_cores.get()),
+            Some(3)
+        );
         unseen_leases.push(leased);
     }
     let fifth =
@@ -12295,7 +12302,7 @@ async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rol
     };
     assert_eq!(huge_leased.job.name.as_str(), "huge-build");
     assert_eq!(
-        huge_leased.assigned_cores.map(std::num::NonZeroU32::get),
+        huge_leased.budget_footprint.map(|footprint| footprint.assigned_cores.get()),
         Some(12),
         "oversized job assigned_cores must clamp to worker core budget"
     );
@@ -12327,7 +12334,10 @@ async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rol
         panic!("tiny-lint should start after huge-build completes");
     };
     assert_eq!(tiny_leased.job.name.as_str(), "tiny-lint");
-    assert_eq!(tiny_leased.assigned_cores.map(std::num::NonZeroU32::get), Some(1));
+    assert_eq!(
+        tiny_leased.budget_footprint.map(|footprint| footprint.assigned_cores.get()),
+        Some(1)
+    );
     let _ = pool
         .write(async |connection| {
             database::queries::ci_runs::complete_job(
@@ -12560,7 +12570,10 @@ async fn budget_leasing_bounds_oversized_solo_floor_outgrowth_batch_hold_and_rol
         else {
             panic!("fixed slots must lease 4 jobs");
         };
-        assert_eq!(leased.assigned_cores, None, "fixed-slot mode must not override nix.conf cores");
+        assert_eq!(
+            leased.budget_footprint, None,
+            "fixed-slot mode must not override nix.conf cores"
+        );
         fixed_leases.push(leased);
     }
     let fifth_fixed =

@@ -6610,6 +6610,35 @@ enum ReleaseLeaseMode {
     DemoteToBuildSlot,
 }
 
+struct GateRelease {
+    veto: crate::gate::GateVeto,
+    shed: bool,
+    disk_free_mib: Option<u64>,
+}
+
+fn leased_size(
+    assignment: &crate::proto::LeasedJobAssignment,
+) -> Option<crate::workstation::JobSize> {
+    assignment.expected_size.map(|size| crate::workstation::JobSize {
+        memory_mib: size.memory_mib,
+        cores_millicores: size.cores_millicores,
+    })
+}
+
+const fn running_lane(
+    kind: crate::proto::JobKind,
+    mode: BuildSlotMode,
+) -> crate::workstation::Lane {
+    match (kind, mode) {
+        (crate::proto::JobKind::NixEval, _) => crate::workstation::Lane::Eval,
+        (crate::proto::JobKind::Fuzz | crate::proto::JobKind::Mutation, _) => {
+            crate::workstation::Lane::Batch
+        },
+        (_, BuildSlotMode::CachedOnly) => crate::workstation::Lane::CachedBuild,
+        (_, BuildSlotMode::BuildSlot) => crate::workstation::Lane::Build,
+    }
+}
+
 pub async fn refuse(
     context: &crate::agent::Context,
     assignment: &crate::proto::LeasedJobAssignment,
@@ -6621,7 +6650,6 @@ pub async fn refuse(
             assignment.lease_id,
             ReleaseLeaseMode::ConsumeAttempt,
             None,
-            None,
         )
         .await;
     }
@@ -6632,8 +6660,7 @@ async fn release_lease<B: JobBackend>(
     job_id: i64,
     lease_id: i64,
     mode: ReleaseLeaseMode,
-    gate_release: Option<crate::proto::WorkerGateState>,
-    disk_free_mib: Option<u64>,
+    gate_release: Option<GateRelease>,
 ) {
     assert!(job_id > 0);
     assert!(lease_id > 0);
@@ -6642,13 +6669,16 @@ async fn release_lease<B: JobBackend>(
         ReleaseLeaseMode::RefundAttempt => (true, false),
         ReleaseLeaseMode::DemoteToBuildSlot => (true, true),
     };
+    let shed = gate_release.as_ref().is_some_and(|release| release.shed);
+    let disk_free_mib = gate_release.as_ref().and_then(|release| release.disk_free_mib);
     let message = crate::proto::ReleaseLeaseRequest {
         job_id,
         lease_id,
         refund_attempt,
         require_build_slot,
-        gate_release,
+        gate_release: gate_release.map(|release| release.veto.to_proto()),
         disk_free_mib,
+        shed,
     };
     let started = tokio::time::Instant::now();
     for attempt in 1..=REPORT_ATTEMPTS {
@@ -6853,15 +6883,8 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         {
             if cause == crate::process::StopCause::Shutdown {
                 tracing::info!("job stopped before starting; releasing lease back to queue");
-                release_lease(
-                    &backend,
-                    job.id,
-                    lease_id,
-                    ReleaseLeaseMode::ConsumeAttempt,
-                    None,
-                    None,
-                )
-                .await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt, None)
+                    .await;
             } else {
                 tracing::info!(?cause, "job stopped before starting");
             }
@@ -6871,7 +6894,13 @@ async fn run_with_backend_in_mode<B: JobBackend>(
         let delivery = crate::upload::Delivery::of_lease(assignment.log_positions);
         let (logs, uploaded) = backend.start_logs(job.id, lease_id, delivery);
         let keeper = backend.start_lease_keeper(job.id, lease_id, context.options.lease_ttl);
-        let gate_cancel = context.gate.job_cancel_token();
+        let running = context.running_jobs.register(
+            &context.gate.job_cancel_token(),
+            job.id,
+            running_lane(job.kind(), mode),
+            leased_size(&assignment),
+        );
+        let gate_cancel = running.cancel_token();
         let mut stopper = crate::process::Stopper::new(
             context.shutdown.clone(),
             tokio::time::Instant::now() + context.options.job_timeout,
@@ -7067,15 +7096,8 @@ async fn run_with_backend_in_mode<B: JobBackend>(
                 (reported, RunOutcome::Finished)
             },
             Ending::RequeueNoNixRoots => {
-                release_lease(
-                    &backend,
-                    job.id,
-                    lease_id,
-                    ReleaseLeaseMode::RefundAttempt,
-                    None,
-                    None,
-                )
-                .await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::RefundAttempt, None)
+                    .await;
                 (false, RunOutcome::RequeuedNoNixRoots)
             },
             Ending::RequeueNeedsBuildSlot => {
@@ -7085,52 +7107,35 @@ async fn run_with_backend_in_mode<B: JobBackend>(
                     lease_id,
                     ReleaseLeaseMode::DemoteToBuildSlot,
                     None,
-                    None,
                 )
                 .await;
                 (false, RunOutcome::RequeuedNeedsBuildSlot)
             },
             Ending::Abandon(crate::process::StopCause::Shutdown) => {
-                release_lease(
-                    &backend,
-                    job.id,
-                    lease_id,
-                    ReleaseLeaseMode::ConsumeAttempt,
-                    None,
-                    None,
-                )
-                .await;
+                release_lease(&backend, job.id, lease_id, ReleaseLeaseMode::ConsumeAttempt, None)
+                    .await;
                 (false, RunOutcome::Finished)
             },
             Ending::Abandon(crate::process::StopCause::GateVetoed) => {
                 remove_scratch(scratch.clone()).await;
-                let gate_release = gate_veto.as_ref().map(crate::gate::GateVeto::to_proto);
-                let disk_free_mib = if gate_veto
-                    .as_ref()
-                    .is_some_and(|veto| veto.kind == crate::proto::WorkerGateKind::Disk)
-                {
-                    match crate::agent::disk_free_mib(&context.options.state_dir) {
-                        Ok(free_mib) => Some(free_mib),
-                        Err(error) => {
-                            tracing::warn!(
-                                %error,
-                                "failed to read post-cleanup disk_free_mib for gate release"
-                            );
-                            None
-                        },
-                    }
-                } else {
-                    None
-                };
-                release_lease(
-                    &backend,
-                    job.id,
-                    lease_id,
-                    ReleaseLeaseMode::ConsumeAttempt,
-                    gate_release,
-                    disk_free_mib,
-                )
-                .await;
+                let gate_release = gate_veto.map(|veto| {
+                    let is_disk = veto.kind == crate::proto::WorkerGateKind::Disk;
+                    let disk_free_mib = is_disk
+                        .then(|| crate::agent::disk_free_mib(&context.options.state_dir))
+                        .and_then(|measured| {
+                            measured
+                                .inspect_err(|error| {
+                                    tracing::warn!(
+                                        %error,
+                                        "failed to read post-cleanup disk_free_mib for gate release"
+                                    );
+                                })
+                                .ok()
+                        });
+                    GateRelease { veto, shed: gate_cancel.is_shed(), disk_free_mib }
+                });
+                let mode = ReleaseLeaseMode::ConsumeAttempt;
+                release_lease(&backend, job.id, lease_id, mode, gate_release).await;
                 (false, RunOutcome::Finished)
             },
             Ending::Abandon(_) => (false, RunOutcome::Finished),
@@ -8314,6 +8319,8 @@ mod tests {
             crate::agent::bearer(&token),
         );
         let options = crate::options::RunOptions {
+            workstation: None,
+            pause_file: None,
             server: "http://127.0.0.1:1".to_owned(),
             name: "test-worker".to_owned(),
             state_dir: state_dir.to_path_buf(),
@@ -8342,6 +8349,8 @@ mod tests {
         let headroom =
             crate::headroom::HeadroomSampler::new(host.cpu_cores().get(), false, None, None);
         std::sync::Arc::new(crate::agent::Context {
+            workstation: None,
+            running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options,
             host,
@@ -8394,8 +8403,12 @@ mod tests {
             crate::agent::bearer(&token),
         );
         crate::agent::Context {
+            workstation: None,
+            running_jobs: crate::workstation::RunningJobs::default(),
             client,
             options: crate::options::RunOptions {
+                workstation: None,
+                pause_file: None,
                 server: "http://127.0.0.1:1".to_owned(),
                 name: "test-worker".to_owned(),
                 state_dir,
@@ -8463,6 +8476,7 @@ mod tests {
         root_flake_has_x86_64_linux_checks: Option<bool>,
     ) -> crate::proto::LeasedJobAssignment {
         crate::proto::LeasedJobAssignment {
+            expected_size: None,
             job: Some(crate::proto::Job {
                 id: job_id,
                 run_id,
@@ -9537,6 +9551,7 @@ command = "touch {dir}/late-started"
             public_id: None,
         };
         let assignment = crate::proto::LeasedJobAssignment {
+            expected_size: None,
             job: Some(job.clone()),
             run: Some(run.clone()),
             project: Some(project.clone()),
@@ -9595,8 +9610,11 @@ command = "touch {dir}/late-started"
             spec_json: r#"{"ci_toml_step":"wants-secret","secrets":["SUPER_SECRET"]}"#.to_owned(),
             ..job
         };
-        let secret_assignment =
-            crate::proto::LeasedJobAssignment { job: Some(secret_job.clone()), ..assignment };
+        let secret_assignment = crate::proto::LeasedJobAssignment {
+            expected_size: None,
+            job: Some(secret_job.clone()),
+            ..assignment
+        };
         let secret_scratch = context.jobs_dir.join("step-secret");
         let (logs_s, mut receiver_s) = crate::upload::channel();
         let mut stopper_s = crate::process::Stopper::new(
@@ -10073,6 +10091,7 @@ concurrency = { group = "prod-deploy", limit = 1, cancel_in_progress = false }
             public_id: None,
         };
         let assignment = crate::proto::LeasedJobAssignment {
+            expected_size: None,
             job: Some(job.clone()),
             run: Some(run),
             project: Some(project),
@@ -10911,6 +10930,7 @@ command = \"true\"
             public_id: None,
         };
         let assignment = crate::proto::LeasedJobAssignment {
+            expected_size: None,
             job: Some(job.clone()),
             run: Some(run),
             project: Some(project),
@@ -12093,6 +12113,7 @@ command = \"true\"
         let max_conc = std::num::NonZeroU16::new(4).unwrap();
         let make = |kind: crate::proto::JobKind, name: &str, spec: serde_json::Value| {
             crate::proto::LeasedJobAssignment {
+                expected_size: None,
                 job: Some(crate::proto::Job {
                     id: 1,
                     name: name.to_owned(),
@@ -12432,6 +12453,7 @@ command = "echo publish"
             public_id: None,
         };
         let assignment = crate::proto::LeasedJobAssignment {
+            expected_size: None,
             job: Some(job.clone()),
             run: Some(run),
             project: Some(project),
@@ -12635,6 +12657,7 @@ command = "echo publish"
                 public_id: None,
             };
             crate::proto::LeasedJobAssignment {
+                expected_size: None,
                 job: Some(job),
                 run: Some(run),
                 project: Some(project),
@@ -12665,6 +12688,7 @@ command = "echo publish"
         assert_eq!(
             backend.released_requests(),
             vec![crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: 501,
                 lease_id: 7,
                 refund_attempt: true,
@@ -12716,6 +12740,7 @@ command = "echo publish"
         assert_eq!(
             race_backend.released_requests(),
             vec![crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: 502,
                 lease_id: 8,
                 refund_attempt: true,
@@ -12905,6 +12930,7 @@ command = "echo publish"
             assert_eq!(
                 demote_backend.released_requests(),
                 vec![crate::proto::ReleaseLeaseRequest {
+                    shed: false,
                     job_id,
                     lease_id,
                     refund_attempt: true,

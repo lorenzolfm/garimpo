@@ -62,6 +62,7 @@ impl GateVeto {
 struct GateCancelSlot {
     token: tokio_util::sync::CancellationToken,
     veto: std::sync::OnceLock<GateVeto>,
+    parent: Option<GateCancelToken>,
 }
 
 #[derive(Clone)]
@@ -75,14 +76,39 @@ impl GateCancelToken {
             slot: std::sync::Arc::new(GateCancelSlot {
                 token: tokio_util::sync::CancellationToken::new(),
                 veto: std::sync::OnceLock::new(),
+                parent: None,
             }),
         }
+    }
+
+    #[must_use]
+    pub(crate) fn for_one_job(&self) -> Self {
+        Self {
+            slot: std::sync::Arc::new(GateCancelSlot {
+                token: self.slot.token.child_token(),
+                veto: std::sync::OnceLock::new(),
+                parent: Some(self.clone()),
+            }),
+        }
+    }
+
+    pub(crate) fn shed(&self, veto: GateVeto) {
+        assert!(self.slot.parent.is_some(), "only the token of one job can be shed");
+        if self.is_cancelled() {
+            return;
+        }
+        self.cancel_with(veto);
+    }
+
+    #[must_use]
+    pub(crate) fn is_shed(&self) -> bool {
+        self.slot.parent.is_some() && self.slot.veto.get().is_some()
     }
 
     fn cancel_with(&self, veto: GateVeto) {
         if self.slot.veto.get().is_none() {
             let set = self.slot.veto.set(veto);
-            assert!(set.is_ok(), "cancel_with is serialized under GateController mutex");
+            assert!(set.is_ok(), "cancel_with is serialized under its owner's mutex");
         }
         self.slot.token.cancel();
         assert!(self.slot.token.is_cancelled());
@@ -101,7 +127,8 @@ impl GateCancelToken {
 
     #[must_use]
     pub fn veto(&self) -> Option<GateVeto> {
-        self.slot.veto.get().cloned()
+        let own = self.slot.veto.get().cloned();
+        own.or_else(|| self.slot.parent.as_ref().and_then(Self::veto))
     }
 }
 
@@ -112,9 +139,16 @@ enum GateState {
     Stopped { veto: GateVeto, clear_since: Option<tokio::time::Instant> },
 }
 
+struct Pause {
+    veto: GateVeto,
+    cancel: GateCancelToken,
+}
+
 struct GateInner {
     state: GateState,
     active_cancel: GateCancelToken,
+    pause: Option<Pause>,
+    hold: Option<GateVeto>,
 }
 
 impl GateInner {
@@ -124,6 +158,21 @@ impl GateInner {
         if stopped {
             assert!(self.active_cancel.veto().is_some());
         }
+        if let Some(pause) = &self.pause {
+            assert!(pause.cancel.is_cancelled());
+        }
+    }
+
+    const fn checked_veto(&self) -> Option<&GateVeto> {
+        match &self.state {
+            GateState::Available => None,
+            GateState::LeaseBlocked { veto, .. } | GateState::Stopped { veto, .. } => Some(veto),
+        }
+    }
+
+    fn veto(&self) -> Option<&GateVeto> {
+        let pause = self.pause.as_ref().map(|pause| &pause.veto);
+        pause.or_else(|| self.checked_veto()).or(self.hold.as_ref())
     }
 }
 
@@ -136,8 +185,12 @@ pub struct GateController {
 impl GateController {
     #[must_use]
     pub fn new(config: Option<GateConfig>) -> Self {
-        let inner =
-            GateInner { state: GateState::Available, active_cancel: GateCancelToken::new() };
+        let inner = GateInner {
+            state: GateState::Available,
+            active_cancel: GateCancelToken::new(),
+            pause: None,
+            hold: None,
+        };
         inner.assert_invariants();
         Self {
             config,
@@ -155,12 +208,55 @@ impl GateController {
     pub fn current_veto(&self) -> Option<GateVeto> {
         let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.assert_invariants();
-        match &guard.state {
-            GateState::Available => None,
-            GateState::LeaseBlocked { veto, .. } | GateState::Stopped { veto, .. } => {
-                Some(veto.clone())
-            },
+        guard.veto().cloned()
+    }
+
+    fn command_vetoes(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.checked_veto().is_some()
+    }
+
+    pub(crate) fn set_hold(&self, hold: Option<GateVeto>) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.hold == hold {
+            return false;
         }
+        guard.hold = hold;
+        let is_open = guard.veto().is_none();
+        drop(guard);
+        if is_open {
+            self.available_notify.notify_waiters();
+        }
+        true
+    }
+
+    pub(crate) fn set_pause(&self, pause: Option<GateVeto>) -> bool {
+        let mut guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.assert_invariants();
+        if guard.pause.as_ref().map(|current| &current.veto) == pause.as_ref() {
+            return false;
+        }
+        match pause {
+            Some(veto) => {
+                let cancel = if matches!(guard.state, GateState::Stopped { .. }) {
+                    let cancel = GateCancelToken::new();
+                    cancel.cancel_with(veto.clone());
+                    cancel
+                } else {
+                    guard.active_cancel.cancel_with(veto.clone());
+                    std::mem::replace(&mut guard.active_cancel, GateCancelToken::new())
+                };
+                guard.pause = Some(Pause { veto, cancel });
+            },
+            None => guard.pause = None,
+        }
+        guard.assert_invariants();
+        let is_open = guard.veto().is_none();
+        drop(guard);
+        if is_open {
+            self.available_notify.notify_waiters();
+        }
+        true
     }
 
     #[must_use]
@@ -172,7 +268,7 @@ impl GateController {
     pub fn job_cancel_token(&self) -> GateCancelToken {
         let guard = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.assert_invariants();
-        guard.active_cancel.clone()
+        guard.pause.as_ref().map_or(&guard.active_cancel, |pause| &pause.cancel).clone()
     }
 
     pub async fn wait_until_available_or_shutdown(
@@ -204,12 +300,12 @@ impl GateController {
     }
 
     pub async fn check_before_lease(&self, heartbeat_wake: &tokio::sync::Notify) -> bool {
-        let Some(config) = &self.config else {
-            return true;
-        };
         if self.is_vetoed() {
             return false;
         }
+        let Some(config) = &self.config else {
+            return true;
+        };
         match run_gate_command(&config.command, GateMode::Lease).await {
             Ok(()) => !self.is_vetoed(),
             Err((kind, reason)) => {
@@ -229,7 +325,7 @@ impl GateController {
             if let Err((kind, reason)) = run_gate_command(&config.command, GateMode::Running).await
             {
                 self.record_stop_veto(kind, reason)
-            } else if !self.is_vetoed() {
+            } else if !self.command_vetoes() {
                 false
             } else {
                 match run_gate_command(&config.command, GateMode::Lease).await {
@@ -363,6 +459,7 @@ fn parse_gate_kind_tag(tag: &str) -> Option<crate::proto::WorkerGateKind> {
         "memory" => Some(crate::proto::WorkerGateKind::Memory),
         "conflict_unit" => Some(crate::proto::WorkerGateKind::ConflictUnit),
         "custom" => Some(crate::proto::WorkerGateKind::Custom),
+        "pressure" => Some(crate::proto::WorkerGateKind::Pressure),
         _ => None,
     }
 }
@@ -547,6 +644,53 @@ mod tests {
         let (kind, reason) = crate::gate::parse_gate_output(Some(2), b"", b"");
         assert_eq!(kind, crate::proto::WorkerGateKind::Custom);
         assert_eq!(reason, "availability gate vetoed (exit 2)");
+    }
+
+    fn veto(kind: crate::proto::WorkerGateKind, reason: &str) -> crate::gate::GateVeto {
+        crate::gate::GateVeto { kind, reason: reason.to_owned() }
+    }
+
+    #[test]
+    fn a_pause_stops_every_job_and_ends_without_hysteresis() {
+        let gate = crate::gate::GateController::new(None);
+        let before = gate.job_cancel_token();
+        let paused = veto(crate::proto::WorkerGateKind::Inhibit, "paused by the owner");
+        assert!(gate.set_pause(Some(paused.clone())));
+        assert!(!gate.set_pause(Some(paused.clone())));
+        assert_eq!(before.veto(), Some(paused.clone()));
+        assert_eq!(gate.current_veto(), Some(paused));
+        assert!(gate.job_cancel_token().is_cancelled(), "a job leased as the pause began stops");
+        assert!(gate.set_pause(None));
+        assert_eq!(gate.current_veto(), None);
+        assert!(!gate.job_cancel_token().is_cancelled());
+    }
+
+    #[test]
+    fn a_hold_blocks_leases_and_stops_no_job() {
+        let gate = crate::gate::GateController::new(None);
+        let running = gate.job_cancel_token();
+        assert!(gate.set_hold(Some(veto(crate::proto::WorkerGateKind::Memory, "memory low"))));
+        assert!(gate.is_vetoed());
+        assert!(!running.is_cancelled());
+        assert!(gate.set_hold(None));
+        assert!(!gate.is_vetoed());
+    }
+
+    #[test]
+    fn shedding_one_job_leaves_the_others_and_a_stop_reaches_them_all() {
+        let gate = crate::gate::GateController::new(None);
+        let (first, second) =
+            (gate.job_cancel_token().for_one_job(), gate.job_cancel_token().for_one_job());
+        let low = veto(crate::proto::WorkerGateKind::Memory, "memory low");
+        first.shed(low.clone());
+        assert!(first.is_shed());
+        assert_eq!(first.veto(), Some(low));
+        assert!(!second.is_cancelled());
+        let paused = veto(crate::proto::WorkerGateKind::Inhibit, "paused by the owner");
+        gate.set_pause(Some(paused.clone()));
+        assert!(second.is_cancelled());
+        assert!(!second.is_shed());
+        assert_eq!(second.veto(), Some(paused));
     }
 
     #[tokio::test]

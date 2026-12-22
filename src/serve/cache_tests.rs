@@ -2741,6 +2741,8 @@ async fn a_worker_started_for_deploys_releases_any_other_job_and_stops() {
     let token_file = dir.join("pairing-token");
     std::fs::write(&token_file, pairing.token).unwrap();
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "deployer".to_owned(),
         state_dir: dir.join("state"),

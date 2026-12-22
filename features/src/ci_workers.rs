@@ -229,7 +229,7 @@ pub async fn heartbeat(
         rooted_runs,
         gate,
         headroom,
-        false,
+        database::queries::ci_workers::WorkerBudgetReport::Unsupported,
     )
     .await
 }
@@ -248,7 +248,7 @@ pub async fn heartbeat_with_budget(
     rooted_runs: Vec<database::types::RunId>,
     gate: Option<database::queries::ci_workers::WorkerGateReport>,
     headroom: Option<database::queries::ci_workers::WorkerHeadroom>,
-    supports_budget_leasing: bool,
+    budget_report: database::queries::ci_workers::WorkerBudgetReport,
 ) -> Result<
     (database::queries::ci_workers::HeartbeatOutcome, Vec<database::types::RunId>),
     database::Error,
@@ -263,7 +263,7 @@ pub async fn heartbeat_with_budget(
             blocked_ci_slots.as_ref(),
             gate.as_ref(),
             headroom.as_ref(),
-            supports_budget_leasing,
+            budget_report,
         )
         .await?;
         if rooted_runs.is_empty()

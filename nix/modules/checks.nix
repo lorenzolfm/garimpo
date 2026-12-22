@@ -40,6 +40,56 @@ let
     assert lib.assertMsg (failures != [ ]) "${label}: expected an assertion failure, got none";
     true;
 
+  smallAway = {
+    cores = 4;
+    memoryMiB = 8192;
+  };
+
+  badBudgets = [
+    {
+      ownerBudgets.present = {
+        cores = 1;
+        memoryMiB = 1024;
+      };
+    }
+    {
+      ownerBudgets = {
+        away = smallAway;
+        present.cores = 1;
+      };
+    }
+    {
+      ownerBudgets = {
+        away = smallAway;
+        present = {
+          cores = 8;
+          memoryMiB = 1024;
+        };
+      };
+    }
+    {
+      pressure.diskUsedPercent = {
+        hold = 70;
+        shed = 80;
+      };
+    }
+    {
+      ownerBudgets.away = smallAway;
+      pressure.memoryAvailableMiB = {
+        hold = 1024;
+        shed = 2048;
+      };
+    }
+    {
+      ownerBudgets.away = smallAway;
+      environment.NIX_REMOTE = "daemon";
+    }
+    {
+      nixDaemon.enable = true;
+      enableNix = false;
+    }
+  ];
+
   testCache = {
     url = "https://garimpo.test/cache/main";
     publicKey = "main:jsYxrjpZdCmsfLFTrbKjrm/CBUDPqjn007YXpaRKRhg=";
@@ -69,6 +119,10 @@ let
         nix.package = lib.mkOption {
           type = lib.types.package;
           default = pkgs.nix;
+        };
+        environment.systemPackages = lib.mkOption {
+          type = lib.types.listOf lib.types.package;
+          default = [ ];
         };
         system.activationScripts.postActivation.text = lib.mkOption {
           type = lib.types.lines;
@@ -420,6 +474,47 @@ let
     };
   });
 
+  darwinBudgetedModule = mode: {
+    services.garimpo-worker = {
+      enable = true;
+      package = fakeWorker;
+      preset = "workstation";
+      serverUrl = "http://garimpo.test:50051";
+      ownerBudgets.away = smallAway;
+    }
+    // mode;
+  };
+
+  darwinBudgetedEval = assertAllPassed "darwin-budgeted" (evalDarwin (darwinBudgetedModule { }));
+
+  darwinBudgetedDaemonEval = assertAllPassed "darwin-budgeted-daemon" (
+    evalDarwin (darwinBudgetedModule {
+      mode = "daemon";
+      user = "_garimpo-worker";
+      owner = "alice";
+    })
+  );
+
+  darwinBudgetFailures = map (
+    settings:
+    assertSomeFailed "darwin-bad-budget" (evalDarwin {
+      services.garimpo-worker = lib.recursiveUpdate {
+        enable = true;
+        package = fakeWorker;
+        serverUrl = "http://garimpo.test:50051";
+      } settings;
+    })
+  ) badBudgets;
+
+  darwinBudgetedCfg = darwinBudgetedEval.config;
+  darwinBudgetedSvc = darwinBudgetedCfg.launchd.user.agents.garimpo-worker.serviceConfig;
+  darwinBudgetedNix = darwinBudgetedCfg.launchd.daemons.garimpo-nix-daemon.serviceConfig;
+  darwinBudgetedGate = darwinBudgetedCfg.services.garimpo-worker.availabilityGate;
+  darwinBudgetedLaunch = builtins.head darwinBudgetedSvc.ProgramArguments;
+  darwinActivation = darwinBudgetedDaemonEval.config.system.activationScripts.postActivation.text;
+  darwinNixRemote = "unix:///var/run/garimpo-nix-daemon/socket";
+  darwinBudgetedCtl = lib.getExe (builtins.head darwinBudgetedCfg.environment.systemPackages);
+
   darwinCustomAppGate = pkgs.writeShellApplication {
     name = "custom-darwin-gate-app";
     text = "exit 0";
@@ -461,6 +556,24 @@ let
 
   darwinStaticAssertions =
     assert hasCache darwinAgentCfg;
+    assert lib.all lib.id darwinBudgetFailures;
+    assert lib.assertMsg (
+      darwinBudgetedNix.Nice == 19
+      && darwinBudgetedNix.ProcessType == "Background"
+      && darwinBudgetedNix.LowPriorityIO
+      && darwinBudgetedNix.LowPriorityBackgroundIO
+      && darwinBudgetedSvc.EnvironmentVariables.NIX_REMOTE == darwinNixRemote
+    ) "a budgeted Mac must build through its own low-priority Nix daemon";
+    assert lib.assertMsg (
+      darwinBudgetedGate.minIdleSeconds == null
+      && darwinBudgetedGate.maxRootDiskPercent == null
+      && darwinBudgetedGate.requireAcPower
+    ) "with budgets, a Mac's gate must keep only the hard vetoes";
+    assert lib.assertMsg (lib.hasInfix "chown alice /var/db/garimpo-worker" darwinActivation)
+      "the owner must own the pause directory in daemon mode";
+    assert lib.assertMsg (
+      !(darwinAgentCfg.nix.settings ? use-cgroups)
+    ) "darwin module must not set use-cgroups";
     assert lib.assertMsg (
       darwinDefaultPkgName == "garimpo-worker"
     ) "darwin default package must be garimpo-worker";
@@ -892,6 +1005,37 @@ let
         } > "$test_dir/ioreg.out"
         GARIMPO_TEST_DIR="$test_dir" "$darwin_gate_cmd"
 
+        budgeted_home="$(mktemp -d)"
+        argv="$(HOME="$budgeted_home" ${darwinBudgetedLaunch} | head -n 1)"
+        pause="$budgeted_home/Library/Application Support/garimpo-worker/pause"
+        for wanted in \
+          "[--budget-cores-millicores] [4000] [--budget-memory-mib] [8192]" \
+          "[--present-budget-cores-millicores] [0] [--present-budget-memory-mib] [0]" \
+          "[--pause-file] [$pause]"; do
+          if ! grep -qF -- "$wanted" <<<"$argv"; then
+            echo "expected $wanted in: $argv" >&2
+            exit 1
+          fi
+        done
+        HOME="$budgeted_home" ${darwinBudgetedCtl} pause
+        if [ ! -e "$pause" ] || [ -s "$pause" ]; then
+          echo "expected an empty pause file" >&2
+          exit 1
+        fi
+        HOME="$budgeted_home" ${darwinBudgetedCtl} pause 2h
+        left=$(($(cat "$pause") - $(date +%s)))
+        if [ "$left" -lt 7100 ] || [ "$left" -gt 7200 ]; then
+          echo "expected a pause of 2 hours, got $left s" >&2
+          exit 1
+        fi
+        for bad in "pause 0h" "pause 2" "pause 1h 2h" "resume now" "stop"; do
+          read -ra words <<<"$bad"
+          if HOME="$budgeted_home" ${darwinBudgetedCtl} "''${words[@]}" 2>/dev/null; then
+            echo "expected garimpo-worker-ctl to refuse: $bad" >&2
+            exit 1
+          fi
+        done
+
         workstation_launcher=${builtins.head darwinWorkstationSvc.ProgramArguments}
         workstation_gate_cmd="$(
           awk -F= '/^GARIMPO_WORKER_GATE_CMD=/{print $2; exit}' <<<"$(
@@ -923,13 +1067,19 @@ let
               type = lib.types.nullOr lib.types.str;
               default = null;
             };
-            nix.settings = lib.mkOption {
-              type = lib.types.attrsOf lib.types.anything;
-              default = { };
-            };
-            nix.package = lib.mkOption {
-              type = lib.types.package;
-              default = pkgs.nix;
+            nix = {
+              settings = lib.mkOption {
+                type = lib.types.attrsOf lib.types.anything;
+                default = { };
+              };
+              package = lib.mkOption {
+                type = lib.types.package;
+                default = pkgs.nix;
+              };
+              extraOptions = lib.mkOption {
+                type = lib.types.lines;
+                default = "";
+              };
             };
             users = lib.mkOption {
               type = lib.types.attrsOf lib.types.anything;
@@ -1385,6 +1535,66 @@ let
         };
       });
 
+      nixosBudgetedEval = assertAllPassed "nixos-budgeted" (evalNixos {
+        services.garimpo-worker = {
+          enable = true;
+          package = fakeWorker;
+          preset = "workstation";
+          serverUrl = "http://garimpo.test:50051";
+          owner = "alice";
+          ownerBudgets = {
+            away = {
+              cores = 24;
+              memoryMiB = 40960;
+              maxJobs = 4;
+            };
+            present = {
+              cores = 8;
+              memoryMiB = 12288;
+            };
+          };
+          pressure.diskUsedPercent = {
+            hold = 70;
+            shed = 90;
+          };
+        };
+      });
+
+      nixosNixConfig =
+        nix:
+        (evalNixos {
+          inherit nix;
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+          };
+        }).config.nix;
+      cgroupsFeature = "extra-experimental-features = cgroups";
+      hostFeatures = [
+        "nix-command"
+        "flakes"
+      ];
+      nixosHostFeaturesNix = nixosNixConfig {
+        settings.experimental-features = hostFeatures;
+        extraOptions = lib.mkAfter "experimental-features = nix-command flakes";
+      };
+      nixosCgroupsOffNix = nixosNixConfig { settings.use-cgroups = false; };
+      nixosNoFeatureNixes = map (extraOptions: nixosNixConfig { inherit extraOptions; }) [
+        (lib.mkForce "")
+        (lib.mkForce "# ${cgroupsFeature}")
+        (lib.mkOrder 3000 "experimental-features = nix-command flakes")
+      ];
+      nixosWithoutNixNix =
+        (evalNixos {
+          services.garimpo-worker = {
+            enable = true;
+            enableNix = false;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+          };
+        }).config.nix;
+
       nixosAlwaysOnCfg = nixosAlwaysOnEval.config;
       nixosAlwaysOnSvc = nixosAlwaysOnCfg.systemd.services.garimpo-worker;
       nixosAlwaysOnSlice = nixosAlwaysOnCfg.systemd.slices.garimpo-worker.sliceConfig;
@@ -1414,10 +1624,72 @@ let
       nixosWorkstationOverrideSlice =
         nixosWorkstationOverrideCfg.systemd.slices.garimpo-worker.sliceConfig;
 
+      nixosBudgetedCfg = nixosBudgetedEval.config;
+      nixosBudgetedSvc = nixosBudgetedCfg.systemd.services.garimpo-worker;
+      nixosBudgetedDaemon = nixosBudgetedCfg.systemd.services.garimpo-nix-daemon.serviceConfig;
+      nixosBudgetedTmpfiles = nixosBudgetedCfg.systemd.tmpfiles.rules;
+      nixosBudgetedSlices = nixosBudgetedCfg.systemd.slices;
+
+      nixosBudgetFailures = map (
+        settings:
+        assertSomeFailed "nixos-bad-budget" (evalNixos {
+          services.garimpo-worker = lib.recursiveUpdate {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "http://garimpo.test:50051";
+          } settings;
+        })
+      ) badBudgets;
+
       nixosDefaultPkgName = nixosDefaultPkgEval.config.services.garimpo-worker.package.pname;
 
       nixosStaticAssertions =
         assert hasCache nixosAlwaysOnCfg;
+        assert lib.all lib.id nixosBudgetFailures;
+        assert lib.assertMsg (
+          nixosBudgetedSlices.garimpo.sliceConfig.CPUWeight == "idle"
+          && nixosBudgetedSlices.garimpo.sliceConfig.IOWeight == 10
+          && nixosBudgetedSlices.garimpo-worker.sliceConfig.CPUWeight == "idle"
+          && nixosBudgetedSlices.garimpo-worker.sliceConfig.MemoryHigh == "40960M"
+          && nixosBudgetedSlices.garimpo-worker.sliceConfig.MemoryMax == "51200M"
+        ) "a budgeted worker must yield the CPU at the top slice and cap memory by its budget";
+        assert lib.assertMsg (
+          nixosBudgetedDaemon.Slice == "garimpo-worker.slice"
+          && nixosBudgetedDaemon.CPUSchedulingPolicy == "idle"
+          && nixosBudgetedDaemon.IOSchedulingClass == "idle"
+          && nixosBudgetedDaemon.Nice == 19
+          && nixosBudgetedSvc.environment.NIX_REMOTE == "unix:///run/garimpo-nix-daemon/socket"
+          && lib.elem "-/nix/var/nix/daemon-socket" nixosBudgetedSvc.serviceConfig.InaccessiblePaths
+          && nixosBudgetedCfg.nix.daemonCPUSchedPolicy == "other"
+        ) "a budgeted worker must build through its own low-priority Nix daemon";
+        assert lib.assertMsg (
+          let
+            worker = nixosBudgetedCfg.services.garimpo-worker;
+          in
+          worker.availabilityGate.maxRootDiskPercent == null
+          && worker.nixGc.triggerDiskPercent == 65
+          && lib.elem "d /run/garimpo-worker 0755 alice root -" nixosBudgetedTmpfiles
+        ) "with budgets, pressure replaces the disk gate and the owner owns the pause directory";
+        assert lib.assertMsg (
+          !(nixosWorkstationCfg.systemd.services ? garimpo-nix-daemon)
+          && !(nixosWorkstationSvc.environment ? NIX_REMOTE)
+          && nixosWorkstationCfg.systemd.slices.garimpo.sliceConfig.CPUWeight == 10
+        ) "a workstation without budgets must keep its gate and the host's Nix daemon";
+        assert lib.assertMsg (
+          nixosHostFeaturesNix.settings.use-cgroups
+          && nixosHostFeaturesNix.settings.experimental-features == hostFeatures
+          && lib.hasSuffix cgroupsFeature (lib.trim nixosHostFeaturesNix.extraOptions)
+        ) "use-cgroups must add the cgroups feature after every feature the host sets";
+        assert lib.assertMsg (
+          !nixosCgroupsOffNix.settings.use-cgroups
+        ) "a host must be able to turn use-cgroups off without mkForce";
+        assert lib.assertMsg (lib.all (
+          nix: !nix.settings.use-cgroups
+        ) nixosNoFeatureNixes) "use-cgroups must stay off when the host drops the cgroups feature";
+        assert lib.assertMsg (
+          !(nixosWithoutNixNix.settings ? use-cgroups)
+          && !lib.hasInfix cgroupsFeature nixosWithoutNixNix.extraOptions
+        ) "enableNix = false must leave the host's cgroups settings alone";
         assert lib.assertMsg (
           nixosDefaultPkgName == "garimpo-worker"
         ) "default package must be garimpo-worker";
@@ -1692,6 +1964,15 @@ let
       invalidTzGateLauncher = gateLauncher invalidTzGateEval;
       missingNvidiaGateLauncher = gateLauncher missingNvidiaGateEval;
       desktopGate = nixosDesktopSvc.serviceConfig.ExecCondition;
+
+      bootProbe = pkgs.writeText "garimpo-boot-probe.nix" ''
+        derivation {
+          name = "garimpo-boot-probe";
+          system = builtins.currentSystem;
+          builder = "/bin/sh";
+          args = [ "-c" "echo built > $out" ];
+        }
+      '';
     in
     {
       nixosModule =
@@ -1701,6 +1982,20 @@ let
             nativeBuildInputs = [ pkgs.gnugrep ];
           }
           ''
+            argv="$(${nixosBudgetedSvc.serviceConfig.ExecStart} | head -n 1)"
+            for wanted in \
+              "[--budget-cores-millicores] [24000] [--budget-memory-mib] [40960]" \
+              "[--budget-max-jobs] [4]" \
+              "[--present-budget-cores-millicores] [8000] [--present-budget-memory-mib] [12288]" \
+              "[--pressure] [disk-used-percent=70:90]" \
+              "[--pause-file] [/run/garimpo-worker/pause]" \
+              "[--owner-active-cmd] [/nix/store/"; do
+              if ! grep -qF -- "$wanted" <<<"$argv"; then
+                echo "expected $wanted in: $argv" >&2
+                exit 1
+              fi
+            done
+
             if ${nixosAlwaysOnSvc.serviceConfig.ExecStart} >/dev/null 2>&1; then
               echo "expected launcher to fail without CREDENTIALS_DIRECTORY" >&2
               exit 1
@@ -1845,6 +2140,45 @@ let
 
             touch "$out"
           '';
+
+      nixosModuleBoot = pkgs.testers.runNixOSTest {
+        name = "garimpo-nixos-module-boot";
+        requiredFeatures.kvm = false;
+
+        nodes.machine = {
+          imports = [ self.nixosModules.garimpo-worker ];
+          virtualisation = {
+            writableStore = true;
+            additionalPaths = [ bootProbe ];
+          };
+          nix = {
+            settings = {
+              experimental-features = hostFeatures;
+              substituters = lib.mkForce [ ];
+            };
+            extraOptions = "experimental-features = nix-command flakes";
+          };
+          services.garimpo-worker = {
+            enable = true;
+            package = fakeWorker;
+            serverUrl = "https://garimpo.tail174781.ts.net";
+            nixGc.enable = false;
+          };
+        };
+
+        testScript = ''
+          machine.wait_for_unit("multi-user.target")
+          build = "NIX_REMOTE=daemon nix-build --no-out-link ${bootProbe}"
+          output = machine.succeed(f"su -s /bin/sh garimpo-worker -c '{build}'").strip()
+          assert machine.succeed(f"cat {output}").strip() == "built"
+          machine.succeed("systemctl is-active nix-daemon.service")
+          machine.succeed("grep -r nix-build-uid- /nix/var/nix/cgroups")
+        '';
+      };
+    }
+    // import ./workstation-check.nix {
+      inherit self pkgs;
+      logindOwnerActive = lib.getExe nixosBudgetedCfg.services.garimpo-worker.ownerActiveCommand;
     };
 in
 {

@@ -1502,8 +1502,30 @@ pub const GATE_RELEASE_HOLD_AFTER: i16 = 2;
 
 const _: () = assert!(GATE_RELEASE_HOLD_AFTER >= 2);
 
+pub const SHED_HOLD_FIRST: time::Duration = time::Duration::minutes(10);
+pub const SHED_HOLD_DOUBLINGS_MAX: i16 = 4;
+
+const _: () = assert!(SHED_HOLD_FIRST.is_positive());
+const _: () = assert!(SHED_HOLD_DOUBLINGS_MAX > 0);
+
+#[must_use]
+pub fn shed_hold(release_count: crate::types::PositiveSmallint) -> time::Duration {
+    let doublings = (*release_count - 1).min(SHED_HOLD_DOUBLINGS_MAX);
+    assert!(doublings >= 0);
+    let hold = SHED_HOLD_FIRST * 2_i32.pow(u32::from(doublings.unsigned_abs()));
+    assert!(hold >= SHED_HOLD_FIRST);
+    hold
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateStop {
+    Everything,
+    Shed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateReleaseInput {
+    stop: GateStop,
     kind: crate::types::WorkerGateKind,
     reason: crate::types::ci::GateReason,
     disk_free_mib: Option<crate::types::NonNegativeBigint>,
@@ -1511,6 +1533,7 @@ pub struct GateReleaseInput {
 
 impl GateReleaseInput {
     pub fn try_new(
+        stop: GateStop,
         kind: crate::types::WorkerGateKind,
         reason: crate::types::ci::GateReason,
         disk_free_mib: Option<crate::types::NonNegativeBigint>,
@@ -1520,7 +1543,12 @@ impl GateReleaseInput {
                 "disk_free_mib is only valid for disk gate releases",
             ));
         }
-        Ok(Self { kind, reason, disk_free_mib })
+        Ok(Self { stop, kind, reason, disk_free_mib })
+    }
+
+    #[must_use]
+    pub const fn stop(&self) -> GateStop {
+        self.stop
     }
 
     #[must_use]
@@ -1571,6 +1599,42 @@ pub struct JobWorkerGateRelease {
     pub held_at: Option<time::OffsetDateTime>,
     pub baseline_disk_free_mib: Option<crate::types::NonNegativeBigint>,
     pub updated_at: time::OffsetDateTime,
+    pub held_until: Option<time::OffsetDateTime>,
+}
+
+impl JobWorkerGateRelease {
+    #[must_use]
+    pub fn is_held(&self, now: time::OffsetDateTime) -> bool {
+        self.held_at.is_some() && self.held_until.is_none_or(|until| until > now)
+    }
+
+    fn describe_hold(&self, now: time::OffsetDateTime) -> String {
+        assert!(self.is_held(now));
+        let Some(until) = self.held_until else {
+            return format!("after {} gate releases", *self.release_count);
+        };
+        let minutes_left = (until - now).whole_seconds().unsigned_abs().div_ceil(60);
+        assert!(minutes_left > 0);
+        format!("for {minutes_left} more min after it was shed")
+    }
+}
+
+type HoldApplies = diesel::dsl::And<
+    diesel::dsl::IsNotNull<crate::schema::job_worker_gate_releases::held_at>,
+    diesel::dsl::Or<
+        diesel::dsl::IsNull<crate::schema::job_worker_gate_releases::held_until>,
+        diesel::dsl::Gt<crate::schema::job_worker_gate_releases::held_until, time::OffsetDateTime>,
+        diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+    >,
+    diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+>;
+
+pub(super) fn hold_applies(now: time::OffsetDateTime) -> HoldApplies {
+    crate::schema::job_worker_gate_releases::held_at.is_not_null().and(
+        crate::schema::job_worker_gate_releases::held_until
+            .is_null()
+            .or(crate::schema::job_worker_gate_releases::held_until.gt(now)),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1620,6 +1684,7 @@ pub fn compute_job_wait_reasons(
     releases: &[JobWorkerGateRelease],
     workers: &[crate::queries::ci_workers::Worker],
     refusals: &std::collections::BTreeSet<(crate::types::JobId, crate::types::WorkerId)>,
+    now: time::OffsetDateTime,
 ) -> JobWaitReasons {
     assert!(workers.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
     let mut result = JobWaitReasons::new();
@@ -1644,7 +1709,7 @@ pub fn compute_job_wait_reasons(
             &JobWorkerGateRelease,
         > = std::collections::BTreeMap::new();
         for &release in job_releases {
-            if release.held_at.is_none() {
+            if !release.is_held(now) {
                 continue;
             }
             held_by_worker
@@ -1673,9 +1738,9 @@ pub fn compute_job_wait_reasons(
                     let gate = worker.lifecycle.gate()?;
                     let mut entry = format!("{}: {}", worker.name.as_str(), gate.reason.as_str());
                     if let Some(hold) = held_by_worker.get(&worker.id) {
-                        entry.push_str(" (held after ");
-                        entry.push_str(&(*hold.release_count).to_string());
-                        entry.push_str(" gate releases)");
+                        entry.push_str(" (held ");
+                        entry.push_str(&hold.describe_hold(now));
+                        entry.push(')');
                     }
                     Some(entry)
                 })
@@ -1689,9 +1754,9 @@ pub fn compute_job_wait_reasons(
                 .filter_map(|worker| {
                     let hold = held_by_worker.get(&worker.id)?;
                     Some(format!(
-                        "{} after {} gate releases ({})",
+                        "{} {} ({})",
                         worker.name.as_str(),
-                        *hold.release_count,
+                        hold.describe_hold(now),
                         hold.reason.as_str()
                     ))
                 })
@@ -1704,7 +1769,7 @@ pub fn compute_job_wait_reasons(
         if let Some(latest_hold) = job_releases
             .iter()
             .copied()
-            .filter(|release| release.held_at.is_some())
+            .filter(|release| release.is_held(now))
             .max_by_key(|release| (release.updated_at, *release.worker_id))
         {
             let worker_name = workers_by_id
@@ -1713,8 +1778,8 @@ pub fn compute_job_wait_reasons(
             result.insert(
                 job.id,
                 format!(
-                    "held from {worker_name} after {} gate releases ({})",
-                    *latest_hold.release_count,
+                    "held from {worker_name} {} ({})",
+                    latest_hold.describe_hold(now),
                     latest_hold.reason.as_str()
                 ),
             );
@@ -1791,7 +1856,13 @@ pub async fn load_job_wait_reasons(
     }
     let waits =
         crate::queries::placement::load_placement_waits(connection, &ready, &workers).await?;
-    let mut reasons = compute_job_wait_reasons(targets, &releases, &workers, &waits.refusals);
+    let mut reasons = compute_job_wait_reasons(
+        targets,
+        &releases,
+        &workers,
+        &waits.refusals,
+        connection.now().get(),
+    );
     for (job_id, reason) in waits.reasons {
         reasons.entry(job_id).or_insert(reason);
     }
@@ -3453,7 +3524,14 @@ pub struct LeasedJob {
     pub lease_id: crate::types::LeaseId,
     pub lease_lane: crate::types::JobLeaseLane,
     pub lease_expires_at: time::OffsetDateTime,
-    pub assigned_cores: Option<std::num::NonZeroU32>,
+    pub budget_footprint: Option<LeasedFootprint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeasedFootprint {
+    pub expected_memory_mib: crate::types::PositiveInteger,
+    pub expected_cores_millicores: crate::types::PositiveInteger,
+    pub assigned_cores: std::num::NonZeroU32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4086,7 +4164,7 @@ async fn find_eligible_jobs(
     let held_for_worker = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
-        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
+        .filter(hold_applies(connection.now().get()));
     let eligible = || {
         crate::schema::runs::table
             .inner_join(
@@ -4141,7 +4219,7 @@ async fn find_eligible_jobs(
     let held_for_fallback = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(crate::schema::workers::id))
-        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
+        .filter(hold_applies(connection.now().get()));
     let matching_fallback = crate::schema::workers::table
         .filter(crate::schema::workers::fallback.is_not_null())
         .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
@@ -4520,11 +4598,7 @@ struct ChosenLease {
     candidate: EligibleJob,
     ceiling: crate::types::ci::RunPriority,
     assigned_lane: crate::types::JobLeaseLane,
-    budget_footprint: Option<(
-        crate::types::PositiveInteger,
-        crate::types::PositiveInteger,
-        std::num::NonZeroU32,
-    )>,
+    budget_footprint: Option<LeasedFootprint>,
     placement: crate::types::NonEmptyText,
 }
 
@@ -4644,7 +4718,8 @@ async fn place_in_lane(
         let position = crate::queries::placement::QueuePosition::at(index);
         match round.judge(connection, &candidate.placement, candidate.queued_at, position).await? {
             crate::queries::placement::Verdict::Offer => {},
-            crate::queries::placement::Verdict::NoRoom => {
+            crate::queries::placement::Verdict::NoRoom
+            | crate::queries::placement::Verdict::OverOwnersBudget => {
                 unreachable!("a free slot has room for one job of any size")
             },
             crate::queries::placement::Verdict::Take(placement) => {
@@ -4756,7 +4831,8 @@ async fn lease_budget_build_candidate(
                 .judge(connection, &candidate.placement, candidate.queued_at, position)
                 .await?
             {
-                crate::queries::placement::Verdict::Offer => {
+                crate::queries::placement::Verdict::Offer
+                | crate::queries::placement::Verdict::OverOwnersBudget => {
                     candidates.remove(judged);
                 },
                 crate::queries::placement::Verdict::Take(placement) => {
@@ -4946,7 +5022,11 @@ async fn lease_budget_build_candidate(
                         candidate,
                         ceiling,
                         assigned_lane: crate::types::JobLeaseLane::Build,
-                        budget_footprint: Some((mem_pos, cores_pos, assigned_cores)),
+                        budget_footprint: Some(LeasedFootprint {
+                            expected_memory_mib: mem_pos,
+                            expected_cores_millicores: cores_pos,
+                            assigned_cores,
+                        }),
                         placement,
                     }),
                     ci_at_capacity: false,
@@ -5278,10 +5358,9 @@ async fn lease_job_inner(
         }
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
-    let (leased_expected_mem, leased_expected_cores, assigned_cores) = match budget_footprint {
-        Some((mem, cores, assigned)) => (Some(mem), Some(cores), Some(assigned)),
-        None => (None, None, None),
-    };
+    let leased_expected_mem = budget_footprint.map(|footprint| footprint.expected_memory_mib);
+    let leased_expected_cores =
+        budget_footprint.map(|footprint| footprint.expected_cores_millicores);
 
     let run_row = candidate.run;
     assert!(crate::types::RunState::ACTIVE.contains(&run_row.state));
@@ -5454,7 +5533,7 @@ async fn lease_job_inner(
         lease_id: next_lease_id,
         lease_lane: assigned_lane,
         lease_expires_at,
-        assigned_cores,
+        budget_footprint,
     })))
 }
 
@@ -6676,9 +6755,13 @@ async fn record_job_gate_release(
         let next_raw = (*row.release_count).saturating_add(1);
         let next_count = crate::types::PositiveSmallint::try_from(next_raw)
             .unwrap_or_else(|_| unreachable!("incremented positive smallint stays positive"));
-        let next_held_at =
-            if next_raw >= GATE_RELEASE_HOLD_AFTER { row.held_at.or(Some(now)) } else { None };
-        assert_eq!(next_raw >= GATE_RELEASE_HOLD_AFTER, next_held_at.is_some());
+        let (next_held_at, next_held_until) = match gate.stop() {
+            GateStop::Shed => (Some(now), Some(now + shed_hold(next_count))),
+            GateStop::Everything if next_raw >= GATE_RELEASE_HOLD_AFTER => {
+                (row.held_at.or(Some(now)), None)
+            },
+            GateStop::Everything => (None, None),
+        };
         if let Some(held_at) = next_held_at {
             assert!(held_at <= now);
         }
@@ -6692,6 +6775,7 @@ async fn record_job_gate_release(
             crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
             crate::schema::job_worker_gate_releases::release_count.eq(next_count),
             crate::schema::job_worker_gate_releases::held_at.eq(next_held_at),
+            crate::schema::job_worker_gate_releases::held_until.eq(next_held_until),
             crate::schema::job_worker_gate_releases::baseline_disk_free_mib
                 .eq(baseline_disk_free_mib),
             crate::schema::job_worker_gate_releases::updated_at.eq(now),
@@ -6701,6 +6785,10 @@ async fn record_job_gate_release(
     } else {
         let first = crate::types::PositiveSmallint::try_from(1_i16)
             .unwrap_or_else(|_| unreachable!("1 is positive"));
+        let (held_at, held_until) = match gate.stop() {
+            GateStop::Shed => (Some(now), Some(now + shed_hold(first))),
+            GateStop::Everything => (None, None),
+        };
         diesel::insert_into(crate::schema::job_worker_gate_releases::table)
             .values((
                 crate::schema::job_worker_gate_releases::job_id.eq(job_id),
@@ -6708,7 +6796,8 @@ async fn record_job_gate_release(
                 crate::schema::job_worker_gate_releases::gate_kind.eq(gate.kind()),
                 crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
                 crate::schema::job_worker_gate_releases::release_count.eq(first),
-                crate::schema::job_worker_gate_releases::held_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::job_worker_gate_releases::held_at.eq(held_at),
+                crate::schema::job_worker_gate_releases::held_until.eq(held_until),
                 crate::schema::job_worker_gate_releases::baseline_disk_free_mib
                     .eq(baseline_disk_free_mib),
                 crate::schema::job_worker_gate_releases::updated_at.eq(now),
@@ -6773,6 +6862,11 @@ pub async fn release_lease_with_gate(
     {
         return Ok(ReleaseLeaseOutcome::RefundUnsupported);
     }
+    let is_shed = gate_release.is_some_and(|gate| gate.stop() == GateStop::Shed);
+    assert!(
+        !is_shed || mode == ReleaseLeaseMode::ConsumeAttempt,
+        "a shed job names no other reason for its release"
+    );
     let requeue_plan = if active.lifecycle.state() == crate::types::JobState::Stopping {
         None
     } else {
@@ -6789,7 +6883,13 @@ pub async fn release_lease_with_gate(
                 Some((previous_attempt, active.max_attempts, next_require_build_slot))
             },
             ReleaseLeaseMode::ConsumeAttempt => {
-                let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
+                let given_back = i16::from(is_shed);
+                let limit = active
+                    .max_attempts
+                    .get()
+                    .saturating_add(given_back)
+                    .min(crate::types::ci::JOB_MAX_ATTEMPTS_MAX);
+                let needed = (*active.attempt).saturating_add(1).max(limit);
                 crate::types::ci::MaxAttempts::try_new(needed).ok().map(|next_max_attempts| {
                     (active.attempt, next_max_attempts, active_require_build_slot)
                 })

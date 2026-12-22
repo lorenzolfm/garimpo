@@ -606,6 +606,10 @@ pub mod sql_types {
     pub struct WorkerOs;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_owner_budget"))]
+    pub struct WorkerOwnerBudget;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_status"))]
     pub struct WorkerStatus;
 }
@@ -1300,6 +1304,7 @@ diesel::table! {
         held_at -> Nullable<Timestamptz>,
         baseline_disk_free_mib -> Nullable<NonNegativeBigint>,
         updated_at -> Timestamptz,
+        held_until -> Nullable<Timestamptz>,
     }
 }
 
@@ -2124,6 +2129,7 @@ diesel::table! {
     use super::sql_types::WorkerGateKind;
     use super::sql_types::NonNegativeInteger;
     use super::sql_types::WorkerCodeRule;
+    use super::sql_types::WorkerOwnerBudget;
 
     workers (id) {
         id -> Int8,
@@ -2178,6 +2184,7 @@ diesel::table! {
         budget_reserved_skips -> Nullable<PositiveSmallint>,
         code_rule -> WorkerCodeRule,
         code_projects -> Nullable<Array<Nullable<Text>>>,
+        owner_budget -> Nullable<WorkerOwnerBudget>,
     }
 }
 

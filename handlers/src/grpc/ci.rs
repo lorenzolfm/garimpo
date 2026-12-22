@@ -737,6 +737,7 @@ fn proto_worker_gate_kind(kind: database::types::WorkerGateKind) -> crate::proto
         database::types::WorkerGateKind::Memory => crate::proto::WorkerGateKind::Memory,
         database::types::WorkerGateKind::ConflictUnit => crate::proto::WorkerGateKind::ConflictUnit,
         database::types::WorkerGateKind::Custom => crate::proto::WorkerGateKind::Custom,
+        database::types::WorkerGateKind::Pressure => crate::proto::WorkerGateKind::Pressure,
     }
 }
 
@@ -756,6 +757,7 @@ fn parse_worker_gate_kind(
             Ok(database::types::WorkerGateKind::ConflictUnit)
         },
         crate::proto::WorkerGateKind::Custom => Ok(database::types::WorkerGateKind::Custom),
+        crate::proto::WorkerGateKind::Pressure => Ok(database::types::WorkerGateKind::Pressure),
         crate::proto::WorkerGateKind::Unspecified => {
             Err(tonic::Status::invalid_argument("gate.kind must be a known WorkerGateKind"))
         },
@@ -818,6 +820,50 @@ fn parse_worker_budget(
     )
     .map(Some)
     .map_err(|error| tonic::Status::invalid_argument(format!("budget: {error}")))
+}
+
+fn parse_budget_report(
+    supports_budget_leasing: bool,
+    owner_budget: Option<crate::grpc::whole::public::OwnerBudgetReport>,
+) -> Result<database::queries::ci_workers::WorkerBudgetReport, tonic::Status> {
+    let Some(report) = owner_budget else {
+        return Ok(if supports_budget_leasing {
+            database::queries::ci_workers::WorkerBudgetReport::Supported
+        } else {
+            database::queries::ci_workers::WorkerBudgetReport::Unsupported
+        });
+    };
+    if !supports_budget_leasing {
+        return Err(tonic::Status::invalid_argument(
+            "owner_budget requires supports_budget_leasing",
+        ));
+    }
+    let (applies, budget) = match report.applies {
+        crate::grpc::whole::public::owner_budget_report::Applies::Away(budget) => {
+            (database::types::WorkerOwnerBudget::Away, budget)
+        },
+        crate::grpc::whole::public::owner_budget_report::Applies::Present(budget) => {
+            (database::types::WorkerOwnerBudget::Present, budget)
+        },
+        crate::grpc::whole::public::owner_budget_report::Applies::Suspended(budget) => {
+            (database::types::WorkerOwnerBudget::Suspended, budget)
+        },
+    };
+    let budget = parse_worker_budget(Some(budget))?
+        .unwrap_or_else(|| unreachable!("a given budget parses to a budget or an error"));
+    Ok(database::queries::ci_workers::WorkerBudgetReport::SetByOwner(
+        database::queries::ci_workers::OwnerBudget { applies, budget },
+    ))
+}
+
+const fn proto_owner_budget(
+    applies: database::types::WorkerOwnerBudget,
+) -> crate::proto::WorkerOwnerBudget {
+    match applies {
+        database::types::WorkerOwnerBudget::Away => crate::proto::WorkerOwnerBudget::Away,
+        database::types::WorkerOwnerBudget::Present => crate::proto::WorkerOwnerBudget::Present,
+        database::types::WorkerOwnerBudget::Suspended => crate::proto::WorkerOwnerBudget::Suspended,
+    }
 }
 
 fn proto_worker_budget(
@@ -998,6 +1044,18 @@ fn proto_worker(
         budget: proto_worker_budget(worker.scheduling.budget()),
         supports_budget_leasing: worker.supports_budget_leasing,
         code_rule: Some(proto_code_rule(&worker.code_rule)),
+        owner_budget: worker.owner_budget.map(|applies| i32::from(proto_owner_budget(applies))),
+    }
+}
+
+fn proto_leased_job_size(
+    footprint: database::queries::ci_runs::LeasedFootprint,
+) -> crate::proto::LeasedJobSize {
+    crate::proto::LeasedJobSize {
+        memory_mib: u32::try_from(*footprint.expected_memory_mib)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+        cores_millicores: u32::try_from(*footprint.expected_cores_millicores)
+            .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
     }
 }
 
@@ -1832,6 +1890,8 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let capabilities = parse_capabilities(&request.capabilities)?;
         let gate = parse_worker_gate_report(request.gate)?;
         let headroom = parse_worker_headroom_report(request.headroom)?;
+        let budget_report =
+            parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
         if gate.is_some() && request.accepting_work {
             return Err(tonic::Status::invalid_argument(
                 "gated worker must not report accepting_work = true",
@@ -1858,7 +1918,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             rooted_runs,
             gate,
             headroom,
-            request.supports_budget_leasing,
+            budget_report,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -2116,7 +2176,10 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         cache_upstream_public_keys,
                         cache_push_branches: project.cache_push_branches.as_slice().to_vec(),
                         log_positions: true,
-                        assigned_cores: leased.assigned_cores.map(std::num::NonZeroU32::get),
+                        assigned_cores: leased
+                            .budget_footprint
+                            .map(|footprint| footprint.assigned_cores.get()),
+                        expected_size: leased.budget_footprint.map(proto_leased_job_size),
                         job: Some(proto_job(&leased.job)),
                         run: Some(proto_run(&leased.run)),
                         lease_id: leased.lease_id.get(),
@@ -2249,6 +2312,14 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
                         })
                 })
                 .transpose()?;
+            if gate_report.is_none() && request.shed {
+                return Err(tonic::Status::invalid_argument("shed requires a gate_release"));
+            }
+            let stop = if request.shed {
+                database::queries::ci_runs::GateStop::Shed
+            } else {
+                database::queries::ci_runs::GateStop::Everything
+            };
             if gate_report.is_none() && disk_free_mib.is_some() {
                 return Err(tonic::Status::invalid_argument(
                     "disk_free_mib requires a disk gate_release",
@@ -2264,6 +2335,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             let gate_release = gate_report
                 .map(|report| {
                     database::queries::ci_runs::GateReleaseInput::try_new(
+                        stop,
                         report.kind,
                         report.reason,
                         disk_free_mib,

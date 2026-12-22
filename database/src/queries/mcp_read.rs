@@ -164,6 +164,7 @@ pub struct WorkerSummaryRow {
     pub budget_memory_mib: Option<crate::types::PositiveInteger>,
     pub budget_max_jobs: Option<crate::types::PositiveSmallint>,
     pub budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
+    pub owner_budget: Option<crate::types::WorkerOwnerBudget>,
     pub code_rule: crate::types::WorkerCodeRule,
     pub code_projects: Option<crate::types::ci::CodeProjects>,
 }

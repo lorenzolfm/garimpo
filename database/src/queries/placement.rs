@@ -344,11 +344,28 @@ impl Seat {
                 BuildSeats::Budget { budget, free, jobs_free, idle, above_floor, .. } => {
                     let oversized = size.memory_mib > budget.memory_mib_u32()
                         || size.cores_millicores > budget.cores_millicores_u32();
-                    let can_run_alone = oversized && idle && position == QueuePosition::Head;
+                    let can_run_alone = oversized
+                        && idle
+                        && position == QueuePosition::Head
+                        && self.worker.runs_oversized_jobs_alone();
                     jobs_free > 0 && above_floor && (free.fits(size) || can_run_alone)
                 },
             },
         }
+    }
+
+    fn is_over_owners_budget(
+        &self,
+        lane: crate::types::JobLeaseLane,
+        size: scheduler::PlacementHeadroom,
+    ) -> bool {
+        let BuildSeats::Budget { budget, .. } = self.builds else {
+            return false;
+        };
+        lane == crate::types::JobLeaseLane::Build
+            && !self.worker.runs_oversized_jobs_alone()
+            && (size.memory_mib > budget.memory_mib_u32()
+                || size.cores_millicores > budget.cores_millicores_u32())
     }
 
     fn place(&mut self, lane: crate::types::JobLeaseLane, size: scheduler::PlacementHeadroom) {
@@ -484,7 +501,7 @@ impl JobFacts {
             let job_ids: Vec<crate::types::JobId> = chunk.iter().map(|job| job.id).collect();
             let held: Vec<HeldRow> = crate::schema::job_worker_gate_releases::table
                 .filter(crate::schema::job_worker_gate_releases::job_id.eq_any(&job_ids))
-                .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null())
+                .filter(crate::queries::ci_runs::hold_applies(connection.now().get()))
                 .select(HeldRow::as_select())
                 .load_up_to(connection, HELD_ROWS_MAX)
                 .await?;
@@ -640,6 +657,7 @@ impl RequestLane {
 pub(super) enum Verdict {
     Take(crate::types::NonEmptyText),
     NoRoom,
+    OverOwnersBudget,
     Offer,
 }
 
@@ -744,8 +762,16 @@ impl Round {
             BuildSeats::Fixed { .. } => true,
             BuildSeats::Budget { .. } => self.asker.has_room(job, lane, size, position),
         };
+        let over_owners_budget = self.asker.is_over_owners_budget(lane, size);
+        assert!(!(asker_has_room && over_owners_budget));
         let take = |text: String| {
-            if asker_has_room { Verdict::Take(note(text)) } else { Verdict::NoRoom }
+            if asker_has_room {
+                Verdict::Take(note(text))
+            } else if over_owners_budget {
+                Verdict::OverOwnersBudget
+            } else {
+                Verdict::NoRoom
+            }
         };
         if !has_able_peer {
             return take("only able worker online".to_owned());
