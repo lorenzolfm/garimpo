@@ -477,6 +477,10 @@ export interface FocusContainerLike<T extends FocusableElementLike = FocusableEl
   querySelectorAll(selector: string): Iterable<T> | ArrayLike<T>;
 }
 
+export interface NodeContainsLike {
+  contains(node: unknown): boolean;
+}
+
 export function getFocusableElements<T extends FocusableElementLike>(
   container: FocusContainerLike<T> | null | undefined,
 ): T[] {
@@ -484,6 +488,28 @@ export function getFocusableElements<T extends FocusableElementLike>(
     return [];
   }
   return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
+}
+
+export function resolveMenuTabFocusTarget<T extends FocusableElementLike>(
+  container: FocusContainerLike<T> | null | undefined,
+  trigger: T | null | undefined,
+  menuElement: NodeContainsLike | null | undefined,
+  shiftKey: boolean,
+): T | null {
+  if (!trigger) {
+    return null;
+  }
+  if (shiftKey) {
+    return trigger;
+  }
+  const focusables = getFocusableElements(container).filter(
+    (element) => !menuElement?.contains(element),
+  );
+  const triggerIndex = focusables.indexOf(trigger);
+  if (triggerIndex < 0) {
+    return trigger;
+  }
+  return focusables[triggerIndex + 1] ?? trigger;
 }
 
 export function trapFocusInContainer<T extends FocusableElementLike>(

@@ -50,7 +50,6 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "lib/components/insights/InsightCard.svelte": 4,
   "routes/+error.svelte": 1,
-  "routes/+layout.svelte": 2,
   "routes/+page.svelte": 1,
   "routes/MorningBriefingCards.svelte": 1,
   "routes/admin/+page.svelte": 2,
