@@ -1076,6 +1076,7 @@ dependencies = [
  "artifacts",
  "base64",
  "ed25519-dalek",
+ "json_logging",
  "project_config",
  "prost",
  "prost-types",
@@ -1422,6 +1423,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json_logging"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2555,6 +2565,7 @@ dependencies = [
  "async-trait",
  "http",
  "http-body",
+ "json_logging",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",

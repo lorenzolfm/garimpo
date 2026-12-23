@@ -364,6 +364,7 @@ describe("SSR rendering of unified labels and alerts", () => {
       headSha: "0123456789abcdef0123456789abcdef01234567",
       actor: "lorenzolfm",
       state: "cancelled",
+      priority: "normal",
       cancelReason: "user_requested",
       createdAt: "2026-12-13T15:00:00.000Z",
       startedAt: "2026-12-13T15:00:05.000Z",

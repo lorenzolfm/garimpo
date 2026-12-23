@@ -1,4 +1,5 @@
 import { stripAnsi, type AnsiStyle, type StyledRun } from "$lib/ansi";
+import { assertInvariant } from "$lib/invariant";
 import type { LogSegment } from "$lib/run-log";
 import type { LogStreamName } from "$lib/runs";
 
@@ -42,12 +43,6 @@ export type HighlightedStyledRun = {
 
 export const MAX_HIGHLIGHT_MATCHES = 1_000;
 const LOG_FILENAME_JOB_MAX = 120;
-
-function assertInvariant(condition: boolean, message: string): void {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
 
 type LowerIndexMap = {
   lower: string;

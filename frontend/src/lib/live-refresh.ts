@@ -1,3 +1,5 @@
+import { assertNever } from "$lib/invariant";
+
 export type LiveRefreshStatus = "live" | "connecting" | "retrying";
 
 export type LiveRefreshState = "paused" | LiveRefreshStatus;
@@ -35,10 +37,6 @@ const INDICATORS: Readonly<Record<LiveRefreshState, LiveRefreshIndicator>> = {
     pulse: true,
   },
 };
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected LiveRefreshState ${String(value)}`);
-}
 
 function isLiveRefreshState(value: unknown): value is LiveRefreshState {
   return typeof value === "string" && Object.hasOwn(INDICATORS, value);
@@ -95,6 +93,6 @@ export function resolveLiveRefreshAnnouncement(
         ? "Live updates active"
         : null;
     default:
-      return assertNever(nextState);
+      return assertNever(nextState, "LiveRefreshState");
   }
 }

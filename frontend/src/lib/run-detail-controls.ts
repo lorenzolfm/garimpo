@@ -1,3 +1,4 @@
+import { assertNever } from "$lib/invariant";
 import { isEditableTarget, type EventTargetLike } from "$lib/keyboard-shortcuts";
 import { serializeStreamCursor } from "$lib/stream-cursor";
 
@@ -103,10 +104,6 @@ export interface ScrollMetrics {
   readonly scrollHeight: number;
   readonly scrollTop: number;
   readonly clientHeight: number;
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
 }
 
 function assertNonEmptyId(value: string, name: string): void {

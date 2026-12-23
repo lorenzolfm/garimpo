@@ -1,6 +1,13 @@
+import type { ButtonVariant } from "$lib/components/ui/Button.svelte";
+import { assertNever } from "$lib/invariant";
+
 export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type CopyButtonState = "idle" | "copied" | "failed";
+
+export type CopyButtonIdleVariant = Extract<ButtonVariant, "primary" | "secondary">;
+
+export type CopyButtonAriaLabels = Readonly<Record<CopyButtonState, string>>;
 
 export interface CopyButtonLabels {
   readonly label: string;
@@ -8,11 +15,13 @@ export interface CopyButtonLabels {
   readonly failedLabel: string;
   readonly statusMessage: string;
   readonly errorMessage: string;
+  readonly ariaLabels?: CopyButtonAriaLabels;
 }
 
 export interface CopyButtonView {
   readonly buttonText: string;
   readonly statusText: string;
+  readonly ariaLabel: string | undefined;
 }
 
 type ClipboardWriteOutcome =
@@ -35,10 +44,6 @@ export interface CopyButtonController {
   readonly getState: () => CopyButtonState;
 }
 
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected CopyButtonState ${String(value)}`);
-}
-
 function assertNonEmptyLabel(value: string, fieldName: string): void {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`Invariant violation: CopyButton ${fieldName} must be non-empty`);
@@ -51,6 +56,11 @@ export function validateCopyButtonLabels(labels: CopyButtonLabels): CopyButtonLa
   assertNonEmptyLabel(labels.failedLabel, "failedLabel");
   assertNonEmptyLabel(labels.statusMessage, "statusMessage");
   assertNonEmptyLabel(labels.errorMessage, "errorMessage");
+  if (labels.ariaLabels !== undefined) {
+    assertNonEmptyLabel(labels.ariaLabels.idle, "ariaLabels.idle");
+    assertNonEmptyLabel(labels.ariaLabels.copied, "ariaLabels.copied");
+    assertNonEmptyLabel(labels.ariaLabels.failed, "ariaLabels.failed");
+  }
   return labels;
 }
 
@@ -59,15 +69,32 @@ export function resolveCopyButtonView(
   labels: CopyButtonLabels,
 ): CopyButtonView {
   validateCopyButtonLabels(labels);
+  const ariaLabel = labels.ariaLabels?.[state];
   switch (state) {
     case "idle":
-      return { buttonText: labels.label, statusText: "" };
+      return { buttonText: labels.label, statusText: "", ariaLabel };
     case "copied":
-      return { buttonText: labels.copiedLabel, statusText: labels.statusMessage };
+      return { buttonText: labels.copiedLabel, statusText: labels.statusMessage, ariaLabel };
     case "failed":
-      return { buttonText: labels.failedLabel, statusText: labels.errorMessage };
+      return { buttonText: labels.failedLabel, statusText: labels.errorMessage, ariaLabel };
     default:
-      return assertNever(state);
+      return assertNever(state, "CopyButtonState");
+  }
+}
+
+export function resolveCopyButtonVariant(
+  state: CopyButtonState,
+  idleVariant: CopyButtonIdleVariant,
+): ButtonVariant {
+  switch (state) {
+    case "idle":
+      return idleVariant;
+    case "copied":
+      return "success";
+    case "failed":
+      return "destructive";
+    default:
+      return assertNever(state, "CopyButtonState");
   }
 }
 
@@ -79,6 +106,12 @@ function startClipboardWrite(
     return Promise.resolve({
       ok: false,
       error: new Error("Clipboard API is unavailable in this browser context."),
+    });
+  }
+  if (text.length === 0) {
+    return Promise.resolve({
+      ok: false,
+      error: new Error("Cannot copy an empty value."),
     });
   }
   try {
