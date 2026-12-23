@@ -19,8 +19,8 @@
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
   const fuzzTargetCount = $derived(data.fuzzTargetCount);
-  const ciSchedules = $derived(data.ciSchedules ?? []);
-  const ciSchedulesProblem = $derived(data.ciSchedulesProblem ?? null);
+  const ciSchedules = $derived(data.ciSchedules);
+  const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
 
   const copyButtonClass =
     "inline-flex min-h-8 items-center rounded-control border border-border-default " +
@@ -96,7 +96,10 @@
           Scheduled CI
         </h2>
         <p class="mt-1 text-sm text-fg-secondary">
-          {#if ciSchedules.length === 0}
+          {#if ciSchedulesProblem}
+            Declarative CI schedules synced read-only from
+            <code class="font-mono text-fg-primary">garimpo.toml</code>.
+          {:else if ciSchedules.length === 0}
             No declarative CI schedules synced from
             <code class="font-mono text-fg-primary">garimpo.toml</code>.
           {:else}

@@ -27,6 +27,9 @@ fn proto_ci_schedule_readiness(readiness: features::ci_schedules::CiScheduleRead
         features::ci_schedules::CiScheduleReadiness::ProjectDisabled => {
             crate::proto::CiScheduleReadiness::ProjectDisabled.into()
         },
+        features::ci_schedules::CiScheduleReadiness::AppNotInstalled => {
+            crate::proto::CiScheduleReadiness::AppNotInstalled.into()
+        },
         features::ci_schedules::CiScheduleReadiness::MissingBranchHead => {
             crate::proto::CiScheduleReadiness::MissingBranchHead.into()
         },

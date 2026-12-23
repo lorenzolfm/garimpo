@@ -35,9 +35,6 @@ export const load: PageServerLoad = async ({ parent, url }) => {
       }
     })(),
     (async () => {
-      if (!project.publicId) {
-        return;
-      }
       try {
         ciSchedules = await listCiSchedules(project.publicId);
       } catch (caught) {

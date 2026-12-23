@@ -3,6 +3,7 @@
   import { goto, invalidate } from "$app/navigation";
   import { onMount, tick, untrack } from "svelte";
   import ShardCoverageBar from "$lib/components/ShardCoverageBar.svelte";
+  import Timestamp from "$lib/components/Timestamp.svelte";
   import SlotBookingForm, {
     type BookingFormMode,
     type BookingFormValues,
@@ -414,8 +415,8 @@
     ),
   );
 
-  const ciSchedules = $derived(data.ciSchedules ?? []);
-  const ciSchedulesProblem = $derived(data.ciSchedulesProblem ?? null);
+  const ciSchedules = $derived(data.ciSchedules);
+  const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
 
   const projectChoices = $derived.by(() =>
     buildProjectChoices(data.projects, [
@@ -1353,19 +1354,11 @@
               {schedule.timeZone}
             </td>
             <td class="px-3 py-3 font-mono text-xs tabular-nums text-fg-primary">
-              {#if schedule.nextRunAt}
-                <time datetime={schedule.nextRunAt} title={schedule.nextRunAt}>
-                  {formatDateTimeInZone(schedule.nextRunAt, browserTimeZone)}
-                </time>
-              {:else}
-                <span class="text-fg-muted">—</span>
-              {/if}
+              <Timestamp iso={schedule.nextRunAt} />
             </td>
             <td class="px-3 py-3 font-mono text-xs tabular-nums text-fg-secondary">
               {#if schedule.lastFiredAt}
-                <time datetime={schedule.lastFiredAt} title={schedule.lastFiredAt}>
-                  {formatDateTimeInZone(schedule.lastFiredAt, browserTimeZone)}
-                </time>
+                <Timestamp iso={schedule.lastFiredAt} />
               {:else}
                 <span class="text-fg-muted">Never</span>
               {/if}

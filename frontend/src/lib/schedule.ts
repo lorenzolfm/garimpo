@@ -4,7 +4,8 @@ import { workerArchLabel } from "$lib/labels";
 import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
 
 export type BatchKindName = "fuzz" | "mutation";
-export type CiScheduleReadiness = "ready" | "project_disabled" | "missing_branch_head";
+export type CiScheduleReadiness =
+  "ready" | "project_disabled" | "app_not_installed" | "missing_branch_head";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
 export type SlotDisplayState = "booked" | "running" | "done" | "crashed" | "missed" | "cancelled";
 export type RepeatMode = "once" | "every_night" | "chosen_days";
@@ -199,6 +200,8 @@ export function ciScheduleReadinessLabel(readiness: CiScheduleReadiness): string
       return "Ready";
     case "project_disabled":
       return "Project disabled";
+    case "app_not_installed":
+      return "App not installed";
     case "missing_branch_head":
       return "Missing branch head";
     default:
@@ -212,6 +215,7 @@ export function ciScheduleReadinessTone(readiness: CiScheduleReadiness): StatusT
       return "ok";
     case "project_disabled":
       return "warning";
+    case "app_not_installed":
     case "missing_branch_head":
       return "error";
     default:

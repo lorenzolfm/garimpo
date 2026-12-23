@@ -4,6 +4,8 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::ci_schedules::table, crate::schema::projects::table);
+
 pub const CI_SCHEDULES_PER_PROJECT_MAX: u16 = 16;
 pub const CI_SCHEDULES_SCAN_MAX: u16 =
     crate::queries::ci_projects::DECLARED_PROJECTS_MAX * CI_SCHEDULES_PER_PROJECT_MAX;
@@ -96,17 +98,7 @@ pub async fn delete_removed_ci_schedules(
     .await
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
-)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
-pub struct CiScheduleProjectRow {
-    pub id: crate::types::ProjectId,
-    pub public_id: crate::types::Uuidv7,
-    pub slug: crate::types::ProjectSlug,
-    pub enabled: bool,
-}
-
+#[cfg(feature = "testing")]
 pub async fn list_for_project(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,
@@ -119,32 +111,42 @@ pub async fn list_for_project(
         .await
 }
 
-pub async fn list_all(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<CiScheduleRow>, crate::Error> {
-    crate::schema::ci_schedules::table
-        .order(crate::schema::ci_schedules::id.asc())
-        .select(CiScheduleRow::as_select())
-        .load_at_most(connection, CI_SCHEDULES_SCAN_MAX)
-        .await
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct CiScheduleProjectRow {
+    pub public_id: crate::types::Uuidv7,
+    pub slug: crate::types::ProjectSlug,
+    pub enabled: bool,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
+    pub installation_id: Option<crate::types::PositiveBigint>,
 }
 
-pub async fn list_projects_by_ids(
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+pub struct CiScheduleWithProjectRow {
+    #[diesel(embed)]
+    pub schedule: CiScheduleRow,
+    #[diesel(embed)]
+    pub project: CiScheduleProjectRow,
+}
+
+pub async fn list_with_projects(
     connection: &mut crate::ReadConnection<'_>,
-    project_ids: &[crate::types::ProjectId],
-) -> Result<Vec<CiScheduleProjectRow>, crate::Error> {
-    if project_ids.is_empty() {
-        return Ok(Vec::new());
+    project_id: Option<crate::types::ProjectId>,
+) -> Result<Vec<CiScheduleWithProjectRow>, crate::Error> {
+    let mut query = crate::schema::ci_schedules::table
+        .inner_join(crate::schema::projects::table)
+        .select(CiScheduleWithProjectRow::as_select())
+        .order(crate::schema::ci_schedules::id.asc())
+        .into_boxed();
+    if let Some(id) = project_id {
+        query = query.filter(crate::schema::ci_schedules::project_id.eq(id));
     }
-    assert!(project_ids.len() <= usize::from(crate::queries::ci_projects::DECLARED_PROJECTS_MAX));
-    let count = u16::try_from(project_ids.len())
-        .unwrap_or_else(|_| unreachable!("bounded by DECLARED_PROJECTS_MAX"));
-    crate::schema::projects::table
-        .filter(crate::schema::projects::id.eq_any(project_ids))
-        .order(crate::schema::projects::id.asc())
-        .select(CiScheduleProjectRow::as_select())
-        .load_at_most(connection, count)
-        .await
+    query.load_at_most(connection, CI_SCHEDULES_SCAN_MAX).await
 }
 
 pub async fn find_branch_head(

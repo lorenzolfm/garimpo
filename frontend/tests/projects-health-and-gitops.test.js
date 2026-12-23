@@ -922,7 +922,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
       props: {
         data: {
           project: { slug: "elo" },
-          fuzzing: { targets: [], unacknowledgedCrashes: [] },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
           runsProblem: null,
           recentRuns: [],
           ciSchedulesProblem: null,
@@ -971,5 +972,24 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, />Missing branch head</);
     assert.match(body, /href="\/runs\?project=elo&amp;trigger=schedule"/);
     assert.match(body, /href="\/schedule\?project=elo"/);
+  });
+
+  it("does not claim that no CI schedules are synced when listing them fails", () => {
+    const { body } = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "elo" },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: "Schedule service is temporarily unavailable.",
+          ciSchedules: [],
+        },
+      },
+    });
+
+    assert.match(body, /Could not load CI schedules/);
+    assert.doesNotMatch(body, /No declarative CI schedules synced/);
   });
 });

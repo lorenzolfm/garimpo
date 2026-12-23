@@ -135,6 +135,8 @@ function ciScheduleReadinessName(readiness: CiScheduleReadiness): CiScheduleRead
       return "ready";
     case CiScheduleReadiness.PROJECT_DISABLED:
       return "project_disabled";
+    case CiScheduleReadiness.APP_NOT_INSTALLED:
+      return "app_not_installed";
     case CiScheduleReadiness.MISSING_BRANCH_HEAD:
       return "missing_branch_head";
     default:
@@ -157,10 +159,8 @@ function ciScheduleView(schedule: CiSchedule): CiScheduleView {
   if (schedule.cronExpression.trim().length === 0) {
     throw new InvalidResponseError("CiSchedule response has empty cron_expression");
   }
-  if (!isValidIanaTimeZone(schedule.timeZone)) {
-    throw new InvalidResponseError(
-      `CiSchedule ${schedule.publicId} has invalid time_zone '${schedule.timeZone}'`,
-    );
+  if (schedule.timeZone.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty time_zone");
   }
   const refName = schedule.refName;
   const branch = refName.replace(/^refs\/heads\//, "");

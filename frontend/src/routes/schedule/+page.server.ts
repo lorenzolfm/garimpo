@@ -284,7 +284,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
         : null;
     return {
       problem: message,
-      ciSchedulesProblem: null as string | null,
+      ciSchedulesProblem: message,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
