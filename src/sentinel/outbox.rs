@@ -2,7 +2,7 @@ const OUTBOX_GITHUB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::
 
 const _: () = assert!(!OUTBOX_GITHUB_REQUEST_TIMEOUT.is_zero());
 const _: () = assert!(
-    OUTBOX_GITHUB_REQUEST_TIMEOUT.as_millis() * 2
+    OUTBOX_GITHUB_REQUEST_TIMEOUT.as_millis() * 3
         < database::queries::outbox::HANDLING_MAX.as_millis()
 );
 
@@ -136,9 +136,16 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
         };
         let loaded = features::sentinel::load_github_write_job(&pool, action_id).await?;
         let (action, finding, payload) = match loaded {
-            features::sentinel::LoadWriteJobOutcome::Ready { action, finding, payload } => {
-                (action, finding, payload)
+            features::sentinel::LoadWriteJobOutcome::Ready { paused: true, .. } => {
+                let reason = "Sentinel was paused before delivery".to_owned();
+                return fail_permanently(&pool, action_id, reason).await;
             },
+            features::sentinel::LoadWriteJobOutcome::Ready {
+                action,
+                finding,
+                payload,
+                paused: false,
+            } => (action, finding, payload),
             features::sentinel::LoadWriteJobOutcome::AlreadyCompleted => return Ok(()),
             features::sentinel::LoadWriteJobOutcome::NotFound => {
                 tracing::warn!(
@@ -159,24 +166,30 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
             },
         };
 
-        if matches!(
-            action.kind,
-            database::types::sentinel::SentinelActionKind::Open
-                | database::types::sentinel::SentinelActionKind::Reopen
-                | database::types::sentinel::SentinelActionKind::Comment
-        ) && *finding.absent_sweeps > 0
-            && let Ok(sentinel::finding::Evidence::Alert(alert)) =
-                serde_json::from_value(finding.evidence_json.clone())
-            && (alert.ends_at().is_some()
-                || alert.instances() == sentinel::finding::AlertInstances::Shared)
-        {
-            return fail_permanently(&pool, action_id, "alert resolved before delivery".to_owned())
-                .await;
-        }
-
         let github = configured.github().with_timeout(OUTBOX_GITHUB_REQUEST_TIMEOUT);
         let fingerprint = action.fingerprint;
-        match *payload {
+        let repo = payload.target().0.to_owned();
+        let features::sentinel::suggestions::SentinelWrite { audience, write } = *payload;
+        if audience == sentinel::render::Audience::Private {
+            let (parsed_repo, _) = match parse_repo_pair(&repo) {
+                Ok(pair) => pair,
+                Err(reason) => return fail_permanently(&pool, action_id, reason).await,
+            };
+            match github.is_private(&parsed_repo).await {
+                Ok(true) => {},
+                Ok(false) => {
+                    let reason = format!(
+                        "{repo} is public, and this text is for a private repository: set its \
+                         visibility to public"
+                    );
+                    return fail_permanently(&pool, action_id, reason).await;
+                },
+                Err(error) => {
+                    return handle_github_error(&pool, action_id, "visibility", error).await;
+                },
+            }
+        }
+        match write {
             features::sentinel::SentinelWritePayload::Open { repo, title, body, labels } => {
                 if let Some(existing_issue) = finding.issue_ref() {
                     return match finding.state {
@@ -341,7 +354,7 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
 }
 
 impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification {
-    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const TRANSACTIONS: database::Budget = database::Budget::of(3);
     type Plan = Option<features::sentinel::CommitSweepInput>;
 
     async fn prepare(
@@ -361,7 +374,10 @@ impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification
         plan: &Self::Plan,
     ) -> Result<(), database::Error> {
         if let Some(plan) = plan {
-            features::sentinel::commit_plan(connection, plan).await?;
+            match features::sentinel::commit_plan(connection, plan).await? {
+                features::sentinel::CommitPlanOutcome::Committed(_)
+                | features::sentinel::CommitPlanOutcome::Paused => {},
+            }
         }
         Ok(())
     }

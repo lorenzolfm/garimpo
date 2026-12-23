@@ -31,6 +31,14 @@ let adminDown = false;
 let passkeyListMode = "empty";
 let verified = 0;
 let filed = 0;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelSuggestion | undefined} */
+let suggestion;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelPause | undefined} */
+let pause;
+/** @type {string | undefined} */
+let filedSuggestion;
+/** @type {number | undefined} */
+let snoozedHours;
 
 /** @typedef {import("@grpc/grpc-js").ServerUnaryCall<any, any>} UnaryCall */
 
@@ -134,11 +142,12 @@ before(async () => {
     GetFilingStatus: ({ request }) => {
       assert.equal(request.fingerprint, fingerprint);
       if (request.actionId !== undefined) assert.equal(request.actionId, action.id);
-      if (!filed) return { finding, filing: { oneofKind: "idle", idle: {} } };
+      if (!filed) return { finding, suggestion, filing: { oneofKind: "idle", idle: {} } };
       if (action.status === 2) {
         return { finding, filing: { oneofKind: "queuedActionId", queuedActionId: action.id } };
       }
-      if (action.status === 4) return { finding, filing: { oneofKind: "failed", failed: {} } };
+      if (action.status === 4)
+        return { finding, suggestion, filing: { oneofKind: "failed", failed: {} } };
       const filedIssue = { label: "acme/ops#42", url: action.issueUrl };
       return { finding, filing: { oneofKind: "filedIssue", filedIssue } };
     },
@@ -146,6 +155,7 @@ before(async () => {
       assert.equal(request.fingerprint, fingerprint);
       assert.deepEqual(metadata.get("authorization"), []);
       filed++;
+      filedSuggestion = request.suggestionDigest;
       return { action, finding };
     },
     Mute: ({ request }) => {
@@ -153,12 +163,31 @@ before(async () => {
       finding = { ...finding, state: 6, muteReason: request.reason };
       return { finding };
     },
+    Snooze: ({ request }) => {
+      assert.equal(request.fingerprint, fingerprint);
+      snoozedHours = request.hours;
+      return { finding };
+    },
+    GetSentinelStatus: () => ({
+      pause,
+      sweptAt: { seconds: 1_700_000_000n, nanos: 0 },
+      waiting: suggestion ? 1 : 0,
+      budget: { suggestedLastHour: 2, maxPerHour: 5, suggestedLastDay: 4, maxPerDay: 20 },
+    }),
     SweepNow: () => {
-      const tally = { held: 1, kept: 1, opened: 0, commented: 0, reopened: 0, quieted: 0 };
+      const tally = {
+        held: 1,
+        kept: 1,
+        opened: 0,
+        commented: 0,
+        reopened: 0,
+        quieted: 0,
+        waiting: 0,
+      };
       UnknownFieldHandler.onRead(
         "garimpo.v1.SentinelTally",
         tally,
-        7,
+        8,
         WireType.Varint,
         Uint8Array.of(1),
       );
@@ -181,6 +210,7 @@ beforeEach(() => {
   moreFindings = adminDown = false;
   passkeyListMode = "empty";
   verified = filed = 0;
+  suggestion = pause = filedSuggestion = snoozedHours = undefined;
   finding = {
     fingerprint,
     subject: "scheduler",
@@ -371,6 +401,68 @@ describe("Sentinel inbox", () => {
     assert.match(detail, /Copy evidence/);
     assert.match(detail, /role="status"[^>]*aria-live="polite"/);
     assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
+  });
+
+  it("shows the exact suggested text and files that suggestion", async () => {
+    suggestion = {
+      id: 77n,
+      kind: 2,
+      createdAt: { seconds: 1_700_000_000n, nanos: 0 },
+      repo: "acme/ops",
+      issueNumber: 42n,
+      body: "**Still happening.** <b>7</b> jobs were missed.",
+      labels: [],
+      closesIssue: false,
+      digest: "5e1ec7ed",
+    };
+    finding = { ...finding, state: 2, suggested: 2 };
+    const detail = await (await visit(findingPath)).text();
+    assert.match(detail, /acme\/ops#42/);
+    assert.match(detail, /\*\*Still happening\.\*\* &lt;b/);
+    assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*Comment on #42/);
+    assert.equal(
+      (await visit(findingPath, { password, suggestionDigest: suggestion.digest })).status,
+      303,
+    );
+    assert.equal(filedSuggestion, "5e1ec7ed");
+
+    const inbox = await (await visit("/sentinel?state=suggested")).text();
+    assert.equal(listed?.suggestedOnly, true);
+    assert.equal(listed?.state, undefined);
+    assert.match(inbox, /1 waiting for you/);
+    assert.match(inbox, /2 of 5 suggestions this hour/);
+    assert.match(inbox, /aria-label="Review suggestion for Missed jobs"/);
+  });
+
+  it("names what each suggestion does to the issue", async () => {
+    const { suggestionLabel } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    const issueNumber = "42";
+    const label = (/** @type {string} */ kind, closesIssue = false) =>
+      suggestionLabel({ kind, issueNumber, closesIssue });
+    assert.equal(suggestionLabel({ kind: "open", closesIssue: false }), "File issue");
+    assert.equal(label("comment"), "Comment on #42");
+    assert.equal(label("reopen"), "Reopen #42");
+    assert.equal(label("quiet"), "Report recovery on #42");
+    assert.equal(label("quiet", true), "Close #42");
+  });
+
+  it("shows why Sentinel is paused and stops new sweeps", async () => {
+    pause = { pausedAt: { seconds: 1_700_000_000n, nanos: 0 }, reason: "Noisy <deploy>" };
+    const inbox = await (await visit("/sentinel")).text();
+    assert.match(inbox, /Sentinel is paused since/);
+    assert.match(inbox, /Noisy &lt;deploy/);
+    assert.match(inbox, /<button[^>]*disabled[^>]*>[^<]*(<!--[^>]*-->)*Sweep now/);
+  });
+
+  it("snoozes a finding only for an offered time", async () => {
+    for (const hours of ["", "0", "25", "1e9"]) {
+      assert.equal((await visit("/sentinel?/snooze", { fingerprint, hours })).status, 400);
+    }
+    assert.equal(snoozedHours, undefined);
+    const snoozed = await visit("/sentinel?/snooze", { fingerprint, hours: "168" });
+    assert.equal(snoozed.status, 200);
+    assert.equal(snoozedHours, 168);
+    assert.match(await snoozed.text(), /Snoozed finding/);
   });
 
   it("requires a mute reason and shows the updated finding", async () => {

@@ -138,3 +138,37 @@ fn the_body_of_a_private_key_is_hidden_on_its_own() {
     assert!(!shown.contains("MIIE"), "{shown}");
     assert!(shown.ends_with("*\nok\n"), "{shown}");
 }
+
+#[test]
+fn personal_data_is_masked_and_ordinary_text_is_kept() {
+    let cases = [
+        ("user ana.silva+x@example.com.br failed.", "user <email> failed."),
+        ("from 10.1.2.3:8080 refused", "from <ip>:8080 refused"),
+        ("peer 2001:db8::ff00:42:8329 gone", "peer <ip> gone"),
+        ("peer 2001:db8::1: refused", "peer <ip>: refused"),
+        ("peer 2001:db8::1.Retrying", "peer <ip>.Retrying"),
+        ("peer [2001:db8::1]:443 gone.", "peer [<ip>]:443 gone."),
+        ("peer ::ffff:203.0.113.9 gone, 10.0.0.1.", "peer <ip> gone, <ip>."),
+        ("call +55 (48) 99999-1234 now", "call <phone> now"),
+        ("cpf 123.456.789-09 rejected", "cpf <tax-id> rejected"),
+        ("at 12:34:56 crate::foo::bar v1.2.3 a@b", "at 12:34:56 crate::foo::bar v1.2.3 a@b"),
+        ("ação falhou às 10:20", "ação falhou às 10:20"),
+        ("", ""),
+    ];
+    for (text, expected) in cases {
+        assert_eq!(sentinel::redact::mask_personal(text), expected);
+        assert_eq!(sentinel::redact::mask_personal(expected), expected);
+    }
+}
+
+#[test]
+fn redacting_twice_changes_nothing_more() {
+    for text in ["password=hunter2hunter2 next", "{\"token\": \"hunter2hunter2\"}"] {
+        let once = redacted(text);
+        assert!(once.contains("[REDACTED]") && !once.contains("hunter2"), "{once}");
+        assert_eq!(redacted(&once), once);
+        assert_eq!(sentinel::redact::redact_lines(text), once);
+    }
+    let cookie = redacted("Cookie: [REDACTED]; session=Zq7Zq7Zq7");
+    assert!(!cookie.contains("Zq7"), "{cookie}");
+}
