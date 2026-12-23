@@ -47,7 +47,25 @@ pub(super) async fn accepted(
     let statuses = [database::types::sentinel::SentinelChangeStatus::Accepted];
     let mut changes = load_changes(connection, &statuses).await?;
     changes.sort_by_key(|change| (change.row.decided_at, change.row.id));
-    Ok(changes.into_iter().map(|change| change.proposal.change).collect())
+    let mut usable = Vec::with_capacity(changes.len());
+    for LearnedChange { row, proposal } in changes {
+        if let sentinel::learn::Change::AddTestProbe { project, .. } = &proposal.change
+            && !is_registered(connection, project).await?
+        {
+            tracing::warn!(change_id = *row.id, %project, "an accepted probe has no project");
+            continue;
+        }
+        usable.push(proposal.change);
+    }
+    Ok(usable)
+}
+
+async fn is_registered(
+    connection: &mut database::ReadConnection<'_>,
+    project: &str,
+) -> Result<bool, database::Error> {
+    let Ok(slug) = project.parse::<database::types::ProjectSlug>() else { return Ok(false) };
+    Ok(database::queries::projects::get_by_slug(connection, &slug).await?.is_some())
 }
 
 pub struct Standing {
@@ -585,10 +603,7 @@ pub async fn decide(
                 )
                 .await?;
                 for (fingerprint, until) in snoozes(&found.proposal.change, &row) {
-                    drop(
-                        crate::sentinel::suggestions::snooze(connection, &fingerprint, until)
-                            .await?,
-                    );
+                    snooze_if_waiting(connection, &fingerprint, until).await?;
                 }
                 row
             },
@@ -615,6 +630,18 @@ pub async fn decide(
         Ok(DecideOutcome::Decided(Box::new(LearnedChange { row, proposal: found.proposal })))
     })
     .await
+}
+
+async fn snooze_if_waiting(
+    connection: &mut database::WriteConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+    until: time::OffsetDateTime,
+) -> Result<(), database::Error> {
+    database::queries::sentinel::get_finding_for_update(connection, fingerprint).await?;
+    if crate::sentinel::suggestions::waiting_for(connection, fingerprint).await?.is_some() {
+        drop(crate::sentinel::suggestions::snooze(connection, fingerprint, until).await?);
+    }
+    Ok(())
 }
 
 fn snoozes(

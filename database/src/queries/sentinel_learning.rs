@@ -2,6 +2,7 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
+use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
@@ -14,6 +15,7 @@ pub const CHANGES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unw
 pub const RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const FAILED_TESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const DAILY_SIGHTINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20_000).unwrap();
+pub const FLAKY_REPOS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
 pub const PRUNED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
 
 #[derive(
@@ -196,7 +198,9 @@ pub async fn refresh_change(
     id: crate::types::SentinelChangeId,
     proposal_json: &serde_json::Value,
 ) -> Result<Change, crate::Error> {
+    let suggested = crate::types::sentinel::SentinelChangeStatus::Suggested;
     diesel::update(crate::schema::sentinel_changes::table.find(id))
+        .filter(crate::schema::sentinel_changes::status.eq(suggested))
         .set(crate::schema::sentinel_changes::proposal_json.eq(proposal_json))
         .returning(Change::as_returning())
         .get_one(connection)
@@ -211,6 +215,7 @@ pub async fn end_suggested_change(
     assert_eq!(change.status, crate::types::sentinel::SentinelChangeStatus::Suggested);
     let decided_at = connection.now().get().max(change.suggested_at);
     diesel::update(crate::schema::sentinel_changes::table.find(change.id))
+        .filter(crate::schema::sentinel_changes::status.eq(change.status))
         .set((
             crate::schema::sentinel_changes::status.eq(status),
             crate::schema::sentinel_changes::decided_at.eq(Some(decided_at)),
@@ -227,6 +232,7 @@ pub async fn revert_change(
     assert_eq!(change.status, crate::types::sentinel::SentinelChangeStatus::Accepted);
     let reverted_at = change.decided_at.map(|at| connection.now().get().max(at));
     diesel::update(crate::schema::sentinel_changes::table.find(change.id))
+        .filter(crate::schema::sentinel_changes::status.eq(change.status))
         .set((
             crate::schema::sentinel_changes::status
                 .eq(crate::types::sentinel::SentinelChangeStatus::Reverted),
@@ -256,6 +262,20 @@ pub async fn end_snooze(
     ))
     .execute_at_most_one(connection)
     .await
+}
+
+pub async fn flaky_issue_repos(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<crate::types::sentinel::SentinelRepo>, crate::Error> {
+    let flaky = crate::types::sentinel::SentinelProbeKind::Flaky;
+    crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::kind.eq(flaky))
+        .filter(crate::schema::sentinel_findings::issue_repo.is_not_null())
+        .select(crate::schema::sentinel_findings::issue_repo.assume_not_null())
+        .distinct()
+        .order(crate::schema::sentinel_findings::issue_repo.assume_not_null().asc())
+        .load_up_to(connection, FLAKY_REPOS_MAX)
+        .await
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

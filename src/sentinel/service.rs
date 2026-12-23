@@ -81,6 +81,7 @@ impl Configured {
         if tracked.is_empty() {
             return Ok(None);
         }
+        active.retain(|finding| planner.config.alert_is_old_enough(finding, observed_at));
         sentinel::learn::adjust(&mut active, &changes);
         let tests = features::sentinel::signals::load(
             pool,

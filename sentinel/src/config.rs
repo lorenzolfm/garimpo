@@ -279,6 +279,22 @@ impl Config {
         metric.or_else(log).or_else(alert)
     }
 
+    #[must_use]
+    pub fn alert_is_old_enough(
+        &self,
+        finding: &crate::finding::Finding,
+        now: time::OffsetDateTime,
+    ) -> bool {
+        if finding.alert().is_none() {
+            return true;
+        }
+        let Some(setting) = self.dial(finding.probe()) else { return true };
+        finding
+            .evidence()
+            .observed(now)
+            .is_none_or(|minutes| setting.comparison.breaches(minutes, setting.value))
+    }
+
     fn set_dial(&mut self, name: &ProbeName, dial: crate::learn::Dial, value: f64) {
         match dial {
             crate::learn::Dial::Threshold => {
@@ -871,6 +887,10 @@ pub struct Mute {
 impl Mute {
     #[must_use]
     pub fn matches(&self, finding: &crate::finding::Finding) -> bool {
+        let by_probe = matches!(self.target, MuteTarget::Probe { .. });
+        if self.accepted && by_probe && finding.project_slug().is_some() {
+            return false;
+        }
         self.matches_parts(finding.fingerprint(), finding.probe(), finding.subject())
     }
 

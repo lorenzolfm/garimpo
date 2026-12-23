@@ -255,3 +255,128 @@ async fn a_test_that_fails_and_then_passes_on_the_same_commit_is_suggested_as_fl
     assert_eq!(fixed.findings_observed, 0, "failures from before a fix don't count");
     harness.stop().await;
 }
+
+const ALERTS_CONFIG: &str = r#"
+[sentinel]
+default_repo = "acme/ops"
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+
+async fn store_accepted(db: &tokio_postgres::Client, change: serde_json::Value) {
+    let proposal = serde_json::json!({ "change": change, "evidence": [], "affected": 1 });
+    db.execute(
+        "INSERT INTO sentinel_changes (key, proposal_json, status, suggested_at, decided_at)
+         VALUES ('stored by a test', $1::text::jsonb, 'accepted', now(), now())",
+        &[&proposal.to_string()],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_flaky_test_keeps_following_its_issue_in_a_repository_without_probes() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())
+            .await;
+    let db = harness.sql().await;
+    let elsewhere = BUILDER.replace("'ops'", "'default'").replace("'private'", "'public'");
+    db.batch_execute(&elsewhere).await.unwrap();
+    for (state, hours_ago) in [("failed", 3), ("succeeded", 1), ("failed", 4), ("succeeded", 2)] {
+        db.query_one(CHECK_RUN, &[&state, &hours_ago]).await.unwrap();
+    }
+    db.execute(
+        "INSERT INTO job_failed_tests (job_id, attempt, tests_json)
+         SELECT id, 1, '[\"lib drains\"]' FROM jobs WHERE state = 'failed'",
+        &[],
+    )
+    .await
+    .unwrap();
+    let ledger_reads = |harness: &crate::serve::sentinel_tests::SentinelHarness| {
+        let requests = harness.mocks.github_requests();
+        let of_project = |target: &str| target.starts_with("/repos/acme/default/issues?");
+        requests.iter().filter(|request| of_project(&request.target)).count()
+    };
+    harness.sweep().await;
+    assert_eq!(ledger_reads(&harness), 0, "nothing is filed there yet");
+    let fingerprint = harness.finding_of(crate::proto::SentinelProbeKind::Flaky).await.unwrap();
+    harness.press(&fingerprint, crate::proto::SentinelActionKind::Open).await;
+    let open = crate::proto::SentinelFindingState::Open;
+    let filed = harness.wait_for_state(&fingerprint, open).await;
+    assert_eq!(filed.finding.unwrap().issue_repo.as_deref(), Some("acme/default"));
+    harness.sweep().await;
+    assert_eq!(ledger_reads(&harness), 1);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_accepted_snooze_leaves_out_what_someone_filed_in_the_meantime() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())
+            .await;
+    harness.mocks.set_mimir(mimir(&[("a", 4), ("b", 4)]));
+    let raised = harness.sweep().await.actions;
+    let db = harness.sql().await;
+    db.execute("UPDATE sentinel_actions SET created_at = created_at - INTERVAL '15 days'", &[])
+        .await
+        .unwrap();
+    harness.sweep().await;
+    let change = harness.learning().await.changes.remove(0);
+    assert_eq!(change.title, "Snooze 2 suggestions from restarts for 30 days");
+
+    let [filed, waiting] = [&raised[0].fingerprint, &raised[1].fingerprint];
+    harness.press(filed, crate::proto::SentinelActionKind::Open).await;
+    harness.wait_for_state(filed, crate::proto::SentinelFindingState::Open).await;
+    harness.decide(&change, crate::proto::SentinelChangeDecision::Accept).await.unwrap();
+    assert_eq!(harness.detail(filed).await.finding.unwrap().snoozed_until, None);
+    assert!(harness.detail(waiting).await.finding.unwrap().snoozed_until.is_some());
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_alert_that_grafana_pushes_is_held_to_the_accepted_limit() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(ALERTS_CONFIG, "[]".to_owned()).await;
+    let db = harness.sql().await;
+    let limit = serde_json::json!({
+        "type": "threshold", "probe": "alerts", "project": null,
+        "dial": "min_active_minutes", "from": 0.0, "to": 100_000_000.0,
+    });
+    store_accepted(&db, limit).await;
+    let alerts = crate::serve::sentinel_tests::alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut alerts: Vec<serde_json::Value> = serde_json::from_str(&alerts).unwrap();
+    alerts[0]["status"] = "firing".into();
+    crate::serve::sentinel_tests::send_alert(&harness.router, &alerts[0]).await;
+    crate::serve::sentinel_tests::wait_for_webhook_sql(
+        &db,
+        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+    )
+    .await;
+    let fingerprint = harness.finding_of(crate::proto::SentinelProbeKind::Alert).await.unwrap();
+    assert_eq!(harness.detail(&fingerprint).await.suggestion, None);
+
+    db.execute("UPDATE sentinel_changes SET status = 'reverted', reverted_at = now()", &[])
+        .await
+        .unwrap();
+    crate::serve::sentinel_tests::send_alert(&harness.router, &alerts[0]).await;
+    harness.suggestion(&fingerprint, crate::proto::SentinelActionKind::Open).await;
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn an_accepted_test_probe_of_a_project_that_is_gone_does_not_stop_the_sweeps() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())
+            .await;
+    harness.mocks.set_mimir(mimir(&[("a", 4)]));
+    let probe = serde_json::json!({
+        "type": "add_test_probe", "name": "tests-gone", "project": "gone",
+        "consecutive_failures": 3,
+    });
+    store_accepted(&harness.sql().await, probe).await;
+    let swept = harness.sweep().await;
+    assert_eq!((swept.findings_observed, swept.probe_failures), (1, 0));
+    harness.stop().await;
+}

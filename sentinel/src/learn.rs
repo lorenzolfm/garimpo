@@ -484,7 +484,8 @@ pub fn propose(lessons: &Lessons, now: time::OffsetDateTime) -> Vec<Proposal> {
             .copied()
             .filter(|record| changed_at.is_none_or(|at| record.raised_at > *at))
             .collect();
-        let quieter = quieten(probe, &recent, lessons.settings.get(probe), now);
+        let quieter = quieten(probe, &recent, lessons.settings.get(probe), now)
+            .filter(|proposal| !lessons.settled.contains(&proposal.change.key()));
         match quieter {
             Some(proposal) => proposals.push(proposal),
             None => proposals.extend(summarise(probe, &group, now)),
@@ -548,6 +549,9 @@ fn mute_subject(
     dropped: &[&Record],
     acted: &[&Record],
 ) -> Option<Remedy> {
+    if probe.project.is_some() {
+        return None;
+    }
     let mut counts: std::collections::BTreeMap<&crate::finding::Subject, u32> =
         std::collections::BTreeMap::new();
     for record in dropped {

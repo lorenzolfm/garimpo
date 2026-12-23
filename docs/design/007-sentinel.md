@@ -287,7 +287,8 @@ Each finding raised in the last 28 days has one outcome:
 | Undecided | It waits for less than 7 days, or is snoozed |
 
 - **Precision** is acted on / (acted on + dismissed + ignored).
-- **Time to action** is the median time from the first suggestion to a person's action.
+- **Time to action** is the median time from when Sentinel last raised a finding to a person's
+  action.
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
   closed as completed with the 7 days after: gone, reduced by half or more, or unchanged.
 
@@ -312,17 +313,23 @@ A probe is noisy when 5 or more of its findings are decided and its precision is
 Each suggested change lists its evidence and, where `sentinel.toml` can express it, the text to
 paste there. Its reason is checked again every hour, and the change goes away when the reason does.
 
-An accepted change is stored in Postgres and applies on top of `sentinel.toml` from the next sweep.
-A new limit applies only while the configured value is the one it replaced, so an edit of the file
-wins. **Revert** removes the change, and ends the snooze that it made. A rejected or reverted change
-isn't suggested again for 90 days.
+A mute of a probe covers only probes in `sentinel.toml`, so for a project's own probe Sentinel
+suggests a new limit or a lower severity instead.
+
+An accepted change is stored in Postgres and applies on top of `sentinel.toml` from the next sweep,
+and to the alerts that Grafana pushes. A suggested `[[test_probe]]` stops when its project is gone.
+A snooze covers only the suggestions that still wait when a person accepts it. A new limit applies
+only while the configured value is the one it replaced, so an edit of the file wins. **Revert**
+removes the change, and ends the snooze that it made. A rejected or reverted change isn't suggested
+again for 90 days.
 
 `garimpo sentinel sweep` reads only the file, so its preview leaves accepted changes out.
 
 ### Weekly Digest
 
 After each full week (Monday to Sunday, UTC), Sentinel suggests one issue in `default_repo` with the
-numbers and the three changes that would quiet the most findings.
+numbers and the three changes that would quiet the most findings. In a public repository the text
+names no probe and no finding.
 
 ### Flaky Tests
 
@@ -338,7 +345,8 @@ from the JUnit report, or from the nextest log.
 Each flaky test or check gets one finding, with its failure rate and its runs, for the project's own
 repository. Closing the issue as completed starts a new count one day later, so branches without the
 fix don't reopen it. A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest
-for the next hour.
+for the next hour. Once an issue is filed, each sweep also reads the issues of that repository, so
+the GitHub token needs access to it.
 
 ### Investigations
 

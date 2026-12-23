@@ -250,6 +250,83 @@ fn noise_from_one_subject_is_offered_a_mute_for_that_subject() {
     assert!(!matches("web"));
 }
 
+fn project_finding(app: &str) -> sentinel::finding::Finding {
+    let repo = sentinel::config::Repo::parse("acme/shop").unwrap_or_else(|error| panic!("{error}"));
+    let uid = sentinel::config::DatasourceUid::parse("prom");
+    let context = sentinel::detect::ProjectProbeContext {
+        project_slug: "shop".to_owned(),
+        project_repo: repo,
+        probe_name: key("restarts").probe,
+        datasource_uid: uid.unwrap_or_else(|error| panic!("{error}")),
+        query: "restarts".to_owned(),
+        comparison: sentinel::config::Comparison::Above,
+        threshold: 3.0,
+        window_seconds: 300,
+        severity: sentinel::finding::Severity::Warning,
+        default_subject: app.to_owned(),
+    };
+    let sample = sentinel::sources::Sample::new(std::collections::BTreeMap::new(), 4.0);
+    sentinel::detect::project_metric(&context, &[sample]).remove(0)
+}
+
+#[test]
+fn one_projects_noise_never_mutes_another_projects_probe() {
+    let shop = sentinel::learn::ProbeKey { project: Some("shop".to_owned()), ..key("restarts") };
+    let noisy = |number, subject| sentinel::learn::Record {
+        probe: shop.clone(),
+        subject: sentinel::finding::Subject::from_label(Some(subject)),
+        ..record(number, REFUSED, None)
+    };
+    let records = vec![noisy(1, "batch"), noisy(2, "batch"), noisy(3, "batch"), noisy(4, "web")];
+    let (info, warning) = (sentinel::finding::Severity::Info, sentinel::finding::Severity::Warning);
+    let cap = sentinel::learn::Change::CapSeverity { probe: shop, from: warning, to: info };
+    assert_eq!(changes(&lessons(records)), [cap]);
+
+    let finding = project_finding("batch");
+    let probe = key("restarts").probe;
+    let mute = sentinel::learn::Change::MuteProbe { probe, subject: Some("batch".to_owned()) };
+    let tuned = config().with_changes(&[mute]);
+    assert!(!tuned.mutes()[0].matches(&finding), "the change was about the probe of the file");
+    let text = "[[mute]]\nprobe = \"restarts\"\nsubject = \"batch\"\nreason = \"noise\"\n";
+    let written = sentinel::config::parse(&format!("{CONFIG}\n{text}")).expect("a valid file");
+    assert!(written.mutes()[0].matches(&finding), "a mute in the file covers each probe so named");
+}
+
+#[test]
+fn a_rejected_change_does_not_stop_the_summary_of_old_suggestions() {
+    let old: Vec<_> = (1..=5)
+        .map(|number| sentinel::learn::Record {
+            raised_at: now() - sentinel::learn::SUMMARISED_AFTER,
+            ..record(number, WAITING, Some(4.0))
+        })
+        .collect();
+    let mut lessons = lessons(old);
+    let offered = changes(&lessons);
+    assert!(matches!(offered[..], [sentinel::learn::Change::Threshold { .. }]), "{offered:?}");
+    lessons.settled.insert(offered[0].key());
+    let offered = changes(&lessons);
+    assert!(matches!(offered[..], [sentinel::learn::Change::Snooze { .. }]), "{offered:?}");
+}
+
+#[test]
+fn an_accepted_alert_limit_also_holds_for_alerts_that_grafana_pushes() {
+    let finding = alert("first");
+    let starts_at = finding.alert().map(sentinel::finding::AlertEvidence::starts_at);
+    let after = |minutes| starts_at.expect("an alert") + time::Duration::minutes(minutes);
+    let from = f64::from(config().alert_probes()[0].min_active_minutes());
+    let tuned = config().with_changes(&[sentinel::learn::Change::Threshold {
+        probe: key("alerts").probe,
+        project: None,
+        dial: sentinel::learn::Dial::MinActiveMinutes,
+        from,
+        to: 91.0,
+    }]);
+    assert!(config().alert_is_old_enough(&finding, after(90)));
+    assert!(!tuned.alert_is_old_enough(&finding, after(90)));
+    assert!(tuned.alert_is_old_enough(&finding, after(91)));
+    assert!(tuned.alert_is_old_enough(&project_finding("batch"), after(0)), "not an alert");
+}
+
 #[test]
 fn ignored_suggestions_are_summarised_in_one_change() {
     let old = |number| sentinel::learn::Record {
