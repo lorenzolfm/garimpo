@@ -403,7 +403,8 @@ impl features::integrations::Reader for Counter {
         _: &'a features::integrations::Repository,
         _: &'a features::integrations::GithubAsk,
     ) -> features::integrations::Reading<'a, features::integrations::GithubAnswer> {
-        Box::pin(async { Ok(features::integrations::GithubAnswer::List(Vec::new())) })
+        let listed = integrations::github::Listed { items: Vec::new(), truncated: false };
+        Box::pin(async { Ok(features::integrations::GithubAnswer::List(listed)) })
     }
 
     fn page<'a>(

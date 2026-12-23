@@ -60,7 +60,7 @@ CREATE TABLE integration_read_outcomes (
   cost DOUBLE PRECISION,
   finished_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT integration_read_outcomes_only_answers_have_items CHECK (
-    outcome = 'answered' OR items = 0 AND bytes = 0
+    outcome = 'answered' OR items = 0 AND bytes = 0 AND cost IS NULL
   ),
   CONSTRAINT integration_read_outcomes_cost_valid CHECK (
     cost >= 0 AND cost < 'Infinity'::float8

@@ -44,10 +44,13 @@ fn github_line(github: &crate::config::Github) -> String {
 }
 
 fn site_lines(site: &crate::config::Site) -> Vec<String> {
+    let pages = match site.pages() {
+        crate::config::Pages::Every => "every public page".to_owned(),
+        crate::config::Pages::Listed(paths) => format!("the public pages {}", paths.join(", ")),
+    };
     let mut lines = vec![format!(
-        "Website: public pages of {} under {}, without signing in. {} pages a day.",
+        "Website: {pages} of {}, without signing in. {} pages a day.",
         site.url(),
-        site.paths().join(", "),
         site.reads_per_day(),
     )];
     lines.extend(site.audit().map(|audit| {

@@ -356,7 +356,7 @@ Read the project's repository. No answer names an author.
 | `state` | string | no | `"open"` | `"open"`, `"closed"`, or `"all"`. Only for lists of issues and pull requests. |
 | `limit` | integer (`1..=30`) | no | `20` | Maximum items to list, last updated first. |
 
-**Returns:** `{ items }`, `{ item, comments }`, or `{ path, text }`.
+**Returns:** `{ items, truncated }`, `{ item, comments }`, or `{ path, text }`. `truncated` says that GitHub may have more items than the list.
 
 ### `read_page`
 

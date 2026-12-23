@@ -127,8 +127,9 @@ fn decoded(text: &str) -> String {
         out.push_str(&rest[..at]);
         rest = &rest[at + 1..];
         let found = rest
-            .find(';')
-            .filter(|end| *end <= ENTITY_BYTES_MAX)
+            .bytes()
+            .take(ENTITY_BYTES_MAX + 1)
+            .position(|byte| byte == b';')
             .and_then(|end| Some((entity(&rest[..end])?, end)));
         match found {
             Some((character, end)) => {

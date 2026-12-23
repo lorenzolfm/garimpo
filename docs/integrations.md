@@ -103,6 +103,8 @@ for each role, in a read-only transaction.
 - A computed number, boolean or time is shown: counts, sums, rates, the newest date.
 - Computed text is `[MASKED]`, except in a saved query that lists the column in its own `shown`.
 - Secrets of known shapes become `[REDACTED]`.
+- An error that Postgres gives while it runs the query shows only its SQLSTATE code, because the
+  message can quote a value.
 
 **Masking catches accidents. The role's grants are the boundary.** SQL can turn a hidden value into
 numbers, so give the role only columns whose content you could accept to see. Better, give it views
@@ -201,7 +203,8 @@ garimpo writes nothing to GitHub here.
 
 `read_page` fetches one page like an anonymous visitor. It returns the status, some headers, the
 title, headings, links and text. It doesn't follow redirects or run scripts. `paths` lists exact
-paths, or folders that end in `/`. Without it, every public path is allowed.
+paths, or folders that end in `/`, except that `/` is only the home page. To allow every public page,
+leave `paths` out.
 
 `audit_page` runs Lighthouse, with its axe accessibility rules, and returns the scores, the web
 vitals, what fails and where, and a screenshot. Google PageSpeed Insights does the work, so **Google

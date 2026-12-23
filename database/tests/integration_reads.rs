@@ -83,6 +83,10 @@ mod tests {
                 outcome("refused", 1, "NULL"),
                 Some("integration_read_outcomes_only_answers_have_items"),
             ),
+            (
+                outcome("refused", 0, "8.5"),
+                Some("integration_read_outcomes_only_answers_have_items"),
+            ),
             (outcome("answered", 1, "-1"), Some("integration_read_outcomes_cost_valid")),
             (outcome("answered", 1, "'NaN'"), Some("integration_read_outcomes_cost_valid")),
             (outcome("answered", 1, "8.5"), None),

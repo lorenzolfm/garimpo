@@ -9,7 +9,7 @@ const ALWAYS: [&str; 2] = [
      query_logs and query_traces, once the project is mapped to its services.",
 ];
 
-const GITHUB_LIMIT_DEFAULT: u8 = 20;
+const GITHUB_LIMIT_DEFAULT: std::num::NonZeroU8 = std::num::NonZeroU8::new(20).unwrap();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum IntegrationTool {
@@ -171,7 +171,7 @@ pub(crate) struct RunSavedQueryOutput {
 #[derive(serde::Serialize)]
 #[serde(untagged)]
 pub(crate) enum GithubOutput {
-    List { items: Vec<integrations::github::Item> },
+    List(integrations::github::Listed),
     One { item: Box<integrations::github::Item>, comments: Vec<integrations::github::Comment> },
     File { path: String, text: String },
 }
@@ -461,60 +461,70 @@ fn saved_output(run: features::integrations::SavedRun) -> serde_json::Value {
     read_output(result_id, output)
 }
 
+fn github_list(
+    list: features::integrations::GithubList,
+    limit: Option<std::num::NonZeroU8>,
+) -> Result<features::integrations::GithubAsk, crate::mcp::tools::ToolCallError> {
+    let limit = limit.unwrap_or(GITHUB_LIMIT_DEFAULT);
+    let limit_max = integrations::github::LISTED_MAX;
+    if usize::from(limit.get()) > limit_max {
+        return Err(invalid(format!("limit must be in 1..={limit_max}")));
+    }
+    Ok(features::integrations::GithubAsk::List { list, limit })
+}
+
 fn github_ask(
     args: ReadGithubArgs,
 ) -> Result<features::integrations::GithubAsk, crate::mcp::tools::ToolCallError> {
     let ReadGithubArgs { what, number, path, state, limit } = args;
-    let what = match what {
-        GithubWhat::Issues => features::integrations::GithubThing::Issue,
-        GithubWhat::PullRequests => features::integrations::GithubThing::PullRequest,
-        GithubWhat::Discussions => features::integrations::GithubThing::Discussion,
-        GithubWhat::Releases => features::integrations::GithubThing::Release,
-        GithubWhat::Files => {
-            return match (path, number, state, limit) {
-                (Some(path), None, None, None) => {
-                    Ok(features::integrations::GithubAsk::File { path })
-                },
-                _ => Err(invalid("files needs path, and nothing else")),
-            };
-        },
+    let one = |thread, number| Ok(features::integrations::GithubAsk::One { thread, number });
+    let item_state = match state.unwrap_or(StateArg::Open) {
+        StateArg::Open => features::integrations::ItemState::Open,
+        StateArg::Closed => features::integrations::ItemState::Closed,
+        StateArg::All => features::integrations::ItemState::All,
     };
-    match (path, number, state, limit) {
-        (Some(_), ..) => Err(invalid("path is only for files")),
-        (None, Some(number), None, None) => {
-            Ok(features::integrations::GithubAsk::One { what, number })
+    match (what, path, number) {
+        (GithubWhat::Files, Some(path), None) if state.is_none() && limit.is_none() => {
+            Ok(features::integrations::GithubAsk::File { path })
         },
-        (None, Some(_), ..) => Err(invalid("number can't be given with state or limit")),
-        (None, None, Some(_), _)
-            if !matches!(
-                what,
-                features::integrations::GithubThing::Issue
-                    | features::integrations::GithubThing::PullRequest
-            ) =>
-        {
+        (GithubWhat::Files, ..) => Err(invalid("files needs path, and nothing else")),
+        (_, Some(_), _) => Err(invalid("path is only for files")),
+        (_, None, Some(_)) if state.is_some() || limit.is_some() => {
+            Err(invalid("number can't be given with state or limit"))
+        },
+        (GithubWhat::Issues, None, Some(number)) => {
+            one(features::integrations::GithubThread::Issue, number)
+        },
+        (GithubWhat::PullRequests, None, Some(number)) => {
+            one(features::integrations::GithubThread::PullRequest, number)
+        },
+        (GithubWhat::Discussions, None, Some(number)) => {
+            one(features::integrations::GithubThread::Discussion, number)
+        },
+        (GithubWhat::Releases, None, Some(_)) => {
+            Err(invalid("a release has no number: list the releases"))
+        },
+        (GithubWhat::Issues, None, None) => {
+            github_list(features::integrations::GithubList::Issues(item_state), limit)
+        },
+        (GithubWhat::PullRequests, None, None) => {
+            github_list(features::integrations::GithubList::PullRequests(item_state), limit)
+        },
+        (GithubWhat::Discussions | GithubWhat::Releases, None, None) if state.is_some() => {
             Err(invalid("state is only for issues and pull_requests"))
         },
-        (None, None, state, limit) => {
-            let limit = limit.map_or(GITHUB_LIMIT_DEFAULT, std::num::NonZeroU8::get);
-            let limit = std::num::NonZeroU8::new(limit)
-                .filter(|limit| usize::from(limit.get()) <= integrations::github::LISTED_MAX)
-                .ok_or_else(|| {
-                    let max = integrations::github::LISTED_MAX;
-                    invalid(format!("limit must be in 1..={max}"))
-                })?;
-            let state = match state.unwrap_or(StateArg::Open) {
-                StateArg::Open => features::integrations::ItemState::Open,
-                StateArg::Closed => features::integrations::ItemState::Closed,
-                StateArg::All => features::integrations::ItemState::All,
-            };
-            Ok(features::integrations::GithubAsk::List { what, state, limit })
+        (GithubWhat::Discussions, None, None) => {
+            github_list(features::integrations::GithubList::Discussions, limit)
+        },
+        (GithubWhat::Releases, None, None) => {
+            github_list(features::integrations::GithubList::Releases, limit)
         },
     }
 }
 
 fn github_output(answer: features::integrations::GithubAnswer) -> GithubOutput {
     match answer {
-        features::integrations::GithubAnswer::List(items) => GithubOutput::List { items },
+        features::integrations::GithubAnswer::List(listed) => GithubOutput::List(listed),
         features::integrations::GithubAnswer::One { item, comments } => {
             GithubOutput::One { item, comments }
         },

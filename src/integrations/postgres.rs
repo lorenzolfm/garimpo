@@ -184,14 +184,33 @@ fn unread(error: &tokio_postgres::Error) -> features::integrations::Unread {
     if code == tokio_postgres::error::SqlState::TOO_MANY_CONNECTIONS.code() {
         return super::failed("the role has no connection left");
     }
-    if code.starts_with("42") {
-        let message = sentinel::redact::redact(found.message()).text;
-        return super::refused(format!("Postgres rejected the query: {message} ({code})"));
-    }
     if code.starts_with("28") {
         return super::failed("the database refused the role or its password");
     }
     super::refused(format!("the query failed with SQLSTATE {code}"))
+}
+
+fn rejected(
+    error: &tokio_postgres::Error,
+    quotes_no_row: impl Fn(&str) -> bool,
+) -> features::integrations::Unread {
+    match error.as_db_error() {
+        Some(found) if quotes_no_row(found.code().code()) => {
+            let message = sentinel::redact::redact(found.message()).text;
+            let code = found.code().code();
+            super::refused(format!("Postgres rejected the query: {message} ({code})"))
+        },
+        _ => unread(error),
+    }
+}
+
+fn unparsed(error: &tokio_postgres::Error) -> features::integrations::Unread {
+    rejected(error, |code| code.starts_with("42"))
+}
+
+fn unplanned(error: &tokio_postgres::Error) -> features::integrations::Unread {
+    let denied = tokio_postgres::error::SqlState::INSUFFICIENT_PRIVILEGE;
+    rejected(error, |code| code == denied.code())
 }
 
 async fn connect(
@@ -456,18 +475,18 @@ async fn run(
 ) -> Result<features::integrations::DatabaseAnswer, features::integrations::Unread> {
     let sql = ask.sql.trim_end();
     let sql = sql.strip_suffix(';').unwrap_or(sql);
-    let statement = client.prepare(sql).await.map_err(|error| unread(&error))?;
+    let statement = client.prepare(sql).await.map_err(|error| unparsed(&error))?;
     if !statement.params().is_empty() {
         return Err(super::refused("the query has parameters like $1: write the values in it"));
     }
     let outputs = outputs(postgres, readable, ask.shown, &statement)?;
     let budget = postgres.budget();
     let bounded = bounded_sql(sql, &outputs, budget.rows);
-    drop(client.prepare(&bounded).await.map_err(|error| unread(&error))?);
+    drop(client.prepare(&bounded).await.map_err(|error| unparsed(&error))?);
     let plan = client
         .simple_query(&format!("EXPLAIN (FORMAT JSON) {bounded}"))
         .await
-        .map_err(|error| unread(&error))?;
+        .map_err(|error| unplanned(&error))?;
     let cost = planned_cost(&plan)
         .ok_or_else(|| super::failed("Postgres gave no cost for the query's plan"))?;
     if cost > f64::from(budget.cost) {

@@ -1,6 +1,14 @@
 pub const DAY: time::Duration = time::Duration::DAY;
 pub const SAMPLE_LINES_MAX: usize = 10;
 
+const _: () = assert!(
+    integrations::config::SQL_BYTES_MAX
+        <= database::types::integrations::INTEGRATION_REQUEST_BYTES_MAX
+);
+const _: () =
+    assert!(integrations::config::WINDOW_MINUTES_MAX * 60 <= crate::signals::WINDOW_SECONDS_MAX);
+const _: () = assert!(integrations::config::LOG_LINES_COUNTED_MAX == crate::signals::LINES_MAX);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Unread {
     Refused(String),
@@ -41,26 +49,6 @@ pub struct Repository {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GithubThing {
-    Issue,
-    PullRequest,
-    Discussion,
-    Release,
-}
-
-impl GithubThing {
-    #[must_use]
-    pub const fn needs(self) -> integrations::config::GithubRead {
-        match self {
-            Self::Issue => integrations::config::GithubRead::Issues,
-            Self::PullRequest => integrations::config::GithubRead::PullRequests,
-            Self::Discussion => integrations::config::GithubRead::Discussions,
-            Self::Release => integrations::config::GithubRead::Releases,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ItemState {
     Open,
     Closed,
@@ -78,17 +66,56 @@ impl ItemState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubList {
+    Issues(ItemState),
+    PullRequests(ItemState),
+    Discussions,
+    Releases,
+}
+
+impl GithubList {
+    #[must_use]
+    pub const fn needs(self) -> integrations::config::GithubRead {
+        match self {
+            Self::Issues(_) => integrations::config::GithubRead::Issues,
+            Self::PullRequests(_) => integrations::config::GithubRead::PullRequests,
+            Self::Discussions => integrations::config::GithubRead::Discussions,
+            Self::Releases => integrations::config::GithubRead::Releases,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubThread {
+    Issue,
+    PullRequest,
+    Discussion,
+}
+
+impl GithubThread {
+    #[must_use]
+    pub const fn needs(self) -> integrations::config::GithubRead {
+        match self {
+            Self::Issue => integrations::config::GithubRead::Issues,
+            Self::PullRequest => integrations::config::GithubRead::PullRequests,
+            Self::Discussion => integrations::config::GithubRead::Discussions,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GithubAsk {
-    List { what: GithubThing, state: ItemState, limit: std::num::NonZeroU8 },
-    One { what: GithubThing, number: std::num::NonZeroU32 },
+    List { list: GithubList, limit: std::num::NonZeroU8 },
+    One { thread: GithubThread, number: std::num::NonZeroU32 },
     File { path: String },
 }
 
 impl GithubAsk {
     const fn needs(&self) -> integrations::config::GithubRead {
         match self {
-            Self::List { what, .. } | Self::One { what, .. } => what.needs(),
+            Self::List { list, .. } => list.needs(),
+            Self::One { thread, .. } => thread.needs(),
             Self::File { .. } => integrations::config::GithubRead::Files,
         }
     }
@@ -96,7 +123,12 @@ impl GithubAsk {
     fn request(&self) -> String {
         let what = self.needs().label();
         match self {
-            Self::List { state, limit, .. } => format!("{what} {} limit {limit}", state.as_str()),
+            Self::List { list, limit } => match list {
+                GithubList::Issues(state) | GithubList::PullRequests(state) => {
+                    format!("{what} {} limit {limit}", state.as_str())
+                },
+                GithubList::Discussions | GithubList::Releases => format!("{what} limit {limit}"),
+            },
             Self::One { number, .. } => format!("{what} {number}"),
             Self::File { path } => format!("{what} {path}"),
         }
@@ -105,7 +137,7 @@ impl GithubAsk {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GithubAnswer {
-    List(Vec<integrations::github::Item>),
+    List(integrations::github::Listed),
     One { item: Box<integrations::github::Item>, comments: Vec<integrations::github::Comment> },
     File { path: String, text: String },
 }
@@ -114,7 +146,7 @@ impl GithubAnswer {
     fn size(&self) -> (usize, usize) {
         let item = |item: &integrations::github::Item| item.title.len() + item.body.len();
         match self {
-            Self::List(items) => (items.len(), items.iter().map(item).sum()),
+            Self::List(listed) => (listed.items.len(), listed.items.iter().map(item).sum()),
             Self::One { item: one, comments } => {
                 let said: usize = comments.iter().map(|comment| comment.body.len()).sum();
                 (1 + comments.len(), item(one) + said)
@@ -685,10 +717,6 @@ pub async fn read_github(
     };
     if !allowed {
         return Ok(Outcome::Refused(Refusal::NotAllowed(ask.request())));
-    }
-    if matches!(ask, GithubAsk::One { what: GithubThing::Release, .. }) {
-        let reason = "a release has no number: list the releases".to_owned();
-        return Ok(Outcome::Refused(Refusal::Invalid(reason)));
     }
     let repository = Repository {
         owner: project.github_owner,

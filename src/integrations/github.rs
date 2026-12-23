@@ -20,18 +20,18 @@ fn unreadable(error: integrations::github::Unreadable) -> features::integrations
     super::failed(error.to_string())
 }
 
-const fn scope(what: features::integrations::GithubThing) -> crate::github::client::RepoTokenScope {
-    match what {
-        features::integrations::GithubThing::Issue => {
+const fn scope(needs: integrations::config::GithubRead) -> crate::github::client::RepoTokenScope {
+    match needs {
+        integrations::config::GithubRead::Issues => {
             crate::github::client::RepoTokenScope::IssuesRead
         },
-        features::integrations::GithubThing::PullRequest => {
+        integrations::config::GithubRead::PullRequests => {
             crate::github::client::RepoTokenScope::PullRequestsRead
         },
-        features::integrations::GithubThing::Discussion => {
+        integrations::config::GithubRead::Discussions => {
             crate::github::client::RepoTokenScope::DiscussionsRead
         },
-        features::integrations::GithubThing::Release => {
+        integrations::config::GithubRead::Releases | integrations::config::GithubRead::Files => {
             crate::github::client::RepoTokenScope::ContentsRead
         },
     }
@@ -45,17 +45,17 @@ struct Repo<'a> {
 impl Repo<'_> {
     async fn read(
         &self,
-        what: features::integrations::GithubThing,
+        needs: integrations::config::GithubRead,
         path: &str,
         graphql: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, features::integrations::Unread> {
-        let read = crate::github::client::RepoRead { scope: scope(what), path, graphql };
+        let read = crate::github::client::RepoRead { scope: scope(needs), path, graphql };
         let features::integrations::Repository { owner, name, installation_id, .. } =
             self.repository;
         self.client
             .read_repository(owner, name, *installation_id, read)
             .await
-            .map_err(|error| unread(&error, what.needs().label()))
+            .map_err(|error| unread(&error, needs.label()))
     }
 
     fn path(&self, rest: &str) -> String {
@@ -65,64 +65,62 @@ impl Repo<'_> {
 
     async fn list(
         &self,
-        what: features::integrations::GithubThing,
-        state: features::integrations::ItemState,
+        list: features::integrations::GithubList,
         limit: usize,
-    ) -> Result<Vec<integrations::github::Item>, features::integrations::Unread> {
+    ) -> Result<integrations::github::Listed, features::integrations::Unread> {
         let limit = limit.min(integrations::github::LISTED_MAX);
-        let per_page = integrations::github::FETCHED_PER_LIST;
-        let state = state.as_str();
+        let one_more = limit + 1;
         let sorted = "sort=updated&direction=desc";
-        let path = match what {
-            features::integrations::GithubThing::Issue => {
+        let path = match list {
+            features::integrations::GithubList::Issues(state) => {
+                let per_page = integrations::github::FETCHED_PER_LIST;
+                let state = state.as_str();
                 self.path(&format!("issues?state={state}&{sorted}&per_page={per_page}"))
             },
-            features::integrations::GithubThing::PullRequest => {
-                self.path(&format!("pulls?state={state}&{sorted}&per_page={limit}"))
+            features::integrations::GithubList::PullRequests(state) => {
+                let state = state.as_str();
+                self.path(&format!("pulls?state={state}&{sorted}&per_page={one_more}"))
             },
-            features::integrations::GithubThing::Release => {
-                self.path(&format!("releases?per_page={limit}"))
+            features::integrations::GithubList::Releases => {
+                self.path(&format!("releases?per_page={one_more}"))
             },
-            features::integrations::GithubThing::Discussion => {
+            features::integrations::GithubList::Discussions => {
                 let features::integrations::Repository { owner, name, .. } = self.repository;
-                let query = integrations::github::discussions_query(owner, name, limit);
-                let answer = self.read(what, "/graphql", Some(&query)).await?;
+                let query = integrations::github::discussions_query(owner, name, one_more);
+                let answer = self.read(list.needs(), "/graphql", Some(&query)).await?;
                 return integrations::github::parse_discussions(answer, limit)
                     .map_err(|_| discussions_unreadable());
             },
         };
-        let answer = self.read(what, &path, None).await?;
+        let answer = self.read(list.needs(), &path, None).await?;
         integrations::github::parse_list(answer, limit).map_err(unreadable)
     }
 
     async fn one(
         &self,
-        what: features::integrations::GithubThing,
+        thread: features::integrations::GithubThread,
         number: std::num::NonZeroU32,
     ) -> Result<features::integrations::GithubAnswer, features::integrations::Unread> {
-        let path = match what {
-            features::integrations::GithubThing::Issue => format!("issues/{number}"),
-            features::integrations::GithubThing::PullRequest => format!("pulls/{number}"),
-            features::integrations::GithubThing::Discussion => {
+        let needs = thread.needs();
+        let path = match thread {
+            features::integrations::GithubThread::Issue => format!("issues/{number}"),
+            features::integrations::GithubThread::PullRequest => format!("pulls/{number}"),
+            features::integrations::GithubThread::Discussion => {
                 let features::integrations::Repository { owner, name, .. } = self.repository;
                 let query = integrations::github::discussion_query(owner, name, number.get());
-                let answer = self.read(what, "/graphql", Some(&query)).await?;
+                let answer = self.read(needs, "/graphql", Some(&query)).await?;
                 let (item, comments) = integrations::github::parse_discussion(answer)
                     .map_err(|_| discussions_unreadable())?;
                 let item = Box::new(item);
                 return Ok(features::integrations::GithubAnswer::One { item, comments });
             },
-            features::integrations::GithubThing::Release => {
-                return Err(super::refused("a release has no number: list the releases"));
-            },
         };
-        let answer = self.read(what, &self.path(&path), None).await?;
-        let item = integrations::github::parse_one(answer).map_err(|_| {
-            super::refused(format!("{number} isn't one of the {}", what.needs().label()))
-        })?;
+        let answer = self.read(needs, &self.path(&path), None).await?;
+        let item = integrations::github::parse_one(answer)
+            .map_err(|_| super::refused(format!("{number} isn't one of the {}", needs.label())))?;
         let per_page = integrations::github::COMMENTS_MAX;
         let path = self.path(&format!("issues/{number}/comments?per_page={per_page}"));
-        let answer = self.read(what, &path, None).await?;
+        let answer = self.read(needs, &path, None).await?;
         let comments = integrations::github::parse_comments(answer).map_err(unreadable)?;
         Ok(features::integrations::GithubAnswer::One { item: Box::new(item), comments })
     }
@@ -166,11 +164,13 @@ pub(super) async fn read(
 ) -> Result<features::integrations::GithubAnswer, features::integrations::Unread> {
     let repo = Repo { client, repository };
     match ask {
-        features::integrations::GithubAsk::List { what, state, limit } => {
-            let found = repo.list(*what, *state, usize::from(limit.get())).await?;
+        features::integrations::GithubAsk::List { list, limit } => {
+            let found = repo.list(*list, usize::from(limit.get())).await?;
             Ok(features::integrations::GithubAnswer::List(found))
         },
-        features::integrations::GithubAsk::One { what, number } => repo.one(*what, *number).await,
+        features::integrations::GithubAsk::One { thread, number } => {
+            repo.one(*thread, *number).await
+        },
         features::integrations::GithubAsk::File { path } => repo.file(path).await,
     }
 }

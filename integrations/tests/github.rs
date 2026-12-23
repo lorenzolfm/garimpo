@@ -26,13 +26,30 @@ fn a_list_skips_pull_requests_among_the_issues_and_names_nobody() {
         issue(3, &serde_json::json!({})),
         issue(4, &serde_json::json!({}))
     ]);
-    let found = integrations::github::parse_list(list, 2).unwrap();
+    assert!(!integrations::github::parse_list(list.clone(), 3).unwrap().truncated);
+    let integrations::github::Listed { items: found, truncated } =
+        integrations::github::parse_list(list, 2).unwrap();
+    assert!(truncated);
     let numbers: Vec<Option<u64>> = found.iter().map(|item| item.number).collect();
     assert_eq!(numbers, [Some(1), Some(3)]);
     assert_eq!(found[0].body, "token=[REDACTED] fails");
     assert_eq!(found[0].labels, ["bug"]);
     let shown = serde_json::to_string(&found).unwrap();
     assert!(!shown.contains("someone") && !shown.contains("hunter2"), "{shown}");
+}
+
+#[test]
+fn issues_hidden_behind_a_full_page_of_pull_requests_are_not_the_whole_list() {
+    let pull = issue(2, &serde_json::json!({"pull_request": {"url": "u"}}));
+    for (pulls, truncated) in [
+        (integrations::github::FETCHED_PER_LIST - 1, true),
+        (integrations::github::FETCHED_PER_LIST - 2, false),
+    ] {
+        let mut list = vec![pull.clone(); pulls];
+        list.push(issue(1, &serde_json::json!({})));
+        let found = integrations::github::parse_list(list.into(), 5).unwrap();
+        assert_eq!((found.items.len(), found.truncated), (1, truncated), "{pulls}");
+    }
 }
 
 #[test]
@@ -63,7 +80,7 @@ fn a_release_is_named_by_its_tag_and_long_text_is_clipped() {
         "created_at": "2026-12-01T00:00:00Z", "published_at": "2026-12-02T00:00:00Z",
         "html_url": "https://github.com/acme/shop/releases/tag/v1.2.0", "body": long,
     }]);
-    let found = integrations::github::parse_list(release, 30).unwrap();
+    let found = integrations::github::parse_list(release, 30).unwrap().items;
     assert_eq!((found[0].title.as_str(), found[0].tag.as_deref()), ("v1.2.0", Some("v1.2.0")));
     assert_eq!(found[0].created_at, "2026-12-02T00:00:00Z");
     assert_eq!(found[0].body.chars().count(), integrations::github::EXCERPT_CHARS_MAX + 1);
@@ -82,7 +99,11 @@ fn discussions_come_from_graphql_and_an_error_answer_is_unreadable() {
         "comments": {"totalCount": 1, "nodes": [{"createdAt": "t", "body": "secret=hunter2"}]},
     });
     let list = serde_json::json!({"data": {"repository": {"discussions": {"nodes": [one]}}}});
-    let found = integrations::github::parse_discussions(list, 5).unwrap();
+    let none = integrations::github::parse_discussions(list.clone(), 0).unwrap();
+    assert_eq!((none.items.len(), none.truncated), (0, true));
+    let integrations::github::Listed { items: found, truncated } =
+        integrations::github::parse_discussions(list, 5).unwrap();
+    assert!(!truncated);
     assert_eq!((found[0].number, found[0].answered), (Some(7), Some(true)));
     assert_eq!(found[0].category.as_deref(), Some("Q&A"));
     let single = serde_json::json!({"data": {"repository": {"discussion": one}}});

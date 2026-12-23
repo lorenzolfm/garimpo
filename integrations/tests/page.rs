@@ -45,6 +45,16 @@ fn a_large_page_is_cut_and_says_so() {
     assert_eq!(page.text.chars().count(), integrations::page::TEXT_CHARS_MAX + 1);
 }
 
+#[test]
+fn an_entity_is_looked_for_only_near_its_ampersand() {
+    let page = integrations::page::read("a &#x1F600; b &nothing; c &amp d; e & f");
+    assert_eq!(page.text, "a \u{1F600} b &nothing; c &amp d; e & f");
+    let began = std::time::Instant::now();
+    let page = integrations::page::read(&"&".repeat(integrations::page::HTML_BYTES_MAX));
+    assert!(page.cut);
+    assert!(began.elapsed() < std::time::Duration::from_secs(20), "{:?}", began.elapsed());
+}
+
 const PARTS: &[&str] = &[
     "<", ">", "/", "<!--", "-->", "\"", "'", "=", "&", ";", "&#x", "script", "h1", "<a href", "é",
     " ",

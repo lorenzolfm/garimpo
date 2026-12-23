@@ -132,9 +132,9 @@ async fn in_a_transaction(
         }
     }
     for function in postgres.functions() {
-        let Some((schema, _)) = function.split_once('.') else {
-            continue;
-        };
+        let (schema, _) = function
+            .split_once('.')
+            .unwrap_or_else(|| unreachable!("a parsed function is schema.name: {function:?}"));
         let grant = format!(
             "GRANT USAGE ON SCHEMA {schema} TO {ROLE};
              GRANT EXECUTE ON FUNCTION {function} TO {ROLE}"

@@ -14,6 +14,8 @@ SELECT n, CASE WHEN n % 2 = 0 THEN 'finished' ELSE 'started' END, 'ana ' || n,
 CREATE FUNCTION shop.players() RETURNS SETOF text LANGUAGE sql SECURITY DEFINER
   AS 'SELECT player FROM shop.games';
 REVOKE EXECUTE ON FUNCTION shop.players() FROM PUBLIC;
+CREATE FUNCTION shop.first_player() RETURNS text LANGUAGE sql STABLE
+  AS 'SELECT player FROM shop.games WHERE id = 1';
 CREATE TABLE shop.audit (id bigint);";
 
 const CONFIG: &str = r#"
@@ -401,6 +403,25 @@ async fn a_query_is_one_bounded_read_of_the_listed_columns() {
 }
 
 #[tokio::test]
+async fn an_error_never_quotes_a_masked_value() {
+    let harness = Harness::start(|config| config).await;
+    let planned = "SELECT count(*) AS n FROM shop.games
+         WHERE id = quote_ident(shop.first_player())::regrole::oid::bigint";
+    for (sql, expected) in [
+        ("SELECT quote_ident(player)::regrole AS n FROM shop.games", "SQLSTATE 42704"),
+        ("SELECT quote_ident(player)::regclass AS n FROM shop.games", "SQLSTATE 42P01"),
+        ("SELECT current_setting(player) AS n FROM shop.games", "SQLSTATE 42704"),
+        (planned, "SQLSTATE 42704"),
+        ("SELECT 'nobody'::regrole AS n", "role \"nobody\" does not exist (42704)"),
+    ] {
+        let refused = harness.refused_sql(sql).await;
+        assert!(refused.contains(expected), "{sql}: {refused}");
+        assert!(!refused.contains("ana "), "{sql}: {refused}");
+    }
+    harness.end().await;
+}
+
+#[tokio::test]
 async fn a_role_that_may_do_more_than_the_file_says_is_not_used() {
     let harness = Harness::start(|config| config).await;
     let fine = "SELECT count(*) AS games FROM shop.games";
@@ -564,7 +585,9 @@ async fn github_is_read_with_one_narrow_token_per_kind() {
     let found = read(serde_json::json!({"what": "issues", "limit": 5})).await;
     let titles: Vec<&str> =
         found["items"].as_array().unwrap().iter().map(|i| i["title"].as_str().unwrap()).collect();
-    assert_eq!(titles, ["Issue 1", "Issue 3"]);
+    assert_eq!((titles, &found["truncated"]), (vec!["Issue 1", "Issue 3"], &false.into()));
+    let found = read(serde_json::json!({"what": "issues", "limit": 1})).await;
+    assert_eq!((found["items"].as_array().unwrap().len(), &found["truncated"]), (1, &true.into()));
     assert!(!found.to_string().contains("stranger") && !found.to_string().contains("hunter2"));
     let found = read(serde_json::json!({"what": "issues", "number": 1})).await;
     assert_eq!(found["comments"][0]["body"], "Me too");
@@ -572,6 +595,9 @@ async fn github_is_read_with_one_narrow_token_per_kind() {
     assert_eq!((&found["path"], &found["text"]), (&"docs/mcp.md".into(), &"# MCP".into()));
     let found = read(serde_json::json!({"what": "discussions"})).await;
     assert_eq!(found["items"], serde_json::json!([]));
+    let logged = harness.log().await;
+    let last = logged.last().unwrap();
+    assert_eq!(last, "loop-1 | elo | github | discussions limit 20 | answered | 0");
 
     let asked = harness.asked();
     let minted: Vec<&serde_json::Value> = asked
@@ -607,7 +633,7 @@ async fn github_is_read_with_one_narrow_token_per_kind() {
         let refused = harness.refused("read_github", arguments.clone()).await;
         assert!(refused.contains(expected), "{arguments}: {refused}");
     }
-    assert_eq!(harness.log().await.len(), 7);
+    assert_eq!(harness.log().await.len(), 8);
     harness.end().await;
 }
 
@@ -640,6 +666,7 @@ async fn pages_are_read_without_credentials_and_audits_come_with_a_picture() {
 
     for (path, expected) in [
         ("/huge", "the page is over"),
+        ("/customers", "doesn't allow the path"),
         ("//evil.example.com/", "doesn't allow the path"),
         ("/%2e%2e/etc", "doesn't allow the path"),
         ("http://169.254.169.254/", "doesn't allow the path"),

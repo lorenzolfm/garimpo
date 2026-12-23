@@ -128,7 +128,9 @@ fn github_files_and_site_paths_are_exact_or_a_folder() {
         ("/", true),
         ("/pricing", true),
         ("/pricing?plan=pro", true),
-        ("/anything/below", true),
+        ("/?ref=home", true),
+        ("/pricing/old", false),
+        ("/customers/1", false),
         ("//evil.example.com/", false),
         ("/a/../admin", false),
         ("/%2e%2e/admin", false),
@@ -143,9 +145,23 @@ fn github_files_and_site_paths_are_exact_or_a_folder() {
     let narrow = FULL.replace("paths = [\"/\", \"/pricing\"]", "paths = [\"/blog/\", \"/about\"]");
     let config = integrations::config::parse(&narrow).unwrap();
     let site = config.site().unwrap();
-    for (path, allowed) in [("/blog/one", true), ("/blog", false), ("/about/us", false)] {
+    for (path, allowed) in
+        [("/blog/one", true), ("/blog", false), ("/about/us", false), ("/", false)]
+    {
         assert_eq!(site.allows(path), allowed, "{path}");
     }
+    let every = FULL.replace("paths = [\"/\", \"/pricing\"]\n", "");
+    let config = integrations::config::parse(&every).unwrap();
+    let site = config.site().unwrap();
+    assert_eq!(*site.pages(), integrations::config::Pages::Every);
+    for (path, allowed) in [("/", true), ("/customers/1", true), ("/a/../admin", false)] {
+        assert_eq!(site.allows(path), allowed, "{path}");
+    }
+    let statement = integrations::statement::lines(&config).concat();
+    assert!(
+        statement.contains("every public page of https://shop.example.com, without signing in"),
+        "{statement}"
+    );
 }
 
 #[test]
@@ -170,7 +186,10 @@ fn each_mistake_is_named_with_its_place() {
         ("\"docs/\"", "\"../secrets/\"", "github.files: must not contain"),
         ("https://shop", "http://shop", "site.url: must use https"),
         ("shop.example.com", "shop.example.com/a", "site.url: must be a scheme and a host"),
+        ("shop.example.com", "shop.example.com:0", "site.url: must have a port in 1..=65535"),
+        ("shop.example.com", "shop.example.com:https", "site.url: must have a port"),
         ("\"/pricing\"", "\"/pricing?a=1\"", "site.paths: must not have a query string"),
+        ("paths = [\"/\", \"/pricing\"]", "paths = []", "site.paths: must name a page"),
         ("name = \"errors\"", "name = \"panics\"", "query: \"panics\" is repeated"),
         ("value = \"unfinished\"", "", "query[0]: sql needs value"),
         ("value = \"unfinished\"", "value = \"unfinished\"\nwindow_minutes = 5", "window_minutes"),
@@ -218,8 +237,8 @@ fn the_statement_says_what_may_be_read_and_never_where_a_secret_is() {
             "Functions that read with their owner's rights: loops.statements",
             "GitHub: issues, files of the project's repository. Files: README.md, docs/. 200 \
              reads a day.",
-            "Website: public pages of https://shop.example.com under /, /pricing, without \
-             signing in. 200 pages a day.",
+            "Website: the public pages /, /pricing of https://shop.example.com, without signing \
+             in. 200 pages a day.",
             "Website audit: Google PageSpeed Insights runs Lighthouse and axe on the same pages \
              and takes a screenshot. 10 audits a day.",
         ]

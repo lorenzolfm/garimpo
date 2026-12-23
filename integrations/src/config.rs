@@ -311,9 +311,27 @@ impl Github {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Pages {
+    Every,
+    Listed(Vec<String>),
+}
+
+impl Pages {
+    fn allows(&self, bare: &str) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Listed(listed) => listed.iter().any(|allowed| {
+                let is_folder = allowed.ends_with('/') && allowed != "/";
+                bare == allowed || is_folder && bare.starts_with(allowed.as_str())
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
     url: String,
-    paths: Vec<String>,
+    pages: Pages,
     reads_per_day: u32,
     audit: Option<Audit>,
 }
@@ -325,8 +343,8 @@ impl Site {
     }
 
     #[must_use]
-    pub fn paths(&self) -> &[String] {
-        &self.paths
+    pub const fn pages(&self) -> &Pages {
+        &self.pages
     }
 
     #[must_use]
@@ -342,10 +360,7 @@ impl Site {
     #[must_use]
     pub fn allows(&self, path: &str) -> bool {
         let bare = path.split_once('?').map_or(path, |(bare, _)| bare);
-        check_url_path(path).is_ok()
-            && self.paths.iter().any(|allowed| {
-                bare == allowed || allowed.ends_with('/') && bare.starts_with(allowed.as_str())
-            })
+        check_url_path(path).is_ok() && self.pages.allows(bare)
     }
 }
 
@@ -513,8 +528,7 @@ struct RawGithub {
 #[serde(deny_unknown_fields)]
 struct RawSite {
     url: String,
-    #[serde(default)]
-    paths: Vec<String>,
+    paths: Option<Vec<String>>,
     reads_per_day: Option<u32>,
     audit: Option<RawAudit>,
 }
@@ -657,7 +671,11 @@ fn check_site_url(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") && !loopback {
         return Err("must use https".to_owned());
     }
-    check_host(host).map_err(|_| "must be a scheme and a host, without a path".to_owned())
+    let (name, port) = host.split_once(':').map_or((host, None), |(name, port)| (name, Some(port)));
+    if port.is_some_and(|port| port.parse::<std::num::NonZeroU16>().is_err()) {
+        return Err("must have a port in 1..=65535, or none".to_owned());
+    }
+    check_host(name).map_err(|_| "must be a scheme and a host, without a path".to_owned())
 }
 
 fn check_promql(query: &str, window_minutes: u32) -> Result<(), String> {
@@ -832,14 +850,7 @@ impl Errors {
 
     fn site(&mut self, raw: RawSite) -> Site {
         self.check("site.url", check_site_url(&raw.url));
-        self.at_most("site.paths", raw.paths.len(), PATHS_MAX);
-        for path in &raw.paths {
-            self.check("site.paths", check_url_path(path));
-            if path.contains('?') {
-                self.check("site.paths", Err("must not have a query string".to_owned()));
-            }
-        }
-        let paths = if raw.paths.is_empty() { vec!["/".to_owned()] } else { raw.paths };
+        let pages = raw.paths.map_or(Pages::Every, |paths| self.listed_pages(paths));
         let reads_per_day = self.reads_per_day("site", raw.reads_per_day);
         let audit = raw.audit.map(|audit| {
             self.check("site.audit.api_key_file", check_secret_file(&audit.api_key_file));
@@ -851,7 +862,22 @@ impl Errors {
             );
             Audit { api_key_file: audit.api_key_file, audits_per_day }
         });
-        Site { url: raw.url, paths, reads_per_day, audit }
+        Site { url: raw.url, pages, reads_per_day, audit }
+    }
+
+    fn listed_pages(&mut self, paths: Vec<String>) -> Pages {
+        if paths.is_empty() {
+            let reason = "must name a page, or be left out to allow every page";
+            self.check("site.paths", Err(reason.to_owned()));
+        }
+        self.at_most("site.paths", paths.len(), PATHS_MAX);
+        for path in &paths {
+            self.check("site.paths", check_url_path(path));
+            if path.contains('?') {
+                self.check("site.paths", Err("must not have a query string".to_owned()));
+            }
+        }
+        Pages::Listed(paths)
     }
 
     fn ask(&mut self, path: &str, raw: &mut RawQuery) -> Option<Ask> {

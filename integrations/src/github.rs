@@ -10,6 +10,7 @@ const SHORT_CHARS_MAX: usize = 256;
 const LABELS_MAX: usize = 20;
 
 const _: () = assert!(LISTED_MAX * EXCERPT_CHARS_MAX < 65_536);
+const _: () = assert!(LISTED_MAX < FETCHED_PER_LIST);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Item {
@@ -32,6 +33,12 @@ pub struct Item {
     pub comments: Option<u64>,
     pub url: String,
     pub body: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Listed {
+    pub items: Vec<Item>,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -136,15 +143,14 @@ impl RawItem {
     }
 }
 
-pub fn parse_list(answer: serde_json::Value, limit: usize) -> Result<Vec<Item>, Unreadable> {
+pub fn parse_list(answer: serde_json::Value, limit: usize) -> Result<Listed, Unreadable> {
     assert!(limit <= LISTED_MAX);
-    let raw: Vec<RawItem> = serde_json::from_value(answer).map_err(|_| Unreadable)?;
-    Ok(raw
-        .into_iter()
-        .filter(|item| item.pull_request.is_none())
-        .take(limit)
-        .map(|item| item.item(EXCERPT_CHARS_MAX))
-        .collect())
+    let mut raw: Vec<RawItem> = serde_json::from_value(answer).map_err(|_| Unreadable)?;
+    let page_is_full = raw.len() >= FETCHED_PER_LIST;
+    raw.retain(|item| item.pull_request.is_none());
+    let truncated = page_is_full || raw.len() > limit;
+    let items = raw.into_iter().take(limit).map(|item| item.item(EXCERPT_CHARS_MAX)).collect();
+    Ok(Listed { items, truncated })
 }
 
 pub fn parse_one(answer: serde_json::Value) -> Result<Item, Unreadable> {
@@ -285,10 +291,12 @@ fn repository(answer: serde_json::Value) -> Result<RawRepository, Unreadable> {
     found.data.and_then(|data| data.repository).ok_or(Unreadable)
 }
 
-pub fn parse_discussions(answer: serde_json::Value, limit: usize) -> Result<Vec<Item>, Unreadable> {
+pub fn parse_discussions(answer: serde_json::Value, limit: usize) -> Result<Listed, Unreadable> {
     assert!(limit <= LISTED_MAX);
-    let found = repository(answer)?.discussions.ok_or(Unreadable)?;
-    Ok(found.nodes.into_iter().take(limit).map(|raw| raw.read(EXCERPT_CHARS_MAX).0).collect())
+    let found = repository(answer)?.discussions.ok_or(Unreadable)?.nodes;
+    let truncated = found.len() > limit;
+    let items = found.into_iter().take(limit).map(|raw| raw.read(EXCERPT_CHARS_MAX).0).collect();
+    Ok(Listed { items, truncated })
 }
 
 pub fn parse_discussion(answer: serde_json::Value) -> Result<(Item, Vec<Comment>), Unreadable> {
