@@ -119,6 +119,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     mode: projectMode(project.mode),
     enabled: project.enabled,
     managedInGit: project.managedInGit,
+    holdBotPullRequests: project.holdBotPullRequests,
     configSyncError: project.configSyncError ?? null,
     configSyncErrorAt: iso(project.configSyncErrorAt),
     badgeToken: null,

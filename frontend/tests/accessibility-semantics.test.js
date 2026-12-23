@@ -665,8 +665,10 @@ describe("runs route accessibility", () => {
       "commit",
       "trigger",
       "created",
+      "held",
       "waited",
       "ran",
+      { label: "actions", align: "right" },
     ]);
   });
 });

@@ -18,6 +18,9 @@
 
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
+  const heldRunCount = $derived(
+    data.heldRunCount ?? data.recentRuns.filter((run) => run.state === "held").length,
+  );
   const fuzzTargetCount = $derived(data.fuzzTargetCount);
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
@@ -60,6 +63,22 @@
         class="ml-2 font-mono font-semibold underline underline-offset-2"
       >
         Open Fuzzing tab
+      </a>
+    </AlertBanner>
+  {/if}
+
+  {#if heldRunCount > 0}
+    <AlertBanner tone="warning">
+      <span>
+        {heldRunCount === 1
+          ? "1 held bot PR run is waiting for manual release."
+          : `${heldRunCount} held bot PR runs are waiting for manual release.`}
+      </span>
+      <a
+        href={`/runs?project=${encodeURIComponent(slug)}&state=held`}
+        class="ml-2 font-mono font-semibold underline underline-offset-2"
+      >
+        Review held runs
       </a>
     </AlertBanner>
   {/if}

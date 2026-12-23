@@ -215,6 +215,11 @@
           {@render inlineError(activeRuns.problem, "Retry loading active runs")}
         {:else}
           {@const active = activeRuns.data}
+          {@const isIdle =
+            active.runningCount === 0 &&
+            active.waitingCount === 0 &&
+            active.pendingCount === 0 &&
+            active.heldCount === 0}
           <div class="mt-4 flex flex-wrap items-center gap-2">
             <StatusBadge
               size="sm"
@@ -225,12 +230,29 @@
             <StatusBadge
               size="sm"
               live={false}
-              tone={active.pendingCount > 0 ? "warning" : "neutral"}
-              label={`${active.pendingCount} queued`}
+              tone={active.waitingCount > 0 ? "warning" : "neutral"}
+              label={`${active.waitingCount} waiting`}
             />
+            <StatusBadge
+              size="sm"
+              live={false}
+              tone={active.pendingCount > 0 ? "warning" : "neutral"}
+              label={`${active.pendingCount} pending`}
+            />
+            <a
+              href="/runs?state=held"
+              class="inline-flex rounded-full transition-opacity hover:opacity-85"
+            >
+              <StatusBadge
+                size="sm"
+                live={false}
+                tone={active.heldCount > 0 ? "warning" : "neutral"}
+                label={`${active.heldCount} held`}
+              />
+            </a>
           </div>
 
-          {#if active.items.length === 0}
+          {#if isIdle}
             <div class="mt-4 space-y-2.5">
               <p class="text-sm leading-relaxed text-fg-secondary">
                 Queue is idle. No runs are currently running or waiting for a worker.

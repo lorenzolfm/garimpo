@@ -107,7 +107,7 @@ export interface ActiveRunItem {
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
-  readonly state: "running" | "waiting" | "pending";
+  readonly state: "running" | "waiting" | "pending" | "held";
   readonly trigger: string;
   readonly createdAt: string | null;
   readonly startedAt: string | null;
@@ -116,7 +116,9 @@ export interface ActiveRunItem {
 
 export interface ActiveRunsBriefing {
   readonly runningCount: number;
+  readonly waitingCount: number;
   readonly pendingCount: number;
+  readonly heldCount: number;
   readonly items: readonly ActiveRunItem[];
 }
 
@@ -449,10 +451,17 @@ function deriveActiveRuns(
   );
 
   const running: ActiveRunItem[] = [];
+  const waiting: ActiveRunItem[] = [];
   const pending: ActiveRunItem[] = [];
+  const held: ActiveRunItem[] = [];
 
   for (const run of runsSource.data) {
-    if (run.state !== "running" && run.state !== "waiting" && run.state !== "pending") {
+    if (
+      run.state !== "running" &&
+      run.state !== "waiting" &&
+      run.state !== "pending" &&
+      run.state !== "held"
+    ) {
       continue;
     }
     const item: ActiveRunItem = {
@@ -469,18 +478,22 @@ function deriveActiveRuns(
     };
     if (run.state === "running") {
       running.push(item);
-    } else {
+    } else if (run.state === "waiting") {
+      waiting.push(item);
+    } else if (run.state === "pending") {
       pending.push(item);
+    } else {
+      held.push(item);
     }
   }
 
-  const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
+  const items = [...running, ...waiting, ...pending, ...held].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
   assertInvariant(
     items.length <= BRIEFING_ACTIVE_RUNS_MAX,
     "active runs items exceeded BRIEFING_ACTIVE_RUNS_MAX",
   );
   assertInvariant(
-    items.length <= running.length + pending.length,
+    items.length <= running.length + waiting.length + pending.length + held.length,
     "active runs items cannot exceed total active count",
   );
 
@@ -488,7 +501,9 @@ function deriveActiveRuns(
     status: "ok",
     data: {
       runningCount: running.length,
+      waitingCount: waiting.length,
       pendingCount: pending.length,
+      heldCount: held.length,
       items,
     },
   };

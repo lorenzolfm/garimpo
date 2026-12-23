@@ -302,6 +302,129 @@ describe("runs list page", () => {
     assert.doesNotMatch(body, /#141/);
   });
 
+  it("renders held duration, Bot PRs held pill, inline Run now button, and release banner", () => {
+    const heldRun = {
+      id: "4821",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/renovate/rust-1.88",
+      headSha: "a4f91c2000000000000000000000000000000000",
+      actor: "renovate[bot]",
+      state: "held",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 2530,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, sampleRuns[1]],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+            2: { slug: "elo", mode: "gate", holdBotPullRequests: false },
+          },
+          projects: [
+            { id: "2", slug: "elo" },
+            { id: "1", slug: "garimpo" },
+          ],
+          filters: {
+            projectId: null,
+            state: "held",
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "done" },
+          problem: null,
+        },
+        form: {
+          released: true,
+          releasedRunId: "4820",
+          startedRunId: "4822",
+        },
+      },
+    });
+    assert.match(body, />held</);
+    assert.match(body, />actions</);
+    assert.match(body, /42m 10s/);
+    assert.match(body, /Bot PRs held/);
+    assert.match(body, /action="\?\/release"/);
+    assert.match(body, /name="runId" value="4821"/);
+    assert.match(body, /Run now/);
+    assert.match(body, /Released held run[\s\S]*?#4820[\s\S]*?Started run[\s\S]*?#4822/);
+    assert.match(body, /href="\/runs\/4822"/);
+    assert.equal((body.match(/Run now/g) ?? []).length, 1);
+  });
+
+  it("releases a held run inline on /runs and returns 409 on conflict", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 4820n,
+      projectId: 7n,
+      refName: "refs/pull/12/head",
+      headSha: "b".repeat(40),
+      state: RunState.HELD,
+    };
+    const respond =
+      (/** @type {() => unknown} */ make) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, make());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, slug: "garimpo", defaultLabels: [] }] })),
+    );
+    const triggerRpc = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { id: 4822n } })),
+    );
+    const submit = (/** @type {string} */ body) =>
+      actions.release({
+        request: new Request("http://localhost/runs?/release", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+
+    assert.equal((await submit("runId=bad")).status, 400);
+    assert.equal(triggerRpc.mock.callCount(), 0);
+
+    const released = await submit("runId=4820");
+    assert.deepEqual(released, {
+      released: true,
+      releasedRunId: "4820",
+      startedRunId: "4822",
+    });
+    assert.equal(triggerRpc.mock.callCount(), 1);
+
+    run.state = RunState.RUNNING;
+    const conflict = await submit("runId=4820");
+    assert.equal(conflict.status, 409);
+    assert.equal(triggerRpc.mock.callCount(), 1);
+  });
+
   it("renders a clear empty state when active metadata filters match zero runs", () => {
     const { body } = render(runsPage, {
       props: {

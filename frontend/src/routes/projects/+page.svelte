@@ -444,6 +444,26 @@
                       <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                     </span>
                   {/if}
+                  {#if project.holdBotPullRequests}
+                    <span
+                      title="Bot pull requests are held until an operator releases them manually."
+                      class="inline-flex"
+                    >
+                      <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
+                    </span>
+                  {/if}
+                  {#if project.heldRunCount > 0}
+                    {@const heldLabel =
+                      project.heldRunCount === 1
+                        ? "1 held run"
+                        : `${project.heldRunCount} held runs`}
+                    <a
+                      href={`/runs?project=${encodeURIComponent(project.slug)}&state=held`}
+                      class="inline-flex rounded-full transition-opacity hover:opacity-85"
+                    >
+                      <StatusBadge tone="warning" label={heldLabel} size="sm" live={false} />
+                    </a>
+                  {/if}
                   <a
                     href={`/projects/${project.slug}/fuzzing`}
                     class="inline-flex items-center rounded-control border border-border-default

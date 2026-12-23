@@ -159,6 +159,7 @@ fn proto_project(
         config_sync_error: row.config_sync_error.clone(),
         config_sync_error_at: row.config_sync_error_at.map(crate::grpc::timestamp),
         badge_token,
+        hold_bot_pull_requests: row.hold_bot_pull_requests.is_some(),
     }
 }
 

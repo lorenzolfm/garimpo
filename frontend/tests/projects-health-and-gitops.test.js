@@ -992,4 +992,97 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, /Could not load CI schedules/);
     assert.doesNotMatch(body, /No declarative CI schedules synced/);
   });
+
+  it("renders Bot PRs held badge and held links on /projects and /projects/[slug]", async () => {
+    const projectLayout = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+layout.svelte"))
+      .default;
+    const projectsResult = render(projectsPage, {
+      props: {
+        data: {
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "100",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              holdBotPullRequests: true,
+              heldRunCount: 2,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              configSyncError: null,
+              configSyncErrorAt: null,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+          ],
+          problem: null,
+          runsProblem: null,
+          undeclaredState: { kind: "not_configured" },
+        },
+        form: null,
+      },
+    });
+    assert.match(projectsResult.body, /Bot PRs held/);
+    assert.match(
+      projectsResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?2 held runs/,
+    );
+
+    const { createRawSnippet } = await vite.ssrLoadModule("svelte");
+    const layoutResult = render(projectLayout, {
+      context: new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]),
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "01950000-0000-7000-8000-000000000001",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            mode: "gate",
+            enabled: true,
+            managedInGit: true,
+            holdBotPullRequests: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: createRawSnippet(() => ({ render: () => "<div>overview</div>" })),
+      },
+    });
+    assert.match(layoutResult.body, /Bot PRs held/);
+
+    const overviewResult = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo", holdBotPullRequests: true },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          heldRunCount: 3,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: null,
+          ciSchedules: [],
+        },
+      },
+    });
+    assert.match(overviewResult.body, /3 held bot PR runs are waiting for manual release\./);
+    assert.match(
+      overviewResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?Review held runs/,
+    );
+  });
 });

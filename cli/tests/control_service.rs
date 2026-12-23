@@ -175,6 +175,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             }],
         }))
     }

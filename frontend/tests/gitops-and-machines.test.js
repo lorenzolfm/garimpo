@@ -289,16 +289,16 @@ describe("projects page", () => {
 });
 
 describe("shadow mode on runs and projectSummaries", () => {
-  it("maps project summaries preserving slug and mode", () => {
+  it("maps project summaries preserving slug, mode, and holdBotPullRequests", () => {
     const summaries = mapProjectSummaries([
-      { id: 1n, slug: "garimpo", mode: ProjectMode.GATE },
-      { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW },
+      { id: 1n, slug: "garimpo", mode: ProjectMode.GATE, holdBotPullRequests: true },
+      { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW, holdBotPullRequests: false },
       { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED },
     ]);
     assert.deepEqual(summaries, {
-      1: { slug: "garimpo", mode: "gate" },
-      2: { slug: "nix-infra", mode: "shadow" },
-      3: { slug: "legacy", mode: "gate" },
+      1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+      2: { slug: "nix-infra", mode: "shadow", holdBotPullRequests: false },
+      3: { slug: "legacy", mode: "gate", holdBotPullRequests: false },
     });
   });
 

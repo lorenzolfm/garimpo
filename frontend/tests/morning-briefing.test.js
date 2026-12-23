@@ -759,4 +759,76 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/projects\/garimpo"/);
     assert.match(body, /parse error at line 14 unknown field `fuzz_timeout`/);
   });
+
+  it("separates running, waiting, pending, and held counts and orders active runs", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
+        },
+        runs: {
+          status: "ok",
+          data: [
+            makeRun({ id: "704", state: "held", refName: "refs/pull/9/head" }),
+            makeRun({ id: "703", state: "pending", refName: "refs/heads/feat-p" }),
+            makeRun({ id: "702", state: "waiting", refName: "refs/heads/feat-w" }),
+            makeRun({ id: "701", state: "running", refName: "refs/heads/main" }),
+            makeRun({ id: "700", state: "succeeded", refName: "refs/heads/main" }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(data.activeRuns.status, "ok");
+    assert.equal(data.activeRuns.data.runningCount, 1);
+    assert.equal(data.activeRuns.data.waitingCount, 1);
+    assert.equal(data.activeRuns.data.pendingCount, 1);
+    assert.equal(data.activeRuns.data.heldCount, 1);
+    assert.deepEqual(
+      data.activeRuns.data.items.map((item) => [item.id, item.state]),
+      [
+        ["701", "running"],
+        ["702", "waiting"],
+        ["703", "pending"],
+        ["704", "held"],
+      ],
+    );
+  });
+
+  it("surfaces held runs on MorningBriefingCards without showing the idle queue message", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
+        },
+        runs: {
+          status: "ok",
+          data: [
+            makeRun({
+              id: "801",
+              state: "held",
+              trigger: "pull_request",
+              refName: "refs/pull/42/head",
+              actor: "renovate[bot]",
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.doesNotMatch(body, /Queue is idle\./);
+    assert.match(body, /0 running/);
+    assert.match(body, /0 waiting/);
+    assert.match(body, /0 pending/);
+    assert.match(body, /href="\/runs\?state=held"[^>]*>[\s\S]*?1 held/);
+    assert.match(body, /#801/);
+  });
 });

@@ -899,6 +899,7 @@ export type ProjectModeName = "gate" | "shadow";
 export type ProjectSummary = {
   slug: string;
   mode: ProjectModeName;
+  holdBotPullRequests: boolean;
 };
 
 export function projectMode(mode: ProjectMode): ProjectModeName {
@@ -914,7 +915,9 @@ export function projectMode(mode: ProjectMode): ProjectModeName {
 }
 
 export function mapProjectSummaries(
-  projects: readonly Pick<Project, "id" | "slug" | "mode">[],
+  projects: readonly (Pick<Project, "id" | "slug" | "mode"> & {
+    holdBotPullRequests?: boolean;
+  })[],
 ): Record<string, ProjectSummary> {
   invariant(projects.length <= PROJECTS_LIMIT, "ListProjects exceeded its requested limit");
   const summaries: Record<string, ProjectSummary> = {};
@@ -924,6 +927,7 @@ export function mapProjectSummaries(
     summaries[id] = {
       slug: project.slug,
       mode: projectMode(project.mode),
+      holdBotPullRequests: project.holdBotPullRequests ?? false,
     };
   }
   return summaries;
