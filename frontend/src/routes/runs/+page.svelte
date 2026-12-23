@@ -1,5 +1,4 @@
 <script lang="ts">
-  import { untrack } from "svelte";
   import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
@@ -8,6 +7,7 @@
     AlertBanner,
     Button,
     DataTable,
+    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     SelectInput,
@@ -33,10 +33,8 @@
     runTimes,
     shortSha,
     stateTone,
-    syncTextFilterDrafts,
     triggerFilterParam,
     type RunStateFilter,
-    type RunsAppliedTextFilters,
     type RunsFilters,
   } from "$lib/runs";
   import type { PageData } from "./$types";
@@ -90,34 +88,9 @@
   const shaFilter = $derived(data.filters.sha ?? null);
   let projectInput = $derived(projectFilter ?? "");
   let triggerInput = $derived(triggerFilter === null ? "" : triggerFilterParam(triggerFilter));
-  let branchInput = $state(untrack(() => data.filters.branch ?? ""));
-  let actorInput = $state(untrack(() => data.filters.actor ?? ""));
-  let shaInput = $state(untrack(() => data.filters.sha ?? ""));
-  let syncedTextFilters: RunsAppliedTextFilters = untrack(() => ({
-    branch: data.filters.branch ?? null,
-    actor: data.filters.actor ?? null,
-    sha: data.filters.sha ?? null,
-  }));
-
-  $effect(() => {
-    const nextApplied: RunsAppliedTextFilters = {
-      branch: branchFilter,
-      actor: actorFilter,
-      sha: shaFilter,
-    };
-    const nextDrafts = untrack(() =>
-      syncTextFilterDrafts(
-        { branch: branchInput, actor: actorInput, sha: shaInput },
-        syncedTextFilters,
-        nextApplied,
-      ),
-    );
-    branchInput = nextDrafts.branch;
-    actorInput = nextDrafts.actor;
-    shaInput = nextDrafts.sha;
-    syncedTextFilters = nextApplied;
-  });
-
+  let branchInput = $derived(branchFilter ?? "");
+  let actorInput = $derived(actorFilter ?? "");
+  let shaInput = $derived(shaFilter ?? "");
   const pendingText = $derived(
     pendingTextFilterFields(
       { branch: branchInput, actor: actorInput, sha: shaInput },
@@ -344,6 +317,9 @@
     class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
            bg-surface/80 px-4 py-3"
   >
+    {#if stateFilter !== null}
+      <HiddenInput name="state" value={stateFilter} />
+    {/if}
     <div class="flex flex-wrap items-end gap-3">
       <SelectInput
         name="project"
@@ -389,13 +365,14 @@
         mono
         wrapperClass="w-44"
         class={pendingText.branch ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.branch ? "branch-draft" : undefined}
         bind:value={branchInput}
       >
         {#snippet label()}
           <span class="flex items-center justify-between gap-2">
             <span>Branch</span>
             {#if pendingText.branch}
-              <span class="font-mono text-[10px] text-accent">draft</span>
+              <span id="branch-draft" class="font-mono text-[10px] text-accent">draft</span>
             {/if}
           </span>
         {/snippet}
@@ -408,13 +385,14 @@
         mono
         wrapperClass="w-36"
         class={pendingText.actor ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.actor ? "actor-draft" : undefined}
         bind:value={actorInput}
       >
         {#snippet label()}
           <span class="flex items-center justify-between gap-2">
             <span>Actor</span>
             {#if pendingText.actor}
-              <span class="font-mono text-[10px] text-accent">draft</span>
+              <span id="actor-draft" class="font-mono text-[10px] text-accent">draft</span>
             {/if}
           </span>
         {/snippet}
@@ -427,13 +405,14 @@
         mono
         wrapperClass="w-32"
         class={pendingText.sha ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.sha ? "sha-draft" : undefined}
         bind:value={shaInput}
       >
         {#snippet label()}
           <span class="flex items-center justify-between gap-2">
             <span>Commit</span>
             {#if pendingText.sha}
-              <span class="font-mono text-[10px] text-accent">draft</span>
+              <span id="sha-draft" class="font-mono text-[10px] text-accent">draft</span>
             {/if}
           </span>
         {/snippet}

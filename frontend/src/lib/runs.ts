@@ -467,41 +467,13 @@ export type RunsFilters = {
   sha: string | null;
 };
 
-export type RunsTextDrafts = {
-  branch: string;
-  actor: string;
-  sha: string;
-};
-
-export type RunsAppliedTextFilters = {
-  branch: string | null;
-  actor: string | null;
-  sha: string | null;
-};
-
-export type PendingTextFilterFields = {
-  branch: boolean;
-  actor: boolean;
-  sha: boolean;
-  any: boolean;
-};
-
-export function syncTextFilterDrafts(
-  drafts: RunsTextDrafts,
-  previousApplied: RunsAppliedTextFilters,
-  nextApplied: RunsAppliedTextFilters,
-): RunsTextDrafts {
-  return {
-    branch:
-      nextApplied.branch !== previousApplied.branch ? (nextApplied.branch ?? "") : drafts.branch,
-    actor: nextApplied.actor !== previousApplied.actor ? (nextApplied.actor ?? "") : drafts.actor,
-    sha: nextApplied.sha !== previousApplied.sha ? (nextApplied.sha ?? "") : drafts.sha,
-  };
-}
+export type RunsTextFilters = Pick<RunsFilters, "branch" | "actor" | "sha">;
+export type RunsTextDrafts = Record<keyof RunsTextFilters, string>;
+export type PendingTextFilterFields = Record<keyof RunsTextFilters | "any", boolean>;
 
 export function pendingTextFilterFields(
   drafts: RunsTextDrafts,
-  applied: RunsAppliedTextFilters,
+  applied: RunsTextFilters,
 ): PendingTextFilterFields {
   const branch = normalizeBranchFilter(drafts.branch) !== applied.branch;
   const actor = normalizeActorFilter(drafts.actor) !== applied.actor;

@@ -89,29 +89,9 @@ describe("runs helpers", () => {
     assert.equal(runsLib.buildRunsUrl({}), "/runs");
   });
 
-  it("preserves text filter drafts across unrelated reloads and detects pending changes", () => {
+  it("detects text filter drafts that differ from the applied filters", () => {
     const initialApplied = { branch: null, actor: null, sha: null };
     const drafts = { branch: "release/v2.4", actor: "lorenzo", sha: "9f3a" };
-
-    assert.deepEqual(runsLib.syncTextFilterDrafts(drafts, initialApplied, initialApplied), drafts);
-
-    assert.deepEqual(
-      runsLib.syncTextFilterDrafts(drafts, initialApplied, {
-        branch: "main",
-        actor: null,
-        sha: null,
-      }),
-      { branch: "main", actor: "lorenzo", sha: "9f3a" },
-    );
-
-    assert.deepEqual(
-      runsLib.syncTextFilterDrafts(
-        { branch: "release/v2.4", actor: "", sha: "" },
-        { branch: "main", actor: null, sha: null },
-        { branch: null, actor: null, sha: null },
-      ),
-      { branch: "", actor: "", sha: "" },
-    );
 
     assert.deepEqual(runsLib.pendingTextFilterFields(drafts, initialApplied), {
       branch: true,
@@ -382,7 +362,8 @@ describe("runs list page", () => {
     for (const name of ["project", "trigger", "branch", "actor", "sha"]) {
       assert.ok(body.includes(`name="${name}"`), name);
     }
-    assert.doesNotMatch(body, /name="state"/);
+    assert.match(body, /<input type="hidden" name="state" value="failed"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
     assert.doesNotMatch(body, /Filter by state/);
     assert.match(body, /Filter by project/);
     assert.match(body, /Filter by trigger/);
@@ -472,12 +453,11 @@ describe("runs list page", () => {
       body,
       /<a[^>]*href="\/runs"[^>]*aria-current="page"[^>]*>[\s\S]*?Failed[\s\S]*?<\/a>/,
     );
-    assert.match(body, /<a[^>]*href="\/runs\?state=running"[^>]*>[\s\S]*?Running[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=waiting"[^>]*>[\s\S]*?Waiting[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=pending"[^>]*>[\s\S]*?Pending[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=held"[^>]*>[\s\S]*?Held[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=succeeded"[^>]*>[\s\S]*?Succeeded[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=cancelled"[^>]*>[\s\S]*?Cancelled[\s\S]*?<\/a>/);
+    const presets = body.match(/<nav aria-label="State presets"[\s\S]*?<\/nav>/)?.[0] ?? "";
+    assert.equal(presets.match(/<a\b/g)?.length, runsLib.RUN_STATES.length + 1);
+    for (const state of runsLib.RUN_STATES.filter((state) => state !== "failed")) {
+      assert.match(presets, new RegExp(`<a[^>]*href="/runs\\?state=${state}"`), state);
+    }
 
     assert.match(
       body,
