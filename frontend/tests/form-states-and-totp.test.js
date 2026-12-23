@@ -545,6 +545,7 @@ describe("projects form state preservation", () => {
         },
       },
     });
+    assert.match(body, /role="dialog"/);
     assert.match(body, /<input\b(?=[^>]*\bname="branch")(?=[^>]*\bvalue="feat\/mobile")[^>]*>/);
     assert.match(body, /<input\b(?=[^>]*\bname="sha")(?=[^>]*\bvalue="not-a-sha")[^>]*>/);
     assert.match(body, /role="alert"[^>]*>[\s\S]*A commit SHA is 40 hex digits./);
