@@ -3,29 +3,46 @@
   const still = matchMedia("(prefers-reduced-motion: reduce)");
   still.addEventListener("change", () => location.reload());
 
+  const assert = (condition, message) => {
+    if (!condition) throw new Error(message);
+  };
+
   const said = document.querySelector(".said");
-  for (const button of document.querySelectorAll("[data-copy]")) {
+  const copies = Array.from(document.querySelectorAll("[data-copy]"), (button) => {
+    const source = document.getElementById(button.dataset.copy);
+    assert(source, `Nothing to copy: ${button.dataset.copy}`);
+    return { button, source, label: button.querySelector("span") };
+  });
+  let copyTimer = 0;
+  const resetCopies = () => {
+    clearTimeout(copyTimer);
+    for (const { label } of copies) label.textContent = "Copy";
+    said.textContent = "";
+  };
+  for (const { button, source, label } of copies) {
     button.addEventListener("click", async () => {
-      const source = document.getElementById(button.dataset.copy);
-      const label = button.querySelector("span");
+      const text = source.matches("pre") ? source.innerText.trim()
+        : source.textContent.replace(/\s+/g, " ").trim();
+      let copied = true;
       try {
-        await navigator.clipboard.writeText(source.matches("pre") ? source.innerText.trim() : source.textContent.replace(/\s+/g, " ").trim());
+        await navigator.clipboard.writeText(text);
+      } catch {
+        copied = false;
+      }
+      resetCopies();
+      if (copied) {
         label.textContent = "Copied";
         said.textContent = "Copied.";
-      } catch {
+      } else {
         getSelection().selectAllChildren(source);
         said.textContent = "Couldn’t copy it. The text is selected, so copy it yourself.";
       }
-      setTimeout(() => {
-        label.textContent = "Copy";
-        said.textContent = "";
-      }, 3200);
+      copyTimer = setTimeout(resetCopies, 3200);
     });
   }
 
   if (!still.matches) {
     const root = document.documentElement;
-    root.classList.add("live");
     const $ = (selector) => document.querySelector(selector);
     const beats = [...document.querySelectorAll("[data-beat]")];
     const pan = $(".pan");
@@ -72,6 +89,9 @@
     });
     stones.sort((a, b) => a.size - b.size);
     const golds = [{ angle: 3.9, radius: 0.5, size: 0.2 }, { angle: 0.7, radius: 0.46, size: 0.2 }];
+    assert(beats.length === 8, "The keyframes expect eight sections");
+    assert(nuggets.length === golds.length, "Each gold needs a nugget to land on");
+    root.classList.add("live");
 
     const sprites = [];
     const CELL = 128;
@@ -89,15 +109,6 @@
     sheet.src = "assets/stones.svg";
 
     let track, W, H, unit, narrow, tops, ends, gripAt, nuggetAt, keys, ratio;
-    const place = (element) => {
-      let x = 0, y = 0, node = element;
-      while (node) {
-        x += node.offsetLeft;
-        y += node.offsetTop;
-        node = node.offsetParent;
-      }
-      return { x: x + element.offsetWidth / 2, y: y + element.offsetHeight / 2, w: element.offsetWidth };
-    };
     const measure = () => {
       W = root.clientWidth;
       H = innerHeight;
@@ -290,7 +301,7 @@
         const landed = reach === 1 || (narrow && t >= 5);
         if (nugget.classList.contains("here") !== landed) nugget.classList.toggle("here", landed);
         const fall = span(t, 0.9 + i * 0.1, 1.08 + i * 0.1);
-        if (landed || fall === 0 || !nugget.complete) return;
+        if (landed || fall === 0 || nugget.naturalWidth === 0) return;
         const settled = Math.min(R, H * (narrow ? 0.48 : 0.7));
         const drop = 1 - fall * fall;
         const free = gold.angle + rot * 1.1;

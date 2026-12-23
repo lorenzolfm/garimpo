@@ -182,6 +182,7 @@ details .button { font-size: 1.35rem; margin-bottom: 18px; }
 footer { color: var(--cream); background: var(--ink); padding: 10px var(--side) 40px; }
 footer p { display: flex; flex-wrap: wrap; gap: 8px 30px; }
 
+@media (scripting: none) { [data-copy] { display: none; } }
 .live .still { display: none; }
 @media (scripting: enabled) and (prefers-reduced-motion: no-preference) { .still { display: none; } }
 .live .wash { display: block; position: fixed; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
@@ -212,7 +213,7 @@ footer p { display: flex; flex-wrap: wrap; gap: 8px 30px; }
 .live .hammock { width: auto; height: 46svh; bottom: 4svh; left: 46%; }
 .live .siesta .ground { bottom: -21svh; }
 .live .swirl .stage { display: grid; place-items: center; }
-.live .swirl .words { max-width: 700px; }
+.live .swirl .words { max-width: min(700px, 64svh + 4vw + 2 * var(--side)); }
 .live .left { display: block; }
 .live .stars { top: 22svh; }
 .live .siesta .machines { bottom: 15svh; }
