@@ -4,6 +4,7 @@ mod audited;
 mod ci;
 mod data_sources;
 mod domain;
+mod loops;
 mod machine_cache;
 mod nar_upload;
 mod observability;
@@ -128,6 +129,7 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let observability = crate::grpc::observability::Observability { state: state.clone() };
     let analyst = crate::grpc::analyses::Analyst { state: state.clone() };
     let project_analysis = crate::grpc::analyses::ProjectAnalysis { state: state.clone() };
+    let loops = crate::grpc::loops::Loops { state: state.clone() };
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
     crate::grpc::whole::public::routes(
         Ci,
@@ -141,6 +143,7 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         observability,
         analyst,
         project_analysis,
+        loops,
         machine_cache,
     )
 }

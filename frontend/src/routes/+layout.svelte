@@ -15,6 +15,7 @@
     type NavSectionHref,
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
+  import { SUGGESTION_SHORTCUTS } from "$lib/loops";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
@@ -477,6 +478,10 @@
       <rect width="7" height="5" x="14" y="3" rx="1" />
       <rect width="7" height="9" x="14" y="12" rx="1" />
       <rect width="7" height="5" x="3" y="16" rx="1" />
+    {:else if icon === "inbox"}
+      <path d="M22 12h-6l-2 3h-4l-2-3H2" />
+      <path d="M2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6" />
+      <path d="M2 12 5.5 5a2 2 0 0 1 1.8-1h9.4a2 2 0 0 1 1.8 1l3.5 7" />
     {:else if icon === "projects"}
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
     {:else if icon === "machines"}
@@ -1050,6 +1055,26 @@
                   </kbd>
                 </dd>
               </div>
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Suggestions
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each SUGGESTION_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
             </dl>
           </div>
 

@@ -8,6 +8,9 @@ const fn widened(count: u16) -> usize {
 const PROBES_MAX: usize = widened(database::queries::analyses::PROPOSALS_PER_ANALYSIS_MAX);
 const INSIGHTS_MAX: usize = widened(database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX);
 const EVIDENCE_MAX: usize = widened(database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX);
+const SUGGESTIONS_MAX: usize = widened(database::queries::analyses::SUGGESTIONS_PER_ANALYSIS_MAX);
+const OPTIONS_MAX: usize = widened(database::queries::suggestions::OPTIONS_MAX);
+const CITED_MAX: usize = widened(database::queries::suggestions::EVIDENCE_PER_SUGGESTION_MAX);
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -69,10 +72,67 @@ pub struct Label {
     pub value: String,
 }
 
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suggested {
+    pub summary: String,
+    pub suggestions: Vec<Suggestion>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Suggestion {
+    pub title: String,
+    pub problem: String,
+    pub impact: String,
+    pub options: Vec<Choice>,
+    pub recommended: usize,
+    pub signals: Vec<CitedSignal>,
+    pub runs: Vec<CitedRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Choice {
+    pub title: String,
+    pub summary: String,
+    pub impact: String,
+    pub scope: String,
+    pub risk: String,
+    pub risk_level: String,
+    pub brief: String,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CitedSignal {
+    pub note: String,
+    pub evidence: Evidence,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CitedRun {
+    pub run_public_id: String,
+    pub note: String,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Answer {
     Observed(Observed),
     Investigated(Investigated),
+    Suggested(Suggested),
+}
+
+impl Answer {
+    #[must_use]
+    pub fn summary(&self) -> &str {
+        match self {
+            Self::Observed(observed) => &observed.summary,
+            Self::Investigated(investigated) => &investigated.summary,
+            Self::Suggested(suggested) => &suggested.summary,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,11 +172,117 @@ pub fn parse(
             }
             Ok(Answer::Investigated(investigated))
         },
+        database::types::analyses::AnalysisKind::Suggest => {
+            let suggested: Suggested = serde_json::from_str(json).map_err(mismatch)?;
+            if suggested.suggestions.len() > SUGGESTIONS_MAX {
+                return Err(InvalidAnswer("the result has more than 5 suggestions"));
+            }
+            let cites_too_much = |suggestion: &Suggestion| {
+                suggestion.signals.len() > CITED_MAX || suggestion.runs.len() > CITED_MAX
+            };
+            if suggested.suggestions.iter().any(cites_too_much) {
+                return Err(InvalidAnswer("a suggestion cites more than 8 signals or runs"));
+            }
+            Ok(Answer::Suggested(suggested))
+        },
     }
 }
 
 fn labels<T: Copy>(all: &[T], label: impl Fn(T) -> &'static str) -> Vec<&'static str> {
     all.iter().map(|value| label(*value)).collect()
+}
+
+fn evidence_schema() -> serde_json::Value {
+    let measures = labels(
+        database::types::analyses::EvidenceMeasure::ALL,
+        database::types::analyses::EvidenceMeasure::label,
+    );
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["result_id", "measure", "series", "value"],
+        "properties": {
+            "result_id": { "type": "string" },
+            "measure": { "type": "string", "enum": measures },
+            "series": { "type": "array", "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["name", "value"],
+                "properties": {
+                    "name": { "type": "string" },
+                    "value": { "type": "string" }
+                }
+            } },
+            "value": { "type": "number" }
+        }
+    })
+}
+
+fn suggested_schema() -> serde_json::Value {
+    let levels = labels(
+        database::types::loops::SuggestionLevel::ALL,
+        database::types::loops::SuggestionLevel::label,
+    );
+    let option = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "summary", "impact", "scope", "risk", "risk_level", "brief"],
+        "properties": {
+            "title": { "type": "string" },
+            "summary": { "type": "string" },
+            "impact": { "type": "string" },
+            "scope": { "type": "string" },
+            "risk": { "type": "string" },
+            "risk_level": { "type": "string", "enum": levels },
+            "brief": { "type": "string" }
+        }
+    });
+    let signal = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["note", "evidence"],
+        "properties": { "note": { "type": "string" }, "evidence": evidence_schema() }
+    });
+    let run = serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["run_public_id", "note"],
+        "properties": {
+            "run_public_id": { "type": "string" },
+            "note": { "type": "string" }
+        }
+    });
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "suggestions"],
+        "properties": {
+            "summary": { "type": "string" },
+            "suggestions": { "type": "array", "maxItems": SUGGESTIONS_MAX, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "title", "problem", "impact", "options", "recommended", "signals", "runs"
+                ],
+                "properties": {
+                    "title": { "type": "string" },
+                    "problem": { "type": "string" },
+                    "impact": { "type": "string", "enum": levels },
+                    "options": {
+                        "type": "array",
+                        "minItems": database::queries::suggestions::OPTIONS_MIN,
+                        "maxItems": OPTIONS_MAX,
+                        "items": option
+                    },
+                    "recommended": {
+                        "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1
+                    },
+                    "signals": { "type": "array", "maxItems": CITED_MAX, "items": signal },
+                    "runs": { "type": "array", "maxItems": CITED_MAX, "items": run }
+                }
+            } }
+        }
+    })
 }
 
 #[must_use]
@@ -178,10 +344,6 @@ pub fn schema(kind: database::types::analyses::AnalysisKind) -> serde_json::Valu
             })
         },
         database::types::analyses::AnalysisKind::Investigate => {
-            let measures = labels(
-                database::types::analyses::EvidenceMeasure::ALL,
-                database::types::analyses::EvidenceMeasure::label,
-            );
             serde_json::json!({
                 "type": "object",
                 "additionalProperties": false,
@@ -197,29 +359,16 @@ pub fn schema(kind: database::types::analyses::AnalysisKind) -> serde_json::Valu
                             "title": { "type": "string" },
                             "summary": { "type": "string" },
                             "action": { "type": "string" },
-                            "evidence": { "type": "array", "maxItems": EVIDENCE_MAX, "items": {
-                                "type": "object",
-                                "additionalProperties": false,
-                                "required": ["result_id", "measure", "series", "value"],
-                                "properties": {
-                                    "result_id": { "type": "string" },
-                                    "measure": { "type": "string", "enum": measures },
-                                    "series": { "type": "array", "items": {
-                                        "type": "object",
-                                        "additionalProperties": false,
-                                        "required": ["name", "value"],
-                                        "properties": {
-                                            "name": { "type": "string" },
-                                            "value": { "type": "string" }
-                                        }
-                                    } },
-                                    "value": { "type": "number" }
-                                }
-                            } }
+                            "evidence": {
+                                "type": "array",
+                                "maxItems": EVIDENCE_MAX,
+                                "items": evidence_schema()
+                            }
                         }
                     } }
                 }
             })
         },
+        database::types::analyses::AnalysisKind::Suggest => suggested_schema(),
     }
 }

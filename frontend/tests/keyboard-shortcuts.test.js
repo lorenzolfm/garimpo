@@ -84,6 +84,7 @@ describe("keyboard shortcut router", () => {
   it("routes all 10 g-chords to their matching section paths", () => {
     const expectedChords = [
       ["o", "/"],
+      ["b", "/inbox"],
       ["p", "/projects"],
       ["m", "/machines"],
       ["r", "/runs"],
@@ -421,10 +422,10 @@ describe("keyboard shortcut router", () => {
     assert.deepEqual(selectorsQueried, ["input, textarea, select"]);
   });
 
-  it("partitions NAV_SECTIONS into six primary and four secondary links", () => {
+  it("partitions NAV_SECTIONS into seven primary and four secondary links", () => {
     assert.deepEqual(
       shortcuts.PRIMARY_NAV_SECTIONS.map((s) => s.href),
-      ["/", "/projects", "/machines", "/runs", "/schedule", "/insights"],
+      ["/", "/inbox", "/projects", "/machines", "/runs", "/schedule", "/insights"],
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
