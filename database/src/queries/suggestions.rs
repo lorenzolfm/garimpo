@@ -50,6 +50,7 @@ pub struct Suggestion {
     pub outcome_note: Option<crate::types::analyses::AnalystProse>,
     pub created_at: time::OffsetDateTime,
     pub state_changed_at: time::OffsetDateTime,
+    pub chosen_version_id: Option<crate::types::DesignVersionId>,
 }
 
 #[derive(
@@ -147,6 +148,7 @@ pub struct Detail {
     pub signals: Vec<SignalEvidence>,
     pub runs: Vec<RunEvidence>,
     pub events: Vec<Event>,
+    pub design: Option<crate::queries::designs::Design>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -164,9 +166,10 @@ pub struct NewSuggestion {
     pub recommended: usize,
     pub signals: Vec<SignalEvidence>,
     pub runs: Vec<CitedRun>,
+    pub design: Option<crate::queries::designs::NewDesign>,
 }
 
-fn position(index: usize) -> crate::types::NonNegativeSmallint {
+pub(crate) fn position(index: usize) -> crate::types::NonNegativeSmallint {
     i16::try_from(index)
         .ok()
         .and_then(|index| crate::types::NonNegativeSmallint::try_from(index).ok())
@@ -198,7 +201,7 @@ pub async fn insert(
         analysis.loop_id.unwrap_or_else(|| unreachable!("only the run of a loop suggests"));
     assert!((OPTIONS_MIN..=usize::from(OPTIONS_MAX)).contains(&new.options.len()));
     assert!(new.recommended < new.options.len());
-    assert!(!(new.signals.is_empty() && new.runs.is_empty()));
+    assert!(!new.signals.is_empty() || !new.runs.is_empty() || new.design.is_some());
     let state = crate::types::loops::SuggestionState::New;
     let now = connection.now();
     let id: crate::types::SuggestionId = diesel::insert_into(crate::schema::suggestions::table)
@@ -285,6 +288,10 @@ pub async fn insert(
             .values(rows)
             .execute_exact(connection, new.runs.len())
             .await?;
+    }
+    if let Some(design) = &new.design {
+        assert_eq!(design.versions.len(), new.options.len());
+        crate::queries::designs::insert(connection, analysis, id, design).await?;
     }
     record(connection, id, state).await
 }
@@ -395,6 +402,18 @@ pub async fn count_by_state(
     Ok(counts)
 }
 
+pub async fn get_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::SuggestionId,
+) -> Result<Option<Detail>, crate::Error> {
+    let public_id: crate::types::Uuidv7 = crate::schema::suggestions::table
+        .filter(crate::schema::suggestions::id.eq(id))
+        .select(crate::schema::suggestions::public_id)
+        .load_one(connection)
+        .await?;
+    get(connection, public_id).await
+}
+
 async fn listed(
     connection: &mut crate::ReadConnection<'_>,
     public_id: crate::types::Uuidv7,
@@ -449,10 +468,11 @@ pub async fn get(
         .load_up_to(connection, const { nonzero(EVENTS_LISTED_MAX) })
         .await?;
     events.reverse();
-    Ok(Some(Detail { listed, options, signals, runs, events }))
+    let design = crate::queries::designs::get(connection, id).await?;
+    Ok(Some(Detail { listed, options, signals, runs, events, design }))
 }
 
-async fn locked(
+pub(crate) async fn locked(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,
 ) -> Result<Option<Suggestion>, crate::Error> {
@@ -470,6 +490,9 @@ pub enum ReserveOutcome {
     Reserved { detail: Box<Detail>, until: time::OffsetDateTime },
     NotFound,
     NoSuchOption,
+    NeedsVersion,
+    NoSuchVersion,
+    NotAccessible,
     NotNew(crate::types::loops::SuggestionState),
     BeingStarted { until: time::OffsetDateTime },
 }
@@ -478,6 +501,7 @@ pub async fn reserve(
     connection: &mut crate::WriteConnection<'_>,
     public_id: crate::types::Uuidv7,
     option: usize,
+    version: Option<crate::types::Uuidv7>,
 ) -> Result<ReserveOutcome, crate::Error> {
     let Some(found) = locked(connection, public_id).await? else {
         return Ok(ReserveOutcome::NotFound);
@@ -494,6 +518,19 @@ pub async fn reserve(
     };
     if option >= detail.options.len() {
         return Ok(ReserveOutcome::NoSuchOption);
+    }
+    match (&detail.design, version) {
+        (None, None) => {},
+        (Some(_), None) => return Ok(ReserveOutcome::NeedsVersion),
+        (None, Some(_)) => return Ok(ReserveOutcome::NoSuchVersion),
+        (Some(design), Some(version)) => {
+            let picked = design.version(version).filter(|found| found.position == position(option));
+            match picked {
+                None => return Ok(ReserveOutcome::NoSuchVersion),
+                Some(picked) if !picked.accessible => return Ok(ReserveOutcome::NotAccessible),
+                Some(_) => {},
+            }
+        },
     }
     let until = now + HANDOFF_LASTS;
     diesel::update(
@@ -534,6 +571,7 @@ pub async fn release(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filed {
     pub option: usize,
+    pub version_id: Option<crate::types::DesignVersionId>,
     pub issue_number: crate::types::PositiveInteger,
     pub issue_url: crate::types::loops::GithubIssueUrl,
 }
@@ -556,6 +594,7 @@ pub async fn start(
         crate::schema::suggestions::state.eq(state),
         crate::schema::suggestions::handoff_until.eq(None::<time::OffsetDateTime>),
         crate::schema::suggestions::chosen_position.eq(Some(position(filed.option))),
+        crate::schema::suggestions::chosen_version_id.eq(filed.version_id),
         crate::schema::suggestions::issue_number.eq(Some(filed.issue_number)),
         crate::schema::suggestions::issue_url.eq(Some(&filed.issue_url)),
         crate::schema::suggestions::state_changed_at.eq(now),
@@ -563,6 +602,7 @@ pub async fn start(
     .execute_at_most_one(connection)
     .await?;
     if started {
+        crate::queries::analyses::cancel_revisions(connection, id).await?;
         record(connection, id, state).await?;
     }
     Ok(started)
@@ -604,6 +644,7 @@ pub async fn dismiss(
     ))
     .execute_one(connection)
     .await?;
+    crate::queries::analyses::cancel_revisions(connection, found.id).await?;
     record(connection, found.id, state).await?;
     Ok(AnswerOutcome::Answered)
 }

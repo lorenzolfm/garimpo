@@ -702,6 +702,7 @@ export async function createPairingToken(
   }
   return {
     machineName: input.machineName,
+    labels: [...input.labels],
     tokenId: response.tokenId.toString(),
     token: response.token,
     expiresAt,

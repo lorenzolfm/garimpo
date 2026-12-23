@@ -12,18 +12,21 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
+    SegmentedToggle,
     Select,
     StatusBadge,
     SurfaceCard,
     TabList,
     TextInput,
     type DataTableColumns,
+    type SegmentedToggleOption,
   } from "$lib/components/ui";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
-    DEFAULT_WORKER_SERVER_URL,
     CODE_PROJECTS_INPUT_MAX,
     CODE_RULE_DEFAULT,
+    DEFAULT_WORKER_SERVER_URL,
+    DEPLOY_WORKER_LABEL,
     LABELS_INPUT_MAX,
     MACOS_ALWAYS_ON_AC_COMMANDS,
     MACOS_ALWAYS_ON_ALL_COMMANDS,
@@ -32,6 +35,7 @@
     PAIRING_TTL_DEFAULT,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
+    applyDeployLabel,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
@@ -42,15 +46,18 @@
     formatRelativeTime,
     formatWorkerBudget,
     formatWorkerHeadroom,
+    hasDeployLabel,
     isHttpsServerUrl,
     isPairingTokenExpired,
     nextRevokeFocusTargetId,
+    pairingWorkerMode,
     parseWorkerServerUrl,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
     type OnboardingPreset,
     type PairingTokenView,
+    type PairingWorkerMode,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
@@ -67,6 +74,11 @@
     { label: "Labels", class: "whitespace-nowrap" },
     { label: "Heartbeat", class: "whitespace-nowrap" },
     { label: "Actions", align: "right", class: "whitespace-nowrap" },
+  ];
+
+  const pairingModeOptions: readonly SegmentedToggleOption<PairingWorkerMode>[] = [
+    { value: "standard", label: "Standard worker" },
+    { value: "deploy", label: "Deploy worker (secrets)" },
   ];
 
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
@@ -168,7 +180,18 @@
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
-  let pairLabels = $state(untrack(() => (failure?.action === "pair" ? failure.values.labels : "")));
+  let pairLabels = $state(
+    untrack(() => {
+      if (failure?.action === "pair") {
+        return failure.values.labels;
+      }
+      if (form?.action === "pair" && form.ok) {
+        return nextPairLabels(form.pairing);
+      }
+      return data.controls?.preset === "deploy" ? DEPLOY_WORKER_LABEL : "";
+    }),
+  );
+  const pairingMode = $derived(pairingWorkerMode(pairLabels));
   let pairCodeRule = $state<string>(
     untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
   );
@@ -230,6 +253,14 @@
     }
   }
 
+  function nextPairLabels(issued: PairingTokenView): string {
+    return hasDeployLabel(issued.labels) ? DEPLOY_WORKER_LABEL : "";
+  }
+
+  function handlePairingModeChange(mode: PairingWorkerMode) {
+    pairLabels = applyDeployLabel(pairLabels, mode === "deploy");
+  }
+
   function cancelActiveRow() {
     const targetId = row ? `${row.kind}-btn-${row.id}` : null;
     row = null;
@@ -253,8 +284,9 @@
     cancelActiveRow();
   }
 
-  function mintFreshToken(machineName: string) {
-    pairMachineName = machineName;
+  function mintFreshToken(issued: PairingTokenView) {
+    pairMachineName = issued.machineName;
+    pairLabels = issued.labels.join(", ");
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -332,8 +364,11 @@
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
+              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
+                setupPlatform = "cli";
+              }
               pairMachineName = "";
-              pairLabels = "";
+              pairLabels = nextPairLabels(result.data.pairing);
               pairCodeRule = CODE_RULE_DEFAULT.kind;
               pairCodeProjects = "";
               pairTtl = PAIRING_TTL_DEFAULT;
@@ -469,8 +504,17 @@
   {#if pairingPanelOpen}
     <section id="pairing-panel" aria-label="Create pairing token">
       <SurfaceCard as="div" padding="sm" class="space-y-4">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-3">
           <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
+          <SegmentedToggle
+            label="Worker mode"
+            hideLabel
+            tone="accent"
+            options={pairingModeOptions}
+            value={pairingMode}
+            disabled={pending?.action === "pair"}
+            onchange={handlePairingModeChange}
+          />
         </div>
 
         <form
@@ -493,7 +537,7 @@
               size="sm"
               mono
               required
-              placeholder="homelab-3"
+              placeholder={pairingMode === "deploy" ? "deploy-linux-1" : "homelab-3"}
               maxlength={WORKER_NAME_SIZE_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairMachineName}
@@ -513,7 +557,7 @@
               type="text"
               size="sm"
               mono
-              placeholder="homelab, nix"
+              placeholder={pairingMode === "deploy" ? "deploy, nix" : "homelab, nix"}
               maxlength={LABELS_INPUT_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairLabels}
@@ -594,16 +638,35 @@
           </div>
         </form>
 
+        {#if pairingMode === "deploy"}
+          <AlertBanner tone="warning">
+            Deploy workers run only secret-bearing steps on Linux and are isolated from ordinary
+            jobs. Pass <code class={inlineCodeClass}>--label deploy</code> on every start and keep
+            <code class={inlineCodeClass}>services.garimpo-worker.caches</code> empty.
+          </AlertBanner>
+        {/if}
+
         {#if failure?.action === "pair"}
           <AlertBanner tone="error">{failure.problem}</AlertBanner>
         {/if}
 
         {#if pairingToken}
           {@const issued = pairingToken}
+          {@const issuedHasDeploy = hasDeployLabel(issued.labels)}
+          {@const setupPlatformItems = issuedHasDeploy
+            ? WORKER_SETUP_PLATFORMS.map((platform) =>
+                platform.id === "darwin" ? { ...platform, warning: true } : platform,
+              )
+            : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
           {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
+            ? buildWorkerSetupSnippets(
+                issued.machineName,
+                parsedServerUrl.value,
+                onboardingPreset,
+                issued.labels,
+              )
             : null}
           <div
             role="group"
@@ -656,7 +719,7 @@
                     variant="primary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => mintFreshToken(issued.machineName)}
+                    onclick={() => mintFreshToken(issued)}
                     class="font-mono"
                   >
                     Mint fresh token
@@ -749,7 +812,7 @@
 
               <TabList
                 label="Worker setup platform"
-                items={WORKER_SETUP_PLATFORMS}
+                items={setupPlatformItems}
                 bind:value={setupPlatform}
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
@@ -872,6 +935,14 @@
                 hidden={setupPlatform !== "darwin"}
                 class="space-y-3"
               >
+                {#if issuedHasDeploy}
+                  <AlertBanner tone="warning" title="macOS workers fail secret-bearing steps">
+                    Secret-bearing steps require Linux for leftover-process cleanup and fail on
+                    macOS (<code class={inlineCodeClass}>nix-darwin</code>) workers. Use the Linux
+                    CLI or NixOS setup tab for a
+                    <code class={inlineCodeClass}>--label deploy</code> worker.
+                  </AlertBanner>
+                {/if}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -1045,7 +1116,7 @@
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
@@ -1090,6 +1161,24 @@
               Offline
             </dt>
             <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.offline}</dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt
+              class={[
+                "font-mono text-[11px] uppercase tracking-wider",
+                fleet.deployWorkers === 0 ? "text-status-warning-text" : "text-fg-secondary",
+              ]}
+            >
+              Deploy workers
+            </dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.deployWorkers > 0 ? "text-status-ok-text" : "text-status-warning-text",
+              ]}
+            >
+              {fleet.deployWorkers}
+            </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">

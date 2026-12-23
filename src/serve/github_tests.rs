@@ -5639,15 +5639,16 @@ event = ["pull_request"]
     ] {
         let run_id = accepted_run_id(&response);
         let result = tokio::time::timeout(WAIT_MAX, async {
-            let mut updates = control
-                .watch_run(crate::proto::WatchRunRequest { run_id })
-                .await
-                .unwrap()
-                .into_inner();
             loop {
-                let update = updates.message().await.unwrap().unwrap();
-                if update.run.as_ref().unwrap().finished_at.is_some() {
-                    return update;
+                let mut updates = control
+                    .watch_run(crate::proto::WatchRunRequest { run_id })
+                    .await
+                    .unwrap()
+                    .into_inner();
+                while let Some(update) = updates.message().await.unwrap() {
+                    if update.run.as_ref().unwrap().finished_at.is_some() {
+                        return update;
+                    }
                 }
             }
         })

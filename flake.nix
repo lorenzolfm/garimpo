@@ -53,6 +53,7 @@
             ./proto
             ./.env
             ./migrations
+            ./analyst/src/browser
           ];
 
           src = pkgs.lib.fileset.toSource {

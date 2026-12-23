@@ -23,6 +23,7 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;
+pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
