@@ -291,19 +291,19 @@ describe("CopyButton", () => {
       errorMessage: "Could not copy secret key",
     };
 
-    for (const field of [
-      "label",
-      "copiedLabel",
-      "failedLabel",
-      "statusMessage",
-      "errorMessage",
-      "ariaLabel",
-      "copiedAriaLabel",
-      "failedAriaLabel",
-    ]) {
+    for (const field of ["label", "copiedLabel", "failedLabel", "statusMessage", "errorMessage"]) {
       assert.throws(
         () => render(CopyButton, { props: { ...baseProps, [field]: "   " } }).body,
         new RegExp(`CopyButton ${field} must be non-empty`),
+      );
+    }
+
+    const ariaLabels = { idle: "Copy key", copied: "Copied key", failed: "Copy failed for key" };
+    for (const state of ["idle", "copied", "failed"]) {
+      const props = { ...baseProps, ariaLabels: { ...ariaLabels, [state]: "   " } };
+      assert.throws(
+        () => render(CopyButton, { props }).body,
+        new RegExp(`CopyButton ariaLabels\\.${state} must be non-empty`),
       );
     }
   });
@@ -315,9 +315,11 @@ describe("CopyButton", () => {
         label: "Copy TOML",
         variant: "primary",
         size: "sm",
-        ariaLabel: "Copy TOML snippet for lorenzolfm/garimpo",
-        copiedAriaLabel: "Copied TOML snippet for lorenzolfm/garimpo",
-        failedAriaLabel: "Copy failed for lorenzolfm/garimpo",
+        ariaLabels: {
+          idle: "Copy TOML snippet for lorenzolfm/garimpo",
+          copied: "Copied TOML snippet for lorenzolfm/garimpo",
+          failed: "Copy failed for lorenzolfm/garimpo",
+        },
       },
     });
     assertCopyButtonMarkup(body, "Copy TOML");
@@ -327,12 +329,16 @@ describe("CopyButton", () => {
     assert.doesNotMatch(body, /bg-surface-subtle/);
   });
 
-  it("passes aria-label to the plain button only when ariaLabel is provided", () => {
+  it("passes aria-label to the plain button only when ariaLabels is provided", () => {
     const withAria = render(CopyButton, {
       props: {
         value: "SECRET",
         label: "Copy",
-        ariaLabel: "Copy secret token",
+        ariaLabels: {
+          idle: "Copy secret token",
+          copied: "Copied secret token",
+          failed: "Copy failed for secret token",
+        },
       },
     }).body;
     assertCopyButtonMarkup(withAria, "Copy");
@@ -400,14 +406,17 @@ describe("CopyButton state machine and async controller", () => {
     assert.deepEqual(copyButton.resolveCopyButtonView("idle", sampleLabels), {
       buttonText: "Copy secret",
       statusText: "",
+      ariaLabel: undefined,
     });
     assert.deepEqual(copyButton.resolveCopyButtonView("copied", sampleLabels), {
       buttonText: "Copied",
       statusText: "Secret key copied",
+      ariaLabel: undefined,
     });
     assert.deepEqual(copyButton.resolveCopyButtonView("failed", sampleLabels), {
       buttonText: "Copy failed",
       statusText: "Could not copy secret key",
+      ariaLabel: undefined,
     });
     assert.throws(
       () => copyButton.resolveCopyButtonView(/** @type {any} */ ("pending"), sampleLabels),
@@ -415,12 +424,14 @@ describe("CopyButton state machine and async controller", () => {
     );
   });
 
-  it("resolves per-state aria-label overrides and falls back to idle ariaLabel", () => {
+  it("resolves the aria-label for each state", () => {
     const withPerStateAria = {
       ...sampleLabels,
-      ariaLabel: "Copy TOML snippet for org/alpha",
-      copiedAriaLabel: "Copied TOML snippet for org/alpha",
-      failedAriaLabel: "Copy failed for org/alpha",
+      ariaLabels: {
+        idle: "Copy TOML snippet for org/alpha",
+        copied: "Copied TOML snippet for org/alpha",
+        failed: "Copy failed for org/alpha",
+      },
     };
     assert.deepEqual(copyButton.resolveCopyButtonView("idle", withPerStateAria), {
       buttonText: "Copy secret",
@@ -437,19 +448,6 @@ describe("CopyButton state machine and async controller", () => {
       statusText: "Could not copy secret key",
       ariaLabel: "Copy failed for org/alpha",
     });
-
-    const withSharedAria = {
-      ...sampleLabels,
-      ariaLabel: "Copy secret token",
-    };
-    assert.equal(
-      copyButton.resolveCopyButtonView("copied", withSharedAria).ariaLabel,
-      "Copy secret token",
-    );
-    assert.equal(
-      copyButton.resolveCopyButtonView("failed", withSharedAria).ariaLabel,
-      "Copy secret token",
-    );
   });
 
   it("maps CopyButtonState and idle ButtonVariant to success and destructive feedback", () => {
@@ -517,15 +515,26 @@ describe("CopyButton state machine and async controller", () => {
     assert.equal(controller.getState(), "idle");
   });
 
-  it("handles unavailable clipboard, rejected writes, and sync throws", async () => {
+  it("handles unavailable clipboard, empty values, rejected writes, and sync throws", async () => {
     const failureCases = [
-      { name: "unavailable clipboard", writeText: undefined },
-      { name: "rejected promise", writeText: () => Promise.reject(new Error("denied")) },
+      { name: "unavailable clipboard", writeText: undefined, error: /API is unavailable/ },
+      {
+        name: "empty value",
+        value: "",
+        writeText: () => Promise.resolve(),
+        error: /Cannot copy an empty value/,
+      },
+      {
+        name: "rejected promise",
+        writeText: () => Promise.reject(new Error("denied")),
+        error: /denied/,
+      },
       {
         name: "synchronous throw",
         writeText: () => {
           throw new Error("sync failure");
         },
+        error: /sync failure/,
       },
     ];
 
@@ -545,9 +554,10 @@ describe("CopyButton state machine and async controller", () => {
         onError: (err) => errors.push(err),
       });
 
-      await controller.copy("SECRET-VALUE");
+      await controller.copy(testCase.value ?? "SECRET-VALUE");
       assert.deepEqual(states, ["failed"], testCase.name);
       assert.equal(errors.length, 1, testCase.name);
+      assert.match(String(errors[0]), testCase.error, testCase.name);
       assert.equal(timers.scheduled.size, 1, testCase.name);
 
       timers.fireAll();

@@ -5,11 +5,16 @@
     createCopyButtonController,
     resolveCopyButtonVariant,
     resolveCopyButtonView,
+    type CopyButtonAriaLabels,
+    type CopyButtonIdleVariant,
     type CopyButtonState,
   } from "$lib/copy-button";
-  import Button, { type ButtonVariant } from "./Button.svelte";
+  import Button from "./Button.svelte";
 
-  interface Props {
+  type Appearance =
+    { variant: CopyButtonIdleVariant; size?: "sm" | "md" } | { variant?: undefined; size?: never };
+
+  type Props = Appearance & {
     id?: string;
     value: string;
     label: string;
@@ -17,15 +22,11 @@
     failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
-    variant?: ButtonVariant;
-    size?: "sm" | "md";
-    ariaLabel?: string;
-    copiedAriaLabel?: string;
-    failedAriaLabel?: string;
+    ariaLabels?: CopyButtonAriaLabels;
     disabled?: boolean;
     canCopy?: () => boolean;
     class?: string;
-  }
+  };
 
   const DEFAULT_BUTTON_CLASS =
     "inline-flex min-h-7 items-center justify-center rounded-control border " +
@@ -42,9 +43,7 @@
     errorMessage = "Could not copy to clipboard",
     variant,
     size,
-    ariaLabel,
-    copiedAriaLabel,
-    failedAriaLabel,
+    ariaLabels,
     disabled = false,
     canCopy,
     class: className,
@@ -59,9 +58,7 @@
       failedLabel,
       statusMessage,
       errorMessage,
-      ariaLabel,
-      copiedAriaLabel,
-      failedAriaLabel,
+      ariaLabels,
     }),
   );
 
@@ -93,8 +90,10 @@
     };
   });
 
+  const valueSnapshot = $derived(value);
+
   $effect(() => {
-    void value;
+    void valueSnapshot;
     return () => {
       controller.reset();
     };

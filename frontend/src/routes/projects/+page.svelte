@@ -694,11 +694,13 @@
                 variant="secondary"
                 size="sm"
                 label="Copy command"
-                ariaLabel={`Copy garimpo-worker init command for ${activeStarterTemplate.label}`}
-                copiedAriaLabel={"Copied garimpo-worker init command for " +
-                  activeStarterTemplate.label}
-                failedAriaLabel={"Copy failed for garimpo-worker init command for " +
-                  activeStarterTemplate.label}
+                ariaLabels={{
+                  idle: `Copy garimpo-worker init command for ${activeStarterTemplate.label}`,
+                  copied: "Copied garimpo-worker init command for " + activeStarterTemplate.label,
+                  failed:
+                    "Copy failed for garimpo-worker init command for " +
+                    activeStarterTemplate.label,
+                }}
                 statusMessage={`Copied garimpo-worker init command (${activeStarterTemplate.id}).`}
                 errorMessage={"Unable to copy garimpo-worker init command " +
                   `(${activeStarterTemplate.id}).`}
@@ -712,10 +714,11 @@
                   variant="primary"
                   size="sm"
                   label="Copy ci.toml"
-                  ariaLabel={`Copy starter ci.toml for ${activeStarterTemplate.label}`}
-                  copiedAriaLabel={`Copied starter ci.toml for ${activeStarterTemplate.label}`}
-                  failedAriaLabel={"Copy failed for starter ci.toml for " +
-                    activeStarterTemplate.label}
+                  ariaLabels={{
+                    idle: `Copy starter ci.toml for ${activeStarterTemplate.label}`,
+                    copied: `Copied starter ci.toml for ${activeStarterTemplate.label}`,
+                    failed: "Copy failed for starter ci.toml for " + activeStarterTemplate.label,
+                  }}
                   statusMessage={`Copied starter ci.toml (${activeStarterTemplate.id}).`}
                   errorMessage={`Unable to copy starter ci.toml (${activeStarterTemplate.id}).`}
                 />
@@ -769,9 +772,11 @@
                       variant="primary"
                       size="sm"
                       label="Copy TOML"
-                      ariaLabel={`Copy TOML snippet for ${repo.repository}`}
-                      copiedAriaLabel={`Copied TOML snippet for ${repo.repository}`}
-                      failedAriaLabel={`Copy failed for ${repo.repository}`}
+                      ariaLabels={{
+                        idle: `Copy TOML snippet for ${repo.repository}`,
+                        copied: `Copied TOML snippet for ${repo.repository}`,
+                        failed: `Copy failed for ${repo.repository}`,
+                      }}
                       statusMessage={`Copied projects.toml snippet for ${repo.repository}.`}
                       errorMessage={`Unable to copy projects.toml snippet for ${repo.repository}.`}
                     />
