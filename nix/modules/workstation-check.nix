@@ -620,6 +620,7 @@ in
         last = queue_mutation("last")
         wait_for("the last run", lambda: tested_two(last))
         client = machine.succeed("${freezePodmanClient}", timeout=120).strip()
+        machine.succeed("systemctl stop garimpo-worker.timer")
         machine.succeed("systemctl stop --no-block garimpo-worker.service")
         time.sleep(2)
         machine.succeed(f"kill -CONT {client}")
