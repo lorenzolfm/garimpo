@@ -47,6 +47,7 @@ zstd = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 

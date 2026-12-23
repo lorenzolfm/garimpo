@@ -270,6 +270,29 @@ fn expand_command_spec(
     }
 }
 
+pub(crate) fn run_context_env(context: &crate::config::RunContext) -> Vec<(&'static str, String)> {
+    let mut vars = Vec::with_capacity(3);
+    vars.push(("GARIMPO_EVENT", context.event.as_str().to_owned()));
+    if !context.ref_name.is_empty() {
+        vars.push(("GARIMPO_REF", context.ref_name.clone()));
+    }
+    if let Some(short_ref) = context.short_ref_name() {
+        vars.push(("GARIMPO_REF_NAME", short_ref.to_owned()));
+    }
+    vars
+}
+
+pub(crate) fn extend_forwarded_env_keys<'a>(
+    forwarded: &mut Vec<String>,
+    keys: impl IntoIterator<Item = &'a str>,
+) {
+    for key in keys {
+        if !forwarded.iter().any(|existing| existing == key) {
+            forwarded.push(key.to_owned());
+        }
+    }
+}
+
 #[must_use]
 pub fn check_step_eligibility(
     step: &crate::config::StepConfig,
@@ -350,6 +373,7 @@ pub(crate) async fn execute_step_with_masker(
     }
 
     let is_container = matches!(step.sandbox, crate::config::SandboxMode::Container(_));
+    let context_env = run_context_env(context);
     let secret_keys: std::collections::BTreeSet<String> =
         resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
     let dispatch_env_keys: Vec<String> = context
@@ -363,14 +387,19 @@ pub(crate) async fn execute_step_with_masker(
                 && !step.env.keys().any(|env_key| env_key.as_str() == key)
         })
         .collect();
-    let forwarded_env_keys: Vec<String> = step
+    let mut forwarded_env_keys: Vec<String> = step
         .env
         .keys()
         .map(|k| k.as_str().to_owned())
         .chain(dispatch_env_keys)
         .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
-        .chain(crate::step_summary::StepSummaryWorkspace::forwarded_env_keys().map(str::to_owned))
         .collect();
+    extend_forwarded_env_keys(&mut forwarded_env_keys, ["CI", "GARIMPO"]);
+    extend_forwarded_env_keys(&mut forwarded_env_keys, context_env.iter().map(|(key, _)| *key));
+    extend_forwarded_env_keys(
+        &mut forwarded_env_keys,
+        crate::step_summary::StepSummaryWorkspace::forwarded_env_keys(),
+    );
 
     let recorder = crate::logs::BoundedLogRecorder::new(log_sink, config.log_budget);
     let max_attempts = step.max_attempts.get();
@@ -423,6 +452,9 @@ pub(crate) async fn execute_step_with_masker(
         scrubbed.insert_dispatch_inputs(&context.inputs, &secret_keys);
         if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
             scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
+        }
+        for (key, value) in &context_env {
+            scrubbed.set_worker_var(key, value.clone());
         }
         for (key, value) in summary_workspace.env_vars(is_container) {
             scrubbed.set_worker_var(key, value);
@@ -1112,6 +1144,130 @@ image = "alpine:3.21"
         assert!(container_inv.args.contains(&"GARIMPO_STEP_SUMMARY".to_owned()));
         assert!(container_inv.args.contains(&"GITHUB_STEP_SUMMARY".to_owned()));
         assert!(container_inv.args.contains(&"GARIMPO_ANNOTATIONS_DIR".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn injects_local_run_context_vars_and_forwards_to_container_sandbox() {
+        let temp = crate::nix::TempDirGuard::create("garimpo-step-context-test").unwrap();
+        let toml = r#"
+[[steps]]
+name = "dump-context"
+command = """
+printf 'CI=%s\n' "${CI:-<unset>}"
+printf 'GARIMPO=%s\n' "${GARIMPO:-<unset>}"
+printf 'GARIMPO_EVENT=%s\n' "${GARIMPO_EVENT:-<unset>}"
+printf 'GARIMPO_REF=%s\n' "${GARIMPO_REF:-<unset>}"
+printf 'GARIMPO_REF_NAME=%s\n' "${GARIMPO_REF_NAME:-<unset>}"
+"""
+
+[[steps]]
+name = "container-context"
+command = ["true"]
+[steps.sandbox]
+mode = "container"
+image = "alpine:3.21"
+"#;
+        let config = crate::config::CiConfig::parse_toml(toml).unwrap();
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let secrets = crate::secrets::SecretStore::new();
+
+        let cases = [
+            (crate::config::RunContext::push("refs/heads/main"), "push", "refs/heads/main", "main"),
+            (
+                crate::config::RunContext::push("refs/tags/v2.0.0"),
+                "tag",
+                "refs/tags/v2.0.0",
+                "v2.0.0",
+            ),
+            (
+                crate::config::RunContext::pull_request("refs/pull/19/head"),
+                "pull_request",
+                "refs/pull/19/head",
+                "refs/pull/19/head",
+            ),
+            (
+                crate::config::RunContext::workflow_dispatch(
+                    "refs/heads/release",
+                    std::collections::BTreeMap::new(),
+                ),
+                "workflow_dispatch",
+                "refs/heads/release",
+                "release",
+            ),
+            (
+                crate::config::RunContext {
+                    event: crate::config::TriggerEvent::Schedule,
+                    ref_name: String::new(),
+                    inputs: std::collections::BTreeMap::new(),
+                },
+                "schedule",
+                "<unset>",
+                "<unset>",
+            ),
+        ];
+
+        for (ctx, expected_event, expected_ref, expected_ref_name) in cases {
+            let sink = crate::logs::MemoryLogSink::new();
+            let outcome = crate::step::execute_step(
+                temp.path(),
+                &config.steps[0],
+                &ctx,
+                &exec_cfg,
+                &secrets,
+                &sink,
+            )
+            .await
+            .unwrap();
+            assert_eq!(outcome.status, crate::step::StepStatus::Succeeded);
+            let output = sink.stream_text(crate::logs::LogStream::Stdout);
+            assert!(output.contains("CI=true\n"), "output={output:?}");
+            assert!(output.contains("GARIMPO=true\n"), "output={output:?}");
+            assert!(
+                output.contains(&format!("GARIMPO_EVENT={expected_event}\n")),
+                "output={output:?}"
+            );
+            assert!(output.contains(&format!("GARIMPO_REF={expected_ref}\n")), "output={output:?}");
+            assert!(
+                output.contains(&format!("GARIMPO_REF_NAME={expected_ref_name}\n")),
+                "output={output:?}"
+            );
+        }
+
+        let fake_podman = temp.path().join("fake-podman");
+        std::fs::write(&fake_podman, "#!/bin/sh\nprintf '%s\\n' \"$@\"\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_podman, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let mut container_exec_cfg = exec_cfg;
+        container_exec_cfg.container_binary = fake_podman.display().to_string();
+        let container_sink = crate::logs::MemoryLogSink::new();
+        let container_ctx = crate::config::RunContext::push("refs/heads/main");
+        let container_outcome = crate::step::execute_step(
+            temp.path(),
+            &config.steps[1],
+            &container_ctx,
+            &container_exec_cfg,
+            &secrets,
+            &container_sink,
+        )
+        .await
+        .unwrap();
+        assert_eq!(container_outcome.status, crate::step::StepStatus::Succeeded);
+        let args: Vec<String> = container_sink
+            .stream_text(crate::logs::LogStream::Stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        for key in ["CI", "GARIMPO", "GARIMPO_EVENT", "GARIMPO_REF", "GARIMPO_REF_NAME"] {
+            assert!(
+                args.windows(2).any(|pair| pair[0] == "--env" && pair[1] == key),
+                "expected --env {key} in {args:?}"
+            );
+        }
     }
 
     #[tokio::test]
