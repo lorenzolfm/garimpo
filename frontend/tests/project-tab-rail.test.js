@@ -44,6 +44,7 @@ function makeProjectData(unackedCount = 0) {
     defaultBranch: "main",
     visibility: "private",
     enabled: true,
+    appVisible: true,
     mode: "gate",
     configSyncError: null,
     configSyncErrorAt: null,
@@ -52,6 +53,7 @@ function makeProjectData(unackedCount = 0) {
     project,
     fuzzTargetCount: 4,
     unacknowledgedCrashCount: unackedCount,
+    dispatchInputs: [],
   };
 }
 

@@ -153,6 +153,7 @@ describe("dispatch inputs helpers and modal", () => {
     });
 
     assert.match(body, /role="dialog"/);
+    assert.match(body, /action="\?\/run"/);
     assert.match(body, /Run garimpo/);
     assert.match(body, /lorenzolfm\/garimpo · Inputs from ci\.toml/);
     assert.match(body, /Dispatch inputs/);
@@ -483,6 +484,7 @@ describe("dispatch inputs helpers and modal", () => {
             defaultBranch: "main",
             visibility: "private",
             enabled: true,
+            appVisible: true,
             mode: "gate",
             configSyncError: null,
             configSyncErrorAt: null,

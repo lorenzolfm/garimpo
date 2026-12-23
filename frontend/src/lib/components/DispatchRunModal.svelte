@@ -313,6 +313,13 @@
                     : "The run could not be started. Please try again.";
                 return;
               }
+              if (result.type === "error") {
+                submitProblem =
+                  result.error instanceof Error && result.error.message.trim().length > 0
+                    ? result.error.message
+                    : "The run could not be started. Please try again.";
+                return;
+              }
               await update({ navigate: false });
               if (result.type === "redirect") {
                 onClose();

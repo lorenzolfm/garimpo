@@ -434,15 +434,6 @@
                       <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
                     </span>
                   {/if}
-                  <a
-                    href={`/projects/${project.slug}/fuzzing`}
-                    class="inline-flex items-center rounded-control border border-border-default
-                         bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium
-                         text-fg-secondary transition-colors hover:border-accent/50
-                         hover:text-accent"
-                  >
-                    Fuzzing
-                  </a>
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                   <a
@@ -458,28 +449,7 @@
                     <span aria-hidden="true" class="text-fg-muted">·</span>
                     <span>managed in git</span>
                   {/if}
-                  {#if project.trustedAuthors.length > 0}
-                    <span aria-hidden="true" class="text-fg-muted">·</span>
-                    <span class="font-mono text-fg-muted">
-                      trusted: {project.trustedAuthors.join(", ")}
-                    </span>
-                  {/if}
-                  {#if project.labels.length > 0}
-                    <span aria-hidden="true" class="text-fg-muted">·</span>
-                    <span class="font-mono text-fg-muted">
-                      labels: {project.labels.join(", ")}
-                    </span>
-                  {/if}
                 </div>
-                {#if project.mode === "shadow"}
-                  <p
-                    class="inline-block rounded-control border border-status-info-border
-                           bg-status-info-bg px-2.5 py-1 text-[11px] text-status-info-text"
-                  >
-                    Shadow mode: posts neutral GitHub checks immediately and yields worker priority
-                    to gating projects.
-                  </p>
-                {/if}
                 {#if status.kind === "app_access_needed"}
                   <p class="text-xs text-status-error-text">
                     Install the GitHub App on
@@ -532,17 +502,19 @@
                 {/if}
               </div>
 
-              <Button
-                type="button"
-                variant="secondary"
-                size="sm"
-                disabled={pending !== null || !project.enabled || !project.appVisible}
-                aria-haspopup="dialog"
-                aria-label={`Run ${project.slug}`}
-                onclick={() => openDispatchModal(project)}
-              >
-                Run…
-              </Button>
+              <div class="shrink-0">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending !== null || !project.enabled || !project.appVisible}
+                  aria-haspopup="dialog"
+                  aria-label={`Run ${project.slug}`}
+                  onclick={() => openDispatchModal(project)}
+                >
+                  Run…
+                </Button>
+              </div>
             </div>
           </li>
         {/each}
