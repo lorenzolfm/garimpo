@@ -53,7 +53,6 @@ function makeProjectData(unackedCount = 0) {
     project,
     fuzzTargetCount: 4,
     unacknowledgedCrashCount: unackedCount,
-    dispatchInputs: [],
   };
 }
 

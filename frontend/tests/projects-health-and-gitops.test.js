@@ -1012,7 +1012,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           },
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
-          dispatchInputs: [],
         },
         children: child,
       },
@@ -1044,7 +1043,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           },
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
-          dispatchInputs: [],
         },
         children: child,
       },
@@ -1072,7 +1070,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           },
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
-          dispatchInputs: [],
         },
         children: child,
       },
@@ -1084,16 +1081,16 @@ describe("projects page default-branch health and GitOps sync UI", () => {
   });
 });
 
-describe("project detail layout server loader dispatchInputs", () => {
-  it("loads appVisible and dispatchInputs with fallback on RPC error", async () => {
+describe("project detail layout server loader", () => {
+  it("reports appVisible without waiting for the dispatch inputs in ci.toml", async () => {
     const controlProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
     const runsProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
     const typesProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
-    const { DispatchInputType, GetDispatchInputsResponse } = controlProto;
+    const { GetDispatchInputsResponse } = controlProto;
     const { GetProjectFuzzSummaryResponse } = runsProto;
     const { ProjectMode, ProjectVisibility } = typesProto;
 
-    let failDispatchInputs = false;
+    let dispatchInputsCalls = 0;
     let projectVisible = true;
     const grpcServer = new Server();
     grpcServer.addService(
@@ -1150,22 +1147,8 @@ describe("project detail layout server loader dispatchInputs", () => {
           /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
-          if (failDispatchInputs) {
-            callback({ code: grpcStatus.UNAVAILABLE, details: "dispatch inputs unavailable" });
-            return;
-          }
-          const payload = GetDispatchInputsResponse.toBinary({
-            inputs: [
-              {
-                name: "environment",
-                inputType: DispatchInputType.CHOICE,
-                description: "Target environment",
-                defaultValue: "staging",
-                required: true,
-                options: ["staging", "production"],
-              },
-            ],
-          });
+          dispatchInputsCalls += 1;
+          const payload = GetDispatchInputsResponse.toBinary({ inputs: [] });
           callback(null, Buffer.from(payload));
         },
       },
@@ -1189,19 +1172,11 @@ describe("project detail layout server loader dispatchInputs", () => {
       );
       const loaded = await load({ params: { slug: "garimpo" } });
       assert.equal(loaded.project.appVisible, true);
-      assert.equal(loaded.dispatchInputs.length, 1);
-      assert.equal(loaded.dispatchInputs[0].name, "environment");
-
-      failDispatchInputs = true;
-      const fallback = await load({ params: { slug: "garimpo" } });
-      assert.equal(fallback.project.appVisible, true);
-      assert.equal(fallback.dispatchInputs, null);
 
       projectVisible = false;
-      failDispatchInputs = false;
       const invisible = await load({ params: { slug: "garimpo" } });
       assert.equal(invisible.project.appVisible, false);
-      assert.equal(invisible.dispatchInputs, null);
+      assert.equal(dispatchInputsCalls, 0);
     } finally {
       if (previousGrpcUrl === undefined) {
         delete process.env.GARIMPO_GRPC_URL;

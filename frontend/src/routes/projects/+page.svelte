@@ -10,7 +10,6 @@
     AlertBanner,
     Button,
     CopyButton,
-    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
@@ -97,26 +96,25 @@
     inputs: Record<string, string> | null;
     problem: string | null;
   };
-  function dispatchModalFromForm(submitted: ActionData): DispatchModalState | null {
-    if (submitted?.action !== "run" || !submitted.projectId || !submitted.problem) {
+
+  function dispatchModalFromForm(): DispatchModalState | null {
+    if (form?.action !== "run" || !form.projectId || !form.problem) {
       return null;
     }
-    const target = data.projects.find((candidate) => candidate.id === submitted.projectId);
+    const target = data.projects.find((candidate) => candidate.id === form.projectId);
     if (!target) {
       return null;
     }
     return {
       project: target,
-      branch: submitted.values?.branch ?? normalizeDefaultBranch(target.defaultBranch),
-      sha: submitted.values?.sha ?? "",
-      inputs: submitted.values?.inputs ?? null,
-      problem: submitted.problem,
+      branch: form.values?.branch ?? target.defaultBranch,
+      sha: form.values?.sha ?? "",
+      inputs: form.values?.inputs ?? null,
+      problem: form.problem,
     };
   }
-  let handledForm = untrack(() => form);
-  let dispatchModal = $state<DispatchModalState | null>(
-    untrack(() => dispatchModalFromForm(handledForm)),
-  );
+
+  let dispatchModal = $state<DispatchModalState | null>(untrack(() => dispatchModalFromForm()));
   const pollingPausedByForm = $derived(localFormOpen || dispatchModal !== null || pending !== null);
   let advancedOpen = $state(initialAdvanced);
   let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
@@ -244,7 +242,7 @@
   function openDispatchModal(project: DispatchRunProject) {
     dispatchModal = {
       project,
-      branch: normalizeDefaultBranch(project.defaultBranch),
+      branch: project.defaultBranch,
       sha: "",
       inputs: null,
       problem: null,
@@ -254,17 +252,6 @@
   function closeDispatchModal() {
     dispatchModal = null;
   }
-
-  $effect(() => {
-    if (form === handledForm) {
-      return;
-    }
-    handledForm = form;
-    const failedDispatch = dispatchModalFromForm(form);
-    if (failedDispatch !== null) {
-      dispatchModal = failedDispatch;
-    }
-  });
 
   function openStarterCiConfig() {
     if (starterTemplateId === "nix") {

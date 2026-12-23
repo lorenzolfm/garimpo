@@ -21,14 +21,13 @@
   const routeId = $derived(page.route.id);
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
-  const defaultBranch = $derived(normalizeDefaultBranch(data.project.defaultBranch ?? ""));
+  const defaultBranch = $derived(normalizeDefaultBranch(data.project.defaultBranch));
   const canDispatch = $derived(data.project.enabled && data.project.appVisible);
   const dispatchProject = $derived<DispatchRunProject>({
     id: data.project.id,
-    slug: data.project.slug,
+    slug,
     repository: data.project.repository,
     defaultBranch,
-    dispatchInputs: data.dispatchInputs ?? null,
   });
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
@@ -39,7 +38,6 @@
 
   $effect(() => {
     void slug;
-    void data.project.id;
     dispatchModalOpen = false;
     dispatchSubmitting = false;
   });

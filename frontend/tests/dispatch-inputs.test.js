@@ -326,7 +326,7 @@ describe("dispatch inputs helpers and modal", () => {
     );
   });
 
-  it("reports a branch as synced only when its inputs are loaded", () => {
+  it("accepts a submission only for the branch whose inputs are loaded", () => {
     assert.equal(runsLib.isDispatchBranchSynced("main", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("  main  ", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("feat/new", "main"), false);
@@ -337,6 +337,28 @@ describe("dispatch inputs helpers and modal", () => {
     assert.equal(runsLib.branchFromRefName("refs/pull/42/head"), null);
     assert.equal(runsLib.branchFromRefName("refs/tags/v1.0.0"), null);
     assert.equal(runsLib.branchFromRefName("refs/heads/"), null);
+  });
+
+  it("describes a failed or unexpected dispatch result", () => {
+    const location = "/projects";
+    const status = 500;
+    const fallback = "The run could not be started. Please try again.";
+    /** @param {Record<string, unknown> | undefined} data */
+    const failure = (data) =>
+      runsLib.dispatchFailureMessage({ type: "failure", status, data, location });
+    assert.equal(failure({ problem: "Queue full." }), "Queue full.");
+    assert.equal(failure({ problem: " " }), fallback);
+    assert.equal(failure({ problem: 7 }), fallback);
+    assert.equal(failure(undefined), fallback);
+
+    /** @param {Omit<App.Error, "status">} error */
+    const unexpected = (error) =>
+      runsLib.dispatchFailureMessage({ type: "error", error: { status, ...error } });
+    const message = "An unexpected error occurred.";
+    const errorId = /** @type {import("../src/lib/error-id").ErrorId} */ ("0123456789abcdef");
+    assert.equal(unexpected({ message }), message);
+    assert.equal(unexpected({ message, errorId }), `${message} Error reference: ${errorId}`);
+    assert.equal(unexpected({ message: "" }), fallback);
   });
 
   it("links live status and field helper descriptions via aria-live and aria-describedby", () => {
