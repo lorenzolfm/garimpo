@@ -1,3 +1,5 @@
+use base64::Engine as _;
+
 pub const NAME: &str = "claude";
 
 pub const READ_TOOLS: [&str; 14] = [
@@ -34,7 +36,7 @@ pub struct Claude {
     binary: String,
     model: Option<String>,
     environment: crate::harness::Environment,
-    work_root: crate::work_dir::WorkRoot,
+    work_root: std::sync::Arc<crate::work_dir::WorkRoot>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -116,9 +118,33 @@ fn microusd(usd: f64) -> Option<u64> {
     (0.0..=COST_USD_MAX).contains(&usd).then(|| (usd * 1_000_000.0).round() as u64)
 }
 
+fn events(stdout: &[u8]) -> Option<Vec<serde_json::Value>> {
+    if let Ok(events) = serde_json::from_slice(stdout) {
+        return Some(events);
+    }
+    let lines = stdout.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+    lines.map(|line| serde_json::from_slice(line).ok()).collect()
+}
+
+fn message(ask: &crate::harness::Ask<'_>) -> String {
+    let mut content = vec![serde_json::json!({ "type": "text", "text": ask.prompt })];
+    for image in ask.images {
+        let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
+        content.push(serde_json::json!({ "type": "text", "text": image.label }));
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/webp", "data": data }
+        }));
+    }
+    let message = serde_json::json!({
+        "type": "user", "message": { "role": "user", "content": content }
+    });
+    format!("{message}\n")
+}
+
 fn outcome(stdout: &[u8], now: std::time::Duration) -> crate::harness::Outcome {
     let failed = crate::harness::Outcome::Failed { usage: None };
-    let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(stdout) else {
+    let Some(events) = events(stdout) else {
         return failed;
     };
     let of_type = |kind: &'static str| events.iter().filter(move |event| event["type"] == kind);
@@ -171,13 +197,13 @@ fn allowed_tools() -> String {
 
 impl Claude {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         binary: String,
         model: Option<String>,
         environment: crate::harness::Environment,
-        work_root: crate::work_dir::WorkRoot,
+        work_root: impl Into<std::sync::Arc<crate::work_dir::WorkRoot>>,
     ) -> Self {
-        Self { binary, model, environment, work_root }
+        Self { binary, model, environment, work_root: work_root.into() }
     }
 
     fn command(&self, work_dir: &crate::work_dir::WorkDir) -> tokio::process::Command {
@@ -215,9 +241,12 @@ impl Claude {
             .arg("--no-session-persistence")
             .args(["--setting-sources", ""])
             .args(["--json-schema", ask.result_schema_json])
-            .args(["--output-format", "json"])
+            .args(["--output-format", if ask.images.is_empty() { "json" } else { "stream-json" }])
             .arg("--verbose")
             .args(["--max-turns", &ask.turns_max.to_string()]);
+        if !ask.images.is_empty() {
+            command.args(["--input-format", "stream-json"]);
+        }
         if let Some(model) = &self.model {
             command.args(["--model", model]);
         }
@@ -265,8 +294,8 @@ impl Claude {
             return refused;
         }
         let mut command = self.analysis(ask, &work_dir);
-        let ended =
-            crate::process::run(&mut command, ask.prompt.as_bytes(), OUTPUT_BYTES_MAX, &cancel);
+        let stdin = if ask.images.is_empty() { ask.prompt.to_owned() } else { message(ask) };
+        let ended = crate::process::run(&mut command, stdin.as_bytes(), OUTPUT_BYTES_MAX, &cancel);
         match ended.await {
             crate::process::End::Finished(finished) => {
                 let outcome = outcome(&finished.stdout, since_epoch());

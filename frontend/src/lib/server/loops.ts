@@ -1,12 +1,22 @@
 import type { AnalysisStateName } from "$lib/analyses";
+import type {
+  DesignCheckName,
+  DesignCommentView,
+  DesignGoalName,
+  DesignRegionView,
+  DesignScreenView,
+  DesignVersionView,
+  DesignView,
+  DesignViewportName,
+} from "$lib/design-canvas";
 import {
-  CONTEXT_KINDS,
   EVIDENCE_READS,
   LOOP_CADENCES,
   LOOP_READS,
   RUNS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MIN,
+  WRITABLE_CONTEXT_KINDS,
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
@@ -22,9 +32,11 @@ import {
   type SuggestionStateName,
   type SuggestionView,
 } from "$lib/loops";
-import { AnalysisFailure } from "$lib/proto/garimpo/v1/analyses";
+import { AnalysisFailure, DesignViewport } from "$lib/proto/garimpo/v1/analyses";
 import {
   ContextKind,
+  DesignCheck,
+  DesignGoal,
   InboxTray,
   LoopCadence,
   LoopRead,
@@ -32,6 +44,10 @@ import {
   SuggestionLevel,
   SuggestionOutcome,
   SuggestionState,
+  type Design,
+  type DesignComment,
+  type DesignScreen,
+  type DesignVersion,
   type InboxItem,
   type Loop,
   type LoopRun,
@@ -70,6 +86,25 @@ const KINDS: Partial<Record<ContextKind, ContextKindName>> = {
   [ContextKind.LINK]: "link",
   [ContextKind.NOTE]: "note",
   [ContextKind.INSTRUCTION]: "instruction",
+  [ContextKind.DESIGN_SYSTEM]: "design_system",
+};
+
+const VIEWPORTS: Partial<Record<DesignViewport, DesignViewportName>> = {
+  [DesignViewport.DESKTOP]: "desktop",
+  [DesignViewport.MOBILE]: "mobile",
+};
+
+const GOALS: Partial<Record<DesignGoal, DesignGoalName>> = {
+  [DesignGoal.CLARITY]: "clarity",
+  [DesignGoal.CONVERSION]: "conversion",
+  [DesignGoal.ACCESSIBILITY]: "accessibility",
+  [DesignGoal.CONSISTENCY]: "consistency",
+};
+
+const CHECKS: Partial<Record<DesignCheck, DesignCheckName>> = {
+  [DesignCheck.CONTRAST]: "contrast",
+  [DesignCheck.LABELS]: "labels",
+  [DesignCheck.FOCUS_ORDER]: "focus_order",
 };
 
 const SUGGESTION_STATES: Partial<Record<SuggestionState, SuggestionStateName>> = {
@@ -137,6 +172,7 @@ function settingsView(raw: LoopSettings): LoopSettingsView {
     reads: raw.reads.map((read) => named(READS, read, "LoopRead")),
     runsPerWeekMax: raw.runsPerWeekMax,
     tokensPerWeekMax: Number(raw.tokensPerWeekMax),
+    pageUrl: webUrl(raw.pageUrl),
   };
 }
 
@@ -289,6 +325,78 @@ export async function getLoop(token: string, loopPublicId: string) {
   };
 }
 
+function screenView(raw: DesignScreen): DesignScreenView {
+  if (raw.width === 0 || raw.height === 0) {
+    throw new InvalidResponseError("A screen in the response has no size");
+  }
+  return {
+    publicId: raw.publicId,
+    viewport: named(VIEWPORTS, raw.viewport, "DesignViewport"),
+    width: raw.width,
+    height: raw.height,
+  };
+}
+
+function commentView(raw: DesignComment): DesignCommentView {
+  return {
+    publicId: raw.publicId,
+    viewport: named(VIEWPORTS, raw.viewport, "DesignViewport"),
+    region: raw.region ?? null,
+    body: raw.body,
+    createdAt: iso(raw.createdAt),
+  };
+}
+
+function versionView(raw: DesignVersion): DesignVersionView {
+  return {
+    publicId: raw.publicId,
+    option: raw.option,
+    number: raw.number,
+    revisesNumber: raw.revisesNumber ?? null,
+    rationale: raw.rationale,
+    improves: raw.improves.map((goal) => named(GOALS, goal, "DesignGoal")),
+    html: raw.html,
+    css: raw.css,
+    accessible: raw.accessible,
+    findings: raw.findings.map((finding) => ({
+      check: named(CHECKS, finding.check, "DesignCheck"),
+      blocks: finding.blocks,
+      viewport: named(VIEWPORTS, finding.viewport, "DesignViewport"),
+      element: finding.element,
+      detail: finding.detail,
+    })),
+    screens: raw.screens.map(screenView),
+    comments: raw.comments.map(commentView),
+    issueTitle: raw.issueTitle,
+    issueBody: raw.issueBody,
+    createdAt: iso(raw.createdAt),
+  };
+}
+
+function designView(raw: Design): DesignView {
+  const system = present(raw.system, "design system");
+  return {
+    pageUrl: present(webUrl(raw.pageUrl) ?? undefined, "address of the page"),
+    capturedAt: iso(raw.capturedAt),
+    system: {
+      colors: system.colors,
+      fonts: system.fonts,
+      typeSizes: system.typeSizes,
+      spacing: system.spacing,
+      radii: system.radii,
+      components: system.components,
+      inconsistencies: system.inconsistencies,
+    },
+    screens: raw.screens.map(screenView),
+    comments: raw.comments.map(commentView),
+    versions: raw.versions.map(versionView),
+    revision: raw.revision ? runView(raw.revision) : null,
+    revisedVersion: raw.revisedVersionPublicId ?? null,
+    chosenVersion: raw.chosenVersionPublicId ?? null,
+    versionsPerOptionMax: raw.versionsPerOptionMax,
+  };
+}
+
 export async function getSuggestion(
   token: string,
   suggestionPublicId: string,
@@ -344,6 +452,7 @@ export async function getSuggestion(
     canFile: response.canFile,
     beingStarted: response.beingStarted,
     startWasInterrupted: response.startWasInterrupted,
+    design: response.design ? designView(response.design) : null,
   };
 }
 
@@ -355,6 +464,7 @@ function settingsMessage(settings: LoopSettingsView): LoopSettings {
     reads: settings.reads.map((read) => valueOf(READS, read)),
     runsPerWeekMax: settings.runsPerWeekMax,
     tokensPerWeekMax: BigInt(settings.tokensPerWeekMax),
+    pageUrl: settings.pageUrl ?? undefined,
   };
 }
 
@@ -435,6 +545,7 @@ export async function startSuggestion(
     option: number;
     issueTitle: string;
     issueBody: string;
+    designVersionPublicId?: string;
   },
 ) {
   const client = loops();
@@ -473,6 +584,76 @@ export async function reflectSuggestion(
   );
 }
 
+export async function getDesignScreen(
+  token: string,
+  suggestionPublicId: string,
+  screenPublicId: string,
+): Promise<Uint8Array> {
+  const client = loops();
+  const { imageWebp } = await unary(
+    client,
+    client.getDesignScreen,
+    { suggestionPublicId, screenPublicId },
+    { metadata: authMetadata(token) },
+  );
+  return imageWebp;
+}
+
+export interface NewDesignComment {
+  version: string | null;
+  viewport: DesignViewportName;
+  region: DesignRegionView | null;
+  body: string;
+}
+
+export async function commentOnDesign(
+  token: string,
+  suggestionPublicId: string,
+  comment: NewDesignComment,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.commentOnDesign,
+    {
+      suggestionPublicId,
+      versionPublicId: comment.version ?? undefined,
+      viewport: valueOf(VIEWPORTS, comment.viewport),
+      region: comment.region ?? undefined,
+      body: comment.body,
+    },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function removeDesignComment(
+  token: string,
+  suggestionPublicId: string,
+  commentPublicId: string,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.removeDesignComment,
+    { suggestionPublicId, commentPublicId },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function reviseDesign(
+  token: string,
+  suggestionPublicId: string,
+  versionPublicId: string,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.reviseDesign,
+    { suggestionPublicId, versionPublicId },
+    { metadata: authMetadata(token) },
+  );
+}
+
 export function loopsProblem(caught: unknown): { status: number; message: string } {
   const info = describeGrpcError(caught, { service: "control" });
   return { status: grpcStatusToHttp(info.code), message: info.message };
@@ -486,13 +667,17 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   const reads = LOOP_READS.map(({ id }) => id).filter((id) => asked.includes(id));
   const runsPerWeekMax = Number(readFormString(form, "runs_per_week_max"));
   const tokensPerWeekMax = Number(readFormString(form, "tokens_per_week_max"));
+  const pageUrl = readFormString(form, "page_url").trim();
   if (name === "" || objective === "") {
     return "Give the loop a name and an objective.";
   }
   if (cadence === undefined) {
     return "Choose how often the loop runs.";
   }
-  if (!reads.some((read) => EVIDENCE_READS.includes(read))) {
+  if (pageUrl !== "" && !pageUrl.startsWith("https://")) {
+    return "The page needs an https:// address.";
+  }
+  if (pageUrl === "" && !reads.some((read) => EVIDENCE_READS.includes(read))) {
     return "Let the loop read runs, fuzzing and mutants, or signals. A suggestion cites them.";
   }
   if (
@@ -509,11 +694,19 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   ) {
     return "Allow 100,000 to 100,000,000 tokens a week.";
   }
-  return { name, objective, cadence: cadence.id, reads, runsPerWeekMax, tokensPerWeekMax };
+  return {
+    name,
+    objective,
+    cadence: cadence.id,
+    reads,
+    runsPerWeekMax,
+    tokensPerWeekMax,
+    pageUrl: pageUrl === "" ? null : pageUrl,
+  };
 }
 
 export function readContext(form: FormData) {
-  const kind = CONTEXT_KINDS.find(({ id }) => id === readFormString(form, "kind"));
+  const kind = WRITABLE_CONTEXT_KINDS.find(({ id }) => id === readFormString(form, "kind"));
   const title = readFormString(form, "title").trim();
   const url = readFormString(form, "url").trim();
   const body = readFormString(form, "body").trim();
