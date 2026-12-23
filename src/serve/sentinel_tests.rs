@@ -1,3 +1,5 @@
+mod learning;
+
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt as _;
 
@@ -540,7 +542,7 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(3), sweep)).await
+        Box::pin(database::within(database::Budget::of(6), sweep)).await
     }
 
     async fn sql(&self) -> tokio_postgres::Client {

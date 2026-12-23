@@ -47,6 +47,7 @@ pub mod pull_requests;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod sentinel_learning;
 pub mod signal_queries;
 pub mod suggestions;
 pub mod tours;

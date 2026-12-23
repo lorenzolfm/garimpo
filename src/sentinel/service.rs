@@ -58,19 +58,22 @@ impl Configured {
         pool: &database::Pool,
         notification: features::sentinel::webhook::TriageNotification,
     ) -> Result<Option<features::sentinel::CommitSweepInput>, crate::outbox::Error> {
-        if features::sentinel::suggestions::load_control(pool).await?.paused() {
+        let features::sentinel::learning::Standing { paused, changes } =
+            features::sentinel::learning::standing(pool).await?;
+        if paused {
             return Ok(None);
         }
+        let planner = self.planner(&changes);
         let refresh = notification.findings_to_refresh();
         let observed_at = pool.now().get();
         let current = if refresh.is_empty() {
             std::collections::BTreeMap::new()
         } else {
             let alerts = self.grafana.alerts().await?;
-            sentinel::detect::active_alerts_for(&self.config, &alerts, &refresh, observed_at)
+            sentinel::detect::active_alerts_for(&planner.config, &alerts, &refresh, observed_at)
         };
         let features::sentinel::webhook::NotificationFindings {
-            active,
+            mut active,
             tracked,
             suggested,
             confirmed,
@@ -78,6 +81,7 @@ impl Configured {
         if tracked.is_empty() {
             return Ok(None);
         }
+        sentinel::learn::adjust(&mut active, &changes);
         let tests = features::sentinel::signals::load(
             pool,
             Some(&self.config),
@@ -93,22 +97,34 @@ impl Configured {
         )
         .await?;
         Ok(Some(
-            self.prepare_plan(
-                ledger_started_at,
-                &active,
-                sentinel::triage::History {
-                    tracked: &tracked,
-                    suggested: &suggested,
-                    unswept_probes: &[],
-                },
-                &tests.visibilities,
-                ledger,
-                features::sentinel::Coverage::Notification(confirmed),
-            )
-            .await,
+            planner
+                .prepare_plan(
+                    ledger_started_at,
+                    &active,
+                    sentinel::triage::History {
+                        tracked: &tracked,
+                        suggested: &suggested,
+                        unswept_probes: &[],
+                    },
+                    &tests.visibilities,
+                    ledger,
+                    features::sentinel::Coverage::Notification(confirmed),
+                )
+                .await,
         ))
     }
 
+    fn planner(&self, changes: &[sentinel::learn::Change]) -> Planner<'_> {
+        Planner { configured: self, config: std::sync::Arc::new(self.config.with_changes(changes)) }
+    }
+}
+
+struct Planner<'c> {
+    configured: &'c Configured,
+    config: std::sync::Arc<sentinel::config::Config>,
+}
+
+impl Planner<'_> {
     async fn prepare_plan(
         &self,
         now: time::OffsetDateTime,
@@ -258,6 +274,7 @@ impl Configured {
             ledger_started_at: now,
             limits: self.config.policy().limits(),
             stale_after: self.config.policy().quiet_after(),
+            study: None,
         }
     }
 
@@ -292,14 +309,14 @@ impl Configured {
                     audience.explained().then_some((action, audience))
                 })
                 .collect();
-        let Some(model) = self.model.as_ref() else {
+        let Some(model) = self.configured.model.as_ref() else {
             return nothing;
         };
         if wanted.iter().all(Option::is_none) {
             return nothing;
         }
         let can_call = {
-            let mut budget = self.model_budget.lock().await;
+            let mut budget = self.configured.model_budget.lock().await;
             budget.clamp_limit(self.config.policy().max_model_calls_per_day());
             budget.can_call(now)
         };
@@ -310,7 +327,7 @@ impl Configured {
             .iter()
             .flatten()
             .any(|(_, audience)| *audience == sentinel::render::Audience::Private);
-        let everything = match self.mcp.as_ref().filter(|_| private) {
+        let everything = match self.configured.mcp.as_ref().filter(|_| private) {
             Some(mcp) => {
                 let (gathered, warnings) = mcp.gather_context().await;
                 for warning in warnings {
@@ -325,7 +342,7 @@ impl Configured {
         let mut packets = Vec::new();
         let mut slots = Vec::with_capacity(wanted.len());
         {
-            let mut budget = self.model_budget.lock().await;
+            let mut budget = self.configured.model_budget.lock().await;
             for (item, wanted) in plan.items().iter().zip(wanted) {
                 let Some((action, audience)) = wanted.filter(|_| budget.try_reserve(now)) else {
                     slots.push(false);
@@ -414,10 +431,16 @@ impl SentinelRuntime {
         pool: &database::Pool,
         trigger: features::sentinel::Trigger,
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let features::sentinel::SweepHistory { now, control, tracked, suggested, explained_at } =
-            features::sentinel::load_history(pool)
-                .await
-                .map_err(features::sentinel::SweepError::Database)?;
+        let features::sentinel::SweepHistory {
+            now,
+            control,
+            tracked,
+            suggested,
+            explained_at,
+            changes,
+        } = features::sentinel::load_history(pool)
+            .await
+            .map_err(features::sentinel::SweepError::Database)?;
         if control.paused() {
             return Err(features::sentinel::SweepError::Paused);
         }
@@ -428,28 +451,29 @@ impl SentinelRuntime {
         if let Some(configured) = &self.configured {
             configured.model_budget.lock().await.learn(explained_at, now);
         }
-        let config = self.configured.as_ref().map(|configured| &*configured.config);
+        let planner = self.configured.as_ref().map(|configured| configured.planner(&changes));
+        let config = planner.as_ref().map(|planner| &*planner.config);
         let scope = if slow {
             features::sentinel::signals::Scope::All
         } else {
             features::sentinel::signals::Scope::Fast
         };
-        let loaded = features::sentinel::signals::load(pool, config, scope)
+        let mut loaded = features::sentinel::signals::load(pool, config, scope)
             .await
             .map_err(features::sentinel::SweepError::Ledger)?;
+        features::sentinel::learning::tune_project_probes(&mut loaded.project_probes, &changes);
         let sources = self.connected_grafanas(&loaded.connections);
         let project_probes =
             crate::sentinel::sweep::observe_project_probes(loaded.project_probes, &sources, now);
-        let (mut observed, project_observed, ledger_result) = if let Some(configured) =
-            &self.configured
-        {
+        let (mut observed, project_observed, ledger_result) = if let Some(planner) = &planner {
+            let configured = planner.configured;
             let configured_probes =
-                crate::sentinel::sweep::observe(&configured.config, &configured.grafana, now, slow);
+                crate::sentinel::sweep::observe(&planner.config, &configured.grafana, now, slow);
             let (observed, project_observed, ledger) = tokio::join!(
                 configured_probes,
                 project_probes,
                 crate::sentinel::sweep::fetch_ledger(
-                    &configured.config,
+                    &planner.config,
                     &configured.github,
                     configured.login.as_deref(),
                     loaded.repos,
@@ -466,6 +490,14 @@ impl SentinelRuntime {
         observed.failures.extend(project_observed.failures);
         observed.findings.extend(loaded.findings);
         observed.failures.extend(loaded.failures);
+        let study = if let Some(planner) = planner.as_ref().filter(|_| slow) {
+            reflect(pool, planner, &changes, now, &mut observed).await
+        } else {
+            observed.skipped.push(sentinel::config::ProbeName::flaky_tests());
+            observed.skipped.push(sentinel::config::ProbeName::weekly_digest());
+            None
+        };
+        sentinel::learn::adjust(&mut observed.findings, &changes);
 
         let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
         let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
@@ -477,8 +509,8 @@ impl SentinelRuntime {
             started_at: now,
             slow,
         };
-        let input = match self.configured.as_ref().zip(ledger_result) {
-            Some((configured, ledger)) => {
+        let mut input = match planner.as_ref().zip(ledger_result) {
+            Some((planner, ledger)) => {
                 let (_, repo_ledgers) = ledger
                     .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
                 let history = sentinel::triage::History {
@@ -487,7 +519,7 @@ impl SentinelRuntime {
                     unswept_probes: &unswept_probes,
                 };
                 let visibilities = &loaded.visibilities;
-                configured
+                planner
                     .prepare_plan(
                         now,
                         &observed.findings,
@@ -500,6 +532,7 @@ impl SentinelRuntime {
             },
             None => plan_without_github(now, observed.findings, coverage),
         };
+        input.study = study;
         let committed = pool
             .write(async move |connection| {
                 features::sentinel::commit_plan(connection, &input).await
@@ -548,6 +581,55 @@ impl SentinelRuntime {
     }
 }
 
+async fn reflect(
+    pool: &database::Pool,
+    planner: &Planner<'_>,
+    changes: &[sentinel::learn::Change],
+    now: time::OffsetDateTime,
+    observed: &mut crate::sentinel::sweep::Observed,
+) -> Option<features::sentinel::learning::Study> {
+    let flaky_tests = match find_flaky_tests(pool).await {
+        Ok(findings) => {
+            let count = u32::try_from(findings.len()).unwrap_or(u32::MAX);
+            observed.findings.extend(findings);
+            count
+        },
+        Err(error) => {
+            tracing::warn!(%error, "Sentinel could not look for flaky tests");
+            let probe = sentinel::config::ProbeName::flaky_tests();
+            observed.failures.push((probe, error.to_string()));
+            0
+        },
+    };
+    let config = std::sync::Arc::clone(&planner.config);
+    match features::sentinel::learning::study(pool, config, changes.to_vec()).await {
+        Ok(study) => {
+            let (scorecard, proposals) = (&study.scorecard, &study.proposals);
+            observed.findings.extend(sentinel::learn::digest(
+                scorecard,
+                proposals,
+                flaky_tests,
+                now,
+            ));
+            Some(study)
+        },
+        Err(error) => {
+            tracing::warn!(%error, "Sentinel could not learn from its outcomes");
+            let probe = sentinel::config::ProbeName::weekly_digest();
+            observed.failures.push((probe, error.to_string()));
+            None
+        },
+    }
+}
+
+async fn find_flaky_tests(
+    pool: &database::Pool,
+) -> Result<Vec<sentinel::finding::Finding>, database::Error> {
+    let mut seen = features::sentinel::flaky::observe(pool).await?;
+    features::sentinel::flaky::remember(pool, &mut seen).await?;
+    Ok(seen.findings)
+}
+
 fn plan_without_github(
     now: time::OffsetDateTime,
     findings: Vec<sentinel::finding::Finding>,
@@ -578,6 +660,7 @@ fn plan_without_github(
             per_repo_per_day: 0,
         },
         stale_after: time::Duration::DAY,
+        study: None,
     }
 }
 

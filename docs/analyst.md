@@ -21,7 +21,7 @@ Nothing installs or starts the runner for you.
 An analysis is queued by:
 
 - **Propose probes** or **Review project**, on the project's Observability page.
-- A new finding of the project, less than 24 hours old.
+- A new finding of the project, less than 24 hours old. The most severe ones go first.
 - Each new day (UTC), as one review.
 - **Run now** on a loop, or the loop's cadence.
 - **Ask for a revision**, on the canvas of a design.
@@ -80,6 +80,11 @@ again, through the same scope, and rejects the insight when:
 - a cited value is more than 5% away from what the query returns now
 - an open insight has the same title
 - the project already has 100 open insights
+
+An explanation of a finding can hold a draft of an issue with the fix, when the change is small and
+the cause is clear. garimpo drops the draft when no insight survives. The explanation and the draft
+show on the finding's page and go into the text of its waiting suggestion. Nothing is filed until a
+person presses the button. See [Sentinel](design/007-sentinel.md#investigations).
 
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals

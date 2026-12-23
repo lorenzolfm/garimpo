@@ -25,6 +25,8 @@ crate::types::ci::sql_enum! {
         Mutants => "mutants",
         Crash => "crash",
         Traces => "traces",
+        Flaky => "flaky",
+        Digest => "digest",
     }
 }
 
@@ -74,6 +76,25 @@ crate::types::ci::sql_enum! {
         Succeeded => "succeeded",
         Failed => "failed",
         Suggested => "suggested",
+        Withdrawn => "withdrawn",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub SentinelOutcome as crate::schema::sql_types::SentinelOutcome, "sentinel_outcome" {
+        Completed => "completed",
+        NotPlanned => "not_planned",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub SentinelChangeStatus
+        as crate::schema::sql_types::SentinelChangeStatus, "sentinel_change_status"
+    {
+        Suggested => "suggested",
+        Accepted => "accepted",
+        Rejected => "rejected",
+        Reverted => "reverted",
         Withdrawn => "withdrawn",
     }
 }

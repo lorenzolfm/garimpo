@@ -197,6 +197,54 @@ fn assert_sentinel_metrics(exported: &opentelemetry_sdk::metrics::data::Resource
     ] {
         assert_eq!(u64_gauge_points(exported, gauge), [(bt(&[]), 0)], "{gauge}");
     }
+    let labelled = |gauge, label, counts: &[(&str, u64)]| {
+        let mut points = u64_gauge_points(exported, gauge);
+        points.sort();
+        let expected: Vec<_> =
+            counts.iter().map(|(value, count)| (bt(&[(label, value)]), *count)).collect();
+        assert_eq!(points, expected, "{gauge}");
+    };
+    labelled(
+        features::metrics::SENTINEL_OUTCOMES,
+        features::metrics::ATTR_SENTINEL_OUTCOME,
+        &[("acted", 3), ("dismissed", 1), ("ignored", 0), ("undecided", 1)],
+    );
+    labelled(
+        features::metrics::SENTINEL_FIXES,
+        features::metrics::ATTR_SENTINEL_FIX,
+        &[("gone", 2), ("reduced", 0), ("too_early", 0), ("unchanged", 1), ("unknown", 0)],
+    );
+    for (gauge, expected) in [
+        (features::metrics::SENTINEL_PRECISION, 0.75),
+        (features::metrics::SENTINEL_TIME_TO_ACTION, 5_400.0),
+    ] {
+        assert_eq!(f64_gauge_points(exported, gauge), [(bt(&[]), expected)], "{gauge}");
+    }
+}
+
+async fn store_scorecard(pool: &database::Pool) {
+    let until = pool.now().get();
+    let scorecard = sentinel::learn::Scorecard {
+        since: until - sentinel::learn::WINDOW,
+        until,
+        first_raised: Some(until - time::Duration::DAY),
+        total: sentinel::learn::Tallies {
+            raised: 5,
+            acted: 3,
+            dismissed: 1,
+            ignored: 0,
+            undecided: 1,
+        },
+        minutes_to_action: Some(90),
+        fixes: sentinel::learn::Fixes { gone: 2, unchanged: 1, ..Default::default() },
+        probes: Vec::new(),
+    };
+    let stored = serde_json::to_value(&scorecard).unwrap();
+    pool.write(async move |connection| {
+        database::queries::sentinel_learning::set_scorecard(connection, &stored).await
+    })
+    .await
+    .unwrap();
 }
 
 fn f64_histogram_points(
@@ -461,6 +509,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         features::metrics::record_sentinel_sweep(trigger, &outcome);
     }
 
+    store_scorecard(&pool).await;
     let mut gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let while_queued = latest_resource_metrics(&meters, &exporter);

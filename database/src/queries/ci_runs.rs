@@ -8706,6 +8706,35 @@ async fn read_log_page(
     Ok(rows.into_iter().map(JobLogChunk::from).collect())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogSpan {
+    pub job_id: crate::types::JobId,
+    pub after: Option<time::OffsetDateTime>,
+    pub until: time::OffsetDateTime,
+}
+
+pub async fn read_log_span(
+    connection: &mut crate::ReadConnection<'_>,
+    span: LogSpan,
+    after_seq: Option<crate::types::NonNegativeBigint>,
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<JobLogChunk>, crate::Error> {
+    let mut query = crate::schema::job_log_chunks::table
+        .filter(crate::schema::job_log_chunks::job_id.eq(span.job_id))
+        .filter(crate::schema::job_log_chunks::created_at.le(span.until))
+        .order(crate::schema::job_log_chunks::seq.asc())
+        .select(JobLogChunkRow::as_select())
+        .into_boxed();
+    if let Some(after) = span.after {
+        query = query.filter(crate::schema::job_log_chunks::created_at.gt(after));
+    }
+    if let Some(seq) = after_seq {
+        query = query.filter(crate::schema::job_log_chunks::seq.gt(seq));
+    }
+    let rows = query.load_up_to(connection, limit).await?;
+    Ok(rows.into_iter().map(JobLogChunk::from).collect())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct JobLogCursor {
     pub job_state: crate::types::JobState,

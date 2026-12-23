@@ -179,6 +179,12 @@ is wrong, getting worse or wasteful.
 const EXPLAIN: &str = "\
 Task: explain the finding below. Look for what changed around the time it was first seen, and \
 report the most likely cause as an insight.
+
+fix is a draft of an issue that an agent could build on its own, and null unless the cause is \
+clear, your evidence shows it, and the change is small and easy to undo. title names the change in \
+a few words. brief is Markdown for someone who has seen nothing of this: the goal, what you saw, \
+where to start, and how to tell that it is done. Don't invent file names. A person reads the draft \
+and decides whether to file it. garimpo drops it if no insight survives.
 ";
 
 const SUGGEST: &str = "\

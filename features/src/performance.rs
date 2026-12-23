@@ -1770,6 +1770,7 @@ mod tests {
             job
         };
         let attempt = |minutes: i64, state| database::queries::performance::AttemptOutcome {
+            attempt: 1.try_into().unwrap(),
             state,
             summary_markdown: None,
             finished_at: at + time::Duration::minutes(minutes),

@@ -188,6 +188,118 @@ impl TestProbe {
 
 impl Config {
     #[must_use]
+    pub fn with_changes(&self, changes: &[crate::learn::Change]) -> Self {
+        let mut tuned = self.clone();
+        for change in changes {
+            tuned.apply(change);
+        }
+        tuned
+    }
+
+    fn apply(&mut self, change: &crate::learn::Change) {
+        let mute = |target| Mute { target, reason: change.to_string(), accepted: true };
+        match change {
+            crate::learn::Change::MuteFinding { fingerprint } => {
+                self.mutes.push(mute(MuteTarget::Fingerprint {
+                    fingerprint: *fingerprint,
+                    probe: None,
+                    subject: None,
+                }));
+            },
+            crate::learn::Change::MuteProbe { probe, subject } => {
+                let subject = match subject {
+                    Some(subject) => match SubjectPattern::literal(subject) {
+                        Some(pattern) => Some(pattern),
+                        None => return,
+                    },
+                    None => None,
+                };
+                self.mutes.push(mute(MuteTarget::Probe { probe: probe.clone(), subject }));
+            },
+            crate::learn::Change::Threshold { probe, project: None, dial, to, .. } => {
+                if let Some(current) = self.dial(probe)
+                    && current.moves(change)
+                {
+                    self.set_dial(probe, *dial, *to);
+                }
+            },
+            crate::learn::Change::AddTestProbe { name, project, consecutive_failures } => {
+                let taken = self.probe_names().any(|declared| declared == name)
+                    || self.test_probes.iter().any(|probe| probe.project == *project);
+                if !taken {
+                    self.test_probes.push(TestProbe {
+                        name: name.clone(),
+                        project: project.clone(),
+                        consecutive_failures: *consecutive_failures,
+                    });
+                }
+            },
+            crate::learn::Change::Threshold { project: Some(_), .. }
+            | crate::learn::Change::CapSeverity { .. }
+            | crate::learn::Change::RaiseSeverity { .. }
+            | crate::learn::Change::Snooze { .. } => {},
+        }
+    }
+
+    pub fn probe_names(&self) -> impl Iterator<Item = &ProbeName> {
+        let metrics = self.metric_probes.iter().map(|probe| &probe.name);
+        let logs = self.log_probes.iter().map(|probe| &probe.name);
+        let alerts = self.alert_probes.iter().map(|probe| &probe.name);
+        let tests = self.test_probes.iter().map(|probe| &probe.name);
+        metrics.chain(logs).chain(alerts).chain(tests)
+    }
+
+    #[must_use]
+    pub fn dial(&self, name: &ProbeName) -> Option<crate::learn::Setting> {
+        let metric = self.metric_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+            crate::learn::Setting {
+                dial: crate::learn::Dial::Threshold,
+                comparison: probe.comparison,
+                value: probe.threshold,
+            }
+        });
+        let log = || {
+            self.log_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+                crate::learn::Setting {
+                    dial: crate::learn::Dial::MinCount,
+                    comparison: Comparison::AtLeast,
+                    value: f64::from(probe.min_count),
+                }
+            })
+        };
+        let alert = || {
+            self.alert_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+                crate::learn::Setting {
+                    dial: crate::learn::Dial::MinActiveMinutes,
+                    comparison: Comparison::AtLeast,
+                    value: f64::from(probe.min_active_minutes),
+                }
+            })
+        };
+        metric.or_else(log).or_else(alert)
+    }
+
+    fn set_dial(&mut self, name: &ProbeName, dial: crate::learn::Dial, value: f64) {
+        match dial {
+            crate::learn::Dial::Threshold => {
+                for probe in self.metric_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.threshold = value;
+                }
+            },
+            crate::learn::Dial::MinCount => {
+                for probe in self.log_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.min_count = whole(value).unwrap_or(probe.min_count);
+                }
+            },
+            crate::learn::Dial::MinActiveMinutes => {
+                for probe in self.alert_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.min_active_minutes = whole(value).unwrap_or(probe.min_active_minutes);
+                }
+            },
+        }
+    }
+
+    #[must_use]
     pub fn test_probes(&self) -> &[TestProbe] {
         &self.test_probes
     }
@@ -752,6 +864,8 @@ pub struct Mute {
     #[serde(flatten)]
     pub(crate) target: MuteTarget,
     pub(crate) reason: String,
+    #[serde(skip)]
+    pub(crate) accepted: bool,
 }
 
 impl Mute {
@@ -792,13 +906,44 @@ impl Mute {
     pub fn reason(&self) -> &str {
         &self.reason
     }
+
+    #[must_use]
+    pub const fn is_accepted_change(&self) -> bool {
+        self.accepted
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct ProbeName(String);
 
+pub const FLAKY_TESTS_PROBE: &str = "flaky-tests";
+pub const WEEKLY_DIGEST_PROBE: &str = "weekly-digest";
+const BUILT_IN_PROBES: [&str; 2] = [FLAKY_TESTS_PROBE, WEEKLY_DIGEST_PROBE];
+
+impl<'de> serde::Deserialize<'de> for ProbeName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 impl ProbeName {
+    #[must_use]
+    pub fn flaky_tests() -> Self {
+        Self(FLAKY_TESTS_PROBE.to_owned())
+    }
+
+    #[must_use]
+    pub fn weekly_digest() -> Self {
+        Self(WEEKLY_DIGEST_PROBE.to_owned())
+    }
+
+    #[must_use]
+    pub fn is_built_in(&self) -> bool {
+        BUILT_IN_PROBES.contains(&self.as_str())
+    }
+
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         let bytes = value.as_bytes();
         if bytes.is_empty() || bytes.len() > PROBE_NAME_MAX_LEN {
@@ -1114,6 +1259,10 @@ impl SubjectPattern {
         &self.0
     }
 
+    fn literal(value: &str) -> Option<Self> {
+        Self::parse(value).ok().filter(|_| !value.contains('*'))
+    }
+
     #[must_use]
     pub fn matches(&self, subject: &str) -> bool {
         glob_matches(self.0.as_bytes(), subject.as_bytes())
@@ -1288,6 +1437,15 @@ impl TitleTemplate {
         filled.push_str(rest);
         crate::finding::one_line(&filled, crate::finding::TITLE_MAX_CHARS)
     }
+}
+
+fn whole(value: f64) -> Option<u32> {
+    format!("{value:.0}").parse().ok()
+}
+
+#[must_use]
+pub fn can_mute_subject(subject: &crate::finding::Subject) -> bool {
+    SubjectPattern::literal(subject.as_str()).is_some()
 }
 
 #[must_use]
@@ -1614,6 +1772,12 @@ impl Errors {
         }
         let mut seen_names: Vec<&ProbeName> = Vec::with_capacity(declared_names.len());
         for name in &declared_names {
+            if name.is_built_in() {
+                self.list.push(ValidationError::Invalid {
+                    path: "probes.name".to_owned(),
+                    reason: "a probe can't take the name of a built-in probe",
+                });
+            }
             if seen_names.contains(&name) {
                 self.list.push(ValidationError::Duplicate {
                     path: "probes.name".to_owned(),
@@ -1988,7 +2152,7 @@ impl Errors {
         };
         let probe = match raw.probe.as_deref() {
             Some(name) => match self.check(|| format!("{path}.probe"), ProbeName::parse(name)) {
-                Some(parsed) if probes.contains(&parsed) => Some(parsed),
+                Some(parsed) if parsed.is_built_in() || probes.contains(&parsed) => Some(parsed),
                 Some(_) => {
                     self.list.push(ValidationError::Invalid {
                         path: format!("{path}.probe"),
@@ -2025,6 +2189,6 @@ impl Errors {
             (None, Some(probe)) => MuteTarget::Probe { probe, subject },
             (None, None) => unreachable!("has_target proved fingerprint or probe is Some"),
         };
-        Some(Mute { target, reason })
+        Some(Mute { target, reason, accepted: false })
     }
 }

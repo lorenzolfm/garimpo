@@ -499,7 +499,9 @@ async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
             answered(&serde_json::json!({ "summary": "Quotes.", "insights": insights }))
         }
     });
-    bench.review().await;
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let kind = crate::proto::AnalysisKind::Investigate;
+    assert!(!bench.request(kind, Some(FINGERPRINT)).await.unwrap().already_open);
     let ended = bench.work_until_ended(&[harness]).await;
 
     assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
@@ -531,6 +533,100 @@ async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
     );
     let asked = "SELECT count(*) FROM integration_reads WHERE kind = 'postgres'";
     assert_eq!(bench.signals.count(asked).await, 6);
+
+    let finding =
+        features::sentinel::get_finding(&bench.signals.pool, FINGERPRINT.parse().unwrap());
+    let found = database::within(database::Budget::of(1), finding).await.unwrap();
+    let features::sentinel::GetFindingOutcome::Found(detail) = found else {
+        panic!("the finding exists");
+    };
+    let causes = detail.investigation.unwrap().text.causes;
+    let shown: Vec<_> = causes.iter().flat_map(|cause| &cause.evidence).collect();
+    let [saved, own] = &shown[..] else { panic!("{shown:?}") };
+    assert!(saved.starts_with("stuck is 41, first read "), "{saved}");
+    assert!(saved.ends_with(" in SELECT count(*) AS stuck FROM quotes"), "{saved}");
+    assert!(own.starts_with("number of rows is 2, first read "), "{own}");
+}
+
+#[tokio::test]
+async fn an_explanation_and_its_fix_reach_the_waiting_suggestion() {
+    let bench = Bench::enabled().await;
+    let grafana = &bench.signals.grafana;
+    grafana.answer(
+        "/uid/mimir/api/v1/query_range",
+        200,
+        &crate::serve::signals_tests::matrix(1, 3),
+    );
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let sql = &bench.signals.client;
+    let open = serde_json::json!({
+        "audience": "private",
+        "op": "open",
+        "repo": "acme/elo",
+        "title": "[sentinel] elo: Errors rise",
+        "body": "Errors rise.\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n",
+        "labels": ["sentinel"],
+    });
+    sql.execute(
+        "INSERT INTO sentinel_actions (fingerprint, kind, status, payload_json, created_at)
+         VALUES ($1::text, 'open', 'suggested', $2::text::jsonb, now())",
+        &[&FINGERPRINT, &open.to_string()],
+    )
+    .await
+    .unwrap();
+    let router = bench.signals.router.clone();
+    let (_, harness) = fake("first", move |run, token| {
+        let router = router.clone();
+        async move {
+            let own = result_id(&router, &token).await;
+            let cited = if run == 0 { 90.0 } else { 1.5 };
+            answered(&serde_json::json!({
+                "summary": format!("Explanation {run}."),
+                "insights": [insight("The pool is too small", &evidence(&own, cited))],
+                "fix": { "title": "Raise the pool size", "brief": "Start at the pool settings." },
+            }))
+        }
+    });
+    let harnesses = [harness];
+    let mut bodies = Vec::new();
+    for _ in 0..2 {
+        let kind = crate::proto::AnalysisKind::Investigate;
+        assert!(!bench.request(kind, Some(FINGERPRINT)).await.unwrap().already_open);
+        let ended = bench.work_until_ended(&harnesses).await;
+        assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+        let stored = "SELECT payload_json->>'body' FROM sentinel_actions";
+        bodies.push(sql.query_one(stored, &[]).await.unwrap().get::<_, String>(0));
+    }
+    let [unproven, proven] = &bodies[..] else { panic!("{bodies:?}") };
+    assert!(unproven.contains("Explanation 0."), "{unproven}");
+    assert!(!unproven.contains("Raise the pool size"), "no insight survived: {unproven}");
+    assert!(proven.starts_with("Errors rise."), "{proven}");
+    assert!(proven.contains("- `max is 1.5 between"), "{proven}");
+    for part in ["Explanation 1.", "The pool is too small", "Raise the pool size"] {
+        assert!(proven.contains(part), "{part} is missing from {proven}");
+    }
+    assert!(!proven.contains("Explanation 0."), "the newest one replaces it: {proven}");
+    let status = "SELECT status::text FROM sentinel_actions";
+    let status: String = sql.query_one(status, &[]).await.unwrap().get(0);
+    assert_eq!(status, "suggested", "a person files it");
+    bench.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_worst_finding_is_explained_first() {
+    let bench = Bench::enabled().await;
+    let worst = "fedcba9876543210";
+    bench.add_finding(FINGERPRINT, "elo").await;
+    bench.add_finding(worst, "elo").await;
+    let sql = &bench.signals.client;
+    let raise = "UPDATE sentinel_findings SET severity = 'critical' WHERE fingerprint = $1::text";
+    sql.execute(raise, &[&worst]).await.unwrap();
+    assert_eq!(bench.enqueue_due().await.findings, 2);
+    let queued = "SELECT finding_fingerprint::text FROM analyses
+        WHERE finding_fingerprint IS NOT NULL ORDER BY id LIMIT 1";
+    let first: String = sql.query_one(queued, &[]).await.unwrap().get(0);
+    assert_eq!(first, worst);
+    bench.signals.closer.close();
 }
 
 #[tokio::test]

@@ -493,6 +493,8 @@ fn probe_kind_label(kind: database::types::sentinel::SentinelProbeKind) -> &'sta
         database::types::sentinel::SentinelProbeKind::Mutants => "mutants",
         database::types::sentinel::SentinelProbeKind::Crash => "crash",
         database::types::sentinel::SentinelProbeKind::Traces => "traces",
+        database::types::sentinel::SentinelProbeKind::Flaky => "flaky",
+        database::types::sentinel::SentinelProbeKind::Digest => "digest",
     }
 }
 
@@ -1752,7 +1754,9 @@ fn suggest_sentinel_signals(inputs: &SuggestionInputs, out: &mut Vec<SuggestedIn
             database::types::sentinel::SentinelProbeKind::Crash
             | database::types::sentinel::SentinelProbeKind::Mutants
             | database::types::sentinel::SentinelProbeKind::Failures
-            | database::types::sentinel::SentinelProbeKind::Traces => {},
+            | database::types::sentinel::SentinelProbeKind::Traces
+            | database::types::sentinel::SentinelProbeKind::Flaky
+            | database::types::sentinel::SentinelProbeKind::Digest => {},
         }
     }
 }
