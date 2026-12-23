@@ -1,0 +1,694 @@
+<script lang="ts">
+  import { enhance } from "$app/forms";
+  import { invalidate } from "$app/navigation";
+  import Timestamp from "$lib/components/Timestamp.svelte";
+  import {
+    AlertBanner,
+    Button,
+    CopyButton,
+    HiddenInput,
+    SectionHeading,
+    SegmentedToggle,
+    SelectInput,
+    StatusBadge,
+    SurfaceCard,
+    TextareaInput,
+  } from "$lib/components/ui";
+  import { failureText, isOpen } from "$lib/analyses";
+  import {
+    BOARD_HEADER,
+    CHECK_LABELS,
+    DESIGN_VIEWPORTS,
+    PAGE_BOARD,
+    SCREEN_GAP,
+    arrange,
+    boardsOf,
+    fit,
+    moveBy,
+    parseArrangement,
+    regionBetween,
+    revisionBlocker,
+    revisionNews,
+    sideBySide,
+    sketchDocument,
+    versionTitle,
+    zoomAt,
+    type Camera,
+    type DesignRegionView,
+    type DesignVersionView,
+    type DesignView,
+    type DesignViewportName,
+    type PlacedBoard,
+    type Point,
+  } from "$lib/design-canvas";
+  import { PROSE_MAX_LENGTH, labelOf } from "$lib/loops";
+  import { onMount, tick, untrack } from "svelte";
+
+  interface Props {
+    suggestionId: string;
+    design: DesignView;
+    isNew: boolean;
+    picked: string | null;
+    onpick: (version: DesignVersionView) => void;
+  }
+
+  type Tool = "move" | "comment";
+  type Drag =
+    | { kind: "pan"; pointer: number; from: Point; start: Point }
+    | { kind: "board"; pointer: number; from: Point; start: Point; id: string }
+    | {
+        kind: "region";
+        pointer: number;
+        from: Point;
+        id: string;
+        viewport: DesignViewportName;
+        screen: HTMLElement;
+      };
+
+  const REFRESH_EVERY_MS = 10_000;
+  const ZOOM_STEP = 1.25;
+  const KEY_STEP = 40;
+  const KEY_STRIDE = 400;
+  const VIEWPORT_IDS = DESIGN_VIEWPORTS.map(({ value, label }) => ({ id: value, label }));
+  const TOOLS = [
+    { value: "move", label: "Move" },
+    { value: "comment", label: "Comment" },
+  ] as const;
+
+  let { suggestionId, design, isNew, picked, onpick }: Props = $props();
+
+  let tool = $state<Tool>("move");
+  let selectedId = $state(untrack(() => picked ?? design.versions[0]?.publicId ?? PAGE_BOARD));
+  let pair = $state<[string, string] | null>(null);
+  let moved = $state<Record<string, Point>>({});
+  let camera = $state<Camera>({ x: 24, y: 24, scale: 0.15 });
+  let view = $state({ width: 0, height: 0 });
+  let drag = $state.raw<Drag | null>(null);
+  let viewport = $state<DesignViewportName>("desktop");
+  let region = $state<DesignRegionView | null>(null);
+  let comment = $state("");
+  let commentBox = $state<HTMLTextAreaElement>();
+  let pending = $state<"comment" | "uncomment" | "revise" | null>(null);
+
+  const boards = $derived(boardsOf(design));
+  const selected = $derived(boards.find((board) => board.id === selectedId) ?? boards[0]);
+  const compared = $derived(
+    pair === null
+      ? []
+      : pair.flatMap((id) => boards.filter((board) => board.id === id)).slice(0, 2),
+  );
+  const placed = $derived(compared.length === 2 ? sideBySide(compared) : arrange(boards, moved));
+  const news = $derived(revisionNews(design));
+  const isRevising = $derived(design.revision !== null && isOpen(design.revision.state));
+  const storageKey = $derived(`garimpo:design:${suggestionId}`);
+  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+
+  onMount(() => {
+    try {
+      moved = parseArrangement(localStorage.getItem(storageKey));
+    } catch {
+      moved = {};
+    }
+    camera = fit(placed, view);
+  });
+
+  $effect(() => {
+    if (!isRevising) {
+      return;
+    }
+    const timer = setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void invalidate("garimpo:suggestion");
+      }
+    }, REFRESH_EVERY_MS);
+    return () => clearInterval(timer);
+  });
+
+  function remember() {
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(moved));
+    } catch {
+      return;
+    }
+  }
+
+  function select(id: string) {
+    if (id !== selected.id) {
+      selectedId = id;
+      region = null;
+    }
+  }
+
+  function show(id: string) {
+    pair = null;
+    select(id);
+    camera = fit(
+      placed.filter((board) => board.id === id),
+      view,
+    );
+  }
+
+  function revealFocused(board: PlacedBoard) {
+    const x = camera.x + (board.x + board.width / 2) * camera.scale;
+    const y = camera.y + (board.y + BOARD_HEADER) * camera.scale;
+    if (x < 0 || y < 0 || x > view.width || y > view.height) {
+      camera = fit([board], view);
+    }
+  }
+
+  function zoom(factor: number) {
+    camera = zoomAt(camera, { x: view.width / 2, y: view.height / 2 }, factor);
+  }
+
+  function compareWith(id: string) {
+    pair = id === "" ? null : [selected.id, id];
+    camera = fit(placed, view);
+  }
+
+  function resetArrangement() {
+    moved = {};
+    pair = null;
+    remember();
+    camera = fit(placed, view);
+  }
+
+  function move(board: PlacedBoard, delta: Point, scale: number) {
+    moved = { ...moved, [board.id]: moveBy(board, delta, scale) };
+  }
+
+  function onBoardKey(event: KeyboardEvent, board: PlacedBoard) {
+    const step = event.shiftKey ? KEY_STRIDE : KEY_STEP;
+    const arrows: Record<string, Point> = {
+      ArrowLeft: { x: -step, y: 0 },
+      ArrowRight: { x: step, y: 0 },
+      ArrowUp: { x: 0, y: -step },
+      ArrowDown: { x: 0, y: step },
+    };
+    if (event.ctrlKey || event.metaKey || event.altKey) {
+      return;
+    }
+    const arrow = arrows[event.key];
+    if (arrow !== undefined && pair === null) {
+      move(board, arrow, 1);
+      remember();
+    } else if (event.key === "+" || event.key === "=") {
+      zoom(ZOOM_STEP);
+    } else if (event.key === "-") {
+      zoom(1 / ZOOM_STEP);
+    } else if (event.key === "0") {
+      camera = fit(placed, view);
+    } else {
+      return;
+    }
+    event.preventDefault();
+  }
+
+  function regionOf(drag: Drag & { kind: "region" }, event: PointerEvent) {
+    const box = drag.screen.getBoundingClientRect();
+    const inside = (point: Point) => ({ x: point.x - box.left, y: point.y - box.top });
+    const to = inside({ x: event.clientX, y: event.clientY });
+    return regionBetween(inside(drag.from), to, box);
+  }
+
+  function gestures(canvas: HTMLElement) {
+    const down = (event: PointerEvent) => {
+      if (drag !== null || !event.isPrimary || (event.button !== 0 && event.button !== 1)) {
+        return;
+      }
+      const target = event.target instanceof Element ? event.target : null;
+      const screen = target?.closest<HTMLElement>("[data-screen]") ?? null;
+      const id = target?.closest<HTMLElement>("[data-board]")?.dataset.board;
+      const board = placed.find((candidate) => candidate.id === id);
+      const from = { x: event.clientX, y: event.clientY };
+      const pointer = event.pointerId;
+      if (board !== undefined && event.button === 0) {
+        select(board.id);
+        const shown = DESIGN_VIEWPORTS.find(({ value }) => value === screen?.dataset.screen);
+        if (isNew && tool === "comment" && screen !== null && shown !== undefined) {
+          viewport = shown.value;
+          region = null;
+          drag = { kind: "region", pointer, from, id: board.id, viewport, screen };
+        } else if (pair === null) {
+          drag = { kind: "board", pointer, from, start: { x: board.x, y: board.y }, id: board.id };
+        }
+      }
+      drag ??= { kind: "pan", pointer, from, start: { x: camera.x, y: camera.y } };
+      canvas.setPointerCapture(pointer);
+      if (event.button === 1) {
+        event.preventDefault();
+      }
+    };
+    const moving = (event: PointerEvent) => {
+      if (drag === null || event.pointerId !== drag.pointer) {
+        return;
+      }
+      if (drag.kind === "region") {
+        region = regionOf(drag, event);
+        return;
+      }
+      const delta = { x: event.clientX - drag.from.x, y: event.clientY - drag.from.y };
+      if (drag.kind === "pan") {
+        camera = { ...camera, x: drag.start.x + delta.x, y: drag.start.y + delta.y };
+      } else if (delta.x !== 0 || delta.y !== 0) {
+        moved = { ...moved, [drag.id]: moveBy(drag.start, delta, camera.scale) };
+      }
+    };
+    const up = (event: PointerEvent) => {
+      if (drag === null || event.pointerId !== drag.pointer) {
+        return;
+      }
+      const { kind } = drag;
+      drag = null;
+      if (kind === "board") {
+        remember();
+      } else if (kind === "region" && event.type === "pointerup") {
+        void tick().then(() => commentBox?.focus());
+      }
+    };
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault();
+      if (event.ctrlKey || event.metaKey) {
+        const box = canvas.getBoundingClientRect();
+        const at = { x: event.clientX - box.left, y: event.clientY - box.top };
+        camera = zoomAt(camera, at, Math.exp(-event.deltaY / 200));
+      } else {
+        camera = { ...camera, x: camera.x - event.deltaX, y: camera.y - event.deltaY };
+      }
+    };
+    canvas.addEventListener("pointerdown", down);
+    canvas.addEventListener("pointermove", moving);
+    canvas.addEventListener("pointerup", up);
+    canvas.addEventListener("pointercancel", up);
+    canvas.addEventListener("wheel", wheel, { passive: false });
+    return () => {
+      canvas.removeEventListener("pointerdown", down);
+      canvas.removeEventListener("pointermove", moving);
+      canvas.removeEventListener("pointerup", up);
+      canvas.removeEventListener("pointercancel", up);
+      canvas.removeEventListener("wheel", wheel);
+    };
+  }
+
+  function submitting(action: "comment" | "uncomment" | "revise") {
+    return () => {
+      pending = action;
+      return async ({
+        result,
+        update,
+      }: {
+        result: { type: string };
+        update: (options: { reset: boolean }) => Promise<void>;
+      }) => {
+        try {
+          await update({ reset: false });
+          if (action === "comment" && result.type === "success") {
+            comment = "";
+            region = null;
+          }
+        } finally {
+          pending = null;
+        }
+      };
+    };
+  }
+
+  function boxStyle(box: DesignRegionView): string {
+    return (
+      `left:${box.left / 10}%;top:${box.top / 10}%;` +
+      `width:${box.width / 10}%;height:${box.height / 10}%`
+    );
+  }
+</script>
+
+{#snippet regionBox(box: DesignRegionView, label: string, isDraft: boolean)}
+  <div
+    class={["absolute border-accent bg-accent/15", isDraft ? "border-dashed" : "border-solid"]}
+    style={boxStyle(box)}
+    style:border-width="calc(2px * var(--unit))"
+  >
+    {#if label !== ""}
+      <span
+        class="absolute top-0 left-0 origin-top-left rounded-sm bg-accent px-1.5 font-mono text-xs
+               font-semibold text-canvas"
+        style:transform="scale(var(--unit))">{label}</span
+      >
+    {/if}
+  </div>
+{/snippet}
+
+<section
+  aria-labelledby="canvas"
+  class="space-y-4 xl:relative xl:left-1/2 xl:w-[min(100vw-4rem,110rem)] xl:-translate-x-1/2"
+>
+  <SectionHeading id="canvas" title="Design" />
+  <p class="text-sm text-fg-secondary wrap-anywhere">
+    <a class={link} href={design.pageUrl} rel="noreferrer">{design.pageUrl}</a>
+    as it was <Timestamp iso={design.capturedAt} />, and what the agent drew.
+  </p>
+
+  {#if isNew && news !== null}
+    {@const revised = versionTitle(news.revised).toLowerCase()}
+    {#if news.state === "queued"}
+      <AlertBanner tone="status">
+        The revision of {revised} waits for an analyst runner with a browser.
+      </AlertBanner>
+    {:else if isRevising}
+      <AlertBanner tone="status">
+        The agent is revising {revised}. This page refreshes by itself.
+      </AlertBanner>
+    {:else if news.result !== null}
+      {@const result = news.result}
+      <AlertBanner tone="ok">
+        {versionTitle(result)} is ready.
+        {#snippet action()}
+          <Button variant="secondary" size="sm" onclick={() => show(result.publicId)}>
+            Show it
+          </Button>
+        {/snippet}
+      </AlertBanner>
+    {:else}
+      <AlertBanner tone="warning">
+        The revision of {revised} brought no new version{design.revision?.lastFailure
+          ? `: ${failureText(design.revision.lastFailure)}`
+          : ""}. You can ask again.
+      </AlertBanner>
+    {/if}
+  {/if}
+
+  <div class="flex flex-wrap items-end gap-3">
+    {#if isNew}
+      <SegmentedToggle label="Tool" hideLabel options={TOOLS} bind:value={tool} />
+    {/if}
+    <div class="flex items-center gap-1" role="group" aria-label="Zoom">
+      <Button variant="secondary" size="sm" aria-label="Zoom out" onclick={() => zoom(0.8)}>
+        −
+      </Button>
+      <span class="w-12 text-center font-mono text-xs text-fg-secondary">
+        {Math.round(camera.scale * 100)}%
+      </span>
+      <Button variant="secondary" size="sm" aria-label="Zoom in" onclick={() => zoom(ZOOM_STEP)}>
+        +
+      </Button>
+      <Button variant="secondary" size="sm" onclick={() => (camera = fit(placed, view))}>
+        Fit
+      </Button>
+    </div>
+    <Button variant="secondary" size="sm" onclick={resetArrangement}>Tidy up</Button>
+    <SelectInput
+      label="Compare with"
+      size="sm"
+      bind:value={() => pair?.find((id) => id !== selected.id) ?? "", (id) => compareWith(id)}
+    >
+      <option value="">Nothing</option>
+      {#each boards.filter((board) => board.id !== selected.id) as board (board.id)}
+        <option value={board.id}>{board.title}</option>
+      {/each}
+    </SelectInput>
+  </div>
+
+  <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
+    <div class="min-w-0 space-y-2">
+      <div
+        role="group"
+        aria-label="Canvas"
+        aria-describedby="canvas-help"
+        class={[
+          "relative h-[70vh] min-h-96 touch-none overflow-clip rounded-card border select-none",
+          "border-border-default bg-canvas",
+          tool === "comment" && isNew ? "cursor-crosshair" : "cursor-grab",
+        ]}
+        bind:clientWidth={view.width}
+        bind:clientHeight={view.height}
+        {@attach gestures}
+      >
+        <div
+          class="absolute top-0 left-0 origin-top-left"
+          style:transform={`translate(${camera.x}px, ${camera.y}px) scale(${camera.scale})`}
+          style:--unit={1 / camera.scale}
+        >
+          {#each placed as board (board.id)}
+            {@const isSelected = board.id === selected.id}
+            <div
+              data-board={board.id}
+              class="absolute"
+              style:left={`${board.x}px`}
+              style:top={`${board.y}px`}
+              style:width={`${board.width}px`}
+              style:height={`${board.height}px`}
+            >
+              <div
+                class="absolute left-0 origin-bottom-left pb-1"
+                style:bottom={`${board.height - BOARD_HEADER}px`}
+                style:transform="scale(var(--unit))"
+                style:max-width={`${Math.max(96, board.width * camera.scale)}px`}
+              >
+                <Button
+                  variant="plain"
+                  aria-pressed={isSelected}
+                  class={[
+                    "block max-w-full truncate rounded-control px-2 py-1 text-xs font-medium",
+                    isSelected
+                      ? "bg-accent text-canvas"
+                      : "bg-surface-elevated text-fg-primary hover:text-accent",
+                  ]}
+                  onclick={() => select(board.id)}
+                  onfocus={() => revealFocused(board)}
+                  onkeydown={(event: KeyboardEvent) => onBoardKey(event, board)}
+                >
+                  {board.title}{board.id === picked ? " · picked" : ""}
+                </Button>
+              </div>
+              <div
+                class="absolute inset-x-0 bottom-0 flex items-start"
+                style:top={`${BOARD_HEADER}px`}
+                style:gap={`${SCREEN_GAP}px`}
+              >
+                {#each board.screens as screen (screen.publicId)}
+                  {@const label = labelOf(VIEWPORT_IDS, screen.viewport)}
+                  <div
+                    data-screen={screen.viewport}
+                    class={[
+                      "relative shrink-0 bg-fg-primary",
+                      isSelected ? "outline-accent" : "outline-border-strong",
+                    ]}
+                    style:width={`${screen.width}px`}
+                    style:height={`${screen.height}px`}
+                    style:outline-style="solid"
+                    style:outline-width="calc(2px * var(--unit))"
+                  >
+                    {#if board.version === null}
+                      <img
+                        src={`/suggestions/${suggestionId}/screens/${screen.publicId}`}
+                        alt={`${label} screenshot of the page now`}
+                        width={screen.width}
+                        height={screen.height}
+                        draggable="false"
+                        class="pointer-events-none block"
+                      />
+                    {:else}
+                      <iframe
+                        title={`${board.title}, ${label}`}
+                        sandbox=""
+                        srcdoc={sketchDocument(board.version)}
+                        width={screen.width}
+                        height={screen.height}
+                        tabindex="-1"
+                        inert
+                        class="pointer-events-none block border-0"
+                      ></iframe>
+                    {/if}
+                    {#each board.comments as note, index (note.publicId)}
+                      {#if note.region !== null && note.viewport === screen.viewport}
+                        {@render regionBox(note.region, String(index + 1), false)}
+                      {/if}
+                    {/each}
+                    {#if isSelected && region !== null && viewport === screen.viewport}
+                      {@render regionBox(region, "", true)}
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/each}
+        </div>
+      </div>
+      <p id="canvas-help" class="text-xs text-fg-secondary">
+        Drag the background or scroll to pan, and hold Ctrl or ⌘ while you scroll to zoom. Drag a
+        frame to move it, or focus its title and use the arrow keys, + and −. With Comment, drag
+        over a part of a screen to mark it.
+      </p>
+    </div>
+
+    <SurfaceCard as="aside" padding="sm" ariaLabelledby="frame" class="space-y-5">
+      <div class="space-y-2" aria-live="polite">
+        <SectionHeading id="frame" title={selected.title} level="h3" />
+        {#if selected.version !== null}
+          {@const version = selected.version}
+          <div class="flex flex-wrap gap-2">
+            <StatusBadge
+              tone={version.accessible ? "ok" : "error"}
+              label={version.accessible ? "Passes the checks" : "Fails the checks"}
+              size="sm"
+              live={false}
+            />
+            {#each version.improves as goal (goal)}
+              <StatusBadge tone="neutral" label={goal} size="sm" live={false} />
+            {/each}
+          </div>
+          <p class="text-sm whitespace-pre-wrap wrap-anywhere">{version.rationale}</p>
+          {#if version.revisesNumber !== null}
+            <p class="text-xs text-fg-secondary">
+              Revises version {version.revisesNumber}, <Timestamp iso={version.createdAt} />
+            </p>
+          {/if}
+        {:else}
+          <p class="text-sm text-fg-secondary">
+            Comments here go into every revision, whichever version it starts from.
+          </p>
+        {/if}
+      </div>
+
+      {#if selected.version !== null}
+        <div class="space-y-2">
+          <h4 class="text-sm font-semibold">Accessibility</h4>
+          {#if selected.version.findings.length === 0}
+            <p class="text-sm text-fg-secondary">
+              Contrast, labels and focus order pass at both sizes.
+            </p>
+          {:else}
+            <ul class="space-y-2 text-sm">
+              {#each selected.version.findings as finding}
+                <li class="wrap-anywhere">
+                  <span
+                    class={[
+                      "font-medium",
+                      finding.blocks ? "text-status-error-text" : "text-status-warning-text",
+                    ]}
+                  >
+                    {CHECK_LABELS[finding.check]}{finding.blocks ? "" : " (look yourself)"}:
+                  </span>
+                  <code class="font-mono text-xs">{finding.element}</code>
+                  {finding.detail}, on {finding.viewport}.
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      {/if}
+
+      <div class="space-y-3">
+        <h4 class="text-sm font-semibold">Comments</h4>
+        {#if selected.comments.length === 0}
+          <p class="text-sm text-fg-secondary">None yet.</p>
+        {:else}
+          <ol class="space-y-3">
+            {#each selected.comments as note, index (note.publicId)}
+              <li class="space-y-1 rounded-control border border-border-subtle p-3">
+                <p class="text-xs text-fg-secondary">
+                  <span class="font-mono text-accent">{index + 1}</span>
+                  {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
+                    ? ", the whole screen"
+                    : ", the marked part"}
+                </p>
+                <p class="text-sm whitespace-pre-wrap wrap-anywhere">{note.body}</p>
+                {#if isNew}
+                  <form method="POST" action="?/uncomment" use:enhance={submitting("uncomment")}>
+                    <HiddenInput name="comment" value={note.publicId} />
+                    <Button
+                      type="submit"
+                      variant="plain"
+                      class="min-h-6 text-xs text-fg-secondary underline hover:text-fg-primary"
+                      aria-label={`Remove comment ${index + 1}`}
+                      disabled={pending !== null}
+                    >
+                      Remove
+                    </Button>
+                  </form>
+                {/if}
+              </li>
+            {/each}
+          </ol>
+        {/if}
+        {#if isNew}
+          <form
+            method="POST"
+            action="?/comment"
+            class="space-y-3"
+            use:enhance={submitting("comment")}
+          >
+            <HiddenInput name="version" value={selected.version?.publicId ?? ""} />
+            <HiddenInput name="viewport" value={viewport} />
+            <HiddenInput
+              name="region"
+              value={region === null
+                ? ""
+                : [region.left, region.top, region.width, region.height].join(",")}
+            />
+            <SegmentedToggle
+              label="Screen"
+              options={DESIGN_VIEWPORTS}
+              bind:value={viewport}
+              onchange={() => (region = null)}
+            />
+            <TextareaInput
+              name="comment"
+              label={region === null ? "Comment on the whole screen" : "Comment on the marked part"}
+              required
+              rows={3}
+              maxlength={PROSE_MAX_LENGTH}
+              bind:value={comment}
+              bind:element={commentBox}
+            />
+            <Button type="submit" variant="secondary" size="sm" disabled={pending !== null}>
+              {pending === "comment" ? "Adding…" : "Comment"}
+            </Button>
+          </form>
+        {/if}
+      </div>
+
+      {#if selected.version !== null}
+        <div class="flex flex-wrap gap-2">
+          <CopyButton value={selected.version.html} label="Copy HTML" />
+          <CopyButton value={selected.version.css} label="Copy CSS" />
+        </div>
+      {/if}
+
+      {#if isNew && selected.version !== null}
+        {@const version = selected.version}
+        {@const blocker = revisionBlocker(design, version)}
+        <div class="space-y-3 border-t border-border-subtle pt-4">
+          <div class="flex flex-wrap gap-2">
+            <Button
+              size="sm"
+              disabled={!version.accessible || version.publicId === picked}
+              aria-describedby={version.accessible ? undefined : "pick-blocker"}
+              onclick={() => onpick(version)}
+            >
+              {version.publicId === picked ? "Picked" : "Pick this version"}
+            </Button>
+            <form method="POST" action="?/revise" use:enhance={submitting("revise")}>
+              <HiddenInput name="version" value={version.publicId} />
+              <Button
+                type="submit"
+                variant="secondary"
+                size="sm"
+                disabled={pending !== null || blocker !== null}
+                aria-describedby={blocker === null ? undefined : "revise-blocker"}
+              >
+                {pending === "revise" ? "Asking…" : "Ask for a revision"}
+              </Button>
+            </form>
+          </div>
+          {#if !version.accessible}
+            <p id="pick-blocker" class="text-xs text-fg-secondary">
+              You can pick it once a revision passes the accessibility checks.
+            </p>
+          {/if}
+          {#if blocker !== null}
+            <p id="revise-blocker" class="text-xs text-fg-secondary">{blocker}</p>
+          {/if}
+        </div>
+      {/if}
+    </SurfaceCard>
+  </div>
+</section>

@@ -15,19 +15,21 @@
   } from "$lib/components/ui";
   import { analysisStateBadge } from "$lib/analyses";
   import {
+    BETTER_PAGE,
     CONTEXT_BODY_MAX_LENGTH,
     CONTEXT_KINDS,
     LOOP_CADENCES,
     LOOP_NAME_MAX_LENGTH,
     TRUSTWORTHY_TESTS,
+    WRITABLE_CONTEXT_KINDS,
     labelOf,
     usageText,
-    type ContextKindName,
+    type WritableContextKindName,
   } from "$lib/loops";
   import type { PageProps } from "./$types";
 
   let { data, form, params }: PageProps = $props();
-  let kind = $state<ContextKindName>("link");
+  let kind = $state<WritableContextKindName>("link");
   let adding = $state(false);
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
@@ -94,6 +96,16 @@
       <summary class="cursor-pointer font-medium">New loop</summary>
       <div class="mt-5">
         <LoopForm action="?/create" settings={TRUSTWORTHY_TESTS} submitLabel="Create loop" />
+      </div>
+    </details>
+    <details class="rounded-card border border-border-subtle p-5">
+      <summary class="cursor-pointer font-medium">New design loop</summary>
+      <div class="mt-5 space-y-5">
+        <p class="text-sm text-fg-secondary">
+          The agent looks at a page and draws two or three redesigns of it. You comment on them, ask
+          for revisions and pick one. It needs an analyst runner with a browser.
+        </p>
+        <LoopForm action="?/create" settings={BETTER_PAGE} submitLabel="Create design loop" />
       </div>
     </details>
   </section>
@@ -165,7 +177,7 @@
       >
         <div class="grid gap-4 sm:grid-cols-[12rem_1fr]">
           <SelectInput name="kind" label="Kind" bind:value={kind}>
-            {#each CONTEXT_KINDS as choice (choice.id)}
+            {#each WRITABLE_CONTEXT_KINDS as choice (choice.id)}
               <option value={choice.id}>{choice.label}</option>
             {/each}
           </SelectInput>
