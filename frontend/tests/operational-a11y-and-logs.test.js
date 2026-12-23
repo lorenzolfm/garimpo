@@ -155,6 +155,7 @@ const sampleRun = {
   headSha: "a8f3c1d9e0f1234567890abcdef1234567890abc",
   actor: "lorenzo",
   state: "running",
+  priority: "high",
   cancelReason: null,
   createdAt: "2026-12-14T14:22:08.000Z",
   startedAt: "2026-12-14T14:22:10.000Z",

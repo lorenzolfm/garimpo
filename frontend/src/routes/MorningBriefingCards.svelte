@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
@@ -251,12 +252,15 @@
                         {run.shortRef} · {shortSha(run.headSha)}
                       </p>
                     </div>
-                    <StatusBadge
-                      size="sm"
-                      live={false}
-                      tone={stateTone(run.state)}
-                      label={runStateLabel(run.state)}
-                    />
+                    <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                      <RunPriorityBadge {run} />
+                      <StatusBadge
+                        size="sm"
+                        live={false}
+                        tone={stateTone(run.state)}
+                        label={runStateLabel(run.state)}
+                      />
+                    </div>
                   </a>
                 </li>
               {/each}
