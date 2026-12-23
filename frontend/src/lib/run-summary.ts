@@ -1,4 +1,9 @@
-import type { AnnotationStyle, JobView, RunAnnotationView } from "$lib/runs";
+import {
+  ANNOTATION_STYLES_BY_PRIORITY,
+  type AnnotationStyle,
+  type JobView,
+  type RunAnnotationView,
+} from "$lib/runs";
 import { isFailingJobState } from "$lib/run-job-selection";
 
 export type RunSummaryLayout = "banner" | "card";
@@ -18,14 +23,6 @@ export type RunSummaryItem = {
 export type PartitionedRunSummary = {
   banners: RunSummaryItem[];
   cards: RunSummaryItem[];
-  total: number;
-};
-
-const STYLE_PRIORITY: Record<AnnotationStyle, number> = {
-  error: 0,
-  warning: 1,
-  success: 2,
-  info: 3,
 };
 
 function layoutForStyle(style: AnnotationStyle): RunSummaryLayout {
@@ -116,7 +113,9 @@ export function buildRunSummaryItems(
   }
 
   items.sort((left, right) => {
-    const styleDiff = STYLE_PRIORITY[left.style] - STYLE_PRIORITY[right.style];
+    const styleDiff =
+      ANNOTATION_STYLES_BY_PRIORITY.indexOf(left.style) -
+      ANNOTATION_STYLES_BY_PRIORITY.indexOf(right.style);
     if (styleDiff !== 0) {
       return styleDiff;
     }
@@ -141,5 +140,5 @@ export function partitionRunSummaryItems(items: readonly RunSummaryItem[]): Part
       cards.push(item);
     }
   }
-  return { banners, cards, total: items.length };
+  return { banners, cards };
 }
