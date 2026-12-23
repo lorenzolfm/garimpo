@@ -192,13 +192,13 @@ mod tests {
     }
 
     fn version(position: u16, number: u16, revises: &str, html: &str, improves: bool) -> String {
+        let findings = if number == 1 { r#"[{"blocks": false}, {"blocks": true}]"# } else { "[]" };
         format!(
             "INSERT INTO design_versions (public_id, suggestion_id, position, number, analysis_id,
                  revises_id, rationale, improves_clarity, improves_conversion,
-                 improves_accessibility, improves_consistency, html, css, findings_json, accessible,
-                 created_at)
+                 improves_accessibility, improves_consistency, html, css, findings_json, created_at)
              SELECT uuidv7(), id, {position}, {number}, analysis_id, {revises}, 'Clearer.',
-                 {improves}, false, false, false, {html}, '', '[]', {number} > 1, now()
+                 {improves}, false, false, false, {html}, '', '{findings}', now()
                FROM suggestions"
         )
     }

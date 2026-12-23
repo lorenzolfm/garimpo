@@ -91,9 +91,12 @@ fn tidy(text: &str) -> String {
 
 fn tidy_tokens(tokens: &mut Vec<Token>) {
     tokens.truncate(LIST_MAX);
-    for token in tokens {
+    let mut seen = std::collections::BTreeSet::new();
+    tokens.retain_mut(|token| {
         token.value = tidy(&token.value);
-    }
+        seen.insert(token.value.clone())
+    });
+    assert!(tokens.len() <= LIST_MAX);
 }
 
 impl System {
@@ -254,8 +257,8 @@ fn is_handler(attribute: &str) -> bool {
         .is_some_and(|event| event.bytes().next().is_some_and(|byte| byte.is_ascii_lowercase()))
 }
 
-fn has_handler(tag: &str) -> bool {
-    tag.split('=').rev().skip(1).any(|before| {
+fn has_handler(html: &str) -> bool {
+    html.split('=').rev().skip(1).any(|before| {
         let name = before
             .trim_end()
             .rsplit(|found: char| found.is_whitespace() || matches!(found, '"' | '\'' | '/'))
@@ -267,13 +270,12 @@ fn has_handler(tag: &str) -> bool {
 #[must_use]
 pub fn is_static(html: &str, css: &str) -> bool {
     let lower = html.to_ascii_lowercase();
-    if css.contains('<') || lower.contains("javascript:") {
+    if css.contains('<') || lower.contains("javascript:") || has_handler(&lower) {
         return false;
     }
-    lower.split('<').skip(1).all(|rest| {
-        let tag = rest.split('>').next().unwrap_or_default();
+    lower.split('<').skip(1).all(|tag| {
         let name: String = tag.chars().take_while(char::is_ascii_alphanumeric).collect();
-        !FORBIDDEN_TAGS.contains(&name.as_str()) && !has_handler(tag)
+        !FORBIDDEN_TAGS.contains(&name.as_str())
     })
 }
 
@@ -322,6 +324,8 @@ mod tests {
             ("<img src=x onerror=alert(1)>", ""),
             ("<img src=\"x\"onerror = alert(1)>", ""),
             ("<svg/onload=alert(1)>", ""),
+            ("<img src=x alt=\">\" onerror=alert(1)>", ""),
+            ("<img src=x alt=\"<\" title=\">\" onerror=alert(1)>", ""),
             ("<a href=\"JavaScript:alert(1)\">x</a>", ""),
             ("<iframe src=\"https://a.example\"></iframe>", ""),
             ("<meta http-equiv=refresh>", ""),
@@ -348,14 +352,20 @@ mod tests {
     fn what_a_page_says_is_bounded_and_tidy() {
         let long = "x".repeat(super::TEXT_BYTES_MAX * 2);
         let system = super::System {
-            colors: vec![super::Token { value: format!("#fff\u{0}{long}"), uses: 2 }; 40],
+            colors: (0..40)
+                .map(|index| super::Token { value: format!("#{index:03}\u{0}{long}"), uses: 2 })
+                .collect(),
+            fonts: ["a", "b"]
+                .map(|end| super::Token { value: format!("{long}{end}"), uses: 1 })
+                .to_vec(),
             inconsistencies: vec!["two grays\nare close".to_owned()],
             ..super::System::default()
         };
         let parsed = super::System::parse(&system.json().to_string()).unwrap();
         assert_eq!(parsed.colors.len(), super::LIST_MAX);
         assert_eq!(parsed.colors[0].value.len(), super::TEXT_BYTES_MAX);
-        assert!(parsed.colors[0].value.starts_with("#fff x"));
+        assert!(parsed.colors[0].value.starts_with("#000 x"));
+        assert_eq!(parsed.fonts.len(), 1);
         assert_eq!(super::System::stored(&parsed.json()), parsed);
         assert!(parsed.text().contains("Inconsistencies:\n- two grays are close\n"));
         assert!(super::System::parse("{}").is_err());

@@ -59,7 +59,8 @@ CREATE TABLE design_versions (
   html design_code NOT NULL,
   css design_code NOT NULL,
   findings_json JSONB NOT NULL,
-  accessible BOOLEAN NOT NULL,
+  accessible BOOLEAN NOT NULL
+    GENERATED ALWAYS AS (NOT findings_json @> '[{"blocks": true}]'::JSONB) STORED,
   created_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT design_versions_number_unique UNIQUE (suggestion_id, position, number),
   CONSTRAINT design_versions_id_suggestion_unique UNIQUE (id, suggestion_id),

@@ -75,7 +75,8 @@ how often, and lists **inconsistencies**, such as two colors that are almost the
 
 - They go in the prompt, and the agent is told to stay within them.
 - They are stored as one context item of the project per page, of the kind *Design system*. Each run
-  updates it, and every later loop reads it.
+  updates it, and every later loop reads it. A project that already has 20 context items gets no
+  new one.
 - The suggestion page shows them. The agent is told to count an inconsistency that people would
   notice as a problem to solve.
 
@@ -115,7 +116,8 @@ The HTML comes from an agent that has seen a page which others may write to, so 
   `<link>`, `<meta>` or `<base>` tag.
 - The canvas shows it in an `<iframe sandbox="">` with a policy that loads nothing from the network.
   Scripts can't run even if a check missed one, and the frame has its own origin.
-- The runner draws it under the same policy, with scripts off.
+- The runner draws it under the same policy, with scripts off, in a browser that can't reach any
+  address. A redirect in the page would otherwise carry data out before garimpo refuses it.
 - Screens are served as `image/webp` with `nosniff`, to signed-in users only.
 - In the issue, the HTML and CSS are in fenced blocks, and a `@name` in the agent's words or in what
   was found on the page notifies nobody.

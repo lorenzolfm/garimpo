@@ -32,6 +32,8 @@ const FLAGS: [&str; 15] = [
     "--password-store=basic",
 ];
 
+const RESOLVE_NOTHING: &str = "--host-resolver-rules=MAP * ~NOTFOUND";
+
 const COMMON: &str = include_str!("browser/common.js");
 const AUDIT: &str = include_str!("browser/audit.js");
 const FACTS: &str = include_str!("browser/facts.js");
@@ -107,6 +109,12 @@ pub trait Browser: Send + Sync {
         html: &'a str,
         css: &'a str,
     ) -> Rendering<'a, crate::proto::RenderedVariant>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Network {
+    Open,
+    Cut,
 }
 
 pub struct Chrome {
@@ -213,6 +221,9 @@ impl Session {
         if let Some(why) = visited["errorText"].as_str().filter(|why| !why.is_empty()) {
             return Err(Error::Refused(format!("the page didn't open: {why}")));
         }
+        if visited["loaderId"].is_null() {
+            return Ok(());
+        }
         let loaded = async {
             while !self.has_loaded {
                 self.receive().await?;
@@ -315,13 +326,14 @@ impl Chrome {
         Self { binary, environment, work_root: work_root.into() }
     }
 
-    fn start(&self) -> Result<Session, Error> {
+    fn start(&self, network: Network) -> Result<Session, Error> {
         let profile = crate::work_dir::WorkDir::new(&self.work_root).map_err(Error::WorkDir)?;
         let mut command = tokio::process::Command::new("/bin/sh");
         self.environment.apply_away_from_home(&mut command, profile.path());
         command
             .args(["-c", SPEAK_OVER_PIPES, &self.binary])
             .args(FLAGS)
+            .args((network == Network::Cut).then_some(RESOLVE_NOTHING))
             .arg(format!("--user-data-dir={}", profile.path().display()))
             .current_dir(profile.path());
         let (mut child, group) = crate::process::spawn(&mut command).map_err(Error::NotStarted)?;
@@ -343,7 +355,7 @@ impl Chrome {
 
     pub async fn check(&self) -> Result<String, Error> {
         bounded(async {
-            let mut session = self.start()?;
+            let mut session = self.start(Network::Cut)?;
             let version = session.call("Browser.getVersion", serde_json::json!({})).await?;
             session.close().await;
             Ok(version["product"].as_str().ok_or(Error::Answer("version"))?.to_owned())
@@ -352,7 +364,7 @@ impl Chrome {
     }
 
     async fn capture_page(&self, url: &str) -> Result<Captured, Error> {
-        let mut session = self.start()?;
+        let mut session = self.start(Network::Open)?;
         let frame = session.open_tab().await?;
         let mut screens = Vec::with_capacity(SIZES.len());
         let mut facts = None;
@@ -384,7 +396,7 @@ impl Chrome {
         html: &str,
         css: &str,
     ) -> Result<crate::proto::RenderedVariant, Error> {
-        let mut session = self.start()?;
+        let mut session = self.start(Network::Cut)?;
         let frame = session.open_tab().await?;
         let off = serde_json::json!({ "value": true });
         session.call("Emulation.setScriptExecutionDisabled", off).await?;

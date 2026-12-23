@@ -187,7 +187,6 @@ pub struct NewVersion {
     pub html: crate::types::design::DesignCode,
     pub css: crate::types::design::DesignCode,
     pub findings_json: serde_json::Value,
-    pub accessible: bool,
     pub screens: Vec<NewScreen>,
 }
 
@@ -262,7 +261,6 @@ async fn insert_one(
                 crate::schema::design_versions::html.eq(&new.html),
                 crate::schema::design_versions::css.eq(&new.css),
                 crate::schema::design_versions::findings_json.eq(&new.findings_json),
-                crate::schema::design_versions::accessible.eq(new.accessible),
                 crate::schema::design_versions::created_at.eq(now),
             ))
             .returning(crate::schema::design_versions::id)

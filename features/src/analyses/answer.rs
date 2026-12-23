@@ -222,7 +222,6 @@ fn version(
         html: code(&markup.html)?,
         css: code(&markup.css)?,
         findings_json: findings,
-        accessible: rendered.findings.iter().all(|finding| !finding.blocks),
         screens: rendered.screens,
     })
 }

@@ -92,7 +92,9 @@ async fn a_page_gives_its_screens_and_its_design_system() {
     let chrome = Chrome::new("capture");
     assert!(chrome.chrome.check().await.unwrap().contains("Chrome"));
     let site = site().await;
-    let captured = chrome.chrome.capture(&format!("{site}/shop")).await.unwrap();
+    let started = std::time::Instant::now();
+    let captured = chrome.chrome.capture(&format!("{site}/shop#buy")).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
     assert_eq!(sizes(&captured.page.screens), [(1_280, 3_000), (390, 3_000)]);
     assert!(captured.outline.contains("h1: Buy a pan of gold"), "{}", captured.outline);
 
@@ -147,4 +149,24 @@ async fn a_variant_is_drawn_without_scripts_and_audited() {
     assert!(has("labels", true, "without a text alternative"), "{found:?}");
     assert!(has("focus_order", true, "takes the focus after it"), "{found:?}");
     assert!(has("focus_order", true, "tabindex 4"), "{found:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_variant_never_reaches_the_network() {
+    let chrome = Chrome::new("offline");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for host in ["127.0.0.1", "localhost"] {
+        let leak = format!("http://{host}:{port}/?secret=1");
+        for html in [
+            format!("<h1>Pan</h1><meta http-equiv=\"refresh\" content=\"0;url={leak}\">"),
+            format!("<h1>Pan</h1><link rel=\"preconnect\" href=\"{leak}\"><img src=\"{leak}\">"),
+        ] {
+            drop(chrome.chrome.render(&html, "").await);
+            let soon = std::time::Duration::from_millis(200);
+            let reached = tokio::time::timeout(soon, listener.accept()).await;
+            assert!(reached.is_err(), "{html}");
+        }
+    }
 }
