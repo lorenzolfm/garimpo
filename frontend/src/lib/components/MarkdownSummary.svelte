@@ -60,7 +60,17 @@
 >
   {#each blocks as block, idx (idx)}
     {#if block.type === "heading"}
-      {#if block.level <= 2}
+      {#if embedded}
+        {#if block.level <= 2}
+          <h4 class="text-xs font-semibold tracking-tight text-fg-primary">
+            {@render renderInline(block.children)}
+          </h4>
+        {:else}
+          <h5 class="font-mono text-[11px] font-medium tracking-wider text-fg-muted uppercase">
+            {@render renderInline(block.children)}
+          </h5>
+        {/if}
+      {:else if block.level <= 2}
         <h2 class="text-sm font-semibold tracking-tight text-fg-primary">
           {@render renderInline(block.children)}
         </h2>
