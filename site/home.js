@@ -101,7 +101,7 @@
     const measure = () => {
       W = root.clientWidth;
       H = innerHeight;
-      narrow = W <= 800;
+      narrow = matchMedia("(max-width: 800px), (max-width: 1100px) and (orientation: portrait)").matches;
       unit = Math.min(H, W * 0.62);
       ratio = Math.min(devicePixelRatio || 1, narrow ? 2 : 1.5);
       canvas.width = Math.round(W * ratio);
@@ -126,17 +126,19 @@
       });
       const bank = $(".track");
       track = { left: bank.offsetLeft, top: bank.offsetTop, scale: bank.offsetWidth / 2000 };
+      const words = $(".pass .words");
+      track.room = Math.max(96, track.top + 34 * track.scale - words.offsetTop - words.offsetHeight - 14);
       const heart = narrow ? Math.max(H * 1.75, W * 3.6) : 2700;
       const g = gripAt;
       const wide = Math.min(W * 1.18, H * 0.62);
       keys = narrow ? [
         [0, g.x, g.y, g.d, 0.3, 0],
         [0.12, g.x, g.y, g.d, 0.3, 0],
-        [0.62, W * 0.5, H * 0.56, W * 1.04, 0.95, 1.6],
+        [0.62, W * 0.5, H * 0.56, Math.min(W * 1.04, H * 0.62), 0.95, 1.6, -0.9],
         [1, W * 0.5, H * 0.76, wide, 1, 2.2],
-        [1.7, W * 0.5, H * 0.76, wide, 1, 3.6],
+        [1.7, W * 0.5, H * 0.76, wide, 1, 3.6, -0.9],
         [2, W * 0.5, H * 0.92, wide, 1, 4.2],
-        [2.7, W * 0.5, H * 0.92, wide, 1, 6.6],
+        [2.7, W * 0.5, H * 0.92, wide, 1, 6.6, -0.9],
         [3, W * 0.8, H * 0.5, Math.min(W * 0.5, H * 0.22), 1, 7.4],
         [3.7, W * 0.8, H * 0.5, Math.min(W * 0.5, H * 0.22), 1, 8.8],
         [3.78, W * 1.02, -H * 0.3, W * 0.5, 1, 9],
@@ -149,9 +151,9 @@
         [0.1, g.x, g.y, g.d, 0.3, 0],
         [0.6, W * 0.54, H * 0.5, unit * 1.0, 0.95, 1.6],
         [1, W * 0.775, H * 0.52, unit * 0.9, 1, 2.2],
-        [1.7, W * 0.775, H * 0.52, unit * 0.9, 1, 3.6],
+        [1.7, W * 0.775, H * 0.52, unit * 0.9, 1, 3.6, 0.75],
         [2, W * 0.205, H * 0.52, unit * 0.92, 1, 4.6],
-        [2.7, W * 0.205, H * 0.52, unit * 0.92, 1, 7],
+        [2.7, W * 0.205, H * 0.52, unit * 0.92, 1, 7, 0.75],
         [3, W * 0.93, H * 0.24, unit * 0.62, 1, 8],
         [3.7, W * 0.93, H * 0.24, unit * 0.62, 1, 9.4],
         [3.78, W * 0.97, -H * 0.42, unit * 0.62, 1, 9.7],
@@ -172,10 +174,14 @@
     const at = (t) => {
       let i = 0;
       while (i < keys.length - 2 && t >= keys[i + 1][0]) i += 1;
-      const k = ease(span(t, keys[i][0], keys[i + 1][0]));
-      const out = keys[i].map((from, j) => mix(from, keys[i + 1][j], k));
-      if (keys[i + 1][3] / keys[i][3] > 1.5 || keys[i][3] / keys[i + 1][3] > 1.5) {
-        out[3] = keys[i][3] * (keys[i + 1][3] / keys[i][3]) ** k;
+      const from = keys[i], to = keys[i + 1];
+      const p = span(t, from[0], to[0]);
+      const k = ease(p);
+      const out = from.slice(0, 6).map((value, index) => mix(value, to[index], k));
+      if (Math.max(to[3] / from[3], from[3] / to[3]) > 1.5) out[3] = from[3] * (to[3] / from[3]) ** k;
+      if (from[6]) {
+        out[1] = mix(from[1], to[1], ease(span(p, 0.15, 1)));
+        out[2] -= Math.sin(Math.PI * p) * from[6] * H;
       }
       return out;
     };
@@ -232,7 +238,7 @@
       let show = t < 5.02;
       if (t > 5.9) {
         const roll = span(t, 5.96, 6.98);
-        d = narrow ? W * 0.44 : Math.min(H * 0.4, W * 0.28);
+        d = Math.min(track.room, H * 0.4, W * (narrow ? 0.44 : 0.28));
         x = mix(-d * 0.6, W + d * 0.7, roll);
         const lift = t < 6 ? H * span(t, 6, 5.7) : t > 6.7 ? -H * span(t, 6.7, 7) : 0;
         y = track.top + ground((x - track.left) / track.scale) * track.scale - d / 2 + 4 + lift;

@@ -119,7 +119,16 @@ nav a, .brand, footer a { padding-block: 11px; }
 .gravel .stage { padding-top: 230px; }
 .built .stage { padding-top: 0; }
 .pass .words h2 + p { margin-top: .85em; }
-@media (min-width: 801px) { .pass .words { display: grid; grid-template-columns: 1.25fr 1fr; gap: 6vw; align-items: end; } .pass .words > * { margin: 0; } .land { position: absolute; inset: auto 0 0; height: 60svh; } }
+@media (min-width: 1101px), (min-width: 801px) and (orientation: landscape) {
+  :root { --h1: clamp(3.5rem, min(9.2vw, 15.4svh), 9rem); --sink: min(0px, 100svh - 1.88 * var(--h1) - 257px - 26.1vw + 3svh); }
+  h1 { font-size: var(--h1); }
+  h2 { font-size: clamp(3rem, min(6.6vw, 13svh), 6.6rem); }
+  .land .hills { bottom: calc(-3svh + var(--sink)); }
+  .land .cactus { bottom: calc(8svh + var(--sink)); }
+  .land .cactus.far { bottom: calc(10svh + var(--sink)); }
+  .birds { bottom: calc(31svh + var(--sink)); }
+  .land .bank { bottom: min(-15svh, 100svh - 1.88 * var(--h1) - 284px - 20.5vw); }
+  .pass .words { display: grid; grid-template-columns: 1.25fr 1fr; gap: 6vw; align-items: end; } .pass .words > * { margin: 0; } .land { position: absolute; inset: auto 0 0; height: 60svh; } }
 .aqua .words, .pink .words { max-width: calc(780px + var(--side) * 2); }
 .siesta { position: relative; height: min(64vw, 760px); margin-top: 40px; margin-bottom: calc(clamp(90px, 16vh, 180px) * -1); overflow: clip; }
 .siesta img { position: absolute; }
@@ -139,7 +148,7 @@ nav a, .brand, footer a { padding-block: 11px; }
 .gold .stage { text-align: center; padding-top: 20px; padding-bottom: 46vh; }
 .finds { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 330px), 1fr)); gap: 48px clamp(32px, 6vw, 110px); max-width: 1160px; margin: 34px auto 0; text-align: left; }
 .finds > div > * + * { margin-top: .55em; }
-.nugget { width: clamp(130px, 17vw, 236px); margin-bottom: 18px; }
+.nugget { width: clamp(130px, 17vw, 236px); height: auto; margin-bottom: 18px; }
 .pass .stage { padding-top: 40px; }
 .track { display: none; }
 
@@ -174,6 +183,7 @@ footer { color: var(--cream); background: var(--ink); padding: 10px var(--side) 
 footer p { display: flex; flex-wrap: wrap; gap: 8px 30px; }
 
 .live .still { display: none; }
+@media (scripting: enabled) and (prefers-reduced-motion: no-preference) { .still { display: none; } }
 .live .wash { display: block; position: fixed; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
 .live .pan { position: absolute; left: 0; top: 0; width: 900px; height: 900px; margin: -450px; will-change: transform; }
 .live .pan.big { width: 2200px; height: 2200px; margin: -1100px; visibility: hidden; }
@@ -213,7 +223,7 @@ footer p { display: flex; flex-wrap: wrap; gap: 8px 30px; }
 .live .pass .stage { overflow: clip; padding-top: 9svh; }
 .live .track { display: block; position: absolute; left: -4%; bottom: -16svh; width: max(110%, 1300px); }
 
-@media (max-width: 800px) {
+@media (max-width: 800px), (max-width: 1100px) and (orientation: portrait) {
   .land { min-height: 40svh; }
   .land .person { right: auto; left: -9%; bottom: 3svh; height: min(36svh, 76vw); }
   .land .hills { bottom: 0; }
@@ -245,3 +255,5 @@ footer p { display: flex; flex-wrap: wrap; gap: 8px 30px; }
   .live .stage .words { font-size: 1rem; }
   .live .built .words { padding-top: 3svh; }
 }
+
+h3[id] { scroll-margin-top: 2.5rem; }
