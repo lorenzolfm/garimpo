@@ -365,6 +365,22 @@ fn a_project_whose_tests_keep_failing_is_offered_a_probe() {
 }
 
 #[test]
+fn a_suggestion_that_waited_longer_than_the_window_is_still_summarised() {
+    let raised_at = now() - sentinel::learn::WINDOW - DAY;
+    let forgotten: Vec<_> = (1..=5)
+        .map(|number| sentinel::learn::Record { raised_at, ..record(number, WAITING, Some(4.0)) })
+        .collect();
+    let card = sentinel::learn::Scorecard::measure(&forgotten, &[], now());
+    assert_eq!(card.total, sentinel::learn::Tallies::default());
+    assert_eq!((card.first_raised, card.probes), (None, Vec::new()));
+    let offered = changes(&lessons(forgotten));
+    let [sentinel::learn::Change::Snooze { fingerprints, .. }] = &offered[..] else {
+        panic!("{offered:?}")
+    };
+    assert_eq!(fingerprints.len(), 5);
+}
+
+#[test]
 fn a_settled_change_is_not_offered_and_an_accepted_one_starts_a_new_count() {
     let records: Vec<_> = (1..=5).map(|number| record(number, REFUSED, Some(4.0))).collect();
     let mut lessons = lessons(records);
@@ -493,6 +509,8 @@ fn digest(audience: sentinel::render::Audience) -> (String, sentinel::finding::F
 fn the_digest_keeps_probe_names_out_of_a_public_repository() {
     let (private, finding) = digest(sentinel::render::Audience::Private);
     assert_eq!(finding.title(), "Sentinel digest for 2026-W49");
+    assert!(!finding.can_be_explained(), "its text has no room for an explanation");
+    assert!(alert("first").can_be_explained());
     for part in ["0% (0 acted on, of 5 decided)", "1. Change threshold of restarts", "| `restarts`"]
     {
         assert!(private.contains(part), "{part} in {private}");
@@ -575,4 +593,19 @@ fn a_change_and_a_proposal_survive_json() {
         let read: sentinel::learn::Proposal = serde_json::from_str(&text).expect("a proposal");
         assert_eq!(read, proposal);
     }
+}
+
+#[test]
+fn a_stored_limit_reads_back_as_the_same_number() {
+    let measured = 0.985_690_694_632_869_5;
+    let change = sentinel::learn::Change::Threshold {
+        probe: key("restarts").probe,
+        project: None,
+        dial: sentinel::learn::Dial::Threshold,
+        from: measured,
+        to: measured,
+    };
+    let stored = serde_json::to_value(&change).expect("JSON").to_string();
+    let read: sentinel::learn::Change = serde_json::from_str(&stored).expect("a change");
+    assert_eq!(read, change);
 }

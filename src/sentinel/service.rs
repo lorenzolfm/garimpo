@@ -290,7 +290,7 @@ impl Planner<'_> {
             plan.items()
                 .iter()
                 .map(|item| {
-                    if item.waiting {
+                    if item.waiting || !item.finding.can_be_explained() {
                         return None;
                     }
                     let (action, repo) = match &item.decision {

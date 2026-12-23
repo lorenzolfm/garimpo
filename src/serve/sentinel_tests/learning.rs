@@ -312,6 +312,25 @@ async fn a_flaky_test_keeps_following_its_issue_in_a_repository_without_probes()
 }
 
 #[tokio::test]
+async fn a_suggestion_that_waited_for_more_than_a_month_is_still_summed_up() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())
+            .await;
+    harness.mocks.set_mimir(mimir(&[("a", 4)]));
+    let fingerprint = harness.sweep().await.actions[0].fingerprint.clone();
+    let db = harness.sql().await;
+    db.execute("UPDATE sentinel_actions SET created_at = created_at - INTERVAL '40 days'", &[])
+        .await
+        .unwrap();
+    harness.sweep().await;
+    let learned = harness.learning().await;
+    assert_eq!(learned.scorecard.unwrap().total.unwrap().raised, 0);
+    let [change] = &learned.changes[..] else { panic!("{:?}", learned.changes) };
+    assert_eq!(change.fingerprints, [fingerprint]);
+    harness.stop().await;
+}
+
+#[tokio::test]
 async fn an_accepted_snooze_leaves_out_what_someone_filed_in_the_meantime() {
     let mut harness =
         crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())

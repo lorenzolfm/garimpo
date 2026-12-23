@@ -185,6 +185,10 @@ clear, your evidence shows it, and the change is small and easy to undo. title n
 a few words. brief is Markdown for someone who has seen nothing of this: the goal, what you saw, \
 where to start, and how to tell that it is done. Don't invent file names. A person reads the draft \
 and decides whether to file it. garimpo drops it if no insight survives.
+
+The summary, the insight and fix can end up in a public issue. Describe what you saw there, and \
+don't copy log lines, database numbers or anything that names a customer. garimpo adds the \
+evidence itself.
 ";
 
 const SUGGEST: &str = "\

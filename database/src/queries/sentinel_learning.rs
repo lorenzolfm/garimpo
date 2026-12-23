@@ -30,7 +30,7 @@ pub struct Step {
     pub completed_at: Option<time::OffsetDateTime>,
 }
 
-pub async fn steps_since(
+pub async fn steps_since_or_waiting(
     connection: &mut crate::ReadConnection<'_>,
     since: time::OffsetDateTime,
 ) -> Result<Vec<Step>, crate::Error> {
@@ -42,7 +42,12 @@ pub async fn steps_since(
     ];
     crate::schema::sentinel_actions::table
         .filter(crate::schema::sentinel_actions::kind.eq_any(kinds))
-        .filter(crate::schema::sentinel_actions::created_at.ge(since))
+        .filter(
+            crate::schema::sentinel_actions::created_at
+                .ge(since)
+                .or(crate::schema::sentinel_actions::status
+                    .eq(crate::types::sentinel::SentinelActionStatus::Suggested)),
+        )
         .order((
             crate::schema::sentinel_actions::created_at.desc(),
             crate::schema::sentinel_actions::id.desc(),

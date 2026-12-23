@@ -386,7 +386,9 @@ pub fn explore_links(
     links
 }
 
-const INVESTIGATION: &str = "\n#### Investigation\n";
+const INVESTIGATION: &str = "\n#### Investigation\n\nAn agent with read-only tools looked into \
+                             this. garimpo measured each piece of evidence again. The conclusions \
+                             are the agent's.\n\n";
 const FOOTER: &str = "\n<sub>Filed by garimpo sentinel.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -395,6 +397,7 @@ pub struct Cause {
     pub summary: String,
     pub action: String,
     pub evidence: Vec<String>,
+    pub database_evidence: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,24 +415,30 @@ pub struct Investigation {
 
 fn investigation_section(investigation: &Investigation, audience: Audience) -> String {
     let quoted = |text: &str| fenced(&audience.clean(text), "text");
-    let mut section = format!(
-        "{INVESTIGATION}\nAn agent with read-only tools looked into this. garimpo measured each \
-         piece of evidence again. The conclusions are the agent's.\n\n{}",
-        quoted(&investigation.summary)
-    );
+    let mut section = format!("{INVESTIGATION}{}", quoted(&investigation.summary));
     for cause in &investigation.causes {
         section.push_str("\n**Possible cause**\n\n");
         section.push_str(&quoted(&format!(
             "{}\n\n{}\n\nWhat to do: {}",
             cause.title, cause.summary, cause.action
         )));
-        if !cause.evidence.is_empty() {
+        let from_database = match audience {
+            Audience::Private => &cause.database_evidence[..],
+            Audience::Public | Audience::PublicUnclaimed => &[],
+        };
+        if !cause.evidence.is_empty() || !from_database.is_empty() {
             section.push_str("\nEvidence:\n\n");
         }
-        for evidence in &cause.evidence {
+        for evidence in cause.evidence.iter().chain(from_database) {
             section.push_str("- ");
             section.push_str(&code(&audience.clean(evidence)));
             section.push('\n');
+        }
+        if from_database.len() < cause.database_evidence.len() {
+            section.push_str(
+                "\nThis repository is public, so the numbers from the project's database stay in \
+                 garimpo.\n",
+            );
         }
     }
     if let Some(fix) = &investigation.fix {

@@ -354,7 +354,8 @@ For projects that [turned analysis on](../analyst.md#opt-in), an agent with a re
 investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
 explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
 the waiting suggestion. When the fix is small and clear, the text also holds a draft that an agent
-can build from. Findings without a project aren't investigated.
+can build from. In a public repository the text leaves out the numbers that came from the project's
+database; the finding's page still shows them. Findings without a project aren't investigated.
 
 ## 7. Phasing
 

@@ -152,7 +152,7 @@ pub async fn study(
 ) -> Result<Study, database::Error> {
     pool.read(async move |connection| {
         let now = connection.now().get();
-        let steps = database::queries::sentinel_learning::steps_since(
+        let steps = database::queries::sentinel_learning::steps_since_or_waiting(
             connection,
             now - sentinel::learn::WINDOW,
         )

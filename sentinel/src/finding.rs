@@ -191,6 +191,11 @@ impl Finding {
     }
 
     #[must_use]
+    pub const fn can_be_explained(&self) -> bool {
+        !matches!(self.evidence, Evidence::Digest(_))
+    }
+
+    #[must_use]
     pub const fn project_repo(&self) -> Option<&crate::config::Repo> {
         match &self.evidence {
             Evidence::Test { repo, .. } => Some(repo),

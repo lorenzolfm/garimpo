@@ -541,7 +541,7 @@ async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
         panic!("the finding exists");
     };
     let causes = detail.investigation.unwrap().text.causes;
-    let shown: Vec<_> = causes.iter().flat_map(|cause| &cause.evidence).collect();
+    let shown: Vec<_> = causes.iter().flat_map(|cause| &cause.database_evidence).collect();
     let [saved, own] = &shown[..] else { panic!("{shown:?}") };
     assert!(saved.starts_with("stuck is 41, first read "), "{saved}");
     assert!(saved.ends_with(" in SELECT count(*) AS stuck FROM quotes"), "{saved}");

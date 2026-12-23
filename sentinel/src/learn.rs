@@ -260,6 +260,10 @@ impl Record {
         }
     }
 
+    fn in_window(&self, now: time::OffsetDateTime) -> bool {
+        self.raised_at >= now - WINDOW
+    }
+
     fn dropped(&self, now: time::OffsetDateTime) -> bool {
         matches!(self.standing(now), Standing::Dismissed | Standing::Ignored)
     }
@@ -409,7 +413,9 @@ fn median(records: &[&Record]) -> Option<u32> {
     Some(u32::midpoint(lower, upper))
 }
 
-fn by_probe(records: &[Record]) -> std::collections::BTreeMap<&ProbeKey, Vec<&Record>> {
+fn by_probe<'r>(
+    records: impl IntoIterator<Item = &'r Record>,
+) -> std::collections::BTreeMap<&'r ProbeKey, Vec<&'r Record>> {
     let mut groups: std::collections::BTreeMap<&ProbeKey, Vec<&Record>> =
         std::collections::BTreeMap::new();
     for record in records {
@@ -431,7 +437,8 @@ impl Scorecard {
                 FixVerdict::Unknown => &mut fixes.unknown,
             } += 1;
         }
-        let mut probes: Vec<ProbeScore> = by_probe(records)
+        let records: Vec<&Record> = records.iter().filter(|record| record.in_window(now)).collect();
+        let mut probes: Vec<ProbeScore> = by_probe(records.iter().copied())
             .into_iter()
             .map(|(probe, group)| ProbeScore {
                 probe: probe.clone(),
@@ -444,13 +451,12 @@ impl Scorecard {
             (right.tallies.raised.cmp(&left.tallies.raised))
                 .then_with(|| left.probe.cmp(&right.probe))
         });
-        let all: Vec<&Record> = records.iter().collect();
         Self {
             since: now - WINDOW,
             until: now,
             first_raised: records.iter().map(|record| record.raised_at).min(),
-            total: Tallies::of(records.iter(), now),
-            minutes_to_action: median(&all),
+            total: Tallies::of(records.iter().copied(), now),
+            minutes_to_action: median(&records),
             fixes,
             probes,
         }
@@ -482,6 +488,7 @@ pub fn propose(lessons: &Lessons, now: time::OffsetDateTime) -> Vec<Proposal> {
         let recent: Vec<&Record> = group
             .iter()
             .copied()
+            .filter(|record| record.in_window(now))
             .filter(|record| changed_at.is_none_or(|at| record.raised_at > *at))
             .collect();
         let quieter = quieten(probe, &recent, lessons.settings.get(probe), now)

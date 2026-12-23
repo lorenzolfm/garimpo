@@ -364,7 +364,7 @@ fn proto_investigation(
                 title: cause.title,
                 summary: cause.summary,
                 action: cause.action,
-                evidence: cause.evidence,
+                evidence: [cause.evidence, cause.database_evidence].concat(),
             })
             .collect(),
         fix: fix.map(|fix| crate::proto::SentinelFix { title: fix.title, brief: fix.brief }),

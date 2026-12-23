@@ -24,12 +24,8 @@ pub(super) async fn load(
             title: cited.insight.title.as_str().to_owned(),
             summary: cited.insight.summary.as_str().to_owned(),
             action: cited.insight.action.as_str().to_owned(),
-            evidence: cited
-                .evidence
-                .iter()
-                .map(measured)
-                .chain(cited.database_evidence.iter().map(counted))
-                .collect(),
+            evidence: cited.evidence.iter().map(measured).collect(),
+            database_evidence: cited.database_evidence.iter().map(counted).collect(),
         })
         .collect();
     let fix = analysis.fix_title.zip(analysis.fix_brief).map(|(title, brief)| {
