@@ -60,6 +60,7 @@
     hasDeployLabel,
     isHttpsServerUrl,
     isPairingTokenExpired,
+    isRefuseAllCodeRule,
     nextRevokeFocusTargetId,
     pairingWorkerMode,
     parseWorkerServerUrl,
@@ -565,7 +566,7 @@
           class="grid grid-cols-1 items-end gap-3 md:grid-cols-12"
           use:enhance={submit({ action: "pair" })}
         >
-          <div class="space-y-1.5 md:col-span-4">
+          <div class="space-y-1.5 md:col-span-5">
             <label
               for="machine-name"
               class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
@@ -586,7 +587,7 @@
             />
           </div>
 
-          <div class="space-y-1.5 md:col-span-4">
+          <div class="space-y-1.5 md:col-span-5">
             <label
               for="machine-labels"
               class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
@@ -627,19 +628,6 @@
             </Select>
           </div>
 
-          <div class="md:col-span-2">
-            <Button
-              type="submit"
-              variant="primary"
-              size="sm"
-              fullWidth
-              disabled={pending !== null}
-              class="font-mono"
-            >
-              {pending?.action === "pair" ? "Creating…" : "Create token"}
-            </Button>
-          </div>
-
           <div class="space-y-1.5 md:col-span-4">
             <label
               for="machine-code-rule"
@@ -659,26 +647,48 @@
             </Select>
           </div>
 
-          <div class="space-y-1.5 md:col-span-6">
-            <label
-              for="machine-code-projects"
-              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
-            >
-              Accepted projects
-            </label>
-            <TextInput
-              id="machine-code-projects"
-              name="codeProjects"
-              type="text"
+          {#if pairCodeRule === "named-projects"}
+            <div class="space-y-1.5 md:col-span-6">
+              <label
+                for="machine-code-projects"
+                class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+              >
+                Accepted projects
+              </label>
+              <TextInput
+                id="machine-code-projects"
+                name="codeProjects"
+                type="text"
+                size="sm"
+                mono
+                placeholder="blank accepts nothing"
+                maxlength={CODE_PROJECTS_INPUT_MAX}
+                disabled={pending?.action === "pair"}
+                bind:value={pairCodeProjects}
+              />
+            </div>
+          {/if}
+
+          <div class={["md:col-span-2", pairCodeRule !== "named-projects" && "md:col-start-11"]}>
+            <Button
+              type="submit"
+              variant="primary"
               size="sm"
-              mono
-              placeholder="blank accepts nothing"
-              maxlength={CODE_PROJECTS_INPUT_MAX}
-              disabled={pending?.action === "pair"}
-              bind:value={pairCodeProjects}
-            />
+              fullWidth
+              disabled={pending !== null}
+              class="font-mono"
+            >
+              {pending?.action === "pair" ? "Creating…" : "Create token"}
+            </Button>
           </div>
         </form>
+
+        {#if pairCodeRule === "named-projects" && pairCodeProjects.trim() === ""}
+          <AlertBanner tone="warning">
+            Leaving Accepted projects blank pairs a worker that accepts nothing yet. Enter project
+            slugs or choose another rule before minting.
+          </AlertBanner>
+        {/if}
 
         {#if pairingMode === "deploy"}
           <AlertBanner tone="warning">
@@ -1252,6 +1262,7 @@
         {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
+        {@const isRefuseAll = !isRevoked && isRefuseAllCodeRule(worker.codeRule)}
         {@const heldSlots = formatBlockedCiSlots(worker)}
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
         {@const budgetSummary = formatWorkerBudget(worker)}
@@ -1294,6 +1305,9 @@
                   size="sm"
                   live={false}
                 />
+              {/if}
+              {#if isRefuseAll}
+                <StatusBadge tone="warning" label="accepts nothing yet" size="sm" live={false} />
               {/if}
             </div>
             {#if worker.gate}
@@ -1365,7 +1379,12 @@
           <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
             {#if worker.codeRule}
-              <div class="mt-0.5 text-[11px] text-fg-muted">
+              <div
+                class={[
+                  "mt-0.5 text-[11px]",
+                  isRefuseAll ? "text-status-warning-text" : "text-fg-muted",
+                ]}
+              >
                 accepts {formatCodeRule(worker.codeRule)}
               </div>
             {/if}
@@ -1671,20 +1690,22 @@
                       >
                         {@render codeRuleOptions()}
                       </Select>
-                      <TextInput
-                        id={`edit-code-projects-${worker.id}`}
-                        name="codeProjects"
-                        type="text"
-                        size="sm"
-                        mono
-                        placeholder="blank accepts nothing"
-                        aria-label={`Projects that ${worker.name} accepts`}
-                        disabled={busy}
-                        maxlength={CODE_PROJECTS_INPUT_MAX}
-                        bind:value={row.codeProjects}
-                        aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
-                        class="max-w-64"
-                      />
+                      {#if row.codeRule === "named-projects"}
+                        <TextInput
+                          id={`edit-code-projects-${worker.id}`}
+                          name="codeProjects"
+                          type="text"
+                          size="sm"
+                          mono
+                          placeholder="blank accepts nothing"
+                          aria-label={`Projects that ${worker.name} accepts`}
+                          disabled={busy}
+                          maxlength={CODE_PROJECTS_INPUT_MAX}
+                          bind:value={row.codeProjects}
+                          aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                          class="max-w-64"
+                        />
+                      {/if}
                     </div>
                   </div>
 

@@ -53,6 +53,7 @@
     isTerminalRun,
     groupWaitReasons,
     jobStatusBadge,
+    hasCodeRuleWaitReason,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -219,6 +220,7 @@
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const waitingJobs = $derived(queuedWaitJobs(jobs));
+  const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -1321,12 +1323,16 @@
       {/snippet}
     </AlertBanner>
   {/if}
+  {#snippet manageMachinesAction()}
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
+  {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
         ? `Job ${waitingJobs[0].name} is waiting for a worker`
         : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">

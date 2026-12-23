@@ -279,6 +279,14 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
 
 export type WaitGroup = { reason: string; names: string[] };
 
+const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
+
+export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
+  return queuedWaitJobs(jobs).some(
+    (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
+  );
+}
+
 export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
   const groups = new Map<string, string[]>();
   for (const job of queuedWaitJobs(jobs)) {
