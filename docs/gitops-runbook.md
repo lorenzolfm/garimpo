@@ -382,6 +382,12 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
 
 ---
 
+### Integrations
+
+`INTEGRATIONS_DIR` is the path of a mounted ConfigMap with one TOML file for each project. garimpo
+reads it at boot, and a wrong file fails the boot. [Integrations](integrations.md) has the files, the
+database roles and the secrets to mount.
+
 ## 7. Deploy garimpo
 
 On a push to `main`, once all deploy gates pass, garimpo's own `deploy` step

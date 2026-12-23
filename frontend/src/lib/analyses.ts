@@ -66,6 +66,15 @@ export interface AnalystEvidenceView {
   windowEnd: string | null;
 }
 
+export interface AnalystDatabaseEvidenceView {
+  savedQuery: string | null;
+  query: string;
+  askedAt: string | null;
+  column: string | null;
+  citedValue: number;
+  observedValue: number;
+}
+
 export interface AnalystInsightView {
   publicId: string;
   severity: ProjectProbeSeverityName;
@@ -73,6 +82,7 @@ export interface AnalystInsightView {
   summary: string;
   action: string;
   evidence: AnalystEvidenceView[];
+  databaseEvidence: AnalystDatabaseEvidenceView[];
 }
 
 export interface AnalysisInsightDraft {

@@ -340,6 +340,7 @@ pub struct FeedUsed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page<T> {
     pub items: Vec<T>,
+    pub found: usize,
     pub cuts: std::collections::BTreeSet<Cut>,
     pub redacted: usize,
     pub bytes: usize,
@@ -606,7 +607,13 @@ impl Cleaner {
 
     fn page<T>(self, items: Vec<T>) -> Page<T> {
         assert!(self.bytes <= RESULT_BYTES_MAX);
-        Page { items, cuts: self.cuts, redacted: self.redacted, bytes: self.bytes }
+        Page {
+            found: items.len(),
+            items,
+            cuts: self.cuts,
+            redacted: self.redacted,
+            bytes: self.bytes,
+        }
     }
 }
 
@@ -651,6 +658,7 @@ fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<Lo
     if found.len() > limit {
         cleaner.cuts.insert(Cut::Lines);
     }
+    let lines_found = found.len().min(limit);
     let mut kept = Vec::new();
     for found in found.into_iter().take(limit) {
         let line =
@@ -661,7 +669,7 @@ fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<Lo
         }
         kept.push(LogLine { at: found.at, service, line });
     }
-    cleaner.page(kept)
+    Page { found: lines_found, ..cleaner.page(kept) }
 }
 
 fn spans_page(

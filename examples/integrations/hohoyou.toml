@@ -1,0 +1,36 @@
+project = "hohoyou"
+reads = "How many checkouts start and are paid. Never who buys, what they write or where they live."
+
+[postgres]
+host = "postgres"
+database = "hohoyou"
+user = "hohoyou_loop"
+password_file = "/etc/garimpo/integration-secrets/hohoyou/password"
+
+[[postgres.table]]
+name = "loops.checkouts"
+columns = ["started_at", "paid_at"]
+
+[github]
+reads = ["issues", "pull_requests"]
+
+[site]
+url = "https://hohoyou.example.com"
+paths = ["/", "/checkout"]
+
+[site.audit]
+api_key_file = "/etc/garimpo/integration-secrets/pagespeed/key"
+
+[[query]]
+name = "abandoned-checkouts"
+owner = "lorenzolfm"
+asks = "What part of last week's checkouts was never paid, when there were at least 10?"
+sql = """
+SELECT count(*) AS started,
+       round(100.0 * count(*) FILTER (WHERE paid_at IS NULL) / count(*), 1) AS abandoned_percent
+  FROM loops.checkouts
+ WHERE started_at BETWEEN now() - INTERVAL '7 days' AND now() - INTERVAL '1 hour'
+HAVING count(*) >= 10"""
+value = "abandoned_percent"
+op = ">"
+threshold = 70

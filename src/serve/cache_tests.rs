@@ -457,6 +457,7 @@ impl CacheGrpcHarness {
                 ),
             ),
             signal_reader: None,
+            integrations: None,
             cache_url: enable_store.then(|| "http://cache.test".to_owned()),
             nar_writer,
             nar_reader,

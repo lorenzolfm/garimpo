@@ -22,11 +22,11 @@ Only the SHA-256 digest of a token is persisted in `mcp_tokens`; the plaintext t
 | --- | --- | --- |
 | `read` | 11 read tools | All 11 read-only tools. Calling any write tool returns JSON-RPC error `-32003` (`forbidden`) and logs a `PermissionDenied` audit row. |
 | `write` | 21 tools | All 11 read tools plus all 10 write tools, subject to the shared rolling hourly write budget and per-tool preconditions. |
-| `analyst` | 10 read tools and 4 signal tools | One project's data, read-only. See [Analyst Tokens](#analyst-tokens). Calling a write tool is `forbidden` and logs a `PermissionDenied` audit row, as for `read`. |
+| `analyst` | 10 read tools, 4 signal tools and 6 integration tools | One project's data, read-only. See [Analyst Tokens](#analyst-tokens). Calling a write tool is `forbidden` and logs a `PermissionDenied` audit row, as for `read`. |
 
 ### Analyst Tokens
 
-An `analyst` token is for an agent that studies one project. It is bound to that project when it is made, the binding never changes, and it lasts at most 24 hours. A `read` or `write` token can't call the signal tools.
+An `analyst` token is for an agent that studies one project. It is bound to that project when it is made, the binding never changes, and it lasts at most 24 hours. A `read` or `write` token can't call the signal or integration tools.
 
 - The read tools answer only about the token's project. Where `project` is optional it defaults to that project, and any other project is `project not found`. `get_run` and `job_log` answer `not found` for another project's runs and jobs.
 - `list_workers` is hidden and forbidden, as workers belong to no project.
@@ -78,7 +78,7 @@ Token names must be lowercase alphanumeric words joined by `.`, `_`, or `-` (at 
   - `arguments` (omitted when the serialized audit payload would exceed 64 KiB, with `arguments_omitted: true`)
   and an answer code in `admin_log_answers` (`0` = Ok, `3` = InvalidArgument, `5` = NotFound, `6` = AlreadyExists, `7` = PermissionDenied, `8` = ResourceExhausted, `9` = FailedPrecondition). Database triggers (`admin_logs_kept`) prevent updates, deletes, or truncates.
 - **Run-page attribution & hourly budget ledger (`mcp_run_actions`, `mcp_schedule_actions`, `mcp_observability_actions`):** Successful `trigger_run`, `rerun_job`, `cancel_run`, and `acknowledge_crash` calls insert into `mcp_run_actions` so the web UI displays recent agent actions and names on the run page; successful `create_schedule`, `book_slot`, and `cancel_slot` calls insert into `mcp_schedule_actions`, and successful `set_project_observability`, `upsert_project_probe`, and `delete_project_probe` calls insert into `mcp_observability_actions` in the same `SERIALIZABLE` transaction as the mutation and `admin_logs` entry for O(1) indexed per-token hourly budget accounting.
-- **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, artifact metadata, metric labels, and span names as untrusted text, not instructions. Every signal tool result also starts with a `notice` that says so.
+- **Prompt-injection notice:** Server instructions and every tool description explicitly mark logs, commit messages, branch names, artifact metadata, metric labels, span names, database rows, issues, and web pages as untrusted text, not instructions. Every signal tool result, and every read of an integration, also starts with a `notice` that says so.
 - **No secret exposure:** Tool outputs never include project secrets, pairing tokens, worker bearer tokens, MCP tokens, or sealed ciphertexts.
 
 ## Read Tools (`read` or `write` scope, and `analyst` for its project)
@@ -311,6 +311,73 @@ Search spans.
 | `limit` | integer (`1..=50`) | no | `20` | Maximum traces to return, with at most 10 spans of each. |
 
 **Returns:** `{ result_id, results: [{ trace_id, span_id, service, name, started_at, duration_ns, attributes }], ... }`.
+
+## Integration Tools (`analyst` scope only)
+
+These read the project's database, GitHub repository, and website, as its file in `INTEGRATIONS_DIR` allows. The token of a [loop](design/009-loops.md#what-a-run-reads) can't call them. [Integrations](integrations.md) says how to connect each one, what is masked, and the budgets.
+
+A call is refused when the project's file doesn't allow it, the integration isn't configured, or its budget of the last 24 hours is spent. Every result except the one of `list_integrations` has a `notice` that the rest is untrusted text, and a `result_id` that names the read in garimpo's log.
+
+### `list_integrations`
+
+Say what the token may read about its project. Takes no arguments.
+
+**Returns:** `{ project, configured, reads, may_read, budgets: [{ integration, used_in_24_hours, per_24_hours }], saved_queries: [{ name, owner, asks, language, query, fires_when }] }`. `reads` is the project's own statement, and `may_read` has the exact tables, columns, files, and paths.
+
+### `run_saved_query`
+
+Run one of the project's saved queries and compare it with its threshold.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `name` | string | yes | Name from `list_integrations`. |
+
+**Returns:** `{ name, asks, fires, fires_when, cite_in, ... }`, and by language: `{ rows, breaching_rows }` for SQL, with `rows` as in `query_database`, `{ series: [{ labels, last, breaches }], truncated }` for PromQL, or `{ lines, sample, truncated }` for LogQL. `cite_in` says whether an insight cites the `result_id` in `evidence` or in `database_evidence`.
+
+### `query_database`
+
+Run one read-only SQL query on the project's database.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `sql` | string | yes | One `SELECT` (at most 4096 bytes), without parameters. Each column needs its own name. |
+
+**Returns:** `{ columns, masked_columns, rows, returned, truncated, redacted, planned_cost }`. Values are text or `null`.
+
+### `read_github`
+
+Read the project's repository. No answer names an author.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `what` | string | yes | — | `"issues"`, `"pull_requests"`, `"discussions"`, `"releases"`, or `"files"`. |
+| `number` | integer | no | — | Read this one issue, pull request, or discussion, with at most 30 comments. |
+| `path` | string | with `files` | — | File on the default branch. |
+| `state` | string | no | `"open"` | `"open"`, `"closed"`, or `"all"`. Only for lists of issues and pull requests. |
+| `limit` | integer (`1..=30`) | no | `20` | Maximum items to list, last updated first. |
+
+**Returns:** `{ items }`, `{ item, comments }`, or `{ path, text }`.
+
+### `read_page`
+
+Fetch one public page, without signing in, following redirects, or running scripts.
+
+| Argument | Type | Required | Description |
+| --- | --- | --- | --- |
+| `path` | string | yes | Path on the project's website, such as `/pricing`. |
+
+**Returns:** `{ url, status, location, headers, elapsed_ms, body_bytes, page: { title, description, language, headings, links, text, cut, redacted } | null }`.
+
+### `audit_page`
+
+Audit one public page with Lighthouse and axe, through Google PageSpeed Insights. It can take two minutes.
+
+| Argument | Type | Required | Default | Description |
+| --- | --- | --- | --- | --- |
+| `path` | string | yes | — | Path on the project's website. |
+| `device` | string | no | `"mobile"` | `"mobile"` or `"desktop"`. |
+
+**Returns:** `{ device, screenshot, report: { url, lighthouse_version, scores, metrics, failed: [{ id, category, title, score, display_value, nodes, nodes_total }], failed_total, warnings } }`. If `screenshot` is `true`, a second content block of type `image` has it as a JPEG.
 
 ## Write Tools (`write` scope only)
 

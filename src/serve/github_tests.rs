@@ -523,7 +523,9 @@ async fn mock_github_handler(
         .into_response()
 }
 
-fn mock_client(mock_addr: std::net::SocketAddr) -> std::sync::Arc<garimpo::github::Client> {
+pub(super) fn mock_client(
+    mock_addr: std::net::SocketAddr,
+) -> std::sync::Arc<garimpo::github::Client> {
     std::sync::Arc::new(
         garimpo::github::Client::new(
             database::types::PositiveBigint::try_from(APP_ID).unwrap(),
@@ -623,6 +625,7 @@ impl WalkingHarness {
                 ),
             ),
             signal_reader: None,
+            integrations: None,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,
