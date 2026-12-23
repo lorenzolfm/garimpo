@@ -19,7 +19,7 @@
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
-  import type { RerunSubmit, RerunTarget } from "$lib/components/RunDag.svelte";
+  import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";

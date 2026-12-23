@@ -6,14 +6,13 @@
   import { page } from "$app/state";
   import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
   import {
-    computeHorizontalScrollFades,
     isProjectTabActive,
     PROJECT_TABS,
     projectTabHref,
     resolveTabScrollBehavior,
     scrollToProjectTab,
-    type HorizontalScrollFades,
   } from "$lib/project-tabs";
+  import { horizontalScrollFades, NO_SCROLL_FADES } from "$lib/scroll-fades";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -23,7 +22,7 @@
   const unackedCount = $derived(data.unacknowledgedCrashCount);
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
-  let scrollFades = $state<HorizontalScrollFades>({ showStartFade: false, showEndFade: false });
+  let scrollFades = $state.raw(NO_SCROLL_FADES);
   let hasScrolledInitialTab = false;
   let dispatchModalOpen = $state(false);
   let dispatchSubmitting = $state(false);
@@ -43,14 +42,10 @@
 
   function updateScrollFades() {
     if (!tabRail) {
-      scrollFades = { showStartFade: false, showEndFade: false };
+      scrollFades = NO_SCROLL_FADES;
       return;
     }
-    scrollFades = computeHorizontalScrollFades({
-      scrollLeft: tabRail.scrollLeft,
-      clientWidth: tabRail.clientWidth,
-      scrollWidth: tabRail.scrollWidth,
-    });
+    scrollFades = horizontalScrollFades(tabRail);
   }
 
   $effect(() => {
