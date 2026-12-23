@@ -424,10 +424,23 @@ describe("run detail master-detail SSR layout", () => {
     const waiting = page([build, { ...deploy, waitsForDeployWorker: true }]);
     assert.match(waiting, /Step deploy waits for a deploy worker\./);
     assert.match(waiting, /Waiting for a deploy worker…/);
+    assert.equal(
+      (waiting.match(/Waiting for a deploy worker(?=<\/span>)/g) ?? []).length,
+      4,
+      "expected deploy-wait badge in split-view action bar, sidebar, mobile selector, and job header",
+    );
 
     const replaced = page([build, { ...deploy, state: "skipped", replacedByRunId: "4824" }]);
     assert.match(replaced, /href="\/runs\/4824"/);
     assert.match(replaced, /Replaced by run #4824/);
+    assert.match(replaced, /· replaced by #4824/);
+    assert.equal(
+      (replaced.match(/tracking-tight">Replaced<\/span>/g) ?? []).length,
+      4,
+      "expected Replaced badge in split-view action bar, sidebar, mobile selector, and job header",
+    );
+    assert.doesNotMatch(replaced, /Skipped/);
+    assert.match(replaced, /aria-label="deploy, Replaced, wait /);
 
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);

@@ -10,10 +10,9 @@
   } from "$lib/components/ui";
   import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
-  import { jobStateLabel } from "$lib/labels";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
-  import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
+  import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
 
   interface Props {
     run: RunView;
@@ -183,6 +182,7 @@
 
   {#if selectedNode !== null}
     {@const selectedJob = selectedNode.job}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
     {@const canRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
     {@const hasDownstream = selectedNode.downstreamIds.size > 0}
     {@const rerunningJobOnly =
@@ -199,8 +199,8 @@
           {selectedJob.name}
         </span>
         <StatusBadge
-          tone={stateTone(selectedJob.state)}
-          label={jobStateLabel(selectedJob.state)}
+          tone={selectedJobBadge.tone}
+          label={selectedJobBadge.label}
           size="sm"
           live={false}
         />

@@ -52,6 +52,7 @@
     isRerunnableJob,
     isTerminalRun,
     groupWaitReasons,
+    jobStatusBadge,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -817,7 +818,7 @@
       syncJobUrl(job.id);
     }
     if (announce) {
-      statusAnnouncement = `Selected job ${job.name} (${jobStateLabel(job.state)}).`;
+      statusAnnouncement = `Selected job ${job.name} (${jobStatusBadge(job).label}).`;
     }
   }
 
@@ -1621,6 +1622,7 @@
   )}
     {@const active = selectedJobEntry?.job.id === job.id}
     {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    {@const jobBadge = jobStatusBadge(job)}
     <Button
       type="button"
       variant="plain"
@@ -1643,17 +1645,13 @@
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
           {displayName}
         </span>
-        <StatusBadge
-          tone={stateTone(job.state)}
-          label={job.waitsForDeployWorker
-            ? "Waiting for a deploy worker"
-            : jobStateLabel(job.state)}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
       </div>
       <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
         <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+        {#if job.replacedByRunId}
+          <span>· replaced by #{job.replacedByRunId}</span>
+        {/if}
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
@@ -1779,6 +1777,7 @@
       selectedJob.id,
     )}
     {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1803,8 +1802,8 @@
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <StatusBadge
-              tone={stateTone(selectedJob.state)}
-              label={jobStateLabel(selectedJob.state)}
+              tone={selectedJobBadge.tone}
+              label={selectedJobBadge.label}
               size="sm"
               live={false}
             />
@@ -1867,8 +1866,8 @@
                 {selectedJob.name}
               </h2>
               <StatusBadge
-                tone={stateTone(selectedJob.state)}
-                label={jobStateLabel(selectedJob.state)}
+                tone={selectedJobBadge.tone}
+                label={selectedJobBadge.label}
                 size="sm"
                 live={false}
               />

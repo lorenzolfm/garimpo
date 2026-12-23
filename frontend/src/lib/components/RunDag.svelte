@@ -1,7 +1,6 @@
 <script lang="ts">
   import type { enhance } from "$app/forms";
   import { Button, StatusBadge, type StatusTone } from "$lib/components/ui";
-  import { jobStateLabel } from "$lib/labels";
   import {
     buildVisibleDagFocusColumns,
     nextDagFocusId,
@@ -12,7 +11,7 @@
     type ResolvedDagEdge,
     type RunDag,
   } from "$lib/run-dag";
-  import { stateTone, type JobView } from "$lib/runs";
+  import { jobStatusBadge, type JobView } from "$lib/runs";
 
   export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
 
@@ -294,7 +293,7 @@
     const upstreamCount = item.node.upstreamIds.size;
     const downstreamCount = item.node.downstreamIds.size;
     onAnnounce?.(
-      `${item.node.job.name}, ${jobStateLabel(item.node.job.state)}, ` +
+      `${item.node.job.name}, ${jobStatusBadge(item.node.job).label}, ` +
         `${upstreamCount} upstream, ${downstreamCount} downstream.`,
     );
   }
@@ -327,8 +326,7 @@
 </script>
 
 {#snippet jobCard(node: DagNode, displayName: string, compact: boolean)}
-  {@const tone = stateTone(node.job.state)}
-  {@const label = jobStateLabel(node.job.state)}
+  {@const { tone, label } = jobStatusBadge(node.job)}
   {@const isSelected = selectedJobId === node.job.id}
   {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
   {@const isCritical = criticalPathActive && node.onCriticalPath}

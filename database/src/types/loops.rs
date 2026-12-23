@@ -18,6 +18,7 @@ crate::types::ci::sql_enum! {
         Link => "link",
         Note => "note",
         Instruction => "instruction",
+        DesignSystem => "design_system",
     }
 }
 

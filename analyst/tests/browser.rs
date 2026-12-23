@@ -1,0 +1,172 @@
+#![cfg(test)]
+
+use garimpo_analyst::browser::Browser as _;
+use tokio::io::AsyncReadExt as _;
+use tokio::io::AsyncWriteExt as _;
+
+const PAGE: &str = r#"<!doctype html><html><head><meta charset="utf-8"><title>Shop</title>
+<style>
+  body { margin: 0; font: 16px sans-serif; color: #222222; background: #ffffff }
+  .hint { color: #bbbbbb }
+  .near { color: #232323 }
+  button { padding: 7px 13px; border-radius: 6px; background: #0050c8; color: #ffffff }
+  .tall { height: 9000px }
+</style></head><body><main><h1>Buy a pan</h1><p class="hint">Ships today</p>
+<p class="near">Made in Brazil</p><button>Buy now</button>
+<img src="/none.png" width="40" height="40">
+<div class="tall"></div></main><script>
+  document.querySelector("h1").textContent += " of gold"; alert("hello");
+</script></body></html>"#;
+
+struct Chrome {
+    root: std::path::PathBuf,
+    chrome: garimpo_analyst::browser::Chrome,
+}
+
+impl Chrome {
+    fn new(name: &str) -> Self {
+        #[expect(clippy::disallowed_methods, reason = "the test runs the host's browser")]
+        let lookup = |name: &'static str| std::env::var_os(name);
+        let binary = lookup("GARIMPO_TEST_BROWSER").expect("GARIMPO_TEST_BROWSER names a Chrome");
+        let root = std::env::temp_dir().join(format!("analyst-{name}-{}", std::process::id()));
+        drop(std::fs::remove_dir_all(&root));
+        let chrome = garimpo_analyst::browser::Chrome::new(
+            binary.into_string().unwrap(),
+            garimpo_analyst::harness::Environment::from_lookup(lookup).unwrap(),
+            garimpo_analyst::work_dir::WorkRoot::open(root.join("work")).unwrap(),
+        );
+        Self { root, chrome }
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        drop(std::fs::remove_dir_all(&self.root));
+    }
+}
+
+async fn site() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut asked = [0; 4_096];
+            let read = stream.read(&mut asked).await.unwrap_or(0);
+            let status = if asked[..read].starts_with(b"GET /shop ") { "200 OK" } else { "404 No" };
+            let length = PAGE.len();
+            let answer = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: text/html\r\ncontent-length: {length}\r\n\
+                 connection: close\r\n\r\n{PAGE}"
+            );
+            drop(stream.write_all(answer.as_bytes()).await);
+        }
+    });
+    format!("http://{address}")
+}
+
+fn sizes(screens: &[garimpo_analyst::proto::RenderedScreen]) -> Vec<(u32, u32)> {
+    for screen in screens {
+        assert_eq!(&screen.image_webp[8..12], b"WEBP");
+        assert!(screen.image_webp.len() <= 384 * 1024);
+    }
+    screens.iter().map(|screen| (screen.width, screen.height)).collect()
+}
+
+fn findings(variant: &garimpo_analyst::proto::RenderedVariant) -> Vec<(String, bool, String)> {
+    let findings: Vec<serde_json::Value> = serde_json::from_str(&variant.findings_json).unwrap();
+    findings
+        .iter()
+        .filter(|finding| finding["viewport"] == "desktop")
+        .map(|finding| {
+            let text = |name: &str| finding[name].as_str().unwrap().to_owned();
+            let said = format!("{} {}", text("element"), text("detail"));
+            (text("check"), finding["blocks"].as_bool().unwrap(), said)
+        })
+        .collect()
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_page_gives_its_screens_and_its_design_system() {
+    let chrome = Chrome::new("capture");
+    assert!(chrome.chrome.check().await.unwrap().contains("Chrome"));
+    let site = site().await;
+    let started = std::time::Instant::now();
+    let captured = chrome.chrome.capture(&format!("{site}/shop#buy")).await.unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(30));
+    assert_eq!(sizes(&captured.page.screens), [(1_280, 3_000), (390, 3_000)]);
+    assert!(captured.outline.contains("h1: Buy a pan of gold"), "{}", captured.outline);
+
+    let facts: serde_json::Value = serde_json::from_str(&captured.page.facts_json).unwrap();
+    let values = |name: &str| -> Vec<&str> {
+        let list = facts[name].as_array().unwrap();
+        list.iter().map(|token| token["value"].as_str().unwrap()).collect()
+    };
+    assert!(values("colors").contains(&"#0050c8"), "{facts}");
+    assert!(values("spacing").contains(&"7px"), "{facts}");
+    assert!(values("components")[0].starts_with("button: text #ffffff"), "{facts}");
+    let flaws = facts["inconsistencies"].to_string();
+    for flaw in ["almost the same color", "too little contrast", "have no name"] {
+        assert!(flaws.contains(flaw), "{flaws}");
+    }
+
+    let gone = chrome.chrome.capture(&format!("{site}/gone")).await.unwrap_err();
+    assert_eq!(gone.to_string(), "the page answered 404");
+    assert!(chrome.chrome.capture("http://127.0.0.1:1/").await.is_err());
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_variant_is_drawn_without_scripts_and_audited() {
+    let chrome = Chrome::new("render");
+    let good = "<h1>Buy a pan</h1><label>Mail <input type=\"email\"></label><button>Go</button>\
+                <p style=\"color:#fff;background:linear-gradient(#003,#036)\">Deal</p>\
+                <div style=\"display:flex\"><div><p>One</p><a href=\"/1\">More</a></div>\
+                <div><a href=\"/2\">Two</a></div></div>";
+    let drawn = chrome.chrome.render(good, "body { color: #222 }").await.unwrap();
+    assert_eq!(sizes(&drawn.screens), [(1_280, 800), (390, 844)]);
+    assert_eq!(findings(&drawn), []);
+
+    let bad = "<h1 style=\"color:oklch(0.8 0 0)\">Pale</h1><button><svg></svg></button>\
+               <input placeholder=\"Mail\"><img src=\"data:,\" width=\"40\" height=\"40\">\
+               <div style=\"display:flex;flex-direction:column-reverse\">\
+               <a href=\"/1\">First</a><a href=\"/2\">Second</a></div>\
+               <a href=\"/3\" tabindex=\"4\">Jump</a>\
+               <p style=\"background:url(data:,x)\">Over a picture</p>\
+               <script>document.body.innerHTML = ''</script>";
+    let css = "button { width: 30px; height: 30px } @import url(http://127.0.0.1:1/x.css);";
+    let found = findings(&chrome.chrome.render(bad, css).await.unwrap());
+    let has = |check: &str, blocks: bool, part: &str| {
+        found
+            .iter()
+            .any(|(is, blocking, said)| is == check && *blocking == blocks && said.contains(part))
+    };
+    assert!(has("contrast", true, "needs 3:1"), "{found:?}");
+    assert!(has("contrast", false, "over an image"), "{found:?}");
+    assert!(has("labels", true, "<button> has no name"), "{found:?}");
+    assert!(has("labels", true, "placeholder \"Mail\""), "{found:?}");
+    assert!(has("labels", true, "without a text alternative"), "{found:?}");
+    assert!(has("focus_order", true, "takes the focus after it"), "{found:?}");
+    assert!(has("focus_order", true, "tabindex 4"), "{found:?}");
+}
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_variant_never_reaches_the_network() {
+    let chrome = Chrome::new("offline");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    for host in ["127.0.0.1", "localhost"] {
+        let leak = format!("http://{host}:{port}/?secret=1");
+        for html in [
+            format!("<h1>Pan</h1><meta http-equiv=\"refresh\" content=\"0;url={leak}\">"),
+            format!("<h1>Pan</h1><link rel=\"preconnect\" href=\"{leak}\"><img src=\"{leak}\">"),
+        ] {
+            drop(chrome.chrome.render(&html, "").await);
+            let soon = std::time::Duration::from_millis(200);
+            let reached = tokio::time::timeout(soon, listener.accept()).await;
+            assert!(reached.is_err(), "{html}");
+        }
+    }
+}

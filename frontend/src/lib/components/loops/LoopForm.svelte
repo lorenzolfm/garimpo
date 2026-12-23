@@ -19,6 +19,7 @@
   }
 
   let { action, settings, submitLabel }: Props = $props();
+  const pageHelpId = $props.id();
   let saving = $state(false);
 </script>
 
@@ -52,6 +53,21 @@
     maxlength={PROSE_MAX_LENGTH}
     value={settings.objective}
   />
+  <div class="space-y-1.5">
+    <TextInput
+      type="url"
+      name="page_url"
+      label="Page to redesign (optional)"
+      pattern="https://.*"
+      placeholder="https://"
+      aria-describedby={pageHelpId}
+      defaultValue={settings.pageUrl ?? ""}
+    />
+    <p id={pageHelpId} class="text-xs text-fg-secondary">
+      With a page, each run takes its screenshot and suggests redesigns of it on a canvas. The
+      runner opens the address without signing in, so it must be a page that anyone can open.
+    </p>
+  </div>
   <div class="grid gap-4 sm:grid-cols-3">
     <SelectInput name="cadence" label="Runs" value={settings.cadence}>
       {#each LOOP_CADENCES as cadence (cadence.id)}
