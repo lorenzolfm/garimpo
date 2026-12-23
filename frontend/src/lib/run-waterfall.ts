@@ -56,46 +56,201 @@ export type WaterfallTimeline = {
   entries: WaterfallEntry[];
 };
 
-type ComputedJobTiming = {
-  job: JobView;
-  waitStart: number | null;
-  waitEnd: number;
-  waitMs: number | null;
-  execStart: number | null;
-  execEnd: number;
-  execMs: number | null;
-  totalMs: number;
+export type StaticWaterfallRow = {
+  readonly job: JobView;
+  readonly index: number;
+  readonly tone: StatusTone;
+  readonly isError: boolean;
+  readonly isSkipped: boolean;
+  readonly waitStart: number | null;
+  readonly fixedWaitEnd: number | null;
+  readonly execStart: number | null;
+  readonly fixedExecEnd: number | null;
 };
 
-function computeRunTimings(
-  run: RunView,
-  jobs: readonly JobView[],
-  now: Date,
-): {
-  axisStart: number;
-  axisEnd: number;
-  totalMs: number;
-  entries: ComputedJobTiming[];
-} {
-  const nowMs = now.getTime();
-  let axisStart = parseMs(run.createdAt) ?? parseMs(run.startedAt) ?? nowMs;
-  let axisEnd = isTerminalRun(run.state) ? (parseMs(run.finishedAt) ?? axisStart) : nowMs;
+export type StaticWaterfallGroupChild = {
+  readonly row: StaticWaterfallRow;
+  readonly displayName: string;
+};
+
+export type StaticWaterfallEntry =
+  | { readonly kind: "single"; readonly key: string; readonly row: StaticWaterfallRow }
+  | {
+      readonly kind: "group";
+      readonly key: string;
+      readonly family: string;
+      readonly children: readonly StaticWaterfallGroupChild[];
+      readonly rollup: MatrixGroupRollup;
+      readonly tone: StatusTone;
+      readonly isError: boolean;
+    };
+
+export type RunTimingStaticModel = {
+  readonly runStartMs: number | null;
+  readonly runFinishedMs: number | null;
+  readonly runIsTerminal: boolean;
+  readonly minJobStartMs: number | null;
+  readonly maxJobFinishedMs: number | null;
+  readonly hasUnfinishedJob: boolean;
+  readonly rows: readonly StaticWaterfallRow[];
+  readonly rowByJobId: ReadonlyMap<string, StaticWaterfallRow>;
+};
+
+export type WaterfallStaticModel = RunTimingStaticModel & {
+  readonly entries: readonly StaticWaterfallEntry[];
+};
+
+export type LiveRowTiming = {
+  readonly waitStart: number | null;
+  readonly waitEnd: number;
+  readonly waitMs: number | null;
+  readonly execStart: number | null;
+  readonly execEnd: number;
+  readonly execMs: number | null;
+  readonly totalMs: number;
+};
+
+export type LiveRunTimings = RunJobTimings & {
+  readonly rowTimings: readonly LiveRowTiming[];
+};
+
+export type WaterfallRowOverlay = {
+  readonly wait: WaterfallSegment | null;
+  readonly exec: WaterfallSegment | null;
+};
+
+export type WaterfallGroupOverlay = {
+  readonly wait: WaterfallSegment | null;
+  readonly exec: WaterfallSegment | null;
+  readonly spanLabel: string;
+};
+
+export type WaterfallLiveOverlay = {
+  readonly totalLabel: string;
+  readonly rowOverlays: readonly WaterfallRowOverlay[];
+  readonly groupOverlaysByFamily: ReadonlyMap<string, WaterfallGroupOverlay>;
+};
+
+function parseRunTimingStaticModel(run: RunView, jobs: readonly JobView[]): RunTimingStaticModel {
+  const runStartMs = parseMs(run.createdAt) ?? parseMs(run.startedAt);
+  const runIsTerminal = isTerminalRun(run.state);
+  const runFinishedMs = runIsTerminal ? parseMs(run.finishedAt) : null;
+
+  let minJobStartMs: number | null = null;
+  let maxJobFinishedMs: number | null = null;
+  let hasUnfinishedJob = false;
   const finishedByName = new Map<string, number>();
+
   const parsed = jobs.map((job) => {
     const created = parseMs(job.createdAt);
     const started = parseMs(job.startedAt);
     const finished = parseMs(job.finishedAt);
-    if (created !== null) axisStart = Math.min(axisStart, created);
-    if (started !== null) axisStart = Math.min(axisStart, started);
-    if (finished !== null) finishedByName.set(job.name, finished);
-    axisEnd = Math.max(axisEnd, finished ?? nowMs);
+    if (created !== null) {
+      minJobStartMs = minJobStartMs === null ? created : Math.min(minJobStartMs, created);
+    }
+    if (started !== null) {
+      minJobStartMs = minJobStartMs === null ? started : Math.min(minJobStartMs, started);
+    }
+    if (finished !== null) {
+      finishedByName.set(job.name, finished);
+      maxJobFinishedMs =
+        maxJobFinishedMs === null ? finished : Math.max(maxJobFinishedMs, finished);
+    } else {
+      hasUnfinishedJob = true;
+    }
     return { job, created, started, finished };
   });
-  const totalMs = Math.max(0, axisEnd - axisStart);
-  const entries = parsed.map(({ job, created, started, finished }) => {
-    if (job.state === "skipped") {
+
+  const rowByJobId = new Map<string, StaticWaterfallRow>();
+  const rows: StaticWaterfallRow[] = parsed.map(({ job, created, started, finished }, index) => {
+    const isSkipped = job.state === "skipped";
+    const row: StaticWaterfallRow = {
+      job,
+      index,
+      tone: stateTone(job.state),
+      isError: isFailingJobState(job.state),
+      isSkipped,
+      waitStart: isSkipped ? null : waitStartMs(job, created, finishedByName),
+      fixedWaitEnd: isSkipped ? null : (started ?? finished),
+      execStart: isSkipped ? null : started,
+      fixedExecEnd: isSkipped ? null : finished,
+    };
+    rowByJobId.set(job.id, row);
+    return row;
+  });
+
+  return {
+    runStartMs,
+    runFinishedMs,
+    runIsTerminal,
+    minJobStartMs,
+    maxJobFinishedMs,
+    hasUnfinishedJob,
+    rows,
+    rowByJobId,
+  };
+}
+
+export function buildWaterfallStaticModel(
+  run: RunView,
+  jobs: readonly JobView[],
+  knownFamilies?: ReadonlySet<string>,
+): WaterfallStaticModel {
+  const timingModel = parseRunTimingStaticModel(run, jobs);
+  const entries: StaticWaterfallEntry[] = groupJobsByMatrixPrefix(jobs, knownFamilies).map(
+    (entry) => {
+      if (entry.kind === "single") {
+        const row = timingModel.rowByJobId.get(entry.job.id);
+        if (row === undefined) {
+          throw new Error(`Invariant violation: missing waterfall row for job ${entry.job.id}`);
+        }
+        return { kind: "single", key: `job:${entry.job.id}`, row };
+      }
+
+      const children: StaticWaterfallGroupChild[] = entry.items.map((item) => {
+        const row = timingModel.rowByJobId.get(item.job.id);
+        if (row === undefined) {
+          throw new Error(`Invariant violation: missing waterfall row for job ${item.job.id}`);
+        }
+        return { row, displayName: item.displayName };
+      });
+
       return {
-        job,
+        kind: "group",
+        key: `group:${entry.family}`,
+        family: entry.family,
+        children,
+        rollup: entry.rollup,
+        tone: entry.rollup.tone,
+        isError: entry.rollup.failedCount > 0,
+      };
+    },
+  );
+
+  return { ...timingModel, entries };
+}
+
+export function evaluateRunTimings(staticModel: RunTimingStaticModel, now: Date): LiveRunTimings {
+  const nowMs = now.getTime();
+  const baseStart = staticModel.runStartMs ?? nowMs;
+  const axisStart =
+    staticModel.minJobStartMs !== null ? Math.min(baseStart, staticModel.minJobStartMs) : baseStart;
+  let axisEnd = staticModel.runIsTerminal ? (staticModel.runFinishedMs ?? axisStart) : nowMs;
+  if (staticModel.maxJobFinishedMs !== null) {
+    axisEnd = Math.max(axisEnd, staticModel.maxJobFinishedMs);
+  }
+  if (staticModel.hasUnfinishedJob) {
+    axisEnd = Math.max(axisEnd, nowMs);
+  }
+  const totalMs = Math.max(0, axisEnd - axisStart);
+
+  const byJobId = new Map<string, JobTiming>();
+  const rowTimings: LiveRowTiming[] = new Array(staticModel.rows.length);
+
+  for (let i = 0; i < staticModel.rows.length; i += 1) {
+    const row = staticModel.rows[i];
+    if (row.isSkipped) {
+      rowTimings[i] = {
         waitStart: null,
         waitEnd: nowMs,
         waitMs: null,
@@ -104,25 +259,31 @@ function computeRunTimings(
         execMs: null,
         totalMs: 0,
       };
+      byJobId.set(row.job.id, { waitMs: null, execMs: null, totalMs: 0 });
+      continue;
     }
-    const waitStart = waitStartMs(job, created, finishedByName);
-    const waitEnd = started ?? finished ?? nowMs;
+
+    const waitStart = row.waitStart;
+    const waitEnd = row.fixedWaitEnd ?? nowMs;
     const waitMs = waitStart !== null && waitEnd >= waitStart ? waitEnd - waitStart : null;
-    const execStart = started;
-    const execEnd = finished ?? nowMs;
+    const execStart = row.execStart;
+    const execEnd = row.fixedExecEnd ?? nowMs;
     const execMs = execStart !== null && execEnd >= execStart ? execEnd - execStart : null;
-    return {
-      job,
+    const jobTotalMs = (waitMs ?? 0) + (execMs ?? 0);
+
+    rowTimings[i] = {
       waitStart,
       waitEnd,
       waitMs,
       execStart,
       execEnd,
       execMs,
-      totalMs: (waitMs ?? 0) + (execMs ?? 0),
+      totalMs: jobTotalMs,
     };
-  });
-  return { axisStart, axisEnd, totalMs, entries };
+    byJobId.set(row.job.id, { waitMs, execMs, totalMs: jobTotalMs });
+  }
+
+  return { axisStart, axisEnd, totalMs, byJobId, rowTimings };
 }
 
 export function computeJobTimings(
@@ -130,15 +291,8 @@ export function computeJobTimings(
   jobs: readonly JobView[],
   now: Date,
 ): RunJobTimings {
-  const { axisStart, axisEnd, totalMs, entries } = computeRunTimings(run, jobs, now);
-  const byJobId = new Map<string, JobTiming>();
-  for (const entry of entries) {
-    byJobId.set(entry.job.id, {
-      waitMs: entry.waitMs,
-      execMs: entry.execMs,
-      totalMs: entry.totalMs,
-    });
-  }
+  const staticModel = parseRunTimingStaticModel(run, jobs);
+  const { axisStart, axisEnd, totalMs, byJobId } = evaluateRunTimings(staticModel, now);
   return { axisStart, axisEnd, totalMs, byJobId };
 }
 
@@ -188,12 +342,11 @@ function waitStartMs(
   return start;
 }
 
-export function buildWaterfallTimeline(
-  run: RunView,
-  jobs: readonly JobView[],
-  now: Date,
-): WaterfallTimeline {
-  const { axisStart, totalMs, entries: timings } = computeRunTimings(run, jobs, now);
+export function buildWaterfallLiveOverlay(
+  staticModel: WaterfallStaticModel,
+  timings: LiveRunTimings,
+): WaterfallLiveOverlay {
+  const { axisStart, totalMs, rowTimings } = timings;
   const spanMs = Math.max(1, totalMs);
 
   function segment(start: number | null, end: number): WaterfallSegment | null {
@@ -206,68 +359,39 @@ export function buildWaterfallTimeline(
     };
   }
 
-  const rowBoundsById = new Map<
-    string,
-    {
-      row: WaterfallRow;
-      waitStart: number | null;
-      waitEnd: number | null;
-      execStart: number | null;
-      execEnd: number | null;
-    }
-  >();
-
-  const rows = timings.map((timing) => {
-    const wait = segment(timing.waitStart, timing.waitEnd);
-    const exec = segment(timing.execStart, timing.execEnd);
-    const row: WaterfallRow = {
-      job: timing.job,
-      tone: stateTone(timing.job.state),
-      isError: isFailingJobState(timing.job.state),
-      wait,
-      exec,
+  const rowOverlays: WaterfallRowOverlay[] = new Array(staticModel.rows.length);
+  for (let i = 0; i < staticModel.rows.length; i += 1) {
+    const timing = rowTimings[i];
+    rowOverlays[i] = {
+      wait: segment(timing.waitStart, timing.waitEnd),
+      exec: segment(timing.execStart, timing.execEnd),
     };
-    rowBoundsById.set(timing.job.id, {
-      row,
-      waitStart: wait !== null ? timing.waitStart : null,
-      waitEnd: wait !== null ? timing.waitEnd : null,
-      execStart: exec !== null ? timing.execStart : null,
-      execEnd: exec !== null ? timing.execEnd : null,
-    });
-    return row;
-  });
+  }
 
-  const entries: WaterfallEntry[] = groupJobsByMatrixPrefix(jobs).map((entry) => {
-    if (entry.kind === "single") {
-      const bounds = rowBoundsById.get(entry.job.id);
-      if (bounds === undefined) {
-        throw new Error(`Invariant violation: missing waterfall row for job ${entry.job.id}`);
-      }
-      return { kind: "single", row: bounds.row };
-    }
+  const groupOverlaysByFamily = new Map<string, WaterfallGroupOverlay>();
+  for (const entry of staticModel.entries) {
+    if (entry.kind !== "group") continue;
 
     let minWaitStart: number | null = null;
     let maxWaitEnd: number | null = null;
     let minExecStart: number | null = null;
     let maxExecEnd: number | null = null;
 
-    const children: WaterfallGroupChild[] = entry.items.map((item) => {
-      const bounds = rowBoundsById.get(item.job.id);
-      if (bounds === undefined) {
-        throw new Error(`Invariant violation: missing waterfall row for job ${item.job.id}`);
-      }
-      if (bounds.waitStart !== null && bounds.waitEnd !== null) {
+    for (const child of entry.children) {
+      const idx = child.row.index;
+      const rowOverlay = rowOverlays[idx];
+      const timing = rowTimings[idx];
+      if (rowOverlay.wait !== null && timing.waitStart !== null) {
         minWaitStart =
-          minWaitStart === null ? bounds.waitStart : Math.min(minWaitStart, bounds.waitStart);
-        maxWaitEnd = maxWaitEnd === null ? bounds.waitEnd : Math.max(maxWaitEnd, bounds.waitEnd);
+          minWaitStart === null ? timing.waitStart : Math.min(minWaitStart, timing.waitStart);
+        maxWaitEnd = maxWaitEnd === null ? timing.waitEnd : Math.max(maxWaitEnd, timing.waitEnd);
       }
-      if (bounds.execStart !== null && bounds.execEnd !== null) {
+      if (rowOverlay.exec !== null && timing.execStart !== null) {
         minExecStart =
-          minExecStart === null ? bounds.execStart : Math.min(minExecStart, bounds.execStart);
-        maxExecEnd = maxExecEnd === null ? bounds.execEnd : Math.max(maxExecEnd, bounds.execEnd);
+          minExecStart === null ? timing.execStart : Math.min(minExecStart, timing.execStart);
+        maxExecEnd = maxExecEnd === null ? timing.execEnd : Math.max(maxExecEnd, timing.execEnd);
       }
-      return { row: bounds.row, displayName: item.displayName };
-    });
+    }
 
     const wait =
       minWaitStart !== null && maxWaitEnd !== null ? segment(minWaitStart, maxWaitEnd) : null;
@@ -287,18 +411,57 @@ export function buildWaterfallTimeline(
         ? formatDuration(Math.floor((latest - earliest) / 1000))
         : "—";
 
+    groupOverlaysByFamily.set(entry.family, { wait, exec, spanLabel });
+  }
+
+  return {
+    totalLabel: formatDuration(Math.floor(totalMs / 1000)),
+    rowOverlays,
+    groupOverlaysByFamily,
+  };
+}
+
+export function buildWaterfallTimeline(
+  run: RunView,
+  jobs: readonly JobView[],
+  now: Date,
+): WaterfallTimeline {
+  const staticModel = buildWaterfallStaticModel(run, jobs);
+  const timings = evaluateRunTimings(staticModel, now);
+  const overlay = buildWaterfallLiveOverlay(staticModel, timings);
+
+  const rows: WaterfallRow[] = staticModel.rows.map((staticRow) => {
+    const rowOverlay = overlay.rowOverlays[staticRow.index];
+    return {
+      job: staticRow.job,
+      tone: staticRow.tone,
+      isError: staticRow.isError,
+      wait: rowOverlay.wait,
+      exec: rowOverlay.exec,
+    };
+  });
+
+  const entries: WaterfallEntry[] = staticModel.entries.map((entry) => {
+    if (entry.kind === "single") {
+      return { kind: "single", row: rows[entry.row.index] };
+    }
+    const groupOverlay = overlay.groupOverlaysByFamily.get(entry.family);
+    const children: WaterfallGroupChild[] = entry.children.map((child) => ({
+      row: rows[child.row.index],
+      displayName: child.displayName,
+    }));
     return {
       kind: "group",
       family: entry.family,
       children,
       rollup: entry.rollup,
-      tone: entry.rollup.tone,
-      isError: entry.rollup.failedCount > 0,
-      wait,
-      exec,
-      spanLabel,
+      tone: entry.tone,
+      isError: entry.isError,
+      wait: groupOverlay?.wait ?? null,
+      exec: groupOverlay?.exec ?? null,
+      spanLabel: groupOverlay?.spanLabel ?? "—",
     };
   });
 
-  return { totalLabel: formatDuration(Math.floor(totalMs / 1000)), rows, entries };
+  return { totalLabel: overlay.totalLabel, rows, entries };
 }

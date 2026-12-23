@@ -1,6 +1,55 @@
 import { formatDuration } from "$lib/format";
-import { computeJobTimings, type JobTiming } from "$lib/run-waterfall";
+import { computeJobTimings, type JobTiming, type RunJobTimings } from "$lib/run-waterfall";
 import type { JobView, RunView } from "$lib/runs";
+
+export type StaticDagNode = {
+  readonly job: JobView;
+  readonly index: number;
+  readonly column: number;
+  readonly row: number;
+  readonly upstreamIds: ReadonlySet<string>;
+  readonly downstreamIds: ReadonlySet<string>;
+};
+
+export type StaticDagColumn = {
+  readonly index: number;
+  readonly nodes: readonly StaticDagNode[];
+};
+
+export type StaticDagEdge = {
+  readonly id: string;
+  readonly fromJobId: string;
+  readonly toJobId: string;
+  readonly fromColumn: number;
+  readonly fromRow: number;
+  readonly toColumn: number;
+  readonly toRow: number;
+  readonly isFailurePropagation: boolean;
+};
+
+export type DagTopology = {
+  readonly columns: readonly StaticDagColumn[];
+  readonly nodes: readonly StaticDagNode[];
+  readonly edges: readonly StaticDagEdge[];
+  readonly nodeById: ReadonlyMap<string, StaticDagNode>;
+  readonly ordered: readonly JobView[];
+  readonly parentsById: ReadonlyMap<string, readonly string[]>;
+};
+
+export type DagNodeTimingOverlay = {
+  readonly timing: JobTiming;
+  readonly durationMs: number;
+  readonly durationLabel: string;
+};
+
+export type DagLiveOverlay = {
+  readonly criticalPathJobIds: readonly string[];
+  readonly criticalPathJobSet: ReadonlySet<string>;
+  readonly criticalPathEdgeIds: ReadonlySet<string>;
+  readonly criticalPathDurationMs: number;
+  readonly criticalPathLabel: string;
+  readonly nodeDurations: readonly DagNodeTimingOverlay[];
+};
 
 export type DagNode = {
   job: JobView;
@@ -49,6 +98,26 @@ export type RunDag = {
   criticalPathDurationMs: number;
   criticalPathLabel: string;
 };
+
+type LineageGraph = {
+  readonly nodeById: ReadonlyMap<
+    string,
+    {
+      readonly upstreamIds: ReadonlySet<string>;
+      readonly downstreamIds: ReadonlySet<string>;
+    }
+  >;
+};
+
+type NavigableDag = {
+  readonly columns: readonly {
+    readonly nodes: readonly { readonly job: JobView }[];
+  }[];
+  readonly nodes: readonly { readonly job: JobView }[];
+  readonly nodeById: ReadonlyMap<string, { readonly column: number; readonly row: number }>;
+};
+
+const ZERO_TIMING: JobTiming = { waitMs: null, execMs: null, totalMs: 0 };
 
 const MAX_DAG_NODES = 1024;
 
@@ -210,22 +279,18 @@ function contributesToCriticalPath(job: JobView, timing: JobTiming): boolean {
   return true;
 }
 
-export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): RunDag {
+export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
   if (jobs.length === 0) {
     return {
       columns: [],
       nodes: [],
       edges: [],
       nodeById: new Map(),
-      criticalPathJobIds: [],
-      criticalPathJobSet: new Set(),
-      criticalPathEdgeIds: new Set(),
-      criticalPathDurationMs: 0,
-      criticalPathLabel: "0s",
+      ordered: [],
+      parentsById: new Map(),
     };
   }
 
-  const timings = computeJobTimings(run, jobs, now);
   const { ordered, parentsById, childrenById } = topologicalOrder(jobs);
   const originalOrder = new Map<string, number>();
   for (let i = 0; i < jobs.length; i += 1) {
@@ -244,73 +309,6 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
     columnById.set(job.id, col);
   }
 
-  const bestDurationById = new Map<string, number>();
-  const bestDepthById = new Map<string, number>();
-  const predecessorById = new Map<string, string | null>();
-  const eligibleEndIds = new Set<string>();
-
-  for (const job of ordered) {
-    const timing = timings.byJobId.get(job.id) ?? { waitMs: null, execMs: null, totalMs: 0 };
-    const contributes = contributesToCriticalPath(job, timing);
-    const weightMs = contributes ? timing.totalMs : 0;
-    if (contributes) {
-      eligibleEndIds.add(job.id);
-    }
-    let bestParentId: string | null = null;
-    let bestParentMs = -1;
-    let bestParentDepth = 0;
-
-    for (const parentId of parentsById.get(job.id) ?? []) {
-      const parentMs = bestDurationById.get(parentId);
-      const parentDepth = bestDepthById.get(parentId) ?? 0;
-      if (parentMs === undefined) {
-        continue;
-      }
-      if (parentMs > bestParentMs || (parentMs === bestParentMs && parentDepth > bestParentDepth)) {
-        bestParentMs = parentMs;
-        bestParentDepth = parentDepth;
-        bestParentId = parentId;
-      }
-    }
-
-    bestDurationById.set(job.id, weightMs + Math.max(0, bestParentMs));
-    bestDepthById.set(job.id, (contributes ? 1 : 0) + bestParentDepth);
-    predecessorById.set(job.id, bestParentId);
-  }
-
-  let endJobId: string | null = null;
-  let maxDurationMs = -1;
-  let maxDepth = 0;
-  for (const job of ordered) {
-    if (!eligibleEndIds.has(job.id)) {
-      continue;
-    }
-    const total = bestDurationById.get(job.id) ?? 0;
-    const depth = bestDepthById.get(job.id) ?? 1;
-    if (total > maxDurationMs || (total === maxDurationMs && depth > maxDepth)) {
-      maxDurationMs = total;
-      maxDepth = depth;
-      endJobId = job.id;
-    }
-  }
-
-  const criticalPathJobIds: string[] = [];
-  const criticalPathJobSet = new Set<string>();
-  const criticalPathEdgeIds = new Set<string>();
-  const seenBacktrack = new Set<string>();
-  let cursor = endJobId;
-  while (cursor !== null && !seenBacktrack.has(cursor) && seenBacktrack.size < jobs.length) {
-    seenBacktrack.add(cursor);
-    criticalPathJobIds.push(cursor);
-    criticalPathJobSet.add(cursor);
-    const prev = predecessorById.get(cursor) ?? null;
-    if (prev !== null) {
-      criticalPathEdgeIds.add(`${prev}->${cursor}`);
-    }
-    cursor = prev;
-  }
-  criticalPathJobIds.reverse();
-
   const maxColumn = Math.max(0, ...Array.from(columnById.values()));
   const rawColumns: JobView[][] = Array.from({ length: maxColumn + 1 }, () => []);
   for (const job of jobs) {
@@ -318,28 +316,16 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
     rawColumns[col].push(job);
   }
 
-  const nodes: DagNode[] = [];
-  const nodeById = new Map<string, DagNode>();
-  const columns: DagColumn[] = rawColumns.map((colJobs, colIndex) => {
+  const nodes: StaticDagNode[] = [];
+  const nodeById = new Map<string, StaticDagNode>();
+  const columns: StaticDagColumn[] = rawColumns.map((colJobs, colIndex) => {
     colJobs.sort((a, b) => (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0));
     const colNodes = colJobs.map((job, rowIndex) => {
-      const timing = timings.byJobId.get(job.id) ?? { waitMs: null, execMs: null, totalMs: 0 };
-      const execMs = timing.execMs;
-      const durationMs = execMs ?? timing.totalMs;
-      const durationLabel =
-        execMs !== null
-          ? formatDuration(Math.floor(execMs / 1000))
-          : timing.waitMs !== null
-            ? formatDuration(Math.floor(timing.waitMs / 1000))
-            : "—";
-      const node: DagNode = {
+      const node: StaticDagNode = {
         job,
+        index: nodes.length,
         column: colIndex,
         row: rowIndex,
-        timing,
-        durationMs,
-        durationLabel,
-        onCriticalPath: criticalPathJobSet.has(job.id),
         upstreamIds: collectTransitive(job.id, parentsById, jobs.length),
         downstreamIds: collectTransitive(job.id, childrenById, jobs.length),
       };
@@ -350,7 +336,7 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
     return { index: colIndex, nodes: colNodes };
   });
 
-  const edges: DagEdge[] = [];
+  const edges: StaticDagEdge[] = [];
   for (const node of nodes) {
     for (const parentId of parentsById.get(node.job.id) ?? []) {
       const parent = nodeById.get(parentId);
@@ -373,27 +359,184 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
         fromRow: parent.row,
         toColumn: node.column,
         toRow: node.row,
-        onCriticalPath: criticalPathEdgeIds.has(edgeId),
         isFailurePropagation,
       });
     }
   }
 
+  return { columns, nodes, edges, nodeById, ordered, parentsById };
+}
+
+export function buildDagLiveOverlay(topology: DagTopology, timings: RunJobTimings): DagLiveOverlay {
+  if (topology.nodes.length === 0) {
+    return {
+      criticalPathJobIds: [],
+      criticalPathJobSet: new Set(),
+      criticalPathEdgeIds: new Set(),
+      criticalPathDurationMs: 0,
+      criticalPathLabel: "0s",
+      nodeDurations: [],
+    };
+  }
+
+  const bestDurationById = new Map<string, number>();
+  const bestDepthById = new Map<string, number>();
+  const predecessorById = new Map<string, string | null>();
+  const eligibleEndIds = new Set<string>();
+
+  for (const job of topology.ordered) {
+    const timing = timings.byJobId.get(job.id) ?? ZERO_TIMING;
+    const contributes = contributesToCriticalPath(job, timing);
+    const weightMs = contributes ? timing.totalMs : 0;
+    if (contributes) {
+      eligibleEndIds.add(job.id);
+    }
+    let bestParentId: string | null = null;
+    let bestParentMs = -1;
+    let bestParentDepth = 0;
+
+    for (const parentId of topology.parentsById.get(job.id) ?? []) {
+      const parentMs = bestDurationById.get(parentId);
+      const parentDepth = bestDepthById.get(parentId) ?? 0;
+      if (parentMs === undefined) {
+        continue;
+      }
+      if (parentMs > bestParentMs || (parentMs === bestParentMs && parentDepth > bestParentDepth)) {
+        bestParentMs = parentMs;
+        bestParentDepth = parentDepth;
+        bestParentId = parentId;
+      }
+    }
+
+    bestDurationById.set(job.id, weightMs + Math.max(0, bestParentMs));
+    bestDepthById.set(job.id, (contributes ? 1 : 0) + bestParentDepth);
+    predecessorById.set(job.id, bestParentId);
+  }
+
+  let endJobId: string | null = null;
+  let maxDurationMs = -1;
+  let maxDepth = 0;
+  for (const job of topology.ordered) {
+    if (!eligibleEndIds.has(job.id)) {
+      continue;
+    }
+    const total = bestDurationById.get(job.id) ?? 0;
+    const depth = bestDepthById.get(job.id) ?? 1;
+    if (total > maxDurationMs || (total === maxDurationMs && depth > maxDepth)) {
+      maxDurationMs = total;
+      maxDepth = depth;
+      endJobId = job.id;
+    }
+  }
+
+  const criticalPathJobIds: string[] = [];
+  const criticalPathJobSet = new Set<string>();
+  const criticalPathEdgeIds = new Set<string>();
+  const seenBacktrack = new Set<string>();
+  let cursor = endJobId;
+  while (
+    cursor !== null &&
+    !seenBacktrack.has(cursor) &&
+    seenBacktrack.size < topology.nodes.length
+  ) {
+    seenBacktrack.add(cursor);
+    criticalPathJobIds.push(cursor);
+    criticalPathJobSet.add(cursor);
+    const prev = predecessorById.get(cursor) ?? null;
+    if (prev !== null) {
+      criticalPathEdgeIds.add(`${prev}->${cursor}`);
+    }
+    cursor = prev;
+  }
+  criticalPathJobIds.reverse();
+
+  const nodeDurations: DagNodeTimingOverlay[] = new Array(topology.nodes.length);
+  for (let i = 0; i < topology.nodes.length; i += 1) {
+    const node = topology.nodes[i];
+    const timing = timings.byJobId.get(node.job.id) ?? ZERO_TIMING;
+    const execMs = timing.execMs;
+    const durationMs = execMs ?? timing.totalMs;
+    const durationLabel =
+      execMs !== null
+        ? formatDuration(Math.floor(execMs / 1000))
+        : timing.waitMs !== null
+          ? formatDuration(Math.floor(timing.waitMs / 1000))
+          : "—";
+    nodeDurations[i] = { timing, durationMs, durationLabel };
+  }
+
   const criticalPathDurationMs = Math.max(0, maxDurationMs);
   return {
-    columns,
-    nodes,
-    edges,
-    nodeById,
     criticalPathJobIds,
     criticalPathJobSet,
     criticalPathEdgeIds,
     criticalPathDurationMs,
     criticalPathLabel: formatDuration(Math.floor(criticalPathDurationMs / 1000)),
+    nodeDurations,
   };
 }
 
-export function lineageForJob(dag: RunDag, jobId: string | null): JobLineage | null {
+export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): RunDag {
+  if (jobs.length === 0) {
+    return {
+      columns: [],
+      nodes: [],
+      edges: [],
+      nodeById: new Map(),
+      criticalPathJobIds: [],
+      criticalPathJobSet: new Set(),
+      criticalPathEdgeIds: new Set(),
+      criticalPathDurationMs: 0,
+      criticalPathLabel: "0s",
+    };
+  }
+
+  const topology = buildDagTopology(jobs);
+  const timings = computeJobTimings(run, jobs, now);
+  const overlay = buildDagLiveOverlay(topology, timings);
+
+  const nodes: DagNode[] = [];
+  const nodeById = new Map<string, DagNode>();
+  const columns: DagColumn[] = topology.columns.map((column) => {
+    const colNodes = column.nodes.map((staticNode) => {
+      const duration = overlay.nodeDurations[staticNode.index];
+      const node: DagNode = {
+        job: staticNode.job,
+        column: staticNode.column,
+        row: staticNode.row,
+        timing: duration.timing,
+        durationMs: duration.durationMs,
+        durationLabel: duration.durationLabel,
+        onCriticalPath: overlay.criticalPathJobSet.has(staticNode.job.id),
+        upstreamIds: staticNode.upstreamIds,
+        downstreamIds: staticNode.downstreamIds,
+      };
+      nodes.push(node);
+      nodeById.set(staticNode.job.id, node);
+      return node;
+    });
+    return { index: column.index, nodes: colNodes };
+  });
+
+  const edges: DagEdge[] = topology.edges.map((edge) => ({
+    ...edge,
+    onCriticalPath: overlay.criticalPathEdgeIds.has(edge.id),
+  }));
+
+  return {
+    columns,
+    nodes,
+    edges,
+    nodeById,
+    criticalPathJobIds: [...overlay.criticalPathJobIds],
+    criticalPathJobSet: overlay.criticalPathJobSet,
+    criticalPathEdgeIds: overlay.criticalPathEdgeIds,
+    criticalPathDurationMs: overlay.criticalPathDurationMs,
+    criticalPathLabel: overlay.criticalPathLabel,
+  };
+}
+
+export function lineageForJob(dag: LineageGraph, jobId: string | null): JobLineage | null {
   if (jobId === null) {
     return null;
   }
@@ -416,7 +559,7 @@ export function lineageForJob(dag: RunDag, jobId: string | null): JobLineage | n
   };
 }
 
-export function nextDagNodeId(dag: RunDag, currentJobId: string, key: string): string | null {
+export function nextDagNodeId(dag: NavigableDag, currentJobId: string, key: string): string | null {
   const current = dag.nodeById.get(currentJobId);
   if (current === undefined || dag.nodes.length === 0) {
     return null;

@@ -269,9 +269,118 @@ describe("run waterfall helpers", () => {
     }
     assert.equal(timeline.entries[1].kind, "single");
   });
+
+  it("preserves static grouping identity and skips Date.parse across live now ticks", () => {
+    const activeRun = { ...sampleRun, state: "running", finishedAt: null };
+    const jobs = [
+      makeJob({
+        id: "1",
+        name: "test/x86_64-linux/dev",
+        state: "running",
+        exitCode: null,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:10.000Z",
+        finishedAt: null,
+      }),
+      makeJob({
+        id: "2",
+        name: "test/aarch64-darwin/dev",
+        state: "queued",
+        attempt: 0,
+        workerId: null,
+        exitCode: null,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: null,
+        finishedAt: null,
+      }),
+      makeJob({
+        id: "3",
+        name: "lint",
+        state: "succeeded",
+        exitCode: 0,
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:05.000Z",
+        finishedAt: "2026-12-15T10:00:25.000Z",
+      }),
+    ];
+
+    const staticModel = waterfall.buildWaterfallStaticModel(activeRun, jobs);
+    const initialRows = staticModel.rows;
+    const initialEntries = staticModel.entries;
+    const initialGroupEntry = staticModel.entries[0];
+
+    const ticks = [
+      new Date("2026-12-15T10:00:30.000Z"),
+      new Date("2026-12-15T10:01:00.000Z"),
+      new Date("2026-12-15T10:01:40.000Z"),
+    ];
+
+    const originalDateParse = Date.parse;
+    let parseCalls = 0;
+    const overlays = [];
+    Date.parse = (...args) => {
+      parseCalls += 1;
+      return originalDateParse(...args);
+    };
+    try {
+      for (const tickNow of ticks) {
+        const liveTimings = waterfall.evaluateRunTimings(staticModel, tickNow);
+        const overlay = waterfall.buildWaterfallLiveOverlay(staticModel, liveTimings);
+        overlays.push({ tickNow, overlay });
+      }
+    } finally {
+      Date.parse = originalDateParse;
+    }
+
+    assert.equal(parseCalls, 0);
+    assert.strictEqual(staticModel.rows, initialRows);
+    assert.strictEqual(staticModel.entries, initialEntries);
+    assert.strictEqual(staticModel.entries[0], initialGroupEntry);
+
+    for (const { tickNow, overlay } of overlays) {
+      const fullTimeline = waterfall.buildWaterfallTimeline(activeRun, jobs, tickNow);
+      assert.equal(overlay.totalLabel, fullTimeline.totalLabel);
+      assert.deepEqual(
+        overlay.rowOverlays,
+        fullTimeline.rows.map((row) => ({ wait: row.wait, exec: row.exec })),
+      );
+      const groupEntry = fullTimeline.entries[0];
+      assert.equal(groupEntry.kind, "group");
+      if (groupEntry.kind === "group") {
+        assert.deepEqual(overlay.groupOverlaysByFamily.get("test"), {
+          wait: groupEntry.wait,
+          exec: groupEntry.exec,
+          spanLabel: groupEntry.spanLabel,
+        });
+      }
+    }
+  });
 });
 
 describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
+  it("renders identical RunWaterfall markup with staticModel+overlay and timeline props", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/x86_64-linux/dev", state: "failed", exitCode: 101 }),
+      makeJob({ id: "2", name: "test/aarch64-darwin/dev", state: "succeeded", exitCode: 0 }),
+      makeJob({ id: "3", name: "lint", state: "succeeded", exitCode: 0 }),
+    ];
+    const now = new Date("2026-12-15T10:02:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    const staticModel = waterfall.buildWaterfallStaticModel(sampleRun, jobs);
+    const liveTimings = waterfall.evaluateRunTimings(staticModel, now);
+    const overlay = waterfall.buildWaterfallLiveOverlay(staticModel, liveTimings);
+
+    /** @param {string} html */
+    const normalizeIds = (html) => html.replace(/c\d+-wf-/g, "id-wf-");
+    const fromTimeline = render(runWaterfallComponent, {
+      props: { timeline, selectedJobId: jobs[0].id, onJumpToJob: () => {} },
+    }).body;
+    const fromSplit = render(runWaterfallComponent, {
+      props: { staticModel, overlay, selectedJobId: jobs[0].id, onJumpToJob: () => {} },
+    }).body;
+
+    assert.equal(normalizeIds(fromSplit), normalizeIds(fromTimeline));
+  });
   it("renders RunWaterfall with Jump to first failure and keyboard-navigable rows", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),

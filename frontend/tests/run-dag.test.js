@@ -284,9 +284,171 @@ describe("run-dag graph analysis", () => {
     assert.equal(runs.isRerunnableJob("skipped"), false);
     assert.equal(runs.isRerunnableJob("failed"), true);
   });
+
+  it("preserves static topology identity and skips Date.parse across live now ticks", () => {
+    const activeRun = { ...sampleRun, state: "running", finishedAt: null };
+    const jobs = [
+      makeJob({
+        id: "1",
+        name: "nix-eval",
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:02.000Z",
+        finishedAt: "2026-12-15T10:00:20.000Z",
+      }),
+      makeJob({
+        id: "2",
+        name: "lint",
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:02.000Z",
+        finishedAt: "2026-12-15T10:00:45.000Z",
+      }),
+      makeJob({
+        id: "3",
+        name: "build-worker",
+        state: "running",
+        exitCode: null,
+        dependsOn: ["nix-eval"],
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: "2026-12-15T10:00:25.000Z",
+        finishedAt: null,
+      }),
+      makeJob({
+        id: "4",
+        name: "integration-tests",
+        state: "queued",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["build-worker"],
+        createdAt: "2026-12-15T10:00:00.000Z",
+        startedAt: null,
+        finishedAt: null,
+      }),
+    ];
+
+    const topology = runDag.buildDagTopology(jobs);
+    const waterfallStatic = waterfall.buildWaterfallStaticModel(activeRun, jobs);
+    const initialColumns = topology.columns;
+    const initialNodes = topology.nodes;
+    const initialEdges = topology.edges;
+    const initialLineage = runDag.lineageForJob(topology, "3");
+
+    const ticks = [
+      new Date("2026-12-15T10:00:35.000Z"),
+      new Date("2026-12-15T10:00:50.000Z"),
+      new Date("2026-12-15T10:01:15.000Z"),
+    ];
+
+    const originalDateParse = Date.parse;
+    let parseCalls = 0;
+    const overlays = [];
+    Date.parse = (...args) => {
+      parseCalls += 1;
+      return originalDateParse(...args);
+    };
+    try {
+      for (const tickNow of ticks) {
+        const liveTimings = waterfall.evaluateRunTimings(waterfallStatic, tickNow);
+        const dagOverlay = runDag.buildDagLiveOverlay(topology, liveTimings);
+        overlays.push({ tickNow, dagOverlay });
+      }
+    } finally {
+      Date.parse = originalDateParse;
+    }
+
+    assert.equal(parseCalls, 0);
+    assert.strictEqual(topology.columns, initialColumns);
+    assert.strictEqual(topology.nodes, initialNodes);
+    assert.strictEqual(topology.edges, initialEdges);
+    assert.strictEqual(initialLineage?.upstreamIds, topology.nodeById.get("3")?.upstreamIds);
+    assert.strictEqual(initialLineage?.downstreamIds, topology.nodeById.get("3")?.downstreamIds);
+
+    // At 10:00:35 lint (45s) leads; by 10:01:15 nix-eval -> build-worker (75s) overtakes.
+    assert.deepEqual(overlays[0].dagOverlay.criticalPathJobIds, ["2"]);
+    assert.deepEqual(overlays[2].dagOverlay.criticalPathJobIds, ["1", "3"]);
+
+    for (const { tickNow, dagOverlay } of overlays) {
+      const fullDag = runDag.buildRunDag(activeRun, jobs, tickNow);
+      assert.deepEqual(dagOverlay.criticalPathJobIds, fullDag.criticalPathJobIds);
+      assert.deepEqual(
+        Array.from(dagOverlay.criticalPathJobSet),
+        Array.from(fullDag.criticalPathJobSet),
+      );
+      assert.deepEqual(
+        Array.from(dagOverlay.criticalPathEdgeIds),
+        Array.from(fullDag.criticalPathEdgeIds),
+      );
+      assert.equal(dagOverlay.criticalPathDurationMs, fullDag.criticalPathDurationMs);
+      assert.equal(dagOverlay.criticalPathLabel, fullDag.criticalPathLabel);
+      assert.deepEqual(
+        dagOverlay.nodeDurations.map((item) => item.durationLabel),
+        fullDag.nodes.map((node) => node.durationLabel),
+      );
+    }
+  });
 });
 
 describe("RunPipelineSplitView and /runs/[id] SSR", () => {
+  it("renders identical split view markup with split static/live props and timeline prop", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
+      makeJob({
+        id: "2",
+        name: "build-worker",
+        state: "failed",
+        exitCode: 1,
+        dependsOn: ["nix-eval"],
+      }),
+      makeJob({
+        id: "3",
+        name: "test/linux",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["build-worker"],
+        startedAt: null,
+      }),
+      makeJob({
+        id: "4",
+        name: "test/darwin",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["build-worker"],
+        startedAt: null,
+      }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    const waterfallStatic = waterfall.buildWaterfallStaticModel(sampleRun, jobs);
+    const liveTimings = waterfall.evaluateRunTimings(waterfallStatic, now);
+    const waterfallOverlay = waterfall.buildWaterfallLiveOverlay(waterfallStatic, liveTimings);
+
+    const commonProps = {
+      run: sampleRun,
+      jobs,
+      now,
+      failedJob: jobs[1],
+      selectedJobId: "2",
+      rerunning: null,
+      submitRerun: () => () => {},
+      onSelectJob: () => {},
+      onJumpToJob: () => {},
+    };
+
+    /** @param {string} html */
+    const normalizeIds = (html) => html.replace(/c\d+-wf-/g, "id-wf-");
+    const fromTimeline = render(splitViewComponent, {
+      props: { ...commonProps, timeline },
+    }).body;
+    const fromSplit = render(splitViewComponent, {
+      props: { ...commonProps, waterfallStatic, liveTimings, waterfallOverlay },
+    }).body;
+
+    assert.equal(normalizeIds(fromSplit), normalizeIds(fromTimeline));
+  });
   it("renders split view with critical path, Skipped badges, and single mounted DAG", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),

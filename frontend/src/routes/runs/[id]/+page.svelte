@@ -97,7 +97,11 @@
     createStepJobTerminalTracker,
     createTrailingThrottle,
   } from "$lib/run-artifacts";
-  import { buildWaterfallTimeline } from "$lib/run-waterfall";
+  import {
+    buildWaterfallLiveOverlay,
+    buildWaterfallStaticModel,
+    evaluateRunTimings,
+  } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -238,7 +242,9 @@
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
   const failedJob = $derived(failingJobs[0] ?? null);
-  const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const waterfallStatic = $derived(buildWaterfallStaticModel(run, jobs, matrixFamilies));
+  const liveTimings = $derived(evaluateRunTimings(waterfallStatic, now));
+  const waterfallOverlay = $derived(buildWaterfallLiveOverlay(waterfallStatic, liveTimings));
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -1375,7 +1381,9 @@
       {run}
       {jobs}
       {now}
-      {timeline}
+      {waterfallStatic}
+      {liveTimings}
+      {waterfallOverlay}
       {failedJob}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       {rerunning}
@@ -1778,7 +1786,7 @@
       data.stepArtifacts ?? [],
       selectedJob.id,
     )}
-    {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const row = waterfallOverlay.rowOverlays[selectedJobEntry.index]}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">

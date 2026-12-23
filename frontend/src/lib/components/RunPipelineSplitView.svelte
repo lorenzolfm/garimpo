@@ -2,15 +2,26 @@
   import { Button, SectionHeading, SegmentedToggle, SurfaceCard } from "$lib/components/ui";
   import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
-  import { buildRunDag, lineageForJob } from "$lib/run-dag";
-  import type { WaterfallTimeline } from "$lib/run-waterfall";
+  import { buildDagLiveOverlay, buildDagTopology, lineageForJob } from "$lib/run-dag";
+  import {
+    buildWaterfallLiveOverlay,
+    buildWaterfallStaticModel,
+    evaluateRunTimings,
+    type LiveRunTimings,
+    type WaterfallLiveOverlay,
+    type WaterfallStaticModel,
+    type WaterfallTimeline,
+  } from "$lib/run-waterfall";
   import type { JobView, RunView } from "$lib/runs";
 
   interface Props {
     run: RunView;
     jobs: readonly JobView[];
     now: Date;
-    timeline: WaterfallTimeline;
+    timeline?: WaterfallTimeline;
+    waterfallStatic?: WaterfallStaticModel;
+    liveTimings?: LiveRunTimings;
+    waterfallOverlay?: WaterfallLiveOverlay;
     failedJob: JobView | null;
     selectedJobId: string | null;
     rerunning: RerunTarget | null;
@@ -24,7 +35,10 @@
     run,
     jobs,
     now,
-    timeline,
+    timeline = undefined,
+    waterfallStatic = undefined,
+    liveTimings = undefined,
+    waterfallOverlay = undefined,
     failedJob,
     selectedJobId,
     rerunning,
@@ -38,20 +52,33 @@
   let hoveredJobId = $state<string | null>(null);
   let mobileTab = $state<"dag" | "timeline">("dag");
 
-  const dag = $derived(buildRunDag(run, jobs, now));
-  const activeFocusJobId = $derived(hoveredJobId ?? selectedJobId);
-  const lineage = $derived(lineageForJob(dag, activeFocusJobId));
-  const focusedNode = $derived(
-    activeFocusJobId !== null ? (dag.nodeById.get(activeFocusJobId) ?? null) : null,
+  const dagTopology = $derived(buildDagTopology(jobs));
+  const resolvedWaterfallStatic = $derived(waterfallStatic ?? buildWaterfallStaticModel(run, jobs));
+  const resolvedLiveTimings = $derived(
+    liveTimings ?? evaluateRunTimings(resolvedWaterfallStatic, now),
   );
-  const hasMultipleStages = $derived(dag.columns.length > 1 || dag.edges.length > 0);
+  const resolvedWaterfallOverlay = $derived(
+    waterfallOverlay ??
+      (timeline === undefined
+        ? buildWaterfallLiveOverlay(resolvedWaterfallStatic, resolvedLiveTimings)
+        : undefined),
+  );
+  const dagOverlay = $derived(buildDagLiveOverlay(dagTopology, resolvedLiveTimings));
+  const activeFocusJobId = $derived(hoveredJobId ?? selectedJobId);
+  const lineage = $derived(lineageForJob(dagTopology, activeFocusJobId));
+  const focusedNode = $derived(
+    activeFocusJobId !== null ? (dagTopology.nodeById.get(activeFocusJobId) ?? null) : null,
+  );
+  const hasMultipleStages = $derived(
+    dagTopology.columns.length > 1 || dagTopology.edges.length > 0,
+  );
   const relatedJobIds = $derived(hasMultipleStages ? (lineage?.relatedIds ?? null) : null);
 
   function toggleCriticalPath() {
     criticalPathActive = !criticalPathActive;
     onAnnounce?.(
       criticalPathActive
-        ? `Critical path highlighted, duration ${dag.criticalPathLabel}.`
+        ? `Critical path highlighted, duration ${dagOverlay.criticalPathLabel}.`
         : "Critical path highlight cleared.",
     );
   }
@@ -95,7 +122,7 @@
             criticalPathActive ? "bg-accent" : "bg-fg-muted",
           ]}
         ></span>
-        <span>Critical path · {dag.criticalPathLabel}</span>
+        <span>Critical path · {dagOverlay.criticalPathLabel}</span>
       </Button>
       {#if focusedNode !== null && hasMultipleStages}
         <span class="hidden font-mono text-xs text-fg-muted md:inline" data-lineage-indicator>
@@ -141,7 +168,8 @@
     <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
       <RunDag
         {run}
-        {dag}
+        topology={dagTopology}
+        overlay={dagOverlay}
         {selectedJobId}
         {relatedJobIds}
         {criticalPathActive}
@@ -156,11 +184,13 @@
       {#key run.id}
         <RunWaterfall
           embedded
+          staticModel={resolvedWaterfallOverlay !== undefined ? resolvedWaterfallStatic : undefined}
+          overlay={resolvedWaterfallOverlay}
           {timeline}
           {failedJob}
           {selectedJobId}
           {relatedJobIds}
-          criticalPathJobIds={dag.criticalPathJobSet}
+          criticalPathJobIds={dagOverlay.criticalPathJobSet}
           {criticalPathActive}
           {onJumpToJob}
           onHoverJob={handleHoverJob}

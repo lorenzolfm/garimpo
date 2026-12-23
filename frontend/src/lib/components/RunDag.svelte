@@ -2,7 +2,12 @@
   import { enhance } from "$app/forms";
   import { Button, HiddenInput, type StatusTone } from "$lib/components/ui";
   import { jobStateLabel } from "$lib/labels";
-  import { nextDagNodeId, type DagEdge, type RunDag } from "$lib/run-dag";
+  import {
+    nextDagNodeId,
+    type DagLiveOverlay,
+    type DagTopology,
+    type StaticDagEdge,
+  } from "$lib/run-dag";
   import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
 
   export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
@@ -13,7 +18,8 @@
 
   interface Props {
     run: RunView;
-    dag: RunDag;
+    topology: DagTopology;
+    overlay: DagLiveOverlay;
     selectedJobId: string | null;
     relatedJobIds: ReadonlySet<string> | null;
     criticalPathActive: boolean;
@@ -26,7 +32,8 @@
 
   let {
     run,
-    dag,
+    topology,
+    overlay,
     selectedJobId,
     relatedJobIds,
     criticalPathActive,
@@ -60,14 +67,15 @@
     neutral: "text-fg-muted",
   };
 
+  const columnCount = $derived(Math.max(1, topology.columns.length));
   const activeFocusId = $derived(
-    (focusedJobId !== null && dag.nodeById.has(focusedJobId) ? focusedJobId : null) ??
-      (selectedJobId !== null && dag.nodeById.has(selectedJobId) ? selectedJobId : null) ??
-      dag.nodes[0]?.job.id ??
+    (focusedJobId !== null && topology.nodeById.has(focusedJobId) ? focusedJobId : null) ??
+      (selectedJobId !== null && topology.nodeById.has(selectedJobId) ? selectedJobId : null) ??
+      topology.nodes[0]?.job.id ??
       null,
   );
   const layoutKey = $derived(
-    dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
+    topology.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
       `::${selectedJobId ?? ""}::${run.state === "succeeded" ? "s" : "r"}`,
   );
 
@@ -131,8 +139,8 @@
     rightX: number;
     centerY: number;
   } {
-    const colCount = Math.max(1, dag.columns.length);
-    const colNodes = dag.columns[column]?.nodes.length ?? 1;
+    const colCount = Math.max(1, topology.columns.length);
+    const colNodes = topology.columns[column]?.nodes.length ?? 1;
     const maxGap = colCount > 1 ? Math.floor((measuredSize.width - colCount) / (colCount - 1)) : 0;
     const gap = Math.max(0, Math.min(24, maxGap));
     const colWidth = Math.max(1, (measuredSize.width - gap * Math.max(0, colCount - 1)) / colCount);
@@ -143,7 +151,7 @@
     return { leftX, rightX, centerY };
   }
 
-  function edgePath(edge: DagEdge): string {
+  function edgePath(edge: StaticDagEdge): string {
     const fromPort = measuredPorts[edge.fromJobId] ?? fallbackPort(edge.fromColumn, edge.fromRow);
     const toPort = measuredPorts[edge.toJobId] ?? fallbackPort(edge.toColumn, edge.toRow);
     const x1 = fromPort.rightX;
@@ -159,14 +167,14 @@
     );
   }
 
-  function edgeVisuals(edge: DagEdge): {
+  function edgeVisuals(edge: StaticDagEdge): {
     stroke: string;
     strokeWidth: number;
     dasharray: string | undefined;
     opacity: number;
     className: string;
   } {
-    const isCritical = criticalPathActive && edge.onCriticalPath;
+    const isCritical = criticalPathActive && overlay.criticalPathEdgeIds.has(edge.id);
     const isRelated =
       relatedJobIds === null ||
       (relatedJobIds.has(edge.fromJobId) && relatedJobIds.has(edge.toJobId));
@@ -211,7 +219,7 @@
     if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing) {
       return;
     }
-    const nextId = nextDagNodeId(dag, jobId, event.key);
+    const nextId = nextDagNodeId(topology, jobId, event.key);
     if (nextId === null) {
       return;
     }
@@ -225,7 +233,7 @@
       : undefined;
     focusedJobId = nextId;
     targetButton?.focus();
-    const nextNode = dag.nodeById.get(nextId);
+    const nextNode = topology.nodeById.get(nextId);
     if (nextNode) {
       onHoverJob(nextId);
       const upstreamCount = nextNode.upstreamIds.size;
@@ -244,9 +252,9 @@
       Dependency graph
     </span>
     <span class="font-mono text-[11px] text-fg-muted">
-      {dag.columns.length}
-      {dag.columns.length === 1 ? "stage" : "stages"} · {dag.nodes.length}
-      {dag.nodes.length === 1 ? "job" : "jobs"}
+      {topology.columns.length}
+      {topology.columns.length === 1 ? "stage" : "stages"} · {topology.nodes.length}
+      {topology.nodes.length === 1 ? "job" : "jobs"}
     </span>
   </div>
 
@@ -256,7 +264,7 @@
       role="group"
       aria-label="Job dependency graph"
       class="relative flex min-h-[15.5rem] items-center"
-      style={`min-width: ${Math.max(1, dag.columns.length) * 11}rem;`}
+      style={`min-width: ${columnCount * 11}rem;`}
     >
       <svg
         aria-hidden="true"
@@ -264,8 +272,9 @@
         viewBox={`0 0 ${measuredSize.width} ${measuredSize.height}`}
         preserveAspectRatio="none"
       >
-        {#each dag.edges as edge (edge.id)}
+        {#each topology.edges as edge (edge.id)}
           {@const style = edgeVisuals(edge)}
+          {@const edgeCritical = criticalPathActive && overlay.criticalPathEdgeIds.has(edge.id)}
           <path
             d={edgePath(edge)}
             fill="none"
@@ -275,7 +284,7 @@
             opacity={style.opacity}
             class={style.className}
             data-dag-edge={edge.id}
-            data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
+            data-critical-path={edgeCritical ? "true" : undefined}
             data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
           />
         {/each}
@@ -283,16 +292,18 @@
 
       <div
         class="relative z-10 grid w-full items-center gap-6"
-        style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, minmax(0, 1fr));`}
+        style={`grid-template-columns: repeat(${columnCount}, minmax(0, 1fr));`}
       >
-        {#each dag.columns as column (column.index)}
+        {#each topology.columns as column (column.index)}
           <div class="flex flex-col justify-center gap-3 py-1" data-dag-column={column.index}>
             {#each column.nodes as node (node.job.id)}
               {@const tone = stateTone(node.job.state)}
               {@const label = jobStateLabel(node.job.state)}
+              {@const durationLabel = overlay.nodeDurations[node.index]?.durationLabel ?? "—"}
               {@const isSelected = selectedJobId === node.job.id}
               {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
-              {@const isCritical = criticalPathActive && node.onCriticalPath}
+              {@const isCritical =
+                criticalPathActive && overlay.criticalPathJobSet.has(node.job.id)}
               {@const canRerun = run.state !== "succeeded" && isRerunnableJob(node.job.state)}
               {@const hasDownstream = node.downstreamIds.size > 0}
               {@const rerunningThis = rerunning?.kind === "job" && rerunning.id === node.job.id}
@@ -312,7 +323,7 @@
                     data-critical-node={isCritical ? "true" : undefined}
                     aria-current={isSelected ? "true" : undefined}
                     tabindex={activeFocusId === node.job.id ? 0 : -1}
-                    aria-label={`${node.job.name}, ${label}, ${node.durationLabel}, ` +
+                    aria-label={`${node.job.name}, ${label}, ${durationLabel}, ` +
                       `${node.upstreamIds.size} upstream, ${node.downstreamIds.size} downstream`}
                     onmouseenter={() => onHoverJob(node.job.id)}
                     onmouseleave={() => onHoverJob(null)}
@@ -350,7 +361,7 @@
                       </span>
                       {#if node.job.state !== "skipped"}
                         <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                          {node.durationLabel}
+                          {durationLabel}
                         </span>
                       {/if}
                     </span>
