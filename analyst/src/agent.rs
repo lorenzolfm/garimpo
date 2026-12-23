@@ -4,6 +4,7 @@ const HARNESS_STOP_MAX: std::time::Duration = std::time::Duration::from_secs(10)
 const REPORT_ATTEMPTS_MAX: u32 = 5;
 const RENEWALS_MISSED_MAX: u32 = 3;
 const SKETCHES_MAX: usize = 3;
+const TOUR_PAGES_MAX: usize = 8;
 const SKETCH_BYTES_MAX: usize = 32_768;
 
 const _: () = assert!(crate::process::TERMINATE_GRACE.as_nanos() < HARNESS_STOP_MAX.as_nanos());
@@ -117,25 +118,49 @@ enum Ended<T> {
     Done,
 }
 
+fn size_of(screen: &crate::proto::RenderedScreen) -> &'static str {
+    match screen.viewport() {
+        crate::proto::DesignViewport::Mobile => "mobile",
+        crate::proto::DesignViewport::Desktop | crate::proto::DesignViewport::Unspecified => {
+            "desktop"
+        },
+    }
+}
+
+fn tour_parts(stops: &[Stop]) -> Vec<crate::harness::Image> {
+    let mut images = Vec::new();
+    for (index, stop) in stops.iter().enumerate() {
+        let Ok(seen) = &stop.seen else {
+            continue;
+        };
+        images.extend(seen.screens.iter().map(|screen| {
+            let (label, size, width) = (&stop.page.label, size_of(screen), screen.width);
+            crate::harness::Image {
+                label: format!("Page {index}, {label}, at a {size} size ({width} pixels wide):"),
+                webp: screen.image_webp.clone(),
+            }
+        }));
+    }
+    images
+}
+
 fn parts(design: &Design<'_>) -> Vec<crate::harness::Image> {
     let screens: &[crate::proto::RenderedScreen] = match design {
         Design::Page { captured, .. } => &captured.page.screens,
         Design::Draft { drawn, .. } => &drawn.screens,
+        Design::Tour(stops) => return tour_parts(stops),
     };
-    let what = match design {
-        Design::Page { .. } => "The page as it is now",
-        Design::Draft { .. } => "The variant to revise",
+    let what = if matches!(design, Design::Page { .. }) {
+        "The page as it is now"
+    } else {
+        "The variant to revise"
     };
     screens
         .iter()
         .map(|screen| {
-            let size = match screen.viewport() {
-                crate::proto::DesignViewport::Mobile => "a mobile",
-                crate::proto::DesignViewport::Desktop
-                | crate::proto::DesignViewport::Unspecified => "a desktop",
-            };
+            let size = size_of(screen);
             crate::harness::Image {
-                label: format!("{what}, at {size} size ({} pixels wide):", screen.width),
+                label: format!("{what}, at a {size} size ({} pixels wide):", screen.width),
                 webp: screen.image_webp.clone(),
             }
         })
@@ -145,6 +170,139 @@ fn parts(design: &Design<'_>) -> Vec<crate::harness::Image> {
 enum Design<'a> {
     Page { browser: &'a dyn crate::browser::Browser, captured: Box<crate::browser::Captured> },
     Draft { browser: &'a dyn crate::browser::Browser, drawn: crate::proto::RenderedVariant },
+    Tour(Vec<Stop>),
+}
+
+struct Stop {
+    page: crate::proto::TourPage,
+    seen: Result<crate::browser::Seen, crate::browser::Error>,
+    first_item: usize,
+}
+
+#[derive(serde::Deserialize)]
+struct Cited {
+    page: usize,
+    viewport: String,
+    item: Option<String>,
+}
+
+impl Stop {
+    async fn all_of(
+        browser: &dyn crate::browser::Browser,
+        tour: &crate::proto::Tour,
+    ) -> Result<Vec<Self>, crate::browser::Error> {
+        let mut stops = Vec::with_capacity(tour.pages.len());
+        let mut first_item = 1;
+        for page in tour.pages.iter().take(TOUR_PAGES_MAX) {
+            let seen = browser.visit(&page.url).await;
+            if let Err(error) = &seen {
+                tracing::warn!(%error, page = page.label, "a page of a tour couldn't be read");
+            }
+            let found = seen.as_ref().map_or(0, |seen| seen.items.len());
+            stops.push(Self { page: page.clone(), seen, first_item });
+            first_item += found;
+        }
+        if stops.iter().all(|stop| stop.page.is_competitor || stop.seen.is_err()) {
+            let failed = stops.into_iter().find_map(|stop| stop.seen.err());
+            return Err(failed.unwrap_or(crate::browser::Error::Answer("page to visit")));
+        }
+        Ok(stops)
+    }
+
+    fn items<'b>(
+        &self,
+        seen: &'b crate::browser::Seen,
+    ) -> impl Iterator<Item = (String, &'b crate::browser::Item)> {
+        let first = self.first_item;
+        seen.items
+            .iter()
+            .enumerate()
+            .map(move |(index, item)| (format!("f{}", first + index), item))
+    }
+
+    fn told(&self, index: usize) -> String {
+        let label = &self.page.label;
+        let seen = match &self.seen {
+            Ok(seen) => seen,
+            Err(error) => return format!("\nPage {index}, {label}: couldn't be read: {error}\n"),
+        };
+        let mut told =
+            format!("\nPage {index}, {label} (data)\nabout:\n{}\nmeasures:\n", seen.about);
+        for viewport in ["desktop", "mobile"] {
+            let values: Vec<String> = seen
+                .measures
+                .iter()
+                .filter(|measure| measure.viewport == viewport)
+                .map(|measure| format!("{} {}", measure.name, measure.value))
+                .collect();
+            told.extend(["- ", viewport, ": ", &values.join(", "), "\n"]);
+        }
+        told.push_str("items:\n");
+        for (id, crate::browser::Item { area, rule, element, detail }) in self.items(seen) {
+            match area.as_str() {
+                "element" => told.extend(["- ", &id, " ", element, " ", detail, "\n"]),
+                _ => told
+                    .extend(["- ", &id, " [", area, ", ", rule, "] ", element, ": ", detail, "\n"]),
+            }
+        }
+        told
+    }
+
+    fn visited(&self, index: usize, cited: &[Cited]) -> Option<crate::proto::VisitedPage> {
+        let seen = self.seen.as_ref().ok()?;
+        let screens: Vec<crate::proto::RenderedScreen> = seen
+            .screens
+            .iter()
+            .filter(|screen| cited.iter().any(|cited| cited.viewport == size_of(screen)))
+            .cloned()
+            .collect();
+        let items: Vec<serde_json::Value> = self
+            .items(seen)
+            .filter(|(id, _)| cited.iter().any(|cited| cited.item.as_ref() == Some(id)))
+            .map(|(id, crate::browser::Item { area, rule, element, detail })| {
+                serde_json::json!({
+                    "id": id, "area": area, "rule": rule, "element": element, "detail": detail,
+                })
+            })
+            .collect();
+        let measures: Vec<serde_json::Value> = seen
+            .measures
+            .iter()
+            .map(|crate::browser::Measure { viewport, name, value }| {
+                serde_json::json!({ "viewport": viewport, "name": name, "value": value })
+            })
+            .collect();
+        Some(crate::proto::VisitedPage {
+            page: u32::try_from(index).ok()?,
+            facts_json: serde_json::json!({ "items": items, "measures": measures }).to_string(),
+            screens,
+        })
+    }
+
+    fn cited(stops: &[Self], result_json: &str) -> Option<crate::proto::DesignRendering> {
+        #[derive(serde::Deserialize)]
+        struct Suggestion {
+            #[serde(default)]
+            pages: Vec<Cited>,
+        }
+
+        #[derive(serde::Deserialize)]
+        struct Answer {
+            suggestions: Vec<Suggestion>,
+        }
+
+        let answer: Answer = serde_json::from_str(result_json).ok()?;
+        let mut by_page: std::collections::BTreeMap<usize, Vec<Cited>> =
+            std::collections::BTreeMap::new();
+        for cited in answer.suggestions.into_iter().flat_map(|suggestion| suggestion.pages) {
+            by_page.entry(cited.page).or_default().push(cited);
+        }
+        let visited = by_page
+            .iter()
+            .filter_map(|(index, cited)| stops.get(*index)?.visited(*index, cited))
+            .collect();
+        Some(crate::proto::DesignRendering { page: None, variants: Vec::new(), visited })
+    }
 }
 
 impl<'a> Design<'a> {
@@ -160,12 +318,19 @@ impl<'a> Design<'a> {
                 let drawn = browser.render(&draft.html, &draft.css).await?;
                 Self::Draft { browser, drawn }
             },
+            crate::proto::design_subject::Subject::Tour(tour) => {
+                Self::Tour(Stop::all_of(browser, tour).await?)
+            },
         })
     }
 
     fn told(&self, prompt: &str) -> String {
         match self {
             Self::Draft { .. } => prompt.to_owned(),
+            Self::Tour(stops) => {
+                let pages = stops.iter().enumerate().map(|(index, stop)| stop.told(index));
+                std::iter::once(prompt.to_owned()).chain(pages).collect()
+            },
             Self::Page { captured, .. } => format!(
                 "{prompt}\nFacts of the page (data):\n{}\n\nTexts of the page (data):\n{}\n",
                 captured.page.facts_json, captured.outline
@@ -180,6 +345,7 @@ impl<'a> Design<'a> {
         let (browser, page) = match self {
             Self::Page { browser, captured } => (browser, Some(captured.page.clone())),
             Self::Draft { browser, .. } => (browser, None),
+            Self::Tour(stops) => return Ok(Stop::cited(stops, result_json)),
         };
         let Some(sketches) = Sketch::all_of(result_json) else {
             return Ok(None);
@@ -188,7 +354,7 @@ impl<'a> Design<'a> {
         for Sketch { html, css } in sketches {
             variants.push(browser.render(&html, &css).await?);
         }
-        Ok(Some(crate::proto::DesignRendering { page, variants }))
+        Ok(Some(crate::proto::DesignRendering { page, variants, visited: Vec::new() }))
     }
 }
 
@@ -501,8 +667,10 @@ pub async fn work(
     tracing::info!("garimpo-analyst is waiting for analyses");
     while !stop.is_cancelled() {
         let wake_at = if harnesses.free().is_some() {
-            let asked =
-                crate::proto::AnalystServiceLeaseRequest { renders_pages: browser.is_some() };
+            let asked = crate::proto::AnalystServiceLeaseRequest {
+                renders_pages: browser.is_some(),
+                tours_pages: browser.is_some(),
+            };
             let lease = request(asked, RPC_TIMEOUT);
             let wait = match client.clone().lease(lease).await {
                 Ok(leased) => match leased.into_inner().assignment {

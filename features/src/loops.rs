@@ -1,4 +1,6 @@
 pub mod brief;
+pub mod setup;
+pub mod templates;
 
 pub const BUDGET_WINDOW: time::Duration = time::Duration::days(7);
 pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2;
@@ -133,6 +135,7 @@ pub enum SaveOutcome {
     NotFound,
     NameTaken,
     TooMany,
+    Misfit(templates::Misfit),
 }
 
 fn saved(outcome: database::queries::loops::SaveLoopOutcome) -> SaveOutcome {
@@ -148,6 +151,10 @@ pub async fn create(
     lookup: crate::observability::ProjectLookup,
     settings: database::queries::loops::LoopSettings,
 ) -> Result<SaveOutcome, database::Error> {
+    let template = settings.template.as_ref().and_then(|slug| templates::find(slug.as_str()));
+    if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+        return Ok(SaveOutcome::Misfit(misfit));
+    }
     pool.write(async move |connection| {
         let found = crate::observability::resolve_project(connection, &lookup).await?;
         let Some(project) = found else {
@@ -167,6 +174,10 @@ pub async fn update(
         let Some(found) = database::queries::loops::get(connection, public_id).await? else {
             return Ok(SaveOutcome::NotFound);
         };
+        let template = templates::of(&found);
+        if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+            return Ok(SaveOutcome::Misfit(misfit));
+        }
         Ok(saved(database::queries::loops::update(connection, &found, &settings).await?))
     })
     .await
@@ -286,9 +297,11 @@ pub fn spent(
 }
 
 fn look(found: &database::queries::loops::Loop) -> database::queries::analyses::Ask {
-    found.page_url.clone().map_or(database::queries::analyses::Ask::Suggest(found.id), |page| {
-        database::queries::analyses::Ask::Design { loop_id: found.id, page }
-    })
+    let loop_id = found.id;
+    match found.page_url.clone() {
+        Some(page) => database::queries::analyses::Ask::Design { loop_id, page },
+        None => database::queries::analyses::Ask::Suggest { loop_id, tour: found.tour.clone() },
+    }
 }
 
 async fn enqueue(

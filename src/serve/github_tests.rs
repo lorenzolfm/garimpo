@@ -1482,7 +1482,24 @@ async fn late_check_ids_reuse_pending_job_and_run_completions() {
     .expect("check reports drained");
 
     let requests = harness.mock_state.recorded().await;
-    assert_eq!(requests.iter().filter(|req| req.path.ends_with("/check-runs")).count(), 2);
+    let mut created: Vec<_> = requests
+        .iter()
+        .filter(|req| req.path.ends_with("/check-runs"))
+        .map(|req| {
+            (
+                req.body["name"].as_str().unwrap().to_owned(),
+                req.body["external_id"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    created.sort_unstable();
+    assert_eq!(
+        created,
+        [
+            ("garimpo / all".to_owned(), format!("run-{}", *run)),
+            ("garimpo / nix-eval".to_owned(), (*job).to_string()),
+        ]
+    );
     let updates: Vec<_> = requests
         .iter()
         .filter(|req| req.path.contains("/check-runs/"))

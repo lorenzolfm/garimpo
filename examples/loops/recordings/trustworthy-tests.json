@@ -1,0 +1,316 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** make `cart::expiry::tests::an_idle_cart_expires` give the same result every run.\n\n**Start:** the test and the expiry check in the `cart::expiry` module. The log reads: `slept 2000 ms of wall clock, and the cart expires after 2000 ms`.\n\n**Do:** pass the current time in, or use a clock the test controls. Remove the sleep. Decide whether a cart idle for exactly the limit is expired, and test just below, at and above it.\n\n**Don't:** add retries.\n\n**Done when:** the test has no sleep, passes repeatedly, and fails if the expiry check is broken.",
+            "impact": "Removes the dependence on real time and checks the boundary exactly.",
+            "risk": "Changing how the code reads time could change expiry behaviour in production.",
+            "risk_level": "low",
+            "scope": "Cart expiry code and its test. Small to medium, depending on how the code reads the time now.",
+            "summary": "Let cart expiry read time from a source the test can set. The test moves time forward instead of sleeping, and checks just before and just after the limit.",
+            "title": "Control the clock in the test"
+          },
+          {
+            "brief": "**Goal:** make `cart::expiry::tests::an_idle_cart_expires` independent of timing.\n\n**Do:** build a cart with a last activity time well past the limit and assert it is expired. Build a fresh one and assert it is not. Remove the sleep.\n\n**Done when:** the test has no sleep and fails if the expiry check always returns false or always true.",
+            "impact": "Stops the timing failures with less change, but no longer checks that real time passing expires a cart.",
+            "risk": "The exact 2000 ms boundary and the clock handling stay unchecked.",
+            "risk_level": "low",
+            "scope": "The test, and possibly a way to set a cart's last activity time. Small.",
+            "summary": "Narrow the test to the rule itself: give it a cart whose last activity is already well in the past, and one that was just active. No sleep.",
+            "title": "Test only the expiry rule"
+          },
+          {
+            "brief": "**Goal:** remove `cart::expiry::tests::an_idle_cart_expires`.\n\n**Before:** check whether another test covers cart expiry, and say so in the change.\n\n**Done when:** the test is gone and the suite passes.",
+            "impact": "Ends these red runs, but drops this check of cart expiry.",
+            "risk": "Expiry could break and a run could stay green. I did not check whether other tests cover it.",
+            "risk_level": "high",
+            "scope": "One test. Very small.",
+            "summary": "Delete the test.",
+            "title": "Remove the test"
+          }
+        ],
+        "problem": "`cart::expiry::tests::an_idle_cart_expires` failed push runs on Dec 17, 19 and 21. Each time, a manual run of the same commit passed. The log says it slept 2000 ms of wall clock for a cart that expires after 2000 ms, so there is no margin. A red run here may mean nothing, and each manual rerun took about 18 minutes.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "Failed on e4da3b7f: `cart::expiry::tests::an_idle_cart_expires`.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000005"
+          },
+          {
+            "note": "Manual run of e4da3b7f: test job passed.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000006"
+          },
+          {
+            "note": "Failed on c20ad4d7 with the same test.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000012"
+          },
+          {
+            "note": "Manual run of c20ad4d7: test job passed.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000013"
+          },
+          {
+            "note": "Failed on 98f13708 with the same test.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000020"
+          },
+          {
+            "note": "Manual run of 98f13708: test job passed.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000021"
+          }
+        ],
+        "signals": [],
+        "title": "Cart expiry test fails, then passes on rerun"
+      },
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** `parse_coupon` never panics on any input.\n\n**Start:** `src/cart/coupon.rs:141`. The error is `byte index 7 is not a char boundary`. Crash artifacts: `crashes/crash-c4ca4238a0b9`, `crashes/crash-c81e728d9d4c`, `crashes/crash-eccbc87e4b5c`.\n\n**Do:** slice on character boundaries, and return the usual invalid-code result for bad input. Add a unit test using a crash input, plus one with an accented character at that position. Any message shown to shoppers should be short and warm, in English and Brazilian Portuguese with \"você\".\n\n**Done when:** the new tests pass and a `parse_coupon` fuzz run finishes without crashing.",
+            "impact": "Removes the panic, and push runs will catch it if it comes back.",
+            "risk": "The fix could change which codes are accepted.",
+            "risk_level": "low",
+            "scope": "Coupon parsing in `src/cart/coupon.rs` and one test. Small.",
+            "summary": "Make the parser split text only on character boundaries, return a normal error for bad codes, and add the crashing input as a unit test.",
+            "title": "Fix the slicing and add a regression test"
+          },
+          {
+            "brief": "**Goal:** limit `parse_coupon` fuzzing to ASCII input.\n\n**Note:** this does not fix the panic at `src/cart/coupon.rs:141`. Only do it if non-ASCII text is rejected before it reaches the parser, and show where.\n\n**Done when:** that check is confirmed and the fuzz run finishes without crashing.",
+            "impact": "The scheduled fuzz run can go green, but the panic stays in the code.",
+            "risk": "Hides a real bug. A green fuzz run would no longer mean the parser is safe.",
+            "risk_level": "high",
+            "scope": "The fuzz target only. Very small.",
+            "summary": "Feed the fuzz target only ASCII input, so it stops reaching this failure.",
+            "title": "Narrow the fuzz target to ASCII"
+          },
+          {
+            "brief": "**Goal:** disable the `parse_coupon` fuzz target.\n\n**Note:** the panic at `src/cart/coupon.rs:141` remains. Record it somewhere it will be fixed.\n\n**Done when:** the target no longer runs.",
+            "impact": "Ends the red scheduled runs without fixing anything.",
+            "risk": "The panic stays, and new parser crashes go unseen. It is the only fuzz target listed for this project.",
+            "risk_level": "high",
+            "scope": "Fuzz target setup. Very small.",
+            "summary": "Stop running `parse_coupon`.",
+            "title": "Remove the fuzz target"
+          }
+        ],
+        "problem": "The `parse_coupon` fuzz target crashed in all three scheduled runs from Dec 20 to 22, on commit 1ff1de77: `byte index 7 is not a char boundary` at `src/cart/coupon.rs:141`. This red is real: the code cuts text in the middle of a multi-byte character. If shoppers' input reaches this code, an accented coupon code (likely from Brazil) could trigger it. The push run on the same commit passed. All three crashes are unacknowledged.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "Dec 20: `parse_coupon` panicked at coupon.rs:141.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000011"
+          },
+          {
+            "note": "Dec 21: same panic.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000021"
+          },
+          {
+            "note": "Dec 22: same panic.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000031"
+          },
+          {
+            "note": "Push run on the same commit succeeded.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          }
+        ],
+        "signals": [],
+        "title": "Coupon parser panics on some input"
+      },
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** tests that fail for these surviving mutants:\n- `src/cart/coupon.rs:97:9`: `discount` replaced with 0\n- `src/cart/coupon.rs:104:17`: `>` replaced with `>=` in `is_over`\n- `src/cart/coupon.rs:131:5`: `stack` replaced with `true`\n\n**Do:** assert exact discount amounts, test just below, at and above the limit, and test a pair of coupons that must not stack. Confirm each rule with the owner if the code is ambiguous.\n\n**Done when:** a new mutation run shows these three as caught.",
+            "impact": "Covers the three gaps named in the log, which affect what a shopper pays.",
+            "risk": "The other surviving mutants stay. Writing the tests may show that the intended rules are unclear.",
+            "risk_level": "low",
+            "scope": "Tests for `src/cart/coupon.rs`. Small.",
+            "summary": "Add tests for the discount amount, the `is_over` limit and when coupons may stack.",
+            "title": "Test the three money rules first"
+          },
+          {
+            "brief": "**Goal:** close the surviving mutants in `src/cart/coupon.rs` (28 of 31 missed, 420 tested).\n\n**Start:** the `mutation:workspace` job of run `0198c000-0003-7000-8000-000000000032`. Its log names only three, so get the full list from a new mutation run.\n\n**Do:** add tests for real behaviour. Delete code that has no effect. Note any mutant that changes nothing observable.\n\n**Done when:** a new mutation run shows each coupon survivor caught or explained.",
+            "impact": "Gives much fuller coverage of coupon behaviour.",
+            "risk": "Takes longer, and some tests may only pin down unimportant details.",
+            "risk_level": "low",
+            "scope": "Coupon code and tests. Medium.",
+            "summary": "Go through all 28 surviving mutants in the coupon file, adding tests or removing code that does nothing.",
+            "title": "Work through all coupon survivors"
+          }
+        ],
+        "problem": "The Dec 22 mutation run left 31 mutants alive, 28 of them in `src/cart/coupon.rs`. Tests still passed when `discount` returned 0, when `>` became `>=` in `is_over`, and when `stack` always returned true. So a green run does not show that shoppers get the right discount. The run itself is marked succeeded, so this is easy to miss.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "420 mutants: 31 missed, 28 of them in src/cart/coupon.rs.",
+            "run_public_id": "0198c000-0003-7000-8000-000000000032"
+          }
+        ],
+        "signals": [],
+        "title": "Coupon money rules are barely tested"
+      }
+    ],
+    "summary": "I found three things worth your time: a timing test that turns pushes red, a coupon parser crash, and coupon code that the tests barely check.\n\nI left one failure out. `cart::coupon::tests::a_coupon_is_used_once` failed once (left: 2, right: 1) in run 0198c000-0000-7000-8000-000000000015, on commit 9bf31c7f. I saw no rerun of that commit, and the next push passed, so I can't tell a flaky test from a real bug that was fixed."
+  },
+  "calls": [
+    {
+      "arguments": {
+        "limit": 50
+      },
+      "result_id": null,
+      "tool": "list_runs"
+    },
+    {
+      "arguments": {},
+      "result_id": null,
+      "tool": "list_mutation_runs"
+    },
+    {
+      "arguments": {},
+      "result_id": null,
+      "tool": "list_fuzz_targets_and_runs"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000005"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000012"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000015"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000020"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000017"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000054"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000124"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000154"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000204"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000006"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000013"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000021"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000031"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000011"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0004-7000-8000-000000000021"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    }
+  ],
+  "drawn": [],
+  "input_tokens": 137241,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Coupon money rules are barely tested",
+      "Coupon parser panics on some input",
+      "Cart expiry test fails, then passes on rerun"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 7025,
+  "pages": [],
+  "template": "trustworthy-tests",
+  "upstream": []
+}

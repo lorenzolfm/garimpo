@@ -33,8 +33,8 @@ mod tests {
     fn ask(project: &str, kind: &str, trigger: &str) -> String {
         format!(
             "INSERT INTO analyses (public_id, project_id, kind, trigger, state, attempts,
-                 input_tokens, output_tokens, requested_at)
-             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now()
+                 input_tokens, output_tokens, requested_at, tour_json)
+             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now(), '[]'
                FROM projects WHERE slug = '{project}'"
         )
     }

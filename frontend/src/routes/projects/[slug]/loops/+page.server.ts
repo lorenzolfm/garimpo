@@ -1,4 +1,5 @@
 import { isValidProjectSlug } from "$lib/fuzz";
+import { chosenTemplate } from "$lib/loops";
 import { isValidUuid } from "$lib/observability";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
@@ -13,13 +14,14 @@ import {
 import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
-export const load: PageServerLoad = async ({ locals, params }) => {
+export const load: PageServerLoad = async ({ locals, params, url }) => {
   const { token } = requireAuthenticatedSession(locals);
   if (!isValidProjectSlug(params.slug)) {
     error(404, "No such project.");
   }
   try {
-    return await getProjectLoops(token, params.slug);
+    const found = await getProjectLoops(token, params.slug);
+    return { ...found, chosen: chosenTemplate(found.templates, url.searchParams) };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);

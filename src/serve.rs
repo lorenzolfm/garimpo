@@ -275,3 +275,7 @@ mod schedules_tests;
 mod sentinel_tests;
 #[cfg(test)]
 mod signals_tests;
+#[cfg(test)]
+mod templates_tests;
+#[cfg(test)]
+mod tours_tests;

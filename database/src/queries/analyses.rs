@@ -77,6 +77,8 @@ pub struct Analysis {
     pub cost_microusd: Option<crate::types::NonNegativeBigint>,
     pub page_url: Option<crate::types::loops::ContextUrl>,
     pub revises_version_id: Option<crate::types::DesignVersionId>,
+    #[diesel(column_name = tour_json)]
+    pub tour: crate::types::loops::Tour,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +93,7 @@ pub enum Ask {
     Observe,
     Review,
     Explain(crate::types::sentinel::SentinelFingerprint),
-    Suggest(crate::types::LoopId),
+    Suggest { loop_id: crate::types::LoopId, tour: crate::types::loops::Tour },
     Design { loop_id: crate::types::LoopId, page: crate::types::loops::ContextUrl },
     Revise { loop_id: crate::types::LoopId, version_id: crate::types::DesignVersionId },
 }
@@ -102,7 +104,9 @@ impl Ask {
         match self {
             Self::Observe => crate::types::analyses::AnalysisKind::Observe,
             Self::Review | Self::Explain(_) => crate::types::analyses::AnalysisKind::Investigate,
-            Self::Suggest(_) | Self::Design { .. } => crate::types::analyses::AnalysisKind::Suggest,
+            Self::Suggest { .. } | Self::Design { .. } => {
+                crate::types::analyses::AnalysisKind::Suggest
+            },
             Self::Revise { .. } => crate::types::analyses::AnalysisKind::Revise,
         }
     }
@@ -113,7 +117,7 @@ impl Ask {
             Self::Explain(fingerprint) => Some(fingerprint),
             Self::Observe
             | Self::Review
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Design { .. }
             | Self::Revise { .. } => None,
         }
@@ -123,7 +127,7 @@ impl Ask {
     pub const fn loop_id(&self) -> Option<crate::types::LoopId> {
         match self {
             Self::Observe | Self::Review | Self::Explain(_) => None,
-            Self::Suggest(loop_id)
+            Self::Suggest { loop_id, .. }
             | Self::Design { loop_id, .. }
             | Self::Revise { loop_id, .. } => Some(*loop_id),
         }
@@ -136,8 +140,20 @@ impl Ask {
             Self::Observe
             | Self::Review
             | Self::Explain(_)
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Revise { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn tour(&self) -> crate::types::loops::Tour {
+        match self {
+            Self::Suggest { tour, .. } => tour.clone(),
+            Self::Observe
+            | Self::Review
+            | Self::Explain(_)
+            | Self::Design { .. }
+            | Self::Revise { .. } => crate::types::loops::Tour::default(),
         }
     }
 
@@ -148,7 +164,7 @@ impl Ask {
             Self::Observe
             | Self::Review
             | Self::Explain(_)
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Design { .. } => None,
         }
     }
@@ -160,7 +176,7 @@ impl Analysis {
         if let Some(loop_id) = self.loop_id {
             return match (self.kind, &self.page_url, self.revises_version_id) {
                 (crate::types::analyses::AnalysisKind::Suggest, None, None) => {
-                    Ask::Suggest(loop_id)
+                    Ask::Suggest { loop_id, tour: self.tour.clone() }
                 },
                 (crate::types::analyses::AnalysisKind::Suggest, Some(page), None) => {
                     Ask::Design { loop_id, page: page.clone() }
@@ -483,6 +499,7 @@ pub async fn enqueue(
             crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
             crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
             crate::schema::analyses::page_url.eq(new.ask.page()),
+            crate::schema::analyses::tour_json.eq(new.ask.tour()),
             crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
             crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
             crate::schema::analyses::attempts.eq(attempts),
@@ -501,6 +518,7 @@ pub async fn enqueue(
 pub enum Renders {
     Nothing,
     Pages,
+    Tours,
 }
 
 pub async fn next_queued(
@@ -518,7 +536,8 @@ pub async fn next_queued(
         .filter(crate::schema::loops::paused_at.is_null())
         .filter(crate::schema::projects::enabled.eq(true))
         .select(crate::schema::loops::id.nullable());
-    let renders_pages = (renders == Renders::Pages).into_sql::<diesel::sql_types::Bool>();
+    let renders_pages = (renders != Renders::Nothing).into_sql::<diesel::sql_types::Bool>();
+    let tours_pages = (renders == Renders::Tours).into_sql::<diesel::sql_types::Bool>();
     let found: Vec<Analysis> = crate::schema::analyses::table
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued))
         .filter(
@@ -526,6 +545,11 @@ pub async fn next_queued(
                 .is_null()
                 .and(crate::schema::analyses::revises_version_id.is_null())
                 .or(renders_pages),
+        )
+        .filter(
+            crate::schema::analyses::tour_json
+                .eq(crate::types::loops::Tour::default())
+                .or(tours_pages),
         )
         .filter(
             crate::schema::analyses::loop_id

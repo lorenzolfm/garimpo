@@ -79,6 +79,7 @@ enum AnalysisRejectionReason {
   ANALYSIS_REJECTION_REASON_NO_DATA = 7;
   ANALYSIS_REJECTION_REASON_ALWAYS_FIRING = 8;
   ANALYSIS_REJECTION_REASON_TOO_MANY = 9;
+  ANALYSIS_REJECTION_REASON_LACKS_TEMPLATE_EVIDENCE = 10;
 }
 
 enum AnalysisSpentBudget {
@@ -111,6 +112,7 @@ message AnalystServicePairResponse {
 
 message AnalystServiceLeaseRequest {
   bool renders_pages = 1;
+  bool tours_pages = 2;
 }
 
 message AnalystServiceLeaseResponse {
@@ -135,10 +137,21 @@ message DesignDraft {
   string css = 2;
 }
 
+message TourPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+}
+
+message Tour {
+  repeated TourPage pages = 1;
+}
+
 message DesignSubject {
   oneof subject {
     string page_url = 1;
     DesignDraft draft = 2;
+    Tour tour = 3;
   }
 }
 
@@ -159,9 +172,16 @@ message RenderedVariant {
   repeated RenderedScreen screens = 2;
 }
 
+message VisitedPage {
+  uint32 page = 1;
+  string facts_json = 2;
+  repeated RenderedScreen screens = 3;
+}
+
 message DesignRendering {
   optional RenderedPage page = 1;
   repeated RenderedVariant variants = 2;
+  repeated VisitedPage visited = 3;
 }
 
 message AnalystServiceRenewRequest {
