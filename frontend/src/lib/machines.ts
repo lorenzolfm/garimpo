@@ -216,6 +216,15 @@ export function formatCodeRule(rule: CodeRuleView): string {
   }
 }
 
+export function isRefuseAllCodeRule(rule: CodeRuleView | null | undefined): boolean {
+  return (
+    rule !== null &&
+    rule !== undefined &&
+    rule.kind === "named-projects" &&
+    rule.projects.length === 0
+  );
+}
+
 const SLOTS_RANGE_PROBLEM =
   `Slots must be an integer between ${WORKER_MAX_CONCURRENCY_MIN} ` +
   `and ${WORKER_MAX_CONCURRENCY_MAX}.`;

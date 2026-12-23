@@ -18,6 +18,8 @@ let formatMib;
 let workerStatusTone;
 /** @type {typeof import("../src/lib/machines")} */
 let machinesLib;
+/** @type {typeof import("../src/lib/runs")} */
+let runsLib;
 /** @type {Record<string, (event: any) => Promise<any>>} */
 let machinesActions;
 /** @type {typeof import("../src/lib/server/grpc").control} */
@@ -46,6 +48,9 @@ before(async () => {
   ({ render } = await vite.ssrLoadModule("svelte/server"));
   machinesLib = /** @type {typeof import("../src/lib/machines")} */ (
     await vite.ssrLoadModule("/src/lib/machines.ts")
+  );
+  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
   );
   ({ formatMib, workerStatusTone } = machinesLib);
   ({ control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
@@ -1330,6 +1335,262 @@ describe("machines page", () => {
     const strict = view({ kind: "named-projects", projects: [] });
     assert.match(strict, /accepts nothing yet/);
     assert.match(strict, /<option value="named-projects" selected/);
+  });
+
+  it("orders pairing fields before Create token and conditionally hides codeProjects", () => {
+    const baseData = {
+      cacheMachinesState: NO_PUBLISHERS,
+      controls: { pair: true, edit: null, drain: null, revoke: null },
+      workers: [],
+      problem: null,
+    };
+    const defaultHtml = render(machinesPage, { props: { data: baseData } }).body;
+    const namePos = defaultHtml.indexOf('id="machine-name"');
+    const labelsPos = defaultHtml.indexOf('id="machine-labels"');
+    const ttlPos = defaultHtml.indexOf('id="token-ttl"');
+    const rulePos = defaultHtml.indexOf('id="machine-code-rule"');
+    const projectsPos = defaultHtml.indexOf('id="machine-code-projects"');
+    const submitPos = defaultHtml.indexOf("Create token");
+    assert.ok(namePos > 0 && namePos < labelsPos);
+    assert.ok(labelsPos < ttlPos);
+    assert.ok(ttlPos < rulePos);
+    assert.ok(rulePos < projectsPos);
+    assert.ok(projectsPos < submitPos);
+    assert.match(
+      defaultHtml,
+      /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+    );
+
+    const withProjectsHtml = render(machinesPage, {
+      props: {
+        data: baseData,
+        form: {
+          action: "pair",
+          ok: false,
+          problem: "Machine name is required.",
+          values: {
+            machineName: "",
+            labels: "",
+            ttl: "15m",
+            codeRule: "named-projects",
+            codeProjects: "garimpo",
+          },
+        },
+      },
+    }).body;
+    assert.match(withProjectsHtml, /id="machine-code-projects"/);
+    assert.doesNotMatch(
+      withProjectsHtml,
+      /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+    );
+
+    for (const rule of ["person-pushed", "any-run"]) {
+      const nonProjectHtml = render(machinesPage, {
+        props: {
+          data: baseData,
+          form: {
+            action: "pair",
+            ok: false,
+            problem: "Machine name is required.",
+            values: {
+              machineName: "",
+              labels: "",
+              ttl: "15m",
+              codeRule: rule,
+              codeProjects: "",
+            },
+          },
+        },
+      }).body;
+      assert.doesNotMatch(nonProjectHtml, /id="machine-code-projects"/);
+      assert.doesNotMatch(
+        nonProjectHtml,
+        /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+      );
+    }
+
+    const editableWorker = {
+      id: "7",
+      name: "desktop",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["nix"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+    };
+    const editNamedHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: "7", drain: null, revoke: null },
+          workers: [{ ...editableWorker, codeRule: { kind: "named-projects", projects: ["elo"] } }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.match(editNamedHtml, /id="edit-code-projects-7"/);
+
+    for (const kind of ["person-pushed", "any-run"]) {
+      const editOtherHtml = render(machinesPage, {
+        props: {
+          data: {
+            cacheMachinesState: NO_PUBLISHERS,
+            controls: { pair: false, edit: "7", drain: null, revoke: null },
+            workers: [{ ...editableWorker, codeRule: { kind, projects: [] } }],
+            problem: null,
+          },
+        },
+      }).body;
+      assert.doesNotMatch(editOtherHtml, /id="edit-code-projects-7"/);
+    }
+  });
+
+  it("highlights non-revoked refuse-all workers with a warning badge and text", () => {
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "named-projects", projects: [] }), true);
+    assert.equal(
+      machinesLib.isRefuseAllCodeRule({ kind: "named-projects", projects: ["garimpo"] }),
+      false,
+    );
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "person-pushed", projects: [] }), false);
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "any-run", projects: [] }), false);
+    assert.equal(machinesLib.isRefuseAllCodeRule(null), false);
+    assert.equal(machinesLib.isRefuseAllCodeRule(undefined), false);
+
+    const baseWorker = {
+      id: "7",
+      name: "homelab-3",
+      maxConcurrency: 2,
+      labels: ["homelab"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+      codeRule: { kind: "named-projects", projects: [] },
+    };
+    const activeHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: null, drain: null, revoke: null },
+          workers: [{ ...baseWorker, status: "online" }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.match(
+      activeHtml,
+      new RegExp(
+        "border-status-warning-border bg-status-warning-bg text-status-warning-text" +
+          "[^>]*>[\\s\\S]*?>accepts nothing yet</span>",
+      ),
+    );
+    assert.match(activeHtml, /text-status-warning-text[^>]*>\s*accepts nothing yet/);
+
+    const revokedHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: null, drain: null, revoke: null },
+          workers: [{ ...baseWorker, status: "revoked" }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.doesNotMatch(
+      revokedHtml,
+      /border-status-warning-border[^>]*>[\s\S]*?>accepts nothing yet<\/span>/,
+    );
+    assert.match(revokedHtml, /text-fg-muted[^>]*>\s*accepts nothing yet/);
+  });
+
+  it("links the /runs/[id] waiting-jobs banner to /machines only for code-rule refusals", () => {
+    const baseJob = {
+      id: "301",
+      name: "check",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: "2026-12-15T00:00:02.000Z",
+      updatedAt: "2026-12-15T00:00:02.000Z",
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 does not accept this commit: it accepts nothing yet" },
+      ]),
+      true,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 does not accept this commit: a bot pushed it" },
+      ]),
+      true,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        {
+          ...baseJob,
+          state: "running",
+          waitReason: "homelab-3 does not accept this commit: it accepts nothing yet",
+        },
+      ]),
+      false,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 is offline since 2026-12-15 00:00 UTC" },
+      ]),
+      false,
+    );
+
+    /** @param {string} waitReason */
+    const renderWaitingRun = (waitReason) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            pageTitle: "Run #106",
+            run: {
+              id: "106",
+              projectId: "1",
+              trigger: "push",
+              refName: "refs/heads/main",
+              headSha: "1111111111111111111111111111111111111111",
+              actor: "lorenzolfm",
+              state: "waiting",
+              cancelReason: null,
+              createdAt: "2026-12-15T00:00:00.000Z",
+              startedAt: null,
+              finishedAt: null,
+            },
+            jobs: [{ ...baseJob, waitReason }],
+            workerNames: {},
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          },
+          form: null,
+        },
+      }).body;
+
+    const refusedHtml = renderWaitingRun(
+      "homelab-3 does not accept this commit: it accepts nothing yet",
+    );
+    assert.match(refusedHtml, /href="\/machines"/);
+    assert.match(refusedHtml, /Manage machines/);
+
+    const offlineHtml = renderWaitingRun("homelab-3 is offline since 2026-12-15 00:00 UTC");
+    assert.doesNotMatch(offlineHtml, /Manage machines/);
   });
 
   it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
