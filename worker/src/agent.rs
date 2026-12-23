@@ -12,10 +12,14 @@ const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 const NIX_PROBE_FLAG: &str = "--version";
 const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
 const PODMAN_PROBE_FLAG: &str = "--version";
-const NIX_PROBE_LIMITS: ProbeLimits =
-    ProbeLimits { timeout: std::time::Duration::from_secs(10), attempts_max: 1 };
-const PODMAN_PROBE_LIMITS: ProbeLimits =
-    ProbeLimits { timeout: std::time::Duration::from_secs(30), attempts_max: 3 };
+const NIX_PROBE_LIMITS: ProbeLimits = ProbeLimits {
+    timeout: std::time::Duration::from_secs(10),
+    attempts_max: std::num::NonZeroU32::MIN,
+};
+const PODMAN_PROBE_LIMITS: ProbeLimits = ProbeLimits {
+    timeout: std::time::Duration::from_secs(30),
+    attempts_max: std::num::NonZeroU32::MIN.saturating_add(2),
+};
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
@@ -33,8 +37,9 @@ const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX <= FLAKE_PROBE_TASKS_MAX);
 const _: () = assert!(NIX_EVAL_LANES > 0);
 const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
-const _: () = assert!(NIX_PROBE_LIMITS.attempts_max > 0);
-const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max > 0);
+const _: () = assert!(!NIX_PROBE_LIMITS.timeout.is_zero());
+const _: () = assert!(!PODMAN_PROBE_LIMITS.timeout.is_zero());
+const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max.get() == 3);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -502,7 +507,7 @@ async fn hardware(
 #[derive(Debug, Clone, Copy)]
 struct ProbeLimits {
     timeout: std::time::Duration,
-    attempts_max: u32,
+    attempts_max: std::num::NonZeroU32,
 }
 
 async fn has_tool(
@@ -512,10 +517,10 @@ async fn has_tool(
     home: &std::path::Path,
     limits: ProbeLimits,
 ) -> bool {
-    assert!(limits.attempts_max > 0, "a tool probe needs at least one attempt");
+    let attempts_max = limits.attempts_max.get();
     assert!(home.is_absolute(), "tool probe HOME must be an absolute path: {}", home.display());
     assert!(home.is_dir(), "tool probe HOME must be an existing directory: {}", home.display());
-    for attempt in 1..=limits.attempts_max {
+    for attempt in 1..=attempts_max {
         let probed = tokio::time::timeout(
             limits.timeout,
             tokio::process::Command::new(binary)
@@ -549,13 +554,13 @@ async fn has_tool(
                 );
                 return false;
             },
-            Err(_) if attempt < limits.attempts_max => {
+            Err(_) if attempt < attempts_max => {
                 tracing::warn!(
                     binary,
                     probe_flag,
                     capability,
                     attempt,
-                    attempts_max = limits.attempts_max,
+                    attempts_max,
                     "tool probe hung; trying again"
                 );
             },
@@ -565,7 +570,7 @@ async fn has_tool(
                     probe_flag,
                     capability,
                     attempt,
-                    attempts_max = limits.attempts_max,
+                    attempts_max,
                     "tool probe hung; pairing without capability"
                 );
             },
@@ -1548,7 +1553,8 @@ mod tests {
     async fn probes_a_tool_again_only_when_it_hangs() {
         use std::os::unix::fs::PermissionsExt as _;
 
-        let dir = std::env::temp_dir().join(format!("garimpo-worker-hung-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("garimpo-worker-hung-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let write_tool = |name: &str, script: &str| {
             let tool = dir.join(name);
@@ -1563,7 +1569,7 @@ mod tests {
         let broken = write_tool("broken", "echo run >> \"$HOME/broken-runs\"\nexit 1");
         let limits = |attempts_max| crate::agent::ProbeLimits {
             timeout: std::time::Duration::from_secs(2),
-            attempts_max,
+            attempts_max: std::num::NonZeroU32::new(attempts_max).unwrap(),
         };
 
         assert!(!crate::agent::has_tool(&slow_once, "--version", "podman", &dir, limits(1)).await);
