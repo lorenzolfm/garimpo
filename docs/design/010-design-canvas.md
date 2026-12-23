@@ -19,8 +19,9 @@ This document specifies the first slice
                                    Revision
 ```
 
-1. A person makes a loop with a page address. **New design loop** on the project's Loops page has
-   the settings filled in.
+1. A person makes a loop with a page address. The **Better page** template on the project's Loops page
+   has the settings filled in. **Draw redesigns of this page**, on a suggestion of
+   [another template](011-loop-templates.md), also fills in the page and the problem.
 2. A run opens the page at two sizes, reads its design system, and gives the agent the screenshots.
 3. The agent answers with variants. The runner draws each one in the same browser and audits it.
 4. garimpo checks the answer and stores a suggestion with a canvas.
@@ -52,7 +53,7 @@ passed its accessibility checks.
 ## Runs
 
 A run with a page uses the same agent, token and budgets as any run of a loop. Only a runner with a
-browser can lease it: see [the analyst guide](../analyst.md#designs-need-a-browser). A runner without
+browser can lease it: see [the analyst guide](../analyst.md#pages-need-a-browser). A runner without
 one takes other work, and the design waits.
 
 | Step | Who |
