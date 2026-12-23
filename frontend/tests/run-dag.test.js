@@ -534,4 +534,39 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /Skipped/);
     assert.doesNotMatch(body, />Cancelled</);
   });
+
+  it("labels a replaced deploy job Replaced in both the DAG and the waterfall", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "build" }),
+      makeJob({
+        id: "2",
+        name: "deploy",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["build"],
+        startedAt: null,
+        replacedByRunId: "1430",
+      }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const { body } = render(splitViewComponent, {
+      props: {
+        run: sampleRun,
+        jobs,
+        now,
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, now),
+        failedJob: null,
+        selectedJobId: "2",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
+        onJumpToJob: () => {},
+      },
+    });
+
+    assert.equal(body.match(/aria-label="deploy, Replaced, /g)?.length, 2);
+    assert.doesNotMatch(body, /Skipped/);
+  });
 });

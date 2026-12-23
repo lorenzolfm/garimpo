@@ -19,9 +19,10 @@
     pulse?: boolean;
     live?: boolean;
     size?: StatusSize;
+    title?: string;
   }
 
-  let { tone, label, pulse = false, live = true, size = "md" }: Props = $props();
+  let { tone, label, pulse = false, live = true, size = "md", title }: Props = $props();
 
   const toneStyles: Record<StatusTone, StatusToneStyle> = {
     ok: {
@@ -77,6 +78,7 @@
 
 <span
   role={live ? "status" : undefined}
+  {title}
   class={[
     "inline-flex items-center rounded-full border whitespace-nowrap",
     resolved.sizeStyle.container,

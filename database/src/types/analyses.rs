@@ -10,6 +10,7 @@ crate::types::ci::sql_enum! {
         Observe => "observe",
         Investigate => "investigate",
         Suggest => "suggest",
+        Revise => "revise",
     }
 }
 
@@ -44,6 +45,7 @@ crate::types::ci::sql_enum! {
         Timeout => "timeout",
         LeaseExpired => "lease_expired",
         VerificationUnavailable => "verification_unavailable",
+        PageUnreadable => "page_unreadable",
     }
 }
 

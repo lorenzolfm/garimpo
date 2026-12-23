@@ -14,6 +14,7 @@ pub(super) struct Watched {
     runs: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    told: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Watched {
@@ -23,6 +24,10 @@ impl Watched {
 
     pub(super) fn was_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn last_told(&self) -> String {
+        self.told.lock().unwrap().last().unwrap().clone()
     }
 
     pub(super) fn last_token(&self) -> String {
@@ -48,6 +53,9 @@ impl garimpo_analyst::harness::Harness for FakeHarness {
     ) -> garimpo_analyst::harness::Running<'a> {
         let run = self.watched.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.watched.tokens.lock().unwrap().push(ask.mcp_token.to_owned());
+        let labels = ask.images.iter().map(|image| image.label.as_str());
+        let told: Vec<&str> = std::iter::once(ask.prompt).chain(labels).collect();
+        self.watched.told.lock().unwrap().push(told.join("\n"));
         let acting = (self.act)(run, ask.mcp_token.to_owned());
         Box::pin(async move {
             tokio::select! {
@@ -122,7 +130,7 @@ pub(super) struct Bench {
     pub(super) served: crate::testing::Served,
     pub(super) signals: crate::serve::signals_tests::Harness,
     session: String,
-    analyst: garimpo_analyst::agent::Client,
+    pub(super) analyst: garimpo_analyst::agent::Client,
     analyst_bearer: String,
 }
 
@@ -221,6 +229,15 @@ impl Bench {
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
         done: impl AsyncFn() -> bool,
     ) {
+        self.work_with_until(harnesses, None, done).await;
+    }
+
+    pub(super) async fn work_with_until(
+        &self,
+        harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
+        browser: Option<&dyn garimpo_analyst::browser::Browser>,
+        done: impl AsyncFn() -> bool,
+    ) {
         let settings = garimpo_analyst::agent::Settings {
             mcp_url: "http://garimpo.test/mcp".to_owned(),
             poll_every: std::time::Duration::from_millis(20),
@@ -233,9 +250,10 @@ impl Bench {
             }
             stop.cancel();
         };
-        let work = garimpo_analyst::agent::work(&self.analyst, harnesses, &settings, &stop);
+        let work =
+            garimpo_analyst::agent::work(&self.analyst, harnesses, browser, &settings, &stop);
         let both = async { tokio::join!(work, watch) };
-        let (worked, ()) = tokio::time::timeout(WAIT_MAX, both).await.unwrap();
+        let (worked, ()) = tokio::time::timeout(WAIT_MAX, Box::pin(both)).await.unwrap();
         worked.unwrap();
     }
 
@@ -261,7 +279,7 @@ impl Bench {
     }
 
     pub(super) async fn lease(&self) -> garimpo_analyst::proto::AnalysisAssignment {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
         let leased = self.analyst.clone().lease(request).await.unwrap().into_inner();
         leased.assignment.unwrap()
     }
@@ -492,7 +510,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
     let bench = Bench::enabled().await;
     bench.review().await;
     let lease = || async {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
         bench.analyst.clone().lease(request).await.unwrap().into_inner().assignment
     };
     for attempt in 1..=3 {
@@ -528,6 +546,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
                 cost_microusd: None,
             }),
             result_json: r#"{"summary":"late","insights":[]}"#.to_owned(),
+            rendering: None,
         };
         let late = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
         assert!(!late.held);
@@ -543,7 +562,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
 async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     let claim = assignment.claim.unwrap();
@@ -559,6 +578,7 @@ async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
             ..Default::default()
         }),
         result_json: r#"{"summary":"All is well.","insights":[]}"#.to_owned(),
+        rendering: None,
     };
     let completed = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
     assert_eq!(completed.state(), garimpo_analyst::proto::AnalysisState::Completed);
@@ -577,7 +597,7 @@ async fn a_disabled_project_is_never_analyzed() {
     let observe = crate::proto::AnalysisKind::Observe;
     let refused = bench.request(observe, None).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     assert!(leased.assignment.is_none());
     assert_eq!(bench.latest().await.state(), crate::proto::AnalysisState::Queued);
@@ -701,7 +721,7 @@ async fn a_log_line_cannot_cause_a_write() {
 async fn the_runner_allows_exactly_the_tools_an_analysis_may_call() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let token = leased.assignment.unwrap().mcp_token;
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
@@ -739,7 +759,7 @@ async fn analysis_is_off_until_a_person_turns_it_on_and_stops_when_they_turn_it_
 
     assert_eq!(bench.set_enabled(true).await.unwrap(), 0);
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     assert_eq!(assignment.project_slug, "elo");
@@ -946,7 +966,7 @@ async fn work_with(
         retry_after: std::time::Duration::from_millis(20),
     };
     let stop = tokio_util::sync::CancellationToken::new();
-    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
     let watch = async {
         while !until(&watched) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -955,7 +975,7 @@ async fn work_with(
         stop.cancel();
     };
     let both = async { tokio::join!(work, watch) };
-    let (worked, ()) = tokio::time::timeout(WAIT_MAX, both).await.unwrap();
+    let (worked, ()) = tokio::time::timeout(WAIT_MAX, Box::pin(both)).await.unwrap();
     worked.unwrap();
     std::mem::take(&mut *reports.lock().unwrap())
 }
@@ -992,7 +1012,7 @@ async fn a_revoked_runner_stops() {
     let settings = garimpo_analyst::agent::Settings::new("http://garimpo.test/mcp".to_owned());
     let stop = tokio_util::sync::CancellationToken::new();
     let harnesses = [harness];
-    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
     let ended = tokio::time::timeout(WAIT_MAX, work).await.unwrap();
     assert!(matches!(ended, Err(garimpo_analyst::Error::Refused(_))), "{ended:?}");
 }

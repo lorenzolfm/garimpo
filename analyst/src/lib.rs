@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod browser;
 pub mod claude;
 pub mod credential;
 pub mod harness;
@@ -29,6 +30,7 @@ pub enum Error {
     Refused(tonic::Status),
     WorkRoot(std::path::PathBuf, std::io::Error),
     Home,
+    Browser(crate::browser::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -47,6 +49,7 @@ impl std::fmt::Display for Error {
             Self::WorkRoot(path, error) => {
                 write!(formatter, "failed to use {} for work: {error}", path.display())
             },
+            Self::Browser(error) => write!(formatter, "--browser-binary: {error}"),
             Self::Home => {
                 formatter.write_str("HOME isn't set, and a harness finds its login through it")
             },
@@ -75,6 +78,20 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
         let work_path = options.state_dir.join("work");
         let work_root = crate::work_dir::WorkRoot::open(work_path.clone())
             .map_err(|error| Error::WorkRoot(work_path, error))?;
+        let work_root = std::sync::Arc::new(work_root);
+        let browser = match options.browser_binary {
+            None => None,
+            Some(binary) => {
+                let chrome = crate::browser::Chrome::new(
+                    binary,
+                    environment.clone(),
+                    std::sync::Arc::clone(&work_root),
+                );
+                let version = chrome.check().await.map_err(Error::Browser)?;
+                tracing::info!(version, "design loops can run here");
+                Some(chrome)
+            },
+        };
         let paired = crate::credential::load_or_pair(
             &options.state_dir,
             options.token_file.as_deref(),
@@ -93,8 +110,9 @@ pub fn run(options: crate::options::RunOptions) -> Result<(), Error> {
                 work_root,
             ))];
         let settings = crate::agent::Settings::new(options.mcp_url);
-        crate::agent::work(&crate::agent::client(channel, bearer), &harnesses, &settings, &stop)
-            .await
+        let client = crate::agent::client(channel, bearer);
+        let browser = browser.as_ref().map(|chrome| -> &dyn crate::browser::Browser { chrome });
+        crate::agent::work(&client, &harnesses, browser, &settings, &stop).await
     })
 }
 

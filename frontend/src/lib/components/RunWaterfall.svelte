@@ -6,7 +6,6 @@
     SurfaceCard,
     type StatusTone,
   } from "$lib/components/ui";
-  import { jobStateLabel } from "$lib/labels";
   import {
     nextWaterfallIndex,
     type WaterfallGroupOverlay,
@@ -17,7 +16,7 @@
     type WaterfallTimeline,
   } from "$lib/run-waterfall";
   import type { MatrixGroupRollup } from "$lib/run-matrix-groups";
-  import type { JobView } from "$lib/runs";
+  import { jobStatusBadge, type JobView } from "$lib/runs";
 
   interface Props {
     timeline?: WaterfallTimeline;
@@ -256,7 +255,7 @@
     }
     const rowOverlay = rowOverlayFor(item.row);
     onAnnounce?.(
-      `${item.row.job.name}, ${jobStateLabel(item.row.job.state)}, ` +
+      `${item.row.job.name}, ${jobStatusBadge(item.row.job).label}, ` +
         `wait ${rowOverlay.wait?.label ?? "—"}, execution ${rowOverlay.exec?.label ?? "—"}.`,
     );
   }
@@ -335,7 +334,7 @@
 
 {#snippet jobRowButton(row: StaticRowView, rowIndex: number, displayName: string)}
   {@const rowOverlay = rowOverlayFor(row)}
-  {@const stateLabel = jobStateLabel(row.job.state)}
+  {@const stateLabel = jobStatusBadge(row.job).label}
   {@const selected = selectedJobId === row.job.id}
   {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
   {@const isCritical = criticalPathActive && (criticalPathJobIds?.has(row.job.id) ?? false)}
