@@ -11,7 +11,11 @@ const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 const KEEPALIVE: std::time::Duration = std::time::Duration::from_secs(30);
 const NIX_PROBE_FLAG: &str = "--version";
 const NIX_EVAL_JOBS_PROBE_FLAG: &str = "--help";
-const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const PODMAN_PROBE_FLAG: &str = "--version";
+const NIX_PROBE_LIMITS: ProbeLimits =
+    ProbeLimits { timeout: std::time::Duration::from_secs(10), attempts_max: 1 };
+const PODMAN_PROBE_LIMITS: ProbeLimits =
+    ProbeLimits { timeout: std::time::Duration::from_secs(30), attempts_max: 3 };
 pub const CREDENTIAL_FILE: &str = "credential";
 pub const JOBS_DIR: &str = "jobs";
 pub const CACHE_DIR: &str = "cache";
@@ -29,6 +33,8 @@ const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX > 0);
 const _: () = assert!(FLAKE_PROBE_CONCURRENCY_MAX <= FLAKE_PROBE_TASKS_MAX);
 const _: () = assert!(NIX_EVAL_LANES > 0);
 const _: () = assert!(NIX_CACHED_BUILD_LANES > 0);
+const _: () = assert!(NIX_PROBE_LIMITS.attempts_max > 0);
+const _: () = assert!(PODMAN_PROBE_LIMITS.attempts_max > 0);
 
 pub type Client = crate::proto::worker_service_client::WorkerServiceClient<
     tonic::service::interceptor::InterceptedService<tonic::transport::Channel, Bearer>,
@@ -493,57 +499,79 @@ async fn hardware(
     })
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ProbeLimits {
+    timeout: std::time::Duration,
+    attempts_max: u32,
+}
+
 async fn has_tool(
     binary: &str,
     probe_flag: &str,
     capability: &str,
     home: &std::path::Path,
+    limits: ProbeLimits,
 ) -> bool {
+    assert!(limits.attempts_max > 0, "a tool probe needs at least one attempt");
     assert!(home.is_absolute(), "tool probe HOME must be an absolute path: {}", home.display());
     assert!(home.is_dir(), "tool probe HOME must be an existing directory: {}", home.display());
-    let probed = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::process::Command::new(binary)
-            .arg(probe_flag)
-            .env("HOME", home)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .status(),
-    )
-    .await;
-    match probed {
-        Ok(Ok(status)) if status.success() => true,
-        Ok(Ok(status)) => {
-            tracing::warn!(
-                %status,
-                binary,
-                probe_flag,
-                capability,
-                "tool probe failed; pairing without capability"
-            );
-            false
-        },
-        Ok(Err(error)) => {
-            tracing::warn!(
-                %error,
-                binary,
-                capability,
-                "tool unavailable; pairing without capability"
-            );
-            false
-        },
-        Err(_) => {
-            tracing::warn!(
-                binary,
-                probe_flag,
-                capability,
-                "tool probe hung; pairing without capability"
-            );
-            false
-        },
+    for attempt in 1..=limits.attempts_max {
+        let probed = tokio::time::timeout(
+            limits.timeout,
+            tokio::process::Command::new(binary)
+                .arg(probe_flag)
+                .env("HOME", home)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await;
+        match probed {
+            Ok(Ok(status)) if status.success() => return true,
+            Ok(Ok(status)) => {
+                tracing::warn!(
+                    %status,
+                    binary,
+                    probe_flag,
+                    capability,
+                    "tool probe failed; pairing without capability"
+                );
+                return false;
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    %error,
+                    binary,
+                    capability,
+                    "tool unavailable; pairing without capability"
+                );
+                return false;
+            },
+            Err(_) if attempt < limits.attempts_max => {
+                tracing::warn!(
+                    binary,
+                    probe_flag,
+                    capability,
+                    attempt,
+                    attempts_max = limits.attempts_max,
+                    "tool probe hung; trying again"
+                );
+            },
+            Err(_) => {
+                tracing::warn!(
+                    binary,
+                    probe_flag,
+                    capability,
+                    attempt,
+                    attempts_max = limits.attempts_max,
+                    "tool probe hung; pairing without capability"
+                );
+            },
+        }
     }
+    false
 }
 
 fn private_dir(path: &std::path::Path) -> Result<(), Error> {
@@ -1268,14 +1296,16 @@ pub async fn serve_with_runtime(
     let local_work = crate::local_work::LocalWork::contain();
     let host = crate::HostInfo::detect().map_err(Error::Detect)?;
     let jobs_dir = prepare_state_dir(&options.state_dir)?;
-    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir).await
-        && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir).await;
+    let nix = has_tool(&options.nix_binary, NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS)
+        .await
+        && has_tool("nix-store", NIX_PROBE_FLAG, "nix", &jobs_dir, NIX_PROBE_LIMITS).await;
     let nix_eval_jobs = nix
         && has_tool(
             &options.nix_eval_jobs_binary,
             NIX_EVAL_JOBS_PROBE_FLAG,
             "nix_eval_jobs",
             &jobs_dir,
+            NIX_PROBE_LIMITS,
         )
         .await;
     let batch = if let Some(batch_cfg) = &options.batch {
@@ -1283,7 +1313,16 @@ pub async fn serve_with_runtime(
         let podman_available = match &batch_cfg.backend {
             crate::batch::BatchBackend::Podman { binary } => {
                 let binary_str = binary.to_string_lossy();
-                has_tool(&binary_str, "--version", "podman", &jobs_dir).await
+                tokio::select! {
+                    () = shutdown.cancelled() => return Ok(()),
+                    available = has_tool(
+                        &binary_str,
+                        PODMAN_PROBE_FLAG,
+                        "podman",
+                        &jobs_dir,
+                        PODMAN_PROBE_LIMITS,
+                    ) => available,
+                }
             },
             crate::batch::BatchBackend::Kubernetes { .. } | crate::batch::BatchBackend::Local => {
                 true
@@ -1499,8 +1538,41 @@ mod tests {
         let binary = tool.to_str().unwrap();
 
         let flag = crate::agent::NIX_EVAL_JOBS_PROBE_FLAG;
-        assert!(crate::agent::has_tool(binary, flag, "nix_eval_jobs", &dir).await);
-        assert!(!crate::agent::has_tool(binary, "--version", "nix_eval_jobs", &dir).await);
+        let limits = crate::agent::NIX_PROBE_LIMITS;
+        assert!(crate::agent::has_tool(binary, flag, "nix_eval_jobs", &dir, limits).await);
+        assert!(!crate::agent::has_tool(binary, "--version", "nix_eval_jobs", &dir, limits).await);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_a_tool_again_only_when_it_hangs() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = std::env::temp_dir().join(format!("garimpo-worker-hung-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_tool = |name: &str, script: &str| {
+            let tool = dir.join(name);
+            std::fs::write(&tool, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+            tool.to_str().unwrap().to_owned()
+        };
+        let slow_once = write_tool(
+            "slow-once",
+            "[ -e \"$HOME/started\" ] && exit 0\n: > \"$HOME/started\"\nexec sleep 600",
+        );
+        let broken = write_tool("broken", "echo run >> \"$HOME/broken-runs\"\nexit 1");
+        let limits = |attempts_max| crate::agent::ProbeLimits {
+            timeout: std::time::Duration::from_secs(2),
+            attempts_max,
+        };
+
+        assert!(!crate::agent::has_tool(&slow_once, "--version", "podman", &dir, limits(1)).await);
+        let _ = std::fs::remove_file(dir.join("started"));
+        assert!(crate::agent::has_tool(&slow_once, "--version", "podman", &dir, limits(10)).await);
+
+        let patient = crate::agent::PODMAN_PROBE_LIMITS;
+        assert!(!crate::agent::has_tool(&broken, "--version", "podman", &dir, patient).await);
+        assert_eq!(std::fs::read_to_string(dir.join("broken-runs")).unwrap(), "run\n");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
