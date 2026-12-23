@@ -16,6 +16,7 @@ database = { workspace = true }
 ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = { workspace = true }
+integrations = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 project_config = { workspace = true }

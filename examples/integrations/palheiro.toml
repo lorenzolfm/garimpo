@@ -1,0 +1,76 @@
+project = "palheiro"
+reads = """
+How many games start and finish, which routes fail and which queries are slow. Never who plays."""
+
+[postgres]
+host = "postgres"
+database = "palheiro"
+user = "palheiro_loop"
+password_file = "/etc/garimpo/integration-secrets/palheiro/password"
+functions = ["loops.statements"]
+
+[[postgres.table]]
+name = "loops.games"
+columns = ["started_at", "finished_at"]
+
+[github]
+reads = ["issues", "pull_requests", "releases", "files"]
+files = ["README.md", "docs/"]
+
+[site]
+url = "https://palheiro.example.com"
+
+[site.audit]
+api_key_file = "/etc/garimpo/integration-secrets/pagespeed/key"
+
+[[query]]
+name = "unfinished-games"
+owner = "lorenzolfm"
+asks = "Do the games that started in the last day also finish?"
+sql = """
+SELECT count(*) AS started,
+       count(finished_at) AS finished,
+       round(100.0 * count(*) FILTER (WHERE finished_at IS NULL) / nullif(count(*), 0), 1)
+         AS unfinished_percent
+  FROM loops.games
+ WHERE started_at BETWEEN now() - INTERVAL '25 hours' AND now() - INTERVAL '1 hour'"""
+value = "unfinished_percent"
+op = ">"
+threshold = 30
+
+[[query]]
+name = "slowest-queries"
+owner = "lorenzolfm"
+asks = "Which queries take longest on average, with their constants removed by pg_stat_statements?"
+sql = """
+SELECT query, calls, round(mean_ms) AS mean_ms
+  FROM loops.statements() AS found
+ WHERE calls >= 20
+ ORDER BY found.mean_ms DESC
+ LIMIT 10"""
+shown = ["query"]
+value = "mean_ms"
+op = ">"
+threshold = 250
+
+[[query]]
+name = "route-errors"
+owner = "lorenzolfm"
+asks = "Which routes answer more than 1% of their requests with a server error?"
+promql = """
+sum by (http_route) (
+  rate(http_server_request_duration_seconds_count{http_response_status_code=~"5.."}[15m])
+)
+/ sum by (http_route) (rate(http_server_request_duration_seconds_count[15m]))"""
+window_minutes = 180
+op = ">"
+threshold = 0.01
+
+[[query]]
+name = "panics"
+owner = "lorenzolfm"
+asks = "Did the server panic in the last day?"
+logql = "|= \"panicked at\""
+window_minutes = 1440
+op = ">"
+threshold = 0
