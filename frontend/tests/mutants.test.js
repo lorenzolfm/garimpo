@@ -955,3 +955,558 @@ describe("MutationReport and project mutants page SSR", () => {
     assert.match(body, /exceeded quota batch-jobs/);
   });
 });
+
+describe("mutationReports server loader", () => {
+  it("dispatches visible getMutationReport RPCs concurrently and preserves order", async (t) => {
+    const { mutationReports } = await vite.ssrLoadModule("/src/lib/server/mutants.ts");
+    const { runs } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+
+    const jobs = [101n, 102n, 103n, 104n, 105n, 106n].map((jobId, idx) => ({
+      jobId,
+      runId: 99n,
+      target: `target-${idx + 1}`,
+      state: idx === 0 ? JobState.INCOMPLETE : JobState.SUCCEEDED,
+      shardIndex: idx,
+      shardCount: 6,
+    }));
+
+    t.mock.method(
+      runs(),
+      "listMutationJobs",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { jobs });
+      },
+    );
+
+    /** @type {Array<{ jobId: bigint; offset: number; reply: (err: null, res: any) => void }>} */
+    const pending = [];
+    t.mock.method(
+      runs(),
+      "getMutationReport",
+      /** @param {unknown[]} args */ (...args) => {
+        const request = /** @type {{ jobId: bigint; offset: number }} */ (args[0]);
+        const reply = /** @type {(err: null, res: any) => void} */ (args.at(-1));
+        assert.ok(typeof reply === "function");
+        pending.push({ jobId: request.jobId, offset: request.offset, reply });
+      },
+    );
+
+    const url = new URL("http://localhost/projects/garimpo/mutants?mutants=102&offset=25");
+    const reportsPromise = mutationReports({ oneofKind: "projectId", projectId: 1n }, url);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(
+      pending.length,
+      4,
+      "all 4 visible getMutationReport RPCs must be dispatched concurrently",
+    );
+    assert.deepEqual(
+      pending.map((item) => ({ jobId: item.jobId, offset: item.offset })),
+      [
+        { jobId: 101n, offset: 0 },
+        { jobId: 102n, offset: 25 },
+        { jobId: 103n, offset: 0 },
+        { jobId: 104n, offset: 0 },
+      ],
+    );
+
+    for (const item of [...pending].reverse()) {
+      item.reply(null, {
+        caught: item.jobId,
+        missed: 0n,
+        timeout: 0n,
+        unviable: 0n,
+        total: item.jobId,
+        newlyMissed: 0n,
+        actionableSurvivors: 0n,
+        cosmeticSurvivors: 0n,
+        survivors: [],
+        actionableClusters: [],
+        cosmeticClusters: [],
+      });
+    }
+
+    const reports = await reportsPromise;
+    assert.deepEqual(
+      reports.map(/** @param {{ jobId: string }} report */ (report) => report.jobId),
+      ["101", "102", "103", "104", "105", "106"],
+    );
+    assert.equal(reports[0].incomplete, true);
+    assert.equal(reports[1].offset, 25);
+    assert.equal(reports[0].details?.caught, 101n);
+    assert.equal(reports[1].details?.caught, 102n);
+    assert.equal(reports[2].details?.caught, 103n);
+    assert.equal(reports[3].details?.caught, 104n);
+    assert.equal(reports[4].details, undefined);
+    assert.equal(reports[5].details, undefined);
+  });
+
+  it("validates all job shards before dispatching any getMutationReport RPC", async (t) => {
+    const { mutationReports } = await vite.ssrLoadModule("/src/lib/server/mutants.ts");
+    const { InvalidResponseError, runs } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+
+    t.mock.method(
+      runs(),
+      "listMutationJobs",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          jobs: [
+            {
+              jobId: 1n,
+              runId: 99n,
+              target: "target-1",
+              state: JobState.SUCCEEDED,
+              shardIndex: 0,
+              shardCount: 2,
+            },
+            {
+              jobId: 2n,
+              runId: 99n,
+              target: "target-2",
+              state: JobState.SUCCEEDED,
+              shardIndex: 2,
+              shardCount: 2,
+            },
+          ],
+        });
+      },
+    );
+    const reportRpc = t.mock.method(runs(), "getMutationReport", () => {
+      assert.fail("getMutationReport must not be called when shard metadata is invalid");
+    });
+
+    await assert.rejects(
+      () =>
+        mutationReports({ oneofKind: "runId", runId: 99n }, new URL("http://localhost/runs/99")),
+      (caught) => caught instanceof InvalidResponseError,
+    );
+    assert.equal(reportRpc.mock.callCount(), 0);
+  });
+
+  it("isolates a failing getMutationReport call without affecting sibling reports", async (t) => {
+    const { mutationReports } = await vite.ssrLoadModule("/src/lib/server/mutants.ts");
+    const { GrpcStatus, runs } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+
+    const consoleError = t.mock.method(console, "error", () => {});
+    t.mock.method(
+      runs(),
+      "listMutationJobs",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          jobs: [201n, 202n, 203n].map((jobId, idx) => ({
+            jobId,
+            runId: 99n,
+            target: `target-${idx + 1}`,
+            state: JobState.SUCCEEDED,
+          })),
+        });
+      },
+    );
+    t.mock.method(
+      runs(),
+      "getMutationReport",
+      /** @param {unknown[]} args */ (...args) => {
+        const request = /** @type {{ jobId: bigint }} */ (args[0]);
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        if (request.jobId === 202n) {
+          reply(
+            Object.assign(new Error("report not found"), {
+              code: GrpcStatus.NOT_FOUND,
+              details: "report not found",
+            }),
+          );
+          return;
+        }
+        reply(null, {
+          caught: request.jobId,
+          missed: 0n,
+          timeout: 0n,
+          unviable: 0n,
+          total: request.jobId,
+          newlyMissed: 0n,
+          actionableSurvivors: 0n,
+          cosmeticSurvivors: 0n,
+          survivors: [],
+          actionableClusters: [],
+          cosmeticClusters: [],
+        });
+      },
+    );
+
+    const reports = await mutationReports(
+      { oneofKind: "runId", runId: 99n },
+      new URL("http://localhost/runs/99"),
+    );
+    assert.equal(reports.length, 3);
+    assert.equal(reports[0].details?.caught, 201n);
+    assert.equal(reports[1].details, null);
+    assert.equal(reports[2].details?.caught, 203n);
+    assert.equal(consoleError.mock.callCount(), 1);
+    assert.equal(consoleError.mock.calls[0].arguments[0], "GetMutationReport failed");
+    assert.equal(consoleError.mock.calls[0].arguments[1], "202");
+  });
+});
+
+describe("/runs/[id] server load concurrency", () => {
+  it("dispatches mutationReports and listRunStepArtifacts concurrently after getRun", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control, runs } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobKind, JobState, RunState } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    t.mock.method(
+      control(),
+      "getRun",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          run: {
+            id: 99n,
+            publicId: "01950000-0000-7000-8000-000000000099",
+            projectId: 7n,
+            state: RunState.SUCCEEDED,
+            refName: "refs/heads/main",
+            headSha: "a1b2c3d4e5f60000000000000000000000000000",
+            actor: "lorenzo",
+          },
+          jobs: [
+            {
+              id: 301n,
+              publicId: "01950000-0000-7000-8000-000000000301",
+              name: "mutants-a",
+              kind: JobKind.MUTATION,
+              state: JobState.SUCCEEDED,
+              attempt: 1,
+              maxAttempts: 1,
+              dependsOn: [],
+            },
+            {
+              id: 302n,
+              publicId: "01950000-0000-7000-8000-000000000302",
+              name: "mutants-b",
+              kind: JobKind.MUTATION,
+              state: JobState.SUCCEEDED,
+              attempt: 1,
+              maxAttempts: 1,
+              dependsOn: [],
+            },
+          ],
+          mcpActions: [],
+          annotations: [],
+        });
+      },
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { projects: [] });
+      },
+    );
+    t.mock.method(
+      control(),
+      "listWorkers",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { workers: [] });
+      },
+    );
+    t.mock.method(
+      runs(),
+      "getRunFuzzSummary",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { jobs: [] });
+      },
+    );
+
+    /** @type {Array<(err: null, res: any) => void>} */
+    const pendingMutationJobs = [];
+    /** @type {Array<(err: null, res: any) => void>} */
+    const pendingArtifacts = [];
+    /** @type {Array<{ jobId: bigint; reply: (err: null, res: any) => void }>} */
+    const pendingReports = [];
+
+    t.mock.method(
+      runs(),
+      "listMutationJobs",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = /** @type {(err: null, res: any) => void} */ (args.at(-1));
+        assert.ok(typeof reply === "function");
+        pendingMutationJobs.push(reply);
+      },
+    );
+    t.mock.method(
+      runs(),
+      "listArtifacts",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = /** @type {(err: null, res: any) => void} */ (args.at(-1));
+        assert.ok(typeof reply === "function");
+        pendingArtifacts.push(reply);
+      },
+    );
+    t.mock.method(
+      runs(),
+      "getMutationReport",
+      /** @param {unknown[]} args */ (...args) => {
+        const request = /** @type {{ jobId: bigint }} */ (args[0]);
+        const reply = /** @type {(err: null, res: any) => void} */ (args.at(-1));
+        assert.ok(typeof reply === "function");
+        pendingReports.push({ jobId: request.jobId, reply });
+      },
+    );
+
+    const loadPromise = load({
+      params: { id: "99" },
+      url: new URL("http://localhost/runs/99"),
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pendingMutationJobs.length, 1);
+    assert.equal(
+      pendingArtifacts.length,
+      1,
+      "listRunStepArtifacts must start concurrently with mutationReports",
+    );
+
+    pendingArtifacts[0](null, {
+      artifacts: [
+        {
+          publicId: "01950000-0000-7000-8000-000000000401",
+          jobPublicId: "01950000-0000-7000-8000-000000000301",
+          relativePath: "step-artifacts/attempt-1/files/summary.txt",
+          metadataJson: "{}",
+          sizeBytes: 64n,
+          createdAt: undefined,
+        },
+      ],
+    });
+    pendingMutationJobs[0](null, {
+      jobs: [
+        { jobId: 301n, runId: 99n, target: "mutants-a", state: JobState.SUCCEEDED },
+        { jobId: 302n, runId: 99n, target: "mutants-b", state: JobState.SUCCEEDED },
+      ],
+    });
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pendingReports.length, 2);
+    for (const item of [...pendingReports].reverse()) {
+      item.reply(null, {
+        caught: item.jobId,
+        missed: 0n,
+        timeout: 0n,
+        unviable: 0n,
+        total: item.jobId,
+        newlyMissed: 0n,
+        actionableSurvivors: 0n,
+        cosmeticSurvivors: 0n,
+        survivors: [],
+        actionableClusters: [],
+        cosmeticClusters: [],
+      });
+    }
+
+    const result = await loadPromise;
+    assert.deepEqual(
+      result.mutations.map(/** @param {{ jobId: string }} report */ (report) => report.jobId),
+      ["301", "302"],
+    );
+    assert.equal(result.stepArtifacts.length, 1);
+    assert.equal(result.stepArtifacts[0].displayPath, "summary.txt");
+  });
+
+  it("enforces guards and isolates errors between mutationReports and stepArtifacts", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { GrpcStatus, control, runs } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { JobKind, JobState, RunState } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+
+    const consoleError = t.mock.method(console, "error", () => {});
+
+    let hasMutationJob = false;
+    let runPublicId = "";
+    let failMutations = false;
+    let failArtifacts = false;
+
+    t.mock.method(
+      control(),
+      "getRun",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          run: {
+            id: 99n,
+            publicId: runPublicId,
+            projectId: 7n,
+            state: RunState.SUCCEEDED,
+            refName: "refs/heads/main",
+            headSha: "a1b2c3d4e5f60000000000000000000000000000",
+            actor: "lorenzo",
+          },
+          jobs: [
+            {
+              id: 401n,
+              publicId: "01950000-0000-7000-8000-000000000401",
+              name: hasMutationJob ? "mutants" : "build",
+              kind: hasMutationJob ? JobKind.MUTATION : JobKind.STEP,
+              state: JobState.SUCCEEDED,
+              attempt: 1,
+              maxAttempts: 1,
+              dependsOn: [],
+            },
+          ],
+          mcpActions: [],
+          annotations: [],
+        });
+      },
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { projects: [] });
+      },
+    );
+    t.mock.method(
+      control(),
+      "listWorkers",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { workers: [] });
+      },
+    );
+    t.mock.method(
+      runs(),
+      "getRunFuzzSummary",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, { jobs: [] });
+      },
+    );
+
+    const listMutationJobsMock = t.mock.method(
+      runs(),
+      "listMutationJobs",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        if (failMutations) {
+          reply(
+            Object.assign(new Error("mutants unavailable"), {
+              code: GrpcStatus.UNAVAILABLE,
+              details: "mutants unavailable",
+            }),
+          );
+          return;
+        }
+        reply(null, {
+          jobs: [{ jobId: 401n, runId: 99n, target: "mutants", state: JobState.SUCCEEDED }],
+        });
+      },
+    );
+    t.mock.method(
+      runs(),
+      "getMutationReport",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, {
+          caught: 5n,
+          missed: 0n,
+          timeout: 0n,
+          unviable: 0n,
+          total: 5n,
+          newlyMissed: 0n,
+          actionableSurvivors: 0n,
+          cosmeticSurvivors: 0n,
+          survivors: [],
+          actionableClusters: [],
+          cosmeticClusters: [],
+        });
+      },
+    );
+    const listArtifactsMock = t.mock.method(
+      runs(),
+      "listArtifacts",
+      /** @param {unknown[]} args */ (...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        if (failArtifacts) {
+          reply(
+            Object.assign(new Error("artifacts unavailable"), {
+              code: GrpcStatus.UNAVAILABLE,
+              details: "artifacts unavailable",
+            }),
+          );
+          return;
+        }
+        reply(null, {
+          artifacts: [
+            {
+              publicId: "01950000-0000-7000-8000-000000000501",
+              jobPublicId: "01950000-0000-7000-8000-000000000401",
+              relativePath: "step-artifacts/attempt-1/files/out.log",
+              metadataJson: "{}",
+              sizeBytes: 32n,
+              createdAt: undefined,
+            },
+          ],
+        });
+      },
+    );
+
+    const skipped = await load({
+      params: { id: "99" },
+      url: new URL("http://localhost/runs/99"),
+    });
+    assert.deepEqual(skipped.mutations, []);
+    assert.deepEqual(skipped.stepArtifacts, []);
+    assert.equal(listMutationJobsMock.mock.callCount(), 0);
+    assert.equal(listArtifactsMock.mock.callCount(), 0);
+
+    hasMutationJob = true;
+    runPublicId = "01950000-0000-7000-8000-000000000099";
+    failMutations = true;
+    failArtifacts = false;
+    const mutationsFailed = await load({
+      params: { id: "99" },
+      url: new URL("http://localhost/runs/99"),
+    });
+    assert.deepEqual(mutationsFailed.mutations, []);
+    assert.equal(mutationsFailed.stepArtifacts.length, 1);
+
+    failMutations = false;
+    failArtifacts = true;
+    const artifactsFailed = await load({
+      params: { id: "99" },
+      url: new URL("http://localhost/runs/99"),
+    });
+    assert.equal(artifactsFailed.mutations.length, 1);
+    assert.deepEqual(artifactsFailed.stepArtifacts, []);
+    assert.equal(consoleError.mock.callCount(), 2);
+    assert.equal(consoleError.mock.calls[0].arguments[0], "ListMutationJobs failed");
+    assert.equal(consoleError.mock.calls[1].arguments[0], "ListArtifacts(step_artifact) failed:");
+  });
+});

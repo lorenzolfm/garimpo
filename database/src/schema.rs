@@ -2175,6 +2175,21 @@ diesel::table! {
         error_message -> Nullable<NonEmptyText>,
         created_at -> Timestamptz,
         completed_at -> Nullable<Timestamptz>,
+        explained_at -> Nullable<Timestamptz>,
+        target_repo -> Nullable<SentinelRepo>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
+
+    sentinel_control (only_row) {
+        only_row -> Bool,
+        paused_at -> Nullable<Timestamptz>,
+        pause_reason -> Nullable<NonEmptyText>,
+        swept_at -> Nullable<Timestamptz>,
+        slow_swept_at -> Nullable<Timestamptz>,
     }
 }
 
@@ -2214,6 +2229,7 @@ diesel::table! {
         absent_sweeps -> NonNegativeInteger,
         quiet_notified_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
+        snoozed_until -> Nullable<Timestamptz>,
     }
 }
 

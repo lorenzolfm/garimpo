@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -154,6 +159,7 @@ describe("accessible table headers and UTC timestamps", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [

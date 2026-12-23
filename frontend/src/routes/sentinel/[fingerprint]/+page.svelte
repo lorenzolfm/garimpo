@@ -14,7 +14,7 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
-  import { readFilingOutcome, severityBadge, stateBadge } from "$lib/sentinel";
+  import { readFilingOutcome, severityBadge, stateBadge, suggestionLabel } from "$lib/sentinel";
   import type { PageProps } from "./$types";
 
   let { data, form }: PageProps = $props();
@@ -28,6 +28,9 @@
   const issue = $derived(
     (data.filing?.status === "succeeded" && data.filing.issue) || finding.issue,
   );
+  const suggestion = $derived(data.suggestion);
+  const fileLabel = $derived(suggestion ? suggestionLabel(suggestion) : "File issue");
+  const canFile = $derived(pendingId === null && (suggestion !== null || finding.state === "held"));
   let pollingPaused = $state(false);
   let fileIssueOpen = $state(false);
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
@@ -43,6 +46,8 @@
         body.set("secondFactorCode", stepUp.secondFactorCode);
       }
     }
+
+    if (suggestion) body.set("suggestionDigest", suggestion.digest);
 
     let responseText: string;
     try {
@@ -150,17 +155,35 @@
     {#if finding.runbook}<p>{finding.runbook}</p>{/if}
     {#if finding.holdReason}<p>Held because {finding.holdReason}</p>{/if}
     {#if finding.muteReason}<p>Muted because {finding.muteReason}</p>{/if}
+    {#if finding.snoozedUntil}
+      <p>Snoozed until <Timestamp iso={finding.snoozedUntil} /></p>
+    {/if}
   </SurfaceCard>
 
-  {#if finding.state === "held" && pendingId === null}
+  {#if canFile}
     <SurfaceCard as="section" ariaLabelledby="file-issue" class="space-y-4">
-      <h2 id="file-issue" class="scroll-mt-20 text-lg font-semibold">File issue</h2>
+      <h2 id="file-issue" class="scroll-mt-20 text-lg font-semibold">
+        {suggestion ? "Suggestion" : "File issue"}
+      </h2>
+      {#if suggestion}
+        <p class="text-sm text-fg-secondary">
+          {suggestion.repo}{suggestion.issueNumber ? `#${suggestion.issueNumber}` : ""} · suggested
+          <Timestamp iso={suggestion.createdAt} />{suggestion.labels.length
+            ? ` · labels: ${suggestion.labels.join(", ")}`
+            : ""}
+        </p>
+        {#if suggestion.title}<p class="font-medium">{suggestion.title}</p>{/if}
+        <pre
+          class="max-h-96 overflow-auto rounded-control bg-canvas p-4 text-sm whitespace-pre-wrap
+                 wrap-anywhere">{suggestion.body}</pre>
+      {/if}
       <p class="text-sm text-fg-secondary">
-        Verify your admin account to file this finding on GitHub.
+        Nothing is on GitHub yet. Verify your admin account to send
+        {suggestion ? "this text" : "this finding"}.
       </p>
       <Button variant="primary" onclick={() => (fileIssueOpen = true)}>
         <span aria-hidden="true" class="mr-1.5">▶</span>
-        File issue
+        {fileLabel}
       </Button>
     </SurfaceCard>
   {/if}
@@ -168,13 +191,13 @@
 
 <StepUpModal
   open={fileIssueOpen}
-  title="File GitHub issue"
-  description="Verify your identity to authorize filing this issue on GitHub."
+  title={fileLabel}
+  description="Verify your identity to authorize this write to GitHub."
   summaryItems={[
     { label: "Subject", value: finding.subject, mono: true },
     { label: "Finding", value: finding.title },
   ]}
-  confirmLabel="File issue"
+  confirmLabel={fileLabel}
   confirmTone="primary"
   passkeyEnrollment={data.passkeyEnrollment}
   {totpEnabled}

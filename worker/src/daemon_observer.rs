@@ -780,6 +780,14 @@ impl ObserverState {
         }
     }
 
+    fn from_config(config: &ObserverConfig) -> Self {
+        Self::new(
+            config.daemon_memory_limit_bytes,
+            config.daemon_cpu_limit_millicores,
+            config.daemon_cgroup.clone(),
+        )
+    }
+
     pub fn sample_once(
         &mut self,
         proc_root: &std::path::Path,
@@ -1521,30 +1529,69 @@ impl PublishedSnapshot {
     }
 }
 
+async fn sample_observer_blocking<F>(
+    config: &ObserverConfig,
+    mut state: ObserverState,
+    now_ms: u64,
+    sample_fn: std::sync::Arc<F>,
+) -> (ObserverState, Option<PublishedSnapshot>)
+where
+    F: Fn(&mut ObserverState, u64) + Send + Sync + 'static,
+{
+    match tokio::task::spawn_blocking(move || {
+        sample_fn(&mut state, now_ms);
+        let payload = PublishedSnapshot::new(&state.snapshot());
+        (state, payload)
+    })
+    .await
+    {
+        Ok((state, payload)) => (state, Some(payload)),
+        Err(error) => {
+            tracing::warn!(%error, "observer sample blocking task failed; resetting its state");
+            (ObserverState::from_config(config), None)
+        },
+    }
+}
+
 pub async fn serve_observer(
     config: ObserverConfig,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<(), ObserverError> {
+    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096).max(1);
+    let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
+    serve_observer_with_sampler(config, shutdown, move |state, now_ms| {
+        state.sample_once(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            now_ms,
+            page_size,
+            ticks_per_sec,
+        );
+    })
+    .await
+}
+
+async fn serve_observer_with_sampler<F>(
+    config: ObserverConfig,
+    shutdown: tokio_util::sync::CancellationToken,
+    sample_fn: F,
+) -> Result<(), ObserverError>
+where
+    F: Fn(&mut ObserverState, u64) + Send + Sync + 'static,
+{
     assert!(!config.sample_interval.is_zero(), "observer sample interval must be positive");
     let (listener, sock_dev, sock_ino) =
         bind_observer_socket(&config.socket_path, config.socket_mode)?;
-    let page_size = u64::try_from(rustix::param::page_size()).unwrap_or(4096).max(1);
-    let ticks_per_sec = rustix::param::clock_ticks_per_second().max(1);
     let started = std::time::Instant::now();
+    let sample_fn = std::sync::Arc::new(sample_fn);
 
-    let mut state = ObserverState::new(
-        config.daemon_memory_limit_bytes,
-        config.daemon_cpu_limit_millicores,
-        config.daemon_cgroup.clone(),
-    );
-    state.sample_once(
-        std::path::Path::new("/proc"),
-        std::path::Path::new("/sys/fs/cgroup"),
+    let (mut state, initial) = sample_observer_blocking(
+        &config,
+        ObserverState::from_config(&config),
         0,
-        page_size,
-        ticks_per_sec,
-    );
-    let initial = PublishedSnapshot::new(&state.snapshot());
+        std::sync::Arc::clone(&sample_fn),
+    )
+    .await;
     let shared_payload = std::sync::Arc::new(std::sync::Mutex::new(initial));
 
     tracing::info!(
@@ -1555,9 +1602,9 @@ pub async fn serve_observer(
 
     let sampler_payload = std::sync::Arc::clone(&shared_payload);
     let sampler_shutdown = shutdown.clone();
-    let sample_interval = config.sample_interval;
+    let sampler_config = config.clone();
     let sampler_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(sample_interval);
+        let mut interval = tokio::time::interval(sampler_config.sample_interval);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         interval.tick().await;
         loop {
@@ -1566,18 +1613,19 @@ pub async fn serve_observer(
                 () = sampler_shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let now_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-                    state.sample_once(
-                        std::path::Path::new("/proc"),
-                        std::path::Path::new("/sys/fs/cgroup"),
+                    let (next_state, payload) = sample_observer_blocking(
+                        &sampler_config,
+                        state,
                         now_ms,
-                        page_size,
-                        ticks_per_sec,
-                    );
-                    let payload = PublishedSnapshot::new(&state.snapshot());
-                    let mut guard = sampler_payload
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    *guard = payload;
+                        std::sync::Arc::clone(&sample_fn),
+                    )
+                    .await;
+                    state = next_state;
+                    if payload.is_some() {
+                        *sampler_payload
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = payload;
+                    }
                 },
             }
         }
@@ -1600,7 +1648,8 @@ pub async fn serve_observer(
                         let snapshot = shared_payload
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .fresh(started.elapsed())
+                            .as_ref()
+                            .and_then(|payload| payload.fresh(started.elapsed()))
                             .cloned();
                         let gap = match &snapshot {
                             Some(snapshot) => snapshot.gap,
@@ -2465,5 +2514,120 @@ mod tests {
         stall_task.await.unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn sampler_test_config(tag: &str) -> (std::path::PathBuf, super::ObserverConfig) {
+        let dir = std::env::temp_dir()
+            .join(format!("obs-{tag}-{}", &uuid::Uuid::new_v4().as_simple().to_string()[..10]));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = super::ObserverConfig {
+            socket_path: dir.join("obs.sock"),
+            socket_mode: super::SocketMode::OwnerOnly,
+            daemon_memory_limit_bytes: Some(1024 * super::MIB),
+            daemon_cpu_limit_millicores: Some(2_000),
+            daemon_cgroup: None,
+            sample_interval: std::time::Duration::from_millis(50),
+        };
+        (dir, config)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_observer_answers_clients_while_a_scan_is_blocked() {
+        let (dir, config) = sampler_test_config("slow");
+        let sock = config.socket_path.clone();
+
+        let scan_blocked = std::sync::Arc::new(tokio::sync::Notify::new());
+        let sampler_blocked = std::sync::Arc::clone(&scan_blocked);
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let (outcome_sender, mut outcome) = tokio::sync::mpsc::unbounded_channel();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(super::serve_observer_with_sampler(
+            config,
+            shutdown.clone(),
+            move |state, now_ms| {
+                state.last_now_ms = now_ms;
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                    sampler_blocked.notify_one();
+                    let result =
+                        released.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+                    outcome_sender.send(result).unwrap();
+                }
+            },
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), scan_blocked.notified())
+            .await
+            .expect("the second scan should start");
+        let snapshot = super::fetch_snapshot(&sock, super::OBSERVER_QUERY_TIMEOUT)
+            .await
+            .expect("clients must be answered while a scan is blocked");
+        assert_eq!(snapshot.now_ms, 0, "the blocked scan must not have published yet");
+        release.send(()).expect("the scan must still be waiting");
+        let scan_result = outcome.recv().await.expect("the blocked scan should finish");
+        assert_eq!(scan_result, Ok(()), "the scan must not have blocked the runtime thread");
+
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!sock.exists(), "observer socket must be unlinked on shutdown");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    async fn assert_observer_recovers_from_panic_in_scan(panicking_call: usize) {
+        let (dir, config) = sampler_test_config("panic");
+        let sock = config.socket_path.clone();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let server = tokio::spawn(super::serve_observer_with_sampler(
+            config,
+            shutdown.clone(),
+            move |state, now_ms| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                assert_ne!(call, panicking_call, "simulated scan panic");
+                state.last_now_ms = now_ms;
+            },
+        ));
+
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(snapshot) =
+                    super::fetch_snapshot(&sock, super::OBSERVER_QUERY_TIMEOUT).await
+                {
+                    if snapshot.now_ms > 0 {
+                        break;
+                    }
+                    assert_ne!(panicking_call, 0, "a failed first scan must publish nothing");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("a scan after the panic should publish a snapshot");
+
+        shutdown.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!sock.exists(), "observer socket must be unlinked on shutdown");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_observer_recovers_from_a_panic_in_the_first_scan() {
+        assert_observer_recovers_from_panic_in_scan(0).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn serve_observer_recovers_from_a_panic_in_a_later_scan() {
+        assert_observer_recovers_from_panic_in_scan(1).await;
     }
 }

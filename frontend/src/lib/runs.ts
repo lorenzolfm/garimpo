@@ -422,7 +422,9 @@ export type LogChunkView = {
   data: string;
 };
 
-export type AnnotationStyle = "info" | "success" | "warning" | "error";
+export const ANNOTATION_STYLES_BY_PRIORITY = ["error", "warning", "success", "info"] as const;
+
+export type AnnotationStyle = (typeof ANNOTATION_STYLES_BY_PRIORITY)[number];
 
 export type RunAnnotationView = {
   id: string;

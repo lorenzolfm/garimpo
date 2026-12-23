@@ -104,7 +104,10 @@ export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
 
 type InitialCardSelection = { kind: "none" } | { kind: "focused"; insightId: string };
 
-export type CardSelection = InitialCardSelection | { kind: "dismiss_armed"; insightId: string };
+export type CardAction = "handoff" | "dismiss";
+
+export type CardSelection =
+  InitialCardSelection | { kind: "armed"; action: CardAction; insightId: string };
 
 export type InsightsProjectOption = {
   id: string;
@@ -180,6 +183,15 @@ export function canDismissStage(stage: InsightStage): boolean {
   return stage === "open" || stage === "issue_filed";
 }
 
+export function canTakeAction(action: CardAction, stage: InsightStage): boolean {
+  switch (action) {
+    case "handoff":
+      return canHandoffStage(stage);
+    case "dismiss":
+      return canDismissStage(stage);
+  }
+}
+
 export function initialCardSelection(
   focusId: string | null | undefined,
   insights: readonly InsightCardView[],
@@ -198,7 +210,7 @@ export function reconcileCardSelection(
   if (insight === undefined) {
     return { kind: "none" };
   }
-  if (selection.kind === "dismiss_armed" && !canDismissStage(insightStage(insight))) {
+  if (selection.kind === "armed" && !canTakeAction(selection.action, insightStage(insight))) {
     return { kind: "focused", insightId: insight.id };
   }
   return selection;
@@ -225,17 +237,61 @@ export function stepCardSelection(
   return { kind: "focused", insightId: insights[nextIndex].id };
 }
 
-export function armCardDismiss(insight: InsightCardView): CardSelection {
-  if (!canDismissStage(insightStage(insight))) {
-    return { kind: "focused", insightId: insight.id };
-  }
-  return { kind: "dismiss_armed", insightId: insight.id };
+export function selectCard(selection: CardSelection, insightId: string): CardSelection {
+  if (selection.kind !== "none" && selection.insightId === insightId) return selection;
+  return { kind: "focused", insightId };
 }
 
-export function cancelCardDismiss(selection: CardSelection, insightId?: string): CardSelection {
-  if (selection.kind !== "dismiss_armed") return selection;
-  if (insightId !== undefined && selection.insightId !== insightId) return selection;
+export function armCard(insight: InsightCardView, action: CardAction): CardSelection {
+  if (!canTakeAction(action, insightStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return { kind: "armed", action, insightId: insight.id };
+}
+
+export function cancelCardConfirmation(
+  selection: CardSelection,
+  target?: { insightId: string; action: CardAction },
+): CardSelection {
+  if (selection.kind !== "armed") return selection;
+  if (
+    target !== undefined &&
+    (selection.insightId !== target.insightId || selection.action !== target.action)
+  ) {
+    return selection;
+  }
   return { kind: "focused", insightId: selection.insightId };
+}
+
+export function formatSelectionAnnouncement(
+  selection: CardSelection,
+  insights: readonly InsightCardView[],
+  projectById: ReadonlyMap<string, InsightsProjectOption>,
+  selectedOptionIndex?: number,
+): string {
+  if (selection.kind === "none") return "";
+  const index = insights.findIndex((item) => item.id === selection.insightId);
+  if (index === -1) return "";
+  const insight = insights[index];
+  const position = `Insight ${index + 1} of ${insights.length}`;
+  if (selection.kind === "focused") return `${position}: ${insight.title}`;
+  switch (selection.action) {
+    case "handoff": {
+      const project = projectById.get(insight.projectId) ?? null;
+      const option = insight.options[chosenOptionIndex(insight.options, selectedOptionIndex)];
+      const repoPart = project ? ` in ${project.repository}` : "";
+      const optionPart = option ? ` using '${option.title}'` : "";
+      return (
+        `Confirm filing GitHub issue${repoPart}${optionPart} for ${insight.title}. ` +
+        "Press f or confirm to file, or Escape to cancel."
+      );
+    }
+    case "dismiss":
+      return (
+        `Confirm dismissing ${position}: ${insight.title}. ` +
+        "Press d or confirm to dismiss, or Escape to cancel."
+      );
+  }
 }
 
 export function matchesStageFilter(stage: InsightStage, filter: StageFilterId): boolean {
@@ -298,6 +354,16 @@ export function filterAndRankInsights(
 export function defaultOptionIndex(options: readonly InsightOptionView[]): number {
   const rec = options.findIndex((option) => option.recommended);
   return rec >= 0 ? rec : 0;
+}
+
+export function chosenOptionIndex(
+  options: readonly InsightOptionView[],
+  selectedIndex: number | undefined,
+): number {
+  if (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < options.length) {
+    return selectedIndex;
+  }
+  return defaultOptionIndex(options);
 }
 
 export function signalKindLabel(kind: InsightSignalKindName): string {
