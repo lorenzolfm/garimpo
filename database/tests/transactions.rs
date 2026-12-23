@@ -1427,6 +1427,40 @@ async fn a_commit_that_the_server_refuses_fails_with_the_refusal() {
 }
 
 #[tokio::test]
+async fn a_commit_that_deadlocks_is_retried() {
+    let (test_database, client) = setup().await.unwrap();
+    client
+        .batch_execute(
+            "CREATE SEQUENCE commits_tried;
+             CREATE FUNCTION deadlock_once() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+               IF nextval('commits_tried') = 1 THEN
+                 RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+               END IF;
+               RETURN NULL;
+             END $body$;
+
+             CREATE CONSTRAINT TRIGGER deadlock_at_commit AFTER INSERT ON items
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION deadlock_once();",
+        )
+        .await
+        .unwrap();
+    let database = database_of(&test_database, ONE);
+    let attempts = std::sync::atomic::AtomicU8::new(0);
+
+    let written = database
+        .write(async |connection| {
+            next(&attempts);
+            insert(connection, 1).await
+        })
+        .await;
+
+    written.unwrap();
+    assert_eq!(attempts.into_inner(), 2);
+    assert_eq!(item_ids(&client).await.unwrap(), [1]);
+}
+
+#[tokio::test]
 async fn a_commit_that_ends_with_no_refusal_is_unknown_and_not_retried() {
     let (test_database, client) = setup().await.unwrap();
     client

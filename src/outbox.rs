@@ -986,15 +986,17 @@ pub async fn run(
                                 );
                                 None
                             },
-                            Delivered::Deferred(Deferred(reason)) => {
-                                put_back(&writes, hold, reason, reason, true).await
+                            Delivered::Deferred(deferred) => {
+                                put_back(&writes, hold, Cause::Deferred(deferred)).await
                             },
                             Delivered::Failed(error) => {
-                                put_back(&writes, hold, &error, &error, false).await
+                                let cause = Cause::Failed { recorded: &error, logged: &error };
+                                put_back(&writes, hold, cause).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
-                                put_back(&writes, hold, &recorded, &logged, false).await
+                                let cause = Cause::Failed { recorded: &recorded, logged: &logged };
+                                put_back(&writes, hold, cause).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1218,24 +1220,35 @@ fn held(
     recorded.chain(unrecorded).collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Cause<'a> {
+    Deferred(Deferred),
+    Failed { recorded: &'a str, logged: &'a str },
+}
+
 async fn put_back(
     writes: &Writes,
     hold: database::queries::outbox::Hold,
-    recorded: &str,
-    error: &str,
-    is_deferred: bool,
+    cause: Cause<'_>,
 ) -> Option<time::OffsetDateTime> {
+    let (recorded, error) = match cause {
+        Cause::Deferred(Deferred(reason)) => (reason, reason),
+        Cause::Failed { recorded, logged } => (recorded, logged),
+    };
     let cut = database::queries::outbox::OutboxError::cut(recorded);
     let put = writes.write(async move |connection| {
         database::queries::outbox::fail(connection, hold, &cut).await
     });
     match put.await {
-        Ok(database::queries::outbox::PutBack::Retry { at }) if is_deferred => {
-            tracing::debug!(reason = error, "an outbox message waits for its turn, and goes back");
-            Some(at)
-        },
         Ok(database::queries::outbox::PutBack::Retry { at }) => {
-            tracing::warn!(error, "an outbox message failed, and goes back");
+            match cause {
+                Cause::Deferred(Deferred(reason)) => {
+                    tracing::debug!(reason, "an outbox message waits for its turn, and goes back");
+                },
+                Cause::Failed { .. } => {
+                    tracing::warn!(error, "an outbox message failed, and goes back");
+                },
+            }
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
