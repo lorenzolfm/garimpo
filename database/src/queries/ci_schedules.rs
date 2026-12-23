@@ -4,6 +4,8 @@ use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::query_dsl::QueryDsl as _;
 
+pair_not_equal!(crate::schema::ci_schedules::table, crate::schema::projects::table);
+
 pub const CI_SCHEDULES_PER_PROJECT_MAX: u16 = 16;
 pub const CI_SCHEDULES_SCAN_MAX: u16 =
     crate::queries::ci_projects::DECLARED_PROJECTS_MAX * CI_SCHEDULES_PER_PROJECT_MAX;
@@ -107,6 +109,44 @@ pub async fn list_for_project(
         .select(CiScheduleRow::as_select())
         .load_at_most(connection, CI_SCHEDULES_PER_PROJECT_MAX)
         .await
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+pub struct CiScheduleProjectRow {
+    pub public_id: crate::types::Uuidv7,
+    pub slug: crate::types::ProjectSlug,
+    pub enabled: bool,
+    pub github_repo_id: Option<crate::types::PositiveBigint>,
+    pub installation_id: Option<crate::types::PositiveBigint>,
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+pub struct CiScheduleWithProjectRow {
+    #[diesel(embed)]
+    pub schedule: CiScheduleRow,
+    #[diesel(embed)]
+    pub project: CiScheduleProjectRow,
+}
+
+pub async fn list_with_projects(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: Option<crate::types::ProjectId>,
+) -> Result<Vec<CiScheduleWithProjectRow>, crate::Error> {
+    let mut query = crate::schema::ci_schedules::table
+        .inner_join(crate::schema::projects::table)
+        .select(CiScheduleWithProjectRow::as_select())
+        .order(crate::schema::ci_schedules::id.asc())
+        .into_boxed();
+    if let Some(id) = project_id {
+        query = query.filter(crate::schema::ci_schedules::project_id.eq(id));
+    }
+    query.load_at_most(connection, CI_SCHEDULES_SCAN_MAX).await
 }
 
 pub async fn find_branch_head(

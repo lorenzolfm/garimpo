@@ -5,6 +5,7 @@ const _: () = assert!(CRON_EXPRESSION_MAX_LEN > 0);
 const _: () = assert!(CRON_MIN_INTERVAL_MINUTES >= 1 && CRON_MIN_INTERVAL_MINUTES <= 60);
 
 const DAYS_IN_MONTH_LEAP: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+const DAYS_BETWEEN_MATCHES_MAX: u16 = 8 * 365 + 1;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CronParseError {
@@ -143,16 +144,55 @@ impl CronExpression {
         if (self.hours & (1_u32 << hour)) == 0 {
             return false;
         }
+        self.matches_date(month, day, weekday)
+    }
+
+    const fn matches_date(&self, month: u8, day: u8, weekday_sun0: u8) -> bool {
         if (self.months & (1_u16 << month)) == 0 {
             return false;
         }
         let day_of_month_match = (self.days_of_month & (1_u32 << day)) != 0;
-        let weekday_match = (self.days_of_week & (1_u8 << weekday)) != 0;
+        let weekday_match = (self.days_of_week & (1_u8 << weekday_sun0)) != 0;
         if self.dom_restricted && self.dow_restricted {
             day_of_month_match || weekday_match
         } else {
             day_of_month_match && weekday_match
         }
+    }
+
+    #[must_use]
+    pub fn next_after(&self, after: time::PrimitiveDateTime) -> Option<time::PrimitiveDateTime> {
+        let earliest = after.checked_add(time::Duration::MINUTE)?;
+        let mut date = earliest.date();
+        let mut clock = earliest.time();
+        for _ in 0..=DAYS_BETWEEN_MATCHES_MAX {
+            let weekday = date.weekday().number_days_from_sunday();
+            if self.matches_date(u8::from(date.month()), date.day(), weekday)
+                && let Some(matched) = self.first_clock_from(clock)
+            {
+                return Some(time::PrimitiveDateTime::new(date, matched));
+            }
+            date = date.next_day()?;
+            clock = time::Time::MIDNIGHT;
+        }
+        unreachable!("parse refuses an expression that no date matches")
+    }
+
+    fn first_clock_from(&self, from: time::Time) -> Option<time::Time> {
+        let mut minute_min = from.minute();
+        for hour in from.hour()..24 {
+            if (self.hours & (1_u32 << hour)) != 0
+                && let Some(minute) =
+                    (minute_min..60).find(|&minute| (self.minutes & (1_u64 << minute)) != 0)
+            {
+                return Some(
+                    time::Time::from_hms(hour, minute, 0)
+                        .unwrap_or_else(|_| unreachable!("hour is 0..=23 and minute is 0..=59")),
+                );
+            }
+            minute_min = 0;
+        }
+        None
     }
 
     #[must_use]
@@ -465,5 +505,62 @@ mod tests {
         assert!(crate::cron::CronExpression::parse("0 0 31 2 *").is_err());
         assert!(crate::cron::CronExpression::parse(" 0 6 * * 1").is_err());
         assert!(crate::cron::CronExpression::parse("0\t6 * * 1").is_err());
+    }
+
+    fn local(year: i32, month: u8, day: u8, hour: u8, minute: u8) -> time::PrimitiveDateTime {
+        let month = time::Month::try_from(month).unwrap();
+        time::PrimitiveDateTime::new(
+            time::Date::from_calendar_date(year, month, day).unwrap(),
+            time::Time::from_hms(hour, minute, 0).unwrap(),
+        )
+    }
+
+    #[test]
+    fn next_after_finds_weekly_yearly_leap_day_and_posix_or_matches() {
+        for (cron, after, expected) in [
+            ("0 6 * * 1", local(2026, 12, 20, 16, 0), local(2026, 12, 21, 6, 0)),
+            ("0 6 * * 1", local(2026, 12, 21, 5, 59), local(2026, 12, 21, 6, 0)),
+            ("0 6 * * 1", local(2026, 12, 21, 6, 0), local(2026, 12, 28, 6, 0)),
+            ("15 0 1 1 *", local(2026, 12, 31, 23, 59), local(2027, 1, 1, 0, 15)),
+            ("30 4 29 2 *", local(2026, 12, 20, 16, 0), local(2028, 2, 29, 4, 30)),
+            ("30 4 29 2 *", local(2096, 2, 29, 4, 30), local(2104, 2, 29, 4, 30)),
+            ("0 0 15 * 1", local(2026, 12, 13, 12, 0), local(2026, 12, 14, 0, 0)),
+            ("0 0 15 * 1", local(2026, 12, 14, 0, 0), local(2026, 12, 15, 0, 0)),
+        ] {
+            let parsed = crate::cron::CronExpression::parse(cron).unwrap();
+            assert_eq!(parsed.next_after(after), Some(expected), "{cron} after {after}");
+        }
+
+        let every_day = crate::cron::CronExpression::parse("0 6 * * *").unwrap();
+        assert_eq!(every_day.next_after(time::PrimitiveDateTime::MAX), None);
+    }
+
+    #[test]
+    fn next_after_agrees_with_matches_on_every_minute() {
+        const MINUTES: u32 = 90 * 24 * 60;
+        for cron in
+            ["*/5 * * * *", "7,52 22-23 * * *", "0 0 1,31 * 0", "30 4 29 2 *", "0 9 * 3 1-5"]
+        {
+            let parsed = crate::cron::CronExpression::parse(cron).unwrap();
+            let mut at = local(2028, 1, 15, 22, 7);
+            let mut next = parsed.next_after(at);
+            let mut runs_count = 0_u32;
+            for _ in 0..MINUTES {
+                at += time::Duration::MINUTE;
+                let is_match = parsed.matches(
+                    at.minute(),
+                    at.hour(),
+                    at.day(),
+                    u8::from(at.month()),
+                    at.weekday().number_days_from_sunday(),
+                );
+                assert_eq!(is_match, next == Some(at), "{cron} at {at}");
+                if is_match {
+                    runs_count += 1;
+                    next = parsed.next_after(at);
+                }
+            }
+            assert!(runs_count > 0, "{cron} matched nothing");
+        }
     }
 }

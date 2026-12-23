@@ -41,6 +41,8 @@ let slotDetailPanelComponent;
 /** @type {Array<any>} */
 let mockSchedules = [];
 /** @type {Array<any>} */
+let mockCiSchedules = [];
+/** @type {Array<any>} */
 let mockSlots = [];
 /** @type {Map<string, { run: any; jobs: any[] }>} */
 let mockSlotRuns = new Map();
@@ -48,6 +50,7 @@ let mockSlotRuns = new Map();
 let lastCreateScheduleReq = null;
 let rejectNextCreateConflict = false;
 let failNextGetSlotUnavailable = false;
+let failNextListSchedules = false;
 
 /** @param {Date} date */
 function protoTs(date) {
@@ -274,7 +277,18 @@ before(async () => {
   });
 
   register(SchedulesService, {
-    ListSchedules: () => ({ schedules: mockSchedules }),
+    ListSchedules: () => {
+      if (failNextListSchedules) {
+        failNextListSchedules = false;
+        throw Object.assign(new Error("backend unavailable"), { code: status.UNAVAILABLE });
+      }
+      return { schedules: mockSchedules };
+    },
+    ListCiSchedules: ({ request }) => ({
+      schedules: request.projectPublicId
+        ? mockCiSchedules.filter((item) => item.projectPublicId === request.projectPublicId)
+        : mockCiSchedules,
+    }),
     ListSlots: () => ({ slots: mockSlots }),
     GetSlot: ({ request }) => {
       if (failNextGetSlotUnavailable) {
@@ -481,6 +495,7 @@ beforeEach(() => {
   lastCreateScheduleReq = null;
   rejectNextCreateConflict = false;
   failNextGetSlotUnavailable = false;
+  failNextListSchedules = false;
 });
 
 /**
@@ -1446,6 +1461,8 @@ describe("schedule SSR and accessibility", () => {
         data: {
           pageTitle: "Schedule",
           problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1556,6 +1573,8 @@ describe("schedule SSR and accessibility", () => {
         data: {
           pageTitle: "Schedule",
           problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: null,
@@ -1661,6 +1680,8 @@ describe("schedule SSR and accessibility", () => {
         data: {
           pageTitle: "Schedule",
           problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           loadedAt: "2026-12-17T04:30:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "homelab-1",
@@ -1868,6 +1889,8 @@ describe("schedule SSR and accessibility", () => {
         data: {
           pageTitle: "Schedule",
           problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -1915,6 +1938,8 @@ describe("schedule SSR and accessibility", () => {
         data: {
           pageTitle: "Schedule",
           problem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           loadedAt: "2026-12-17T08:00:00.000Z",
           weekStart: "2026-12-14",
           machineFilter: "m1",
@@ -2377,5 +2402,108 @@ describe("schedule end-to-end HTTP flow", () => {
         }),
       /failure_reason on state/,
     );
+  });
+
+  it("renders declarative CI schedules table, badges, filter, and run links", async () => {
+    const prev = mockCiSchedules;
+    mockCiSchedules = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000901",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        name: "weekly-audit",
+        cronExpression: "0 6 * * 1",
+        refName: "refs/heads/main",
+        timeZone: "UTC",
+        nextRunAt: protoTs(new Date("2026-12-21T06:00:00.000Z")),
+        lastFiredAt: protoTs(new Date("2026-12-14T06:00:00.000Z")),
+        readiness: 1,
+        createdAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+        updatedAt: protoTs(new Date("2026-12-14T06:00:00.000Z")),
+      },
+      {
+        publicId: "01950000-0000-7000-8000-000000000902",
+        projectPublicId: OTHER_PROJECT_ID,
+        projectSlug: "lune",
+        name: "staging-smoke",
+        cronExpression: "30 4 * * 1-5",
+        refName: "refs/heads/staging",
+        timeZone: "America/New_York",
+        nextRunAt: protoTs(new Date("2026-12-21T09:30:00.000Z")),
+        lastFiredAt: undefined,
+        readiness: 3,
+        createdAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+        updatedAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      },
+    ];
+    try {
+      const allRes = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+      assert.equal(allRes.status, 200);
+      const allHtml = await allRes.text();
+      assert.match(allHtml, /Declarative CI schedules/);
+      assert.match(allHtml, /Synced read-only from/);
+      assert.match(allHtml, /2 of 2/);
+      assert.match(allHtml, /weekly-audit/);
+      assert.match(allHtml, /0 6 \* \* 1/);
+      assert.match(allHtml, /staging-smoke/);
+      assert.match(allHtml, />Ready</);
+      assert.match(allHtml, />Missing branch head</);
+      assert.match(allHtml, />Never</);
+      assert.match(allHtml, /href="\/runs\?project=elo&amp;trigger=schedule"/);
+      assert.match(allHtml, /href="\/runs\?project=lune&amp;trigger=schedule"/);
+
+      const filteredRes = await fetch(`${origin}/schedule?project=elo&book=0`, {
+        headers: { cookie: COOKIE },
+      });
+      assert.equal(filteredRes.status, 200);
+      const filteredHtml = await filteredRes.text();
+      const renderedMarkup = filteredHtml.split("<script>")[0];
+      assert.match(renderedMarkup, /1 of 2/);
+      assert.match(renderedMarkup, /weekly-audit/);
+      assert.doesNotMatch(renderedMarkup, /staging-smoke/);
+    } finally {
+      mockCiSchedules = prev;
+    }
+  });
+
+  it("lists a CI schedule in a zone only the server knows and flags a missing app", async () => {
+    const prev = mockCiSchedules;
+    mockCiSchedules = [
+      {
+        publicId: "01950000-0000-7000-8000-000000000903",
+        projectPublicId: ELO_PROJECT_ID,
+        projectSlug: "elo",
+        name: "server-zone",
+        cronExpression: "0 6 * * 1",
+        refName: "refs/heads/main",
+        timeZone: "posix/UTC",
+        nextRunAt: protoTs(new Date("2026-12-21T06:00:00.000Z")),
+        lastFiredAt: undefined,
+        readiness: 4,
+        createdAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+        updatedAt: protoTs(new Date("2026-12-10T00:00:00.000Z")),
+      },
+    ];
+    try {
+      const res = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+      assert.equal(res.status, 200);
+      const html = await res.text();
+      assert.doesNotMatch(html, /Could not load declarative CI schedules/);
+      assert.match(html, /server-zone/);
+      assert.match(html, /posix\/UTC/);
+      assert.match(html, />App not installed</);
+      assert.match(html, />2026-12-21 06:00:00 UTC</);
+    } finally {
+      mockCiSchedules = prev;
+    }
+  });
+
+  it("does not claim that no CI schedules are synced when the page fails to load", async () => {
+    failNextListSchedules = true;
+    const res = await fetch(`${origin}/schedule`, { headers: { cookie: COOKIE } });
+    assert.equal(res.status, 200);
+    const html = await res.text();
+    assert.match(html, /Could not load declarative CI schedules/);
+    assert.doesNotMatch(html, /No declarative CI schedules synced yet/);
   });
 });

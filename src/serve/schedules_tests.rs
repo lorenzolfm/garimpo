@@ -1224,3 +1224,97 @@ memory_mib = 512
     assert_eq!(pinned_sync_err.code(), tonic::Code::InvalidArgument);
     assert!(pinned_sync_err.message().contains("homelab-2"), "{}", pinned_sync_err.message());
 }
+
+#[tokio::test]
+async fn list_ci_schedules_returns_synced_entries_with_readiness_and_next_run() {
+    let served = crate::testing::Served::start().await.unwrap();
+    let mut projects = ProjectsClient::connect(served.grpc_url.clone()).await.unwrap();
+    let mut schedules = SchedulesClient::connect(served.grpc_url.clone()).await.unwrap();
+
+    let project = projects
+        .upsert_domain_project(crate::proto::UpsertDomainProjectRequest {
+            slug: "ci-sched-e2e".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "ci-sched-e2e".to_owned(),
+            github_repo_id: 94_001,
+            installation_id: 77_001,
+            default_branch: "main".to_owned(),
+            visibility: Some(crate::proto::ProjectVisibilityChoice {
+                visibility: Some(crate::proto::project_visibility_choice::Visibility::Public(())),
+            }),
+            trust_policy: Some(crate::proto::TrustPolicyChoice {
+                policy: Some(crate::proto::trust_policy_choice::Policy::AnyAuthor(())),
+            }),
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .project
+        .unwrap();
+
+    let config_toml = r#"
+[project]
+slug = "ci-sched-e2e"
+repo_url = "https://github.com/lorenzolfm/ci-sched-e2e"
+default_branch = "main"
+
+[triggers]
+on_push = true
+
+[[triggers.schedules]]
+name = "weekly-audit"
+cron = "0 6 * * 1"
+
+[[fuzz_targets]]
+name = "parser"
+image = "ghcr.io/lorenzolfm/ci-sched-e2e:latest"
+binary = "/usr/local/bin/fuzz_parser"
+default_duration_seconds = 60
+cpu_millicores = 1000
+memory_mib = 1024
+"#;
+    projects
+        .sync_project_config(crate::proto::SyncProjectConfigRequest {
+            slug: "ci-sched-e2e".to_owned(),
+            config_toml: config_toml.to_owned(),
+        })
+        .await
+        .unwrap();
+
+    let listed = schedules
+        .list_ci_schedules(crate::proto::ListCiSchedulesRequest { project_public_id: None })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(listed.schedules.len(), 1);
+    let entry = &listed.schedules[0];
+    assert_eq!(entry.project_slug, "ci-sched-e2e");
+    assert_eq!(entry.project_public_id, project.public_id);
+    assert_eq!(entry.name.as_deref(), Some("weekly-audit"));
+    assert_eq!(entry.cron_expression, "0 6 * * 1");
+    assert_eq!(entry.ref_name, "refs/heads/main");
+    assert_eq!(entry.time_zone, "UTC");
+    assert!(entry.next_run_at.is_some());
+    assert!(entry.last_fired_at.is_none());
+    assert_eq!(entry.readiness, i32::from(crate::proto::CiScheduleReadiness::MissingBranchHead));
+
+    let filtered = schedules
+        .list_ci_schedules(crate::proto::ListCiSchedulesRequest {
+            project_public_id: Some(project.public_id.clone()),
+        })
+        .await
+        .unwrap()
+        .into_inner();
+    assert_eq!(filtered.schedules.len(), 1);
+
+    let err = schedules
+        .list_ci_schedules(crate::proto::ListCiSchedulesRequest {
+            project_public_id: Some("01950000-0000-7000-8000-000000000999".to_owned()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), tonic::Code::NotFound);
+}
