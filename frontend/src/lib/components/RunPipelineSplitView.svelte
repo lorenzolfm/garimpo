@@ -1,10 +1,19 @@
 <script lang="ts">
-  import { Button, SectionHeading, SegmentedToggle, SurfaceCard } from "$lib/components/ui";
+  import { enhance } from "$app/forms";
+  import {
+    Button,
+    HiddenInput,
+    SectionHeading,
+    SegmentedToggle,
+    SurfaceCard,
+    type StatusTone,
+  } from "$lib/components/ui";
   import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import { jobStateLabel } from "$lib/labels";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
-  import type { JobView, RunView } from "$lib/runs";
+  import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
 
   interface Props {
     run: RunView;
@@ -38,7 +47,34 @@
   let hoveredJobId = $state<string | null>(null);
   let mobileTab = $state<"dag" | "timeline">("dag");
 
+  const dotToneClasses: Record<StatusTone, string> = {
+    ok: "bg-status-ok-dot",
+    error: "bg-status-error-dot",
+    warning: "bg-status-warning-dot",
+    info: "bg-status-info-dot",
+    neutral: "bg-status-neutral-dot",
+  };
+
+  const statusTextClasses: Record<StatusTone, string> = {
+    ok: "text-status-ok-text",
+    error: "text-status-error-text",
+    warning: "text-status-warning-text",
+    info: "text-status-info-text",
+    neutral: "text-fg-muted",
+  };
+
   const dag = $derived(buildRunDag(run, jobs, now));
+  const selectedNode = $derived(
+    selectedJobId !== null ? (dag.nodeById.get(selectedJobId) ?? null) : null,
+  );
+  const canRerunSelected = $derived(
+    selectedNode !== null && run.state !== "succeeded" && isRerunnableJob(selectedNode.job.state),
+  );
+  const rerunningSelected = $derived(
+    selectedNode !== null && rerunning?.kind === "job" && rerunning.id === selectedNode.job.id
+      ? rerunning
+      : null,
+  );
   const activeFocusJobId = $derived(hoveredJobId ?? selectedJobId);
   const lineage = $derived(lineageForJob(dag, activeFocusJobId));
   const focusedNode = $derived(
@@ -120,6 +156,92 @@
     </div>
   </div>
 
+  {#if selectedNode !== null && canRerunSelected}
+    {@const selectedTone = stateTone(selectedNode.job.state)}
+    {@const selectedLabel = jobStateLabel(selectedNode.job.state)}
+    <div
+      data-docked-rerun-bar
+      class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b
+             border-border-subtle bg-surface-header/40 px-4 py-2.5"
+    >
+      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs">
+        <span
+          aria-hidden="true"
+          class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[selectedTone]]}
+        ></span>
+        <span class="text-fg-muted">Selected:</span>
+        <span class="truncate font-semibold text-fg-primary">{selectedNode.job.name}</span>
+        <span aria-hidden="true" class="text-fg-muted">·</span>
+        <span class={statusTextClasses[selectedTone]}>{selectedLabel}</span>
+        {#if selectedNode.job.exitCode !== null && selectedNode.job.state === "failed"}
+          <span aria-hidden="true" class="text-fg-muted">·</span>
+          <span class={statusTextClasses[selectedTone]}>exit {selectedNode.job.exitCode}</span>
+        {/if}
+        {#if hasMultipleStages}
+          <span aria-hidden="true" class="text-fg-muted">·</span>
+          <span class="text-fg-muted">
+            {selectedNode.upstreamIds.size} upstream, {selectedNode.downstreamIds.size} downstream
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex shrink-0 flex-wrap items-center gap-2">
+        <form
+          method="POST"
+          action="?/rerun"
+          use:enhance={submitRerun(() => ({
+            kind: "job",
+            id: selectedNode.job.id,
+            name: selectedNode.job.name,
+            includeDownstream: false,
+          }))}
+        >
+          <HiddenInput name="jobId" value={selectedNode.job.id} />
+          <HiddenInput name="includeDownstream" value="false" />
+          <Button
+            type="submit"
+            variant="secondary"
+            size="sm"
+            disabled={rerunning !== null}
+            aria-label={`Rerun ${selectedNode.job.name}`}
+            class="min-h-8 font-mono text-xs whitespace-nowrap"
+          >
+            {rerunningSelected !== null && !rerunningSelected.includeDownstream
+              ? "Rerunning…"
+              : "Rerun"}
+          </Button>
+        </form>
+        {#if selectedNode.downstreamIds.size > 0}
+          <form
+            method="POST"
+            action="?/rerun"
+            use:enhance={submitRerun(() => ({
+              kind: "job",
+              id: selectedNode.job.id,
+              name: selectedNode.job.name,
+              includeDownstream: true,
+            }))}
+          >
+            <HiddenInput name="jobId" value={selectedNode.job.id} />
+            <HiddenInput name="includeDownstream" value="true" />
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={rerunning !== null}
+              aria-label={`Rerun ${selectedNode.job.name} with downstream`}
+              class="min-h-8 font-mono text-xs whitespace-nowrap"
+            >
+              {rerunningSelected !== null && rerunningSelected.includeDownstream
+                ? "Rerunning…"
+                : "Rerun with downstream"}
+            </Button>
+          </form>
+        {/if}
+      </div>
+    </div>
+  {/if}
+
   <div class="border-b border-border-subtle bg-surface-header/40 px-4 py-2 lg:hidden">
     <SegmentedToggle
       label="Pipeline view"
@@ -140,13 +262,10 @@
   <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
     <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
       <RunDag
-        {run}
         {dag}
         {selectedJobId}
         {relatedJobIds}
         {criticalPathActive}
-        {rerunning}
-        {submitRerun}
         {onSelectJob}
         onHoverJob={handleHoverJob}
         {onAnnounce}

@@ -321,6 +321,38 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /x86_64-linux\/dev/);
   });
 
+  it("renders embedded responsive rows, neutral skipped track, and indented child", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "test/linux", state: "failed", exitCode: 1 }),
+      makeJob({ id: "2", name: "test/macos", state: "succeeded", exitCode: 0 }),
+      makeJob({
+        id: "3",
+        name: "deploy",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["test/linux"],
+        startedAt: null,
+      }),
+    ];
+    const { body } = render(runWaterfallComponent, {
+      props: {
+        embedded: true,
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        selectedJobId: "1",
+        onJumpToJob: () => {},
+      },
+    });
+    assert.doesNotMatch(body, /\bgrid-cols-12\b/);
+    assert.doesNotMatch(body, /\bcol-span-6\b/);
+    assert.doesNotMatch(body, /\bleft-1\/2\b/);
+    assert.match(body, /data-waterfall-skipped-track="true"/);
+    assert.match(body, /data-waterfall-child-label="true"[^>]*\bpl-3\b/);
+    assert.match(body, /test \(2\)/);
+    assert.match(body, /1 failed/);
+  });
+
   it("renders CargoTimings with status, rebuilt crate names, and semantic tokens", () => {
     const { body } = render(cargoTimingsComponent, {
       props: {

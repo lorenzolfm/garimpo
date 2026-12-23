@@ -1,9 +1,9 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
-  import { Button, HiddenInput, type StatusTone } from "$lib/components/ui";
+  import type { enhance } from "$app/forms";
+  import { Button, type StatusTone } from "$lib/components/ui";
   import { jobStateLabel } from "$lib/labels";
   import { nextDagNodeId, type DagEdge, type RunDag } from "$lib/run-dag";
-  import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
+  import { stateTone, type JobView } from "$lib/runs";
 
   export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
 
@@ -12,33 +12,32 @@
     | { kind: "failed_only" | "all" };
 
   interface Props {
-    run: RunView;
     dag: RunDag;
     selectedJobId: string | null;
     relatedJobIds: ReadonlySet<string> | null;
     criticalPathActive: boolean;
-    rerunning: RerunTarget | null;
-    submitRerun: (getTarget: () => RerunTarget) => RerunSubmit;
     onSelectJob: (job: JobView) => void;
     onHoverJob: (jobId: string | null) => void;
     onAnnounce?: (message: string) => void;
   }
 
   let {
-    run,
     dag,
     selectedJobId,
     relatedJobIds,
     criticalPathActive,
-    rerunning,
-    submitRerun,
     onSelectJob,
     onHoverJob,
     onAnnounce,
   }: Props = $props();
 
+  let scrollContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let graphContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let focusedJobId = $state<string | null>(null);
+  let canScrollLeft = $state(false);
+  let canScrollRight = $state(false);
+  let canScrollTop = $state(false);
+  let canScrollBottom = $state(false);
   let measuredSize = $state({ width: 580, height: 240 });
   let measuredPorts = $state<Record<string, { leftX: number; rightX: number; centerY: number }>>(
     {},
@@ -67,9 +66,24 @@
       null,
   );
   const layoutKey = $derived(
-    dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
-      `::${selectedJobId ?? ""}::${run.state === "succeeded" ? "s" : "r"}`,
+    dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|"),
   );
+
+  function updateScrollCues() {
+    if (!scrollContainerEl) {
+      canScrollLeft = false;
+      canScrollRight = false;
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+    const maxScrollLeft = scrollContainerEl.scrollWidth - scrollContainerEl.clientWidth;
+    const maxScrollTop = scrollContainerEl.scrollHeight - scrollContainerEl.clientHeight;
+    canScrollLeft = scrollContainerEl.scrollLeft > 1;
+    canScrollRight = maxScrollLeft - scrollContainerEl.scrollLeft > 1;
+    canScrollTop = scrollContainerEl.scrollTop > 1;
+    canScrollBottom = maxScrollTop - scrollContainerEl.scrollTop > 1;
+  }
 
   function measureGraph() {
     if (!graphContainerEl) {
@@ -98,10 +112,12 @@
       height: Math.max(1, Math.round(containerRect.height)),
     };
     measuredPorts = nextPorts;
+    updateScrollCues();
   }
 
   $effect(() => {
     const container = graphContainerEl;
+    const scrollContainer = scrollContainerEl;
     if (!container || typeof ResizeObserver === "undefined") {
       return;
     }
@@ -110,6 +126,9 @@
       measureGraph();
     });
     observer.observe(container);
+    if (scrollContainer) {
+      observer.observe(scrollContainer);
+    }
     return () => {
       observer.disconnect();
     };
@@ -250,184 +269,163 @@
     </span>
   </div>
 
-  <div class="overflow-x-auto pb-1">
+  <div class="relative">
     <div
-      bind:this={graphContainerEl}
-      role="group"
-      aria-label="Job dependency graph"
-      class="relative flex min-h-[15.5rem] items-center"
-      style={`min-width: ${Math.max(1, dag.columns.length) * 11}rem;`}
+      bind:this={scrollContainerEl}
+      onscroll={updateScrollCues}
+      data-dag-scroll-container
+      class="max-h-[50vh] overflow-auto pb-1"
     >
-      <svg
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-        viewBox={`0 0 ${measuredSize.width} ${measuredSize.height}`}
-        preserveAspectRatio="none"
-      >
-        {#each dag.edges as edge (edge.id)}
-          {@const style = edgeVisuals(edge)}
-          <path
-            d={edgePath(edge)}
-            fill="none"
-            stroke={style.stroke}
-            stroke-width={style.strokeWidth}
-            stroke-dasharray={style.dasharray}
-            opacity={style.opacity}
-            class={style.className}
-            data-dag-edge={edge.id}
-            data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
-            data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
-          />
-        {/each}
-      </svg>
-
       <div
-        class="relative z-10 grid w-full items-center gap-6"
-        style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, minmax(0, 1fr));`}
+        bind:this={graphContainerEl}
+        role="group"
+        aria-label="Job dependency graph"
+        class="relative flex min-h-[15.5rem] items-center"
+        style={`min-width: ${Math.max(1, dag.columns.length) * 12.5}rem;`}
       >
-        {#each dag.columns as column (column.index)}
-          <div class="flex flex-col justify-center gap-3 py-1" data-dag-column={column.index}>
-            {#each column.nodes as node (node.job.id)}
-              {@const tone = stateTone(node.job.state)}
-              {@const label = jobStateLabel(node.job.state)}
-              {@const isSelected = selectedJobId === node.job.id}
-              {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
-              {@const isCritical = criticalPathActive && node.onCriticalPath}
-              {@const canRerun = run.state !== "succeeded" && isRerunnableJob(node.job.state)}
-              {@const hasDownstream = node.downstreamIds.size > 0}
-              {@const rerunningThis = rerunning?.kind === "job" && rerunning.id === node.job.id}
-              <div
-                class={[
-                  "flex flex-col transition-opacity duration-150",
-                  isDimmed ? "opacity-45" : "opacity-100",
-                ]}
-                data-dag-dimmed={isDimmed ? "true" : undefined}
-              >
-                <div data-dag-node-card={node.job.id}>
-                  <Button
-                    type="button"
-                    variant="plain"
-                    fullWidth
-                    data-dag-node={node.job.id}
-                    data-critical-node={isCritical ? "true" : undefined}
-                    aria-current={isSelected ? "true" : undefined}
-                    tabindex={activeFocusId === node.job.id ? 0 : -1}
-                    aria-label={`${node.job.name}, ${label}, ${node.durationLabel}, ` +
-                      `${node.upstreamIds.size} upstream, ${node.downstreamIds.size} downstream`}
-                    onmouseenter={() => onHoverJob(node.job.id)}
-                    onmouseleave={() => onHoverJob(null)}
-                    onfocus={() => {
-                      focusedJobId = node.job.id;
-                      onHoverJob(node.job.id);
-                    }}
-                    onblur={() => onHoverJob(null)}
-                    onkeydown={(event: KeyboardEvent) => handleNodeKeydown(event, node.job.id)}
-                    onclick={() => onSelectJob(node.job)}
-                    class={[
-                      "block rounded-control border p-2.5 text-left transition-colors",
-                      isSelected
-                        ? "border-accent bg-surface-elevated ring-2 ring-accent/35"
-                        : isCritical
-                          ? "border-accent/60 bg-surface hover:bg-surface-elevated"
-                          : "border-border-default bg-surface hover:border-border-strong " +
-                            "hover:bg-surface-elevated",
-                    ]}
-                  >
-                    <span class="flex items-center justify-between gap-1.5">
-                      <span class="flex min-w-0 items-center gap-1.5">
-                        <span
-                          aria-hidden="true"
-                          class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[tone]]}
-                        ></span>
-                        <span
-                          class={[
-                            "truncate font-mono text-xs text-fg-primary",
-                            isSelected ? "font-semibold" : "font-medium",
-                          ]}
-                        >
-                          {node.job.name}
-                        </span>
-                      </span>
-                      {#if node.job.state !== "skipped"}
-                        <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-                          {node.durationLabel}
-                        </span>
-                      {/if}
-                    </span>
-                    <span
-                      class={["mt-1 block truncate font-mono text-[11px]", statusTextClasses[tone]]}
-                    >
-                      {label}{#if node.job.exitCode !== null && node.job.state === "failed"}
-                        {" "}· exit {node.job.exitCode}{/if}
-                    </span>
-                  </Button>
-                </div>
+        <svg
+          aria-hidden="true"
+          class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          viewBox={`0 0 ${measuredSize.width} ${measuredSize.height}`}
+          preserveAspectRatio="none"
+        >
+          {#each dag.edges as edge (edge.id)}
+            {@const style = edgeVisuals(edge)}
+            <path
+              d={edgePath(edge)}
+              fill="none"
+              stroke={style.stroke}
+              stroke-width={style.strokeWidth}
+              stroke-dasharray={style.dasharray}
+              opacity={style.opacity}
+              class={style.className}
+              data-dag-edge={edge.id}
+              data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
+              data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
+            />
+          {/each}
+        </svg>
 
-                {#if isSelected && canRerun}
-                  <div class="mt-1.5 flex flex-wrap items-center gap-1.5" data-dag-rerun-toolbar>
-                    <form
-                      method="POST"
-                      action="?/rerun"
-                      class="flex-1"
-                      use:enhance={submitRerun(() => ({
-                        kind: "job",
-                        id: node.job.id,
-                        name: node.job.name,
-                        includeDownstream: false,
-                      }))}
+        <div
+          class="relative z-10 grid w-full items-center gap-6"
+          style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, ` +
+            "minmax(0, 1fr));"}
+        >
+          {#each dag.columns as column (column.index)}
+            <div class="flex flex-col justify-center gap-3 py-1" data-dag-column={column.index}>
+              {#each column.nodes as node (node.job.id)}
+                {@const tone = stateTone(node.job.state)}
+                {@const label = jobStateLabel(node.job.state)}
+                {@const isSelected = selectedJobId === node.job.id}
+                {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
+                {@const isCritical = criticalPathActive && node.onCriticalPath}
+                <div
+                  class={[
+                    "flex flex-col transition-opacity duration-150",
+                    isDimmed ? "opacity-45" : "opacity-100",
+                  ]}
+                  data-dag-dimmed={isDimmed ? "true" : undefined}
+                >
+                  <div data-dag-node-card={node.job.id}>
+                    <Button
+                      type="button"
+                      variant="plain"
+                      fullWidth
+                      data-dag-node={node.job.id}
+                      data-critical-node={isCritical ? "true" : undefined}
+                      aria-current={isSelected ? "true" : undefined}
+                      tabindex={activeFocusId === node.job.id ? 0 : -1}
+                      aria-label={`${node.job.name}, ${label}, ${node.durationLabel}, ` +
+                        `${node.upstreamIds.size} upstream, ${node.downstreamIds.size} downstream`}
+                      onmouseenter={() => onHoverJob(node.job.id)}
+                      onmouseleave={() => onHoverJob(null)}
+                      onfocus={() => {
+                        focusedJobId = node.job.id;
+                        onHoverJob(node.job.id);
+                      }}
+                      onblur={() => onHoverJob(null)}
+                      onkeydown={(event: KeyboardEvent) => handleNodeKeydown(event, node.job.id)}
+                      onclick={() => onSelectJob(node.job)}
+                      class={[
+                        "block rounded-control border p-2.5 text-left transition-colors",
+                        isSelected
+                          ? "border-accent bg-surface-elevated ring-2 ring-accent/35"
+                          : isCritical
+                            ? "border-accent/60 bg-surface hover:bg-surface-elevated"
+                            : "border-border-default bg-surface hover:border-border-strong " +
+                              "hover:bg-surface-elevated",
+                      ]}
                     >
-                      <HiddenInput name="jobId" value={node.job.id} />
-                      <HiddenInput name="includeDownstream" value="false" />
-                      <Button
-                        type="submit"
-                        variant="secondary"
-                        size="sm"
-                        fullWidth
-                        disabled={rerunning !== null}
-                        aria-label={`Rerun ${node.job.name}`}
-                        class="min-h-8 px-2 py-1 font-mono text-[11px]"
-                      >
-                        {rerunningThis && !rerunning.includeDownstream ? "Rerunning…" : "Rerun"}
-                      </Button>
-                    </form>
-                    {#if hasDownstream}
-                      <form
-                        method="POST"
-                        action="?/rerun"
-                        class="flex-[1.5]"
-                        use:enhance={submitRerun(() => ({
-                          kind: "job",
-                          id: node.job.id,
-                          name: node.job.name,
-                          includeDownstream: true,
-                        }))}
-                      >
-                        <HiddenInput name="jobId" value={node.job.id} />
-                        <HiddenInput name="includeDownstream" value="true" />
-                        <Button
-                          type="submit"
-                          variant="warning"
-                          size="sm"
-                          fullWidth
-                          disabled={rerunning !== null}
-                          aria-label={`Rerun ${node.job.name} with downstream`}
-                          class="min-h-8 px-2 py-1 font-mono text-[11px]"
-                        >
-                          <span class="truncate">
-                            {rerunningThis && rerunning.includeDownstream
-                              ? "Rerunning…"
-                              : "Rerun with downstream"}
+                      <span class="flex items-center justify-between gap-1.5">
+                        <span class="flex min-w-0 items-center gap-1.5">
+                          <span
+                            aria-hidden="true"
+                            class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[tone]]}
+                          ></span>
+                          <span
+                            class={[
+                              "truncate font-mono text-xs text-fg-primary",
+                              isSelected ? "font-semibold" : "font-medium",
+                            ]}
+                          >
+                            {node.job.name}
                           </span>
-                        </Button>
-                      </form>
-                    {/if}
+                        </span>
+                        {#if node.job.state !== "skipped"}
+                          <span class="shrink-0 font-mono text-[11px] text-fg-muted">
+                            {node.durationLabel}
+                          </span>
+                        {/if}
+                      </span>
+                      <span
+                        class={[
+                          "mt-1 block truncate font-mono text-[11px]",
+                          statusTextClasses[tone],
+                        ]}
+                      >
+                        {label}{#if node.job.exitCode !== null && node.job.state === "failed"}
+                          {" "}· exit {node.job.exitCode}{/if}
+                      </span>
+                    </Button>
                   </div>
-                {/if}
-              </div>
-            {/each}
-          </div>
-        {/each}
+                </div>
+              {/each}
+            </div>
+          {/each}
+        </div>
       </div>
     </div>
+    {#if canScrollLeft}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-left="true"
+        class="pointer-events-none absolute inset-y-0 left-0 z-20 w-8 bg-gradient-to-r from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if canScrollRight}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-right="true"
+        class="pointer-events-none absolute inset-y-0 right-0 z-20 w-8 bg-gradient-to-l from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if canScrollTop}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-top="true"
+        class="pointer-events-none absolute inset-x-0 top-0 z-20 h-6 bg-gradient-to-b from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if canScrollBottom}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-bottom="true"
+        class="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-6 bg-gradient-to-t
+               from-surface to-transparent"
+      ></div>
+    {/if}
   </div>
 </div>

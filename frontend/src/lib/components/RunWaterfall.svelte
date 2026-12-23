@@ -61,8 +61,21 @@
 
   let activeIndex = $state(0);
   let listEl = $state<HTMLDivElement | undefined>(undefined);
+  let canScrollTop = $state(false);
+  let canScrollBottom = $state(false);
   let groupOverrides = $state<Record<string, boolean>>({});
   const instanceId = $props.id();
+
+  function updateScrollCues() {
+    if (!embedded || !listEl) {
+      canScrollTop = false;
+      canScrollBottom = false;
+      return;
+    }
+    const maxScrollTop = listEl.scrollHeight - listEl.clientHeight;
+    canScrollTop = listEl.scrollTop > 1;
+    canScrollBottom = maxScrollTop - listEl.scrollTop > 1;
+  }
 
   function isGroupExpanded(entry: GroupEntry): boolean {
     if (Object.hasOwn(groupOverrides, entry.family)) {
@@ -120,6 +133,24 @@
     } else if (activeIndex >= visibleItems.length) {
       activeIndex = visibleItems.length - 1;
     }
+  });
+
+  $effect(() => {
+    void visibleItems.length;
+    if (!embedded || !listEl) {
+      return;
+    }
+    updateScrollCues();
+    if (typeof ResizeObserver === "undefined") {
+      return;
+    }
+    const observer = new ResizeObserver(() => {
+      updateScrollCues();
+    });
+    observer.observe(listEl);
+    return () => {
+      observer.disconnect();
+    };
   });
 
   const barToneClasses: Record<StatusTone, string> = {
@@ -187,18 +218,18 @@
 )}
   <span
     aria-hidden="true"
+    data-waterfall-skipped-track={isSkipped ? "true" : undefined}
     class={[
-      "relative block h-3.5 w-full overflow-hidden rounded-xs border " +
-        "border-border-subtle bg-surface-elevated",
-      embedded && "col-span-6",
+      "relative block h-3.5 w-full overflow-hidden rounded-xs border",
+      isSkipped
+        ? "border-dashed border-border-default bg-surface-subtle"
+        : "border-border-subtle bg-surface-elevated",
+      embedded && "col-span-2 row-start-2 2xl:col-span-1 2xl:col-start-2 2xl:row-start-1",
       isCritical && "border-accent/50",
     ]}
   >
     {#if isSkipped}
-      <span
-        class="absolute inset-y-0.5 right-3 left-1/2 rounded-xs border border-dashed
-               border-border-strong bg-surface-subtle"
-      ></span>
+      <span class="absolute inset-x-1.5 top-1/2 h-px -translate-y-1/2 bg-border-default"></span>
     {:else}
       {#if wait && wait.widthPct > 0}
         <span
@@ -264,16 +295,23 @@
           ]
         : [selected && "ring-1 ring-accent/60", isCritical && "border-accent/60"]}
     >
+      {@const isMatrixChild = displayName !== row.job.name}
       <span
         class={embedded
-          ? "grid min-h-6 w-full min-w-0 grid-cols-12 items-center gap-2 text-left"
+          ? "grid min-h-6 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 " +
+            "gap-y-1.5 text-left " +
+            "2xl:grid-cols-[minmax(14rem,1.2fr)_minmax(0,1fr)_4.5rem] 2xl:gap-y-0"
           : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
             "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
       >
         <span
-          class={embedded
-            ? "col-span-4 flex min-w-0 items-center gap-1.5"
-            : "flex min-w-0 items-center gap-2"}
+          data-waterfall-child-label={isMatrixChild ? "true" : undefined}
+          class={[
+            embedded
+              ? "col-start-1 row-start-1 flex min-w-0 items-center gap-1.5"
+              : "flex min-w-0 items-center gap-2",
+            isMatrixChild && "pl-3",
+          ]}
         >
           <span
             aria-hidden="true"
@@ -283,7 +321,6 @@
             title={row.job.name}
             class={[
               "truncate font-mono text-xs text-fg-primary",
-              displayName !== row.job.name && "pl-3",
               selected ? "font-semibold" : "font-medium",
             ]}
           >
@@ -299,7 +336,7 @@
         {#if embedded}
           <span
             class={[
-              "col-span-2 truncate text-right font-mono text-[11px]",
+              "col-start-2 row-start-1 shrink-0 text-right font-mono text-[11px] 2xl:col-start-3",
               row.isError ? "text-status-error-text" : "text-fg-muted",
             ]}
           >
@@ -316,127 +353,150 @@
 {/snippet}
 
 {#snippet waterfallRows()}
-  <div
-    bind:this={listEl}
-    role="list"
-    aria-label="Job execution timeline"
-    class={embedded
-      ? "max-h-[50vh] space-y-1.5 overflow-y-auto pr-0.5"
-      : "mt-3 max-h-[50vh] space-y-1.5 overflow-y-auto p-1"}
-  >
-    {#each timeline.entries as entry (entryKey(entry))}
-      {#if entry.kind === "group"}
-        {@const expanded = isGroupExpanded(entry)}
-        {@const groupIndex = rowIndexByKey.get(`group:${entry.family}`) ?? 0}
-        {@const groupId = `${instanceId}-wf-${entry.family}`}
-        {@const groupDimmed =
-          relatedJobIds !== null && !entry.children.some((c) => relatedJobIds.has(c.row.job.id))}
-        {@const groupCritical =
-          criticalPathActive &&
-          entry.children.some((c) => criticalPathJobIds?.has(c.row.job.id) ?? false)}
-        <div
-          role="listitem"
-          data-waterfall-group={entry.family}
-          class={["transition-opacity duration-150", groupDimmed ? "opacity-45" : "opacity-100"]}
-          data-waterfall-dimmed={groupDimmed ? "true" : undefined}
-        >
-          <Button
-            type="button"
-            variant={embedded ? "plain" : entry.isError ? "danger" : "secondary"}
-            size="sm"
-            fullWidth
-            data-waterfall-row
-            data-critical-row={groupCritical ? "true" : undefined}
-            aria-expanded={expanded}
-            aria-controls={expanded ? groupId : undefined}
-            tabindex={activeIndex === groupIndex ? 0 : -1}
-            aria-label={`${entry.family} matrix group, ${entry.children.length} jobs, ` +
-              `${entry.rollup.label}, span ${entry.spanLabel}`}
-            onmouseenter={() => onHoverJob?.(null)}
-            onfocus={() => {
-              activeIndex = groupIndex;
-              onHoverJob?.(null);
-            }}
-            onkeydown={(event: KeyboardEvent) => handleRowKeydown(event, groupIndex)}
-            onclick={() => toggleGroup(entry)}
-            class={embedded
-              ? [
-                  "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
-                  groupCritical
-                    ? "border-accent/55 bg-surface hover:bg-surface-elevated"
-                    : "border-border-subtle bg-surface/60 hover:border-border-default " +
-                      "hover:bg-surface-elevated",
-                ]
-              : [groupCritical && "border-accent/60"]}
+  <div class="relative">
+    <div
+      bind:this={listEl}
+      onscroll={updateScrollCues}
+      role="list"
+      aria-label="Job execution timeline"
+      class={embedded
+        ? "max-h-[50vh] space-y-1.5 overflow-y-auto pr-0.5"
+        : "mt-3 max-h-[50vh] space-y-1.5 overflow-y-auto p-1"}
+    >
+      {#each timeline.entries as entry (entryKey(entry))}
+        {#if entry.kind === "group"}
+          {@const expanded = isGroupExpanded(entry)}
+          {@const groupIndex = rowIndexByKey.get(`group:${entry.family}`) ?? 0}
+          {@const groupId = `${instanceId}-wf-${entry.family}`}
+          {@const groupDimmed =
+            relatedJobIds !== null && !entry.children.some((c) => relatedJobIds.has(c.row.job.id))}
+          {@const groupCritical =
+            criticalPathActive &&
+            entry.children.some((c) => criticalPathJobIds?.has(c.row.job.id) ?? false)}
+          <div
+            role="listitem"
+            data-waterfall-group={entry.family}
+            class={["transition-opacity duration-150", groupDimmed ? "opacity-45" : "opacity-100"]}
+            data-waterfall-dimmed={groupDimmed ? "true" : undefined}
           >
-            <span
+            <Button
+              type="button"
+              variant={embedded ? "plain" : entry.isError ? "danger" : "secondary"}
+              size="sm"
+              fullWidth
+              data-waterfall-row
+              data-critical-row={groupCritical ? "true" : undefined}
+              aria-expanded={expanded}
+              aria-controls={expanded ? groupId : undefined}
+              tabindex={activeIndex === groupIndex ? 0 : -1}
+              aria-label={`${entry.family} matrix group, ${entry.children.length} jobs, ` +
+                `${entry.rollup.label}, span ${entry.spanLabel}`}
+              onmouseenter={() => onHoverJob?.(null)}
+              onfocus={() => {
+                activeIndex = groupIndex;
+                onHoverJob?.(null);
+              }}
+              onkeydown={(event: KeyboardEvent) => handleRowKeydown(event, groupIndex)}
+              onclick={() => toggleGroup(entry)}
               class={embedded
-                ? "grid min-h-6 w-full min-w-0 grid-cols-12 items-center gap-2 text-left"
-                : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
-                  "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
+                ? [
+                    "block rounded-control border px-2.5 py-1.5 text-left transition-colors",
+                    groupCritical
+                      ? "border-accent/55 bg-surface hover:bg-surface-elevated"
+                      : "border-border-subtle bg-surface/60 hover:border-border-default " +
+                        "hover:bg-surface-elevated",
+                  ]
+                : [groupCritical && "border-accent/60"]}
             >
               <span
                 class={embedded
-                  ? "col-span-4 flex min-w-0 items-center gap-1.5"
-                  : "flex min-w-0 items-center gap-2"}
+                  ? "grid min-h-6 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center " +
+                    "gap-x-2 gap-y-1.5 text-left " +
+                    "2xl:grid-cols-[minmax(14rem,1.2fr)_minmax(0,1fr)_4.5rem] 2xl:gap-y-0"
+                  : "grid min-h-6 w-full min-w-0 grid-cols-1 items-center gap-2 text-left " +
+                    "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
               >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.75"
-                  class={[
-                    "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
-                    expanded && "rotate-90",
-                  ]}
+                <span
+                  class={embedded
+                    ? "col-start-1 row-start-1 flex min-w-0 flex-wrap items-center gap-x-1.5 " +
+                      "gap-y-1"
+                    : "flex min-w-0 items-center gap-2"}
                 >
-                  <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
-                </svg>
-                <span class="truncate font-mono text-xs font-semibold text-fg-primary">
-                  {entry.family} ({entry.children.length})
+                  <svg
+                    aria-hidden="true"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.75"
+                    class={[
+                      "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
+                      expanded && "rotate-90",
+                    ]}
+                  >
+                    <path d="M6 3.5L10.5 8L6 12.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  <span class="truncate font-mono text-xs font-semibold text-fg-primary">
+                    {entry.family} ({entry.children.length})
+                  </span>
+                  <StatusBadge
+                    tone={entry.tone}
+                    label={entry.rollup.shortLabel}
+                    size="sm"
+                    live={false}
+                  />
                 </span>
-                <StatusBadge
-                  tone={entry.tone}
-                  label={entry.rollup.shortLabel}
-                  size="sm"
-                  live={false}
-                />
+
+                {@render spanBar(entry.wait, entry.exec, entry.tone, groupCritical, false)}
+
+                <span
+                  class={embedded
+                    ? [
+                        "col-start-2 row-start-1 shrink-0 text-right font-mono text-[11px] " +
+                          "2xl:col-start-3",
+                        entry.isError ? "text-status-error-text" : "text-fg-muted",
+                      ]
+                    : "font-mono text-xs text-fg-muted md:text-right"}
+                >
+                  {entry.spanLabel}
+                </span>
               </span>
-
-              {@render spanBar(entry.wait, entry.exec, entry.tone, groupCritical, false)}
-
-              <span
-                class={embedded
-                  ? [
-                      "col-span-2 truncate text-right font-mono text-[11px]",
-                      entry.isError ? "text-status-error-text" : "text-fg-muted",
-                    ]
-                  : "font-mono text-xs text-fg-muted md:text-right"}
+            </Button>
+            {#if expanded}
+              <div
+                id={groupId}
+                role="list"
+                aria-label={`${entry.family} matrix jobs`}
+                class="mt-1.5 space-y-1.5"
               >
-                {entry.spanLabel}
-              </span>
-            </span>
-          </Button>
-          {#if expanded}
-            <div
-              id={groupId}
-              role="list"
-              aria-label={`${entry.family} matrix jobs`}
-              class="mt-1.5 space-y-1.5"
-            >
-              {#each entry.children as child (child.row.job.id)}
-                {@const childIndex = rowIndexByKey.get(`job:${child.row.job.id}`) ?? 0}
-                {@render jobRowButton(child.row, childIndex, child.displayName)}
-              {/each}
-            </div>
-          {/if}
-        </div>
-      {:else}
-        {@const rowIndex = rowIndexByKey.get(`job:${entry.row.job.id}`) ?? 0}
-        {@render jobRowButton(entry.row, rowIndex, entry.row.job.name)}
-      {/if}
-    {/each}
+                {#each entry.children as child (child.row.job.id)}
+                  {@const childIndex = rowIndexByKey.get(`job:${child.row.job.id}`) ?? 0}
+                  {@render jobRowButton(child.row, childIndex, child.displayName)}
+                {/each}
+              </div>
+            {/if}
+          </div>
+        {:else}
+          {@const rowIndex = rowIndexByKey.get(`job:${entry.row.job.id}`) ?? 0}
+          {@render jobRowButton(entry.row, rowIndex, entry.row.job.name)}
+        {/if}
+      {/each}
+    </div>
+    {#if embedded && canScrollTop}
+      <div
+        aria-hidden="true"
+        data-waterfall-overflow-top="true"
+        class="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if embedded && canScrollBottom}
+      <div
+        aria-hidden="true"
+        data-waterfall-overflow-bottom="true"
+        class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-gradient-to-t
+               from-surface to-transparent"
+      ></div>
+    {/if}
   </div>
 {/snippet}
 
