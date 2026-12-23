@@ -1313,6 +1313,11 @@
   {#if deployWait !== null}
     <AlertBanner tone="status" title={deployWait} class="wrap-anywhere">
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
+      {#snippet action()}
+        <Button href="/machines?pair=1&preset=deploy" variant="secondary" size="sm" class="min-h-9">
+          Pair deploy worker
+        </Button>
+      {/snippet}
     </AlertBanner>
   {/if}
   {#if waitingJobs.length > 0}

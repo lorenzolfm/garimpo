@@ -460,6 +460,8 @@ describe("/projects/[slug]/secrets route", () => {
     assert.match(html, /refs\/tags\/v\*/);
     assert.match(html, /Pull requests never receive project secrets/);
     assert.match(html, /most specific matching branch pattern wins at\s+deploy time/);
+    assert.match(html, /Linux workers started with[\s\S]*--label deploy/);
+    assert.match(html, /href="\/machines\?pair=1&amp;preset=deploy"/);
 
     assert.equal(html.includes(STORED_PLAINTEXT), false);
     assert.equal(html.includes(STORED_CIPHERTEXT), false);
