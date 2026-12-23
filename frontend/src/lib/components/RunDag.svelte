@@ -1,14 +1,9 @@
 <script lang="ts">
-  import type { enhance } from "$app/forms";
-  import { Button, type StatusTone } from "$lib/components/ui";
+  import { Button } from "$lib/components/ui";
   import { nextDagNodeId, type DagEdge, type RunDag } from "$lib/run-dag";
   import { jobStatusBadge, type JobView } from "$lib/runs";
-
-  export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
-
-  export type RerunTarget =
-    | { kind: "job"; id: string; name: string; includeDownstream: boolean }
-    | { kind: "failed_only" | "all" };
+  import { horizontalScrollFades, NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
+  import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     dag: RunDag;
@@ -33,30 +28,12 @@
   let scrollContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let graphContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let focusedJobId = $state<string | null>(null);
-  let canScrollLeft = $state(false);
-  let canScrollRight = $state(false);
-  let canScrollTop = $state(false);
-  let canScrollBottom = $state(false);
+  let horizontalFades = $state.raw(NO_SCROLL_FADES);
+  let verticalFades = $state.raw(NO_SCROLL_FADES);
   let measuredSize = $state({ width: 580, height: 240 });
   let measuredPorts = $state<Record<string, { leftX: number; rightX: number; centerY: number }>>(
     {},
   );
-
-  const dotToneClasses: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    warning: "bg-status-warning-dot",
-    info: "bg-status-info-dot",
-    neutral: "bg-status-neutral-dot",
-  };
-
-  const statusTextClasses: Record<StatusTone, string> = {
-    ok: "text-status-ok-text",
-    error: "text-status-error-text",
-    warning: "text-status-warning-text",
-    info: "text-status-info-text",
-    neutral: "text-fg-muted",
-  };
 
   const activeFocusId = $derived(
     (focusedJobId !== null && dag.nodeById.has(focusedJobId) ? focusedJobId : null) ??
@@ -68,20 +45,12 @@
     dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|"),
   );
 
-  function updateScrollCues() {
+  function updateScrollFades() {
     if (!scrollContainerEl) {
-      canScrollLeft = false;
-      canScrollRight = false;
-      canScrollTop = false;
-      canScrollBottom = false;
       return;
     }
-    const maxScrollLeft = scrollContainerEl.scrollWidth - scrollContainerEl.clientWidth;
-    const maxScrollTop = scrollContainerEl.scrollHeight - scrollContainerEl.clientHeight;
-    canScrollLeft = scrollContainerEl.scrollLeft > 1;
-    canScrollRight = maxScrollLeft - scrollContainerEl.scrollLeft > 1;
-    canScrollTop = scrollContainerEl.scrollTop > 1;
-    canScrollBottom = maxScrollTop - scrollContainerEl.scrollTop > 1;
+    horizontalFades = horizontalScrollFades(scrollContainerEl);
+    verticalFades = verticalScrollFades(scrollContainerEl);
   }
 
   function measureGraph() {
@@ -111,13 +80,13 @@
       height: Math.max(1, Math.round(containerRect.height)),
     };
     measuredPorts = nextPorts;
-    updateScrollCues();
+    updateScrollFades();
   }
 
   $effect(() => {
     const container = graphContainerEl;
     const scrollContainer = scrollContainerEl;
-    if (!container || typeof ResizeObserver === "undefined") {
+    if (!container || !scrollContainer || typeof ResizeObserver === "undefined") {
       return;
     }
     measureGraph();
@@ -125,9 +94,7 @@
       measureGraph();
     });
     observer.observe(container);
-    if (scrollContainer) {
-      observer.observe(scrollContainer);
-    }
+    observer.observe(scrollContainer);
     return () => {
       observer.disconnect();
     };
@@ -271,9 +238,9 @@
   <div class="relative">
     <div
       bind:this={scrollContainerEl}
-      onscroll={updateScrollCues}
+      onscroll={updateScrollFades}
       data-dag-scroll-container
-      class="max-h-[50vh] overflow-auto pb-1"
+      class="max-h-[50vh] scroll-px-8 scroll-py-6 overflow-auto pb-1"
     >
       <div
         bind:this={graphContainerEl}
@@ -358,7 +325,7 @@
                         <span class="flex min-w-0 items-center gap-1.5">
                           <span
                             aria-hidden="true"
-                            class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[tone]]}
+                            class={["h-2 w-2 shrink-0 rounded-full", STATUS_DOT_CLASSES[tone]]}
                           ></span>
                           <span
                             class={[
@@ -378,7 +345,7 @@
                       <span
                         class={[
                           "mt-1 block truncate font-mono text-[11px]",
-                          statusTextClasses[tone],
+                          STATUS_TEXT_CLASSES[tone],
                         ]}
                       >
                         {label}{#if node.job.exitCode !== null && node.job.state === "failed"}
@@ -393,35 +360,35 @@
         </div>
       </div>
     </div>
-    {#if canScrollLeft}
+    {#if horizontalFades.showStartFade}
       <div
         aria-hidden="true"
         data-dag-overflow-left="true"
-        class="pointer-events-none absolute inset-y-0 left-0 z-20 w-8 bg-gradient-to-r from-surface
+        class="pointer-events-none absolute inset-y-0 left-0 z-20 w-8 bg-linear-to-r from-surface
                to-transparent"
       ></div>
     {/if}
-    {#if canScrollRight}
+    {#if horizontalFades.showEndFade}
       <div
         aria-hidden="true"
         data-dag-overflow-right="true"
-        class="pointer-events-none absolute inset-y-0 right-0 z-20 w-8 bg-gradient-to-l from-surface
+        class="pointer-events-none absolute inset-y-0 right-0 z-20 w-8 bg-linear-to-l from-surface
                to-transparent"
       ></div>
     {/if}
-    {#if canScrollTop}
+    {#if verticalFades.showStartFade}
       <div
         aria-hidden="true"
         data-dag-overflow-top="true"
-        class="pointer-events-none absolute inset-x-0 top-0 z-20 h-6 bg-gradient-to-b from-surface
+        class="pointer-events-none absolute inset-x-0 top-0 z-20 h-6 bg-linear-to-b from-surface
                to-transparent"
       ></div>
     {/if}
-    {#if canScrollBottom}
+    {#if verticalFades.showEndFade}
       <div
         aria-hidden="true"
         data-dag-overflow-bottom="true"
-        class="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-6 bg-gradient-to-t
+        class="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-6 bg-linear-to-t
                from-surface to-transparent"
       ></div>
     {/if}

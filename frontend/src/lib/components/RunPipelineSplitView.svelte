@@ -6,13 +6,14 @@
     SectionHeading,
     SegmentedToggle,
     SurfaceCard,
-    type StatusTone,
   } from "$lib/components/ui";
-  import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
+  import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
+  import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
   import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
+  import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     run: RunView;
@@ -46,33 +47,16 @@
   let hoveredJobId = $state<string | null>(null);
   let mobileTab = $state<"dag" | "timeline">("dag");
 
-  const dotToneClasses: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    warning: "bg-status-warning-dot",
-    info: "bg-status-info-dot",
-    neutral: "bg-status-neutral-dot",
-  };
-
-  const statusTextClasses: Record<StatusTone, string> = {
-    ok: "text-status-ok-text",
-    error: "text-status-error-text",
-    warning: "text-status-warning-text",
-    info: "text-status-info-text",
-    neutral: "text-fg-muted",
-  };
-
   const dag = $derived(buildRunDag(run, jobs, now));
-  const selectedNode = $derived(
-    selectedJobId !== null ? (dag.nodeById.get(selectedJobId) ?? null) : null,
-  );
-  const canRerunSelected = $derived(
-    selectedNode !== null && run.state !== "succeeded" && isRerunnableJob(selectedNode.job.state),
-  );
-  const rerunningSelected = $derived(
-    selectedNode !== null && rerunning?.kind === "job" && rerunning.id === selectedNode.job.id
-      ? rerunning
-      : null,
+  const rerunnableNode = $derived.by(() => {
+    if (selectedJobId === null || run.state === "succeeded") {
+      return null;
+    }
+    const node = dag.nodeById.get(selectedJobId);
+    return node !== undefined && isRerunnableJob(node.job.state) ? node : null;
+  });
+  const rerunningNode = $derived(
+    rerunning?.kind === "job" && rerunning.id === rerunnableNode?.job.id ? rerunning : null,
   );
   const activeFocusJobId = $derived(hoveredJobId ?? selectedJobId);
   const lineage = $derived(lineageForJob(dag, activeFocusJobId));
@@ -155,8 +139,9 @@
     </div>
   </div>
 
-  {#if selectedNode !== null && canRerunSelected}
-    {@const { tone: selectedTone, label: selectedLabel } = jobStatusBadge(selectedNode.job)}
+  {#if rerunnableNode !== null}
+    {@const job = rerunnableNode.job}
+    {@const { tone: selectedTone, label: selectedLabel } = jobStatusBadge(job)}
     <div
       data-docked-rerun-bar
       class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b
@@ -165,20 +150,21 @@
       <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs">
         <span
           aria-hidden="true"
-          class={["h-2 w-2 shrink-0 rounded-full", dotToneClasses[selectedTone]]}
+          class={["h-2 w-2 shrink-0 rounded-full", STATUS_DOT_CLASSES[selectedTone]]}
         ></span>
         <span class="text-fg-muted">Selected:</span>
-        <span class="truncate font-semibold text-fg-primary">{selectedNode.job.name}</span>
+        <span title={job.name} class="truncate font-semibold text-fg-primary">{job.name}</span>
         <span aria-hidden="true" class="text-fg-muted">·</span>
-        <span class={statusTextClasses[selectedTone]}>{selectedLabel}</span>
-        {#if selectedNode.job.exitCode !== null && selectedNode.job.state === "failed"}
+        <span class={STATUS_TEXT_CLASSES[selectedTone]}>{selectedLabel}</span>
+        {#if job.exitCode !== null && job.state === "failed"}
           <span aria-hidden="true" class="text-fg-muted">·</span>
-          <span class={statusTextClasses[selectedTone]}>exit {selectedNode.job.exitCode}</span>
+          <span class={STATUS_TEXT_CLASSES[selectedTone]}>exit {job.exitCode}</span>
         {/if}
         {#if hasMultipleStages}
           <span aria-hidden="true" class="text-fg-muted">·</span>
           <span class="text-fg-muted">
-            {selectedNode.upstreamIds.size} upstream, {selectedNode.downstreamIds.size} downstream
+            {rerunnableNode.upstreamIds.size} upstream,
+            {rerunnableNode.downstreamIds.size} downstream
           </span>
         {/if}
       </div>
@@ -189,50 +175,46 @@
           action="?/rerun"
           use:enhance={submitRerun(() => ({
             kind: "job",
-            id: selectedNode.job.id,
-            name: selectedNode.job.name,
+            id: job.id,
+            name: job.name,
             includeDownstream: false,
           }))}
         >
-          <HiddenInput name="jobId" value={selectedNode.job.id} />
+          <HiddenInput name="jobId" value={job.id} />
           <HiddenInput name="includeDownstream" value="false" />
           <Button
             type="submit"
             variant="secondary"
             size="sm"
             disabled={rerunning !== null}
-            aria-label={`Rerun ${selectedNode.job.name}`}
+            aria-label={`Rerun ${job.name}`}
             class="min-h-8 font-mono text-xs whitespace-nowrap"
           >
-            {rerunningSelected !== null && !rerunningSelected.includeDownstream
-              ? "Rerunning…"
-              : "Rerun"}
+            {rerunningNode?.includeDownstream === false ? "Rerunning…" : "Rerun"}
           </Button>
         </form>
-        {#if selectedNode.downstreamIds.size > 0}
+        {#if rerunnableNode.downstreamIds.size > 0}
           <form
             method="POST"
             action="?/rerun"
             use:enhance={submitRerun(() => ({
               kind: "job",
-              id: selectedNode.job.id,
-              name: selectedNode.job.name,
+              id: job.id,
+              name: job.name,
               includeDownstream: true,
             }))}
           >
-            <HiddenInput name="jobId" value={selectedNode.job.id} />
+            <HiddenInput name="jobId" value={job.id} />
             <HiddenInput name="includeDownstream" value="true" />
             <Button
               type="submit"
-              variant="primary"
+              variant="warning"
               size="sm"
               disabled={rerunning !== null}
-              aria-label={`Rerun ${selectedNode.job.name} with downstream`}
+              aria-label={`Rerun ${job.name} with downstream`}
               class="min-h-8 font-mono text-xs whitespace-nowrap"
             >
-              {rerunningSelected !== null && rerunningSelected.includeDownstream
-                ? "Rerunning…"
-                : "Rerun with downstream"}
+              {rerunningNode?.includeDownstream === true ? "Rerunning…" : "Rerun with downstream"}
             </Button>
           </form>
         {/if}

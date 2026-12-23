@@ -353,6 +353,24 @@ describe("RunWaterfall, CargoTimings, and /runs/[id] SSR", () => {
     assert.match(body, /1 failed/);
   });
 
+  it("gives a critical waterfall track one accent border and no competing border color", () => {
+    const jobs = [makeJob({ id: "1", name: "build" }), makeJob({ id: "2", name: "lint" })];
+    const { body } = render(runWaterfallComponent, {
+      props: {
+        embedded: true,
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, new Date()),
+        criticalPathJobIds: new Set(["1"]),
+        criticalPathActive: true,
+        onJumpToJob: () => {},
+      },
+    });
+    const tracks = body.match(/class="relative block h-3\.5[^"]*"/g) ?? [];
+    assert.equal(tracks.length, 2);
+    assert.match(tracks[0], /\bborder-accent\/50\b/);
+    assert.doesNotMatch(tracks[0], /\bborder-border-/);
+    assert.match(tracks[1], /\bborder-border-subtle\b/);
+  });
+
   it("renders CargoTimings with status, rebuilt crate names, and semantic tokens", () => {
     const { body } = render(cargoTimingsComponent, {
       props: {

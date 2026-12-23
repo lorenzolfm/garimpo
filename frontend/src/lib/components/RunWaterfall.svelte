@@ -14,6 +14,8 @@
     type WaterfallTimeline,
   } from "$lib/run-waterfall";
   import { jobStatusBadge, type JobView } from "$lib/runs";
+  import { NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
+  import { STATUS_DOT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     timeline: WaterfallTimeline;
@@ -60,20 +62,15 @@
 
   let activeIndex = $state(0);
   let listEl = $state<HTMLDivElement | undefined>(undefined);
-  let canScrollTop = $state(false);
-  let canScrollBottom = $state(false);
+  let verticalFades = $state.raw(NO_SCROLL_FADES);
   let groupOverrides = $state<Record<string, boolean>>({});
   const instanceId = $props.id();
 
-  function updateScrollCues() {
+  function updateScrollFades() {
     if (!embedded || !listEl) {
-      canScrollTop = false;
-      canScrollBottom = false;
       return;
     }
-    const maxScrollTop = listEl.scrollHeight - listEl.clientHeight;
-    canScrollTop = listEl.scrollTop > 1;
-    canScrollBottom = maxScrollTop - listEl.scrollTop > 1;
+    verticalFades = verticalScrollFades(listEl);
   }
 
   function isGroupExpanded(entry: GroupEntry): boolean {
@@ -135,30 +132,22 @@
   });
 
   $effect(() => {
-    void visibleItems.length;
-    if (!embedded || !listEl) {
-      return;
-    }
-    updateScrollCues();
-    if (typeof ResizeObserver === "undefined") {
+    void visibleItems;
+    updateScrollFades();
+  });
+
+  $effect(() => {
+    if (!embedded || !listEl || typeof ResizeObserver === "undefined") {
       return;
     }
     const observer = new ResizeObserver(() => {
-      updateScrollCues();
+      updateScrollFades();
     });
     observer.observe(listEl);
     return () => {
       observer.disconnect();
     };
   });
-
-  const barToneClasses: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    warning: "bg-status-warning-dot",
-    info: "bg-status-info-dot",
-    neutral: "bg-status-neutral-dot",
-  };
 
   function entryKey(entry: WaterfallEntry): string {
     return entry.kind === "group" ? `group:${entry.family}` : `job:${entry.row.job.id}`;
@@ -220,11 +209,13 @@
     data-waterfall-skipped-track={isSkipped ? "true" : undefined}
     class={[
       "relative block h-3.5 w-full overflow-hidden rounded-xs border",
-      isSkipped
-        ? "border-dashed border-border-default bg-surface-subtle"
-        : "border-border-subtle bg-surface-elevated",
+      isSkipped ? "border-dashed bg-surface-subtle" : "bg-surface-elevated",
+      isCritical
+        ? "border-accent/50"
+        : isSkipped
+          ? "border-border-default"
+          : "border-border-subtle",
       embedded && "col-span-2 row-start-2 2xl:col-span-1 2xl:col-start-2 2xl:row-start-1",
-      isCritical && "border-accent/50",
     ]}
   >
     {#if isSkipped}
@@ -240,7 +231,7 @@
         <span
           class={[
             "absolute inset-y-0 min-w-[3px] rounded-xs",
-            barToneClasses[tone],
+            STATUS_DOT_CLASSES[tone],
             isCritical && "ring-1 ring-accent",
           ]}
           style={`left: ${exec.leftPct}%; width: ${exec.widthPct}%;`}
@@ -250,7 +241,7 @@
   </span>
 {/snippet}
 
-{#snippet jobRowButton(row: WaterfallRow, rowIndex: number, displayName: string)}
+{#snippet jobRowButton(row: WaterfallRow, rowIndex: number, matrixLabel: string | null)}
   {@const stateLabel = jobStatusBadge(row.job).label}
   {@const selected = selectedJobId === row.job.id}
   {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
@@ -294,7 +285,6 @@
           ]
         : [selected && "ring-1 ring-accent/60", isCritical && "border-accent/60"]}
     >
-      {@const isMatrixChild = displayName !== row.job.name}
       <span
         class={embedded
           ? "grid min-h-6 w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2 " +
@@ -304,17 +294,17 @@
             "md:grid-cols-[minmax(0,16rem)_minmax(0,1fr)_14rem]"}
       >
         <span
-          data-waterfall-child-label={isMatrixChild ? "true" : undefined}
+          data-waterfall-child-label={matrixLabel !== null ? "true" : undefined}
           class={[
             embedded
               ? "col-start-1 row-start-1 flex min-w-0 items-center gap-1.5"
               : "flex min-w-0 items-center gap-2",
-            isMatrixChild && "pl-3",
+            matrixLabel !== null && "pl-3",
           ]}
         >
           <span
             aria-hidden="true"
-            class={["h-2 w-2 shrink-0 rounded-full", barToneClasses[row.tone]]}
+            class={["h-2 w-2 shrink-0 rounded-full", STATUS_DOT_CLASSES[row.tone]]}
           ></span>
           <span
             title={row.job.name}
@@ -323,7 +313,7 @@
               selected ? "font-semibold" : "font-medium",
             ]}
           >
-            {displayName}
+            {matrixLabel ?? row.job.name}
           </span>
           {#if !embedded}
             <span class="shrink-0 font-mono text-[11px] text-fg-muted">{stateLabel}</span>
@@ -355,11 +345,11 @@
   <div class="relative">
     <div
       bind:this={listEl}
-      onscroll={updateScrollCues}
+      onscroll={updateScrollFades}
       role="list"
       aria-label="Job execution timeline"
       class={embedded
-        ? "max-h-[50vh] space-y-1.5 overflow-y-auto pr-0.5"
+        ? "max-h-[50vh] scroll-py-6 space-y-1.5 overflow-y-auto pr-0.5"
         : "mt-3 max-h-[50vh] space-y-1.5 overflow-y-auto p-1"}
     >
       {#each timeline.entries as entry (entryKey(entry))}
@@ -476,23 +466,23 @@
           </div>
         {:else}
           {@const rowIndex = rowIndexByKey.get(`job:${entry.row.job.id}`) ?? 0}
-          {@render jobRowButton(entry.row, rowIndex, entry.row.job.name)}
+          {@render jobRowButton(entry.row, rowIndex, null)}
         {/if}
       {/each}
     </div>
-    {#if embedded && canScrollTop}
+    {#if embedded && verticalFades.showStartFade}
       <div
         aria-hidden="true"
         data-waterfall-overflow-top="true"
-        class="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-gradient-to-b from-surface
+        class="pointer-events-none absolute inset-x-0 top-0 z-10 h-6 bg-linear-to-b from-surface
                to-transparent"
       ></div>
     {/if}
-    {#if embedded && canScrollBottom}
+    {#if embedded && verticalFades.showEndFade}
       <div
         aria-hidden="true"
         data-waterfall-overflow-bottom="true"
-        class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-gradient-to-t
+        class="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-6 bg-linear-to-t
                from-surface to-transparent"
       ></div>
     {/if}

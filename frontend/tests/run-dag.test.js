@@ -343,6 +343,38 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /data-waterfall-dimmed="true"/);
   });
 
+  it("marks only the submitted docked rerun action as rerunning and disables both", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
+      makeJob({ id: "2", name: "publish", state: "cancelled", dependsOn: ["build-worker"] }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    for (const includeDownstream of [false, true]) {
+      const { body } = render(splitViewComponent, {
+        props: {
+          run: sampleRun,
+          jobs,
+          now,
+          timeline,
+          failedJob: jobs[0],
+          selectedJobId: "1",
+          rerunning: { kind: "job", id: "1", name: "build-worker", includeDownstream },
+          submitRerun: () => () => {},
+          onSelectJob: () => {},
+          onJumpToJob: () => {},
+        },
+      });
+      const submits = body.match(/<button[^>]*type="submit"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+      assert.equal(submits.length, 2);
+      assert.ok(submits.every((button) => /\sdisabled(?=[\s>=])/.test(button)));
+      assert.deepEqual(
+        submits.map((button) => button.includes("Rerunning…")),
+        [!includeDownstream, includeDownstream],
+      );
+    }
+  });
+
   it("omits docked rerun bar on succeeded runs and non-rerunnable skipped jobs", () => {
     const jobs = [
       makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
