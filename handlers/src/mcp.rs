@@ -480,7 +480,11 @@ async fn handle_post(
                 outcome = "ok",
                 "mcp call"
             );
-            jsonrpc_ok(id, &crate::mcp::tools::tools_list_json(token.scope), None)
+            jsonrpc_ok(
+                id,
+                &crate::mcp::tools::tools_list_json(crate::mcp::tools::Caller::of(&token)),
+                None,
+            )
         },
         "tools/call" => handle_tool_call(&state, &token, id, params).await,
         other => {
@@ -556,7 +560,9 @@ async fn handle_tool_call(
                 JSONRPC_FORBIDDEN,
                 format!(
                     "token cannot call '{tool_name}': {}",
-                    spec.kind.refusal(token.scope).unwrap_or("active write scope required")
+                    spec.kind
+                        .refusal(crate::mcp::tools::Caller::of(token))
+                        .unwrap_or("active write scope required")
                 ),
             )
         },
@@ -689,7 +695,8 @@ mod tests {
 
     #[test]
     fn every_tool_description_marks_logs_and_commit_messages_as_untrusted_text() {
-        let listed = crate::mcp::tools::tools_list_json(database::types::mcp::McpTokenScope::Write);
+        let listed =
+            crate::mcp::tools::tools_list_json(caller(database::types::mcp::McpTokenScope::Write));
         let tools = listed["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(
@@ -730,10 +737,63 @@ mod tests {
         }
     }
 
+    const fn caller(scope: database::types::mcp::McpTokenScope) -> crate::mcp::tools::Caller {
+        crate::mcp::tools::Caller { scope, loop_reads: None }
+    }
+
+    #[test]
+    fn a_loop_lists_only_the_tools_for_what_it_may_read() {
+        let analyst = database::types::mcp::McpTokenScope::Analyst;
+        let listed = |loop_reads| -> Vec<String> {
+            let caller = crate::mcp::tools::Caller { scope: analyst, loop_reads };
+            let mut tools: Vec<String> = crate::mcp::tools::tools_list_json(caller)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .filter(|tool| tool != "list_projects")
+                .collect();
+            tools.sort_unstable();
+            tools
+        };
+        let none = database::queries::loops::LoopReads::default();
+        assert_eq!(listed(Some(none)), [""; 0]);
+        for (read, tools) in [
+            (database::types::loops::LoopRead::Runs, &["get_run", "list_runs"][..]),
+            (database::types::loops::LoopRead::JobLogs, &["job_log"]),
+            (
+                database::types::loops::LoopRead::Tests,
+                &[
+                    "list_crashes",
+                    "list_fuzz_targets_and_runs",
+                    "list_mutation_runs",
+                    "list_schedules",
+                ],
+            ),
+            (
+                database::types::loops::LoopRead::Signals,
+                &[
+                    "get_project_observability",
+                    "list_signals",
+                    "query_logs",
+                    "query_metrics",
+                    "query_traces",
+                ],
+            ),
+            (database::types::loops::LoopRead::Insights, &["list_insights"]),
+        ] {
+            assert_eq!(listed(Some(none.with(read))), tools, "{read:?}");
+        }
+        let all = database::types::loops::LoopRead::ALL
+            .into_iter()
+            .fold(none, database::queries::loops::LoopReads::with);
+        assert_eq!(listed(Some(all)), listed(None));
+    }
+
     #[test]
     fn each_scope_lists_exactly_the_tools_it_can_call() {
         let listed = |scope| -> std::collections::BTreeSet<String> {
-            crate::mcp::tools::tools_list_json(scope)["tools"]
+            crate::mcp::tools::tools_list_json(caller(scope))["tools"]
                 .as_array()
                 .unwrap()
                 .iter()

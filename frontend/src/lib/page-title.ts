@@ -6,9 +6,13 @@ export const APP_TITLE = "garimpo";
 
 export const ROUTE_PAGE_TITLES: Readonly<Record<PageRouteId, string>> = {
   "/": "Overview",
+  "/inbox": "Inbox",
+  "/suggestions/[id]": "Suggestion",
   "/projects": "Projects",
   "/projects/[slug]": "Project Details",
   "/projects/[slug]/crashes/[artifactId]": "Crash Details",
+  "/projects/[slug]/loops": "Loops",
+  "/projects/[slug]/loops/[loop]": "Loop",
   "/projects/[slug]/mutants": "Mutants",
   "/projects/[slug]/fuzzing": "Fuzzing",
   "/projects/[slug]/observability": "Observability",

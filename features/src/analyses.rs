@@ -216,7 +216,7 @@ pub enum RequestOutcome {
     BudgetSpent(Spent),
 }
 
-async fn enqueue_within_budget(
+pub(crate) async fn enqueue_within_budget(
     connection: &mut database::WriteConnection<'_>,
     new: &database::queries::analyses::NewAnalysis,
 ) -> Result<RequestOutcome, database::Error> {

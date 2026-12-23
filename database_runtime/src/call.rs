@@ -25,6 +25,7 @@ pub(crate) enum ErrorType {
     ForeignKeyViolation,
     UnableToSendCommand,
     SerializationFailure,
+    Deadlock,
     ReadOnlyTransaction,
     RestrictViolation,
     NotNullViolation,
@@ -43,6 +44,9 @@ pub(crate) enum ErrorType {
 impl ErrorType {
     pub(crate) fn classify(refusal: &crate::error::Refusal) -> Self {
         match refusal {
+            crate::error::Refusal::Query(error) if crate::error::is_deadlock(error) => {
+                Self::Deadlock
+            },
             crate::error::Refusal::Query(diesel::result::Error::DatabaseError(kind, _)) => {
                 Self::refused(*kind)
             },
@@ -87,6 +91,7 @@ impl ErrorType {
             Self::ForeignKeyViolation => "foreign_key_violation",
             Self::UnableToSendCommand => "unable_to_send_command",
             Self::SerializationFailure => "serialization_failure",
+            Self::Deadlock => "deadlock_detected",
             Self::ReadOnlyTransaction => "read_only_transaction",
             Self::RestrictViolation => "restrict_violation",
             Self::NotNullViolation => "not_null_violation",
@@ -186,6 +191,15 @@ mod tests {
             (
                 refused(diesel::result::DatabaseErrorKind::SerializationFailure),
                 "serialization_failure",
+            ),
+            (
+                crate::error::Refusal::Query(crate::error::deadlock_as_serialization_failure(
+                    diesel::result::Error::DatabaseError(
+                        diesel::result::DatabaseErrorKind::Unknown,
+                        Box::new("deadlock detected".to_owned()),
+                    ),
+                )),
+                "deadlock_detected",
             ),
             (
                 refused(diesel::result::DatabaseErrorKind::ReadOnlyTransaction),

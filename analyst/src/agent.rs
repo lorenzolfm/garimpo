@@ -239,6 +239,7 @@ fn reported(harness: &str, usage: crate::harness::Usage) -> crate::proto::Harnes
         model: usage.model,
         input_tokens: usage.input_tokens,
         output_tokens: usage.output_tokens,
+        cost_microusd: usage.cost_microusd,
     }
 }
 

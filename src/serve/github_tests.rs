@@ -1510,7 +1510,10 @@ async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporte
     let job = database::types::JobId::try_from(job_id).unwrap();
     let deliver = |message| deliver_from_another_reporter(&harness, message);
     let deferred = deliver(features::github::ReportCheckRun::completed(job)).await.unwrap_err();
-    assert_eq!(deferred.to_string(), "waiting for an earlier job check run update");
+    assert_eq!(
+        deferred.downcast_ref(),
+        Some(&garimpo::outbox::Deferred("waiting for an earlier job check run update"))
+    );
     drop(blocked);
 
     let completed = wait_for_check_event(&harness.mock_state, "PATCH", "completed", &path).await;
@@ -8674,6 +8677,48 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
             assert_ne!(request.body["conclusion"], "neutral", "{request:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_the_run() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = harness.control_client().await;
+    declare_held_project(&harness, "gate", true).await;
+    let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &"1".repeat(40)).await;
+    let run_id = accepted_run_id(&pushed);
+    assert_run_held(&mut control, run_id).await;
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE SEQUENCE deliveries_tried;
+             CREATE FUNCTION fail_twice() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+               CASE nextval('deliveries_tried')
+                 WHEN 1 THEN
+                   RAISE EXCEPTION 'conflicted on purpose' USING ERRCODE = '40001';
+                 WHEN 2 THEN
+                   RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+                 ELSE
+                   RETURN NEW;
+               END CASE;
+             END $body$;
+             CREATE TRIGGER fail_twice BEFORE INSERT ON github_webhook_deliveries
+               FOR EACH ROW EXECUTE FUNCTION fail_twice();",
+        )
+        .await
+        .unwrap();
+
+    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run");
+    assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), run_id);
+
+    let tried = client.query_one("SELECT last_value FROM deliveries_tried", &[]).await.unwrap();
+    let tried: i64 = tried.get(0);
+    assert!(tried >= 3, "{tried}");
+    let released = assert_run_queued(&mut control, run_id).await;
+    assert!(released.activity.unwrap().released_at.is_some());
 }
 
 #[tokio::test]

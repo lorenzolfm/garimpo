@@ -19,7 +19,32 @@ pub(crate) enum ToolKind {
 }
 
 impl ToolKind {
-    pub(crate) const fn refusal(
+    const fn read(self) -> Option<database::types::loops::LoopRead> {
+        match self {
+            Self::ListRuns | Self::GetRun => Some(database::types::loops::LoopRead::Runs),
+            Self::JobLog => Some(database::types::loops::LoopRead::JobLogs),
+            Self::ListCrashes
+            | Self::ListSchedules
+            | Self::ListFuzzTargetsAndRuns
+            | Self::ListMutationRuns => Some(database::types::loops::LoopRead::Tests),
+            Self::GetProjectObservability | Self::Signal(_) => {
+                Some(database::types::loops::LoopRead::Signals)
+            },
+            Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
+            Self::ListProjects | Self::ListWorkers | Self::Write(_) => None,
+        }
+    }
+
+    pub(crate) fn refusal(self, caller: Caller) -> Option<&'static str> {
+        if let (Some(reads), Some(read)) = (caller.loop_reads, self.read())
+            && !reads.allows(read)
+        {
+            return Some("this loop may not read that");
+        }
+        self.refusal_of_scope(caller.scope)
+    }
+
+    const fn refusal_of_scope(
         self,
         scope: database::types::mcp::McpTokenScope,
     ) -> Option<&'static str> {
@@ -30,6 +55,18 @@ impl ToolKind {
             Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
             _ => None,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Caller {
+    pub(crate) scope: database::types::mcp::McpTokenScope,
+    pub(crate) loop_reads: Option<database::queries::loops::LoopReads>,
+}
+
+impl Caller {
+    pub(crate) const fn of(token: &database::queries::mcp_tokens::AuthenticatedMcpToken) -> Self {
+        Self { scope: token.scope, loop_reads: token.loop_reads }
     }
 }
 
@@ -706,11 +743,11 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     }
 }
 
-pub(crate) fn tools_list_json(scope: database::types::mcp::McpTokenScope) -> serde_json::Value {
+pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
     let tools: Vec<serde_json::Value> = TOOLS
         .iter()
         .copied()
-        .filter(|spec| spec.kind.refusal(scope).is_none())
+        .filter(|spec| spec.kind.refusal(caller).is_none())
         .map(|spec| {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
@@ -1929,7 +1966,7 @@ pub(crate) async fn execute(
     if let ToolKind::Write(tool) = kind {
         return execute_write(state, token, tool, raw_arguments).await;
     }
-    if kind.refusal(token.scope).is_some() {
+    if kind.refusal(Caller::of(token)).is_some() {
         return Err(ToolCallError::Forbidden);
     }
     let arguments = match raw_arguments {

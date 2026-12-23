@@ -332,6 +332,13 @@ mod tests {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }
 
+    fn lock_timeout() -> database::Error {
+        database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new("canceling statement due to lock timeout".to_owned()),
+        ))
+    }
+
     #[tokio::test]
     async fn a_database_error_is_a_status_for_what_the_client_can_do_and_says_no_more() {
         let unavailable =
@@ -346,6 +353,7 @@ mod tests {
         );
         let internal = (axum::http::StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         let cases = [
+            (lock_timeout(), conflicted),
             (
                 database::Error::Pool(database::PoolError::Timeout(
                     deadpool::managed::TimeoutType::Wait,

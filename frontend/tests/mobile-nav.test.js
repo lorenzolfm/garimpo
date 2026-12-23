@@ -127,7 +127,7 @@ describe("responsive header layout", () => {
     );
     assert.match(body, /aria-label="Quick jump to section"/);
 
-    // Desktop primary nav renders six inline links plus the More menu button (closed in SSR)
+    // Desktop primary nav renders seven inline links plus the More menu button (closed in SSR)
     const primaryNavMatch = body.match(/<nav aria-label="Primary"[^>]*>([\s\S]*?)<\/nav>/);
     assert.ok(primaryNavMatch, "expected Primary nav landmark");
     const primaryLinks = [...primaryNavMatch[1].matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(
@@ -135,6 +135,7 @@ describe("responsive header layout", () => {
     );
     assert.deepEqual(primaryLinks, [
       "/",
+      "/inbox",
       "/projects",
       "/machines",
       "/runs",
@@ -148,8 +149,13 @@ describe("responsive header layout", () => {
           '<button[^>]*id="desktop-more-menu-button"',
           '[^>]*aria-haspopup="menu"',
           '[^>]*aria-expanded="false"',
+          "[^>]*>\\s*<span>More</span>",
         ].join(""),
       ),
+    );
+    assert.doesNotMatch(
+      primaryNavMatch[1],
+      /<button[^>]*id="desktop-more-menu-button"[^>]*data-active="true"/,
     );
     assert.doesNotMatch(body, /(?:id|aria-controls)="desktop-more-menu"/);
 
@@ -184,7 +190,8 @@ describe("responsive header layout", () => {
       /<main[^>]*id="main-content"[^>]*class="[^"]*\bpx-4\b[^"]*\bsm:px-6\b[^"]*\blg:px-8\b[^"]*"/,
     );
 
-    // Mobile toggle button renders with 44x44px size, ARIA attributes, and lg:hidden
+    // Mobile toggle button renders with 44x44px size, ARIA attributes, lg:hidden, and an icon
+    // that the shared Button padding can't squash
     assert.match(
       body,
       new RegExp(
@@ -194,6 +201,7 @@ describe("responsive header layout", () => {
           '[^>]*aria-controls="mobile-primary-nav"',
           '[^>]*aria-label="Open navigation menu"',
           '[^>]*class="[^"]*\\bh-11\\b[^"]*\\bw-11\\b[^"]*\\blg:hidden\\b[^"]*"',
+          '[^>]*>(?:\\s|<!--.*?-->)*<svg[^>]*class="[^"]*\\bw-5 shrink-0\\b[^"]*"',
         ].join(""),
       ),
     );
@@ -212,7 +220,17 @@ describe("responsive header layout", () => {
     assert.match(body, /<h1\b[^>]*>\s*Change Password\s*<\/h1>/);
     assert.equal(body.match(/aria-label="Admin sections"/g)?.length, 1);
     assert.match(body, /<a[^>]*href="\/admin\/password"[^>]*aria-current="page"/);
-    assert.match(body, /<button[^>]*id="desktop-more-menu-button"[^>]*data-active="true"/);
+    assert.match(
+      body,
+      new RegExp(
+        [
+          '<button[^>]*id="desktop-more-menu-button"',
+          '[^>]*aria-label="Admin, more sections"',
+          '[^>]*data-active="true"',
+          "[^>]*>\\s*<span>Admin</span>",
+        ].join(""),
+      ),
+    );
   });
 
   it("shows Password change required in mobile sub-bar with Sign out on top", async () => {
@@ -245,7 +263,8 @@ describe("responsive header layout", () => {
         [
           '<button[^>]*type="submit"',
           '[^>]*class="[^"]*\\bmin-h-11\\b[^"]*\\bsm:min-h-9\\b[^"]*"[^>]*>',
-          "\\s*Sign out\\s*</button>",
+          "(?:<!---->)?\\s*Sign out\\s*(?:<!---->)?",
+          "</button>",
         ].join(""),
       ),
     );
