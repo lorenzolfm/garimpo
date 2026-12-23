@@ -4,6 +4,7 @@ import type {
   AnalysisStateName,
   AnalysisTriggerName,
 } from "$lib/analyses";
+import type { DesignScreenView, DesignView } from "$lib/design-canvas";
 
 export const LOOP_NAME_MAX_LENGTH = 80;
 export const PROSE_MAX_LENGTH = 2000;
@@ -35,8 +36,14 @@ export const CONTEXT_KINDS = [
   { id: "link", label: "Link" },
   { id: "note", label: "Note" },
   { id: "instruction", label: "Instruction" },
+  { id: "design_system", label: "Design system" },
 ] as const;
 export type ContextKindName = (typeof CONTEXT_KINDS)[number]["id"];
+export type WritableContextKindName = Exclude<ContextKindName, "design_system">;
+export const WRITABLE_CONTEXT_KINDS = CONTEXT_KINDS.filter(
+  (kind): kind is Extract<typeof kind, { id: WritableContextKindName }> =>
+    kind.id !== "design_system",
+);
 
 export const INBOX_TRAYS = [
   { id: "needs-you", label: "Needs you" },
@@ -78,6 +85,15 @@ export interface LoopSettingsView {
   reads: LoopReadName[];
   runsPerWeekMax: number;
   tokensPerWeekMax: number;
+  pageUrl: string | null;
+  template: string | null;
+  tour: TourPageView[];
+}
+
+export interface TourPageView {
+  url: string;
+  label: string;
+  isCompetitor: boolean;
 }
 
 export interface LoopRunView {
@@ -159,6 +175,24 @@ export interface SuggestionSignalView {
   observedValue: number;
   windowStart: string | null;
   windowEnd: string | null;
+  points: ChartPointView[];
+}
+
+export interface SuggestionPageView {
+  url: string;
+  label: string;
+  isCompetitor: boolean;
+  note: string;
+  screen: DesignScreenView;
+  capturedAt: string | null;
+  item: { area: string; element: string; detail: string } | null;
+  measure: { name: string; value: number } | null;
+}
+
+export interface ComparedRowView {
+  aspect: string;
+  ours: string;
+  theirs: string;
 }
 
 export interface SuggestionRunView {
@@ -177,12 +211,15 @@ export interface SuggestionDetailView {
   chosen: number | null;
   signals: SuggestionSignalView[];
   runs: SuggestionRunView[];
+  pages: SuggestionPageView[];
+  comparison: ComparedRowView[];
   events: { state: SuggestionStateName; at: string | null }[];
   issueFooter: string;
   repository: string;
   canFile: boolean;
   beingStarted: boolean;
   startWasInterrupted: boolean;
+  design: DesignView | null;
 }
 
 export const NEW_LOOP: Readonly<LoopSettingsView> = {
@@ -192,17 +229,211 @@ export const NEW_LOOP: Readonly<LoopSettingsView> = {
   reads: ["runs", "job_logs", "insights"],
   runsPerWeekMax: 3,
   tokensPerWeekMax: 5_000_000,
+  pageUrl: null,
+  template: null,
+  tour: [],
 };
 
-export const TRUSTWORTHY_TESTS: Readonly<LoopSettingsView> = {
-  ...NEW_LOOP,
-  name: "Trustworthy tests",
-  objective:
-    "Keep the test suite trustworthy. Look for tests that fail and then pass without a change, " +
-    "failures that nobody could act on, and slow tests that prove little. Suggest the change " +
-    "that lets people believe a red run again.",
-  reads: ["runs", "job_logs", "tests", "insights"],
+export const TOUR_PAGES_MAX = 8;
+export const OWN_LOOP = "own";
+export const REDESIGN_TEMPLATE = "better-page";
+const REDESIGN_OBJECTIVE_MAX_LENGTH = 1_000;
+
+export const LOOP_TEMPLATE_AREAS = [
+  { id: "product", label: "Product" },
+  { id: "growth", label: "Growth" },
+  { id: "engineering", label: "Engineering" },
+] as const;
+export type LoopTemplateAreaName = (typeof LOOP_TEMPLATE_AREAS)[number]["id"];
+
+export type LoopTemplatePagesName =
+  "unused" | "optional" | "needed" | "needed_with_competitors" | "redesigned";
+
+export interface LoopTemplateView {
+  slug: string;
+  area: LoopTemplateAreaName;
+  purpose: string;
+  evidence: string;
+  pages: LoopTemplatePagesName;
+  settings: LoopSettingsView;
+}
+
+export function templatesByArea(templates: readonly LoopTemplateView[]) {
+  return LOOP_TEMPLATE_AREAS.map((area) => ({
+    ...area,
+    templates: templates.filter((template) => template.area === area.id),
+  })).filter((area) => area.templates.length > 0);
+}
+
+export function chosenTemplate(
+  templates: readonly LoopTemplateView[],
+  query: URLSearchParams,
+): { slug: string; template: LoopTemplateView | null; settings: LoopSettingsView } | null {
+  const slug = query.get("template");
+  const template = templates.find((candidate) => candidate.slug === slug) ?? null;
+  if (slug === null || (template === null && slug !== OWN_LOOP)) {
+    return null;
+  }
+  const settings = { ...(template?.settings ?? NEW_LOOP) };
+  if (template?.pages === "redesigned") {
+    const page = query.get("page") ?? "";
+    const wish = query.get("objective")?.trim() ?? "";
+    settings.pageUrl = page.startsWith("https://") ? page : null;
+    settings.objective = [settings.objective, wish]
+      .filter((text) => text !== "")
+      .join("\n\n")
+      .slice(0, PROSE_MAX_LENGTH);
+  }
+  return { slug, template, settings };
+}
+
+export function redesignHref(
+  projectSlug: string,
+  pageUrl: string,
+  suggestion: Pick<SuggestionView, "title" | "problem">,
+): string {
+  const query = new URLSearchParams({
+    template: REDESIGN_TEMPLATE,
+    page: pageUrl,
+    objective: `Solve this: ${suggestion.title}\n\n${suggestion.problem}`.slice(
+      0,
+      REDESIGN_OBJECTIVE_MAX_LENGTH,
+    ),
+  });
+  return `/projects/${projectSlug}/loops?${query}#new-loop`;
+}
+
+type Asks = "no" | "optional" | "required";
+
+export function pagesAsked(
+  pages: LoopTemplatePagesName | null,
+  settings: Pick<LoopSettingsView, "pageUrl" | "tour">,
+): { redesign: Asks; own: Asks; competitors: Asks } {
+  const has = {
+    redesign: settings.pageUrl !== null,
+    own: settings.tour.length > 0,
+    competitors: settings.tour.some((page) => page.isCompetitor),
+  };
+  const asks: Record<LoopTemplatePagesName | "any", Record<keyof typeof has, Asks>> = {
+    any: { redesign: "optional", own: "optional", competitors: "optional" },
+    unused: { redesign: "no", own: "no", competitors: "no" },
+    optional: { redesign: "no", own: "optional", competitors: "no" },
+    needed: { redesign: "no", own: "required", competitors: "no" },
+    needed_with_competitors: { redesign: "no", own: "required", competitors: "required" },
+    redesigned: { redesign: "required", own: "no", competitors: "no" },
+  };
+  const asked = asks[pages ?? "any"];
+  const shown = (field: keyof typeof has): Asks =>
+    asked[field] === "no" && has[field] ? "optional" : asked[field];
+  return { redesign: shown("redesign"), own: shown("own"), competitors: shown("competitors") };
+}
+
+export function tourText(tour: readonly TourPageView[], isCompetitor: boolean): string {
+  return tour
+    .filter((page) => page.isCompetitor === isCompetitor)
+    .map((page) => `${page.url} | ${page.label}`)
+    .join("\n");
+}
+
+function labelOfPage(url: URL, isCompetitor: boolean): string {
+  const place = url.pathname === "/" ? "" : url.pathname.replace(/\/$/, "");
+  const label = isCompetitor ? `${url.hostname}${place}` : place || "Home";
+  return label.slice(0, LOOP_NAME_MAX_LENGTH);
+}
+
+export function readTour(own: string, competitors: string): TourPageView[] | string {
+  const tour: TourPageView[] = [];
+  for (const [text, isCompetitor] of [
+    [own, false],
+    [competitors, true],
+  ] as const) {
+    for (const line of text.split("\n").map((raw) => raw.trim())) {
+      if (line === "") {
+        continue;
+      }
+      const [address, ...rest] = line.split("|");
+      const url = address.trim();
+      if (!url.startsWith("https://") || /\s/.test(url) || !URL.canParse(url)) {
+        return `Write each page as https://address | Name, one on each line. Check "${line}".`;
+      }
+      const label = rest.join("|").trim() || labelOfPage(new URL(url), isCompetitor);
+      if (label.length > LOOP_NAME_MAX_LENGTH) {
+        return `The name of a page has at most ${LOOP_NAME_MAX_LENGTH} characters.`;
+      }
+      if (tour.some((page) => page.url === url)) {
+        return `The page ${url} is in the list twice.`;
+      }
+      tour.push({ url, label, isCompetitor });
+    }
+  }
+  if (tour.length > TOUR_PAGES_MAX) {
+    return `A loop visits at most ${TOUR_PAGES_MAX} pages, with those of competitors.`;
+  }
+  if (tour.length > 0 && tour.every((page) => page.isCompetitor)) {
+    return "Add a page of this product to compare the competitors with.";
+  }
+  return tour;
+}
+
+const PAGE_MEASURES: Record<string, { label: string; unit: string }> = {
+  ttfb_ms: { label: "Time to first byte", unit: " ms" },
+  fcp_ms: { label: "First contentful paint", unit: " ms" },
+  lcp_ms: { label: "Largest contentful paint", unit: " ms" },
+  cls: { label: "Layout shift", unit: "" },
+  load_ms: { label: "Load time", unit: " ms" },
+  blocking_ms: { label: "Blocking time", unit: " ms" },
+  requests: { label: "Requests", unit: "" },
+  transfer_kb: { label: "Transferred", unit: " KB" },
+  script_kb: { label: "Scripts", unit: " KB" },
+  style_kb: { label: "Styles", unit: " KB" },
+  image_kb: { label: "Images", unit: " KB" },
+  font_kb: { label: "Fonts", unit: " KB" },
+  dom_elements: { label: "Elements", unit: "" },
 };
+
+export function measureText(measure: { name: string; value: number }): string {
+  const { label, unit } = PAGE_MEASURES[measure.name] ?? { label: measure.name, unit: "" };
+  return `${label}: ${measure.value.toLocaleString("en-US", { maximumFractionDigits: 3 })}${unit}`;
+}
+
+export function formatPoint(value: number): string {
+  const isLarge = Math.abs(value) >= 10_000;
+  return new Intl.NumberFormat("en-US", {
+    notation: isLarge ? "compact" : "standard",
+    maximumSignificantDigits: 4,
+  }).format(value);
+}
+
+export interface ChartPointView {
+  at: string;
+  value: number;
+}
+
+export function chartOf(points: readonly ChartPointView[], width: number, height: number) {
+  if (points.length < 2) {
+    return null;
+  }
+  const times = points.map((point) => Date.parse(point.at));
+  const values = points.map((point) => point.value);
+  const [first, last] = [times[0], times[times.length - 1]];
+  const steps = times.slice(1).map((time, index) => time - times[index]);
+  const usual = [...steps].sort((one, other) => one - other)[Math.floor(steps.length / 2)];
+  const low = Math.min(0, ...values);
+  const high = Math.max(0, ...values);
+  const span = high - low || 1;
+  const placed = points.map((point, index) => ({
+    ...point,
+    x: ((times[index] - first) / (last - first || 1)) * width,
+    y: height - ((point.value - low) / span) * height,
+  }));
+  const path = placed
+    .map(({ x, y }, index) => {
+      const isGap = index === 0 || steps[index - 1] > usual * 1.5;
+      return `${isGap ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
+    })
+    .join("");
+  return { placed, path, low, high, zeroY: height + (low / span) * height };
+}
 
 type Tone = "ok" | "error" | "warning" | "info" | "neutral";
 

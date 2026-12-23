@@ -1,0 +1,225 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** make the `image` job reuse compiled dependencies on every push where Cargo.lock is unchanged, and always compile the current source.\n\n**Start:** compare the `image` log of run `0198c000-0000-7000-8000-000000000024` (miss on `commit-1ff1de77`, 798 s compile) with run `0198c000-0000-7000-8000-000000000017` (hit on `Cargo.lock-4be1`, step `[build 3/6]` CACHED). Find where the cache key is set and why it differs between runs. The command shown is `docker build --cache-from cache/panfold .`.\n\n**Constraints:** every check stays. The image must contain code from the commit being built. First confirm whether the fast runs did.\n\n**Done when:** two pushes in a row with different source and the same Cargo.lock both hit the dependency cache, both compile panfold's own crates, and `image` is far below 838 s.",
+            "impact": "Saves up to about 12 minutes per push when Cargo.lock has not changed. The real figure depends on how long panfold's own code takes to compile.",
+            "risk": "The fast runs show the whole `cargo build --release` step as CACHED. Check that this did not ship a binary built from older code.",
+            "risk_level": "medium",
+            "scope": "The image build file and the cache key setup in CI. Small to medium work.",
+            "summary": "Build dependencies in their own image layer, keyed on Cargo.lock, and save it under that key. Compile panfold's own code on every push.",
+            "title": "Do it once: cache dependencies by Cargo.lock"
+          },
+          {
+            "brief": "**Goal:** stop `image` from compiling all 214 crates on each push.\n\n**Start:** the `image` log of run `0198c000-0000-7000-8000-000000000024` shows a 798 s release compile after a cache miss. Try a BuildKit cache mount for Cargo's registry and target folder, or sccache with storage that outlives a build.\n\n**Constraints:** every check stays. The image must be built from the current commit. Set a size limit and a way to clear the cache.\n\n**Done when:** a push that changes only panfold's source compiles only what changed, and `image` is far below 838 s.",
+            "impact": "Could save most of the 12 minutes, including part of the time when Cargo.lock changes. Not measured.",
+            "risk": "The cache grows and can go stale or break. A new worker starts empty.",
+            "risk_level": "medium",
+            "scope": "The image build file and storage on the `builder` worker. Medium work.",
+            "summary": "Keep Cargo's registry and build output (or an sccache store) on the builder across commits, so only changed crates compile.",
+            "title": "Do it once: keep a compile cache between builds"
+          }
+        ],
+        "problem": "A typical push takes 18.5 minutes because `image` recompiles 214 crates. In the slow run of 22 Dec, `image` took 838 s, the log said `no entry for key commit-1ff1de77`, and `cargo build --release` took 798 s. In the fast run of 20 Dec, `image` took 95 s with a hit on `Cargo.lock-4be1`. The same kind of miss shows in a run of 16 Dec. Everyone who pushes waits about 12 minutes longer.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "Typical slow push, 1109 s running. image 838 s (cache miss), then test 262 s. clippy 138 s and audit 21 s run alongside.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          },
+          {
+            "note": "Fast push, 366 s running. image 95 s (cache hit on Cargo.lock-4be1), then test 262 s.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000017"
+          },
+          {
+            "note": "The other fast push, 366 s. image 95 s with the same Cargo.lock key hit.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000009"
+          },
+          {
+            "note": "16 Dec push. image log shows a miss on commit-c4ca4238 and a 757 s compile.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000001"
+          }
+        ],
+        "signals": [],
+        "title": "Image build misses its cache on most pushes"
+      },
+      {
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** run `test` at the same time as `image`, `clippy` and `audit`.\n\n**Start:** the pipeline definition, where `test` lists `image` under its dependencies. See run `0198c000-0000-7000-8000-000000000024`.\n\n**Constraints:** all four jobs still run and each still fails the run on error. If anything later needs both a built image and passing tests, make that step depend on both.\n\n**Done when:** `test` starts within seconds of `image` on a push, and the run's total is close to the longest single job. Check that `image` and `test` have not slowed down much.",
+            "impact": "Saves about 4.4 minutes on a slow push (about 18.5 to 14 minutes) and about 1.5 minutes on a fast one (about 6 to 4.5), if job times hold.",
+            "risk": "`test` and `image` would share the `builder` worker and could slow each other. A failed image build would no longer stop the tests from running.",
+            "risk_level": "low",
+            "scope": "One line or so in the pipeline definition. Very small work.",
+            "summary": "Remove `test`'s dependency on `image`.",
+            "title": "Same time: start tests with the other jobs"
+          },
+          {
+            "brief": "**Goal:** remove `test`'s wait on `image`, then shorten `test` without running fewer tests.\n\n**Start:** `test` runs `cargo nextest run` (611 tests, 9 binaries, 250 s of testing) in run `0198c000-0000-7000-8000-000000000024`. Look at nextest's partition option, and build the test binaries once for all parts.\n\n**Constraints:** all 611 tests still run on every push, and any failure fails the run.\n\n**Done when:** the parts add up to 611 tests and the slowest part is clearly shorter than 262 s. If not, keep only the dependency change.",
+            "impact": "Saves the same as above. Once the image cache works, `test` (262 s) is the longest job, and two even parts could save up to about 2 more minutes.",
+            "risk": "With one worker seen, parts may compete for cores and each may compile the tests again, which could erase the gain.",
+            "risk_level": "medium",
+            "scope": "The pipeline definition and the test commands. Small to medium work.",
+            "summary": "Remove the dependency, then split the 611 tests in 9 binaries into two or more jobs that run side by side.",
+            "title": "Same time: also split the test run"
+          }
+        ],
+        "problem": "`test` depends on `image`, and its own log says it `does not use the image`. So the two longest jobs run one after the other. In the slow run of 22 Dec, `test` started only when `image` ended, then took 262 s. In the fast run it waited 95 s. Every push pays this.",
+        "recommended": 0,
+        "runs": [
+          {
+            "note": "test starts at 21:24:45, when image ends, and takes 262 s. Its log says it does not use the image.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000024"
+          },
+          {
+            "note": "Even with a cache hit, test waits the 95 s of image before its 262 s.",
+            "run_public_id": "0198c000-0000-7000-8000-000000000017"
+          }
+        ],
+        "signals": [],
+        "title": "Tests wait for an image they don't use"
+      }
+    ],
+    "summary": "Most pushes take about 18 minutes, and two took about 6 (19 of 21 push runs were slow in the list I read). The difference is the image build: 838 s in the slow run I compared, 95 s in the fast one. The slow image logs I opened miss the cache under a per-commit key, and the two fast ones hit a key based on Cargo.lock. On top of that, `test` waits for `image` without using it. I saw no real wait for a worker: 4 s on each push run.\n\nNot about speed, but please look soon: `cargo audit` reports a high-severity flaw (RUSTSEC-2099-0001, panparser 0.3.1, fixed in 0.3.4 or later). The job still passes because it ends in `|| true`. I saw this in the audit logs of the runs of 22 Dec at 00:10 and 21:10."
+  },
+  "calls": [
+    {
+      "arguments": {
+        "limit": 50,
+        "project": "panfold"
+      },
+      "result_id": null,
+      "tool": "list_runs"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000024"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000017"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000023"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000009"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000242"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000172"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000244"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000243"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000232"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000092"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000211"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000241"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0003-7000-8000-000000000032"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000212"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "job_id": "0198c000-0001-7000-8000-000000000012"
+      },
+      "result_id": null,
+      "tool": "job_log"
+    },
+    {
+      "arguments": {
+        "run_id": "0198c000-0000-7000-8000-000000000021"
+      },
+      "result_id": null,
+      "tool": "get_run"
+    }
+  ],
+  "drawn": [],
+  "input_tokens": 158018,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Tests wait for an image they don't use",
+      "Image build misses its cache on most pushes"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 7252,
+  "pages": [],
+  "template": "ci-speed",
+  "upstream": []
+}

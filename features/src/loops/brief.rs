@@ -2,6 +2,9 @@ pub const TITLE_CHARS_MAX: usize = 256;
 pub const BODY_BYTES_MAX: usize = 60_000;
 pub const LABEL: &str = "garimpo-loop";
 
+const FENCE_MIN: usize = 3;
+const REMARKS_BYTES_MAX: usize = 6_000;
+const SECTION_BYTES_MAX: usize = 64;
 const ZERO_WIDTH_SPACE: char = '\u{200b}';
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,7 +98,181 @@ fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&s
             sentinel::render::code(&signal.query)
         ));
     }
+    lines.extend(detail.pages.iter().map(|page| cited_page(detail, page, base_url)));
+    if let Some(design) = &detail.design {
+        lines.push(format!(
+            "- <{}>, as it was {}{}",
+            design.page.url.as_str(),
+            sentinel::render::when(design.page.captured_at),
+            screens(detail, design, None, base_url)
+        ));
+        let system = crate::designs::System::stored(&design.page.system_json);
+        lines.extend(system.inconsistencies.iter().map(|text| format!("- {}", line(text))));
+    }
     lines.join("\n")
+}
+
+fn cited_page(
+    detail: &database::queries::suggestions::Detail,
+    page: &database::queries::tours::PageEvidence,
+    base_url: Option<&str>,
+) -> String {
+    let size = page.viewport.label();
+    let screen = base_url.map_or_else(
+        || size.to_owned(),
+        |base| {
+            let id = *detail.listed.suggestion.public_id;
+            format!("[{size}]({base}/suggestions/{id}/screens/{})", *page.screen_public_id)
+        },
+    );
+    let mut text = format!(
+        "- {}\n  <{}>, {screen}, as it was {}",
+        line(&page.note),
+        page.url.as_str(),
+        sentinel::render::when(page.captured_at)
+    );
+    if let Some(item) = page.finding_json.as_ref().map(crate::tours::Item::stored) {
+        crate::designs::add(
+            &mut text,
+            format_args!(
+                "\n  {}: {}: {}",
+                item.area.label(),
+                sentinel::render::code(&item.element),
+                line(&item.detail)
+            ),
+        );
+    }
+    if let Some(measured) = page.measured() {
+        crate::designs::add(
+            &mut text,
+            format_args!("\n  {} was {}", measured.measure.label(), measured.observed),
+        );
+    }
+    text
+}
+
+fn comparison(detail: &database::queries::suggestions::Detail) -> String {
+    let rows = crate::tours::stored_comparison(&detail.listed.suggestion.comparison_json);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let cell = |text: &str| line(text).replace('|', "\\|");
+    let mut table = String::from("| | This project | Competitors |\n| --- | --- | --- |\n");
+    for row in rows {
+        crate::designs::add(
+            &mut table,
+            format_args!(
+                "| {} | {} | {} |\n",
+                cell(&row.aspect),
+                cell(&row.ours),
+                cell(&row.theirs)
+            ),
+        );
+    }
+    table
+}
+
+fn screens(
+    detail: &database::queries::suggestions::Detail,
+    design: &database::queries::designs::Design,
+    version_id: Option<database::types::DesignVersionId>,
+    base_url: Option<&str>,
+) -> String {
+    let Some(base) = base_url else {
+        return String::new();
+    };
+    let id = *detail.listed.suggestion.public_id;
+    let links: Vec<String> = design
+        .screens_of(version_id)
+        .map(|screen| {
+            let name = screen.viewport.label();
+            format!("[{name}]({base}/suggestions/{id}/screens/{})", *screen.public_id)
+        })
+        .collect();
+    format!(" ({})", links.join(", "))
+}
+
+fn fenced(language: &str, code: &str) -> String {
+    let longest = code.split(|found| found != '`').map(str::len).max().unwrap_or_default();
+    let fence = "`".repeat(FENCE_MIN.max(longest + 1));
+    format!("{fence}{language}\n{code}\n{fence}")
+}
+
+fn remarks(
+    design: &database::queries::designs::Design,
+    id: database::types::DesignVersionId,
+) -> String {
+    let mut out = String::new();
+    for comment in design.comments_on(None).chain(design.comments_on(Some(id))) {
+        let place = if comment.version_id.is_some() { "this design" } else { "the page today" };
+        let part = crate::designs::place(comment.region);
+        let size = comment.viewport.label();
+        let remark = format!("- On {place}, {size}, {part}: {}\n", line(&comment.body));
+        if out.len() + remark.len() > REMARKS_BYTES_MAX {
+            out.push_str("- More comments are in garimpo.\n");
+            break;
+        }
+        out.push_str(&remark);
+    }
+    out
+}
+
+fn design(
+    body: &mut String,
+    detail: &database::queries::suggestions::Detail,
+    design: &database::queries::designs::Design,
+    version: &database::queries::designs::DesignVersion,
+    base_url: Option<&str>,
+) {
+    let mut text = format!(
+        "Version {} of this design{}.\n\n{}\n\n- It improves: {}\n- Accessibility checks: {}",
+        *version.number,
+        screens(detail, design, Some(version.id), base_url),
+        quiet(&version.rationale),
+        crate::designs::goals(version.improves).join(", "),
+        if version.accessible { "passed" } else { "failed" }
+    );
+    for finding in crate::designs::stored_findings(&version.findings_json) {
+        crate::designs::add(
+            &mut text,
+            format_args!(
+                "\n  - {}: {}: {}",
+                finding.check.label(),
+                sentinel::render::code(&finding.element),
+                line(&finding.detail)
+            ),
+        );
+    }
+    section(body, "Design", &text);
+    let remarks = remarks(design, version.id);
+    if !remarks.is_empty() {
+        section(body, "Comments", &remarks);
+    }
+}
+
+#[must_use]
+pub fn draft_design(
+    detail: &database::queries::suggestions::Detail,
+    of: &database::queries::designs::Design,
+    version: &database::queries::designs::DesignVersion,
+    base_url: Option<&str>,
+) -> Draft {
+    let chosen = usize::try_from(*version.position)
+        .unwrap_or_else(|_| unreachable!("a position isn't negative"));
+    let Draft { title, mut body } = draft(detail, chosen, base_url);
+    design(&mut body, detail, of, version, base_url);
+    let code = format!(
+        "This is a static sketch of the result. Build it with the project's own components.\n\n\
+         {}\n\n{}",
+        fenced("html", &version.html),
+        fenced("css", &version.css)
+    );
+    if body.len() + code.len() + SECTION_BYTES_MAX <= BODY_BYTES_MAX {
+        section(&mut body, "HTML and CSS", &code);
+    } else {
+        section(&mut body, "HTML and CSS", "Too long for an issue: copy them from garimpo.");
+    }
+    Draft { title, body }
 }
 
 #[must_use]
@@ -109,6 +286,10 @@ pub fn draft(
     let mut body = String::new();
     section(&mut body, "Problem", &quiet(&suggestion.problem));
     section(&mut body, "Evidence", &evidence(detail, base_url));
+    let comparison = comparison(detail);
+    if !comparison.is_empty() {
+        section(&mut body, "Compared with competitors", &comparison);
+    }
     let plan = format!(
         "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
         line(option.title.as_str()),

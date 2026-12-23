@@ -52,6 +52,8 @@
     isRerunnableJob,
     isTerminalRun,
     groupWaitReasons,
+    jobStatusBadge,
+    hasCodeRuleWaitReason,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -218,6 +220,7 @@
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const waitingJobs = $derived(queuedWaitJobs(jobs));
+  const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -817,7 +820,7 @@
       syncJobUrl(job.id);
     }
     if (announce) {
-      statusAnnouncement = `Selected job ${job.name} (${jobStateLabel(job.state)}).`;
+      statusAnnouncement = `Selected job ${job.name} (${jobStatusBadge(job).label}).`;
     }
   }
 
@@ -1320,12 +1323,16 @@
       {/snippet}
     </AlertBanner>
   {/if}
+  {#snippet manageMachinesAction()}
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
+  {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
         ? `Job ${waitingJobs[0].name} is waiting for a worker`
         : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">
@@ -1390,6 +1397,7 @@
 
   {#if runSummaryItems.length > 0}
     <RunSummaryPanel
+      {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
@@ -1621,6 +1629,7 @@
   )}
     {@const active = selectedJobEntry?.job.id === job.id}
     {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    {@const jobBadge = jobStatusBadge(job)}
     <Button
       type="button"
       variant="plain"
@@ -1643,17 +1652,13 @@
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
           {displayName}
         </span>
-        <StatusBadge
-          tone={stateTone(job.state)}
-          label={job.waitsForDeployWorker
-            ? "Waiting for a deploy worker"
-            : jobStateLabel(job.state)}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
       </div>
       <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
         <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+        {#if job.replacedByRunId}
+          <span>· replaced by #{job.replacedByRunId}</span>
+        {/if}
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
@@ -1779,6 +1784,7 @@
       selectedJob.id,
     )}
     {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1803,8 +1809,8 @@
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <StatusBadge
-              tone={stateTone(selectedJob.state)}
-              label={jobStateLabel(selectedJob.state)}
+              tone={selectedJobBadge.tone}
+              label={selectedJobBadge.label}
               size="sm"
               live={false}
             />
@@ -1867,8 +1873,8 @@
                 {selectedJob.name}
               </h2>
               <StatusBadge
-                tone={stateTone(selectedJob.state)}
-                label={jobStateLabel(selectedJob.state)}
+                tone={selectedJobBadge.tone}
+                label={selectedJobBadge.label}
                 size="sm"
                 live={false}
               />

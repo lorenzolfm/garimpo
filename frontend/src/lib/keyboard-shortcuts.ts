@@ -1,3 +1,5 @@
+import { assertInvariant } from "$lib/invariant";
+
 export type NavSectionIcon =
   | "overview"
   | "inbox"
@@ -44,12 +46,6 @@ export const NAV_SECTIONS_MAX = 32;
 export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
 
 const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
-
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
 
 export const NAV_SECTIONS: readonly NavSection[] = [
   {

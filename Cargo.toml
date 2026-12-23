@@ -111,6 +111,7 @@ members = [
   "features",
   "fuzz",
   "handlers",
+  "json_logging",
   "keytext",
   "password",
   "project_config",
@@ -189,6 +190,7 @@ http-body-util = { version = "0.1.5", default-features = false }
 hyper = { version = "1.12.0", features = ["client", "http1"], default-features = false }
 hyper-util = { version = "0.1.21", features = ["tokio"], default-features = false }
 indexmap = { version = "2.14.2", features = ["std"], default-features = false }
+json_logging = { path = "json_logging" }
 keytext = { path = "keytext" }
 libfuzzer-sys = { version = "0.4.13", features = ["link_libfuzzer"], default-features = false }
 opentelemetry = { version = "0.33.1", default-features = false }

@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import {
   filterAndRankInsights,
   insightStage,
@@ -8,7 +9,7 @@ import {
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
-import type { RunView } from "$lib/runs";
+import { runPriorityRank, type RunPriorityContext, type RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
 export const BRIEFING_WORKERS_MAX = 200;
@@ -25,16 +26,6 @@ export const BRIEFING_SLOTS_MAX = 5;
 
 const HEADS_PREFIX = "refs/heads/";
 const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
-
-function assertInvariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
 assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");
@@ -101,14 +92,13 @@ export interface CapacityBriefing {
   readonly onlineSlots: number;
 }
 
-export interface ActiveRunItem {
+export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly id: string;
   readonly projectSlug: string;
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
   readonly state: "running" | "waiting" | "pending";
-  readonly trigger: string;
   readonly createdAt: string | null;
   readonly startedAt: string | null;
   readonly href: string;
@@ -436,6 +426,27 @@ function deriveCapacity(
   };
 }
 
+function parsePendingCreatedMs(iso: string | null): number {
+  if (iso === null) {
+    return Number.POSITIVE_INFINITY;
+  }
+  const parsed = Date.parse(iso);
+  return Number.isNaN(parsed) ? Number.POSITIVE_INFINITY : parsed;
+}
+
+function comparePendingRuns(left: ActiveRunItem, right: ActiveRunItem): number {
+  const priorityDiff = runPriorityRank(right.priority) - runPriorityRank(left.priority);
+  if (priorityDiff !== 0) {
+    return priorityDiff;
+  }
+  const leftCreated = parsePendingCreatedMs(left.createdAt);
+  const rightCreated = parsePendingCreatedMs(right.createdAt);
+  if (leftCreated !== rightCreated) {
+    return leftCreated - rightCreated;
+  }
+  return 0;
+}
+
 function deriveActiveRuns(
   runsSource: BriefingSource<readonly RunView[]>,
   projectsById: ReadonlyMap<string, BriefingProject>,
@@ -463,6 +474,9 @@ function deriveActiveRuns(
       headSha: run.headSha,
       state: run.state,
       trigger: run.trigger,
+      priority: run.priority,
+      prSenderIsBot: run.prSenderIsBot,
+      prPriorHumanPush: run.prPriorHumanPush,
       createdAt: run.createdAt,
       startedAt: run.startedAt,
       href: `/runs/${encodeURIComponent(run.id)}`,
@@ -473,6 +487,8 @@ function deriveActiveRuns(
       pending.push(item);
     }
   }
+
+  pending.sort(comparePendingRuns);
 
   const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
   assertInvariant(

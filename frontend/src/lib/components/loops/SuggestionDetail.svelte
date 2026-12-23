@@ -1,11 +1,16 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import DesignCanvas from "$lib/components/loops/DesignCanvas.svelte";
+  import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
+  import PageEvidence from "$lib/components/loops/PageEvidence.svelte";
+  import SignalChart from "$lib/components/loops/SignalChart.svelte";
   import {
     AlertBanner,
     Button,
     ChoiceInput,
     CopyButton,
+    DataTable,
     HiddenInput,
     PageHeader,
     SectionHeading,
@@ -15,6 +20,7 @@
     TextInput,
     TextareaInput,
   } from "$lib/components/ui";
+  import { pickable, versionTitle, type DesignVersionView } from "$lib/design-canvas";
   import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
   import {
     ISSUE_TITLE_MAX_LENGTH,
@@ -47,10 +53,37 @@
   );
 
   let selected = $state(untrack(() => detail.chosen ?? detail.recommended));
-  let drafts = $state(
-    untrack(() => detail.options.map(({ issueTitle, issueBody }) => ({ issueTitle, issueBody }))),
+  let pickedId = $state(
+    untrack(() => {
+      const { design } = detail;
+      return design && (design.chosenVersion ?? pickable(design, selected)?.publicId ?? null);
+    }),
   );
+  let edits = $state<Record<string, { issueTitle?: string; issueBody?: string }>>({});
   let pending = $state<"start" | "dismiss" | "reflect" | null>(null);
+
+  const picked = $derived(
+    detail.design?.versions.find((version) => version.publicId === pickedId) ?? null,
+  );
+  const draftKey = $derived(picked?.publicId ?? String(selected));
+  const draft = $derived({ ...(picked ?? detail.options[selected]), ...edits[draftKey] });
+  const needsVersion = $derived(detail.design !== null && picked === null);
+
+  function choose(option: number) {
+    selected = option;
+    if (detail.design !== null && picked?.option !== option) {
+      pickedId = pickable(detail.design, option)?.publicId ?? null;
+    }
+  }
+
+  function pick(version: DesignVersionView) {
+    selected = version.option;
+    pickedId = version.publicId;
+  }
+
+  function edit(change: { issueTitle?: string; issueBody?: string }) {
+    edits[draftKey] = { ...edits[draftKey], ...change };
+  }
 
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
@@ -87,7 +120,7 @@
     const option = optionOfKey(event.key, detail.options.length);
     if (option !== null) {
       event.preventDefault();
-      selected = option;
+      choose(option);
     }
   }
 </script>
@@ -213,10 +246,20 @@
     <div class="space-y-3">
       <SectionHeading id="evidence" title="Evidence" level="h3" />
       <p class="text-sm text-fg-secondary">
-        garimpo ran each query again and checked that each run is in this project. The words beside
-        them are the agent's.
+        {#if detail.design}
+          garimpo opened the page itself and drew each design below in the same browser.
+        {:else if detail.pages.length > 0}
+          garimpo visited the pages itself, ran each query again and checked that each run is in
+          this project. The words beside them are the agent's.
+        {:else}
+          garimpo ran each query again and checked that each run is in this project. The words
+          beside them are the agent's.
+        {/if}
       </p>
       <ul class="space-y-3">
+        {#each detail.pages as page}
+          <PageEvidence {page} {suggestion} projectSlug={detail.item.projectSlug} />
+        {/each}
         {#each detail.runs as run}
           <li class="space-y-1 rounded-control border border-border-subtle p-4">
             <p class="wrap-anywhere">{run.note}</p>
@@ -240,6 +283,7 @@
               was {signal.observedValue} (the agent said {signal.citedValue}), from
               <Timestamp iso={signal.windowStart} /> to <Timestamp iso={signal.windowEnd} />
             </p>
+            <SignalChart label={signal.note} points={signal.points} />
             <pre
               class="rounded-control bg-canvas p-3 font-mono text-xs whitespace-pre-wrap
                      wrap-anywhere">{signal.query}</pre>
@@ -247,7 +291,39 @@
         {/each}
       </ul>
     </div>
+    {#if detail.comparison.length > 0}
+      <div class="space-y-3">
+        <SectionHeading id="comparison" title="Compared with competitors" level="h3" />
+        <p class="text-sm text-fg-secondary">
+          The agent's reading of the screenshots above. garimpo didn't check it.
+        </p>
+        <DataTable
+          caption="This product compared with its competitors"
+          columns={[{ label: "Aspect" }, { label: "This product" }, { label: "Competitors" }]}
+        >
+          {#each detail.comparison as row}
+            <tr class="align-top">
+              <th scope="row" class="min-w-32 px-4 py-3 text-left font-medium wrap-anywhere">
+                {row.aspect}
+              </th>
+              <td class="min-w-48 px-4 py-3 wrap-anywhere">{row.ours}</td>
+              <td class="min-w-48 px-4 py-3 wrap-anywhere">{row.theirs}</td>
+            </tr>
+          {/each}
+        </DataTable>
+      </div>
+    {/if}
   </SurfaceCard>
+
+  {#if detail.design}
+    <DesignCanvas
+      suggestionId={suggestion.publicId}
+      design={detail.design}
+      {isNew}
+      picked={pickedId}
+      onpick={pick}
+    />
+  {/if}
 
   <section aria-labelledby="options" class="space-y-4">
     <SectionHeading id="options" title="Options" />
@@ -302,7 +378,7 @@
               name="choice"
               value={String(index)}
               checked={index === selected}
-              onchange={() => (selected = index)}
+              onchange={() => choose(index)}
               disabled={pending !== null}
               aria-label={`Choose option ${index + 1}: ${option.title}`}
               class="mt-auto min-h-11"
@@ -325,12 +401,22 @@
       </p>
       <form method="POST" action="?/start" class="space-y-4" use:enhance={submitting("start")}>
         <HiddenInput name="option" value={String(selected)} />
+        {#if detail.design}
+          <HiddenInput name="version" value={picked?.publicId ?? ""} />
+          <p role="status" class="text-sm">
+            {#if picked}
+              With the design of {versionTitle(picked).toLowerCase()}.
+            {:else}
+              No version of option {selected + 1} passes the checks. Ask for a revision first.
+            {/if}
+          </p>
+        {/if}
         <TextInput
           name="title"
           label="Issue title"
           required
           maxlength={ISSUE_TITLE_MAX_LENGTH}
-          bind:value={drafts[selected].issueTitle}
+          bind:value={() => draft.issueTitle, (issueTitle) => edit({ issueTitle })}
         />
         <TextareaInput
           name="body"
@@ -338,7 +424,7 @@
           required
           rows={18}
           mono
-          bind:value={drafts[selected].issueBody}
+          bind:value={() => draft.issueBody, (issueBody) => edit({ issueBody })}
         />
         <details class="text-sm text-fg-secondary">
           <summary class="cursor-pointer py-1">garimpo adds this footer</summary>
@@ -349,7 +435,7 @@
         <div class="flex flex-wrap items-center gap-3">
           <Button
             type="submit"
-            disabled={pending !== null || !detail.canFile || detail.beingStarted}
+            disabled={pending !== null || !detail.canFile || detail.beingStarted || needsVersion}
             aria-describedby={detail.canFile ? undefined : "cannot-file"}
           >
             {pending === "start" ? "Filing the issue…" : `Start option ${selected + 1}`}
@@ -382,6 +468,10 @@
         </Button>
       </form>
     </SurfaceCard>
+  {/if}
+
+  {#if detail.design}
+    <DesignSystem system={detail.design.system} />
   {/if}
 
   <SurfaceCard as="section" ariaLabelledby="history" class="space-y-3">

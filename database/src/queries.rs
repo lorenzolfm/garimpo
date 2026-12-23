@@ -23,6 +23,7 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;
+pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
@@ -47,6 +48,7 @@ pub mod schedules;
 pub mod sentinel;
 pub mod signal_queries;
 pub mod suggestions;
+pub mod tours;
 
 fn retried_on(error: crate::Error, constraints: &[&str]) -> crate::Error {
     match error {

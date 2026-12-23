@@ -1,7 +1,9 @@
+import { isValidProjectSlug } from "$lib/fuzz";
 import { isValidUuid } from "$lib/observability";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
   getLoop,
+  getProjectLoops,
   loopsProblem,
   readSettings,
   runLoop,
@@ -13,13 +15,17 @@ import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ depends, locals, params }) => {
   const { token } = requireAuthenticatedSession(locals);
-  if (!isValidUuid(params.loop)) {
+  if (!isValidUuid(params.loop) || !isValidProjectSlug(params.slug)) {
     error(404, "No such loop.");
   }
   depends("garimpo:loop");
   let found: Awaited<ReturnType<typeof getLoop>>;
+  let project: Awaited<ReturnType<typeof getProjectLoops>>;
   try {
-    found = await getLoop(token, params.loop);
+    [found, project] = await Promise.all([
+      getLoop(token, params.loop),
+      getProjectLoops(token, params.slug),
+    ]);
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);
@@ -27,7 +33,9 @@ export const load: PageServerLoad = async ({ depends, locals, params }) => {
   if (found.projectSlug !== params.slug) {
     error(404, "No such loop.");
   }
-  return found;
+  const slug = found.loop.settings.template;
+  const template = project.templates.find((candidate) => candidate.slug === slug) ?? null;
+  return { ...found, template };
 };
 
 async function act(

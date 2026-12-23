@@ -25,7 +25,6 @@ import {
   type AnalystInsight,
   type ProposedProbe,
 } from "$lib/proto/garimpo/v1/analyses";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   InvalidResponseError,
   authMetadata,
@@ -38,6 +37,7 @@ import {
   severityFromProto,
   thresholdFromProto,
 } from "$lib/server/observability";
+import { iso } from "$lib/server/proto";
 
 const KINDS: Partial<Record<AnalysisKind, AnalysisKindName>> = {
   [AnalysisKind.OBSERVE]: "observe",
@@ -66,6 +66,7 @@ export const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
   [AnalysisFailure.TIMEOUT]: "timeout",
   [AnalysisFailure.LEASE_EXPIRED]: "lease_expired",
   [AnalysisFailure.VERIFICATION_UNAVAILABLE]: "verification_unavailable",
+  [AnalysisFailure.PAGE_UNREADABLE]: "page_unreadable",
 };
 
 export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejectionName>> = {
@@ -78,6 +79,7 @@ export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejecti
   [AnalysisRejectionReason.NO_DATA]: "no_data",
   [AnalysisRejectionReason.ALWAYS_FIRING]: "always_firing",
   [AnalysisRejectionReason.TOO_MANY]: "too_many",
+  [AnalysisRejectionReason.LACKS_TEMPLATE_EVIDENCE]: "lacks_template_evidence",
 };
 
 const ITEMS: Partial<Record<AnalysisItem, "probe" | "insight">> = {
@@ -97,9 +99,7 @@ export function named<Value extends number, Name>(
   return name;
 }
 
-export function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
+export { iso };
 
 function proposalView(raw: ProposedProbe): ProposedProbeView {
   return {

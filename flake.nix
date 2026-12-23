@@ -53,6 +53,7 @@
             ./proto
             ./.env
             ./migrations
+            ./analyst/src/browser
           ];
 
           src = pkgs.lib.fileset.toSource {
@@ -850,6 +851,7 @@
                     pkgs.lib.fileset.unions [
                       ./README.md
                       ./docs
+                      ./examples/loops/recordings
                       ./fuzz/corpus
                       ./frontend/package-lock.json
                       ./prototypes
@@ -1677,6 +1679,7 @@
             garimpo = ciServer;
             garimpo-worker = ciWorker;
             garimpo-analyst = ciAnalyst;
+            axe-core = import ./nix/axe-core.nix { inherit pkgs; };
             default = ciServer;
             runnerEntrypoint = runnerEntrypointBundle.package;
           }

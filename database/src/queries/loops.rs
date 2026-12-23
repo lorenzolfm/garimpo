@@ -39,6 +39,13 @@ pub struct LoopReads {
     pub reads_insights: bool,
 }
 
+impl LoopSettings {
+    #[must_use]
+    pub const fn has_evidence(&self) -> bool {
+        self.page_url.is_some() || !self.tour.is_empty() || self.reads.give_evidence()
+    }
+}
+
 impl LoopReads {
     #[must_use]
     pub const fn allows(self, read: crate::types::loops::LoopRead) -> bool {
@@ -84,6 +91,10 @@ pub struct Loop {
     pub reads: LoopReads,
     pub runs_per_week_max: crate::types::PositiveSmallint,
     pub tokens_per_week_max: crate::types::PositiveBigint,
+    pub page_url: Option<crate::types::loops::ContextUrl>,
+    pub template: Option<crate::types::loops::LoopTemplate>,
+    #[diesel(column_name = tour_json)]
+    pub tour: crate::types::loops::Tour,
     pub paused_at: Option<time::OffsetDateTime>,
     pub created_at: time::OffsetDateTime,
 }
@@ -96,6 +107,9 @@ pub struct LoopSettings {
     pub reads: LoopReads,
     pub runs_per_week_max: crate::types::PositiveSmallint,
     pub tokens_per_week_max: crate::types::PositiveBigint,
+    pub page_url: Option<crate::types::loops::ContextUrl>,
+    pub template: Option<crate::types::loops::LoopTemplate>,
+    pub tour: crate::types::loops::Tour,
 }
 
 #[must_use]
@@ -126,7 +140,8 @@ pub async fn create(
     project_id: crate::types::ProjectId,
     new: &LoopSettings,
 ) -> Result<SaveLoopOutcome, crate::Error> {
-    assert!(new.reads.give_evidence());
+    assert!(new.has_evidence());
+    assert!(new.page_url.is_none() || new.tour.is_empty());
     if is_name_taken(connection, project_id, &new.name, None).await? {
         return Ok(SaveLoopOutcome::NameTaken);
     }
@@ -153,6 +168,9 @@ pub async fn create(
             crate::schema::loops::reads_insights.eq(new.reads.reads_insights),
             crate::schema::loops::runs_per_week_max.eq(new.runs_per_week_max),
             crate::schema::loops::tokens_per_week_max.eq(new.tokens_per_week_max),
+            crate::schema::loops::page_url.eq(new.page_url.as_ref()),
+            crate::schema::loops::template.eq(new.template.as_ref()),
+            crate::schema::loops::tour_json.eq(&new.tour),
             crate::schema::loops::created_at.eq(now),
             crate::schema::loops::updated_at.eq(now),
         ))
@@ -168,7 +186,8 @@ pub async fn update(
     found: &Loop,
     new: &LoopSettings,
 ) -> Result<SaveLoopOutcome, crate::Error> {
-    assert!(new.reads.give_evidence());
+    assert!(new.has_evidence());
+    assert!(new.page_url.is_none() || new.tour.is_empty());
     if is_name_taken(connection, found.project_id, &new.name, Some(found.id)).await? {
         return Ok(SaveLoopOutcome::NameTaken);
     }
@@ -186,6 +205,8 @@ pub async fn update(
                 crate::schema::loops::reads_insights.eq(new.reads.reads_insights),
                 crate::schema::loops::runs_per_week_max.eq(new.runs_per_week_max),
                 crate::schema::loops::tokens_per_week_max.eq(new.tokens_per_week_max),
+                crate::schema::loops::page_url.eq(new.page_url.as_ref()),
+                crate::schema::loops::tour_json.eq(&new.tour),
                 crate::schema::loops::updated_at.eq(now),
             ))
             .returning(Loop::as_returning())
@@ -269,6 +290,7 @@ pub async fn list_runs(
     assert!(limit.get() <= RUNS_LISTED_MAX);
     crate::schema::analyses::table
         .filter(crate::schema::analyses::loop_id.eq(Some(loop_id)))
+        .filter(crate::schema::analyses::kind.eq(crate::types::analyses::AnalysisKind::Suggest))
         .order(crate::schema::analyses::id.desc())
         .select(crate::queries::analyses::Analysis::as_select())
         .load_up_to(connection, limit)
@@ -341,6 +363,7 @@ pub enum NewContext {
     Link { url: crate::types::loops::ContextUrl, body: Option<crate::types::loops::LoopText> },
     Note(crate::types::loops::LoopText),
     Instruction(crate::types::loops::LoopText),
+    DesignSystem { url: crate::types::loops::ContextUrl, body: crate::types::loops::LoopText },
 }
 
 impl NewContext {
@@ -349,12 +372,13 @@ impl NewContext {
             Self::Link { .. } => crate::types::loops::ContextKind::Link,
             Self::Note(_) => crate::types::loops::ContextKind::Note,
             Self::Instruction(_) => crate::types::loops::ContextKind::Instruction,
+            Self::DesignSystem { .. } => crate::types::loops::ContextKind::DesignSystem,
         }
     }
 
     const fn url(&self) -> Option<&crate::types::loops::ContextUrl> {
         match self {
-            Self::Link { url, .. } => Some(url),
+            Self::Link { url, .. } | Self::DesignSystem { url, .. } => Some(url),
             Self::Note(_) | Self::Instruction(_) => None,
         }
     }
@@ -362,7 +386,9 @@ impl NewContext {
     const fn body(&self) -> Option<&crate::types::loops::LoopText> {
         match self {
             Self::Link { body, .. } => body.as_ref(),
-            Self::Note(body) | Self::Instruction(body) => Some(body),
+            Self::Note(body) | Self::Instruction(body) | Self::DesignSystem { body, .. } => {
+                Some(body)
+            },
         }
     }
 }
@@ -403,6 +429,33 @@ pub async fn add_context(
         .get_one(connection)
         .await?;
     Ok(AddContextOutcome::Added(row))
+}
+
+pub async fn refresh_design_system(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    title: &crate::types::loops::LoopName,
+    url: &crate::types::loops::ContextUrl,
+    body: &crate::types::loops::LoopText,
+) -> Result<(), crate::Error> {
+    let kept = list_context(connection, project_id).await?;
+    let same = |item: &&ContextItem| {
+        item.kind == crate::types::loops::ContextKind::DesignSystem
+            && item.url.as_ref() == Some(url)
+    };
+    if let Some(item) = kept.iter().find(same) {
+        return diesel::update(
+            crate::schema::project_context_items::table
+                .filter(crate::schema::project_context_items::public_id.eq(item.public_id)),
+        )
+        .set(crate::schema::project_context_items::body.eq(Some(body)))
+        .execute_one(connection)
+        .await;
+    }
+    let new = NewContext::DesignSystem { url: url.clone(), body: body.clone() };
+    match add_context(connection, project_id, title, &new).await? {
+        AddContextOutcome::Added(_) | AddContextOutcome::TooMany => Ok(()),
+    }
 }
 
 pub async fn remove_context(

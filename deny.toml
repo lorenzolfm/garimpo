@@ -15,18 +15,18 @@ deny = [
     "fuzz",
     "handlers",
     "garimpo",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "keytext", wrappers = [
     "blind_index",
     "seal",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "password", wrappers = [
     "database",
     "features",
     "fuzz",
     "handlers",
     "garimpo",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "seal", wrappers = [
     "database",
     "features",
@@ -34,14 +34,14 @@ deny = [
     "handlers",
     "garimpo",
     "seal",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "database", wrappers = [
     "database",
     "features",
     "fuzz",
     "handlers",
     "garimpo",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "database_runtime", wrappers = [
     "database",
     "database_runtime",
@@ -54,7 +54,7 @@ deny = [
     "handlers",
     "garimpo",
     "totp",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "webauthn", wrappers = [
     "database",
     "features",
@@ -62,17 +62,21 @@ deny = [
     "handlers",
     "garimpo",
     "webauthn",
-  ], reason = "telemetry and stop depend on no crate of the workspace" },
+  ], reason = "telemetry reaches only json_logging, and stop no workspace crate" },
   { crate = "telemetry", wrappers = [
     "fuzz",
     "handlers",
     "garimpo",
   ], reason = "only handlers, garimpo and the fuzz targets reach telemetry" },
+  { crate = "json_logging", wrappers = [
+    "garimpo-worker",
+    "telemetry",
+  ], reason = "only telemetry and the worker format JSON logs" },
   { crate = "stop", wrappers = [
     "features",
     "handlers",
     "garimpo",
-  ], reason = "telemetry depends on no crate of the workspace" },
+  ], reason = "telemetry reaches no workspace crate but json_logging" },
   { crate = "features", wrappers = [
     "fuzz",
     "handlers",

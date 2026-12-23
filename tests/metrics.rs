@@ -168,6 +168,37 @@ struct HistogramPoint {
     bounds: Vec<f64>,
 }
 
+fn assert_sentinel_metrics(exported: &opentelemetry_sdk::metrics::data::ResourceMetrics) {
+    let mut sweeps = u64_counter_points(exported, features::metrics::SENTINEL_SWEEPS);
+    sweeps.sort();
+    let sweep = |trigger, result| {
+        let labels = [
+            (features::metrics::ATTR_SENTINEL_TRIGGER, trigger),
+            (features::metrics::ATTR_SENTINEL_RESULT, result),
+        ];
+        (bt(&labels), 1)
+    };
+    assert_eq!(sweeps, [sweep("schedule", "finished"), sweep("person", "paused")]);
+    assert_eq!(
+        u64_counter_points(exported, features::metrics::SENTINEL_PROBE_FAILURES),
+        [(bt(&[]), 2)]
+    );
+    assert_eq!(
+        u64_counter_points(exported, features::metrics::SENTINEL_BUDGET_REFUSALS),
+        [(bt(&[(features::metrics::ATTR_SENTINEL_BUDGET, "hour")]), 3)]
+    );
+    let findings = u64_gauge_points(exported, features::metrics::SENTINEL_FINDINGS);
+    assert_eq!(findings.len(), 6);
+    assert!(findings.iter().all(|(_, count)| *count == 0), "{findings:?}");
+    for gauge in [
+        features::metrics::SENTINEL_SUGGESTIONS_WAITING,
+        features::metrics::SENTINEL_SUGGESTIONS_LAST_DAY,
+        features::metrics::SENTINEL_PAUSED,
+    ] {
+        assert_eq!(u64_gauge_points(exported, gauge), [(bt(&[]), 0)], "{gauge}");
+    }
+}
+
 fn f64_histogram_points(
     exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
     name: &str,
@@ -415,9 +446,25 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         assert_eq!(sweeper.sweep().await.unwrap().recovered, recovered);
     }
 
+    let refused = features::sentinel::SweepSummary {
+        findings_observed: 4,
+        probe_failures: 2,
+        tally: sentinel::triage::Tally::default(),
+        refusals: std::collections::BTreeMap::from([("hour", 3)]),
+        slow: false,
+        actions: Vec::new(),
+    };
+    for (trigger, outcome) in [
+        (features::sentinel::Trigger::Schedule, Ok(refused)),
+        (features::sentinel::Trigger::Person, Err(features::sentinel::SweepError::Paused)),
+    ] {
+        features::metrics::record_sentinel_sweep(trigger, &outcome);
+    }
+
     let mut gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let while_queued = latest_resource_metrics(&meters, &exporter);
+    assert_sentinel_metrics(&while_queued);
     let queued_jobs = u64_gauge_points(&while_queued, features::metrics::JOBS);
     assert_eq!(
         queued_jobs,

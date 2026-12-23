@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
 
@@ -196,10 +197,22 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
   return { ok: true, value: items };
 }
 
-export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+export function parseCodeRule(
+  rawKind: string,
+  rawProjects: FormDataEntryValue | null,
+): ParseResult<CodeRuleView> {
   const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
   if (kind === undefined) {
     return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects === null && kind !== "named-projects") {
+    return { ok: true, value: { kind, projects: [] } };
+  }
+  if (typeof rawProjects !== "string") {
+    return {
+      ok: false,
+      problem: "Name the accepted projects, or leave them blank to accept nothing.",
+    };
   }
   if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
     return { ok: false, problem: "Accepted projects input is too long." };
@@ -237,6 +250,10 @@ export function formatCodeRule(rule: CodeRuleView): string {
     case "named-projects":
       return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
   }
+}
+
+export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
+  return rule?.kind === "named-projects" && rule.projects.length === 0;
 }
 
 const SLOTS_RANGE_PROBLEM =
@@ -624,16 +641,6 @@ export type WorkerServerUrlResolution =
       readonly source: "fallback";
       readonly rejectedReason: string | null;
     };
-
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never, context: string): never {
-  throw new Error(`Invariant violation: unexpected ${context}: ${String(value)}`);
-}
 
 function assertValidOnboardingPreset(preset: OnboardingPreset): OnboardingPreset {
   switch (preset) {
@@ -1091,4 +1098,146 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     "active status counts must not exceed worker count",
   );
   return { online, gated, draining, paused, offline, deployWorkers, totalSlots, readySlots };
+}
+
+export type CacheMachineView = {
+  id: string;
+  name: string;
+  publicKey: string;
+  keyName: string;
+  registeredAt: string;
+  revokedAt: string | null;
+};
+
+export type CacheMachineInventoryView = {
+  machines: CacheMachineView[];
+  machinesMax: number;
+  usedBytes: string;
+  maxBytes: string;
+};
+
+export type CacheMachinesLoadState =
+  { kind: "loaded"; inventory: CacheMachineInventoryView } | { kind: "error"; problem: string };
+
+export type CacheMachineSummary = {
+  active: number;
+  revoked: number;
+};
+
+const BYTES_KIB = 1024;
+const BYTES_MIB = BYTES_KIB * 1024;
+const BYTES_GIB = BYTES_MIB * 1024;
+const BYTES_TIB = BYTES_GIB * 1024;
+
+function formatByteUnit(value: number, divisor: number, unit: string): string {
+  const scaled = value / divisor;
+  const fixed = scaled.toFixed(1);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed} ${unit}`;
+}
+
+export function formatBytes(bytes: number | string): string {
+  if (typeof bytes === "string" && bytes.trim().length === 0) {
+    return "—";
+  }
+  const value = typeof bytes === "string" ? Number(bytes) : bytes;
+  if (!Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  if (value >= BYTES_TIB) {
+    return formatByteUnit(value, BYTES_TIB, "TiB");
+  }
+  if (value >= BYTES_GIB) {
+    return formatByteUnit(value, BYTES_GIB, "GiB");
+  }
+  if (value >= BYTES_MIB) {
+    return formatByteUnit(value, BYTES_MIB, "MiB");
+  }
+  if (value >= BYTES_KIB) {
+    return formatByteUnit(value, BYTES_KIB, "KiB");
+  }
+  return `${Math.round(value)} B`;
+}
+
+const MACHINE_KEY_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const MACHINE_KEY_MATERIAL_PATTERN = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+function assertValidMachineKeyName(keyName: string): string {
+  assertInvariant(
+    MACHINE_KEY_NAME_PATTERN.test(keyName),
+    `keyName must hold only letters, digits, '.', '_' and '-': ${JSON.stringify(keyName)}`,
+  );
+  return keyName;
+}
+
+export function parseMachineKey(publicKey: string): { keyName: string; material: string } {
+  const separator = publicKey.indexOf(":");
+  assertInvariant(separator > 0, `publicKey has no key name: ${JSON.stringify(publicKey)}`);
+  const keyName = assertValidMachineKeyName(publicKey.slice(0, separator));
+  const material = publicKey.slice(separator + 1);
+  assertInvariant(
+    MACHINE_KEY_MATERIAL_PATTERN.test(material),
+    `publicKey must end in a base64 Ed25519 key: ${JSON.stringify(publicKey)}`,
+  );
+  return { keyName, material };
+}
+
+export function formatPublicKeyPreview(publicKey: string): string {
+  const { keyName, material } = parseMachineKey(publicKey);
+  return `${keyName}:${material.slice(0, 6)}…${material.slice(-4)}`;
+}
+
+export function summarizeCacheMachines(machines: readonly CacheMachineView[]): CacheMachineSummary {
+  const active = machines.filter((machine) => machine.revokedAt === null).length;
+  return { active, revoked: machines.length - active };
+}
+
+export const PUBLISHER_EXAMPLE_MACHINE_NAME = "desktop-linux";
+export const PUBLISHER_EXAMPLE_KEY_NAME = "desktop-1";
+
+function publisherSecretPath(keyName: string): string {
+  return `/etc/nix/${assertValidMachineKeyName(keyName)}.secret`;
+}
+
+export function buildPublisherKeygenCommands(keyName: string): string {
+  const secretPath = publisherSecretPath(keyName);
+  return [
+    `install -m 600 /dev/null ${secretPath}`,
+    `nix key generate-secret --key-name ${keyName} > ${secretPath}`,
+    `nix key convert-secret-to-public < ${secretPath}`,
+  ].join("\n");
+}
+
+export function buildPublisherDaemonConfig(keyName: string): string {
+  return [
+    `secret-key-files = ${publisherSecretPath(keyName)}`,
+    "trusted-users = root",
+    "sandbox = true",
+  ].join("\n");
+}
+
+export function buildPublisherRegisterCommand(machineName: string, keyName: string): string {
+  const name = assertValidMachineName(machineName);
+  const key = assertValidMachineKeyName(keyName);
+  return `garimpo admin cache machine add ${name} "${key}:<public-key>"`;
+}
+
+export function buildPublisherPublishCommand(machineName: string, workerServerUrl: string): string {
+  const name = assertValidMachineName(machineName);
+  const url = assertValidWorkerServerUrl(workerServerUrl);
+  return `garimpo-worker publish --server ${formatShellUrlArg(url)} --machine ${name}`;
+}
+
+export function buildPublisherRevokeCommand(machineName: string): string {
+  const name = assertValidMachineName(machineName);
+  return `garimpo admin cache machine revoke ${name}`;
+}
+
+export function buildRevokedPublisherCleanupCommand(keyName: string): string {
+  const key = assertValidMachineKeyName(keyName);
+  return (
+    "nix path-info --all --json | " +
+    "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+    `startswith("${key}:"))) | .key' | ` +
+    "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete"
+  );
 }

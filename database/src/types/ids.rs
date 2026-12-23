@@ -107,6 +107,8 @@ diesel_ids!(
     ContextItemId(i64) as BigInt,
     LoopId(i64) as BigInt,
     SuggestionId(i64) as BigInt,
+    DesignVersionId(i64) as BigInt,
+    TourScreenId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -144,6 +146,8 @@ positive_ids!(
     ContextItemId,
     LoopId,
     SuggestionId,
+    DesignVersionId,
+    TourScreenId,
     LeaseId,
 );
 

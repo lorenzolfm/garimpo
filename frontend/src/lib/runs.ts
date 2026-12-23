@@ -1,5 +1,8 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
+import { jobStateLabel } from "$lib/labels";
+
+export type RunPriority = "high" | "normal" | "low";
 
 export type RunView = {
   id: string;
@@ -8,7 +11,7 @@ export type RunView = {
   trigger: string;
   prSenderIsBot?: boolean;
   prPriorHumanPush?: boolean;
-  priority: "high" | "normal" | "low" | null;
+  priority: RunPriority | null;
   refName: string;
   headSha: string;
   actor: string;
@@ -144,7 +147,12 @@ export function pruneUnsetDispatchInputFormData(
   }
 }
 
-export function runPriorityLabel(run: RunView): string {
+export type RunPriorityContext = Pick<
+  RunView,
+  "priority" | "trigger" | "prSenderIsBot" | "prPriorHumanPush"
+>;
+
+export function runPriorityLabel(run: RunPriorityContext): string {
   const label = `${run.priority} priority`;
   if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
   if (run.trigger !== "pull_request") return label;
@@ -155,6 +163,56 @@ export function runPriorityLabel(run: RunView): string {
   }
   return `${label} (sender type unavailable)`;
 }
+
+export type RunPriorityBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+  readonly title: string;
+};
+
+export function runPriorityBadge(run: RunPriorityContext): RunPriorityBadge | null {
+  switch (run.priority) {
+    case "high":
+      return { tone: "warning", label: "High", title: runPriorityLabel(run) };
+    case "normal":
+      return { tone: "neutral", label: "Normal", title: runPriorityLabel(run) };
+    case "low":
+      return { tone: "neutral", label: "Low", title: runPriorityLabel(run) };
+    case null:
+      return null;
+  }
+}
+
+export function runPriorityRank(priority: RunPriority | null): number {
+  switch (priority) {
+    case "high":
+      return 3;
+    case "normal":
+      return 2;
+    case "low":
+      return 1;
+    case null:
+      return 0;
+  }
+}
+
+export type JobStatusBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+};
+
+export function jobStatusBadge(
+  job: Pick<JobView, "state" | "replacedByRunId" | "waitsForDeployWorker">,
+): JobStatusBadge {
+  if (job.replacedByRunId !== undefined) {
+    return { tone: "neutral", label: "Replaced" };
+  }
+  if (job.waitsForDeployWorker === true) {
+    return { tone: stateTone(job.state), label: "Waiting for a deploy worker" };
+  }
+  return { tone: stateTone(job.state), label: jobStateLabel(job.state) };
+}
+
 export type JobResourceUsageView = {
   peakMemoryMib: number | null;
   cpuTimeMs: string | null;
@@ -220,6 +278,14 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
 }
 
 export type WaitGroup = { reason: string; names: string[] };
+
+const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
+
+export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
+  return queuedWaitJobs(jobs).some(
+    (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
+  );
+}
 
 export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
   const groups = new Map<string, string[]>();
@@ -364,7 +430,9 @@ export type LogChunkView = {
   data: string;
 };
 
-export type AnnotationStyle = "info" | "success" | "warning" | "error";
+export const ANNOTATION_STYLES_BY_PRIORITY = ["error", "warning", "success", "info"] as const;
+
+export type AnnotationStyle = (typeof ANNOTATION_STYLES_BY_PRIORITY)[number];
 
 export type RunAnnotationView = {
   id: string;

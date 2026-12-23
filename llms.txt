@@ -25,4 +25,6 @@ and commands, and a check after each step.
 - [CI insights](docs/ci-insights.md): tracked changes in CI speed
 - [Analyst](docs/analyst.md): an agent that studies one project
 - [Loops](docs/design/009-loops.md): suggestions with evidence and options that a person starts
+- [Loop templates](docs/design/011-loop-templates.md): UX, accessibility, speed, growth, engineering
+- [Design canvas](docs/design/010-design-canvas.md): a loop redesigns a page, a person picks
 - [Agent guide](AGENTS.md): how to change garimpo itself

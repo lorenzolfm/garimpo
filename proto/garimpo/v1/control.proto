@@ -9,6 +9,7 @@ import "google/protobuf/timestamp.proto";
 service ControlService {
   rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc ListCacheMachines(ListCacheMachinesRequest) returns (ListCacheMachinesResponse);
   rpc UpdateWorker(UpdateWorkerRequest) returns (UpdateWorkerResponse);
   rpc RevokeWorker(RevokeWorkerRequest) returns (RevokeWorkerResponse);
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
@@ -63,6 +64,23 @@ message ListWorkersRequest {
 
 message ListWorkersResponse {
   repeated Worker workers = 1;
+}
+
+message ListCacheMachinesRequest {}
+
+message RegisteredCacheMachine {
+  int64 id = 1;
+  string name = 2;
+  string public_key = 3;
+  google.protobuf.Timestamp registered_at = 4;
+  optional google.protobuf.Timestamp revoked_at = 5;
+}
+
+message ListCacheMachinesResponse {
+  repeated RegisteredCacheMachine machines = 1;
+  int64 machine_bytes_used = 2;
+  int64 machine_bytes_max = 3;
+  uint32 machines_max = 4;
 }
 
 message LabelList {

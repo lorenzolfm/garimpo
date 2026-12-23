@@ -20,6 +20,10 @@ service LoopsService {
   rpc StartSuggestion(StartSuggestionRequest) returns (StartSuggestionResponse);
   rpc DismissSuggestion(DismissSuggestionRequest) returns (DismissSuggestionResponse);
   rpc ReflectSuggestion(ReflectSuggestionRequest) returns (ReflectSuggestionResponse);
+  rpc GetDesignScreen(GetDesignScreenRequest) returns (GetDesignScreenResponse);
+  rpc CommentOnDesign(CommentOnDesignRequest) returns (CommentOnDesignResponse);
+  rpc RemoveDesignComment(RemoveDesignCommentRequest) returns (RemoveDesignCommentResponse);
+  rpc ReviseDesign(ReviseDesignRequest) returns (ReviseDesignResponse);
 }
 
 enum LoopCadence {
@@ -43,6 +47,22 @@ enum ContextKind {
   CONTEXT_KIND_LINK = 1;
   CONTEXT_KIND_NOTE = 2;
   CONTEXT_KIND_INSTRUCTION = 3;
+  CONTEXT_KIND_DESIGN_SYSTEM = 4;
+}
+
+enum DesignGoal {
+  DESIGN_GOAL_UNSPECIFIED = 0;
+  DESIGN_GOAL_CLARITY = 1;
+  DESIGN_GOAL_CONVERSION = 2;
+  DESIGN_GOAL_ACCESSIBILITY = 3;
+  DESIGN_GOAL_CONSISTENCY = 4;
+}
+
+enum DesignCheck {
+  DESIGN_CHECK_UNSPECIFIED = 0;
+  DESIGN_CHECK_CONTRAST = 1;
+  DESIGN_CHECK_LABELS = 2;
+  DESIGN_CHECK_FOCUS_ORDER = 3;
 }
 
 enum SuggestionState {
@@ -99,6 +119,33 @@ message LoopSettings {
   repeated LoopRead reads = 4;
   uint32 runs_per_week_max = 5;
   uint64 tokens_per_week_max = 6;
+  optional string page_url = 7;
+  optional string template = 8;
+  repeated TourPage tour = 9;
+}
+
+enum LoopTemplateArea {
+  LOOP_TEMPLATE_AREA_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_AREA_PRODUCT = 1;
+  LOOP_TEMPLATE_AREA_GROWTH = 2;
+  LOOP_TEMPLATE_AREA_ENGINEERING = 3;
+}
+
+enum LoopTemplatePages {
+  LOOP_TEMPLATE_PAGES_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_PAGES_UNUSED = 1;
+  LOOP_TEMPLATE_PAGES_OPTIONAL = 2;
+  LOOP_TEMPLATE_PAGES_NEEDED = 3;
+  LOOP_TEMPLATE_PAGES_NEEDED_WITH_COMPETITORS = 4;
+  LOOP_TEMPLATE_PAGES_REDESIGNED = 5;
+}
+
+message LoopTemplate {
+  LoopTemplateArea area = 1;
+  string purpose = 2;
+  string evidence = 3;
+  LoopTemplatePages pages = 4;
+  LoopSettings settings = 5;
 }
 
 message LoopUse {
@@ -179,6 +226,40 @@ message SuggestionSignal {
   optional string series = 7;
   double cited_value = 8;
   double observed_value = 9;
+  repeated ChartPoint points = 10;
+}
+
+message ChartPoint {
+  int64 unix_seconds = 1;
+  double value = 2;
+}
+
+message PageItem {
+  string area = 1;
+  string element = 2;
+  string detail = 3;
+}
+
+message PageMeasure {
+  string name = 1;
+  double value = 2;
+}
+
+message SuggestionPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+  string note = 4;
+  DesignScreen screen = 5;
+  google.protobuf.Timestamp captured_at = 6;
+  optional PageItem item = 7;
+  optional PageMeasure measure = 8;
+}
+
+message ComparedRow {
+  string aspect = 1;
+  string ours = 2;
+  string theirs = 3;
 }
 
 message SuggestionRun {
@@ -193,6 +274,82 @@ message SuggestionRun {
 message SuggestionEvent {
   SuggestionState state = 1;
   google.protobuf.Timestamp at = 2;
+}
+
+message DesignToken {
+  string value = 1;
+  uint32 uses = 2;
+}
+
+message DesignSystem {
+  repeated DesignToken colors = 1;
+  repeated DesignToken fonts = 2;
+  repeated DesignToken type_sizes = 3;
+  repeated DesignToken spacing = 4;
+  repeated DesignToken radii = 5;
+  repeated DesignToken components = 6;
+  repeated string inconsistencies = 7;
+}
+
+message DesignScreen {
+  string public_id = 1;
+  DesignViewport viewport = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message PermilleRegion {
+  uint32 left = 1;
+  uint32 top = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message DesignComment {
+  string public_id = 1;
+  DesignViewport viewport = 2;
+  optional PermilleRegion region = 3;
+  string body = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message DesignFinding {
+  DesignCheck check = 1;
+  bool blocks = 2;
+  DesignViewport viewport = 3;
+  string element = 4;
+  string detail = 5;
+}
+
+message DesignVersion {
+  string public_id = 1;
+  uint32 option = 2;
+  uint32 number = 3;
+  optional uint32 revises_number = 4;
+  string rationale = 5;
+  repeated DesignGoal improves = 6;
+  string html = 7;
+  string css = 8;
+  bool accessible = 9;
+  repeated DesignFinding findings = 10;
+  repeated DesignScreen screens = 11;
+  repeated DesignComment comments = 12;
+  string issue_title = 13;
+  string issue_body = 14;
+  google.protobuf.Timestamp created_at = 15;
+}
+
+message Design {
+  string page_url = 1;
+  google.protobuf.Timestamp captured_at = 2;
+  DesignSystem system = 3;
+  repeated DesignScreen screens = 4;
+  repeated DesignComment comments = 5;
+  repeated DesignVersion versions = 6;
+  optional LoopRun revision = 7;
+  optional string revised_version_public_id = 8;
+  optional string chosen_version_public_id = 9;
+  uint32 versions_per_option_max = 10;
 }
 
 message ListInboxRequest {
@@ -215,6 +372,7 @@ message GetProjectLoopsResponse {
   repeated ContextItem context = 1;
   repeated Loop loops = 2;
   string project_public_id = 3;
+  repeated LoopTemplate templates = 4;
 }
 
 message GetLoopRequest {
@@ -245,6 +403,9 @@ message GetSuggestionResponse {
   bool can_file = 10;
   bool being_started = 11;
   bool start_was_interrupted = 12;
+  optional Design design = 13;
+  repeated SuggestionPage pages = 14;
+  repeated ComparedRow comparison = 15;
 }
 
 message AddContextItemRequest {
@@ -304,6 +465,7 @@ message StartSuggestionRequest {
   uint32 option = 2;
   string issue_title = 3;
   string issue_body = 4;
+  optional string design_version_public_id = 5;
 }
 
 message StartSuggestionResponse {
@@ -325,3 +487,39 @@ message ReflectSuggestionRequest {
 }
 
 message ReflectSuggestionResponse {}
+
+message GetDesignScreenRequest {
+  string suggestion_public_id = 1;
+  string screen_public_id = 2;
+}
+
+message GetDesignScreenResponse {
+  bytes image_webp = 1;
+}
+
+message CommentOnDesignRequest {
+  string suggestion_public_id = 1;
+  optional string version_public_id = 2;
+  DesignViewport viewport = 3;
+  optional PermilleRegion region = 4;
+  string body = 5;
+}
+
+message CommentOnDesignResponse {}
+
+message RemoveDesignCommentRequest {
+  string suggestion_public_id = 1;
+  string comment_public_id = 2;
+}
+
+message RemoveDesignCommentResponse {}
+
+message ReviseDesignRequest {
+  string suggestion_public_id = 1;
+  string version_public_id = 2;
+}
+
+message ReviseDesignResponse {
+  string run_public_id = 1;
+  bool already_open = 2;
+}

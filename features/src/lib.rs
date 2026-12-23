@@ -18,6 +18,7 @@ pub mod ci_workers;
 pub mod cron;
 pub mod crons;
 pub mod data_sources;
+pub mod designs;
 pub mod forwarded;
 pub mod fuzz;
 pub mod github;
@@ -42,6 +43,7 @@ pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod signals;
+pub mod tours;
 pub mod watch;
 pub mod webhook_recovery;
 

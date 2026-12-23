@@ -15,7 +15,8 @@ Nothing installs or starts the runner for you.
 | --- | --- |
 | `observe` | Probes for the project |
 | `investigate` | An explanation of one finding, or a review of the project |
-| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options |
+| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options. For a loop with a page to redesign, designs of it |
+| `revise` | A new version of one [design](design/010-design-canvas.md), from a person's comments |
 
 An analysis is queued by:
 
@@ -23,6 +24,7 @@ An analysis is queued by:
 - A new finding of the project, less than 24 hours old.
 - Each new day (UTC), as one review.
 - **Run now** on a loop, or the loop's cadence.
+- **Ask for a revision**, on the canvas of a design.
 
 The `enqueue-analyses` cron queues what no person asked for. It runs every 5 minutes.
 
@@ -48,7 +50,8 @@ a secret of an unknown shape passes.
 | One finding, per 7 days | 2 |
 
 Days are UTC. The page shows the two daily budgets and says when one is reached. Runs of loops count
-in both, and each loop also has its own weekly budget of runs and tokens.
+in both, and each loop also has its own weekly budget of runs and tokens. A revision of a design
+counts in all of them but the project's.
 
 ### Leases
 
@@ -78,8 +81,8 @@ A proposed probe must run inside the project's scope and return data. It is reje
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
 are already waiting.
 
-A suggestion must have two or three options and cite a signal or a CI run of the project. See
-[what is checked](design/009-loops.md#what-is-checked).
+A suggestion must have two or three options and cite a signal, a CI run of the project or a page that
+the run visited. See [what is checked](design/009-loops.md#what-is-checked).
 
 Proposed probes are stored and shown, and don't run. Accepting them is
 [#375](https://github.com/lorenzolfm/garimpo/issues/375).
@@ -117,6 +120,31 @@ that file, with mode 0600.
 `--server` is plain `http://`, so reach it inside the cluster or over the tailnet. Choose the model with
 `--claude-model`, and the binary with `--claude-binary`.
 
+### Pages Need a Browser
+
+A loop with pages needs a runner that can open them. Name a Chrome or Chromium:
+
+```sh
+garimpo-analyst run … --browser-binary google-chrome
+```
+
+The runner starts it once to check it, and exits with an error when it doesn't answer. Without the
+option, the runner never gets such a loop, and it waits in the queue for a runner that has it.
+
+For more accessibility checks on [the pages of a tour](design/011-loop-templates.md#pages), give it
+axe-core. garimpo doesn't ship it, because it has its own license, MPL-2.0:
+
+```sh
+axe="$(nix build --no-link --print-out-paths github:lorenzolfm/garimpo#axe-core)"
+garimpo-analyst run … --browser-binary google-chrome --axe-script "$axe/axe.min.js"
+```
+
+The runner drives the browser, and the agent never does: it only sees the screenshots. Each capture
+starts the browser headless, with a new profile that is deleted after it and a `HOME` of its own, so
+it has none of your cookies, logins or extensions. The two talk over pipes, so no debugging port is
+open. The browser keeps its own sandbox. It runs with your network, so it can open what the
+machine can: give a loop only pages that you would open yourself.
+
 `garimpo admin analyst list` shows the runners. `garimpo admin analyst revoke --name desktop` cuts one
 off.
 
@@ -125,6 +153,10 @@ off.
 CI publishes the private image `ghcr.io/lorenzolfm/garimpo-analyst` from `main`. It holds
 `garimpo-analyst`, a `claude` pinned by `flake.lock`, and CA certificates. It has no shell and no
 login. Build it with `nix build .#analystImage`.
+
+The image has no browser, so it takes no designs and no loops with pages. A browser that opens web pages doesn't belong
+in the pod that holds the Claude login, where its own sandbox can't start either. Run a second
+runner with `--browser-binary` on a workstation for them.
 
 Run one replica, replaced with `Recreate`, so that two runners never share a login. Keep it out of the
 garimpo server's pod, which holds the database password and the keys.
@@ -222,6 +254,7 @@ The environment is cleared too. Only `HOME`,
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |
 | `--json-schema`, `--output-format json`, `--verbose` | A checked answer, and the limit's reset time |
+| `--input-format stream-json`, `--output-format stream-json` | For designs and pages: the screenshots go in on stdin, beside the prompt |
 | `--max-turns` | A bound on the run |
 
 Before each run, the runner asks `claude auth status --json`. It goes on only with a subscription login

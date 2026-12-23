@@ -172,6 +172,18 @@ above, or push again.
    - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
    - Pushing a commit or opening a PR triggers a build with no UI configuration step, and `/projects` displays whether the repo's root flake has `checks.x86_64-linux`.
 
+### Turn On Its Loops
+
+A project starts without [loops](design/009-loops.md). Add them in the app, or from
+[a file](design/011-loop-templates.md#set-up-projects-from-a-file):
+
+```sh
+kubectl exec -i deploy/garimpo -c garimpo -- /proc/1/exe admin loops apply < loops.toml
+```
+
+It prints what it added and what it kept, and changes nothing that the project already has. Loops with
+pages wait until [a runner with a browser](analyst.md#pages-need-a-browser) runs.
+
 ### Remove or Disable a Repo
 
 1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.
@@ -309,20 +321,21 @@ To permanently decommission a machine or respond to a suspected credential compr
 
 ## 6. Sentinel Sweep Deployment (`lorenzolfm/homelab`)
 
-Sentinel runs `garimpo sentinel sweep` from a hardened CronJob declared in `lorenzolfm/homelab`
-(not in this repository — see [design note 007](design/007-sentinel.md)). Start with
+The `garimpo` server sweeps every 5 minutes and stores suggestions, which a person files from the
+inbox ([design note 007](design/007-sentinel.md)). Without the settings below it still runs the
+project probes, but holds each finding, because it has no GitHub to file on. The settings go on the
+server's Deployment in `lorenzolfm/homelab`. No CronJob is needed. Start with
 `examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
 `lune`, `hohoyou`, `despesas`, and fallback `homelab`).
 
 ### Required Environment and Credentials (SealedSecret)
 
-Configure non-secret runtime environment variables on the CronJob container:
+Configure non-secret runtime environment variables on the `garimpo` container:
 
 - **`SENTINEL_CONFIG`:** path to the mounted `sentinel.toml` ConfigMap file.
-- For [project test probes](design/007-sentinel.md#project-test-probes), supply `DATABASE_URL`
-  to the CLI from a Secret. Allow read access to the project and test results. Verify the
-  project repository and review inline crash inputs in a dry run before enabling `--act`.
+- For [project test probes](design/007-sentinel.md#project-test-probes), the CLI needs
+  `DATABASE_URL` too. The server has it already.
 - **`GRAFANA_URL`:** in-cluster Grafana API base URL (for example `http://grafana:3000`); this is
   separate from `[sentinel].grafana_url` in `sentinel.toml`, which sets the public browser URL
   for Explore links in GitHub issues.
@@ -340,27 +353,32 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
    `MODEL_API_KEY_FILE` + `MODEL_NAME` (+ optional `MODEL_PROVIDER` / `MODEL_API_URL`), and
    `SENTINEL_MODEL_STATE_FILE` on a small PVC for the 24-hour call budget.
 
-### Network Policy and Dry-Run Verification
+### Network Policy and Preview
 
-- **Grafana ingress (`apps/grafana/netpol.yaml`):** allow TCP `3000` from
-  `app: garimpo-sentinel` (or `app: garimpo-triage`) in namespace `default`.
-- **Sentinel egress:** DNS (`kube-dns:53`), `grafana:3000`, public `:443` (`api.github.com` and
-  optional model API, excluding cluster/LAN/CGNAT CIDRs), and optionally `garimpo:8082` for
-  read-only MCP. Ingress is empty (`[]`).
-- **Dry run first:** deploy the CronJob without `--act` (dry run is the default and prints the
-  plan plus rendered bodies while making zero GitHub writes). Trigger an immediate run:
+- **Network:** the server needs `api.github.com`, `grafana:3000` and, if AI triage is on, the model
+  API. Homelab's `garimpo-allow` policy already has `grafana:3000` and public `:443`.
+  `apps/grafana/netpol.yaml` must allow TCP `3000` from `app: garimpo` in namespace `default`.
+- **Preview first:** run a sweep in the pod. It prints the plan and the text of each suggestion, and
+  stores and files nothing:
 
   ```bash
-  kubectl create job --from=cronjob/garimpo-sentinel sentinel-now -n default
-  kubectl logs job/sentinel-now -n default --follow
+  kubectl exec deploy/garimpo -n default -c garimpo -- /proc/1/exe sentinel sweep
   ```
 
-- **Enable writes:** once dry-run output is tuned, add `--act` to the container `args`. Budgets
-  cap writes (`max_opened_per_sweep`, `max_opened_per_day`, `max_comments_per_sweep`).
+### Operate
+
+- **Stop it:** `garimpo admin sentinel pause --reason <text>` stops sweeps, suggestions, filing and
+  queued writes. `garimpo admin sentinel resume` starts them again. The inbox shows the pause.
+- **See what waits:** the inbox at `/sentinel`, or `garimpo admin sentinel status` and `list`.
+- **Limit it:** the `max_suggestions_*` budgets in `sentinel.toml` cap suggestions per hour and per
+  day, over all repositories and for each one.
+- **Watch it:** import [the dashboard](dashboards/sentinel.json). The
+  [metrics](observability.md#domain-ci-queue-worker-and-github-metrics) start with
+  `garimpo_sentinel_`.
 - **Muting and regression tracking:** close a Sentinel issue as **not planned** to mute its
   fingerprint permanently (until reopened manually). Close as **completed** when fixed; if the
-  signal returns, Sentinel reopens it as a regression. For standing noise, add a `[[mute]]` entry
-  to `sentinel.toml`.
+  signal returns, Sentinel suggests reopening it as a regression. For standing noise, add a
+  `[[mute]]` entry to `sentinel.toml`.
 
 ---
 
