@@ -287,6 +287,77 @@ describe("deriveMorningBriefing", () => {
     assert.equal(derived.defaultBranchFailures.status, "error");
   });
 
+  it("preserves priority and bot sender and orders pending runs by priority then creation", () => {
+    const derived = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
+        },
+        runs: {
+          status: "ok",
+          data: [
+            makeRun({
+              id: "201",
+              state: "pending",
+              trigger: "pull_request",
+              priority: "low",
+              prSenderIsBot: true,
+              createdAt: "2026-12-17T07:10:00.000Z",
+            }),
+            makeRun({
+              id: "202",
+              state: "pending",
+              trigger: "pull_request",
+              priority: "normal",
+              prSenderIsBot: false,
+              createdAt: "2026-12-17T07:20:00.000Z",
+            }),
+            makeRun({
+              id: "203",
+              state: "pending",
+              trigger: "push",
+              priority: "high",
+              createdAt: "2026-12-17T07:25:00.000Z",
+            }),
+            makeRun({
+              id: "204",
+              state: "pending",
+              trigger: "push",
+              priority: "high",
+              createdAt: "2026-12-17T07:15:00.000Z",
+            }),
+            makeRun({
+              id: "205",
+              state: "running",
+              trigger: "push",
+              priority: "high",
+              createdAt: "2026-12-17T07:05:00.000Z",
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    assert.equal(derived.activeRuns.status, "ok");
+    assert.deepEqual(
+      derived.activeRuns.data.items.map((item) => ({
+        id: item.id,
+        state: item.state,
+        priority: item.priority,
+        prSenderIsBot: item.prSenderIsBot,
+      })),
+      [
+        { id: "205", state: "running", priority: "high", prSenderIsBot: undefined },
+        { id: "204", state: "pending", priority: "high", prSenderIsBot: undefined },
+        { id: "203", state: "pending", priority: "high", prSenderIsBot: undefined },
+        { id: "202", state: "pending", priority: "normal", prSenderIsBot: false },
+        { id: "201", state: "pending", priority: "low", prSenderIsBot: true },
+      ],
+    );
+  });
+
   it("filters failed runs strictly to each project default branch", () => {
     const derived = briefing.deriveMorningBriefing(
       makeSources({
@@ -830,5 +901,51 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /0 pending/);
     assert.match(body, /href="\/runs\?state=held"[^>]*>[\s\S]*?1 held/);
     assert.match(body, /#801/);
+  });
+
+  it("renders priority badges and tooltips on Active & Queued Runs rows", () => {
+    const data = briefing.deriveMorningBriefing(
+      makeSources({
+        projects: {
+          status: "ok",
+          data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
+        },
+        runs: {
+          status: "ok",
+          data: [
+            makeRun({
+              id: "701",
+              projectId: "1",
+              state: "pending",
+              trigger: "pull_request",
+              priority: "low",
+              prSenderIsBot: true,
+              createdAt: "2026-12-17T07:20:00.000Z",
+            }),
+            makeRun({
+              id: "702",
+              projectId: "1",
+              state: "pending",
+              trigger: "push",
+              priority: "high",
+              createdAt: "2026-12-17T07:25:00.000Z",
+            }),
+          ],
+        },
+      }),
+      NOW_ISO,
+    );
+
+    const { body } = render(cardsComponent, {
+      props: { state: { kind: "ready", briefing: data }, onRetry: () => {} },
+    });
+
+    assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
+    assert.ok(
+      body.indexOf("/runs/702") < body.indexOf("/runs/701"),
+      "expected high-priority pending run #702 to render before low-priority #701",
+    );
   });
 });

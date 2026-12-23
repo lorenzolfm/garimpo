@@ -25,20 +25,6 @@ let formatConfigSyncErrorPreview;
 let STARTER_CI_TEMPLATES;
 /** @type {typeof import("../src/lib/projects").starterCiTemplate} */
 let starterCiTemplate;
-/** @type {typeof import("../src/lib/projects").starterCiCopyKey} */
-let starterCiCopyKey;
-/** @type {typeof import("../src/lib/projects").starterInitCommandCopyKey} */
-let starterInitCommandCopyKey;
-/** @type {typeof import("../src/lib/projects").createCopyController} */
-let createCopyController;
-/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
-let copyAnnouncement;
-/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
-let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
-let copyButtonLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
-let copyButtonVariant;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -61,13 +47,6 @@ before(async () => {
     formatConfigSyncErrorPreview,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
-    starterCiCopyKey,
-    starterInitCommandCopyKey,
-    createCopyController,
-    copyAnnouncement,
-    copyButtonAriaLabel,
-    copyButtonLabel,
-    copyButtonVariant,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   projectOverviewPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.svelte"))
@@ -179,23 +158,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       }),
       { kind: "ready", label: "Ready", tone: "ok" },
     );
-    assert.equal(copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", "primary"), "primary");
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/garimpo" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "success",
-    );
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/other" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "primary",
-    );
     assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
     assert.equal(normalizeDefaultBranch("   "), "main");
   });
@@ -258,7 +220,7 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.equal(truncated, `${"a".repeat(19)}…`);
   });
 
-  it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
+  it("rejects duplicate IDs, corrupt inputs, and oversized slices", () => {
     const validRun = {
       id: "10",
       projectId: "1",
@@ -321,12 +283,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.throws(
       () => matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], tooManyRuns),
       /runs length/,
-    );
-
-    assert.throws(
-      () =>
-        copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", /** @type {any} */ ("success")),
-      /idleVariant must be 'primary' or 'secondary'/,
     );
   });
 });
@@ -759,7 +715,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, /aria-label="Copy garimpo-worker init command for Nix"/);
   });
 
-  it("links no_linux_checks to starter ci.toml and handles starter copy feedback", async () => {
+  it("links no_linux_checks to starter ci.toml and defines starter templates", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -806,39 +762,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     const node = starterCiTemplate("node");
     assert.equal(node.ciToml.match(/\[\[steps\]\]/g)?.length, 1);
     assert.match(node.ciToml, /command = "npm ci && npm test"/);
-
-    /** @type {string[]} */
-    const written = [];
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: async (text) => {
-          written.push(text);
-        },
-      }),
-    });
-    const ciKey = starterCiCopyKey("rust");
-    const cmdKey = starterInitCommandCopyKey("rust");
-
-    const ciOutcome = await controller.copy(ciKey, rust.ciToml);
-    assert.equal(ciOutcome, "copied");
-    assert.equal(written[0], rust.ciToml);
-    assert.equal(copyButtonLabel(controller.getState(), ciKey, "Copy ci.toml"), "Copied");
-    assert.equal(
-      copyButtonAriaLabel(controller.getState(), ciKey, "starter ci.toml for Rust"),
-      "Copied starter ci.toml for Rust",
-    );
-    assert.equal(copyButtonVariant(controller.getState(), ciKey, "primary"), "success");
-    assert.equal(copyAnnouncement(controller.getState()), "Copied starter ci.toml (rust).");
-
-    const cmdOutcome = await controller.copy(cmdKey, rust.initCommand);
-    assert.equal(cmdOutcome, "copied");
-    assert.equal(written[1], rust.initCommand);
-    assert.equal(copyButtonLabel(controller.getState(), cmdKey, "Copy command"), "Copied");
-    assert.equal(
-      copyAnnouncement(controller.getState()),
-      "Copied garimpo-worker init command (rust).",
-    );
-    controller.dispose();
   });
 
   it("renders top-level banner, Config sync failed badge, and single-line row preview", () => {

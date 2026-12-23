@@ -31,6 +31,7 @@ shapes_of_one_value!(
     crate::schema::sql_types::SealedSensitive,
     crate::schema::sql_types::Tautology,
     crate::schema::sql_types::Uuidv7,
+    crate::schema::sql_types::WebpImage,
     crate::schema::sql_types::WorkerArch,
     crate::schema::sql_types::WorkerStatus,
 );

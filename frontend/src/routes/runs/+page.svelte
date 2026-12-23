@@ -1,5 +1,6 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { navigating } from "$app/state";
@@ -49,6 +50,7 @@
   const runColumns: DataTableColumns = [
     { label: "run" },
     { label: "state" },
+    { label: "priority" },
     { label: "project" },
     { label: "ref" },
     { label: "commit" },
@@ -531,6 +533,15 @@
               size="sm"
               live={false}
             />
+          </td>
+          <td class="px-4 py-3">
+            {#if run.priority !== null}
+              <span class="inline-flex items-center gap-1.5">
+                <RunPriorityBadge {run} />
+              </span>
+            {:else}
+              <span class="font-mono text-xs text-fg-muted">—</span>
+            {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             <span class="inline-flex items-center gap-1.5">

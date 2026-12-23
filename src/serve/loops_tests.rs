@@ -5,12 +5,12 @@ type Reason = crate::proto::AnalysisRejectionReason;
 const RUN: &str = "0198b2f0-0000-7000-8000-000000000001";
 const RUN_ELSEWHERE: &str = "0198b2f0-0000-7000-8000-000000000002";
 
-struct Bench {
-    analyses: crate::serve::analyses_tests::Bench,
-    loops: LoopsClient,
+pub(super) struct Bench {
+    pub(super) analyses: crate::serve::analyses_tests::Bench,
+    pub(super) loops: LoopsClient,
 }
 
-fn settings(name: &str) -> crate::proto::LoopSettings {
+pub(super) fn settings(name: &str) -> crate::proto::LoopSettings {
     crate::proto::LoopSettings {
         name: name.to_owned(),
         objective: "Keep the tests trustworthy.".to_owned(),
@@ -18,6 +18,7 @@ fn settings(name: &str) -> crate::proto::LoopSettings {
         reads: vec![crate::proto::LoopRead::Runs.into(), crate::proto::LoopRead::Signals.into()],
         runs_per_week_max: 2,
         tokens_per_week_max: 100_000,
+        page_url: None,
     }
 }
 
@@ -60,7 +61,7 @@ fn suggested(suggestions: &serde_json::Value) -> crate::serve::analyses_tests::O
 }
 
 impl Bench {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let analyses = Box::pin(crate::serve::analyses_tests::Bench::start()).await;
         let loops = LoopsClient::connect(analyses.served.grpc_url.clone()).await.unwrap();
         analyses
@@ -84,7 +85,7 @@ impl Bench {
         Self { analyses, loops }
     }
 
-    fn pool(&self) -> &database::Pool {
+    pub(super) fn pool(&self) -> &database::Pool {
         &self.analyses.signals.pool
     }
 
@@ -97,19 +98,22 @@ impl Bench {
         Ok(created.into_inner().loop_public_id)
     }
 
-    async fn run(&self, id: &str) -> Result<crate::proto::RunLoopResponse, tonic::Status> {
+    pub(super) async fn run(
+        &self,
+        id: &str,
+    ) -> Result<crate::proto::RunLoopResponse, tonic::Status> {
         let request = crate::proto::RunLoopRequest { loop_public_id: id.to_owned() };
         let answer = self.loops.clone().run_loop(self.analyses.with_session(request)).await?;
         Ok(answer.into_inner())
     }
 
-    async fn pause(&self, id: &str, paused: bool) -> u32 {
+    pub(super) async fn pause(&self, id: &str, paused: bool) -> u32 {
         let request = crate::proto::SetLoopPausedRequest { loop_public_id: id.to_owned(), paused };
         let request = self.analyses.with_session(request);
         self.loops.clone().set_loop_paused(request).await.unwrap().into_inner().cancelled
     }
 
-    async fn get(&self, id: &str) -> crate::proto::GetLoopResponse {
+    pub(super) async fn get(&self, id: &str) -> crate::proto::GetLoopResponse {
         let request = crate::proto::GetLoopRequest { loop_public_id: id.to_owned() };
         let request = self.analyses.with_session(request);
         self.loops.clone().get_loop(request).await.unwrap().into_inner()
@@ -121,13 +125,13 @@ impl Bench {
         self.loops.clone().list_inbox(request).await.unwrap().into_inner()
     }
 
-    async fn detail(&self, id: &str) -> crate::proto::GetSuggestionResponse {
+    pub(super) async fn detail(&self, id: &str) -> crate::proto::GetSuggestionResponse {
         let request = crate::proto::GetSuggestionRequest { suggestion_public_id: id.to_owned() };
         let request = self.analyses.with_session(request);
         self.loops.clone().get_suggestion(request).await.unwrap().into_inner()
     }
 
-    async fn dismiss(&self, id: &str, reason: &str) -> Result<(), tonic::Status> {
+    pub(super) async fn dismiss(&self, id: &str, reason: &str) -> Result<(), tonic::Status> {
         let request = crate::proto::DismissSuggestionRequest {
             suggestion_public_id: id.to_owned(),
             reason: reason.to_owned(),
@@ -183,8 +187,8 @@ impl Bench {
         let chosen = &detail.options[option.min(1)];
         let draft =
             features::loops::brief::Draft::parse(&chosen.issue_title, &chosen.issue_body).unwrap();
-        let starting =
-            features::loops::start(self.pool(), Some(opener), id.parse().unwrap(), option, &draft);
+        let id = id.parse().unwrap();
+        let starting = features::loops::start(self.pool(), Some(opener), id, option, None, &draft);
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 
@@ -202,10 +206,10 @@ impl Bench {
 const EMPTY: serde_json::Value = serde_json::Value::Array(Vec::new());
 
 #[derive(Default)]
-struct FakeOpener {
+pub(super) struct FakeOpener {
     fails: Option<features::insights::IssueOpenError>,
     is_slow: bool,
-    opened: std::sync::Mutex<Vec<(String, String)>>,
+    pub(super) opened: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl features::insights::IssueOpener for FakeOpener {
@@ -413,6 +417,7 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
         option: 0,
         issue_title: "Fix it".to_owned(),
         issue_body: "Please".to_owned(),
+        design_version_public_id: None,
     };
     let anonymous = bench.loops.clone().start_suggestion(request.clone()).await.unwrap_err();
     assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
