@@ -7,6 +7,8 @@ import {
   parseMaxConcurrency,
   parsePairingTtlSeconds,
   resolveWorkerServerUrlWithStatus,
+  type CacheMachinesLoadState,
+  type WorkerView,
 } from "$lib/machines";
 import {
   cacheMachineInventoryView,
@@ -23,6 +25,25 @@ import {
 import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+async function loadWorkers(): Promise<{ workers: WorkerView[]; problem: string | null }> {
+  try {
+    const workers = await listWorkers();
+    return { workers: workers.map(workerView), problem: null };
+  } catch (caught) {
+    console.error("ListWorkers failed:", caught);
+    return { workers: [], problem: grpcProblem(caught) };
+  }
+}
+
+async function loadCacheMachines(): Promise<CacheMachinesLoadState> {
+  try {
+    return { kind: "loaded", inventory: cacheMachineInventoryView(await listCacheMachines()) };
+  } catch (caught) {
+    console.error("ListCacheMachines failed:", caught);
+    return { kind: "error", problem: grpcProblem(caught) };
+  }
+}
 
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
@@ -49,37 +70,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     );
   }
   const workerServerUrl = workerServerResolution.url;
-  const [workersResult, cacheMachinesResult] = await Promise.allSettled([
-    listWorkers(),
-    listCacheMachines(),
+  const [workersState, cacheMachinesState] = await Promise.all([
+    loadWorkers(),
+    loadCacheMachines(),
   ]);
-
-  let workers: ReturnType<typeof workerView>[] = [];
-  let problem: string | null = null;
-  if (workersResult.status === "fulfilled") {
-    workers = workersResult.value.map(workerView);
-  } else {
-    console.error("ListWorkers failed:", workersResult.reason);
-    problem = grpcProblem(workersResult.reason);
-  }
-
-  let cacheMachines: ReturnType<typeof cacheMachineInventoryView> | null = null;
-  let cacheMachinesProblem: string | null = null;
-  if (cacheMachinesResult.status === "fulfilled") {
-    cacheMachines = cacheMachineInventoryView(cacheMachinesResult.value);
-  } else {
-    console.error("ListCacheMachines failed:", cacheMachinesResult.reason);
-    cacheMachinesProblem = grpcProblem(cacheMachinesResult.reason);
-  }
-
-  return {
-    controls,
-    workerServerUrl,
-    workers,
-    problem,
-    cacheMachines,
-    cacheMachinesProblem,
-  };
+  return { controls, workerServerUrl, ...workersState, cacheMachinesState };
 };
 
 function text(form: FormData, name: string): string {

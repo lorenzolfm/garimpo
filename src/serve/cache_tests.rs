@@ -3309,6 +3309,7 @@ async fn control_list_cache_machines_returns_ordered_publishers_and_usage() {
     assert_eq!(empty.machines, []);
     assert_eq!(empty.machine_bytes_used, 0);
     assert_eq!(empty.machine_bytes_max, features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT);
+    assert_eq!(empty.machines_max, u32::from(database::queries::nix_cache_machines::MACHINES_MAX));
 
     assert_eq!(
         register(&pool, "desktop", &desktop_public).await,
@@ -3344,5 +3345,6 @@ async fn control_list_cache_machines_returns_ordered_publishers_and_usage() {
     assert!(listed.machines[1].revoked_at.is_some());
     assert_eq!(listed.machine_bytes_used, expected_bytes);
     assert_eq!(listed.machine_bytes_max, features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT);
+    assert_eq!(listed.machines_max, u32::from(database::queries::nix_cache_machines::MACHINES_MAX));
     drop(closer);
 }

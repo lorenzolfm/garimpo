@@ -3641,6 +3641,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             machines: inventory.machines.iter().map(proto_cache_machine).collect(),
             machine_bytes_used: inventory.used_bytes,
             machine_bytes_max: self.state.cache_machine_max_bytes,
+            machines_max: u32::from(database::queries::nix_cache_machines::MACHINES_MAX),
         }))
     }
 

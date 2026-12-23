@@ -80,6 +80,7 @@ message ListCacheMachinesResponse {
   repeated RegisteredCacheMachine machines = 1;
   int64 machine_bytes_used = 2;
   int64 machine_bytes_max = 3;
+  uint32 machines_max = 4;
 }
 
 message LabelList {

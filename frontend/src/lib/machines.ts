@@ -75,7 +75,6 @@ export const DEPLOY_WORKER_LABEL = "deploy";
 export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
-export const CACHE_MACHINES_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
 export const LABELS_COUNT_MAX = 32;
 export const LABELS_INPUT_MAX = LABELS_COUNT_MAX * (LABEL_SIZE_MAX + 2);
@@ -964,22 +963,23 @@ export type CacheMachineView = {
   name: string;
   publicKey: string;
   keyName: string;
-  active: boolean;
-  registeredAt: string | null;
+  registeredAt: string;
   revokedAt: string | null;
 };
 
 export type CacheMachineInventoryView = {
   machines: CacheMachineView[];
+  machinesMax: number;
   usedBytes: string;
   maxBytes: string;
 };
 
+export type CacheMachinesLoadState =
+  { kind: "loaded"; inventory: CacheMachineInventoryView } | { kind: "error"; problem: string };
+
 export type CacheMachineSummary = {
   active: number;
   revoked: number;
-  total: number;
-  capacityMax: number;
 };
 
 const BYTES_KIB = 1024;
@@ -1016,51 +1016,48 @@ export function formatBytes(bytes: number | string): string {
   return `${Math.round(value)} B`;
 }
 
-export function extractPublicKeyName(publicKey: string): string {
+const MACHINE_KEY_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const MACHINE_KEY_MATERIAL_PATTERN = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+function assertValidMachineKeyName(keyName: string): string {
+  assertInvariant(
+    MACHINE_KEY_NAME_PATTERN.test(keyName),
+    `keyName must hold only letters, digits, '.', '_' and '-': ${JSON.stringify(keyName)}`,
+  );
+  return keyName;
+}
+
+export function parseMachineKey(publicKey: string): { keyName: string; material: string } {
   const separator = publicKey.indexOf(":");
-  if (separator <= 0) {
-    return publicKey;
-  }
-  return publicKey.slice(0, separator);
+  assertInvariant(separator > 0, `publicKey has no key name: ${JSON.stringify(publicKey)}`);
+  const keyName = assertValidMachineKeyName(publicKey.slice(0, separator));
+  const material = publicKey.slice(separator + 1);
+  assertInvariant(
+    MACHINE_KEY_MATERIAL_PATTERN.test(material),
+    `publicKey must end in a base64 Ed25519 key: ${JSON.stringify(publicKey)}`,
+  );
+  return { keyName, material };
 }
 
 export function formatPublicKeyPreview(publicKey: string): string {
-  const separator = publicKey.indexOf(":");
-  if (separator <= 0) {
-    return publicKey;
-  }
-  const keyName = publicKey.slice(0, separator);
-  const material = publicKey.slice(separator + 1);
-  if (material.length <= 14) {
-    return publicKey;
-  }
+  const { keyName, material } = parseMachineKey(publicKey);
   return `${keyName}:${material.slice(0, 6)}…${material.slice(-4)}`;
 }
 
 export function summarizeCacheMachines(machines: readonly CacheMachineView[]): CacheMachineSummary {
-  assertInvariant(
-    machines.length <= CACHE_MACHINES_MAX,
-    `cache machines count ${machines.length} exceeds bound ${CACHE_MACHINES_MAX}`,
-  );
-  let active = 0;
-  let revoked = 0;
-  for (const machine of machines) {
-    if (machine.active) {
-      active += 1;
-    } else {
-      revoked += 1;
-    }
-  }
-  return {
-    active,
-    revoked,
-    total: machines.length,
-    capacityMax: CACHE_MACHINES_MAX,
-  };
+  const active = machines.filter((machine) => machine.revokedAt === null).length;
+  return { active, revoked: machines.length - active };
 }
 
-export function buildPublisherKeygenCommands(keyName: string = "desktop-1"): string {
-  const secretPath = `/etc/nix/${keyName}.secret`;
+export const PUBLISHER_EXAMPLE_MACHINE_NAME = "desktop-linux";
+export const PUBLISHER_EXAMPLE_KEY_NAME = "desktop-1";
+
+function publisherSecretPath(keyName: string): string {
+  return `/etc/nix/${assertValidMachineKeyName(keyName)}.secret`;
+}
+
+export function buildPublisherKeygenCommands(keyName: string): string {
+  const secretPath = publisherSecretPath(keyName);
   return [
     `install -m 600 /dev/null ${secretPath}`,
     `nix key generate-secret --key-name ${keyName} > ${secretPath}`,
@@ -1068,16 +1065,18 @@ export function buildPublisherKeygenCommands(keyName: string = "desktop-1"): str
   ].join("\n");
 }
 
-export function buildPublisherRegisterCommand(
-  machineName: string = "desktop-linux",
-  keyName: string = "desktop-1",
-): string {
-  return `garimpo admin cache machine add ${machineName} "${keyName}:<public-key>"`;
+export function buildPublisherDaemonConfig(keyName: string): string {
+  return [
+    `secret-key-files = ${publisherSecretPath(keyName)}`,
+    "trusted-users = root",
+    "sandbox = true",
+  ].join("\n");
 }
 
-export function buildPublisherSetupPublishCommand(workerServerUrl: string): string {
-  const url = assertValidWorkerServerUrl(workerServerUrl);
-  return `garimpo-worker publish --server ${formatShellUrlArg(url)}`;
+export function buildPublisherRegisterCommand(machineName: string, keyName: string): string {
+  const name = assertValidMachineName(machineName);
+  const key = assertValidMachineKeyName(keyName);
+  return `garimpo admin cache machine add ${name} "${key}:<public-key>"`;
 }
 
 export function buildPublisherPublishCommand(machineName: string, workerServerUrl: string): string {
@@ -1092,13 +1091,11 @@ export function buildPublisherRevokeCommand(machineName: string): string {
 }
 
 export function buildRevokedPublisherCleanupCommand(keyName: string): string {
-  const trimmed = keyName.trim();
-  assertInvariant(trimmed.length > 0, "keyName must not be empty");
-  const jqEscaped = trimmed.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("'", "");
+  const key = assertValidMachineKeyName(keyName);
   return (
     "nix path-info --all --json | " +
     "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
-    `startswith("${jqEscaped}:"))) | .key' | ` +
+    `startswith("${key}:"))) | .key' | ` +
     "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete"
   );
 }

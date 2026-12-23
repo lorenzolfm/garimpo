@@ -16,7 +16,7 @@ import type {
   PairingTokenView,
   WorkerView,
 } from "$lib/machines";
-import { extractPublicKeyName } from "$lib/machines";
+import { parseMachineKey } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -893,23 +893,28 @@ export function workerView(worker: Worker): WorkerView {
 }
 
 export function cacheMachineView(machine: RegisteredCacheMachine): CacheMachineView {
-  const revokedAt = iso(machine.revokedAt);
+  const registeredAt = iso(machine.registeredAt);
+  invariant(registeredAt !== null, `Cache machine ${machine.id} has no registration time`);
   return {
     id: machine.id.toString(),
     name: machine.name,
     publicKey: machine.publicKey,
-    keyName: extractPublicKeyName(machine.publicKey),
-    active: revokedAt === null,
-    registeredAt: iso(machine.registeredAt),
-    revokedAt,
+    keyName: parseMachineKey(machine.publicKey).keyName,
+    registeredAt,
+    revokedAt: iso(machine.revokedAt),
   };
 }
 
 export function cacheMachineInventoryView(
   response: ListCacheMachinesResponse,
 ): CacheMachineInventoryView {
+  invariant(
+    response.machines.length <= response.machinesMax,
+    "ListCacheMachines returned more machines than its maximum",
+  );
   return {
-    machines: (response.machines ?? []).map(cacheMachineView),
+    machines: response.machines.map(cacheMachineView),
+    machinesMax: response.machinesMax,
     usedBytes: response.machineBytesUsed.toString(),
     maxBytes: response.machineBytesMax.toString(),
   };

@@ -34,14 +34,16 @@
     MACOS_ALWAYS_ON_CLAMSHELL_COMMAND,
     MACOS_ALWAYS_ON_VERIFY_COMMANDS,
     PAIRING_TTL_DEFAULT,
+    PUBLISHER_EXAMPLE_KEY_NAME,
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
     applyDeployLabel,
+    buildPublisherDaemonConfig,
     buildPublisherKeygenCommands,
     buildPublisherPublishCommand,
     buildPublisherRegisterCommand,
     buildPublisherRevokeCommand,
-    buildPublisherSetupPublishCommand,
     buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
@@ -65,7 +67,6 @@
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
-    type CacheMachineView,
     type OnboardingPreset,
     type PairingTokenView,
     type PairingWorkerMode,
@@ -239,16 +240,17 @@
   let now = $state<Date | null>(null);
 
   const fleet = $derived(summarizeFleet(data.workers));
-  const cacheMachines = $derived(data.cacheMachines ?? null);
-  const cacheMachinesProblem = $derived(data.cacheMachinesProblem ?? null);
-  const publisherSummary = $derived(
-    cacheMachines === null ? null : summarizeCacheMachines(cacheMachines.machines),
+  const publisherKeygenCommand = buildPublisherKeygenCommands(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherDaemonConfig = buildPublisherDaemonConfig(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherRegisterCommand = buildPublisherRegisterCommand(
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
+    PUBLISHER_EXAMPLE_KEY_NAME,
   );
-  const publisherKeygenCommand = buildPublisherKeygenCommands();
-  const publisherRegisterCommand = buildPublisherRegisterCommand();
   const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
   const publisherSetupPublishCommand = $derived(
-    parsedServerUrl.ok ? buildPublisherSetupPublishCommand(parsedServerUrl.value) : null,
+    parsedServerUrl.ok
+      ? buildPublisherPublishCommand(PUBLISHER_EXAMPLE_MACHINE_NAME, parsedServerUrl.value)
+      : null,
   );
   const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
@@ -1746,11 +1748,13 @@
       <p class="font-mono text-xs text-fg-secondary">Server-wide trust · Managed via CLI</p>
     </div>
 
-    {#if cacheMachinesProblem}
+    {#if data.cacheMachinesState.kind === "error"}
       <AlertBanner tone="error">
-        Could not list Nix build publishers: {cacheMachinesProblem}
+        Could not list Nix build publishers: {data.cacheMachinesState.problem}
       </AlertBanner>
-    {:else if cacheMachines && publisherSummary}
+    {:else}
+      {@const inventory = data.cacheMachinesState.inventory}
+      {@const publisherSummary = summarizeCacheMachines(inventory.machines)}
       <section aria-label="Nix build publishers summary">
         <SurfaceCard as="div" padding="sm">
           <dl class="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-4">
@@ -1785,7 +1789,7 @@
                 Capacity
               </dt>
               <dd class="font-mono text-sm font-semibold text-fg-primary">
-                {publisherSummary.total} / {publisherSummary.capacityMax}
+                {inventory.machines.length} / {inventory.machinesMax}
               </dd>
             </div>
             <div class="space-y-0.5">
@@ -1793,14 +1797,14 @@
                 Cache budget
               </dt>
               <dd class="font-mono text-sm font-semibold text-fg-primary">
-                {formatBytes(cacheMachines.usedBytes)} / {formatBytes(cacheMachines.maxBytes)}
+                {formatBytes(inventory.usedBytes)} / {formatBytes(inventory.maxBytes)}
               </dd>
             </div>
           </dl>
         </SurfaceCard>
       </section>
 
-      {#if cacheMachines.machines.length === 0}
+      {#if inventory.machines.length === 0}
         <SurfaceCard as="div" padding="sm">
           <p class="text-sm text-fg-secondary">
             No trusted Nix build publishers registered yet. Generate a signing key on your
@@ -1814,21 +1818,14 @@
           columns={publisherColumns}
           density="compact"
         >
-          {#each cacheMachines.machines as machine (machine.id)}
-            {@const publishCmd =
-              machine.active && parsedServerUrl.ok
-                ? buildPublisherPublishCommand(machine.name, parsedServerUrl.value)
-                : null}
-            {@const revokeCmd = machine.active ? buildPublisherRevokeCommand(machine.name) : null}
-            {@const cleanupCmd = !machine.active
-              ? buildRevokedPublisherCleanupCommand(machine.keyName)
-              : null}
+          {#each inventory.machines as machine (machine.id)}
+            {@const active = machine.revokedAt === null}
             <tr class="transition-colors hover:bg-surface-subtle">
               <td class="whitespace-nowrap px-3 py-3">
                 <div
                   class={[
                     "font-mono text-xs font-medium",
-                    machine.active ? "text-fg-primary" : "text-fg-secondary",
+                    active ? "text-fg-primary" : "text-fg-secondary",
                   ]}
                 >
                   {machine.name}
@@ -1838,8 +1835,8 @@
 
               <td class="whitespace-nowrap px-3 py-3">
                 <StatusBadge
-                  tone={machine.active ? "ok" : "error"}
-                  label={machine.active ? "active" : "revoked"}
+                  tone={active ? "ok" : "error"}
+                  label={active ? "active" : "revoked"}
                   size="sm"
                   live={false}
                 />
@@ -1852,7 +1849,7 @@
                     class={[
                       "rounded-control border border-border-default bg-canvas",
                       "px-2 py-0.5 font-mono text-xs",
-                      machine.active ? "text-fg-secondary" : "text-fg-muted",
+                      active ? "text-fg-secondary" : "text-fg-muted",
                     ]}
                   >
                     {formatPublicKeyPreview(machine.publicKey)}
@@ -1877,11 +1874,9 @@
               >
                 <div>
                   {formatRelativeTime(machine.registeredAt)}
-                  {#if machine.registeredAt}
-                    <span class="text-fg-muted">
-                      · <Timestamp iso={machine.registeredAt} />
-                    </span>
-                  {/if}
+                  <span class="text-fg-muted">
+                    · <Timestamp iso={machine.registeredAt} />
+                  </span>
                 </div>
                 {#if machine.revokedAt}
                   <div class="mt-0.5 text-[11px] text-status-error-text">
@@ -1893,10 +1888,10 @@
 
               <td class="whitespace-nowrap px-3 py-3 text-right">
                 <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
-                  {#if machine.active}
-                    {#if publishCmd}
+                  {#if active}
+                    {#if parsedServerUrl.ok}
                       <CopyButton
-                        value={publishCmd}
+                        value={buildPublisherPublishCommand(machine.name, parsedServerUrl.value)}
                         label="Copy publish cmd"
                         ariaLabels={{
                           idle: `Copy publish command for ${machine.name}`,
@@ -1908,23 +1903,21 @@
                         class={compactCopyButtonClass}
                       />
                     {/if}
-                    {#if revokeCmd}
-                      <CopyButton
-                        value={revokeCmd}
-                        label="Copy revoke cmd"
-                        ariaLabels={{
-                          idle: `Copy revoke command for ${machine.name}`,
-                          copied: `Copied revoke command for ${machine.name}`,
-                          failed: `Copy failed for revoke command for ${machine.name}`,
-                        }}
-                        statusMessage={`Revoke command for ${machine.name} copied`}
-                        errorMessage={`Could not copy revoke command for ${machine.name}`}
-                        class={compactCopyButtonClass}
-                      />
-                    {/if}
-                  {:else if cleanupCmd}
                     <CopyButton
-                      value={cleanupCmd}
+                      value={buildPublisherRevokeCommand(machine.name)}
+                      label="Copy revoke cmd"
+                      ariaLabels={{
+                        idle: `Copy revoke command for ${machine.name}`,
+                        copied: `Copied revoke command for ${machine.name}`,
+                        failed: `Copy failed for revoke command for ${machine.name}`,
+                      }}
+                      statusMessage={`Revoke command for ${machine.name} copied`}
+                      errorMessage={`Could not copy revoke command for ${machine.name}`}
+                      class={compactCopyButtonClass}
+                    />
+                  {:else}
+                    <CopyButton
+                      value={buildRevokedPublisherCleanupCommand(machine.keyName)}
                       label="Copy cleanup cmd"
                       ariaLabels={{
                         idle: `Copy worker store cleanup command for ${machine.name}`,
@@ -2001,7 +1994,36 @@
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-                2. Register the public key on the server
+                2. Sign builds with the key (nix.conf on the workstation)
+              </span>
+              <CopyButton
+                value={publisherDaemonConfig}
+                label="Copy nix.conf"
+                ariaLabels={{
+                  idle: "Copy Nix daemon signing settings",
+                  copied: "Copied Nix daemon signing settings",
+                  failed: "Copy failed for Nix daemon signing settings",
+                }}
+                statusMessage="Nix daemon signing settings copied"
+                errorMessage="Could not copy Nix daemon signing settings"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherDaemonConfig}</code
+              ></pre>
+            <p class="text-xs text-fg-secondary">
+              Then restart the Nix daemon. It signs only what it builds from then on. Keep your own
+              user out of <code class={inlineCodeClass}>trusted-users</code>: a trusted user can
+              make the daemon sign a result that it didn't build.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                3. Register the public key on the server
               </span>
               <CopyButton
                 value={publisherRegisterCommand}
@@ -2025,7 +2047,7 @@
           <div class="space-y-1.5">
             <div class="flex flex-wrap items-center justify-between gap-2">
               <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-                3. Publish built flake checks from the workstation
+                4. Publish built flake checks from the workstation
               </span>
               {#if publisherSetupPublishCommand}
                 <CopyButton
