@@ -1135,6 +1135,7 @@ fn proto_worker(
             memory_mib: limit.memory_mib_u32(),
         }),
         budget_reservation: proto_worker_budget_reservation(worker.scheduling.reservation()),
+        fallback: worker.fallback,
     }
 }
 
@@ -1870,6 +1871,11 @@ fn proto_job(job: &database::queries::ci_runs::JobRecord) -> crate::proto::Job {
         failure_cause: proto_failure_cause(job.failure_cause).into(),
         failure_line: job.failure_line.as_deref().map(str::to_owned),
         earlier_attempts: Vec::new(),
+        retry_at: job.retry_at.map(crate::grpc::timestamp),
+        lost_on_workers: job.lost_on_workers.as_ref().map_or_else(Vec::new, |lost| {
+            lost.as_slice().iter().map(|name| name.as_str().to_owned()).collect()
+        }),
+        lost_lease_terminal: job.ended_by_lost_lease(),
     }
 }
 
@@ -3879,60 +3885,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
         &self,
         request: tonic::Request<crate::grpc::whole::public::UpdateWorkerRequest>,
     ) -> Result<tonic::Response<crate::proto::UpdateWorkerResponse>, tonic::Status> {
-        let request = request.into_inner();
-        let worker_id = database::types::WorkerId::try_from(request.worker_id)
-            .map_err(|_| tonic::Status::invalid_argument("worker_id must be positive"))?;
-        let max_concurrency = request
-            .max_concurrency
-            .map(|raw| {
-                i16::try_from(raw)
-                    .ok()
-                    .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
-                    .ok_or_else(|| {
-                        tonic::Status::invalid_argument("max_concurrency must be in 1..=256")
-                    })
-            })
-            .transpose()?;
-        let labels = request
-            .labels
-            .map(|list| database::types::ci::Labels::parse(list.labels))
-            .transpose()
-            .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
-        let budget = parse_worker_budget(request.budget)?;
-        let scheduling = match (request.clear_budget, budget, request.budget_leasing) {
-            (true, Some(_), _) => {
-                return Err(tonic::Status::invalid_argument(
-                    "cannot set budget and clear_budget together",
-                ));
-            },
-            (true, None, Some(true)) => {
-                return Err(tonic::Status::invalid_argument(
-                    "cannot enable budget_leasing and clear_budget together",
-                ));
-            },
-            (true, None, None | Some(false)) => {
-                database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
-            },
-            (false, Some(budget), enable) => {
-                database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
-            },
-            (false, None, Some(true)) => {
-                database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
-            },
-            (false, None, Some(false)) => {
-                database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
-            },
-            (false, None, None) => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
-        };
-        let patch = database::queries::ci_workers::WorkerUpdate {
-            paused: request.paused,
-            max_concurrency,
-            labels,
-            drain: request.drain,
-            fallback: None,
-            code_rule: parse_code_rule(request.code_rule)?,
-            scheduling,
-        };
+        let (worker_id, patch) = parse_worker_update(request.into_inner())?;
         let (outcome, now) =
             features::ci_workers::update_worker_with_time(&self.state.database, worker_id, &patch)
                 .await
@@ -6120,6 +6073,66 @@ fn proto_daily_duration(
     }
 }
 
+fn parse_worker_update(
+    request: crate::grpc::whole::public::UpdateWorkerRequest,
+) -> Result<(database::types::WorkerId, database::queries::ci_workers::WorkerUpdate), tonic::Status>
+{
+    let worker_id = database::types::WorkerId::try_from(request.worker_id)
+        .map_err(|_| tonic::Status::invalid_argument("worker_id must be positive"))?;
+    let max_concurrency = request
+        .max_concurrency
+        .map(|raw| {
+            i16::try_from(raw)
+                .ok()
+                .and_then(|value| database::types::ci::MaxConcurrency::try_new(value).ok())
+                .ok_or_else(|| {
+                    tonic::Status::invalid_argument("max_concurrency must be in 1..=256")
+                })
+        })
+        .transpose()?;
+    let labels = request
+        .labels
+        .map(|list| database::types::ci::Labels::parse(list.labels))
+        .transpose()
+        .map_err(|error| tonic::Status::invalid_argument(format!("labels: {error}")))?;
+    let budget = parse_worker_budget(request.budget)?;
+    let scheduling = match (request.clear_budget, budget, request.budget_leasing) {
+        (true, Some(_), _) => {
+            return Err(tonic::Status::invalid_argument(
+                "cannot set budget and clear_budget together",
+            ));
+        },
+        (true, None, Some(true)) => {
+            return Err(tonic::Status::invalid_argument(
+                "cannot enable budget_leasing and clear_budget together",
+            ));
+        },
+        (true, None, None | Some(false)) => {
+            database::queries::ci_workers::WorkerSchedulingUpdate::ClearBudget
+        },
+        (false, Some(budget), enable) => {
+            database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget { budget, enable }
+        },
+        (false, None, Some(true)) => {
+            database::queries::ci_workers::WorkerSchedulingUpdate::EnableBudget
+        },
+        (false, None, Some(false)) => {
+            database::queries::ci_workers::WorkerSchedulingUpdate::SwitchToFixedSlots
+        },
+        (false, None, None) => database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
+    };
+    let patch = database::queries::ci_workers::WorkerUpdate {
+        paused: request.paused,
+        max_concurrency,
+        labels,
+        drain: request.drain,
+        fallback: request.fallback,
+        code_rule: parse_code_rule(request.code_rule)?,
+        scheduling,
+    };
+    Ok((worker_id, patch))
+}
+
 fn proto_worker_status(status: database::types::WorkerStatus) -> i32 {
     let value = match status {
         database::types::WorkerStatus::Online => crate::proto::WorkerStatus::Online,
@@ -6874,6 +6887,7 @@ mod tests {
             },
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::DEFAULT,
+            retry_at: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -6955,6 +6969,7 @@ mod tests {
             lifecycle,
             attempt: database::types::NonNegativeSmallint::try_from(0).unwrap(),
             max_attempts: database::types::ci::MaxAttempts::try_new(3).unwrap(),
+            retry_at: None,
             automatic_retries: None,
             lost_on_workers: None,
             placement: None,
@@ -7089,5 +7104,132 @@ mod tests {
         assert_eq!(mapped_cancelled[2].state, i32::from(crate::proto::JobState::Skipped));
         assert_eq!(mapped_cancelled[4].state, i32::from(crate::proto::JobState::Cancelled));
         assert_eq!(mapped_cancelled[5].state, i32::from(crate::proto::JobState::Cancelled));
+    }
+
+    #[test]
+    fn proto_job_maps_retry_at_and_lost_lease_fields() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let retry_at = now + time::Duration::seconds(60);
+        let lost = database::types::ci::LostWorkers::parse(vec!["homelab-02".to_owned()]).unwrap();
+        let mut job = sample_job_record(
+            10,
+            "cargo-test",
+            vec![],
+            serde_json::json!({}),
+            database::queries::ci_runs::JobLifecycle::Queued {
+                last_lease_id: Some(database::types::LeaseId::try_from(2).unwrap()),
+            },
+        );
+        job.retry_at = Some(retry_at);
+        job.lost_on_workers = Some(lost);
+
+        let mapped = super::proto_job(&job);
+        assert_eq!(mapped.retry_at, Some(crate::grpc::timestamp(retry_at)));
+        assert_eq!(mapped.lost_on_workers, vec!["homelab-02"]);
+        assert!(!mapped.lost_lease_terminal);
+
+        job.retry_at = None;
+        job.lifecycle = database::queries::ci_runs::JobLifecycle::WorkerLost {
+            worker_id: database::types::WorkerId::try_from(3).unwrap(),
+            lease_id: database::types::LeaseId::try_from(3).unwrap(),
+            started_at: Some(now),
+            finished_at: retry_at,
+            reason: database::queries::ci_runs::WorkerLostReason::LeaseLost {
+                summary_markdown: None,
+            },
+        };
+        let terminal = super::proto_job(&job);
+        assert_eq!(terminal.retry_at, None);
+        assert_eq!(terminal.lost_on_workers, vec!["homelab-02"]);
+        assert!(terminal.lost_lease_terminal);
+    }
+
+    #[test]
+    fn proto_worker_maps_fallback_flag() {
+        let now = time::OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
+        let worker = database::queries::ci_workers::Worker {
+            id: database::types::WorkerId::try_from(7).unwrap(),
+            name: database::types::WorkerName::try_from("homelab-fallback".to_owned()).unwrap(),
+            lifecycle: database::queries::ci_workers::WorkerLifecycle::Online {
+                paused: false,
+                accepting_work: true,
+            },
+            target: database::types::ci::WorkerTarget::X86_64Linux,
+            hardware: database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(8).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(16_384).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(100_000).unwrap(),
+            },
+            capabilities: database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Absent,
+                false,
+                false,
+            ),
+            labels: database::types::ci::Labels::empty(),
+            max_concurrency: database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            blocked_ci_slots: None,
+            headroom: None,
+            scheduling: Box::new(database::queries::ci_workers::WorkerScheduling::FixedSlots {
+                saved_budget: None,
+            }),
+            supports_budget_leasing: false,
+            owner_budget: None,
+            budget_limit: None,
+            fallback: true,
+            code_rule: Box::new(database::types::ci::CodeRule::AnyRun),
+            created_at: now,
+            last_heartbeat_at: now,
+        };
+        let mapped = super::proto_worker(&worker, now);
+        assert!(mapped.fallback);
+    }
+
+    #[test]
+    fn parse_worker_update_propagates_fallback() {
+        let base = crate::grpc::whole::public::UpdateWorkerRequest {
+            worker_id: 7,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: None,
+            budget: None,
+            clear_budget: false,
+            code_rule: None,
+            fallback: Some(true),
+        };
+        let (worker_id, patch) = super::parse_worker_update(base).unwrap();
+        assert_eq!(*worker_id, 7);
+        assert_eq!(patch.fallback, Some(true));
+
+        let cleared = crate::grpc::whole::public::UpdateWorkerRequest {
+            worker_id: 7,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: None,
+            budget: None,
+            clear_budget: false,
+            code_rule: None,
+            fallback: Some(false),
+        };
+        let (_, patch) = super::parse_worker_update(cleared).unwrap();
+        assert_eq!(patch.fallback, Some(false));
+
+        let omitted = crate::grpc::whole::public::UpdateWorkerRequest {
+            worker_id: 7,
+            paused: None,
+            max_concurrency: None,
+            labels: None,
+            drain: None,
+            budget_leasing: None,
+            budget: None,
+            clear_budget: false,
+            code_rule: None,
+            fallback: None,
+        };
+        let (_, patch) = super::parse_worker_update(omitted).unwrap();
+        assert_eq!(patch.fallback, None);
     }
 }

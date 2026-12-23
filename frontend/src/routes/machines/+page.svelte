@@ -7,6 +7,7 @@
   import {
     AlertBanner,
     Button,
+    CheckboxInput,
     CopyButton,
     DataTable,
     HiddenInput,
@@ -133,6 +134,8 @@
         originalBudgetMemoryMib: string;
         originalBudgetMaxJobs: string;
         originalBudgetMemoryFloorMib: string;
+        fallback: boolean;
+        originalFallback: boolean;
       }
     | { kind: "drain"; id: string }
     | { kind: "revoke"; id: string };
@@ -147,6 +150,7 @@
     const budgetMemoryMib = worker.budget ? String(worker.budget.memoryMib) : "";
     const budgetMaxJobs = worker.budget ? String(worker.budget.maxJobs) : "";
     const budgetMemoryFloorMib = worker.budget ? String(worker.budget.memoryFloorMib) : "";
+    const fallback = worker.fallback === true;
     return {
       kind: "edit",
       id: worker.id,
@@ -168,6 +172,8 @@
       originalBudgetMemoryMib: budgetMemoryMib,
       originalBudgetMaxJobs: budgetMaxJobs,
       originalBudgetMemoryFloorMib: budgetMemoryFloorMib,
+      fallback,
+      originalFallback: fallback,
     };
   }
 
@@ -197,6 +203,8 @@
           originalBudgetMemoryMib: form.values.originalBudgetMemoryMib,
           originalBudgetMaxJobs: form.values.originalBudgetMaxJobs,
           originalBudgetMemoryFloorMib: form.values.originalBudgetMemoryFloorMib,
+          fallback: form.values.fallback,
+          originalFallback: form.values.originalFallback,
         };
       }
       if (form.action === "drain") {
@@ -1326,6 +1334,9 @@
               {#if worker.paused}
                 <StatusBadge tone="neutral" label="paused" size="sm" live={false} />
               {/if}
+              {#if worker.fallback}
+                <StatusBadge tone="info" label="fallback" size="sm" live={false} />
+              {/if}
               {#if canManage(worker) && !worker.acceptingWork && worker.status !== "gated"}
                 <StatusBadge
                   tone={worker.status === "online" ? "warning" : "neutral"}
@@ -1757,6 +1768,10 @@
                   name="originalBudgetMemoryFloorMib"
                   value={row.originalBudgetMemoryFloorMib}
                 />
+                <HiddenInput
+                  name="originalFallback"
+                  value={row.originalFallback ? "true" : "false"}
+                />
                 <HiddenInput name="workerId" value={worker.id} />
 
                 <div class="flex flex-wrap items-center justify-between gap-4">
@@ -1836,6 +1851,15 @@
                         />
                       {/if}
                     </div>
+                    <CheckboxInput
+                      id={`edit-fallback-${worker.id}`}
+                      name="fallback"
+                      value="true"
+                      label="Fallback worker"
+                      description="Prefer for jobs requeued after a lost lease"
+                      disabled={busy}
+                      bind:checked={row.fallback}
+                    />
                   </div>
                 </div>
 

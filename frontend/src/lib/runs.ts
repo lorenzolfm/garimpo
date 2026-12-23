@@ -316,6 +316,9 @@ export type JobView = {
   failureCause?: FailureCauseName | null;
   failureLine?: string | null;
   earlierAttempts?: JobEarlierAttemptView[];
+  retryAt?: string | null;
+  lostOnWorkers?: string[];
+  lostLeaseTerminal?: boolean;
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;
@@ -325,6 +328,66 @@ export type JobView = {
   dependsOn: string[];
   waitsForDeployWorker?: boolean;
 };
+
+export const LOST_LEASE_REQUEUES_MAX = 2;
+
+export function formatRetryCountdown(
+  retryAt: string | null | undefined,
+  now: Date = new Date(),
+): string | null {
+  if (!retryAt) {
+    return null;
+  }
+  const deadlineMs = Date.parse(retryAt);
+  if (!Number.isFinite(deadlineMs)) {
+    return null;
+  }
+  const remainingMs = deadlineMs - now.getTime();
+  if (remainingMs <= 0) {
+    return null;
+  }
+  const totalSeconds = Math.ceil(remainingMs / 1_000);
+  const minutes = Math.floor(totalSeconds / 60);
+  const seconds = totalSeconds % 60;
+  return `${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
+}
+
+export function isInRetryBackoff(job: JobView, now: Date = new Date()): boolean {
+  return job.state === "queued" && formatRetryCountdown(job.retryAt, now) !== null;
+}
+
+export function jobLostWorkers(job: JobView): string[] {
+  return (job.lostOnWorkers ?? []).filter((name) => name.trim().length > 0);
+}
+
+export function hasLostLeaseRecovery(job: JobView): boolean {
+  return jobLostWorkers(job).length > 0 || job.lostLeaseTerminal === true;
+}
+
+export function formatJobWaitLine(job: JobView, now: Date = new Date()): string {
+  const countdown = job.state === "queued" ? formatRetryCountdown(job.retryAt, now) : null;
+  const lost = jobLostWorkers(job);
+  if (countdown !== null) {
+    const attemptPart = job.maxAttempts > 0 ? ` (attempt ${job.attempt}/${job.maxAttempts})` : "";
+    if (lost.length > 0) {
+      return (
+        `retry backoff — next attempt in ${countdown}${attemptPart}; ` +
+        `lost lease on ${lost.join(", ")} (requeued ${lost.length}/${LOST_LEASE_REQUEUES_MAX})`
+      );
+    }
+    return `retry backoff — next attempt in ${countdown}${attemptPart}`;
+  }
+  if (job.waitReason && job.waitReason.trim().length > 0) {
+    return job.waitReason.trim();
+  }
+  if (job.state === "queued" && lost.length > 0) {
+    return (
+      `lost lease on ${lost.join(", ")} — requeued ${lost.length}/${LOST_LEASE_REQUEUES_MAX}, ` +
+      "preferring fallback worker"
+    );
+  }
+  return "";
+}
 
 export function deployWaitText(jobs: readonly JobView[]): string | null {
   const names = jobs.filter((job) => job.waitsForDeployWorker === true).map((job) => job.name);
@@ -336,15 +399,47 @@ export function deployWaitText(jobs: readonly JobView[]): string | null {
     : `Steps ${names.join(", ")} wait for a deploy worker.`;
 }
 
-export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
+export function queuedWaitJobs(jobs: readonly JobView[], now: Date = new Date()): JobView[] {
   return jobs.filter(
     (job) =>
       job.state === "queued" &&
-      job.waitReason !== undefined &&
-      job.waitReason !== null &&
-      job.waitReason.trim().length > 0,
+      ((job.waitReason !== undefined &&
+        job.waitReason !== null &&
+        job.waitReason.trim().length > 0) ||
+        isInRetryBackoff(job, now) ||
+        jobLostWorkers(job).length > 0),
   );
 }
+
+export function waitingBannerTitle(
+  waitingJobs: readonly JobView[],
+  now: Date = new Date(),
+): string {
+  const hasRetry = waitingJobs.some((job) => isInRetryBackoff(job, now));
+  const hasLostLease = waitingJobs.some((job) => jobLostWorkers(job).length > 0);
+  const hasWorkerGate = waitingJobs.some(
+    (job) => !isInRetryBackoff(job, now) && jobLostWorkers(job).length === 0,
+  );
+  if (waitingJobs.length === 1) {
+    const job = waitingJobs[0];
+    if (hasRetry && !hasLostLease) {
+      return `Job ${job.name} is waiting on retry backoff`;
+    }
+    if (hasRetry || hasLostLease) {
+      return `Job ${job.name} is waiting on recovery`;
+    }
+    return `Job ${job.name} is waiting for a worker`;
+  }
+  if ((hasRetry || hasLostLease) && !hasWorkerGate) {
+    return `${waitingJobs.length} queued jobs waiting on recovery`;
+  }
+  if (hasRetry || hasLostLease) {
+    return `${waitingJobs.length} queued jobs waiting on recovery or workers`;
+  }
+  return `${waitingJobs.length} queued jobs are waiting for a worker`;
+}
+
+export type WaitGroup = { reason: string; names: string[] };
 
 const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
 
@@ -352,6 +447,20 @@ export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
   return queuedWaitJobs(jobs).some(
     (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
   );
+}
+
+export function groupWaitReasons(jobs: readonly JobView[], now: Date = new Date()): WaitGroup[] {
+  const groups = new Map<string, string[]>();
+  for (const job of queuedWaitJobs(jobs, now)) {
+    const reason = formatJobWaitLine(job, now);
+    const names = groups.get(reason);
+    if (names === undefined) {
+      groups.set(reason, [job.name]);
+    } else {
+      names.push(job.name);
+    }
+  }
+  return [...groups].map(([reason, names]) => ({ reason, names }));
 }
 
 export type WaitReasonKind = "held" | "released" | "gated" | "waiting";
@@ -410,6 +519,34 @@ export function jobWaitLabel(reason: string | null | undefined): string {
     case "waiting":
       return "Waiting for worker";
   }
+}
+
+export function jobPlaceholderText(job: JobView, now: Date = new Date()): string {
+  if (job.state !== "queued") {
+    return "No output yet.";
+  }
+  const countdown = formatRetryCountdown(job.retryAt, now);
+  const lost = jobLostWorkers(job);
+  if (countdown !== null) {
+    const attemptText =
+      job.maxAttempts > 0 ? ` (attempt ${job.attempt} of ${job.maxAttempts})` : "";
+    const lostSuffix =
+      lost.length > 0
+        ? ` Previous lease lost on ${lost.join(", ")}; preferring online fallback workers.`
+        : "";
+    return (
+      `Waiting for retry backoff — eligible for lease in ` +
+      `${countdown}${attemptText}.${lostSuffix}`
+    );
+  }
+  if (lost.length > 0) {
+    return (
+      `Waiting for worker after lost lease on ${lost.join(", ")} ` +
+      `(requeued ${lost.length} of ${LOST_LEASE_REQUEUES_MAX}); ` +
+      "preferring online fallback workers."
+    );
+  }
+  return job.waitsForDeployWorker ? "Waiting for a deploy worker…" : "Waiting for a worker…";
 }
 
 function formatSizeMib(mib: number | null | undefined): string | null {

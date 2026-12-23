@@ -128,6 +128,9 @@ pub struct JobRow {
     pub condition_skipped: Option<crate::types::Tautology>,
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::PositiveSmallint,
+    pub retry_at: Option<time::OffsetDateTime>,
+    pub lost_on_workers: Option<Vec<Option<String>>>,
+    pub lost_lease_terminal: Option<crate::types::Tautology>,
     pub worker_id: Option<crate::types::WorkerId>,
     pub placement: Option<crate::types::NonEmptyText>,
     pub lease_id: crate::types::NonNegativeBigint,
@@ -171,6 +174,17 @@ impl JobRow {
             ))
         })?;
         let is_deploy = crate::queries::ci_runs::is_ci_toml_deploy_step(self.kind, &self.spec_json);
+        let lost_on_workers = match self.lost_on_workers.as_ref() {
+            Some(items) => {
+                let raw: Vec<String> = items.iter().flatten().cloned().collect();
+                Some(crate::types::ci::LostWorkers::parse(raw).map_err(|error| {
+                    crate::Error::Query(diesel::result::Error::DeserializationError(
+                        format!("job {} has invalid lost_on_workers: {error}", *self.id).into(),
+                    ))
+                })?)
+            },
+            None => None,
+        };
         Ok(Some(crate::queries::ci_runs::JobWaitTarget {
             id: self.id,
             kind: self.kind,
@@ -178,6 +192,8 @@ impl JobRow {
             required_arch: self.required_arch,
             required_labels,
             is_deploy,
+            retry_at: self.retry_at,
+            lost_on_workers,
         }))
     }
 }
