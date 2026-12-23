@@ -893,6 +893,60 @@ struct PullRequestResponse {
 }
 
 #[derive(serde::Deserialize)]
+struct TrackedIssueResponse {
+    data: Option<TrackedIssueData>,
+    #[serde(default)]
+    errors: Vec<GraphqlError>,
+}
+
+#[derive(serde::Deserialize)]
+struct GraphqlError {
+    message: String,
+}
+
+#[derive(serde::Deserialize)]
+struct TrackedIssueData {
+    repository: Option<TrackedRepository>,
+}
+
+#[derive(serde::Deserialize)]
+struct TrackedRepository {
+    issue: Option<TrackedIssueNode>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TrackedIssueNode {
+    state: String,
+    closed_by_pull_requests_references: ClosingPullRequests,
+}
+
+#[derive(serde::Deserialize)]
+struct ClosingPullRequests {
+    nodes: Vec<Option<ClosingPullRequestNode>>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ClosingPullRequestNode {
+    number: i32,
+    state: String,
+    is_draft: bool,
+    repository: RepositoryName,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RepositoryName {
+    name_with_owner: String,
+}
+
+const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
+     repository(owner: $owner, name: $repo) { issue(number: $number) { state \
+     closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
+     nodes { number state isDraft repository { nameWithOwner } } } } } }";
+
+#[derive(serde::Deserialize)]
 struct CreatedIssueResponse {
     number: i64,
     html_url: String,
@@ -1179,15 +1233,17 @@ enum RepoTokenScope {
     IssuesRead,
     IssuesWrite,
     PullRequestsRead,
+    IssuesAndPullRequestsRead,
 }
 
 impl RepoTokenScope {
-    const fn permission(self) -> (&'static str, &'static str) {
+    const fn permissions(self) -> &'static [(&'static str, &'static str)] {
         match self {
-            Self::ContentsRead => ("contents", "read"),
-            Self::IssuesRead => ("issues", "read"),
-            Self::IssuesWrite => ("issues", "write"),
-            Self::PullRequestsRead => ("pull_requests", "read"),
+            Self::ContentsRead => &[("contents", "read")],
+            Self::IssuesRead => &[("issues", "read")],
+            Self::IssuesWrite => &[("issues", "write")],
+            Self::PullRequestsRead => &[("pull_requests", "read")],
+            Self::IssuesAndPullRequestsRead => &[("issues", "read"), ("pull_requests", "read")],
         }
     }
 }
@@ -1254,6 +1310,7 @@ pub struct Client {
     issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     pull_request_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    tracking_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
     check_run_locks: std::sync::Arc<
         std::sync::Mutex<
@@ -1303,6 +1360,7 @@ impl Client {
             pull_request_tokens: std::sync::Arc::new(
                 tokio::sync::Mutex::new(RepoTokenCache::new()),
             ),
+            tracking_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             installation_ids: std::sync::Arc::new(tokio::sync::Mutex::new(BoundedRepoCache::new())),
             check_run_locks: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::BTreeMap::new(),
@@ -1679,14 +1737,12 @@ impl Client {
     ) -> Result<zeroize::Zeroizing<String>, GithubError> {
         let jwt = self.get_or_sign_jwt().await?;
         let path = format!("/app/installations/{}/access_tokens", *installation_id);
-        let (permission, access) = scope.permission();
-        assert_ne!(permission, "");
-        assert_ne!(access, "");
+        let permissions: std::collections::BTreeMap<&str, &str> =
+            scope.permissions().iter().copied().collect();
+        assert!(!permissions.is_empty());
         let body = serde_json::json!({
             "repositories": [repository.as_str()],
-            "permissions": {
-                permission: access
-            }
+            "permissions": permissions
         });
         let response: AccessTokenResponse =
             self.send_json(http::Method::POST, &path, jwt.as_str(), &body).await?;
@@ -1768,12 +1824,65 @@ impl Client {
         parse_issue_status_response(response)
     }
 
+    pub async fn track_issue(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> Result<features::loops::TrackedIssue, GithubError> {
+        let payload = serde_json::json!({
+            "query": TRACKED_ISSUE_QUERY,
+            "variables": {
+                "owner": owner.as_str(), "repo": repo.as_str(), "number": *issue_number
+            }
+        });
+        let asked = self.with_installation_refresh(
+            owner,
+            repo,
+            hint_installation_id,
+            TokenInvalidation::OnInstallationChange,
+            |installation_id| self.post_tracking_query(installation_id, repo, &payload),
+        );
+        let (response, _) = tokio::time::timeout(OPERATION_TIMEOUT, asked)
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        parse_tracked_issue(response, owner, repo)
+    }
+
+    async fn post_tracking_query(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        payload: &serde_json::Value,
+    ) -> Result<TrackedIssueResponse, GithubError> {
+        let scope = RepoTokenScope::IssuesAndPullRequestsRead;
+        let (mut token, origin) =
+            self.get_or_mint_repo_scoped_token(installation_id, repository, scope).await?;
+        let post = http::Method::POST;
+        let mut response =
+            self.send_json(post.clone(), "/graphql", token.bearer.as_str(), payload).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.tracking_tokens.lock().await.remove_rejected(&token);
+            (token, _) =
+                self.get_or_mint_repo_scoped_token(installation_id, repository, scope).await?;
+            response = self.send_json(post, "/graphql", token.bearer.as_str(), payload).await;
+        }
+        if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
+            self.tracking_tokens.lock().await.remove_rejected(&token);
+        }
+        response
+    }
+
     fn repo_token_cache(&self, scope: RepoTokenScope) -> &tokio::sync::Mutex<RepoTokenCache> {
         match scope {
             RepoTokenScope::ContentsRead => &self.contents_tokens,
             RepoTokenScope::IssuesRead => &self.issue_tokens,
             RepoTokenScope::IssuesWrite => &self.issue_write_tokens,
             RepoTokenScope::PullRequestsRead => &self.pull_request_tokens,
+            RepoTokenScope::IssuesAndPullRequestsRead => &self.tracking_tokens,
         }
     }
 
@@ -2267,6 +2376,11 @@ impl Client {
             .entries
             .retain(|key, _| key.installation_id != installation_id);
         self.pull_request_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
+        self.tracking_tokens
             .lock()
             .await
             .entries
@@ -2953,6 +3067,22 @@ impl features::insights::IssueStatusFetcher for Client {
     }
 }
 
+impl features::loops::IssueTracker for Client {
+    fn track_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+    ) -> features::loops::Tracking<'a> {
+        Box::pin(async move {
+            self.track_issue(owner, repo, installation_id, issue_number)
+                .await
+                .map_err(|error| features::insights::IssueFetchError::new(error.to_string()))
+        })
+    }
+}
+
 impl features::insights::IssueOpener for Client {
     fn details_base_url(&self) -> Option<&str> {
         Some(self.details_base_url.as_str())
@@ -2980,8 +3110,26 @@ impl features::insights::IssueOpener for Client {
         Box::pin(async move {
             self.open_issue(owner, repo, installation_id, title, body, labels)
                 .await
-                .map_err(|error| features::insights::IssueOpenError::new(error.operator_summary()))
+                .map_err(|error| issue_open_error(&error))
         })
+    }
+}
+
+fn issue_open_error(error: &GithubError) -> features::insights::IssueOpenError {
+    let message = error.operator_summary();
+    match error {
+        GithubError::Jwt(_)
+        | GithubError::TlsConfig(_)
+        | GithubError::AppNotInstalled { .. }
+        | GithubError::HttpStatus { status: 400..=499, .. } => {
+            features::insights::IssueOpenError::Refused(message)
+        },
+        GithubError::Transport(_)
+        | GithubError::Timeout
+        | GithubError::HttpStatus { .. }
+        | GithubError::InvalidResponse(_) => {
+            features::insights::IssueOpenError::Unconfirmed(message)
+        },
     }
 }
 
@@ -3103,6 +3251,54 @@ impl features::github::RepoFileFetcher for Client {
             })
         })
     }
+}
+
+fn parse_tracked_issue(
+    response: TrackedIssueResponse,
+    owner: &database::types::GithubLogin,
+    repo: &database::types::GithubRepoName,
+) -> Result<features::loops::TrackedIssue, GithubError> {
+    if let Some(error) = response.errors.first() {
+        let mut message = error.message.clone();
+        message.truncate(message.floor_char_boundary(ERROR_BODY_SNIPPET_MAX_BYTES));
+        return Err(GithubError::InvalidResponse(format!("GitHub refused the query: {message}")));
+    }
+    let found = response.data.and_then(|data| data.repository).and_then(|found| found.issue);
+    let Some(issue) = found else {
+        return Err(GithubError::InvalidResponse("GitHub has no such issue".to_owned()));
+    };
+    let is_open = match issue.state.as_str() {
+        "OPEN" => true,
+        "CLOSED" => false,
+        other => {
+            return Err(GithubError::InvalidResponse(format!(
+                "unexpected GitHub issue state {other:?}"
+            )));
+        },
+    };
+    let own = format!("{}/{}", owner.as_str(), repo.as_str());
+    let mut closed_by = Vec::new();
+    for pull in issue.closed_by_pull_requests_references.nodes.into_iter().flatten() {
+        if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
+            continue;
+        }
+        let state = match (pull.state.as_str(), pull.is_draft) {
+            ("OPEN", true) => features::loops::PullRequestState::Draft,
+            ("OPEN", false) => features::loops::PullRequestState::Open,
+            ("MERGED", _) => features::loops::PullRequestState::Merged,
+            ("CLOSED", _) => features::loops::PullRequestState::Closed,
+            (other, _) => {
+                return Err(GithubError::InvalidResponse(format!(
+                    "unexpected GitHub pull request state {other:?}"
+                )));
+            },
+        };
+        let number = pull.number.try_into().map_err(|_| {
+            GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
+        })?;
+        closed_by.push(features::loops::ClosingPullRequest { number, state });
+    }
+    Ok(features::loops::TrackedIssue { is_open, closed_by })
 }
 
 fn parse_issue_status_response(
@@ -3603,6 +3799,30 @@ mod tests {
                             }),
                         )
                     }
+                } else if method == http::Method::POST && path == "/graphql" {
+                    let pull = |number: i32, state: &str, draft: bool, repo: &str| {
+                        serde_json::json!({
+                            "number": number, "state": state, "isDraft": draft,
+                            "repository": { "nameWithOwner": repo }
+                        })
+                    };
+                    let asked: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                    let answer = if asked["variables"]["number"] == 404 {
+                        serde_json::json!({
+                            "data": { "repository": { "issue": null } },
+                            "errors": [{ "message": "Could not resolve to an Issue" }]
+                        })
+                    } else {
+                        serde_json::json!({ "data": { "repository": { "issue": {
+                            "state": "OPEN",
+                            "closedByPullRequestsReferences": { "nodes": [
+                                pull(7, "OPEN", true, "lorenzolfm/garimpo"),
+                                pull(8, "OPEN", false, "someone/fork"),
+                                null
+                            ] }
+                        } } } })
+                    };
+                    (http::StatusCode::OK, answer)
                 } else if method == http::Method::POST && path.ends_with("/issues") {
                     let bearer = auth.strip_prefix("Bearer ").unwrap();
                     if state.revoked_tokens.lock().unwrap().contains(bearer) {
@@ -3685,6 +3905,54 @@ mod tests {
         assert_eq!(
             post_req.body["labels"],
             serde_json::json!(["garimpo-insight", "signal:metrics"])
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn only_an_answer_that_rules_out_an_issue_is_a_refusal() {
+        let status = |status| super::GithubError::HttpStatus { status, body: String::new() };
+        for (error, is_refusal) in [
+            (status(403), true),
+            (status(422), true),
+            (status(502), false),
+            (super::GithubError::Timeout, false),
+            (super::GithubError::Transport("reset".to_owned()), false),
+            (super::GithubError::InvalidResponse("no number".to_owned()), false),
+        ] {
+            let opened = super::issue_open_error(&error);
+            let refused = matches!(opened, features::insights::IssueOpenError::Refused(_));
+            assert_eq!(refused, is_refusal, "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_tracked_issue_names_the_pull_requests_of_its_repository_that_close_it() {
+        let state = MockIssueGithubState::new();
+        let (client, server) = spawn_mock_issue_github(std::sync::Arc::clone(&state)).await;
+        let owner = database::types::GithubLogin::try_from("lorenzolfm").unwrap();
+        let repo = database::types::GithubRepoName::try_from("Garimpo").unwrap();
+        let installation = Some(database::types::PositiveBigint::try_from(7001).unwrap());
+        let track = async |number: i32| {
+            client.track_issue(&owner, &repo, installation, number.try_into().unwrap()).await
+        };
+
+        let issue = track(3).await.unwrap();
+        let draft = features::loops::ClosingPullRequest {
+            number: 7.try_into().unwrap(),
+            state: features::loops::PullRequestState::Draft,
+        };
+        assert_eq!(issue, features::loops::TrackedIssue { is_open: true, closed_by: vec![draft] });
+        let error = track(404).await.unwrap_err();
+        assert!(error.to_string().contains("Could not resolve"), "{error}");
+
+        let requests = state.recorded();
+        let minted: Vec<_> =
+            requests.iter().filter(|sent| sent.path.ends_with("/access_tokens")).collect();
+        assert_eq!(minted.len(), 1);
+        assert_eq!(
+            minted[0].body["permissions"],
+            serde_json::json!({ "issues": "read", "pull_requests": "read" })
         );
         server.abort();
     }

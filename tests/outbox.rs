@@ -886,6 +886,74 @@ async fn a_worker_killed_mid_handler_leaves_its_message_until_its_claim_lapses()
     assert_eq!(HANG_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+static TURN_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Turn {
+    waits: bool,
+}
+
+impl garimpo::outbox::Message for Turn {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("turn");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::Serial;
+}
+
+impl garimpo::outbox::Outside for Turn {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
+    fn handle(
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
+        turn: Self,
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
+        let is_first = TURN_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0;
+        std::future::ready(match (is_first, turn.waits) {
+            (false, _) => Ok(()),
+            (true, true) => Err(garimpo::outbox::Deferred("waiting for an earlier one").into()),
+            (true, false) => Err("refused".into()),
+        })
+    }
+}
+
+static TURNS: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Turn>()];
+
+#[derive(Clone, Default)]
+struct PutBacks(std::sync::Arc<std::sync::Mutex<Vec<tracing::Level>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for PutBacks {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        let metadata = event.metadata();
+        let is_put_back =
+            metadata.fields().iter().any(|field| ["error", "reason"].contains(&field.name()));
+        if metadata.target() == "garimpo::outbox" && is_put_back {
+            self.0.lock().unwrap().push(*metadata.level());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_message_that_waits_for_its_turn_goes_back_without_a_warning_and_a_failed_one_warns() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let (test_database, client) = setup().await;
+    let database = database_on(test_database.url());
+    let put_backs = PutBacks::default();
+    let subscriber = tracing_subscriber::registry().with(put_backs.clone());
+    let _watching = tracing::subscriber::set_default(subscriber);
+    let worker = Worker::start(&TURNS, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+
+    for (waits, level) in [(true, tracing::Level::DEBUG), (false, tracing::Level::WARN)] {
+        TURN_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
+        send(&database, &Turn { waits }).await;
+        until_empty(&client).await;
+        assert_eq!(TURN_CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(std::mem::take(&mut *put_backs.0.lock().unwrap()), [level], "waits: {waits}");
+    }
+    worker.stop().await;
+}
+
 static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 static HELD_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 

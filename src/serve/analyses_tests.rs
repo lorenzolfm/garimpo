@@ -1,5 +1,5 @@
-type Outcome = garimpo_analyst::harness::Outcome;
-type Acting = std::pin::Pin<Box<dyn Future<Output = Outcome> + Send>>;
+pub(super) type Outcome = garimpo_analyst::harness::Outcome;
+pub(super) type Acting = std::pin::Pin<Box<dyn Future<Output = Outcome> + Send>>;
 type Reason = crate::proto::AnalysisRejectionReason;
 type ProjectAnalyses = crate::proto::project_analysis_service_client::ProjectAnalysisServiceClient<
     tonic::transport::Channel,
@@ -10,22 +10,22 @@ const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 const FINGERPRINT: &str = "0123456789abcdef";
 
 #[derive(Clone, Default)]
-struct Watched {
+pub(super) struct Watched {
     runs: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Watched {
-    fn runs(&self) -> u32 {
+    pub(super) fn runs(&self) -> u32 {
         self.runs.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn was_cancelled(&self) -> bool {
+    pub(super) fn was_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn last_token(&self) -> String {
+    pub(super) fn last_token(&self) -> String {
         self.tokens.lock().unwrap().last().unwrap().clone()
     }
 }
@@ -62,7 +62,7 @@ impl garimpo_analyst::harness::Harness for FakeHarness {
     }
 }
 
-fn fake<F>(
+pub(super) fn fake<F>(
     name: &'static str,
     act: impl Fn(u32, String) -> F + Send + Sync + 'static,
 ) -> (Watched, Box<dyn garimpo_analyst::harness::Harness>)
@@ -83,10 +83,11 @@ fn usage() -> garimpo_analyst::harness::Usage {
         model: Some("fake-1".to_owned()),
         input_tokens: 10,
         output_tokens: 2,
+        cost_microusd: Some(1_500),
     }
 }
 
-fn answered(result: &serde_json::Value) -> Outcome {
+pub(super) fn answered(result: &serde_json::Value) -> Outcome {
     Outcome::Answered { result_json: result.to_string(), usage: usage(), pause: None }
 }
 
@@ -111,22 +112,22 @@ fn insight(title: &str, evidence: &serde_json::Value) -> serde_json::Value {
     })
 }
 
-fn evidence(result_id: &str, value: f64) -> serde_json::Value {
+pub(super) fn evidence(result_id: &str, value: f64) -> serde_json::Value {
     serde_json::json!([
         { "result_id": result_id, "measure": "max", "series": [], "value": value }
     ])
 }
 
-struct Bench {
-    served: crate::testing::Served,
-    signals: crate::serve::signals_tests::Harness,
+pub(super) struct Bench {
+    pub(super) served: crate::testing::Served,
+    pub(super) signals: crate::serve::signals_tests::Harness,
     session: String,
     analyst: garimpo_analyst::agent::Client,
     analyst_bearer: String,
 }
 
 impl Bench {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let served = crate::testing::Served::start().await.unwrap();
         let signals = crate::serve::signals_tests::Harness::over(&served.test_database).await;
         let (_, session) = crate::serve::schedules_tests::create_admin_session(&served).await;
@@ -168,15 +169,15 @@ impl Bench {
         ProjectAnalyses::connect(self.served.grpc_url.clone()).await.unwrap()
     }
 
-    fn project(&self) -> String {
+    pub(super) fn project(&self) -> String {
         self.signals.elo.public_id.to_string()
     }
 
-    fn with_session<T>(&self, message: T) -> tonic::Request<T> {
+    pub(super) fn with_session<T>(&self, message: T) -> tonic::Request<T> {
         crate::serve::schedules_tests::with_bearer(message, &self.session)
     }
 
-    async fn set_enabled(&self, enabled: bool) -> Result<u32, tonic::Status> {
+    pub(super) async fn set_enabled(&self, enabled: bool) -> Result<u32, tonic::Status> {
         let request =
             crate::proto::SetAnalysisEnabledRequest { project_public_id: self.project(), enabled };
         let answer = self.projects().await.set_analysis_enabled(self.with_session(request)).await?;
@@ -203,7 +204,7 @@ impl Bench {
         assert!(!asked.already_open);
     }
 
-    async fn list(&self) -> crate::proto::ProjectAnalysisServiceListResponse {
+    pub(super) async fn list(&self) -> crate::proto::ProjectAnalysisServiceListResponse {
         let request = crate::proto::ProjectAnalysisServiceListRequest {
             project_public_id: self.project(),
             limit: None,
@@ -215,7 +216,7 @@ impl Bench {
         self.list().await.analyses.into_iter().next().unwrap()
     }
 
-    async fn work_until(
+    pub(super) async fn work_until(
         &self,
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
         done: impl AsyncFn() -> bool,
@@ -251,12 +252,18 @@ impl Bench {
         database::within(database::Budget::of(1), due).await.unwrap()
     }
 
-    async fn is_refused(&self, mcp_token: &str) -> bool {
+    pub(super) async fn is_refused(&self, mcp_token: &str) -> bool {
         let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
         let router = &self.signals.router;
         let (status, _, _) =
             crate::serve::mcp_tests::post_mcp(router, Some(mcp_token), &list).await;
         status == axum::http::StatusCode::UNAUTHORIZED
+    }
+
+    pub(super) async fn lease(&self) -> garimpo_analyst::proto::AnalysisAssignment {
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+        let leased = self.analyst.clone().lease(request).await.unwrap().into_inner();
+        leased.assignment.unwrap()
     }
 
     async fn add_finding(&self, fingerprint: &str, project: &str) {
@@ -276,7 +283,7 @@ impl Bench {
     }
 }
 
-async fn result_id(router: &axum::Router, token: &str) -> String {
+pub(super) async fn result_id(router: &axum::Router, token: &str) -> String {
     let arguments = serde_json::json!({ "query": "up", "window_seconds": 600 });
     let called = crate::serve::mcp_tests::call_tool(router, token, "query_metrics", arguments);
     let found = crate::serve::mcp_tests::tool_json(&called.await);
@@ -518,6 +525,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
                 model: None,
                 input_tokens: 1,
                 output_tokens: 1,
+                cost_microusd: None,
             }),
             result_json: r#"{"summary":"late","insights":[]}"#.to_owned(),
         };

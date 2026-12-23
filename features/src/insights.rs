@@ -81,18 +81,15 @@ pub struct OpenedIssue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueOpenError(String);
-
-impl IssueOpenError {
-    #[must_use]
-    pub fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
-    }
+pub enum IssueOpenError {
+    Refused(String),
+    Unconfirmed(String),
 }
 
 impl std::fmt::Display for IssueOpenError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        let (Self::Refused(message) | Self::Unconfirmed(message)) = self;
+        formatter.write_str(message)
     }
 }
 

@@ -104,6 +104,9 @@ diesel_ids!(
     AnalystId(i64) as BigInt,
     AnalysisId(i64) as BigInt,
     AnalystInsightId(i64) as BigInt,
+    ContextItemId(i64) as BigInt,
+    LoopId(i64) as BigInt,
+    SuggestionId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -138,6 +141,9 @@ positive_ids!(
     AnalystId,
     AnalysisId,
     AnalystInsightId,
+    ContextItemId,
+    LoopId,
+    SuggestionId,
     LeaseId,
 );
 

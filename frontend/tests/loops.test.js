@@ -1,0 +1,431 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { after, before, beforeEach, describe, it } from "node:test";
+import { Server, ServerCredentials, status } from "@grpc/grpc-js";
+import { createServer } from "vite";
+
+const token = "test-admin-token";
+const projectId = "01900000-0000-7000-8000-000000000001";
+const loopId = "01900000-0000-7000-8000-000000000002";
+const suggestionId = "01900000-0000-7000-8000-000000000003";
+const issueUrl = "https://github.com/acme/elo/issues/7";
+const suggestionPath = `/suggestions/${suggestionId}`;
+const at = { seconds: 1_790_000_000n, nanos: 0 };
+const rpc = new Server();
+
+/** @type {import("vite").ViteDevServer} */
+let vite;
+/** @type {import("node:http").Server} */
+let http;
+/** @type {string} */
+let origin;
+/** @type {typeof import("../src/lib/loops")} */
+let lib;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
+let proto;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
+let analyses;
+/** @type {{ method: string; request: any }[]} */
+let calls;
+/** @type {import("../src/lib/proto/garimpo/v1/loops").GetSuggestionResponse} */
+let detail;
+/** @type {import("../src/lib/proto/garimpo/v1/loops").Loop[]} */
+let loops;
+/** @type {import("../src/lib/proto/garimpo/v1/loops").InboxItem[]} */
+let items;
+/** @type {{ code: number; message: string } | null} */
+let refusal;
+
+/**
+ * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
+ * @param {(name: string, request: any) => object} answer
+ */
+function register(service, answer) {
+  /** @type {Record<string, import("@grpc/grpc-js").MethodDefinition<any, any>>} */
+  const definition = {};
+  /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+  const implementation = {};
+  for (const method of service.methods) {
+    definition[method.name] = {
+      path: `/${service.typeName}/${method.name}`,
+      requestStream: false,
+      responseStream: false,
+      requestSerialize: (data) => Buffer.from(method.I.toBinary(data)),
+      requestDeserialize: (data) => method.I.fromBinary(data),
+      responseSerialize: (data) => Buffer.from(method.O.toBinary(data)),
+      responseDeserialize: (data) => method.O.fromBinary(data),
+    };
+    implementation[method.name] = (
+      /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
+      /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
+    ) => {
+      try {
+        assert.deepEqual(call.metadata.get("authorization"), [`Bearer ${token}`]);
+        reply(null, method.O.create(answer(method.name, call.request)));
+      } catch (error) {
+        reply(/** @type {Error} */ (error));
+      }
+    };
+  }
+  rpc.addService(definition, implementation);
+}
+
+before(async () => {
+  const port = await new Promise((resolve, reject) => {
+    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
+      if (error) reject(error);
+      else resolve(port);
+    });
+  });
+  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+  vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+  });
+  const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
+  proto = /** @type {typeof proto} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
+  );
+  analyses = /** @type {typeof analyses} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
+  );
+  lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/loops.ts"));
+  register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
+  register(proto.LoopsService, (method, request) => {
+    calls.push({ method, request });
+    if (refusal && !method.startsWith("Get") && !method.startsWith("List")) {
+      throw Object.assign(new Error(refusal.message), {
+        code: refusal.code,
+        details: refusal.message,
+      });
+    }
+    switch (method) {
+      case "ListInbox":
+        return { items, hasMore: false, needsYou: items.length, inFlight: 2, done: 3 };
+      case "GetLoop":
+        return {
+          projectSlug: "elo",
+          loop: loops[0],
+          runs: loops[0].lastRun ? [loops[0].lastRun] : [],
+          suggestions: detail.item?.suggestion ? [detail.item.suggestion] : [],
+        };
+      case "GetProjectLoops":
+        return { projectPublicId: projectId, loops, context: [] };
+      case "GetSuggestion":
+        return detail;
+      case "CreateLoop":
+        return { loopPublicId: loopId };
+      default:
+        return {};
+    }
+  });
+  http = createHttpServer((request, response) => {
+    vite.middlewares(request, response);
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  origin = `http://127.0.0.1:${address.port}`;
+});
+
+after(async () => {
+  http.closeAllConnections();
+  http.close();
+  await vite.close();
+  rpc.forceShutdown();
+});
+
+/** @param {string} issueBody */
+function option(issueBody) {
+  return proto.SuggestionOption.create({
+    title: "Fake the clock",
+    summary: "Stop reading the time.",
+    impact: "No reruns.",
+    scope: "One file.",
+    risk: "Little.",
+    riskLevel: proto.SuggestionLevel.LOW,
+    issueTitle: "The clock test is flaky",
+    issueBody,
+  });
+}
+
+beforeEach(() => {
+  calls = [];
+  refusal = null;
+  const suggestion = proto.Suggestion.create({
+    publicId: suggestionId,
+    title: "The clock test is flaky",
+    problem: "It fails <b>once</b> a week.",
+    impact: proto.SuggestionLevel.HIGH,
+    state: proto.SuggestionState.NEW,
+    createdAt: at,
+    stateChangedAt: at,
+  });
+  const item = { suggestion, loopPublicId: loopId, loopName: "Tests", projectSlug: "elo" };
+  items = [item];
+  detail = proto.GetSuggestionResponse.create({
+    item,
+    options: [option("Body one"), option("Body two")],
+    recommendedOption: 1,
+    runs: [{ note: "It failed.", runId: 42n, state: 4, refName: "main", headSha: "a".repeat(40) }],
+    events: [{ state: proto.SuggestionState.NEW, at }],
+    issueFooter: "Started by a person.",
+    repository: "acme/elo",
+    canFile: true,
+  });
+  loops = [
+    proto.Loop.create({
+      publicId: loopId,
+      settings: {
+        name: "Tests",
+        objective: "Trust the tests.",
+        cadence: proto.LoopCadence.WEEKLY,
+        reads: [proto.LoopRead.RUNS],
+        runsPerWeekMax: 3,
+        tokensPerWeekMax: 5_000_000n,
+      },
+      use: { runs: 1, tokens: 1_200_000n, costMicrousd: 1_500_000n },
+      lastRun: {
+        publicId: loopId,
+        trigger: analyses.AnalysisTrigger.CADENCE,
+        state: analyses.AnalysisState.COMPLETED,
+        inputTokens: 1_000_000n,
+        outputTokens: 200_000n,
+        costMicrousd: 1_500_000n,
+        requestedAt: at,
+        finishedAt: at,
+        rejections: [
+          {
+            item: analyses.AnalysisItem.SUGGESTION,
+            title: "A feeling",
+            reason: analyses.AnalysisRejectionReason.CITES_NOTHING,
+          },
+        ],
+      },
+      newSuggestions: 1,
+    }),
+  ];
+});
+
+/** @param {string} path */
+async function page(path) {
+  const response = await fetch(`${origin}${path}`, {
+    headers: { cookie: `garimpo_session=${token}` },
+    redirect: "manual",
+  });
+  return { status: response.status, body: await response.text() };
+}
+
+/**
+ * @param {string} path
+ * @param {[string, string][]} fields
+ */
+async function submit(path, fields) {
+  const response = await fetch(`${origin}${path}`, {
+    method: "POST",
+    headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+    body: new URLSearchParams(fields),
+    redirect: "manual",
+  });
+  return {
+    status: response.status,
+    location: response.headers.get("location"),
+    body: await response.text(),
+  };
+}
+
+/** @param {string} method */
+function requestOf(method) {
+  return calls.find((call) => call.method === method)?.request;
+}
+
+describe("inbox", () => {
+  it("lists what needs a person and links each row to its suggestion", async () => {
+    const { status: code, body } = await page("/inbox");
+    assert.equal(code, 200);
+    assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
+    assert.match(body, new RegExp(`<a[^>]*href="${suggestionPath}"`));
+    assert.match(body, /High impact/);
+    assert.match(body, /aria-current="page"[^>]*>\s*Needs you/);
+    assert.match(body, /fails &lt;b>once/);
+  });
+
+  it("says what to do when a tray is empty", async () => {
+    items = [];
+    assert.match((await page("/inbox")).body, /Nothing needs you/);
+    assert.match((await page("/inbox?tray=in-flight")).body, /Nothing is in flight/);
+    assert.equal(calls.at(-1)?.request.tray, proto.InboxTray.IN_FLIGHT);
+  });
+
+  it("asks for a session first", async () => {
+    const response = await fetch(`${origin}/inbox`, { redirect: "manual" });
+    assert.equal(response.status, 303);
+    assert.equal(calls.length, 0);
+  });
+
+  it("moves between rows with j and k and stops at the ends", () => {
+    assert.equal(lib.nextRowIndex("j", -1, 3), 0);
+    assert.equal(lib.nextRowIndex("k", -1, 3), 2);
+    assert.equal(lib.nextRowIndex("j", 2, 3), 2);
+    assert.equal(lib.nextRowIndex("k", 1, 3), 0);
+    assert.equal(lib.nextRowIndex("j", -1, 0), null);
+    assert.equal(lib.nextRowIndex("x", 0, 3), null);
+  });
+});
+
+describe("suggestion", () => {
+  it("shows the issue of the recommended option for editing", async () => {
+    const { body } = await page(suggestionPath);
+    assert.match(body, /<textarea[^>]*name="body"[^>]*>\s*Body two<\/textarea>/);
+    assert.match(body, /<input[^>]*type="hidden"[^>]*name="option"[^>]*value="1"/);
+    assert.match(body, /href="\/runs\/42"/);
+    assert.equal(body.match(/type="radio"/g)?.length, 2);
+    assert.doesNotMatch(body, /lune start/);
+  });
+
+  it("files exactly the text that the person sends", async () => {
+    const { status: code, body } = await submit(`${suggestionPath}?/start`, [
+      ["option", "0"],
+      ["title", "Mine"],
+      ["body", "Edited"],
+    ]);
+    assert.equal(code, 200);
+    assert.match(body, /The issue is filed/);
+    const {
+      suggestionPublicId,
+      option: chosen,
+      issueTitle,
+      issueBody,
+    } = requestOf("StartSuggestion");
+    assert.deepEqual(
+      [suggestionPublicId, chosen, issueTitle, issueBody],
+      [suggestionId, 0, "Mine", "Edited"],
+    );
+  });
+
+  it("keeps the address of an issue that wasn't recorded in front of the person", async () => {
+    refusal = { code: status.ABORTED, message: `GitHub has the issue: ${issueUrl}` };
+    const sent = await submit(`${suggestionPath}?/start`, [
+      ["option", "0"],
+      ["title", "Mine"],
+      ["body", "Edited"],
+    ]);
+    assert.equal(sent.status, 409);
+    assert.ok(sent.body.includes(issueUrl));
+  });
+
+  it("refuses to dismiss without a reason", async () => {
+    assert.equal((await submit(`${suggestionPath}?/dismiss`, [["reason", " "]])).status, 400);
+    assert.equal(requestOf("DismissSuggestion"), undefined);
+    await submit(`${suggestionPath}?/dismiss`, [["reason", "Not now"]]);
+    assert.equal(requestOf("DismissSuggestion").reason, "Not now");
+  });
+
+  it("offers the ship command once started and a reflection once merged", async () => {
+    assert.ok(detail.item?.suggestion);
+    const { suggestion } = detail.item;
+    Object.assign(suggestion, { state: proto.SuggestionState.STARTED, issueNumber: 7, issueUrl });
+    detail.chosenOption = 0;
+    const started = (await page(suggestionPath)).body;
+    assert.ok(started.includes(`lune start --ship ${issueUrl}`));
+    assert.doesNotMatch(started, /\?\/start|\?\/dismiss|\?\/reflect|type="radio"/);
+    suggestion.state = proto.SuggestionState.MERGED;
+    suggestion.pullRequestNumber = 8;
+    suggestion.pullRequestUrl = "https://github.com/acme/elo/pull/8";
+    assert.match((await page(suggestionPath)).body, /Did it work\?/);
+    await submit(`${suggestionPath}?/reflect`, [
+      ["outcome", "worked"],
+      ["note", ""],
+    ]);
+    const reflected = requestOf("ReflectSuggestion");
+    assert.deepEqual(
+      [reflected.outcome, reflected.note],
+      [proto.SuggestionOutcome.WORKED, undefined],
+    );
+  });
+
+  it("warns when an earlier start may have left an issue", async () => {
+    detail.startWasInterrupted = true;
+    const { body } = await page(suggestionPath);
+    assert.match(body, /An earlier start didn't finish/);
+    assert.match(body, /https:\/\/github\.com\/acme\/elo\/issues\?q=/);
+  });
+
+  it("chooses options by number", () => {
+    assert.deepEqual(
+      ["1", "2", "3", "a"].map((key) => lib.optionOfKey(key, 2)),
+      [0, 1, null, null],
+    );
+  });
+
+  it("puts only a plain address in the command to copy", () => {
+    for (const bad of [
+      "https://a/1; rm x",
+      "https://a/$(x)",
+      "javascript:alert(1)",
+      "https://a'",
+    ]) {
+      assert.throws(() => lib.shipCommand(bad), /plain characters/);
+    }
+  });
+});
+
+describe("loops of a project", () => {
+  it("creates a loop and opens it", async () => {
+    const fields = /** @type {[string, string][]} */ ([
+      ["name", "Tests"],
+      ["objective", "Trust the tests."],
+      ["cadence", "daily"],
+      ["reads", "job_logs"],
+      ["runs_per_week_max", "3"],
+      ["tokens_per_week_max", "5000000"],
+    ]);
+    const sent = async () => (await fetchProjectAction("create", fields)).result;
+    assert.match(JSON.stringify(await sent()), /Let the loop read runs/);
+    assert.equal(requestOf("CreateLoop"), undefined);
+    fields.push(["reads", "runs"]);
+    assert.equal((await sent()).location, `/projects/elo/loops/${loopId}`);
+    const { projectPublicId, settings } = requestOf("CreateLoop");
+    assert.equal(projectPublicId, projectId);
+    assert.equal(settings.cadence, proto.LoopCadence.DAILY);
+    assert.deepEqual(settings.reads, [proto.LoopRead.RUNS, proto.LoopRead.JOB_LOGS]);
+    assert.equal(settings.tokensPerWeekMax, 5_000_000n);
+  });
+
+  it("says what the week has used and why a loop can't run", async () => {
+    const server = /** @type {typeof import("../src/lib/server/loops")} */ (
+      await vite.ssrLoadModule("/src/lib/server/loops.ts")
+    );
+    const view = server.loopView(loops[0]);
+    assert.equal(lib.usageText(view), "1 of 3 runs · 1.2M of 5M tokens · $1.50");
+    assert.equal(lib.runBlocker(view), null);
+    assert.match(lib.runBlocker({ ...view, paused: true }) ?? "", /Resume/);
+    assert.match(lib.runBlocker({ ...view, spent: "tokens" }) ?? "", /used its tokens/);
+    assert.equal(view.lastRun?.rejections[0].reason, "cites_nothing");
+  });
+
+  it("puts every state in one column of the board", () => {
+    const states = lib.BOARD_COLUMNS.flatMap((column) => column.states);
+    assert.equal(new Set(states).size, states.length);
+    assert.equal(states.length, 8);
+  });
+});
+
+/**
+ * @param {string} action
+ * @param {[string, string][]} fields
+ */
+async function fetchProjectAction(action, fields) {
+  const response = await fetch(`${origin}/projects/elo/loops?/${action}`, {
+    method: "POST",
+    headers: {
+      cookie: `garimpo_session=${token}`,
+      origin,
+      accept: "application/json",
+      "x-sveltekit-action": "true",
+    },
+    body: new URLSearchParams(fields),
+  });
+  return { result: await response.json() };
+}
