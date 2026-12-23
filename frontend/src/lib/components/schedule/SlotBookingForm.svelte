@@ -25,6 +25,7 @@
     allocateTargetSlices,
     buildMachineChoices,
     checkBookingConflicts,
+    checkTargetsFitBatchLane,
     enabledTargetsForKind,
     everyNightDays,
     findWorkerByName,
@@ -307,6 +308,7 @@
     projects.find((candidate) => candidate.publicId === projectPublicId),
   );
   const matchingTargets = $derived(enabledTargetsForKind(selectedProject, batchKind));
+  const batchLaneCheck = $derived(checkTargetsFitBatchLane(selectedWorker, matchingTargets));
   const durationSeconds = $derived(
     Number.isFinite(durationMinutes) && durationMinutes > 0 ? Math.round(durationMinutes) * 60 : 0,
   );
@@ -363,6 +365,7 @@
     !submitting &&
       projectPublicId.trim().length > 0 &&
       conflictCheck.ok &&
+      batchLaneCheck.ok &&
       durationSeconds >= 60 &&
       durationSeconds <= 86_400 &&
       (!showShardConfig || isValidMutationShardCount(shardCount)),
@@ -534,6 +537,10 @@
 
       {#if selectedWorkerWarning}
         <AlertBanner tone="warning">{selectedWorkerWarning}</AlertBanner>
+      {/if}
+
+      {#if !batchLaneCheck.ok}
+        <AlertBanner tone="error">{batchLaneCheck.message}</AlertBanner>
       {/if}
 
       {#if mode.kind !== "edit-slot"}
@@ -764,14 +771,39 @@
             density="compact"
           >
             {#each targetSlices as slice (slice.target.publicId)}
-              <tr>
-                <td class="px-4 py-2 font-mono text-xs text-fg-primary">{slice.target.name}</td>
-                <td class="px-4 py-2 font-mono text-xs text-accent-hover">
+              {@const exceedsLane = batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+              <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "font-medium text-status-error-text" : "text-fg-primary",
+                  ]}
+                >
+                  {slice.target.name}
+                </td>
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "text-status-error-text" : "text-accent-hover",
+                  ]}
+                >
                   {formatSliceDuration(slice.seconds)}
                 </td>
-                <td class="px-4 py-2 font-mono text-xs text-fg-muted">
-                  {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU · {slice.target.memoryMib}
-                  MiB
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "text-status-error-text" : "text-fg-muted",
+                  ]}
+                >
+                  <span class="inline-flex flex-wrap items-center gap-2">
+                    <span>
+                      {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU ·
+                      {slice.target.memoryMib} MiB
+                    </span>
+                    {#if exceedsLane}
+                      <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                    {/if}
+                  </span>
                 </td>
               </tr>
             {/each}

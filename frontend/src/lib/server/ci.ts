@@ -815,6 +815,9 @@ function workerCapabilities(worker: Worker): string[] {
   if (worker.capabilities?.docker) {
     caps.push("docker");
   }
+  if (worker.capabilities?.fuzz) {
+    caps.push("fuzz");
+  }
   return caps;
 }
 
@@ -881,6 +884,13 @@ export function workerView(worker: Worker): WorkerView {
     memoryMib: worker.hardware?.memoryMib ?? 0,
     diskFreeMib: (worker.hardware?.diskFreeMib ?? 0n).toString(),
     capabilities: workerCapabilities(worker),
+    batchLane:
+      worker.capabilities?.batchLane === undefined
+        ? null
+        : {
+            maxCpuMillicores: worker.capabilities.batchLane.maxCpuMillicores,
+            maxMemoryMib: worker.capabilities.batchLane.maxMemoryMib,
+          },
     labels: worker.labels,
     maxConcurrency: worker.maxConcurrency,
     blockedCiSlots: worker.blockedCiSlots,

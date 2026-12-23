@@ -2,7 +2,12 @@ import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { workerArchLabel } from "$lib/labels";
-import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
+import {
+  formatMillicores,
+  workerStatusTone,
+  type WorkerBatchLaneView,
+  type WorkerStatusName,
+} from "$lib/machines";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -126,6 +131,7 @@ export interface WorkerOption {
   arch: string;
   fuzzCapable: boolean;
   paused: boolean;
+  batchLane?: WorkerBatchLaneView | null;
 }
 
 export interface MutationShardView {
@@ -1751,6 +1757,12 @@ export function formatWorkerOptionLabel(choice: MachineChoice): string {
       if (worker.paused) {
         parts.push("paused");
       }
+      if (worker.batchLane) {
+        parts.push(
+          `batch ${formatMillicores(worker.batchLane.maxCpuMillicores)} / ` +
+            `${worker.batchLane.maxMemoryMib} MiB`,
+        );
+      }
       return parts.join(" · ");
     }
     default:
@@ -1773,8 +1785,103 @@ export function workerMetadataBadges(worker: WorkerOption | null): WorkerBadgeCh
   if (worker.paused) {
     chips.push({ tone: "warning", label: "paused" });
   }
+  if (worker.batchLane) {
+    chips.push({
+      tone: "neutral",
+      label:
+        `batch ${formatMillicores(worker.batchLane.maxCpuMillicores)} · ` +
+        `${worker.batchLane.maxMemoryMib} MiB`,
+    });
+  }
   assertInvariant(chips.length >= 3, "paired worker badges must include status, arch, and fuzz");
   return chips;
+}
+
+export interface BatchLaneTargetViolation {
+  target: TargetView;
+  cpuOver: boolean;
+  memoryOver: boolean;
+}
+
+export type BatchLaneCheckResult =
+  | {
+      ok: true;
+      violations: readonly [];
+      exceedingTargetIds: ReadonlySet<string>;
+      message: null;
+    }
+  | {
+      ok: false;
+      violations: readonly BatchLaneTargetViolation[];
+      exceedingTargetIds: ReadonlySet<string>;
+      message: string;
+    };
+
+function formatCpuCores(millicores: number): string {
+  return `${(millicores / 1000).toFixed(1)} CPU`;
+}
+
+export function checkTargetsFitBatchLane(
+  worker: WorkerOption | null,
+  targets: readonly TargetView[],
+): BatchLaneCheckResult {
+  const lane = worker?.batchLane ?? null;
+  if (!worker || !lane) {
+    return {
+      ok: true,
+      violations: [],
+      exceedingTargetIds: new Set(),
+      message: null,
+    };
+  }
+
+  const violations: BatchLaneTargetViolation[] = [];
+  for (const target of targets) {
+    if (!target.enabled) {
+      continue;
+    }
+    const cpuOver = target.cpuMillicores > lane.maxCpuMillicores;
+    const memoryOver = target.memoryMib > lane.maxMemoryMib;
+    if (cpuOver || memoryOver) {
+      violations.push({ target, cpuOver, memoryOver });
+    }
+  }
+
+  if (violations.length === 0) {
+    return {
+      ok: true,
+      violations: [],
+      exceedingTargetIds: new Set(),
+      message: null,
+    };
+  }
+
+  const exceedingTargetIds = new Set(violations.map((v) => v.target.publicId));
+  const laneLimit = `${formatCpuCores(lane.maxCpuMillicores)} · ${lane.maxMemoryMib} MiB`;
+  const workerName = worker.name.trim();
+  const message =
+    violations.length === 1
+      ? `${workerName} batch lane (${laneLimit}) cannot run 1 enabled target: ` +
+        `${violations[0].target.name} requests ` +
+        `${formatCpuCores(violations[0].target.cpuMillicores)} · ` +
+        `${violations[0].target.memoryMib} MiB. Choose a larger machine to continue.`
+      : `${workerName} batch lane (${laneLimit}) cannot run ${violations.length} enabled ` +
+        `targets: ` +
+        violations
+          .map(
+            (v) =>
+              `${v.target.name} (${formatCpuCores(v.target.cpuMillicores)} · ` +
+              `${v.target.memoryMib} MiB)`,
+          )
+          .join(", ") +
+        `. Choose a larger machine to continue.`;
+
+  return {
+    ok: false,
+    violations,
+    exceedingTargetIds,
+    message,
+  };
 }
 
 export function workerBookingWarning(
