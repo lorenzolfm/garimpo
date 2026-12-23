@@ -701,6 +701,16 @@ impl RunContext {
         }
         Some(&self.ref_name)
     }
+
+    #[must_use]
+    pub(crate) fn short_ref_name(&self) -> Option<&str> {
+        let stripped = self
+            .ref_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| self.ref_name.strip_prefix("refs/tags/"))
+            .unwrap_or(&self.ref_name);
+        if stripped.is_empty() { None } else { Some(stripped) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4221,5 +4231,58 @@ concurrency = { group = "prod-deploy", bogus = 1 }
         assert_eq!(publish_conc.group.as_str(), "prod-deploy");
         assert_eq!(publish_conc.limit.get(), 1);
         assert!(!publish_conc.cancel_in_progress);
+    }
+
+    #[test]
+    fn rejects_builtin_garimpo_context_env_keys_and_secret_names() {
+        let builtin_keys = [
+            "GARIMPO_SHA",
+            "GARIMPO_REF",
+            "GARIMPO_REF_NAME",
+            "GARIMPO_EVENT",
+            "GARIMPO_PR_NUMBER",
+            "GARIMPO_RUN_ID",
+            "GARIMPO_JOB_ID",
+            "GARIMPO_JOB_NAME",
+            "GARIMPO_JOB_ATTEMPT",
+            "GARIMPO_ACTOR",
+            "GARIMPO_REPOSITORY",
+            "GARIMPO_PROJECT_SLUG",
+            "GARIMPO_DEFAULT_BRANCH",
+        ];
+        for key in builtin_keys {
+            assert!(crate::config::is_reserved_env_key(key), "{key}");
+            assert!(
+                matches!(
+                    crate::config::EnvKey::parse(key),
+                    Err(crate::config::ConfigError::InvalidEnvKey { .. })
+                ),
+                "EnvKey::parse should reject {key}"
+            );
+            assert!(
+                matches!(
+                    crate::config::SecretName::parse(key),
+                    Err(crate::config::ConfigError::InvalidSecretName { .. })
+                ),
+                "SecretName::parse should reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_heads_and_tags_prefixes_for_short_ref_name() {
+        for (ref_name, expected) in [
+            ("refs/heads/main", Some("main")),
+            ("refs/heads/feat/ci-vars", Some("feat/ci-vars")),
+            ("refs/tags/v1.2.3", Some("v1.2.3")),
+            ("refs/pull/42/head", Some("refs/pull/42/head")),
+            ("main", Some("main")),
+            ("refs/heads/", None),
+            ("refs/tags/", None),
+            ("", None),
+        ] {
+            let context = crate::config::RunContext::push(ref_name);
+            assert_eq!(context.short_ref_name(), expected, "{ref_name:?}");
+        }
     }
 }

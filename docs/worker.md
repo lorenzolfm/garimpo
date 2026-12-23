@@ -327,6 +327,35 @@ the worker keeps trying to release its leases. A shorter stop grace period
 `terminationGracePeriodSeconds` on Kubernetes) ends those attempts, and the leases then
 have to expire.
 
+## Step environment variables
+
+The worker sets these variables in every step, including steps in a container sandbox:
+
+| Variable | Value |
+| --- | --- |
+| `CI`, `GARIMPO` | `true` |
+| `GARIMPO_EVENT` | `push`, `tag`, `pull_request`, `workflow_dispatch` or `schedule` |
+| `GARIMPO_REF` | Full ref, such as `refs/heads/main` or `refs/pull/74/head` |
+| `GARIMPO_REF_NAME` | The ref without `refs/heads/` or `refs/tags/`; other refs stay whole |
+| `GARIMPO_SHA` | Commit that the run tests |
+| `GARIMPO_BASE_SHA` | Pull request target or the push's previous tip, when there is one |
+| `GARIMPO_PR_NUMBER` | Pull request number, only in pull request runs |
+| `GARIMPO_RUN_ID`, `GARIMPO_JOB_ID` | Public ID, or the numeric ID if there is no public one |
+| `GARIMPO_JOB_NAME` | Job name |
+| `GARIMPO_JOB_ATTEMPT` | Attempt number, starting at 1 |
+| `GARIMPO_ACTOR` | GitHub login that started the run |
+| `GARIMPO_REPOSITORY` | `owner/repo` |
+| `GARIMPO_PROJECT_SLUG` | Project slug in garimpo |
+| `GARIMPO_DEFAULT_BRANCH` | Default branch, such as `main` |
+
+A variable without a value is unset, not empty. `garimpo-worker run-local` sets only `CI`,
+`GARIMPO`, `GARIMPO_EVENT`, `GARIMPO_REF` and `GARIMPO_REF_NAME`, and its `GARIMPO_REF` is the
+branch name as you pass it or as Git reports it.
+
+The `GARIMPO_*` names in this table are reserved. A `ci.toml` that uses one as a step `env` key or
+a secret name is invalid. Anyone who can open a pull request or push a branch can choose some of
+these values, so quote them in shell commands.
+
 ## Step summaries and annotations
 
 A step can append Markdown to `$GARIMPO_STEP_SUMMARY` or its alias `$GITHUB_STEP_SUMMARY`.
