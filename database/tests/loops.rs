@@ -127,6 +127,14 @@ mod tests {
             assert_eq!(refusal(&client, &sql).await.as_deref(), Some(expected), "{sql}");
             client.batch_execute("ROLLBACK").await.unwrap();
         }
+        client.batch_execute(&new_loop("Speed", true, 2, 100_000)).await.unwrap();
+        let of_another_loop =
+            suggest(2, 1).replace("uuidv7(), loop_id,", "uuidv7(), (SELECT max(id) FROM loops),");
+        assert_eq!(
+            refusal(&client, &of_another_loop).await.as_deref(),
+            Some("suggestions_analysis_fkey")
+        );
+        client.batch_execute("ROLLBACK").await.unwrap();
         client.batch_execute(&suggest(2, 1)).await.unwrap();
 
         let (machine, moves) = ("suggestions_state_machine", "suggestions_transitions");

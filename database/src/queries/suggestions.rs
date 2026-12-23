@@ -505,17 +505,28 @@ pub async fn reserve(
     Ok(ReserveOutcome::Reserved { detail: Box::new(detail), until })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unfiled {
+    Refused,
+    Unconfirmed,
+}
+
 pub async fn release(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SuggestionId,
     until: time::OffsetDateTime,
+    why: Unfiled,
 ) -> Result<bool, crate::Error> {
+    let left = match why {
+        Unfiled::Refused => None,
+        Unfiled::Unconfirmed => Some(connection.now().get()),
+    };
     diesel::update(
         crate::schema::suggestions::table
             .filter(crate::schema::suggestions::id.eq(id))
             .filter(crate::schema::suggestions::handoff_until.eq(Some(until))),
     )
-    .set(crate::schema::suggestions::handoff_until.eq(None::<time::OffsetDateTime>))
+    .set(crate::schema::suggestions::handoff_until.eq(left))
     .execute_at_most_one(connection)
     .await
 }

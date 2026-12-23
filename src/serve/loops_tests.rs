@@ -203,7 +203,7 @@ const EMPTY: serde_json::Value = serde_json::Value::Array(Vec::new());
 
 #[derive(Default)]
 struct FakeOpener {
-    fails: bool,
+    fails: Option<features::insights::IssueOpenError>,
     is_slow: bool,
     opened: std::sync::Mutex<Vec<(String, String)>>,
 }
@@ -237,8 +237,8 @@ impl features::insights::IssueOpener for FakeOpener {
             if self.is_slow {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
-            if self.fails {
-                return Err(features::insights::IssueOpenError::new("GitHub is down"));
+            if let Some(error) = &self.fails {
+                return Err(error.clone());
             }
             self.opened.lock().unwrap().push((title.to_owned(), body.to_owned()));
             Ok(features::insights::OpenedIssue {
@@ -420,12 +420,26 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     let without_app = bench.loops.clone().start_suggestion(request).await.unwrap_err();
     assert_eq!(without_app.code(), tonic::Code::FailedPrecondition);
 
-    let failing = FakeOpener { fails: true, ..FakeOpener::default() };
-    assert_eq!(
-        bench.start_with(&failing, &id, 0).await,
-        features::loops::StartOutcome::GithubError("GitHub is down".to_owned())
-    );
-    assert_eq!(bench.state(&id).await, crate::proto::SuggestionState::New);
+    let failing = |error| FakeOpener { fails: Some(error), ..FakeOpener::default() };
+    let why = || "GitHub is down".to_owned();
+    for (error, outcome, may_exist) in [
+        (
+            features::insights::IssueOpenError::Unconfirmed(why()),
+            features::loops::StartOutcome::GithubUnconfirmed(why()),
+            true,
+        ),
+        (
+            features::insights::IssueOpenError::Refused(why()),
+            features::loops::StartOutcome::GithubRefused(why()),
+            false,
+        ),
+    ] {
+        assert_eq!(bench.start_with(&failing(error), &id, 0).await, outcome);
+        assert_eq!(bench.state(&id).await, crate::proto::SuggestionState::New);
+        let detail = bench.detail(&id).await;
+        assert!(!detail.being_started);
+        assert_eq!(detail.start_was_interrupted, may_exist);
+    }
     let opener = FakeOpener { is_slow: true, ..FakeOpener::default() };
     assert_eq!(
         bench.start_with(&opener, &id, 2).await,

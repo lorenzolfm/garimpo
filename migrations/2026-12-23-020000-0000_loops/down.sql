@@ -29,6 +29,7 @@ ALTER TABLE analyses
   DROP CONSTRAINT analyses_kind_by_trigger,
   DROP CONSTRAINT analyses_loop_by_kind,
   DROP CONSTRAINT analyses_loop_fkey,
+  DROP CONSTRAINT analyses_id_loop_unique,
   DROP COLUMN cost_microusd,
   DROP COLUMN loop_id;
 

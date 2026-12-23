@@ -99,6 +99,7 @@ CREATE TABLE loops (
 ALTER TABLE analyses
   ADD COLUMN loop_id BIGINT,
   ADD COLUMN cost_microusd non_negative_bigint,
+  ADD CONSTRAINT analyses_id_loop_unique UNIQUE (id, loop_id),
   ADD CONSTRAINT analyses_loop_fkey FOREIGN KEY (loop_id, project_id)
     REFERENCES loops (id, project_id) ON DELETE RESTRICT,
   ADD CONSTRAINT analyses_loop_by_kind CHECK (
@@ -160,8 +161,8 @@ CREATE TABLE suggestions (
   state_changed_at TIMESTAMPTZ NOT NULL,
   CONSTRAINT suggestions_loop_fkey FOREIGN KEY (loop_id, project_id)
     REFERENCES loops (id, project_id) ON DELETE RESTRICT,
-  CONSTRAINT suggestions_analysis_fkey FOREIGN KEY (analysis_id, project_id)
-    REFERENCES analyses (id, project_id) ON DELETE RESTRICT,
+  CONSTRAINT suggestions_analysis_fkey FOREIGN KEY (analysis_id, loop_id)
+    REFERENCES analyses (id, loop_id) ON DELETE RESTRICT,
   CONSTRAINT suggestions_state_machine CHECK (
     (state IN ('new', 'dismissed')) = (issue_number IS NULL)
     AND (issue_number IS NULL) = (issue_url IS NULL)
@@ -188,7 +189,7 @@ CREATE TABLE suggestions (
 
 CREATE INDEX suggestions_by_loop ON suggestions (loop_id, id DESC);
 CREATE INDEX suggestions_by_project ON suggestions (project_id, id DESC);
-CREATE INDEX suggestions_by_analysis ON suggestions (analysis_id, project_id);
+CREATE INDEX suggestions_by_analysis ON suggestions (analysis_id, loop_id);
 CREATE INDEX suggestions_by_state ON suggestions (state, state_changed_at);
 
 CREATE TABLE suggestion_options (

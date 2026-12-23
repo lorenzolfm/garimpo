@@ -830,7 +830,10 @@ impl crate::grpc::whole::public::LoopsService for Loops {
                         "garimpo needs its GitHub App to file an issue",
                     ))
                 },
-                features::loops::StartOutcome::GithubError(message) => {
+                features::loops::StartOutcome::GithubRefused(message) => {
+                    Err(tonic::Status::aborted(format!("GitHub filed no issue: {message}")))
+                },
+                features::loops::StartOutcome::GithubUnconfirmed(message) => {
                     Err(tonic::Status::aborted(format!(
                         "GitHub didn't confirm the issue: {message}. \
                          Look for it in the repository before you start again."

@@ -168,7 +168,9 @@ text before it is filed.
 
 garimpo reserves the suggestion for 5 minutes, files the issue, then records it. Two clicks can't file
 two issues. If garimpo stops between filing and recording, the reservation runs out and the page warns
-that an issue may already exist, and says what to look for.
+that an issue may already exist, and says what to look for. The same warning stays when GitHub times
+out or fails without saying whether it filed the issue. When GitHub refuses, nothing was filed and the
+suggestion is new again.
 
 `@name` in text that the agent wrote is broken up so that it notifies nobody. Text that a person types
 is left alone.

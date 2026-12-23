@@ -861,7 +861,7 @@ struct TrackedIssueNode {
 
 #[derive(serde::Deserialize)]
 struct ClosingPullRequests {
-    nodes: Vec<ClosingPullRequestNode>,
+    nodes: Vec<Option<ClosingPullRequestNode>>,
 }
 
 #[derive(serde::Deserialize)]
@@ -2978,8 +2978,26 @@ impl features::insights::IssueOpener for Client {
         Box::pin(async move {
             self.open_issue(owner, repo, installation_id, title, body, labels)
                 .await
-                .map_err(|error| features::insights::IssueOpenError::new(error.operator_summary()))
+                .map_err(|error| issue_open_error(&error))
         })
+    }
+}
+
+fn issue_open_error(error: &GithubError) -> features::insights::IssueOpenError {
+    let message = error.operator_summary();
+    match error {
+        GithubError::Jwt(_)
+        | GithubError::TlsConfig(_)
+        | GithubError::AppNotInstalled { .. }
+        | GithubError::HttpStatus { status: 400..=499, .. } => {
+            features::insights::IssueOpenError::Refused(message)
+        },
+        GithubError::Transport(_)
+        | GithubError::Timeout
+        | GithubError::HttpStatus { .. }
+        | GithubError::InvalidResponse(_) => {
+            features::insights::IssueOpenError::Unconfirmed(message)
+        },
     }
 }
 
@@ -3128,7 +3146,7 @@ fn parse_tracked_issue(
     };
     let own = format!("{}/{}", owner.as_str(), repo.as_str());
     let mut closed_by = Vec::new();
-    for pull in issue.closed_by_pull_requests_references.nodes {
+    for pull in issue.closed_by_pull_requests_references.nodes.into_iter().flatten() {
         if !pull.repository.name_with_owner.eq_ignore_ascii_case(&own) {
             continue;
         }
@@ -3593,7 +3611,8 @@ mod tests {
                             "state": "OPEN",
                             "closedByPullRequestsReferences": { "nodes": [
                                 pull(7, "OPEN", true, "lorenzolfm/garimpo"),
-                                pull(8, "OPEN", false, "someone/fork")
+                                pull(8, "OPEN", false, "someone/fork"),
+                                null
                             ] }
                         } } } })
                     };
@@ -3682,6 +3701,23 @@ mod tests {
             serde_json::json!(["garimpo-insight", "signal:metrics"])
         );
         server.abort();
+    }
+
+    #[test]
+    fn only_an_answer_that_rules_out_an_issue_is_a_refusal() {
+        let status = |status| super::GithubError::HttpStatus { status, body: String::new() };
+        for (error, is_refusal) in [
+            (status(403), true),
+            (status(422), true),
+            (status(502), false),
+            (super::GithubError::Timeout, false),
+            (super::GithubError::Transport("reset".to_owned()), false),
+            (super::GithubError::InvalidResponse("no number".to_owned()), false),
+        ] {
+            let opened = super::issue_open_error(&error);
+            let refused = matches!(opened, features::insights::IssueOpenError::Refused(_));
+            assert_eq!(refused, is_refusal, "{error}");
+        }
     }
 
     #[tokio::test]

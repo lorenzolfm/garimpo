@@ -491,7 +491,8 @@ pub enum StartOutcome {
     NotNew(database::types::loops::SuggestionState),
     BeingStarted,
     GithubNotConfigured,
-    GithubError(String),
+    GithubRefused(String),
+    GithubUnconfirmed(String),
 }
 
 pub async fn start(
@@ -543,15 +544,25 @@ pub async fn start(
     let issue = match answer {
         Ok(issue) => issue,
         Err(error) => {
+            let (why, outcome) = match error {
+                crate::insights::IssueOpenError::Refused(message) => (
+                    database::queries::suggestions::Unfiled::Refused,
+                    StartOutcome::GithubRefused(message),
+                ),
+                crate::insights::IssueOpenError::Unconfirmed(message) => (
+                    database::queries::suggestions::Unfiled::Unconfirmed,
+                    StartOutcome::GithubUnconfirmed(message),
+                ),
+            };
             let released = pool
                 .write(async move |connection| {
-                    database::queries::suggestions::release(connection, id, until).await
+                    database::queries::suggestions::release(connection, id, until, why).await
                 })
                 .await?;
             if !released {
                 tracing::warn!(suggestion = %*public_id, "a start outlived its reservation");
             }
-            return Ok(StartOutcome::GithubError(error.to_string()));
+            return Ok(outcome);
         },
     };
     let filed = match issue.url.as_str().try_into() {
@@ -750,9 +761,10 @@ pub async fn track(
                 .await?;
         }
         if page.more_after().is_none() {
-            break;
+            return Ok(totals);
         }
     }
+    tracing::warn!(read = totals.read, "more suggestions are in flight than one pass follows");
     Ok(totals)
 }
 
