@@ -179,6 +179,13 @@ struct Stop {
     first_item: usize,
 }
 
+#[derive(serde::Deserialize)]
+struct Cited {
+    page: usize,
+    viewport: String,
+    item: Option<String>,
+}
+
 impl Stop {
     async fn all_of(
         browser: &dyn crate::browser::Browser,
@@ -241,16 +248,17 @@ impl Stop {
         told
     }
 
-    fn visited(&self, index: usize, sizes: &[String]) -> Option<crate::proto::VisitedPage> {
+    fn visited(&self, index: usize, cited: &[Cited]) -> Option<crate::proto::VisitedPage> {
         let seen = self.seen.as_ref().ok()?;
         let screens: Vec<crate::proto::RenderedScreen> = seen
             .screens
             .iter()
-            .filter(|screen| sizes.iter().any(|size| size == size_of(screen)))
+            .filter(|screen| cited.iter().any(|cited| cited.viewport == size_of(screen)))
             .cloned()
             .collect();
         let items: Vec<serde_json::Value> = self
             .items(seen)
+            .filter(|(id, _)| cited.iter().any(|cited| cited.item.as_ref() == Some(id)))
             .map(|(id, crate::browser::Item { area, rule, element, detail })| {
                 serde_json::json!({
                     "id": id, "area": area, "rule": rule, "element": element, "detail": detail,
@@ -273,12 +281,6 @@ impl Stop {
 
     fn cited(stops: &[Self], result_json: &str) -> Option<crate::proto::DesignRendering> {
         #[derive(serde::Deserialize)]
-        struct Cited {
-            page: usize,
-            viewport: String,
-        }
-
-        #[derive(serde::Deserialize)]
         struct Suggestion {
             #[serde(default)]
             pages: Vec<Cited>,
@@ -290,14 +292,14 @@ impl Stop {
         }
 
         let answer: Answer = serde_json::from_str(result_json).ok()?;
-        let mut sizes: std::collections::BTreeMap<usize, Vec<String>> =
+        let mut by_page: std::collections::BTreeMap<usize, Vec<Cited>> =
             std::collections::BTreeMap::new();
         for cited in answer.suggestions.into_iter().flat_map(|suggestion| suggestion.pages) {
-            sizes.entry(cited.page).or_default().push(cited.viewport);
+            by_page.entry(cited.page).or_default().push(cited);
         }
-        let visited = sizes
+        let visited = by_page
             .iter()
-            .filter_map(|(index, sizes)| stops.get(*index)?.visited(*index, sizes))
+            .filter_map(|(index, cited)| stops.get(*index)?.visited(*index, cited))
             .collect();
         Some(crate::proto::DesignRendering { page: None, variants: Vec::new(), visited })
     }

@@ -3268,6 +3268,16 @@ mod tests {
         assert_eq!(shown, format!("elo: added loop 'Code health'\n{kept}"));
         let runs = "SELECT runs_per_week_max::int4 FROM loops WHERE name = 'CI speed'";
         assert_eq!(client.query_one(runs, &[]).await.unwrap().get::<_, i32>(0), 7);
+
+        let repeated =
+            "INSERT INTO project_context_items (public_id, project_id, kind, title, body,
+                        created_at)
+                    SELECT uuidv7(), id, 'note', 'Same title', 'Text.', now()
+                      FROM projects, generate_series(1, 19) WHERE slug = 'elo'";
+        assert_eq!(client.execute(repeated, &[]).await.unwrap(), 19);
+        let (full, shown) = apply(&file.replace("'Tone'", "'Voice'")).await;
+        assert!(full.unwrap_err().contains("more than 20"), "{shown}");
+        assert_eq!(shown, "");
     }
 
     #[tokio::test]

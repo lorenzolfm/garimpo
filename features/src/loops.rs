@@ -135,6 +135,7 @@ pub enum SaveOutcome {
     NotFound,
     NameTaken,
     TooMany,
+    Misfit(templates::Misfit),
 }
 
 fn saved(outcome: database::queries::loops::SaveLoopOutcome) -> SaveOutcome {
@@ -150,6 +151,10 @@ pub async fn create(
     lookup: crate::observability::ProjectLookup,
     settings: database::queries::loops::LoopSettings,
 ) -> Result<SaveOutcome, database::Error> {
+    let template = settings.template.as_ref().and_then(|slug| templates::find(slug.as_str()));
+    if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+        return Ok(SaveOutcome::Misfit(misfit));
+    }
     pool.write(async move |connection| {
         let found = crate::observability::resolve_project(connection, &lookup).await?;
         let Some(project) = found else {
@@ -169,6 +174,10 @@ pub async fn update(
         let Some(found) = database::queries::loops::get(connection, public_id).await? else {
             return Ok(SaveOutcome::NotFound);
         };
+        let template = templates::of(&found);
+        if let Some(Err(misfit)) = template.map(|template| template.check(&settings)) {
+            return Ok(SaveOutcome::Misfit(misfit));
+        }
         Ok(saved(database::queries::loops::update(connection, &found, &settings).await?))
     })
     .await

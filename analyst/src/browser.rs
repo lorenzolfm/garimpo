@@ -36,6 +36,7 @@ const FLAGS: [&str; 15] = [
     "--password-store=basic",
 ];
 
+const BLANK: &str = "about:blank";
 const RESOLVE_NOTHING: &str = "--host-resolver-rules=MAP * ~NOTFOUND";
 
 const COMMON: &str = include_str!("browser/common.js");
@@ -390,7 +391,7 @@ impl Session {
     async fn open_tab(&mut self) -> Result<String, Error> {
         let denied = serde_json::json!({ "behavior": "deny" });
         self.call("Browser.setDownloadBehavior", denied).await?;
-        let blank = serde_json::json!({ "url": "about:blank" });
+        let blank = serde_json::json!({ "url": BLANK });
         let target = self.call("Target.createTarget", blank).await?;
         let target = target["targetId"].as_str().ok_or(Error::Answer("tab"))?.to_owned();
         let attach = serde_json::json!({ "targetId": target, "flatten": true });
@@ -615,6 +616,7 @@ impl Chrome {
             Seen { items: Vec::new(), measures: Vec::new(), about: String::new(), screens: vec![] };
         for size in &SIZES {
             let is_first = seen.screens.is_empty();
+            session.visit(BLANK).await?;
             session.resize(size).await?;
             session.traffic = Some(Traffic::default());
             session.visit(url).await?;
@@ -645,7 +647,7 @@ impl Chrome {
             for item in found.items {
                 let is_known =
                     |known: &Item| (&known.rule, &known.element) == (&item.rule, &item.element);
-                if !seen.items.iter().any(is_known) {
+                if item.area == "element" || !seen.items.iter().any(is_known) {
                     seen.items.push(item);
                 }
             }

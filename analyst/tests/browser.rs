@@ -181,7 +181,7 @@ async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
         chrome.chrome = chrome.chrome.clone().with_axe(std::path::Path::new(script)).unwrap();
     }
     let site = site().await;
-    let seen = chrome.chrome.visit(&format!("{site}/shop")).await.unwrap();
+    let seen = chrome.chrome.visit(&format!("{site}/shop#buy")).await.unwrap();
     assert_eq!(sizes(&seen.screens), [(1_280, 3_000), (390, 3_000)]);
     assert!(seen.about.contains("Shop"), "{}", seen.about);
 
@@ -203,7 +203,9 @@ async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
         };
         seen.items.iter().any(|item| item.area == area && said(item))
     };
-    assert!(has("element", "Buy now"), "{:#?}", seen.items);
+    for text in ["Buy now", "Ships today", "Made in Brazil"] {
+        assert!(has("element", text), "{text}: {:#?}", seen.items);
+    }
     assert!(has("accessibility", "contrast"), "{:#?}", seen.items);
     assert!(has("broken", "/none.png"), "{:#?}", seen.items);
     assert!(has("security", "Content-Security-Policy"), "{:#?}", seen.items);

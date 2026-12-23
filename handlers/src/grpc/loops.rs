@@ -718,6 +718,14 @@ fn saved(
         features::loops::SaveOutcome::TooMany => {
             Err(tonic::Status::resource_exhausted("the project has the most loops it can have"))
         },
+        features::loops::SaveOutcome::Misfit(misfit) => {
+            let field = match misfit {
+                features::loops::templates::Misfit::Redesign => "page_url",
+                features::loops::templates::Misfit::Pages => "tour",
+                features::loops::templates::Misfit::Reads => "reads",
+            };
+            Err(crate::grpc::analyses::invalid(field, misfit))
+        },
     }
 }
 

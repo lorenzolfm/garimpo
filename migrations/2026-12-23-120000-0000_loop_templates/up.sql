@@ -81,7 +81,7 @@ ALTER TABLE suggestion_signals
   ADD COLUMN points_json JSONB,
   ADD CONSTRAINT suggestion_signals_points_bounded CHECK (
     jsonb_typeof(points_json) = 'array'
-    AND octet_length(points_json::TEXT) <= 8192
+    AND octet_length(points_json::TEXT) <= 32768
   );
 
 ALTER TABLE suggestion_signals

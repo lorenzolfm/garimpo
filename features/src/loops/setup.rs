@@ -162,19 +162,6 @@ fn tour(
             None,
         ) => Vec::new(),
     };
-    let fits = match template.pages {
-        crate::loops::templates::Pages::Unused | crate::loops::templates::Pages::Redesigned => {
-            pages.is_empty()
-        },
-        crate::loops::templates::Pages::Optional => true,
-        crate::loops::templates::Pages::Needed => !pages.is_empty(),
-        crate::loops::templates::Pages::NeededWithCompetitors => {
-            pages.iter().any(|page| page.is_competitor)
-        },
-    };
-    if !fits {
-        return Err(invalid(place, "the pages don't fit this template"));
-    }
     pages.try_into().map_err(|error| invalid(place, error))
 }
 
@@ -186,10 +173,6 @@ fn settings(
     let place = format!("{place}: loop '{}'", raw.name.as_ref().unwrap_or(&raw.template));
     let template = crate::loops::templates::find(&raw.template)
         .ok_or_else(|| invalid(&place, format!("no template is named '{}'", raw.template)))?;
-    let redesigns = template.pages == crate::loops::templates::Pages::Redesigned;
-    if raw.redesign.is_some() != redesigns {
-        return Err(invalid(place, "only the better-page template redesigns a page, and needs it"));
-    }
     let tour = tour(&place, template, all, raw.pages.as_deref())?;
     let redesign =
         raw.redesign.map(TryInto::try_into).transpose().map_err(|error| invalid(&place, error))?;
@@ -207,6 +190,7 @@ fn settings(
             RawCadence::Weekly => database::types::loops::LoopCadence::Weekly,
         };
     }
+    template.check(&settings).map_err(|misfit| invalid(place, misfit))?;
     Ok(settings)
 }
 
@@ -288,12 +272,9 @@ pub async fn apply(
         let Some(found) = found else {
             return Ok(ApplyOutcome::ProjectNotFound);
         };
-        let titles: std::collections::BTreeSet<database::types::loops::LoopName> =
-            database::queries::loops::list_context(connection, found.id)
-                .await?
-                .into_iter()
-                .map(|item| item.title)
-                .collect();
+        let kept_context = database::queries::loops::list_context(connection, found.id).await?;
+        let titles: std::collections::BTreeSet<&database::types::loops::LoopName> =
+            kept_context.iter().map(|item| &item.title).collect();
         let names: std::collections::BTreeSet<database::types::loops::LoopName> =
             database::queries::loops::list_for_project(connection, found.id)
                 .await?
@@ -304,7 +285,7 @@ pub async fn apply(
             context.iter().filter(|item| !titles.contains(&item.title)).collect();
         let new_loops: Vec<&database::queries::loops::LoopSettings> =
             loops.iter().filter(|settings| !names.contains(&settings.name)).collect();
-        if titles.len() + new_context.len()
+        if kept_context.len() + new_context.len()
             > usize::from(database::queries::loops::CONTEXT_ITEMS_PER_PROJECT_MAX)
             || names.len() + new_loops.len()
                 > usize::from(database::queries::loops::LOOPS_PER_PROJECT_MAX)

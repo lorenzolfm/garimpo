@@ -34,8 +34,9 @@ fills the form in.
 garimpo drops a suggestion that lacks what its template asks for, and lists it with the reason. It
 checks that the evidence is there and correct. Whether it supports the claim is for a person to judge.
 
-A loop keeps its template for good. Its objective, budget, reads and pages can change. A loop that
-starts blank has no template and works as before.
+A loop keeps its template for good. Its objective, budget, reads and pages can change, as long as the
+loop can still give the evidence that its template asks for. A loop that starts blank has no template
+and works as before.
 
 ### What They Can't See Yet
 

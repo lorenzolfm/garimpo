@@ -215,6 +215,14 @@ async fn a_loop_refuses_an_unknown_template_and_a_tour_that_makes_no_sense() {
         (crate::proto::LoopSettings { page_url: Some(HOME.to_owned()), ..asked.clone() }, "tour"),
         (
             crate::proto::LoopSettings {
+                tour: vec![page(HOME, "Home", false)],
+                ..settings("competitor-parity")
+            },
+            "tour",
+        ),
+        (settings("better-page"), "page_url"),
+        (
+            crate::proto::LoopSettings {
                 tour: vec![page("http://shop.example/", "Home", false)],
                 ..asked
             },
@@ -230,5 +238,19 @@ async fn a_loop_refuses_an_unknown_template_and_a_tour_that_makes_no_sense() {
         assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
         assert!(refused.message().contains(field), "{field}: {refused}");
     }
+    let without_pages = crate::proto::LoopSettings {
+        reads: vec![crate::proto::LoopRead::Runs.into()],
+        template: None,
+        tour: Vec::new(),
+        ..settings("ux-review")
+    };
+    let request = crate::proto::UpdateLoopRequest {
+        loop_public_id: bench.loop_id.clone(),
+        settings: Some(without_pages),
+    };
+    let request = bench.loops.analyses.with_session(request);
+    let refused = bench.loops.loops.clone().update_loop(request).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument, "{refused}");
+    assert!(refused.message().contains("tour"), "{refused}");
     bench.loops.analyses.signals.closer.close();
 }

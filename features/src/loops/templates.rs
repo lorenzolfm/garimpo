@@ -26,6 +26,23 @@ pub enum Proof {
     BothSides,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Misfit {
+    Redesign,
+    Pages,
+    Reads,
+}
+
+impl std::fmt::Display for Misfit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Redesign => "only the better-page template redesigns a page, and needs it",
+            Self::Pages => "the pages don't fit this template",
+            Self::Reads => "the loop must read what this template has to cite",
+        })
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Template {
     pub slug: &'static str,
@@ -393,6 +410,34 @@ pub fn of(found: &database::queries::loops::Loop) -> Option<&'static Template> {
 }
 
 impl Template {
+    pub fn check(&self, settings: &database::queries::loops::LoopSettings) -> Result<(), Misfit> {
+        if settings.page_url.is_some() != (self.pages == Pages::Redesigned) {
+            return Err(Misfit::Redesign);
+        }
+        let tour = &settings.tour;
+        let has_pages = match self.pages {
+            Pages::Unused | Pages::Redesigned => tour.is_empty(),
+            Pages::Optional => true,
+            Pages::Needed => !tour.is_empty(),
+            Pages::NeededWithCompetitors => tour.pages().iter().any(|page| page.is_competitor),
+        };
+        if !has_pages {
+            return Err(Misfit::Pages);
+        }
+        let reads = settings.reads;
+        let has_reads = match self.proof {
+            Proof::Signal => reads.reads_signals,
+            Proof::Run => reads.reads_runs || reads.reads_tests,
+            Proof::Anything
+            | Proof::OwnPage
+            | Proof::PageItem
+            | Proof::AccessibilityItem
+            | Proof::MeasureOrSignal
+            | Proof::BothSides => true,
+        };
+        if has_reads { Ok(()) } else { Err(Misfit::Reads) }
+    }
+
     #[must_use]
     pub fn settings(
         &self,
@@ -463,6 +508,33 @@ impl Proof {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_loop_that_cannot_give_the_proof_of_its_template_is_refused() {
+        let page = |is_competitor| database::types::loops::TourPage {
+            url: format!("https://{is_competitor}.example").try_into().unwrap(),
+            label: "Home".try_into().unwrap(),
+            is_competitor,
+        };
+        let check = |slug: &str, redesign: bool, pages: Vec<database::types::loops::TourPage>| {
+            let template = super::find(slug).unwrap();
+            let url = redesign.then(|| page(false).url);
+            template.check(&template.settings(None, url, pages.try_into().unwrap()))
+        };
+        assert_eq!(check("better-page", true, Vec::new()), Ok(()));
+        assert_eq!(check("better-page", false, Vec::new()), Err(super::Misfit::Redesign));
+        assert_eq!(check("ci-speed", true, Vec::new()), Err(super::Misfit::Redesign));
+        assert_eq!(check("ci-speed", false, vec![page(false)]), Err(super::Misfit::Pages));
+        assert_eq!(check("ux-review", false, Vec::new()), Err(super::Misfit::Pages));
+        assert_eq!(check("competitor-parity", false, vec![page(false)]), Err(super::Misfit::Pages));
+        for (slug, read) in [("reliability", super::RUNS), ("ci-speed", super::SIGNALS)] {
+            let template = super::find(slug).unwrap();
+            let mut settings =
+                template.settings(None, None, database::types::loops::Tour::default());
+            settings.reads = database::queries::loops::LoopReads::default().with(read);
+            assert_eq!(template.check(&settings), Err(super::Misfit::Reads), "{slug}");
+        }
+    }
+
+    #[test]
     fn each_template_makes_a_loop_that_can_give_its_proof() {
         let slugs: std::collections::BTreeSet<&str> =
             super::ALL.iter().map(|template| template.slug).collect();
@@ -481,11 +553,9 @@ mod tests {
             };
             let settings = template.settings(None, page, pages.try_into().unwrap());
             assert!(settings.has_evidence(), "{}", template.slug);
+            assert_eq!(template.check(&settings), Ok(()), "{}", template.slug);
             assert_eq!(settings.template.unwrap().as_str(), template.slug);
-            let reads = settings.reads;
             match template.proof {
-                super::Proof::Signal => assert!(reads.reads_signals, "{}", template.slug),
-                super::Proof::Run => assert!(reads.reads_runs, "{}", template.slug),
                 super::Proof::OwnPage
                 | super::Proof::PageItem
                 | super::Proof::AccessibilityItem
@@ -495,7 +565,7 @@ mod tests {
                 super::Proof::BothSides => {
                     assert_eq!(template.pages, super::Pages::NeededWithCompetitors);
                 },
-                super::Proof::Anything => {},
+                super::Proof::Anything | super::Proof::Signal | super::Proof::Run => {},
             }
         }
     }
