@@ -1,26 +1,25 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
   import { enhance } from "$app/forms";
-  import { goto } from "$app/navigation";
+  import { afterNavigate, goto } from "$app/navigation";
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
   import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
   import {
-    armCardDismiss,
-    armCardHandoff,
+    armCard,
     cancelCardConfirmation,
-    cancelCardDismiss,
-    cancelCardHandoff,
-    canDismissStage,
-    canHandoffStage,
+    canTakeAction,
     formatSelectionAnnouncement,
     initialCardSelection,
+    parseStageFilter,
     reconcileCardSelection,
     recurrenceHref,
     safeEvidenceHref,
+    selectCard,
     SIGNAL_FILTER_TABS,
     STAGE_FILTER_PILLS,
     stepCardSelection,
     insightStage,
+    type CardAction,
     type CardSelection,
     type InsightsProjectOption,
     type SignalFilterId,
@@ -32,7 +31,7 @@
   let sweeping = $state(false);
   const requestedSelection = $derived(initialCardSelection(data.focusId, data.insights));
   let selection = $state<CardSelection>(untrack(() => requestedSelection));
-  let selectedOptionsByInsight = $state<Record<string, number>>({});
+  let selectedOptionsByInsight = $state<Record<string, number | undefined>>({});
   const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
@@ -50,7 +49,7 @@
       projectById,
       effectiveSelection.kind !== "none"
         ? selectedOptionsByInsight[effectiveSelection.insightId]
-        : null,
+        : undefined,
     ),
   );
 
@@ -82,6 +81,12 @@
     return query.length > 0 ? `/insights?${query}` : "/insights";
   }
 
+  function navigateTo(href: string) {
+    void goto(href).catch((caught) => {
+      console.error("Insights navigation failed:", caught);
+    });
+  }
+
   const currentQuery = $derived(buildQuery({}));
   const activeTabLabel = $derived(
     SIGNAL_FILTER_TABS.find((t) => t.id === data.selectedSignal)?.label ?? data.selectedSignal,
@@ -108,10 +113,11 @@
     const requested = requestedSelection;
     const insights = data.insights;
     untrack(() => {
+      const navigated = filterKey !== lastFilterKey;
       const focusAvailable = selection.kind === "none" && requested.kind === "focused";
-      if (filterKey !== lastFilterKey || focusAvailable) {
+      if (navigated || focusAvailable) {
         selection = requested;
-        if (requested.kind === "focused") {
+        if (!navigated && requested.kind === "focused") {
           void tick().then(() => focusCardElement(requested.insightId));
         }
       } else {
@@ -122,6 +128,12 @@
       }
     });
     lastFilterKey = filterKey;
+  });
+
+  afterNavigate(() => {
+    if (requestedSelection.kind === "focused") {
+      focusCardElement(requestedSelection.insightId);
+    }
   });
 
   function isEditableTarget(target: EventTarget | null): boolean {
@@ -149,7 +161,13 @@
     card.focus({ preventScroll: true });
   }
 
-  function submitCardAction(insightId: string, action: "handoff" | "dismiss") {
+  function focusedCardId(target: EventTarget | null): string | null {
+    if (!(target instanceof Element)) return null;
+    const card = target.closest('[id^="insight-card-"]');
+    return card !== null ? card.id.slice("insight-card-".length) : null;
+  }
+
+  function submitCardAction(insightId: string, action: CardAction) {
     const card = document.getElementById(`insight-card-${insightId}`);
     const actionForm = card?.querySelector(`form[data-action="${action}"]`);
     if (!(actionForm instanceof HTMLFormElement)) return;
@@ -163,10 +181,7 @@
     if (event.defaultPrevented || event.isComposing) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    if (
-      event.key === "Escape" &&
-      (effectiveSelection.kind === "handoff_armed" || effectiveSelection.kind === "dismiss_armed")
-    ) {
+    if (event.key === "Escape" && effectiveSelection.kind === "armed") {
       event.preventDefault();
       const insightId = effectiveSelection.insightId;
       selection = cancelCardConfirmation(effectiveSelection);
@@ -177,13 +192,13 @@
     if (isEditableTarget(event.target)) return;
     if (data.insights.length === 0) return;
 
+    const targetId = focusedCardId(event.target);
+    const current =
+      targetId !== null ? selectCard(effectiveSelection, targetId) : effectiveSelection;
+
     if (event.key === "j" || event.key === "k") {
       event.preventDefault();
-      const next = stepCardSelection(
-        effectiveSelection,
-        data.insights,
-        event.key === "j" ? "next" : "prev",
-      );
+      const next = stepCardSelection(current, data.insights, event.key === "j" ? "next" : "prev");
       if (next !== selection) {
         selection = next;
       }
@@ -193,34 +208,19 @@
       return;
     }
 
-    if (event.repeat || effectiveSelection.kind === "none") return;
-    const focusedInsight = data.insights.find((item) => item.id === effectiveSelection.insightId);
-    if (!focusedInsight) return;
+    if (event.repeat || current.kind === "none") return;
+    const action = event.key === "f" ? "handoff" : event.key === "d" ? "dismiss" : null;
+    if (action === null) return;
+    const insight = data.insights.find((item) => item.id === current.insightId);
+    if (!insight || !canTakeAction(action, insightStage(insight))) return;
 
-    const stage = insightStage(focusedInsight);
-
-    if (event.key === "f") {
-      if (canHandoffStage(stage)) {
-        event.preventDefault();
-        if (effectiveSelection.kind === "handoff_armed") {
-          submitCardAction(focusedInsight.id, "handoff");
-        } else {
-          selection = armCardHandoff(focusedInsight);
-        }
-      }
+    event.preventDefault();
+    if (current.kind === "armed" && current.action === action) {
+      submitCardAction(insight.id, action);
       return;
     }
-
-    if (event.key === "d") {
-      if (canDismissStage(stage)) {
-        event.preventDefault();
-        if (effectiveSelection.kind === "dismiss_armed") {
-          submitCardAction(focusedInsight.id, "dismiss");
-        } else {
-          selection = armCardDismiss(focusedInsight);
-        }
-      }
-    }
+    selection = armCard(insight, action);
+    void tick().then(() => focusCardElement(insight.id));
   }
 </script>
 
@@ -350,10 +350,7 @@
               value={data.selectedStage}
               class="bg-surface-elevated font-medium"
               onchange={(event) => {
-                const value = event.currentTarget.value as StageFilterId;
-                void goto(hrefWith({ stage: value })).catch((caught) => {
-                  console.error("Insights navigation failed:", caught);
-                });
+                navigateTo(hrefWith({ stage: parseStageFilter(event.currentTarget.value) }));
               }}
             >
               {#each STAGE_FILTER_PILLS as pill (pill.id)}
@@ -376,10 +373,7 @@
                 value={data.selectedProjectSlug ?? ""}
                 class="bg-surface-elevated font-medium"
                 onchange={(event) => {
-                  const value = event.currentTarget.value;
-                  void goto(hrefWith({ project: value || null })).catch((caught) => {
-                    console.error("Insights navigation failed:", caught);
-                  });
+                  navigateTo(hrefWith({ project: event.currentTarget.value || null }));
                 }}
               >
                 <option value="">All projects</option>
@@ -397,11 +391,7 @@
           size="sm"
           aria-pressed={data.showDismissed}
           class="gap-2 rounded-full"
-          onclick={() => {
-            void goto(hrefWith({ dismissed: !data.showDismissed })).catch((caught) => {
-              console.error("Insights navigation failed:", caught);
-            });
-          }}
+          onclick={() => navigateTo(hrefWith({ dismissed: !data.showDismissed }))}
         >
           <span
             aria-hidden="true"
@@ -454,27 +444,19 @@
           actionQuery={currentQuery}
           focused={effectiveSelection.kind !== "none" &&
             effectiveSelection.insightId === insight.id}
-          handoffArmed={effectiveSelection.kind === "handoff_armed" &&
-            effectiveSelection.insightId === insight.id}
-          dismissArmed={effectiveSelection.kind === "dismiss_armed" &&
-            effectiveSelection.insightId === insight.id}
-          onSelectOption={(optionIndex) => {
-            selectedOptionsByInsight[insight.id] = optionIndex;
+          bind:selectedOptionIndex={selectedOptionsByInsight[insight.id]}
+          armedAction={effectiveSelection.kind === "armed" &&
+          effectiveSelection.insightId === insight.id
+            ? effectiveSelection.action
+            : null}
+          onArm={(action) => {
+            selection = armCard(insight, action);
           }}
-          onArmHandoff={() => {
-            selection = armCardHandoff(insight);
-          }}
-          onCancelHandoff={(restoreFocus = false) => {
-            selection = cancelCardHandoff(effectiveSelection, insight.id);
-            if (restoreFocus) {
-              void tick().then(() => focusCardElement(insight.id));
-            }
-          }}
-          onArmDismiss={() => {
-            selection = armCardDismiss(insight);
-          }}
-          onCancelDismiss={(restoreFocus = false) => {
-            selection = cancelCardDismiss(effectiveSelection, insight.id);
+          onCancel={(action, restoreFocus) => {
+            selection = cancelCardConfirmation(effectiveSelection, {
+              insightId: insight.id,
+              action,
+            });
             if (restoreFocus) {
               void tick().then(() => focusCardElement(insight.id));
             }

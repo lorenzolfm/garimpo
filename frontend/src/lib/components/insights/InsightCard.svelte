@@ -1,12 +1,14 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     canDismissStage,
     insightStatus,
     canHandoffStage,
-    defaultOptionIndex,
+    canTakeAction,
+    chosenOptionIndex,
     effortLabel,
     formatBaselinePeriod,
     formatConfidence,
@@ -17,33 +19,18 @@
     signalKindLabel,
     signalKindTone,
     insightStage,
+    type CardAction,
     type InsightsProjectOption,
     type InsightCardView,
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
-  type HandoffControlProps =
+  type ConfirmationControlProps =
+    | { armedAction?: undefined; onArm?: undefined; onCancel?: undefined }
     | {
-        handoffArmed?: undefined;
-        onArmHandoff?: undefined;
-        onCancelHandoff?: undefined;
-      }
-    | {
-        handoffArmed: boolean;
-        onArmHandoff: () => void;
-        onCancelHandoff: (restoreFocus?: boolean) => void;
-      };
-
-  type DismissControlProps =
-    | {
-        dismissArmed?: undefined;
-        onArmDismiss?: undefined;
-        onCancelDismiss?: undefined;
-      }
-    | {
-        dismissArmed: boolean;
-        onArmDismiss: () => void;
-        onCancelDismiss: (restoreFocus?: boolean) => void;
+        armedAction: CardAction | null;
+        onArm: (action: CardAction) => void;
+        onCancel: (action: CardAction, restoreFocus: boolean) => void;
       };
 
   type Props = {
@@ -51,34 +38,25 @@
     project?: InsightsProjectOption | null;
     actionQuery?: string;
     focused?: boolean;
-    onSelectOption?: (optionIndex: number) => void;
-  } & HandoffControlProps &
-    DismissControlProps;
+    selectedOptionIndex?: number;
+  } & ConfirmationControlProps;
 
   let {
     insight,
     project = null,
     actionQuery = "",
     focused = false,
-    onSelectOption,
-    handoffArmed,
-    onArmHandoff,
-    onCancelHandoff,
-    dismissArmed,
-    onArmDismiss,
-    onCancelDismiss,
+    selectedOptionIndex = $bindable(),
+    armedAction,
+    onArm,
+    onCancel,
   }: Props = $props();
 
-  let selectedOptionIndex = $state<number | null>(null);
-  let submitting = $state<"handoff" | "dismiss" | null>(null);
-  let localHandoffArmed = $state(false);
-  let localDismissArmed = $state(false);
+  let submitting = $state<CardAction | null>(null);
+  let localArmedAction = $state<CardAction | null>(null);
+  let cancelButton = $state<HTMLButtonElement>();
 
-  const chosenIndex = $derived(
-    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
-      ? selectedOptionIndex
-      : defaultOptionIndex(insight.options),
-  );
+  const chosenIndex = $derived(chosenOptionIndex(insight.options, selectedOptionIndex));
   const chosenOption = $derived(insight.options[chosenIndex] ?? null);
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
@@ -96,8 +74,9 @@
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
-  const isHandoffArmed = $derived(canHandoff && (handoffArmed ?? localHandoffArmed));
-  const isDismissArmed = $derived(canDismiss && (dismissArmed ?? localDismissArmed));
+  const confirmingAction = $derived(submitting ?? armedAction ?? localArmedAction);
+  const isHandoffArmed = $derived(canHandoff && confirmingAction === "handoff");
+  const isDismissArmed = $derived(canDismiss && confirmingAction === "dismiss");
   const githubIssueUrl = $derived(
     insight.githubIssueNumber !== null && project !== null
       ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
@@ -105,62 +84,58 @@
   );
   const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 
-  function armHandoff() {
-    if (!canHandoff) return;
-    if (onArmHandoff) {
-      onArmHandoff();
-    } else {
-      localDismissArmed = false;
-      localHandoffArmed = true;
-    }
+  function focusIsLost(): boolean {
+    return document.activeElement === null || document.activeElement === document.body;
   }
 
-  function cancelHandoff(restoreFocus = false) {
-    if (onCancelHandoff) {
-      onCancelHandoff(restoreFocus);
+  async function arm(action: CardAction) {
+    if (!canTakeAction(action, stage)) return;
+    if (onArm) {
+      onArm(action);
     } else {
-      localHandoffArmed = false;
+      localArmedAction = action;
     }
+    await tick();
+    if (focusIsLost()) cancelButton?.focus();
   }
 
-  function armDismiss() {
-    if (!canDismiss) return;
-    if (onArmDismiss) {
-      onArmDismiss();
-    } else {
-      localHandoffArmed = false;
-      localDismissArmed = true;
-    }
-  }
-
-  function cancelDismiss(restoreFocus = false) {
-    if (onCancelDismiss) {
-      onCancelDismiss(restoreFocus);
-    } else {
-      localDismissArmed = false;
+  function cancel(action: CardAction, restoreFocus: boolean) {
+    if (onCancel) {
+      onCancel(action, restoreFocus);
+    } else if (localArmedAction === action) {
+      localArmedAction = null;
     }
   }
 
   function selectOption(index: number) {
     selectedOptionIndex = index;
-    onSelectOption?.(index);
-    if (isHandoffArmed) {
-      cancelHandoff(false);
+    cancel("handoff", false);
+  }
+
+  function handleConfirmKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape" && confirmingAction !== null) {
+      event.preventDefault();
+      cancel(confirmingAction, true);
     }
   }
 
-  function handleHandoffConfirmKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelHandoff(true);
-    }
-  }
-
-  function handleDismissConfirmKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
-      event.preventDefault();
-      cancelDismiss(true);
-    }
+  function submitConfirmed(action: CardAction): SubmitFunction {
+    return ({ cancel: cancelSubmission }) => {
+      const confirmed = action === "handoff" ? isHandoffArmed : isDismissArmed;
+      if (submitting !== null || !confirmed) {
+        cancelSubmission();
+        return;
+      }
+      submitting = action;
+      return async ({ update }) => {
+        try {
+          await update();
+        } finally {
+          submitting = null;
+          cancel(action, focusIsLost());
+        }
+      };
+    };
   }
 </script>
 
@@ -459,22 +434,7 @@
           action={`?/handoff${querySuffix}`}
           data-action="handoff"
           class="flex flex-wrap items-center gap-2"
-          use:enhance={({ cancel }) => {
-            if (submitting !== null || !canHandoff || !isHandoffArmed) {
-              cancel();
-              return;
-            }
-            submitting = "handoff";
-            cancelDismiss(false);
-            return async ({ update }) => {
-              try {
-                await update();
-              } finally {
-                submitting = null;
-                cancelHandoff(false);
-              }
-            };
-          }}
+          use:enhance={submitConfirmed("handoff")}
         >
           <input type="hidden" name="insightId" value={insight.id} />
           {#if insight.options.length > 0}
@@ -486,7 +446,7 @@
               variant="primary"
               size="sm"
               disabled={submitting !== null}
-              onkeydown={handleHandoffConfirmKeydown}
+              onkeydown={handleConfirmKeydown}
             >
               {submitting === "handoff" ? "Filing issue…" : "Confirm file issue"}
             </Button>
@@ -495,8 +455,9 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={() => cancelHandoff(true)}
-              onkeydown={handleHandoffConfirmKeydown}
+              bind:element={cancelButton}
+              onclick={() => cancel("handoff", true)}
+              onkeydown={handleConfirmKeydown}
             >
               Cancel
             </Button>
@@ -506,7 +467,7 @@
               variant="primary"
               size="sm"
               disabled={submitting !== null}
-              onclick={armHandoff}
+              onclick={() => arm("handoff")}
             >
               File Issue
             </Button>
@@ -519,21 +480,7 @@
           action={`?/dismiss${querySuffix}`}
           data-action="dismiss"
           class="flex flex-wrap items-center gap-2"
-          use:enhance={({ cancel }) => {
-            if (submitting !== null || !isDismissArmed) {
-              cancel();
-              return;
-            }
-            submitting = "dismiss";
-            return async ({ update }) => {
-              try {
-                await update();
-              } finally {
-                submitting = null;
-                cancelDismiss(false);
-              }
-            };
-          }}
+          use:enhance={submitConfirmed("dismiss")}
         >
           <input type="hidden" name="insightId" value={insight.id} />
           {#if isDismissArmed}
@@ -542,7 +489,7 @@
               variant="danger"
               size="sm"
               disabled={submitting !== null}
-              onkeydown={handleDismissConfirmKeydown}
+              onkeydown={handleConfirmKeydown}
             >
               {submitting === "dismiss" ? "Dismissing…" : "Confirm dismiss"}
             </Button>
@@ -551,8 +498,9 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={() => cancelDismiss(true)}
-              onkeydown={handleDismissConfirmKeydown}
+              bind:element={cancelButton}
+              onclick={() => cancel("dismiss", true)}
+              onkeydown={handleConfirmKeydown}
             >
               Cancel
             </Button>
@@ -562,7 +510,7 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={armDismiss}
+              onclick={() => arm("dismiss")}
             >
               Dismiss
             </Button>

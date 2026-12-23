@@ -435,8 +435,8 @@ describe("insights domain helpers", () => {
     const first = insightsLib.stepCardSelection({ kind: "none" }, list, "next");
     assert.deepEqual(first, { kind: "focused", insightId: "101" });
 
-    const armed = insightsLib.armCardDismiss(openCard);
-    assert.deepEqual(armed, { kind: "dismiss_armed", insightId: "101" });
+    const armed = insightsLib.armCard(openCard, "dismiss");
+    assert.deepEqual(armed, { kind: "armed", action: "dismiss", insightId: "101" });
 
     assert.deepEqual(insightsLib.stepCardSelection(armed, list, "prev"), armed);
     assert.deepEqual(insightsLib.stepCardSelection(armed, list, "next"), {
@@ -444,24 +444,30 @@ describe("insights domain helpers", () => {
       insightId: "106",
     });
 
-    assert.deepEqual(insightsLib.armCardDismiss(trackingCard), {
+    assert.deepEqual(insightsLib.armCard(trackingCard, "dismiss"), {
       kind: "focused",
       insightId: "102",
     });
-    assert.deepEqual(insightsLib.armCardDismiss(improvedCard), {
+    assert.deepEqual(insightsLib.armCard(improvedCard, "dismiss"), {
       kind: "focused",
       insightId: "103",
     });
-    assert.deepEqual(insightsLib.armCardDismiss(dismissedCard), {
+    assert.deepEqual(insightsLib.armCard(dismissedCard, "dismiss"), {
       kind: "focused",
       insightId: "105",
     });
 
-    assert.deepEqual(insightsLib.cancelCardDismiss(armed, "999"), armed);
-    assert.deepEqual(insightsLib.cancelCardDismiss(armed, "101"), {
-      kind: "focused",
-      insightId: "101",
-    });
+    assert.deepEqual(
+      insightsLib.cancelCardConfirmation(armed, { insightId: "999", action: "dismiss" }),
+      armed,
+    );
+    assert.deepEqual(
+      insightsLib.cancelCardConfirmation(armed, { insightId: "101", action: "dismiss" }),
+      {
+        kind: "focused",
+        insightId: "101",
+      },
+    );
 
     const reordered = [secondOpenCard, openCard, issueFiledCard];
     assert.deepEqual(insightsLib.reconcileCardSelection(armed, reordered), armed);
@@ -479,13 +485,13 @@ describe("insights domain helpers", () => {
       insightId: "101",
     });
 
-    const armedHandoff = insightsLib.armCardHandoff(openCard);
-    assert.deepEqual(armedHandoff, { kind: "handoff_armed", insightId: "101" });
-    assert.deepEqual(insightsLib.armCardHandoff(issueFiledCard), {
+    const armedHandoff = insightsLib.armCard(openCard, "handoff");
+    assert.deepEqual(armedHandoff, { kind: "armed", action: "handoff", insightId: "101" });
+    assert.deepEqual(insightsLib.armCard(issueFiledCard, "handoff"), {
       kind: "focused",
       insightId: "106",
     });
-    assert.deepEqual(insightsLib.armCardHandoff(trackingCard), {
+    assert.deepEqual(insightsLib.armCard(trackingCard, "handoff"), {
       kind: "focused",
       insightId: "102",
     });
@@ -493,11 +499,17 @@ describe("insights domain helpers", () => {
       kind: "focused",
       insightId: "106",
     });
-    assert.deepEqual(insightsLib.cancelCardHandoff(armedHandoff, "999"), armedHandoff);
-    assert.deepEqual(insightsLib.cancelCardHandoff(armedHandoff, "101"), {
-      kind: "focused",
-      insightId: "101",
-    });
+    assert.deepEqual(
+      insightsLib.cancelCardConfirmation(armedHandoff, { insightId: "999", action: "handoff" }),
+      armedHandoff,
+    );
+    assert.deepEqual(
+      insightsLib.cancelCardConfirmation(armedHandoff, { insightId: "101", action: "handoff" }),
+      {
+        kind: "focused",
+        insightId: "101",
+      },
+    );
     assert.deepEqual(insightsLib.cancelCardConfirmation(armedHandoff), {
       kind: "focused",
       insightId: "101",
@@ -506,6 +518,25 @@ describe("insights domain helpers", () => {
       insightsLib.reconcileCardSelection(armedHandoff, [{ ...openCard, githubIssueNumber: 88 }]),
       { kind: "focused", insightId: "101" },
     );
+
+    assert.deepEqual(
+      insightsLib.cancelCardConfirmation(armedHandoff, { insightId: "101", action: "dismiss" }),
+      armedHandoff,
+    );
+    assert.equal(insightsLib.selectCard(armedHandoff, "101"), armedHandoff);
+    assert.deepEqual(insightsLib.selectCard(armedHandoff, "106"), {
+      kind: "focused",
+      insightId: "106",
+    });
+    assert.deepEqual(insightsLib.selectCard({ kind: "none" }, "106"), {
+      kind: "focused",
+      insightId: "106",
+    });
+
+    assert.equal(insightsLib.chosenOptionIndex(openCard.options, undefined), 0);
+    assert.equal(insightsLib.chosenOptionIndex(openCard.options, 2), 2);
+    assert.equal(insightsLib.chosenOptionIndex(openCard.options, 3), 0);
+    assert.equal(insightsLib.chosenOptionIndex(openCard.options, -1), 0);
 
     const projectMap = new Map([
       ["1", { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
@@ -712,9 +743,9 @@ describe("/insights page rendering", () => {
         insight: openCard,
         project,
         focused: false,
-        handoffArmed: false,
-        onArmHandoff: noop,
-        onCancelHandoff: noop,
+        armedAction: null,
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.match(
@@ -734,9 +765,9 @@ describe("/insights page rendering", () => {
         insight: openCard,
         project,
         focused: true,
-        handoffArmed: true,
-        onArmHandoff: noop,
-        onCancelHandoff: noop,
+        armedAction: "handoff",
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.match(armed.body, /data-handoff-confirm/);
@@ -748,14 +779,28 @@ describe("/insights page rendering", () => {
     );
     assert.match(armed.body, /type="button"[^>]*>(?:<!---->|\s)*Cancel(?:<!---->|\s)*<\/button>/);
 
+    const withSecondOption = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        selectedOptionIndex: 1,
+        armedAction: "handoff",
+        onArm: noop,
+        onCancel: noop,
+      },
+    });
+    assert.match(withSecondOption.body, /using <span[^>]*>'Add strict input boundary guard'/);
+    assert.match(withSecondOption.body, /name="optionIndex" value="1"/);
+    assert.doesNotMatch(withSecondOption.body, /Confirm dismiss/);
+
     const nonHandoffable = render(insightCard, {
       props: {
         insight: trackingCard,
         project,
         focused: true,
-        handoffArmed: true,
-        onArmHandoff: noop,
-        onCancelHandoff: noop,
+        armedAction: "handoff",
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.doesNotMatch(nonHandoffable.body, /Confirm file issue/);
@@ -836,9 +881,9 @@ describe("/insights page rendering", () => {
         insight: openCard,
         project,
         focused: false,
-        dismissArmed: false,
-        onArmDismiss: noop,
-        onCancelDismiss: noop,
+        armedAction: null,
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.match(
@@ -853,9 +898,9 @@ describe("/insights page rendering", () => {
         insight: openCard,
         project,
         focused: true,
-        dismissArmed: true,
-        onArmDismiss: noop,
-        onCancelDismiss: noop,
+        armedAction: "dismiss",
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.match(armed.body, /border-accent/);
@@ -870,9 +915,9 @@ describe("/insights page rendering", () => {
         insight: trackingCard,
         project,
         focused: true,
-        dismissArmed: true,
-        onArmDismiss: noop,
-        onCancelDismiss: noop,
+        armedAction: "dismiss",
+        onArm: noop,
+        onCancel: noop,
       },
     });
     assert.doesNotMatch(nonDismissable.body, /Confirm dismiss/);
