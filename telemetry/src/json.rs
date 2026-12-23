@@ -11,8 +11,7 @@ impl OtelEnricher {
 }
 
 impl json_logging::EventEnricher for OtelEnricher {
-    const SPAN_RESERVED: &'static [&'static str] =
-        &["timestamp", "level", "target", "message", "trace_id"];
+    const SPAN_RESERVED_EXTRA: &'static [&'static str] = &["trace_id"];
 
     fn on_register_dispatch(&self, subscriber: &tracing::Dispatch) {
         drop(self.dispatch.set(subscriber.downgrade()));

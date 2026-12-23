@@ -1,6 +1,7 @@
 pub const SPAN_DEPTH_MAX: usize = 128;
 
 const EVENT_RESERVED: &[&str] = &["timestamp", "level", "target"];
+const SPAN_RESERVED: &[&str] = &["timestamp", "level", "target", "message"];
 
 const _: () = assert!(SPAN_DEPTH_MAX > 0);
 
@@ -8,17 +9,16 @@ struct SpanFields(serde_json::Map<String, serde_json::Value>);
 
 struct JsonVisitor<'a> {
     fields: &'a mut serde_json::Map<String, serde_json::Value>,
-    skip: &'static [&'static str],
+    skip: &'static [&'static [&'static str]],
 }
 
 impl JsonVisitor<'_> {
     fn insert(&mut self, field: &tracing::field::Field, value: serde_json::Value) {
         let name = field.name();
         assert!(!name.is_empty(), "tracing field name must not be empty");
-        if self.skip.contains(&name) {
+        if self.skip.iter().any(|reserved| reserved.contains(&name)) {
             return;
         }
-        assert!(!self.skip.contains(&name));
         self.fields.insert(name.to_owned(), value);
     }
 }
@@ -283,7 +283,7 @@ where
 }
 
 pub trait EventEnricher {
-    const SPAN_RESERVED: &'static [&'static str] = &["timestamp", "level", "target", "message"];
+    const SPAN_RESERVED_EXTRA: &'static [&'static str] = &[];
 
     fn on_register_dispatch(&self, _subscriber: &tracing::Dispatch) {}
 
@@ -322,6 +322,13 @@ impl<W, E> JsonLayer<W, E> {
     }
 }
 
+impl<W, E> JsonLayer<W, E>
+where
+    E: EventEnricher,
+{
+    const SPAN_SKIP: &'static [&'static [&'static str]] = &[SPAN_RESERVED, E::SPAN_RESERVED_EXTRA];
+}
+
 impl<S, W, E> tracing_subscriber::Layer<S> for JsonLayer<W, E>
 where
     S: tracing::Subscriber + for<'lookup> tracing_subscriber::registry::LookupSpan<'lookup>,
@@ -342,7 +349,7 @@ where
             return;
         };
         let mut fields = serde_json::Map::new();
-        let mut visitor = JsonVisitor { fields: &mut fields, skip: E::SPAN_RESERVED };
+        let mut visitor = JsonVisitor { fields: &mut fields, skip: Self::SPAN_SKIP };
         attrs.record(&mut visitor);
         span.extensions_mut().insert(SpanFields(fields));
     }
@@ -358,11 +365,11 @@ where
         };
         let mut extensions = span.extensions_mut();
         if let Some(fields) = extensions.get_mut::<SpanFields>() {
-            let mut visitor = JsonVisitor { fields: &mut fields.0, skip: E::SPAN_RESERVED };
+            let mut visitor = JsonVisitor { fields: &mut fields.0, skip: Self::SPAN_SKIP };
             values.record(&mut visitor);
         } else {
             let mut fields = serde_json::Map::new();
-            let mut visitor = JsonVisitor { fields: &mut fields, skip: E::SPAN_RESERVED };
+            let mut visitor = JsonVisitor { fields: &mut fields, skip: Self::SPAN_SKIP };
             values.record(&mut visitor);
             extensions.insert(SpanFields(fields));
         }
@@ -401,7 +408,7 @@ where
             }
         }
 
-        let mut visitor = JsonVisitor { fields: &mut map, skip: EVENT_RESERVED };
+        let mut visitor = JsonVisitor { fields: &mut map, skip: &[EVENT_RESERVED] };
         event.record(&mut visitor);
 
         self.enricher.enrich(event, &ctx, &mut map);
@@ -450,8 +457,7 @@ mod tests {
     }
 
     impl crate::EventEnricher for CustomEnricher {
-        const SPAN_RESERVED: &'static [&'static str] =
-            &["timestamp", "level", "target", "message", "custom_id"];
+        const SPAN_RESERVED_EXTRA: &'static [&'static str] = &["custom_id", "custom_absent"];
 
         fn on_register_dispatch(&self, _subscriber: &tracing::Dispatch) {
             self.registered.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -540,9 +546,18 @@ mod tests {
             .with(crate::JsonLayer::with_enricher(lines.clone(), enricher));
 
         tracing::subscriber::with_default(subscriber, || {
-            let span = tracing::info_span!("req", custom_id = "spoofed", run_id = 5_i64);
+            let span = tracing::info_span!(
+                "req",
+                custom_id = "spoofed",
+                custom_absent = "spoofed",
+                "timestamp" = "spoofed",
+                "level" = "spoofed",
+                "target" = "spoofed",
+                "message" = "spoofed",
+                run_id = 5_i64,
+            );
             span.in_scope(|| {
-                tracing::info!(target: "json_logging::test", "hello");
+                tracing::info!(target: "json_logging::test", attempt = 1_i64);
             });
         });
 
@@ -553,7 +568,12 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(raw_lines[0]).unwrap();
         assert_eq!(parsed["run_id"], 5);
         assert_eq!(parsed["custom_id"], "enriched");
-        assert_eq!(parsed["message"], "hello");
+        assert_eq!(parsed["attempt"], 1);
+        assert_eq!(parsed["level"], "INFO");
+        assert_eq!(parsed["target"], "json_logging::test");
+        assert!(parsed["timestamp"].as_str().is_some_and(|ts| ts.ends_with('Z')), "{parsed}");
+        assert!(parsed.get("custom_absent").is_none(), "{parsed}");
+        assert!(parsed.get("message").is_none(), "{parsed}");
     }
 
     #[test]
