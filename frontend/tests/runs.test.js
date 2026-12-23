@@ -89,6 +89,52 @@ describe("runs helpers", () => {
     assert.equal(runsLib.buildRunsUrl({}), "/runs");
   });
 
+  it("preserves text filter drafts across unrelated reloads and detects pending changes", () => {
+    const initialApplied = { branch: null, actor: null, sha: null };
+    const drafts = { branch: "release/v2.4", actor: "lorenzo", sha: "9f3a" };
+
+    assert.deepEqual(runsLib.syncTextFilterDrafts(drafts, initialApplied, initialApplied), drafts);
+
+    assert.deepEqual(
+      runsLib.syncTextFilterDrafts(drafts, initialApplied, {
+        branch: "main",
+        actor: null,
+        sha: null,
+      }),
+      { branch: "main", actor: "lorenzo", sha: "9f3a" },
+    );
+
+    assert.deepEqual(
+      runsLib.syncTextFilterDrafts(
+        { branch: "release/v2.4", actor: "", sha: "" },
+        { branch: "main", actor: null, sha: null },
+        { branch: null, actor: null, sha: null },
+      ),
+      { branch: "", actor: "", sha: "" },
+    );
+
+    assert.deepEqual(runsLib.pendingTextFilterFields(drafts, initialApplied), {
+      branch: true,
+      actor: true,
+      sha: true,
+      any: true,
+    });
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: " main ", actor: " lorenzo ", sha: " A1B2C3D " },
+        { branch: "main", actor: "lorenzo", sha: "a1b2c3d" },
+      ),
+      { branch: false, actor: false, sha: false, any: false },
+    );
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: "", actor: "", sha: "" },
+        { branch: "main", actor: null, sha: null },
+      ),
+      { branch: true, actor: false, sha: false, any: true },
+    );
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
@@ -286,11 +332,12 @@ describe("runs list page", () => {
       },
     });
     assert.match(body, /<form[^>]*method="get"[^>]*action="\/runs"/);
-    for (const name of ["project", "state", "trigger", "branch", "actor", "sha"]) {
+    for (const name of ["project", "trigger", "branch", "actor", "sha"]) {
       assert.ok(body.includes(`name="${name}"`), name);
     }
+    assert.doesNotMatch(body, /name="state"/);
+    assert.doesNotMatch(body, /Filter by state/);
     assert.match(body, /Filter by project/);
-    assert.match(body, /Filter by state/);
     assert.match(body, /Filter by trigger/);
     assert.match(body, /Filter by branch or ref/);
     assert.match(body, /Filter by actor/);
@@ -372,13 +419,17 @@ describe("runs list page", () => {
     });
 
     assert.match(body, /aria-label="State presets"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
     assert.match(body, /<a[^>]*href="\/runs"[^>]*>[\s\S]*?All[\s\S]*?<\/a>/);
     assert.match(
       body,
       /<a[^>]*href="\/runs"[^>]*aria-current="page"[^>]*>[\s\S]*?Failed[\s\S]*?<\/a>/,
     );
     assert.match(body, /<a[^>]*href="\/runs\?state=running"[^>]*>[\s\S]*?Running[\s\S]*?<\/a>/);
+    assert.match(body, /<a[^>]*href="\/runs\?state=waiting"[^>]*>[\s\S]*?Waiting[\s\S]*?<\/a>/);
     assert.match(body, /<a[^>]*href="\/runs\?state=pending"[^>]*>[\s\S]*?Pending[\s\S]*?<\/a>/);
+    assert.match(body, /<a[^>]*href="\/runs\?state=held"[^>]*>[\s\S]*?Held[\s\S]*?<\/a>/);
+    assert.match(body, /<a[^>]*href="\/runs\?state=succeeded"[^>]*>[\s\S]*?Succeeded[\s\S]*?<\/a>/);
     assert.match(body, /<a[^>]*href="\/runs\?state=cancelled"[^>]*>[\s\S]*?Cancelled[\s\S]*?<\/a>/);
 
     assert.match(
@@ -407,6 +458,99 @@ describe("runs list page", () => {
           "lorenzolfm[\\s\\S]*?</a>",
       ),
     );
+  });
+
+  it("renders held duration, release link, and em-dash ran time for held runs", () => {
+    const heldRun = {
+      id: "1842",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/tokio",
+      headSha: "9f3a2c10e4b10000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "held",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 840,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const releasedRun = {
+      id: "1841",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/serde",
+      headSha: "4c8d1f2a7e900000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "succeeded",
+      cancelReason: null,
+      createdAt: "2026-12-13T09:00:00.000Z",
+      startedAt: "2026-12-13T09:05:00.000Z",
+      finishedAt: "2026-12-13T09:08:00.000Z",
+      activity: {
+        heldSeconds: 300,
+        waitingSeconds: 12,
+        runningSeconds: 171,
+        stateSince: null,
+        releasedAt: "2026-12-13T09:05:00.000Z",
+      },
+    };
+
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, releasedRun],
+          projectSummaries: { 1: { slug: "acme/api", mode: "gate" } },
+          projects: [{ id: "1", slug: "acme/api" }],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    const rows = body.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g) ?? [];
+    const heldRow = rows.find((row) => row.includes("#1842"));
+    const releasedRow = rows.find((row) => row.includes("#1841"));
+    assert.ok(heldRow, "expected held row #1842");
+    assert.ok(releasedRow, "expected previously held row #1841");
+
+    const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(heldCells.length, 9);
+    assert.match(heldCells[7], /held 14m/);
+    assert.match(
+      heldCells[7],
+      new RegExp(
+        '<a[^>]*href="/runs/1842"[^>]*' +
+          'title="A bot pushed this commit, so the run waits for a person to ask for it\\."[^>]*>' +
+          "[\\s\\S]*?Needs release →[\\s\\S]*?</a>",
+      ),
+    );
+    assert.doesNotMatch(heldCells[7], /\b0s\b/);
+    assert.match(heldCells[8], /—/);
+    assert.doesNotMatch(heldCells[8], /\b0s\b/);
+
+    const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(releasedCells.length, 9);
+    assert.match(releasedCells[7], /12s/);
+    assert.match(releasedCells[7], /held 5m/);
+    assert.doesNotMatch(releasedCells[7], /Needs release/);
+    assert.match(releasedCells[8], /2m 51s/);
   });
 });
 

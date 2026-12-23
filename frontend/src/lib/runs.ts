@@ -409,6 +409,48 @@ export type RunsFilters = {
   sha: string | null;
 };
 
+export type RunsTextDrafts = {
+  branch: string;
+  actor: string;
+  sha: string;
+};
+
+export type RunsAppliedTextFilters = {
+  branch: string | null;
+  actor: string | null;
+  sha: string | null;
+};
+
+export type PendingTextFilterFields = {
+  branch: boolean;
+  actor: boolean;
+  sha: boolean;
+  any: boolean;
+};
+
+export function syncTextFilterDrafts(
+  drafts: RunsTextDrafts,
+  previousApplied: RunsAppliedTextFilters,
+  nextApplied: RunsAppliedTextFilters,
+): RunsTextDrafts {
+  return {
+    branch:
+      nextApplied.branch !== previousApplied.branch ? (nextApplied.branch ?? "") : drafts.branch,
+    actor: nextApplied.actor !== previousApplied.actor ? (nextApplied.actor ?? "") : drafts.actor,
+    sha: nextApplied.sha !== previousApplied.sha ? (nextApplied.sha ?? "") : drafts.sha,
+  };
+}
+
+export function pendingTextFilterFields(
+  drafts: RunsTextDrafts,
+  applied: RunsAppliedTextFilters,
+): PendingTextFilterFields {
+  const branch = normalizeBranchFilter(drafts.branch) !== applied.branch;
+  const actor = normalizeActorFilter(drafts.actor) !== applied.actor;
+  const sha = normalizeShaFilter(drafts.sha) !== applied.sha;
+  return { branch, actor, sha, any: branch || actor || sha };
+}
+
 const GIT_REF_REST_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const COMMIT_PREFIX_PATTERN = /^[0-9a-f]{4,40}$/;
