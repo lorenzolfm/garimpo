@@ -296,6 +296,26 @@ pub(crate) mod sql_functions {
             >,
         ) -> diesel::sql_types::Array<diesel::sql_types::SmallInt>;
     }
+
+    diesel::define_sql_function! {
+        #[sql_name = "expected_job_sizes_batch"]
+        fn expected_job_sizes_batch(
+            target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            target_job_names: diesel::sql_types::Array<crate::schema::sql_types::JobName>,
+            target_required_arches: diesel::sql_types::Array<crate::schema::sql_types::WorkerArch>,
+            cutoff: diesel::sql_types::Timestamptz,
+            window_limit: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "record_job_offers"]
+        fn record_job_offers(
+            job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            worker_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            offered_at: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Integer;
+    }
 }
 
 pub(crate) const fn is_words(text: &str, size_max: usize) -> bool {

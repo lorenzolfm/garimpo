@@ -4778,7 +4778,7 @@ async fn place_in_lane(
     let mut chosen = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
         let position = crate::queries::placement::QueuePosition::at(index);
-        match round.judge(connection, &candidate.placement, candidate.queued_at, position).await? {
+        match round.judge(&candidate.placement, candidate.queued_at, position) {
             crate::queries::placement::Verdict::Offer => {},
             crate::queries::placement::Verdict::NoRoom
             | crate::queries::placement::Verdict::OverOwnersBudget => {
@@ -4878,10 +4878,7 @@ async fn lease_budget_build_candidate(
         while let Some(candidate) = candidates.get(judged) {
             let position = crate::queries::placement::QueuePosition::at(judged);
             let is_head = position == crate::queries::placement::QueuePosition::Head;
-            match round
-                .judge(connection, &candidate.placement, candidate.queued_at, position)
-                .await?
-            {
+            match round.judge(&candidate.placement, candidate.queued_at, position) {
                 crate::queries::placement::Verdict::Offer
                 | crate::queries::placement::Verdict::OverOwnersBudget => {
                     candidates.remove(judged);
@@ -4915,7 +4912,6 @@ async fn lease_budget_build_candidate(
                 batch_yield_to_ready_ci: true,
             });
         }
-        round.sizes.load(connection, &[&candidates[0].placement]).await?;
         let head_meta = build_budget_candidate(
             &candidates[0],
             ctx.budget,
@@ -4950,39 +4946,31 @@ async fn lease_budget_build_candidate(
                     .is_some_and(|r| r.job_id == head_meta.id && is_hard_reservation(Some(r)));
                 if head_hard_reserved || candidates.len() == 1 {
                     (head_decision, head_only_probe)
-                } else {
-                    let backfill_slice: Vec<_> = candidates[1..]
+                } else if candidates[1..].iter().any(|c| !is_promoted_by_aging(c, aged_cutoff)) {
+                    let full_candidates: Vec<BudgetCandidate> = candidates
                         .iter()
-                        .filter(|c| !is_promoted_by_aging(c, aged_cutoff))
-                        .map(|c| &c.placement)
+                        .map(|c| {
+                            build_budget_candidate(
+                                c,
+                                ctx.budget,
+                                worker.max_concurrency,
+                                aged_cutoff,
+                                &round.sizes,
+                            )
+                        })
                         .collect();
-                    if backfill_slice.is_empty() {
-                        (head_decision, head_only_probe)
-                    } else {
-                        round.sizes.load(connection, &backfill_slice).await?;
-                        let full_candidates: Vec<BudgetCandidate> = candidates
-                            .iter()
-                            .map(|c| {
-                                build_budget_candidate(
-                                    c,
-                                    ctx.budget,
-                                    worker.max_concurrency,
-                                    aged_cutoff,
-                                    &round.sizes,
-                                )
-                            })
-                            .collect();
-                        let full_decision = select_budget_candidate(
-                            ctx.budget,
-                            ctx.live_cores,
-                            ctx.live_mem,
-                            &active_builds,
-                            ctx.max_jobs_cap,
-                            ctx.current_reservation,
-                            &full_candidates,
-                        );
-                        (full_decision, full_candidates)
-                    }
+                    let full_decision = select_budget_candidate(
+                        ctx.budget,
+                        ctx.live_cores,
+                        ctx.live_mem,
+                        &active_builds,
+                        ctx.max_jobs_cap,
+                        ctx.current_reservation,
+                        &full_candidates,
+                    );
+                    (full_decision, full_candidates)
+                } else {
+                    (head_decision, head_only_probe)
                 }
             },
         };

@@ -689,6 +689,7 @@ pub(super) struct Round {
     facts: JobFacts,
     pub(super) sizes: JobSizes,
     offers: Vec<(crate::types::JobId, crate::types::WorkerId)>,
+    recorded_offers: usize,
     now: time::OffsetDateTime,
 }
 
@@ -724,7 +725,22 @@ impl Round {
             facts.load_warm_stores(connection, jobs).await?;
             (peers, facts)
         };
-        Ok(Self { asker, peers, lane, facts, sizes: JobSizes::default(), offers: Vec::new(), now })
+        let mut round = Self {
+            asker,
+            peers,
+            lane,
+            facts,
+            sizes: JobSizes::default(),
+            offers: Vec::new(),
+            recorded_offers: 0,
+            now,
+        };
+        if by_budget
+            || jobs.iter().any(|job| round.peers.iter().any(|seat| round.is_able_peer(seat, job)))
+        {
+            round.sizes.load(connection, jobs).await?;
+        }
+        Ok(round)
     }
 
     pub(super) fn was_offered(&self, job: crate::types::JobId) -> bool {
@@ -742,13 +758,12 @@ impl Round {
             && !self.facts.is_held(&seat.worker, job)
     }
 
-    pub(super) async fn judge(
+    pub(super) fn judge(
         &mut self,
-        connection: &mut crate::ReadConnection<'_>,
         job: &PlacementJob,
         queued_at: time::OffsetDateTime,
         position: QueuePosition,
-    ) -> Result<Verdict, crate::Error> {
+    ) -> Verdict {
         assert!(
             self.peers.is_empty() || self.facts.accepts(&self.asker.worker, job),
             "worker {} was asked about job {}, whose commit it refuses",
@@ -758,10 +773,19 @@ impl Round {
         let by_budget = matches!(self.asker.builds, BuildSeats::Budget { .. });
         let has_able_peer = self.peers.iter().any(|seat| self.is_able_peer(seat, job));
         if !has_able_peer && !by_budget {
-            return Ok(Verdict::Take(note("only able worker online".to_owned())));
+            return Verdict::Take(note("only able worker online".to_owned()));
         }
-        self.sizes.load(connection, &[job]).await?;
-        Ok(self.decide(job, queued_at, position, has_able_peer))
+        assert!(
+            self.sizes.expected.contains_key(&job.key()),
+            "expected size for job {} must be preloaded in Round::load",
+            *job.id,
+        );
+        assert!(
+            *job.attempt == 0 || self.sizes.prior_peaks.contains_key(&job.id),
+            "prior attempt peak for job {} must be preloaded in Round::load",
+            *job.id,
+        );
+        self.decide(job, queued_at, position, has_able_peer)
     }
 
     fn decide(
@@ -861,30 +885,29 @@ impl Round {
     }
 
     pub(super) async fn record_offers(
-        &self,
+        &mut self,
         connection: &mut crate::WriteConnection<'_>,
     ) -> Result<(), crate::Error> {
-        for &(job_id, worker_id) in &self.offers {
-            let open: Option<crate::types::JobId> = crate::schema::jobs::table
-                .filter(crate::schema::jobs::id.eq(job_id))
-                .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-                .filter(crate::schema::jobs::offered_at.is_null())
-                .select(crate::schema::jobs::id)
-                .for_update()
-                .skip_locked()
-                .load_at_most_one(connection)
-                .await?;
-            if open.is_none() {
-                continue;
-            }
-            diesel::update(crate::schema::jobs::table.find(job_id))
-                .set((
-                    crate::schema::jobs::offered_at.eq(Some(self.now)),
-                    crate::schema::jobs::offered_to_worker_id.eq(Some(worker_id)),
-                ))
-                .execute_exact(connection, 1)
-                .await?;
+        let pending = &self.offers[self.recorded_offers..];
+        if pending.is_empty() {
+            return Ok(());
         }
+        let job_ids: Vec<crate::types::JobId> = pending.iter().map(|&(job_id, _)| job_id).collect();
+        let worker_ids: Vec<crate::types::WorkerId> =
+            pending.iter().map(|&(_, worker_id)| worker_id).collect();
+        let updated: i32 = diesel::select(crate::queries::sql_functions::record_job_offers(
+            &job_ids,
+            &worker_ids,
+            self.now,
+        ))
+        .load_one(connection)
+        .await?;
+        assert!(
+            usize::try_from(updated).is_ok_and(|count| count <= pending.len()),
+            "record_job_offers updated {updated} rows for {} offers",
+            pending.len(),
+        );
+        self.recorded_offers = self.offers.len();
         Ok(())
     }
 }
