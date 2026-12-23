@@ -25,6 +25,18 @@ export type WorkerBudgetView = {
   memoryFloorMib: number;
 };
 
+export type WorkerBudgetReservationView = {
+  jobId: string;
+  skips: number;
+};
+
+export type SchedulingMode = "fixed" | "budget";
+
+export type WorkerBudgetBadge = {
+  tone: StatusTone;
+  label: string;
+};
+
 export type OwnerBudgetName = "away" | "present" | "suspended";
 
 export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
@@ -43,6 +55,7 @@ export type WorkerView = {
   headroom?: WorkerHeadroomView | null;
   budgetLeasing?: boolean;
   budget?: WorkerBudgetView | null;
+  budgetReservation?: WorkerBudgetReservationView | null;
   supportsBudgetLeasing?: boolean;
   ownerBudget?: OwnerBudgetName | null;
   codeRule?: CodeRuleView;
@@ -79,6 +92,17 @@ export const LABELS_COUNT_MAX = 32;
 export const LABELS_INPUT_MAX = LABELS_COUNT_MAX * (LABEL_SIZE_MAX + 2);
 export const WORKER_MAX_CONCURRENCY_MIN = 1;
 export const WORKER_MAX_CONCURRENCY_MAX = 256;
+export const WORKER_BUDGET_CORES_MILLICORES_MIN = 1_000;
+export const WORKER_BUDGET_CORES_MILLICORES_MAX = 256_000;
+export const WORKER_BUDGET_MEMORY_MIB_MIN = 256;
+export const WORKER_BUDGET_MEMORY_MIB_MAX = 16_777_216;
+export const WORKER_BUDGET_MAX_JOBS_MIN = 1;
+export const WORKER_BUDGET_MAX_JOBS_DEFAULT = 8;
+export const WORKER_BUDGET_MAX_JOBS_MAX = 32;
+export const WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN = 256;
+export const WORKER_BUDGET_MEMORY_FLOOR_MIB_DEFAULT = 2_048;
+export const WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX = 16_777_216;
+export const WORKER_BUDGET_RESERVATION_AFTER_SKIPS = 4;
 export const PAIRING_TTL_SECONDS_MIN = 1;
 export const PAIRING_TTL_SECONDS_MAX = 24 * 60 * 60;
 export const PAIRING_TTL_DEFAULT = "15m";
@@ -233,6 +257,66 @@ export function parseMaxConcurrency(raw: string): ParseResult<number> {
     return { ok: false, problem: SLOTS_RANGE_PROBLEM };
   }
   return { ok: true, value };
+}
+
+function parseBoundedInteger(
+  raw: string,
+  min: number,
+  max: number,
+  problem: string,
+): ParseResult<number> {
+  const trimmed = raw.trim();
+  if (!/^[0-9]+$/.test(trimmed)) {
+    return { ok: false, problem };
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return { ok: false, problem };
+  }
+  return { ok: true, value };
+}
+
+export function parseSchedulingMode(raw: string): ParseResult<SchedulingMode> {
+  if (raw === "fixed" || raw === "budget") {
+    return { ok: true, value: raw };
+  }
+  return { ok: false, problem: "Choose either fixed slots or budget leasing." };
+}
+
+export function parseBudgetCoresMillicores(raw: string): ParseResult<number> {
+  return parseBoundedInteger(
+    raw,
+    WORKER_BUDGET_CORES_MILLICORES_MIN,
+    WORKER_BUDGET_CORES_MILLICORES_MAX,
+    "Cores (mCPU) must be an integer between 1000 and 256000.",
+  );
+}
+
+export function parseBudgetMemoryMib(raw: string): ParseResult<number> {
+  return parseBoundedInteger(
+    raw,
+    WORKER_BUDGET_MEMORY_MIB_MIN,
+    WORKER_BUDGET_MEMORY_MIB_MAX,
+    "Memory (MiB) must be an integer between 256 and 16777216.",
+  );
+}
+
+export function parseBudgetMaxJobs(raw: string): ParseResult<number> {
+  return parseBoundedInteger(
+    raw,
+    WORKER_BUDGET_MAX_JOBS_MIN,
+    WORKER_BUDGET_MAX_JOBS_MAX,
+    "Max jobs must be an integer between 1 and 32.",
+  );
+}
+
+export function parseBudgetMemoryFloorMib(raw: string): ParseResult<number> {
+  return parseBoundedInteger(
+    raw,
+    WORKER_BUDGET_MEMORY_FLOOR_MIB_MIN,
+    WORKER_BUDGET_MEMORY_FLOOR_MIB_MAX,
+    "Memory floor (MiB) must be an integer between 256 and 16777216.",
+  );
 }
 
 export function parsePairingTtlSeconds(raw: string): ParseResult<number> {
@@ -391,6 +475,48 @@ export function formatWorkerBudget(
     case undefined:
       return `budget ${summary}`;
   }
+}
+
+export function formatWorkerBudgetBadges(
+  worker: Pick<
+    WorkerView,
+    "budgetLeasing" | "budget" | "supportsBudgetLeasing" | "headroom" | "budgetReservation"
+  >,
+): WorkerBudgetBadge[] {
+  if (
+    !worker.budgetLeasing ||
+    worker.budget === null ||
+    worker.budget === undefined ||
+    worker.supportsBudgetLeasing === false
+  ) {
+    return [];
+  }
+  const headroom = worker.headroom;
+  if (headroom === null || headroom === undefined) {
+    return [{ tone: "warning", label: "Fallback: fixed slots (missing headroom)" }];
+  }
+  if (headroom.stale) {
+    return [{ tone: "warning", label: "Fallback: fixed slots (stale headroom)" }];
+  }
+  if (headroom.coresFreeMillicores === null || headroom.memoryAvailableMib === null) {
+    return [{ tone: "warning", label: "Fallback: fixed slots (missing headroom)" }];
+  }
+  const badges: WorkerBudgetBadge[] = [];
+  if (headroom.memoryAvailableMib < worker.budget.memoryFloorMib) {
+    badges.push({ tone: "warning", label: "Paused: below memory floor" });
+  }
+  const reservation = worker.budgetReservation;
+  if (
+    reservation !== null &&
+    reservation !== undefined &&
+    reservation.skips >= WORKER_BUDGET_RESERVATION_AFTER_SKIPS
+  ) {
+    badges.push({
+      tone: "info",
+      label: `Draining for job #${reservation.jobId} (${reservation.skips} skips)`,
+    });
+  }
+  return badges;
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {

@@ -2461,8 +2461,117 @@ describe("machines page", () => {
       },
     });
     assert.match(body, /budget 12\.0c · 12\.0 GiB · max 8 · floor 2\.0 GiB/);
-    assert.match(body, /action="\?\/fixedSlots"/);
-    assert.match(body, /Switch homelab-2 to fixed slots/);
+    assert.doesNotMatch(body, /action="\?\/fixedSlots"/);
+    assert.match(body, /Fallback: fixed slots \(missing headroom\)/);
+  });
+
+  it("renders live badges and inline budget editor for server and owner workers", async () => {
+    const budget = { coresMillicores: 12000, memoryMib: 24576, maxJobs: 8, memoryFloorMib: 4096 };
+    const baseWorker = {
+      status: "online",
+      budgetLeasing: true,
+      budget,
+      supportsBudgetLeasing: true,
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 16,
+      memoryMib: 32768,
+      diskFreeMib: "180000",
+      capabilities: ["nix"],
+      labels: ["homelab", "nix"],
+      maxConcurrency: 4,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+      revokedAt: null,
+    };
+    const workers = [
+      {
+        ...baseWorker,
+        id: "12",
+        name: "nix-builder-01",
+        headroom: {
+          coresFreeMillicores: 6400,
+          memoryAvailableMib: 14540,
+          rootDiskFreeMib: "180000",
+          nixStoreDiskFreeMib: "180000",
+          ownerActive: null,
+          reportedAt: "2026-12-21T15:59:55.000Z",
+          stale: false,
+        },
+        budgetReservation: { jobId: "412", skips: 4 },
+        ownerBudget: null,
+      },
+      {
+        ...baseWorker,
+        id: "13",
+        name: "homelab-arm",
+        headroom: {
+          coresFreeMillicores: null,
+          memoryAvailableMib: null,
+          rootDiskFreeMib: null,
+          nixStoreDiskFreeMib: null,
+          ownerActive: null,
+          reportedAt: "2026-12-21T15:59:10.000Z",
+          stale: true,
+        },
+        budgetReservation: null,
+        ownerBudget: null,
+      },
+      {
+        ...baseWorker,
+        id: "14",
+        name: "mac-mini-ci",
+        headroom: {
+          coresFreeMillicores: 4000,
+          memoryAvailableMib: 1433,
+          rootDiskFreeMib: "120000",
+          nixStoreDiskFreeMib: "120000",
+          ownerActive: true,
+          reportedAt: "2026-12-21T15:59:55.000Z",
+          stale: false,
+        },
+        budgetReservation: null,
+        ownerBudget: "present",
+      },
+    ];
+
+    const { body: serverEditBody } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, preset: "standard", edit: "12", drain: null, revoke: null },
+          workers,
+        },
+      },
+    });
+    assert.match(serverEditBody, /Draining for job #412 \(4 skips\)/);
+    assert.match(serverEditBody, /Fallback: fixed slots \(stale headroom\)/);
+    assert.match(serverEditBody, /Paused: below memory floor/);
+    assert.match(serverEditBody, /Fixed slots/);
+    assert.match(serverEditBody, /Budget leasing/);
+    assert.match(serverEditBody, /name="budgetCoresMillicores"/);
+    assert.match(serverEditBody, /name="budgetMemoryMib"/);
+    assert.match(serverEditBody, /name="budgetMaxJobs"/);
+    assert.match(serverEditBody, /name="budgetMemoryFloorMib"/);
+    assert.match(serverEditBody, /Clear saved budget/);
+
+    const { body: ownerEditBody } = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          controls: { pair: false, preset: "standard", edit: "14", drain: null, revoke: null },
+          workers,
+        },
+      },
+    });
+    assert.match(ownerEditBody, /managed in this workstation's own configuration/);
+    assert.doesNotMatch(ownerEditBody, /Clear saved budget/);
+    assert.doesNotMatch(ownerEditBody, /name="budgetCoresMillicores"/);
+    assert.match(ownerEditBody, /Fixed slots/);
+    assert.match(ownerEditBody, /Budget leasing/);
   });
 
   it("says which of the owner's budgets applies to a workstation", () => {
@@ -2485,5 +2594,203 @@ describe("machines page", () => {
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
       `budget ${summary}`,
     );
+  });
+
+  it("computes live badges for stale headroom, memory floor, and drain reservations", () => {
+    const budget = { coresMillicores: 12000, memoryMib: 24576, maxJobs: 8, memoryFloorMib: 4096 };
+    const freshHeadroom = {
+      coresFreeMillicores: 6000,
+      memoryAvailableMib: 10000,
+      rootDiskFreeMib: "100000",
+      nixStoreDiskFreeMib: "100000",
+      ownerActive: null,
+      reportedAt: "2026-12-21T15:59:55.000Z",
+      stale: false,
+    };
+    const base = {
+      budgetLeasing: true,
+      supportsBudgetLeasing: true,
+      budget,
+      headroom: freshHeadroom,
+      budgetReservation: null,
+    };
+
+    assert.deepEqual(machinesLib.formatWorkerBudgetBadges(base), []);
+    assert.deepEqual(machinesLib.formatWorkerBudgetBadges({ ...base, budgetLeasing: false }), []);
+    assert.deepEqual(
+      machinesLib.formatWorkerBudgetBadges({ ...base, supportsBudgetLeasing: false }),
+      [],
+    );
+    assert.deepEqual(machinesLib.formatWorkerBudgetBadges({ ...base, headroom: null }), [
+      { tone: "warning", label: "Fallback: fixed slots (missing headroom)" },
+    ]);
+    assert.deepEqual(
+      machinesLib.formatWorkerBudgetBadges({
+        ...base,
+        headroom: { ...freshHeadroom, stale: true },
+      }),
+      [{ tone: "warning", label: "Fallback: fixed slots (stale headroom)" }],
+    );
+    assert.deepEqual(
+      machinesLib.formatWorkerBudgetBadges({
+        ...base,
+        headroom: { ...freshHeadroom, memoryAvailableMib: 2048 },
+      }),
+      [{ tone: "warning", label: "Paused: below memory floor" }],
+    );
+    assert.deepEqual(
+      machinesLib.formatWorkerBudgetBadges({
+        ...base,
+        budgetReservation: { jobId: "412", skips: 3 },
+      }),
+      [],
+    );
+    assert.deepEqual(
+      machinesLib.formatWorkerBudgetBadges({
+        ...base,
+        budgetReservation: { jobId: "412", skips: 4 },
+      }),
+      [{ tone: "info", label: "Draining for job #412 (4 skips)" }],
+    );
+  });
+
+  it("validates, saves, clears, and protects worker budgets in the update action", async (t) => {
+    const { Worker } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    /**
+     * @param {Control.UpdateWorkerRequest} request
+     * @param {unknown} _metadata
+     * @param {unknown} _options
+     * @param {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} reply
+     */
+    function update(request, _metadata, _options, reply) {
+      reply(null, { worker: Worker.create({ id: request.workerId }) });
+    }
+    const rpc = t.mock.method(control(), "updateWorker", update);
+
+    const baseFields = {
+      workerId: "7",
+      originalSlots: "4",
+      maxConcurrency: "4",
+      originalLabels: "nix",
+      labels: "nix",
+      originalCodeRule: "any-run",
+      codeRule: "any-run",
+      originalCodeProjects: "",
+      codeProjects: "",
+      originalSchedulingMode: "fixed",
+      schedulingMode: "budget",
+      ownerManaged: "false",
+      originalBudgetCoresMillicores: "",
+      originalBudgetMemoryMib: "",
+      originalBudgetMaxJobs: "",
+      originalBudgetMemoryFloorMib: "",
+      budgetCoresMillicores: "12000",
+      budgetMemoryMib: "24576",
+      budgetMaxJobs: "8",
+      budgetMemoryFloorMib: "4096",
+    };
+
+    /** @param {Record<string, string>} overrides */
+    const post = (overrides = {}) =>
+      machinesActions.update({
+        request: new Request("http://localhost/machines", {
+          method: "POST",
+          body: new URLSearchParams({ ...baseFields, ...overrides }),
+        }),
+      });
+
+    const outOfRange = await post({
+      budgetCoresMillicores: "500",
+      budgetMemoryMib: "128",
+      budgetMaxJobs: "40",
+      budgetMemoryFloorMib: "100",
+    });
+    assert.equal(outOfRange.status, 400);
+    assert.match(outOfRange.data.fieldErrors.budgetCoresMillicores, /1000 and 256000/);
+    assert.match(outOfRange.data.fieldErrors.budgetMemoryMib, /256 and 16777216/);
+    assert.match(outOfRange.data.fieldErrors.budgetMaxJobs, /1 and 32/);
+    assert.match(outOfRange.data.fieldErrors.budgetMemoryFloorMib, /256 and 16777216/);
+    assert.equal(outOfRange.data.values.budgetCoresMillicores, "500");
+    assert.equal(rpc.mock.callCount(), 0);
+
+    const deployRejected = await post({ labels: "deploy" });
+    assert.equal(deployRejected.status, 400);
+    assert.match(deployRejected.data.fieldErrors.schedulingMode, /Deploy workers cannot/);
+    assert.equal(deployRejected.data.values.labels, "deploy");
+    assert.equal(rpc.mock.callCount(), 0);
+
+    const saved = await post();
+    assert.equal(saved.ok, true);
+    assert.equal(rpc.mock.callCount(), 1);
+    const saveReq = rpc.mock.calls.at(-1)?.arguments[0];
+    assert.ok(saveReq);
+    assert.equal(saveReq.budgetLeasing, true);
+    assert.deepEqual(saveReq.budget, {
+      coresMillicores: 12000,
+      memoryMib: 24576,
+      maxJobs: 8,
+      memoryFloorMib: 4096,
+    });
+    assert.equal(saveReq.clearBudget, false);
+
+    const cleared = await post({ clearBudget: "true" });
+    assert.equal(cleared.ok, true);
+    const clearReq = rpc.mock.calls.at(-1)?.arguments[0];
+    assert.ok(clearReq);
+    assert.equal(clearReq.clearBudget, true);
+    assert.equal(clearReq.budget, undefined);
+    assert.equal(clearReq.budgetLeasing, undefined);
+
+    const ownerClearRejected = await post({ ownerManaged: "true", clearBudget: "true" });
+    assert.equal(ownerClearRejected.status, 400);
+    assert.match(ownerClearRejected.data.problem, /owner sets its budgets/);
+
+    const ownerToFixed = await post({
+      ownerManaged: "true",
+      originalSchedulingMode: "budget",
+      schedulingMode: "fixed",
+    });
+    assert.equal(ownerToFixed.ok, true);
+    const ownerFixedReq = rpc.mock.calls.at(-1)?.arguments[0];
+    assert.ok(ownerFixedReq);
+    assert.equal(ownerFixedReq.budgetLeasing, false);
+    assert.equal(ownerFixedReq.budget, undefined);
+    assert.equal(ownerFixedReq.clearBudget, false);
+
+    const ownerToBudget = await post({
+      ownerManaged: "true",
+      originalSchedulingMode: "fixed",
+      schedulingMode: "budget",
+    });
+    assert.equal(ownerToBudget.ok, true);
+    const ownerBudgetReq = rpc.mock.calls.at(-1)?.arguments[0];
+    assert.ok(ownerBudgetReq);
+    assert.equal(ownerBudgetReq.budgetLeasing, true);
+    assert.equal(ownerBudgetReq.budget, undefined);
+    assert.equal(ownerBudgetReq.clearBudget, false);
+
+    t.mock.method(
+      control(),
+      "updateWorker",
+      (
+        /** @type {Control.UpdateWorkerRequest} */ _request,
+        /** @type {unknown} */ _metadata,
+        /** @type {unknown} */ _options,
+        /** @type {import("@grpc/grpc-js").requestCallback<Control.UpdateWorkerResponse>} */ reply,
+      ) => {
+        const err = /** @type {import("@grpc/grpc-js").ServiceError} */ (
+          Object.assign(new Error("deploy workers cannot use budget leasing"), {
+            code: 3,
+            details: "deploy workers cannot use budget leasing",
+            metadata: {},
+          })
+        );
+        reply(err);
+      },
+    );
+    const grpcRejected = await post();
+    assert.equal(grpcRejected.status, 400);
+    assert.match(grpcRejected.data.problem, /deploy workers cannot use budget leasing/i);
+    assert.equal(grpcRejected.data.values.budgetCoresMillicores, "12000");
   });
 });

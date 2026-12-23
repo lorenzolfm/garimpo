@@ -45,6 +45,7 @@
     formatMib,
     formatRelativeTime,
     formatWorkerBudget,
+    formatWorkerBudgetBadges,
     formatWorkerHeadroom,
     hasDeployLabel,
     isHttpsServerUrl,
@@ -58,6 +59,7 @@
     type OnboardingPreset,
     type PairingTokenView,
     type PairingWorkerMode,
+    type SchedulingMode,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
@@ -99,6 +101,16 @@
         codeProjects: string;
         originalCodeRule: string;
         originalCodeProjects: string;
+        schedulingMode: SchedulingMode;
+        originalSchedulingMode: SchedulingMode;
+        budgetCoresMillicores: string;
+        budgetMemoryMib: string;
+        budgetMaxJobs: string;
+        budgetMemoryFloorMib: string;
+        originalBudgetCoresMillicores: string;
+        originalBudgetMemoryMib: string;
+        originalBudgetMaxJobs: string;
+        originalBudgetMemoryFloorMib: string;
       }
     | { kind: "drain"; id: string }
     | { kind: "revoke"; id: string };
@@ -108,6 +120,11 @@
     const labels = worker.labels.join(", ");
     const rule = worker.codeRule ?? CODE_RULE_DEFAULT;
     const projects = rule.projects.join(", ");
+    const schedulingMode: SchedulingMode = worker.budgetLeasing ? "budget" : "fixed";
+    const budgetCoresMillicores = worker.budget ? String(worker.budget.coresMillicores) : "";
+    const budgetMemoryMib = worker.budget ? String(worker.budget.memoryMib) : "";
+    const budgetMaxJobs = worker.budget ? String(worker.budget.maxJobs) : "";
+    const budgetMemoryFloorMib = worker.budget ? String(worker.budget.memoryFloorMib) : "";
     return {
       kind: "edit",
       id: worker.id,
@@ -119,6 +136,16 @@
       codeProjects: projects,
       originalCodeRule: rule.kind,
       originalCodeProjects: projects,
+      schedulingMode,
+      originalSchedulingMode: schedulingMode,
+      budgetCoresMillicores,
+      budgetMemoryMib,
+      budgetMaxJobs,
+      budgetMemoryFloorMib,
+      originalBudgetCoresMillicores: budgetCoresMillicores,
+      originalBudgetMemoryMib: budgetMemoryMib,
+      originalBudgetMaxJobs: budgetMaxJobs,
+      originalBudgetMemoryFloorMib: budgetMemoryFloorMib,
     };
   }
 
@@ -137,6 +164,17 @@
           codeProjects: form.values.codeProjects,
           originalCodeRule: form.values.originalCodeRule,
           originalCodeProjects: form.values.originalCodeProjects,
+          schedulingMode: form.values.schedulingMode === "budget" ? "budget" : "fixed",
+          originalSchedulingMode:
+            form.values.originalSchedulingMode === "budget" ? "budget" : "fixed",
+          budgetCoresMillicores: form.values.budgetCoresMillicores,
+          budgetMemoryMib: form.values.budgetMemoryMib,
+          budgetMaxJobs: form.values.budgetMaxJobs,
+          budgetMemoryFloorMib: form.values.budgetMemoryFloorMib,
+          originalBudgetCoresMillicores: form.values.originalBudgetCoresMillicores,
+          originalBudgetMemoryMib: form.values.originalBudgetMemoryMib,
+          originalBudgetMaxJobs: form.values.originalBudgetMaxJobs,
+          originalBudgetMemoryFloorMib: form.values.originalBudgetMemoryFloorMib,
         };
       }
       if (form.action === "drain") {
@@ -1213,6 +1251,7 @@
         {@const heldSlots = formatBlockedCiSlots(worker)}
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
         {@const budgetSummary = formatWorkerBudget(worker)}
+        {@const budgetBadges = formatWorkerBudgetBadges(worker)}
         <tr
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
@@ -1304,6 +1343,13 @@
             <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
             {#if budgetSummary}
               <div class="mt-0.5 text-[11px] text-fg-muted">{budgetSummary}</div>
+            {/if}
+            {#if budgetBadges.length > 0}
+              <div class="mt-1.5 flex flex-wrap items-center gap-1.5">
+                {#each budgetBadges as badge (badge.label)}
+                  <StatusBadge tone={badge.tone} label={badge.label} size="sm" live={false} />
+                {/each}
+              </div>
             {/if}
             {#if heldSlots}
               <div class="mt-0.5 text-[11px]">
@@ -1408,29 +1454,6 @@
                   >
                     {isConfirmingDrain ? "Cancel" : "Drain"}
                   </Button>
-                {/if}
-
-                {#if worker.budgetLeasing}
-                  <form
-                    method="POST"
-                    action="?/fixedSlots"
-                    class="inline"
-                    use:enhance={submit({ action: "fixedSlots", id: worker.id })}
-                  >
-                    <HiddenInput name="workerId" value={worker.id} />
-                    <Button
-                      type="submit"
-                      variant="secondary"
-                      size="sm"
-                      disabled={busy}
-                      aria-label={`Switch ${worker.name} to fixed slots`}
-                      class="font-mono"
-                    >
-                      {pending?.action === "fixedSlots" && pending.id === worker.id
-                        ? "Switching…"
-                        : "Fixed slots"}
-                    </Button>
-                  </form>
                 {/if}
 
                 <Button
@@ -1564,20 +1587,56 @@
             </td>
           </tr>
         {:else if row?.kind === "edit" && isEditing}
+          {@const isOwnerManaged = worker.ownerBudget != null}
+          {@const isDeployWorker =
+            hasDeployLabel(worker.labels) || pairingWorkerMode(row.labels) === "deploy"}
+          {@const hasSavedBudget = worker.budget != null}
+          {@const schedulingOptions: readonly SegmentedToggleOption<SchedulingMode>[] = [
+            { value: "fixed", label: "Fixed slots" },
+            {
+              value: "budget",
+              label: "Budget leasing",
+              disabled: isDeployWorker || (isOwnerManaged && !hasSavedBudget),
+              title: isDeployWorker ? "Deploy workers cannot use budget leasing" : undefined,
+            },
+          ]}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
             <td colspan={machineColumns.length} class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"
-                class="space-y-2.5"
+                class="max-w-5xl space-y-3"
                 use:enhance={submit({ action: "update", id: worker.id })}
               >
                 <HiddenInput name="originalSlots" value={row.originalSlots} />
                 <HiddenInput name="originalLabels" value={row.originalLabels} />
                 <HiddenInput name="originalCodeRule" value={row.originalCodeRule} />
                 <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
+                <HiddenInput name="schedulingMode" value={row.schedulingMode} />
+                <HiddenInput name="originalSchedulingMode" value={row.originalSchedulingMode} />
+                <HiddenInput name="ownerManaged" value={isOwnerManaged ? "true" : "false"} />
+                <HiddenInput
+                  name="originalBudgetCoresMillicores"
+                  value={row.originalBudgetCoresMillicores}
+                />
+                <HiddenInput name="originalBudgetMemoryMib" value={row.originalBudgetMemoryMib} />
+                <HiddenInput name="originalBudgetMaxJobs" value={row.originalBudgetMaxJobs} />
+                <HiddenInput
+                  name="originalBudgetMemoryFloorMib"
+                  value={row.originalBudgetMemoryFloorMib}
+                />
                 <HiddenInput name="workerId" value={worker.id} />
+
                 <div class="flex flex-wrap items-center justify-between gap-4">
+                  <SegmentedToggle
+                    id={`edit-scheduling-mode-${worker.id}`}
+                    label="Scheduling mode"
+                    hideLabel
+                    tone="accent"
+                    options={schedulingOptions}
+                    disabled={busy}
+                    bind:value={row.schedulingMode}
+                  />
                   <div class="flex flex-wrap items-center gap-4">
                     <div class="flex items-center gap-2">
                       <label for={`edit-slots-${worker.id}`} class={editLabelClass}> Slots </label>
@@ -1645,38 +1704,171 @@
                       />
                     </div>
                   </div>
+                </div>
 
-                  <div class="flex items-center gap-2">
-                    <Button
-                      type="submit"
-                      variant="primary"
+                {#if isOwnerManaged}
+                  <div
+                    class="space-y-2 rounded-control border border-border-subtle
+                           bg-surface-subtle px-3 py-2.5"
+                  >
+                    <p class="text-xs text-fg-secondary">
+                      Budget limits are managed in this workstation's own configuration. You can
+                      still switch between fixed slots and budget leasing above.
+                    </p>
+                    {#if worker.budget}
+                      <dl class="grid grid-cols-2 gap-3 font-mono text-xs sm:grid-cols-4">
+                        <div>
+                          <dt class="text-[11px] text-fg-muted">Cores (mCPU)</dt>
+                          <dd class="mt-0.5 text-fg-primary">{worker.budget.coresMillicores}</dd>
+                        </div>
+                        <div>
+                          <dt class="text-[11px] text-fg-muted">Memory (MiB)</dt>
+                          <dd class="mt-0.5 text-fg-primary">{worker.budget.memoryMib}</dd>
+                        </div>
+                        <div>
+                          <dt class="text-[11px] text-fg-muted">Max jobs</dt>
+                          <dd class="mt-0.5 text-fg-primary">{worker.budget.maxJobs}</dd>
+                        </div>
+                        <div>
+                          <dt class="text-[11px] text-fg-muted">Memory floor (MiB)</dt>
+                          <dd class="mt-0.5 text-fg-primary">{worker.budget.memoryFloorMib}</dd>
+                        </div>
+                      </dl>
+                    {/if}
+                  </div>
+                {:else}
+                  <div class="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                    <TextInput
+                      id={`edit-budget-cores-${worker.id}`}
+                      name="budgetCoresMillicores"
+                      label="Cores (mCPU)"
+                      type="text"
                       size="sm"
-                      disabled={busy}
-                      aria-label={`Save settings for ${worker.name}`}
-                      class="font-mono"
-                    >
-                      {pending?.action === "update" && pending.id === worker.id
-                        ? "Saving…"
-                        : "Save"}
-                    </Button>
+                      mono
+                      inputmode="numeric"
+                      placeholder="12000"
+                      disabled={busy || isDeployWorker}
+                      bind:value={row.budgetCoresMillicores}
+                      aria-invalid={activeEditErrors?.fieldErrors.budgetCoresMillicores
+                        ? "true"
+                        : undefined}
+                    />
+                    <TextInput
+                      id={`edit-budget-memory-${worker.id}`}
+                      name="budgetMemoryMib"
+                      label="Memory (MiB)"
+                      type="text"
+                      size="sm"
+                      mono
+                      inputmode="numeric"
+                      placeholder="24576"
+                      disabled={busy || isDeployWorker}
+                      bind:value={row.budgetMemoryMib}
+                      aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryMib
+                        ? "true"
+                        : undefined}
+                    />
+                    <TextInput
+                      id={`edit-budget-max-jobs-${worker.id}`}
+                      name="budgetMaxJobs"
+                      label="Max jobs"
+                      type="text"
+                      size="sm"
+                      mono
+                      inputmode="numeric"
+                      placeholder="8"
+                      disabled={busy || isDeployWorker}
+                      bind:value={row.budgetMaxJobs}
+                      aria-invalid={activeEditErrors?.fieldErrors.budgetMaxJobs
+                        ? "true"
+                        : undefined}
+                    />
+                    <TextInput
+                      id={`edit-budget-floor-${worker.id}`}
+                      name="budgetMemoryFloorMib"
+                      label="Memory floor (MiB)"
+                      type="text"
+                      size="sm"
+                      mono
+                      inputmode="numeric"
+                      placeholder="2048"
+                      disabled={busy || isDeployWorker}
+                      bind:value={row.budgetMemoryFloorMib}
+                      aria-invalid={activeEditErrors?.fieldErrors.budgetMemoryFloorMib
+                        ? "true"
+                        : undefined}
+                    />
+                  </div>
+                  {#if isDeployWorker}
+                    <p class="text-xs text-fg-muted">Deploy workers cannot use budget leasing.</p>
+                  {/if}
+                {/if}
+
+                <div
+                  class="flex flex-wrap items-center justify-end gap-2 border-t
+                         border-border-subtle pt-2.5"
+                >
+                  {#if !isOwnerManaged && hasSavedBudget}
                     <Button
                       type="submit"
                       variant="secondary"
                       size="sm"
-                      form="machine-controls"
-                      name="cancel"
+                      name="clearBudget"
+                      value="true"
                       formnovalidate
                       disabled={busy}
-                      aria-label={`Cancel editing ${worker.name}`}
+                      aria-label={`Clear saved budget for ${worker.name}`}
                       class="font-mono"
                     >
-                      Cancel
+                      Clear saved budget
                     </Button>
-                  </div>
+                  {/if}
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Save settings for ${worker.name}`}
+                    class="font-mono"
+                  >
+                    {pending?.action === "update" && pending.id === worker.id ? "Saving…" : "Save"}
+                  </Button>
+                  <Button
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="cancel"
+                    formnovalidate
+                    disabled={busy}
+                    aria-label={`Cancel editing ${worker.name}`}
+                    class="font-mono"
+                  >
+                    Cancel
+                  </Button>
                 </div>
 
                 {#if activeEditErrors}
-                  {@const { labels, maxConcurrency, codeRule } = activeEditErrors.fieldErrors}
+                  {@const {
+                    labels,
+                    maxConcurrency,
+                    codeRule,
+                    schedulingMode,
+                    budgetCoresMillicores,
+                    budgetMemoryMib,
+                    budgetMaxJobs,
+                    budgetMemoryFloorMib,
+                  } = activeEditErrors.fieldErrors}
+                  {@const hasFieldError = Boolean(
+                    maxConcurrency ||
+                    labels ||
+                    codeRule ||
+                    schedulingMode ||
+                    budgetCoresMillicores ||
+                    budgetMemoryMib ||
+                    budgetMaxJobs ||
+                    budgetMemoryFloorMib,
+                  )}
                   <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
                       <p>{maxConcurrency}</p>
@@ -1687,7 +1879,22 @@
                     {#if codeRule}
                       <p>{codeRule}</p>
                     {/if}
-                    {#if !maxConcurrency && !labels && !codeRule}
+                    {#if schedulingMode}
+                      <p>{schedulingMode}</p>
+                    {/if}
+                    {#if budgetCoresMillicores}
+                      <p>{budgetCoresMillicores}</p>
+                    {/if}
+                    {#if budgetMemoryMib}
+                      <p>{budgetMemoryMib}</p>
+                    {/if}
+                    {#if budgetMaxJobs}
+                      <p>{budgetMaxJobs}</p>
+                    {/if}
+                    {#if budgetMemoryFloorMib}
+                      <p>{budgetMemoryFloorMib}</p>
+                    {/if}
+                    {#if !hasFieldError}
                       <p>{activeEditErrors.problem}</p>
                     {/if}
                   </div>

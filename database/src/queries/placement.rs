@@ -1004,23 +1004,57 @@ impl WaitingJob<'_> {
 
     fn no_room(&self, seats: &[&Seat], sizes: &JobSizes) -> String {
         if self.lane == crate::types::JobLeaseLane::Build {
-            let too_big = seats.iter().find_map(|seat| {
+            let mut too_big: Option<scheduler::PlacementHeadroom> = None;
+            let mut below_floor: Vec<&Seat> = Vec::new();
+            let mut reserved: Vec<(&Seat, crate::types::JobId)> = Vec::new();
+            for &seat in seats {
                 let size = seat.size(self.job, self.lane, sizes);
                 match seat.builds {
-                    BuildSeats::Budget { free, jobs_free, above_floor, .. }
-                        if jobs_free > 0 && !(above_floor && free.fits(size)) =>
+                    BuildSeats::Budget { hard_reserved: Some(job_id), .. }
+                        if job_id != self.job.id =>
                     {
-                        Some(size)
+                        reserved.push((seat, job_id));
                     },
-                    BuildSeats::Budget { .. } | BuildSeats::Fixed { .. } => None,
+                    BuildSeats::Budget { jobs_free, above_floor: false, .. } if jobs_free > 0 => {
+                        below_floor.push(seat);
+                    },
+                    BuildSeats::Budget { free, jobs_free, above_floor: true, .. }
+                        if jobs_free > 0 && !free.fits(size) =>
+                    {
+                        if too_big.is_none() {
+                            too_big = Some(size);
+                        }
+                    },
+                    BuildSeats::Budget { .. } | BuildSeats::Fixed { .. } => {},
                 }
-            });
+            }
             if let Some(size) = too_big {
                 return format!(
                     "no able worker has {} GiB and {} cores free",
                     tenths_rounded_up(size.memory_mib, 1_024),
                     tenths_rounded_up(size.cores_millicores, 1_000),
                 );
+            }
+            if !below_floor.is_empty() {
+                return format!("paused below memory floor on {}", names(&below_floor));
+            }
+            if let Some(&(_, first_job_id)) = reserved.first() {
+                if reserved.iter().all(|&(_, job_id)| job_id == first_job_id) {
+                    let reserved_seats: Vec<&Seat> =
+                        reserved.iter().map(|&(seat, _)| seat).collect();
+                    return format!(
+                        "draining for job #{} on {}",
+                        *first_job_id,
+                        names(&reserved_seats),
+                    );
+                }
+                let details: Vec<String> = reserved
+                    .iter()
+                    .map(|&(seat, job_id)| {
+                        format!("{} draining for job #{}", seat.worker.name.as_str(), *job_id)
+                    })
+                    .collect();
+                return details.join("; ");
             }
         }
         let slot = match self.lane {
@@ -1132,4 +1166,173 @@ pub(super) async fn load_placement_waits(
         );
     }
     Ok(waits)
+}
+
+#[cfg(test)]
+mod tests {
+    fn sample_worker(id: i64, name: &str) -> crate::queries::ci_workers::Worker {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let budget = crate::queries::ci_workers::WorkerBudget::try_from_raw(
+            12_000,
+            24_576,
+            Some(8),
+            Some(4_096),
+        )
+        .unwrap();
+        crate::queries::ci_workers::Worker {
+            id: crate::types::WorkerId::try_from(id).unwrap(),
+            name: crate::types::WorkerName::try_from(name.to_owned()).unwrap(),
+            lifecycle: crate::queries::ci_workers::WorkerLifecycle::Online {
+                paused: false,
+                accepting_work: true,
+            },
+            target: crate::types::ci::WorkerTarget::from_parts(
+                crate::types::WorkerOs::Linux,
+                crate::types::WorkerArch::X86_64,
+            )
+            .unwrap(),
+            hardware: crate::queries::ci_workers::WorkerHardware {
+                cpu_cores: crate::types::PositiveInteger::try_from(16).unwrap(),
+                memory_mib: crate::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: crate::types::NonNegativeBigint::try_from(100_000).unwrap(),
+            },
+            headroom: None,
+            capabilities: crate::types::ci::WorkerCapabilities::new(
+                crate::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+            ),
+            labels: crate::types::ci::Labels::parse(Vec::new()).unwrap(),
+            max_concurrency: crate::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            blocked_ci_slots: None,
+            scheduling: Box::new(crate::queries::ci_workers::WorkerScheduling::Budget {
+                budget,
+                reservation: None,
+            }),
+            supports_budget_leasing: true,
+            owner_budget: None,
+            fallback: false,
+            code_rule: crate::types::ci::CodeRule::AnyRun,
+            created_at: now,
+            last_heartbeat_at: now,
+        }
+    }
+
+    fn sample_job(id: i64) -> super::PlacementJob {
+        super::PlacementJob {
+            id: crate::types::JobId::try_from(id).unwrap(),
+            run_id: crate::types::RunId::try_from(10).unwrap(),
+            project_id: crate::types::ProjectId::try_from(1).unwrap(),
+            priority: crate::types::ci::RunPriority::Normal,
+            name: crate::types::JobName::try_from("build-app".to_owned()).unwrap(),
+            kind: crate::types::JobKind::NixBuild,
+            required_arch: crate::types::WorkerArch::X86_64,
+            required_labels: crate::types::ci::Labels::parse(Vec::new()).unwrap(),
+            attempt: crate::types::NonNegativeSmallint::try_from(0).unwrap(),
+            lost_on_workers: None,
+            offered_at: None,
+            offered_to_worker_id: None,
+            slot_worker: None,
+        }
+    }
+
+    fn budget_seat(
+        worker: crate::queries::ci_workers::Worker,
+        free: scheduler::PlacementHeadroom,
+        jobs_free: usize,
+        above_floor: bool,
+        hard_reserved: Option<i64>,
+    ) -> super::Seat {
+        let budget = worker.scheduling.budget().unwrap();
+        super::Seat {
+            worker,
+            builds: super::BuildSeats::Budget {
+                budget,
+                free,
+                jobs_free,
+                idle: false,
+                above_floor,
+                hard_reserved: hard_reserved.map(|id| crate::types::JobId::try_from(id).unwrap()),
+            },
+            evals_free: 1,
+            cached_builds_free: 1,
+            rooted_nix_runs: 0,
+        }
+    }
+
+    #[test]
+    fn no_room_reports_memory_floor_pause_distinctly() {
+        let job = sample_job(500);
+        let seat = budget_seat(
+            sample_worker(1, "mac-mini-ci"),
+            scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 },
+            2,
+            false,
+            None,
+        );
+        let waiting = super::WaitingJob {
+            job: &job,
+            lane: crate::types::JobLeaseLane::Build,
+            batch_size: None,
+        };
+        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        assert_eq!(reason, "paused below memory floor on mac-mini-ci");
+    }
+
+    #[test]
+    fn no_room_reports_hard_drain_reservation_distinctly() {
+        let job = sample_job(501);
+        let seat = budget_seat(
+            sample_worker(1, "nix-builder-01"),
+            scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 },
+            2,
+            true,
+            Some(412),
+        );
+        let waiting = super::WaitingJob {
+            job: &job,
+            lane: crate::types::JobLeaseLane::Build,
+            batch_size: None,
+        };
+        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        assert_eq!(reason, "draining for job #412 on nix-builder-01");
+    }
+
+    #[test]
+    fn no_room_reports_headroom_shortage_for_reserved_job_itself() {
+        let job = sample_job(412);
+        let seat = budget_seat(
+            sample_worker(1, "nix-builder-01"),
+            scheduler::PlacementHeadroom { memory_mib: 512, cores_millicores: 500 },
+            2,
+            true,
+            Some(412),
+        );
+        let waiting = super::WaitingJob {
+            job: &job,
+            lane: crate::types::JobLeaseLane::Build,
+            batch_size: None,
+        };
+        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        assert!(reason.starts_with("no able worker has "), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn no_room_falls_back_to_no_free_slot_when_at_max_jobs() {
+        let job = sample_job(502);
+        let seat = budget_seat(
+            sample_worker(1, "nix-builder-01"),
+            scheduler::PlacementHeadroom { memory_mib: 16_384, cores_millicores: 8_000 },
+            0,
+            true,
+            None,
+        );
+        let waiting = super::WaitingJob {
+            job: &job,
+            lane: crate::types::JobLeaseLane::Build,
+            batch_size: None,
+        };
+        let reason = waiting.no_room(&[&seat], &super::JobSizes::default());
+        assert_eq!(reason, "no free build slot on nix-builder-01");
+    }
 }

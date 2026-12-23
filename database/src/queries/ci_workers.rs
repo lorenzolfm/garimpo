@@ -312,6 +312,14 @@ impl WorkerScheduling {
     }
 
     #[must_use]
+    pub const fn reservation(self) -> Option<WorkerBudgetReservation> {
+        match self {
+            Self::FixedSlots { .. } => None,
+            Self::Budget { reservation, .. } => reservation,
+        }
+    }
+
+    #[must_use]
     pub fn effective_build_concurrency(
         self,
         max_concurrency: crate::types::ci::MaxConcurrency,

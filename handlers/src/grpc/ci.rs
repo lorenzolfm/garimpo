@@ -876,6 +876,16 @@ fn proto_worker_budget(
     })
 }
 
+fn proto_worker_budget_reservation(
+    reservation: Option<database::queries::ci_workers::WorkerBudgetReservation>,
+) -> Option<crate::proto::WorkerBudgetReservation> {
+    reservation.map(|reservation| crate::proto::WorkerBudgetReservation {
+        job_id: *reservation.job_id,
+        skips: u32::try_from(*reservation.skips)
+            .unwrap_or_else(|_| unreachable!("PositiveSmallint fits in u32")),
+    })
+}
+
 fn proto_worker_headroom(
     live: database::queries::ci_workers::LiveWorkerHeadroom,
 ) -> Option<crate::proto::WorkerHeadroom> {
@@ -1044,6 +1054,7 @@ fn proto_worker(
         supports_budget_leasing: worker.supports_budget_leasing,
         code_rule: Some(proto_code_rule(&worker.code_rule)),
         owner_budget: worker.owner_budget.map(|applies| i32::from(proto_owner_budget(applies))),
+        budget_reservation: proto_worker_budget_reservation(worker.scheduling.reservation()),
     }
 }
 
@@ -6198,6 +6209,69 @@ mod tests {
     ) -> Result<database::queries::ci_runs::RunListFilters, tonic::Status> {
         let request = crate::grpc::whole::request(tonic::Request::new(request))?;
         super::parse_list_runs_filters(request.into_inner())
+    }
+
+    #[test]
+    fn proto_worker_maps_budget_reservation() {
+        let now = time::OffsetDateTime::UNIX_EPOCH;
+        let budget = database::queries::ci_workers::WorkerBudget::try_from_raw(
+            12_000,
+            24_576,
+            Some(8),
+            Some(4_096),
+        )
+        .unwrap();
+        let mut worker = database::queries::ci_workers::Worker {
+            id: database::types::WorkerId::try_from(7).unwrap(),
+            name: database::types::WorkerName::try_from("nix-builder-01".to_owned()).unwrap(),
+            lifecycle: database::queries::ci_workers::WorkerLifecycle::Online {
+                paused: false,
+                accepting_work: true,
+            },
+            target: database::types::ci::WorkerTarget::from_parts(
+                database::types::WorkerOs::Linux,
+                database::types::WorkerArch::X86_64,
+            )
+            .unwrap(),
+            hardware: database::queries::ci_workers::WorkerHardware {
+                cpu_cores: database::types::PositiveInteger::try_from(16).unwrap(),
+                memory_mib: database::types::PositiveInteger::try_from(32_768).unwrap(),
+                disk_free_mib: database::types::NonNegativeBigint::try_from(180_000).unwrap(),
+            },
+            headroom: None,
+            capabilities: database::types::ci::WorkerCapabilities::new(
+                database::types::ci::NixCapability::Available { eval_jobs: false },
+                false,
+                false,
+            ),
+            labels: database::types::ci::Labels::parse(Vec::new()).unwrap(),
+            max_concurrency: database::types::ci::MaxConcurrency::try_new(4).unwrap(),
+            blocked_ci_slots: None,
+            scheduling: Box::new(database::queries::ci_workers::WorkerScheduling::Budget {
+                budget,
+                reservation: Some(database::queries::ci_workers::WorkerBudgetReservation {
+                    job_id: database::types::JobId::try_from(412).unwrap(),
+                    skips: database::types::PositiveSmallint::try_from(4).unwrap(),
+                }),
+            }),
+            supports_budget_leasing: true,
+            owner_budget: None,
+            fallback: false,
+            code_rule: database::types::ci::CodeRule::AnyRun,
+            created_at: now,
+            last_heartbeat_at: now,
+        };
+        let mapped = super::proto_worker(&worker, now);
+        assert_eq!(
+            mapped.budget_reservation,
+            Some(crate::proto::WorkerBudgetReservation { job_id: 412, skips: 4 }),
+        );
+
+        *worker.scheduling = database::queries::ci_workers::WorkerScheduling::FixedSlots {
+            saved_budget: Some(budget),
+        };
+        let fixed = super::proto_worker(&worker, now);
+        assert_eq!(fixed.budget_reservation, None);
     }
 
     #[test]

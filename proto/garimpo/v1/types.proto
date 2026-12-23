@@ -223,6 +223,11 @@ message WorkerBudget {
   optional uint32 memory_floor_mib = 4;
 }
 
+message WorkerBudgetReservation {
+  int64 job_id = 1;
+  uint32 skips = 2;
+}
+
 message JobResourceUsage {
   optional uint32 peak_memory_mib = 1;
   optional uint64 cpu_time_ms = 2;
@@ -314,6 +319,7 @@ message Worker {
   bool supports_budget_leasing = 21;
   WorkerCodeRule code_rule = 22;
   optional WorkerOwnerBudget owner_budget = 23;
+  optional WorkerBudgetReservation budget_reservation = 24;
 }
 
 message ProjectNames {
