@@ -58,5 +58,6 @@ migrations = [
   "2026-12-22-110000-0000_batch_runs_on_workstations",
   "2026-12-23-020000-0000_loops",
   "2026-12-23-060000-0000_design_canvas",
-  "2026-12-23-070000-0000_matrix_controls",
+  "2026-12-23-120000-0000_loop_templates",
+  "2026-12-23-130000-0000_matrix_controls",
 ]

@@ -98,6 +98,7 @@ fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&s
             sentinel::render::code(&signal.query)
         ));
     }
+    lines.extend(detail.pages.iter().map(|page| cited_page(detail, page, base_url)));
     if let Some(design) = &detail.design {
         lines.push(format!(
             "- <{}>, as it was {}{}",
@@ -109,6 +110,66 @@ fn evidence(detail: &database::queries::suggestions::Detail, base_url: Option<&s
         lines.extend(system.inconsistencies.iter().map(|text| format!("- {}", line(text))));
     }
     lines.join("\n")
+}
+
+fn cited_page(
+    detail: &database::queries::suggestions::Detail,
+    page: &database::queries::tours::PageEvidence,
+    base_url: Option<&str>,
+) -> String {
+    let size = page.viewport.label();
+    let screen = base_url.map_or_else(
+        || size.to_owned(),
+        |base| {
+            let id = *detail.listed.suggestion.public_id;
+            format!("[{size}]({base}/suggestions/{id}/screens/{})", *page.screen_public_id)
+        },
+    );
+    let mut text = format!(
+        "- {}\n  <{}>, {screen}, as it was {}",
+        line(&page.note),
+        page.url.as_str(),
+        sentinel::render::when(page.captured_at)
+    );
+    if let Some(item) = page.finding_json.as_ref().map(crate::tours::Item::stored) {
+        crate::designs::add(
+            &mut text,
+            format_args!(
+                "\n  {}: {}: {}",
+                item.area.label(),
+                sentinel::render::code(&item.element),
+                line(&item.detail)
+            ),
+        );
+    }
+    if let Some(measured) = page.measured() {
+        crate::designs::add(
+            &mut text,
+            format_args!("\n  {} was {}", measured.measure.label(), measured.observed),
+        );
+    }
+    text
+}
+
+fn comparison(detail: &database::queries::suggestions::Detail) -> String {
+    let rows = crate::tours::stored_comparison(&detail.listed.suggestion.comparison_json);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let cell = |text: &str| line(text).replace('|', "\\|");
+    let mut table = String::from("| | This project | Competitors |\n| --- | --- | --- |\n");
+    for row in rows {
+        crate::designs::add(
+            &mut table,
+            format_args!(
+                "| {} | {} | {} |\n",
+                cell(&row.aspect),
+                cell(&row.ours),
+                cell(&row.theirs)
+            ),
+        );
+    }
+    table
 }
 
 fn screens(
@@ -225,6 +286,10 @@ pub fn draft(
     let mut body = String::new();
     section(&mut body, "Problem", &quiet(&suggestion.problem));
     section(&mut body, "Evidence", &evidence(detail, base_url));
+    let comparison = comparison(detail);
+    if !comparison.is_empty() {
+        section(&mut body, "Compared with competitors", &comparison);
+    }
     let plan = format!(
         "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
         line(option.title.as_str()),

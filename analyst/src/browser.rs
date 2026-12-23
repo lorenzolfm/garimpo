@@ -11,6 +11,10 @@ const LOAD_MAX: std::time::Duration = std::time::Duration::from_secs(30);
 const RENDER_MAX: std::time::Duration = std::time::Duration::from_secs(90);
 const DRAW_WAIT: std::time::Duration = std::time::Duration::from_millis(300);
 const CLOSE_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+const SLOWEST_SHOWN: usize = 6;
+const BROKEN_MAX: usize = 10;
+const REQUESTS_MAX: usize = 2_000;
+const AXE_BYTES_MAX: u64 = 4 * 1024 * 1024;
 const OUTLINE_BYTES_MAX: usize = 16_384;
 
 const SPEAK_OVER_PIPES: &str = r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#;
@@ -32,12 +36,16 @@ const FLAGS: [&str; 15] = [
     "--password-store=basic",
 ];
 
+const BLANK: &str = "about:blank";
 const RESOLVE_NOTHING: &str = "--host-resolver-rules=MAP * ~NOTFOUND";
 
 const COMMON: &str = include_str!("browser/common.js");
 const AUDIT: &str = include_str!("browser/audit.js");
 const FACTS: &str = include_str!("browser/facts.js");
 const SETTLE: &str = include_str!("browser/settle.js");
+const VITALS: &str = include_str!("browser/vitals.js");
+const TOUR: &str = include_str!("browser/tour.js");
+const AXE: &str = include_str!("browser/axe.js");
 const HEIGHT: &str = "return document.documentElement.scrollHeight;";
 
 const POLICY: &str = "default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:";
@@ -70,6 +78,187 @@ pub struct Captured {
     pub outline: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct Item {
+    pub area: String,
+    pub rule: String,
+    pub element: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Measure {
+    pub viewport: &'static str,
+    pub name: String,
+    pub value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub items: Vec<Item>,
+    pub measures: Vec<Measure>,
+    pub about: String,
+    pub screens: Vec<crate::proto::RenderedScreen>,
+}
+
+#[derive(Debug, Default)]
+struct Request {
+    kind: String,
+    address: String,
+    started: f64,
+    seconds: Option<f64>,
+    bytes: f64,
+    problem: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct Traffic {
+    requests: std::collections::BTreeMap<String, Request>,
+    headers: serde_json::Value,
+}
+
+impl Traffic {
+    fn note(&mut self, message: &serde_json::Value) {
+        let event = &message["params"];
+        let Some(id) = event["requestId"].as_str() else {
+            return;
+        };
+        let at = event["timestamp"].as_f64().unwrap_or_default();
+        if message["method"] == "Network.requestWillBeSent" {
+            let address = event["request"]["url"].as_str().unwrap_or_default();
+            if self.requests.len() < REQUESTS_MAX && address.starts_with("http") {
+                let request = Request {
+                    kind: event["type"].as_str().unwrap_or_default().to_owned(),
+                    address: address.to_owned(),
+                    started: at,
+                    ..Request::default()
+                };
+                self.requests.insert(id.to_owned(), request);
+            }
+            return;
+        }
+        let Some(request) = self.requests.get_mut(id) else {
+            return;
+        };
+        match message["method"].as_str() {
+            Some("Network.responseReceived") => {
+                let response = &event["response"];
+                let status = response["status"].as_u64().unwrap_or_default();
+                if status >= 400 {
+                    request.problem = Some(format!("answered {status}"));
+                }
+                if request.kind == "Document" && self.headers.is_null() {
+                    self.headers = response["headers"].clone();
+                }
+            },
+            Some("Network.loadingFinished") => {
+                request.bytes = event["encodedDataLength"].as_f64().unwrap_or_default();
+                request.seconds = Some(at - request.started);
+            },
+            Some("Network.loadingFailed") if event["canceled"] != true => {
+                let why = event["errorText"].as_str().unwrap_or("no reason");
+                request.problem.get_or_insert_with(|| format!("failed: {why}"));
+            },
+            _ => {},
+        }
+    }
+
+    fn measures(&self) -> [(&'static str, f64); 6] {
+        let kilobytes = |kind: Option<&str>| {
+            let wanted = self
+                .requests
+                .values()
+                .filter(|request| kind.is_none_or(|kind| request.kind == kind));
+            (wanted.map(|request| request.bytes).sum::<f64>() / 1_024.0).round()
+        };
+        let count = u32::try_from(self.requests.len()).unwrap_or(u32::MAX);
+        [
+            ("requests", count.into()),
+            ("transfer_kb", kilobytes(None)),
+            ("script_kb", kilobytes(Some("Script"))),
+            ("style_kb", kilobytes(Some("Stylesheet"))),
+            ("image_kb", kilobytes(Some("Image"))),
+            ("font_kb", kilobytes(Some("Font"))),
+        ]
+    }
+
+    fn slowest(&self) -> String {
+        let mut finished: Vec<(&Request, f64)> = self
+            .requests
+            .values()
+            .filter_map(|request| Some((request, request.seconds?)))
+            .collect();
+        finished.sort_by(|(_, one), (_, other)| other.total_cmp(one));
+        let lines: Vec<String> = finished
+            .iter()
+            .take(SLOWEST_SHOWN)
+            .map(|(request, seconds)| {
+                let (address, kind) = (without_query(&request.address), &request.kind);
+                let (took, size) = (seconds * 1_000.0, request.bytes / 1_024.0);
+                format!("- {address}: {kind}, {took:.0} ms, {size:.0} KB")
+            })
+            .collect();
+        lines.join("\n")
+    }
+
+    fn items(&self) -> Vec<Item> {
+        let broken = self.requests.values().filter_map(|request| {
+            let detail = request.problem.clone()?;
+            let element = without_query(&request.address).to_owned();
+            Some(Item { area: "broken".to_owned(), rule: "request".to_owned(), element, detail })
+        });
+        let mut items: Vec<Item> = broken.take(BROKEN_MAX).collect();
+        let Some(headers) = self.headers.as_object() else {
+            return items;
+        };
+        let find = |name: &str| {
+            let found = headers.iter().find(|(header, _)| header.eq_ignore_ascii_case(name));
+            found.and_then(|(_, value)| value.as_str()).unwrap_or_default()
+        };
+        let policy = find("content-security-policy");
+        for (header, is_missing) in [
+            ("Content-Security-Policy", policy.is_empty()),
+            ("Strict-Transport-Security", find("strict-transport-security").is_empty()),
+            ("X-Content-Type-Options", find("x-content-type-options").is_empty()),
+            ("Referrer-Policy", find("referrer-policy").is_empty()),
+            (
+                "frame-ancestors or X-Frame-Options",
+                !policy.contains("frame-ancestors") && find("x-frame-options").is_empty(),
+            ),
+        ] {
+            if is_missing {
+                items.push(Item {
+                    area: "security".to_owned(),
+                    rule: "header".to_owned(),
+                    element: header.to_owned(),
+                    detail: "is missing from the answer of the page".to_owned(),
+                });
+            }
+        }
+        items
+    }
+}
+
+fn without_query(address: &str) -> &str {
+    address.split(['?', '#']).next().unwrap_or_default()
+}
+
+fn items(found: &serde_json::Value) -> Result<Vec<Item>, Error> {
+    let items = found.as_array().ok_or(Error::Answer("items"))?;
+    Ok(items
+        .iter()
+        .map(|item| {
+            let text = |name: &str| item[name].as_str().unwrap_or_default().to_owned();
+            Item {
+                area: text("area"),
+                rule: text("rule"),
+                element: text("element"),
+                detail: text("detail"),
+            }
+        })
+        .collect())
+}
+
 #[derive(Debug)]
 pub enum Error {
     WorkDir(std::io::Error),
@@ -80,6 +269,7 @@ pub enum Error {
     Refused(String),
     Answer(&'static str),
     PageStatus(u64),
+    AxeScript(std::io::Error),
 }
 
 impl std::fmt::Display for Error {
@@ -92,6 +282,7 @@ impl std::fmt::Display for Error {
             Self::TooSlow => formatter.write_str("the browser took too long"),
             Self::Refused(message) => write!(formatter, "the browser refused: {message}"),
             Self::Answer(what) => write!(formatter, "the browser gave no {what}"),
+            Self::AxeScript(error) => write!(formatter, "failed to read axe-core: {error}"),
             Self::PageStatus(status) => write!(formatter, "the page answered {status}"),
         }
     }
@@ -103,6 +294,8 @@ pub type Rendering<'a, T> = std::pin::Pin<Box<dyn Future<Output = Result<T, Erro
 
 pub trait Browser: Send + Sync {
     fn capture<'a>(&'a self, url: &'a str) -> Rendering<'a, Captured>;
+
+    fn visit<'a>(&'a self, url: &'a str) -> Rendering<'a, Seen>;
 
     fn render<'a>(
         &'a self,
@@ -117,10 +310,12 @@ enum Network {
     Cut,
 }
 
+#[derive(Clone)]
 pub struct Chrome {
     binary: String,
     environment: crate::harness::Environment,
     work_root: std::sync::Arc<crate::work_dir::WorkRoot>,
+    axe: Option<String>,
 }
 
 struct Session {
@@ -132,6 +327,7 @@ struct Session {
     last_id: u64,
     tab: Option<String>,
     has_loaded: bool,
+    traffic: Option<Traffic>,
     received: Vec<u8>,
 }
 
@@ -160,6 +356,9 @@ impl Session {
         }
         let message: serde_json::Value =
             serde_json::from_slice(&bytes).map_err(|_| Error::Answer("JSON"))?;
+        if let Some(traffic) = &mut self.traffic {
+            traffic.note(&message);
+        }
         if message["method"] == "Page.loadEventFired" {
             self.has_loaded = true;
         }
@@ -192,7 +391,7 @@ impl Session {
     async fn open_tab(&mut self) -> Result<String, Error> {
         let denied = serde_json::json!({ "behavior": "deny" });
         self.call("Browser.setDownloadBehavior", denied).await?;
-        let blank = serde_json::json!({ "url": "about:blank" });
+        let blank = serde_json::json!({ "url": BLANK });
         let target = self.call("Target.createTarget", blank).await?;
         let target = target["targetId"].as_str().ok_or(Error::Answer("tab"))?.to_owned();
         let attach = serde_json::json!({ "targetId": target, "flatten": true });
@@ -304,6 +503,11 @@ impl Session {
     }
 }
 
+struct Checked {
+    items: Vec<Item>,
+    about: String,
+}
+
 fn document(html: &str, css: &str) -> String {
     format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
@@ -323,7 +527,17 @@ impl Chrome {
         environment: crate::harness::Environment,
         work_root: impl Into<std::sync::Arc<crate::work_dir::WorkRoot>>,
     ) -> Self {
-        Self { binary, environment, work_root: work_root.into() }
+        Self { binary, environment, work_root: work_root.into(), axe: None }
+    }
+
+    pub fn with_axe(mut self, script: &std::path::Path) -> Result<Self, Error> {
+        let too_big = || std::io::Error::other("it is over 4 MiB");
+        let bytes = std::fs::metadata(script).map_err(Error::AxeScript)?.len();
+        if bytes > AXE_BYTES_MAX {
+            return Err(Error::AxeScript(too_big()));
+        }
+        self.axe = Some(std::fs::read_to_string(script).map_err(Error::AxeScript)?);
+        Ok(self)
     }
 
     fn start(&self, network: Network) -> Result<Session, Error> {
@@ -349,6 +563,7 @@ impl Chrome {
             last_id: 0,
             tab: None,
             has_loaded: false,
+            traffic: None,
             received: Vec::new(),
         })
     }
@@ -391,6 +606,78 @@ impl Chrome {
         Ok(Captured { page: crate::proto::RenderedPage { facts_json, screens }, outline })
     }
 
+    async fn tour_page(&self, url: &str) -> Result<Seen, Error> {
+        let mut session = self.start(Network::Open)?;
+        let frame = session.open_tab().await?;
+        session.call("Network.enable", serde_json::json!({})).await?;
+        let off = serde_json::json!({ "cacheDisabled": true });
+        session.call("Network.setCacheDisabled", off).await?;
+        let mut seen =
+            Seen { items: Vec::new(), measures: Vec::new(), about: String::new(), screens: vec![] };
+        for size in &SIZES {
+            let is_first = seen.screens.is_empty();
+            session.visit(BLANK).await?;
+            session.resize(size).await?;
+            session.traffic = Some(Traffic::default());
+            session.visit(url).await?;
+            let vitals = session.evaluate(&frame, VITALS).await?;
+            let settled = session.evaluate(&frame, SETTLE).await?;
+            let status = settled["status"].as_u64().unwrap_or(0);
+            if status >= 400 {
+                return Err(Error::PageStatus(status));
+            }
+            let traffic = session.traffic.take().unwrap_or_default();
+            let mut found = self.check_page(&mut session, &frame, is_first).await?;
+            let mut measure = |name: &str, value: f64| {
+                let name = name.to_owned();
+                seen.measures.push(Measure { viewport: size.label, name, value });
+            };
+            for (name, value) in vitals.as_object().ok_or(Error::Answer("vitals"))? {
+                if let Some(value) = value.as_f64() {
+                    measure(name, value);
+                }
+            }
+            for (name, value) in traffic.measures() {
+                measure(name, value);
+            }
+            if is_first {
+                seen.about = format!("{}\nslowest requests:\n{}", found.about, traffic.slowest());
+                found.items.extend(traffic.items());
+            }
+            for item in found.items {
+                let is_known =
+                    |known: &Item| (&known.rule, &known.element) == (&item.rule, &item.element);
+                if item.area == "element" || !seen.items.iter().any(is_known) {
+                    seen.items.push(item);
+                }
+            }
+            let height = settled["height"].as_u64().ok_or(Error::Answer("height"))?;
+            seen.screens.push(session.screenshot(size, height).await?);
+        }
+        session.close().await;
+        Ok(seen)
+    }
+
+    async fn check_page(
+        &self,
+        session: &mut Session,
+        frame: &str,
+        is_first: bool,
+    ) -> Result<Checked, Error> {
+        let has_axe = self.axe.is_some();
+        let script = format!(
+            "const IS_FIRST = {is_first};\nconst HAS_AXE = {has_axe};\n{COMMON}\n{AUDIT}\n{TOUR}"
+        );
+        let checked = session.evaluate(frame, &script).await?;
+        let mut found = Vec::new();
+        if let Some(axe) = &self.axe {
+            found.extend(items(&session.evaluate(frame, &format!("{axe}\n{AXE}")).await?)?);
+        }
+        found.extend(items(&checked["items"])?);
+        let about = checked["about"].as_str().unwrap_or_default().to_owned();
+        Ok(Checked { items: found, about })
+    }
+
     async fn render_variant(
         &self,
         html: &str,
@@ -426,6 +713,10 @@ impl Chrome {
 impl Browser for Chrome {
     fn capture<'a>(&'a self, url: &'a str) -> Rendering<'a, Captured> {
         Box::pin(bounded(self.capture_page(url)))
+    }
+
+    fn visit<'a>(&'a self, url: &'a str) -> Rendering<'a, Seen> {
+        Box::pin(bounded(self.tour_page(url)))
     }
 
     fn render<'a>(

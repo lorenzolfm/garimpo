@@ -42,6 +42,7 @@ pub struct Suggestion {
     pub state: crate::types::loops::SuggestionState,
     pub handoff_until: Option<time::OffsetDateTime>,
     pub chosen_position: Option<crate::types::NonNegativeSmallint>,
+    pub comparison_json: serde_json::Value,
     pub issue_number: Option<crate::types::PositiveInteger>,
     pub issue_url: Option<crate::types::loops::GithubIssueUrl>,
     pub pull_request_number: Option<crate::types::PositiveInteger>,
@@ -103,6 +104,7 @@ pub struct SignalEvidence {
     pub series: Option<crate::types::analyses::AnalystSeries>,
     pub cited_value: f64,
     pub observed_value: f64,
+    pub points_json: serde_json::Value,
 }
 
 #[derive(
@@ -147,6 +149,7 @@ pub struct Detail {
     pub options: Vec<SuggestedOption>,
     pub signals: Vec<SignalEvidence>,
     pub runs: Vec<RunEvidence>,
+    pub pages: Vec<crate::queries::tours::PageEvidence>,
     pub events: Vec<Event>,
     pub design: Option<crate::queries::designs::Design>,
 }
@@ -166,6 +169,8 @@ pub struct NewSuggestion {
     pub recommended: usize,
     pub signals: Vec<SignalEvidence>,
     pub runs: Vec<CitedRun>,
+    pub pages: Vec<crate::queries::tours::CitedPage>,
+    pub comparison_json: serde_json::Value,
     pub design: Option<crate::queries::designs::NewDesign>,
 }
 
@@ -201,7 +206,12 @@ pub async fn insert(
         analysis.loop_id.unwrap_or_else(|| unreachable!("only the run of a loop suggests"));
     assert!((OPTIONS_MIN..=usize::from(OPTIONS_MAX)).contains(&new.options.len()));
     assert!(new.recommended < new.options.len());
-    assert!(!new.signals.is_empty() || !new.runs.is_empty() || new.design.is_some());
+    assert!(
+        !new.signals.is_empty()
+            || !new.runs.is_empty()
+            || !new.pages.is_empty()
+            || new.design.is_some()
+    );
     let state = crate::types::loops::SuggestionState::New;
     let now = connection.now();
     let id: crate::types::SuggestionId = diesel::insert_into(crate::schema::suggestions::table)
@@ -214,6 +224,7 @@ pub async fn insert(
             crate::schema::suggestions::problem.eq(&new.problem),
             crate::schema::suggestions::impact.eq(new.impact),
             crate::schema::suggestions::recommended_position.eq(position(new.recommended)),
+            crate::schema::suggestions::comparison_json.eq(&new.comparison_json),
             crate::schema::suggestions::state.eq(state),
             crate::schema::suggestions::created_at.eq(now),
             crate::schema::suggestions::state_changed_at.eq(now),
@@ -262,6 +273,7 @@ pub async fn insert(
                     crate::schema::suggestion_signals::series.eq(cited.series.as_ref()),
                     crate::schema::suggestion_signals::cited_value.eq(cited.cited_value),
                     crate::schema::suggestion_signals::observed_value.eq(cited.observed_value),
+                    crate::schema::suggestion_signals::points_json.eq(&cited.points_json),
                 )
             })
             .collect();
@@ -289,6 +301,7 @@ pub async fn insert(
             .execute_exact(connection, new.runs.len())
             .await?;
     }
+    crate::queries::tours::insert(connection, analysis, id, &new.pages).await?;
     if let Some(design) = &new.design {
         assert_eq!(design.versions.len(), new.options.len());
         crate::queries::designs::insert(connection, analysis, id, design).await?;
@@ -469,7 +482,8 @@ pub async fn get(
         .await?;
     events.reverse();
     let design = crate::queries::designs::get(connection, id).await?;
-    Ok(Some(Detail { listed, options, signals, runs, events, design }))
+    let pages = crate::queries::tours::cited_by(connection, id).await?;
+    Ok(Some(Detail { listed, options, signals, runs, pages, events, design }))
 }
 
 pub(crate) async fn locked(

@@ -30,9 +30,9 @@ mod tests {
         format!(
             "INSERT INTO loops (public_id, project_id, name, objective, cadence, reads_runs,
                  reads_job_logs, reads_tests, reads_signals, reads_insights, runs_per_week_max,
-                 tokens_per_week_max, created_at, updated_at)
+                 tokens_per_week_max, tour_json, created_at, updated_at)
              SELECT uuidv7(), id, '{name}', 'Keep it green.', 'weekly', {reads_runs}, true, false,
-                 false, true, {runs}, {tokens}, now(), now()
+                 false, true, {runs}, {tokens}, '[]', now(), now()
                FROM projects WHERE slug = 'elo'"
         )
     }
@@ -40,8 +40,8 @@ mod tests {
     fn ask(project: &str, kind: &str, trigger: &str, loop_id: &str) -> String {
         format!(
             "INSERT INTO analyses (public_id, project_id, kind, trigger, loop_id, state, attempts,
-                 input_tokens, output_tokens, requested_at)
-             SELECT uuidv7(), id, '{kind}', '{trigger}', {loop_id}, 'queued', 0, 0, 0, now()
+                 input_tokens, output_tokens, requested_at, tour_json)
+             SELECT uuidv7(), id, '{kind}', '{trigger}', {loop_id}, 'queued', 0, 0, 0, now(), '[]'
                FROM projects WHERE slug = '{project}'"
         )
     }
@@ -50,9 +50,10 @@ mod tests {
         format!(
             "BEGIN;
              INSERT INTO suggestions (public_id, loop_id, project_id, analysis_id, title, problem,
-                 impact, recommended_position, state, created_at, state_changed_at)
+                 impact, recommended_position, state, created_at, state_changed_at,
+                 comparison_json)
              SELECT uuidv7(), loop_id, project_id, id, 'Flaky', 'It fails.', 'high',
-                 {recommended}, 'new', now(), now()
+                 {recommended}, 'new', now(), now(), '[]'
                FROM analyses WHERE loop_id IS NOT NULL;
              INSERT INTO suggestion_options (suggestion_id, position, title, summary, impact,
                  scope, risk, risk_level, brief)
@@ -177,8 +178,8 @@ mod tests {
 
     async fn designed(client: &tokio_postgres::Client) {
         let mut asked = ask("elo", "suggest", "manual", "(SELECT id FROM loops)");
-        asked = asked.replace("requested_at)", "requested_at, page_url)");
-        asked = asked.replace("now()", "now(), 'https://a.example/'");
+        asked = asked.replace("tour_json)", "tour_json, page_url)");
+        asked = asked.replace("'[]'", "'[]', 'https://a.example/'");
         for sql in [new_loop("Page", true, 2, 100_000), asked, suggest(2, 0)] {
             client.batch_execute(&sql).await.unwrap();
         }
@@ -279,5 +280,99 @@ mod tests {
         ] {
             assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_loop_tours_pages_or_redesigns_one() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&new_loop("Tour", true, 2, 100_000)).await.unwrap();
+        client.batch_execute(&ask("elo", "observe", "manual", "NULL")).await.unwrap();
+        let page = "[{\"url\": \"https://a.example\", \"label\": \"Home\"}]";
+        let nine = "(SELECT jsonb_agg(n) FROM generate_series(1, 9) AS n)";
+        for (sql, expected) in [
+            ("UPDATE loops SET reads_runs = false".to_owned(), Some("loops_read_evidence")),
+            (format!("UPDATE loops SET tour_json = '{page}', reads_runs = false"), None),
+            (
+                "UPDATE loops SET page_url = 'https://a.example'".to_owned(),
+                Some("loops_tour_or_redesign"),
+            ),
+            (format!("UPDATE loops SET tour_json = {nine}"), Some("loops_tour_bounded")),
+            ("UPDATE loops SET tour_json = '{}'".to_owned(), Some("loops_tour_bounded")),
+            ("UPDATE loops SET template = 'UX review'".to_owned(), Some("loop_template_format")),
+            ("UPDATE loops SET template = 'ux-review'".to_owned(), None),
+            (
+                ask("elo", "observe", "manual", "NULL").replace("'[]'", &format!("'{page}'")),
+                Some("analyses_tour_by_kind"),
+            ),
+            (
+                format!("UPDATE analyses SET tour_json = '{page}'"),
+                Some("analyses_design_immutable"),
+            ),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cited_page_has_a_whole_measure_and_one_screen_per_size() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&new_loop("Tour", true, 2, 100_000)).await.unwrap();
+        client
+            .batch_execute(&ask("elo", "suggest", "manual", "(SELECT id FROM loops)"))
+            .await
+            .unwrap();
+        client.batch_execute(&suggest(2, 1)).await.unwrap();
+        let screen = |page: u16| {
+            format!(
+                "INSERT INTO tour_screens (public_id, analysis_id, page, viewport, width, height,
+                     image, captured_at)
+                 SELECT uuidv7(), id, {page}, 'mobile', 390, 844,
+                     convert_to('RIFF0000WEBPVP8 ', 'UTF8'), now()
+                   FROM analyses"
+            )
+        };
+        let cited = |position: u16, measure: &str, observed: &str| {
+            format!(
+                "INSERT INTO suggestion_pages (suggestion_id, position, screen_id, url, label,
+                     is_competitor, note, measure, cited_value, observed_value)
+                 SELECT s.id, {position}, t.id, 'https://a.example', 'Home', false, 'Slow.',
+                     {measure}, 4200, {observed}
+                   FROM suggestions s, tour_screens t"
+            )
+        };
+        for (sql, expected) in [
+            (screen(0), None),
+            (screen(0), Some("tour_screens_one_per_viewport")),
+            (screen(8), Some("tour_screens_page_bounded")),
+            (cited(0, "'lcp_ms'", "NULL"), Some("suggestion_pages_measure_whole")),
+            (cited(0, "NULL", "4200"), Some("suggestion_pages_measure_whole")),
+            (cited(0, "'lcp_ms'", "'NaN'"), Some("suggestion_pages_values_finite")),
+            (cited(8, "'lcp_ms'", "4200"), Some("suggestion_pages_position_bounded")),
+            (cited(0, "'lcp_ms'", "4200"), None),
+            (cited(0, "'lcp_ms'", "4200"), Some("suggestion_pages_position_unique")),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn templates_arrive_where_loops_have_already_run() {
+        let up = include_str!("../../migrations/2026-12-23-120000-0000_loop_templates/up.sql");
+        let down = include_str!("../../migrations/2026-12-23-120000-0000_loop_templates/down.sql");
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&new_loop("Tests", true, 2, 100_000)).await.unwrap();
+        let loop_id = "(SELECT id FROM loops)";
+        client.batch_execute(&ask("elo", "suggest", "manual", loop_id)).await.unwrap();
+        client.batch_execute(&suggest(2, 1)).await.unwrap();
+        client
+            .batch_execute(&set("state = 'dismissed', dismiss_reason = 'Not now.'"))
+            .await
+            .unwrap();
+        client.batch_execute(down).await.unwrap();
+        client.batch_execute(up).await.unwrap();
+        let kept = "SELECT format('%s %s %s', l.tour_json, a.tour_json, s.comparison_json)
+                      FROM loops l, analyses a, suggestions s WHERE s.state = 'dismissed'";
+        let kept: String = client.query_one(kept, &[]).await.unwrap().get(0);
+        assert_eq!(kept, "[] [] []");
     }
 }

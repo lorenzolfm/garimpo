@@ -31,7 +31,8 @@ export type AnalysisRejectionName =
   | "out_of_scope"
   | "no_data"
   | "always_firing"
-  | "too_many";
+  | "too_many"
+  | "lacks_template_evidence";
 
 export interface AnalysisBudgetsView {
   usedToday: number;
@@ -127,6 +128,7 @@ const REJECTIONS: Record<AnalysisRejectionName, string> = {
   no_data: "its query returns no data",
   always_firing: "it would fire most of the time",
   too_many: "too many are waiting already",
+  lacks_template_evidence: "it lacks the evidence that its loop template needs",
 };
 
 export function failureText(failure: AnalysisFailureName): string {

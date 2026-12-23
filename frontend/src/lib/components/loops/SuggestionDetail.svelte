@@ -3,11 +3,14 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import DesignCanvas from "$lib/components/loops/DesignCanvas.svelte";
   import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
+  import PageEvidence from "$lib/components/loops/PageEvidence.svelte";
+  import SignalChart from "$lib/components/loops/SignalChart.svelte";
   import {
     AlertBanner,
     Button,
     ChoiceInput,
     CopyButton,
+    DataTable,
     HiddenInput,
     PageHeader,
     SectionHeading,
@@ -245,12 +248,18 @@
       <p class="text-sm text-fg-secondary">
         {#if detail.design}
           garimpo opened the page itself and drew each design below in the same browser.
+        {:else if detail.pages.length > 0}
+          garimpo visited the pages itself, ran each query again and checked that each run is in
+          this project. The words beside them are the agent's.
         {:else}
           garimpo ran each query again and checked that each run is in this project. The words
           beside them are the agent's.
         {/if}
       </p>
       <ul class="space-y-3">
+        {#each detail.pages as page}
+          <PageEvidence {page} {suggestion} projectSlug={detail.item.projectSlug} />
+        {/each}
         {#each detail.runs as run}
           <li class="space-y-1 rounded-control border border-border-subtle p-4">
             <p class="wrap-anywhere">{run.note}</p>
@@ -274,6 +283,7 @@
               was {signal.observedValue} (the agent said {signal.citedValue}), from
               <Timestamp iso={signal.windowStart} /> to <Timestamp iso={signal.windowEnd} />
             </p>
+            <SignalChart label={signal.note} points={signal.points} />
             <pre
               class="rounded-control bg-canvas p-3 font-mono text-xs whitespace-pre-wrap
                      wrap-anywhere">{signal.query}</pre>
@@ -281,6 +291,28 @@
         {/each}
       </ul>
     </div>
+    {#if detail.comparison.length > 0}
+      <div class="space-y-3">
+        <SectionHeading id="comparison" title="Compared with competitors" level="h3" />
+        <p class="text-sm text-fg-secondary">
+          The agent's reading of the screenshots above. garimpo didn't check it.
+        </p>
+        <DataTable
+          caption="This product compared with its competitors"
+          columns={[{ label: "Aspect" }, { label: "This product" }, { label: "Competitors" }]}
+        >
+          {#each detail.comparison as row}
+            <tr class="align-top">
+              <th scope="row" class="min-w-32 px-4 py-3 text-left font-medium wrap-anywhere">
+                {row.aspect}
+              </th>
+              <td class="min-w-48 px-4 py-3 wrap-anywhere">{row.ours}</td>
+              <td class="min-w-48 px-4 py-3 wrap-anywhere">{row.theirs}</td>
+            </tr>
+          {/each}
+        </DataTable>
+      </div>
+    {/if}
   </SurfaceCard>
 
   {#if detail.design}

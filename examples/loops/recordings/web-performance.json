@@ -1,0 +1,1479 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\n`/api/checkout` p95 under 1 s at busy times, with no 500s caused by waiting for a database connection.\n\n## What is known\n- `http_server_request_duration_seconds_bucket{route=\"/api/checkout\"}`: p95 up to 4.75 s, often about 0.46 s when quiet.\n- `panfold_database_connections_in_use / panfold_database_connections_max` reached 1 on 22 December, about 13:30 to 21:00 UTC.\n- 500s on this route rose in the same period. Their cause is not confirmed.\n\n## Start\n1. Read the server errors behind the 500s.\n2. Time each step of the checkout handler, including the wait for a connection.\n3. Look for slow queries and for connections held during outside calls.\n\n## Constraints\nA payment must never be taken twice or lost.\n\n## Done when\nAt similar traffic, p95 stays under 1 s, the pool stays below 100%, and the 500 rate is near zero.",
+            "impact": "Should bring busy-hour checkout p95 from about 4.6 s towards the quiet-hour 0.46 s, if the pool is the cause. Should also cut the 500s tied to it.",
+            "risk": "Changing transaction boundaries in checkout can cause double charges or lost orders if done carelessly.",
+            "risk_level": "medium",
+            "scope": "Server request handling and database queries. Medium work, starting with timing inside the checkout handler.",
+            "summary": "Find what keeps a connection busy during checkout and other requests, such as slow queries or a connection held while calling an outside service. Then fix it.",
+            "title": "Hold database connections for less time"
+          },
+          {
+            "brief": "## Goal\nStop `/api/checkout` from queueing for database connections at busy times.\n\n## What is known\np95 reached 4.75 s, and the pool was fully used for hours on 22 December (`panfold_database_connections_in_use` / `_max`). 500s rose in the same period.\n\n## Start\nConfirm that requests wait for a connection. Check the database's own connection limit and load, then raise the pool limit in small steps.\n\n## Constraints\nStay under the database's limit, counting all instances.\n\n## Done when\nAt similar traffic, pool use stays below 100%, p95 is under 1 s and 500s are near zero.",
+            "impact": "Should reduce queueing and busy-hour p95 quickly, by an amount that depends on how much of the 4.6 s is waiting.",
+            "risk": "The database may not cope with more connections, and slow queries stay slow.",
+            "risk_level": "medium",
+            "scope": "Server and database settings. Small work.",
+            "summary": "Raise the connection limit after checking what the database can take, and set a short wait timeout.",
+            "title": "Give the pool more room"
+          },
+          {
+            "brief": "## Goal\n`/api/checkout` p95 under 1 s at busy times.\n\n## What is known\np95 reached 4.75 s, the database pool was fully used at the same time of day, and 500s rose.\n\n## Start\nTime each step of the checkout handler. Move only steps that the buyer does not need in order to see a result.\n\n## Constraints\nNo lost or repeated orders or charges. Retries must be safe, and failures must be visible.\n\n## Done when\np95 is under 1 s at busy times and every background job either finishes or raises an alert.",
+            "impact": "Checkout p95 drops by the time that follow-up work takes today. That time is not measured yet.",
+            "risk": "Background jobs can fail unnoticed. Payment confirmation may need to stay in the request.",
+            "risk_level": "high",
+            "scope": "Checkout handler plus a background job mechanism. Medium to large work.",
+            "summary": "Save the order, answer at once, and do follow-up work such as email or stock sync in the background.",
+            "title": "Move slow work out of the request"
+          }
+        ],
+        "pages": [],
+        "problem": "In the 24 hours to 2026-12-23 11:18 UTC, p95 latency of /api/checkout reached 4.75 s. It was often about 0.46 s in quieter hours. The proposed target is p95 under 1 s.\n\nThe database connection pool was 100% in use from about 13:30 to 21:00 UTC on 22 December. In that period /api/checkout also returned more 500 errors, up to 0.01 per second, against about 0.01 to 0.013 successful requests per second.\n\nThis hurts buyers at the last step. The timing suggests the pool is involved, but it does not prove it. CPU peaked at 0.74.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [
+          {
+            "evidence": {
+              "measure": "max",
+              "result_id": "01a2a29f-8fe5-77ea-8962-bc697bedda3a",
+              "series": [
+                {
+                  "name": "route",
+                  "value": "/api/checkout"
+                }
+              ],
+              "value": 4.75
+            },
+            "note": "p95 of /api/checkout reached 4.75 s."
+          },
+          {
+            "evidence": {
+              "measure": "min",
+              "result_id": "01a2a29f-8fe5-77ea-8962-bc697bedda3a",
+              "series": [
+                {
+                  "name": "route",
+                  "value": "/api/checkout"
+                }
+              ],
+              "value": 0.46
+            },
+            "note": "p95 of /api/checkout was as low as 0.46 s."
+          },
+          {
+            "evidence": {
+              "measure": "max",
+              "result_id": "01a2a29f-941a-7f30-bef3-b1855baa7933",
+              "series": [],
+              "value": 1
+            },
+            "note": "The database connection pool was fully used."
+          },
+          {
+            "evidence": {
+              "measure": "max",
+              "result_id": "01a2a29f-921f-7b3e-844e-2dfa08bf364d",
+              "series": [
+                {
+                  "name": "route",
+                  "value": "/api/checkout"
+                },
+                {
+                  "name": "status",
+                  "value": "500"
+                }
+              ],
+              "value": 0.01
+            },
+            "note": "500s on /api/checkout reached 0.01 per second."
+          }
+        ],
+        "title": "Checkout API slows to about 4.6 s when busy"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\n`/api/search` p95 under 500 ms.\n\n## What is known\n- p95 was 3.1 to 4.5 s for 24 hours, including quiet hours, so load alone does not explain it.\n- One visit to `/search.html` waited 1803 ms for `/api/search`.\n- Traces could not be read, so the slow step is unknown.\n\n## Start\nAdd timing around each step of the search handler and run it with an empty query and a few real ones.\n\n## Constraints\nResults and their order should stay the same.\n\n## Done when\np95 from `http_server_request_duration_seconds_bucket{route=\"/api/search\"}` stays under 0.5 s for a day.",
+            "impact": "Target p95 from about 4 s to under 0.5 s, for every search.",
+            "risk": "The cause is not known yet. Changing the query could change which results show.",
+            "risk_level": "low",
+            "scope": "Search handler and its data access. Small to medium work, depending on the cause.",
+            "summary": "Time the steps inside the endpoint and fix the slow one, for example a missing index, repeated queries or an outside call.",
+            "title": "Make the search itself faster"
+          },
+          {
+            "brief": "## Goal\nMost calls to `/api/search` answer in under 500 ms.\n\n## What is known\np95 was 3.1 to 4.5 s all day. The visit to `/search.html` waited 1803 ms.\n\n## Start\nFind the search handler and cache its response by normalised query.\n\n## Constraints\nPrice or product changes must clear the cache or expire it quickly. Limit the cache size.\n\n## Done when\np95 on the route is under 0.5 s and a product change shows within the agreed time.",
+            "impact": "Cached searches answer in milliseconds instead of 1.8 s or more. Rare searches stay slow.",
+            "risk": "Old prices or products could show if the cache is not refreshed. It hides the slow path.",
+            "risk_level": "medium",
+            "scope": "Search endpoint. Small work.",
+            "summary": "Keep the answers to the empty and most common searches in memory and refresh them when products change.",
+            "title": "Cache search results"
+          },
+          {
+            "brief": "## Goal\nShoppers see products on `/search.html` without waiting for `/api/search`.\n\n## What is known\nThe call took 1803 ms in one visit. Its p95 is 3.1 to 4.5 s.\n\n## Start\nCheck that the first list really comes from that call. Then render the default products into the page.\n\n## Constraints\nTyping in the search box must work as before.\n\n## Done when\nLoading the page makes no search call and the products are there with the first paint.",
+            "impact": "The first list no longer waits for the 1.8 s call. Typed searches are not faster.",
+            "risk": "Two ways of drawing the list can drift apart.",
+            "risk_level": "low",
+            "scope": "Search page and how it is served. Small to medium work.",
+            "summary": "Send the default products with the Search page and call the API only when someone types.",
+            "title": "Put the first product list in the HTML"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f41",
+            "measure": null,
+            "note": "Search page. Its slowest request is /api/search at 1803 ms.",
+            "page": 1,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "p95 latency of /api/search stayed between 3.1 and 4.5 s for the whole 24 hours to 2026-12-23 11:18 UTC, in busy and quiet hours alike. In the one visit to the Search page, the call took 1.8 s. The proposed target is p95 under 500 ms.\n\nThis hurts shoppers looking for a pan. The page's LCP of 200 ms on mobile does not show this wait.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [
+          {
+            "evidence": {
+              "measure": "min",
+              "result_id": "01a2a29f-8fe5-77ea-8962-bc697bedda3a",
+              "series": [
+                {
+                  "name": "route",
+                  "value": "/api/search"
+                }
+              ],
+              "value": 3.125
+            },
+            "note": "p95 of /api/search never went below 3.1 s."
+          },
+          {
+            "evidence": {
+              "measure": "max",
+              "result_id": "01a2a29f-8fe5-77ea-8962-bc697bedda3a",
+              "series": [
+                {
+                  "name": "route",
+                  "value": "/api/search"
+                }
+              ],
+              "value": 4.458333333333332
+            },
+            "note": "p95 of /api/search reached 4.46 s."
+          }
+        ],
+        "title": "Search API takes 3 to 4 s all day"
+      },
+      {
+        "comparison": [],
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "## Goal\nHome and Search load under 100 KB of script, with blocking time near 0 ms on mobile.\n\n## What is known\n`https://shop.example/app.js` is 586 KB on `/` and `/search.html`. Blocking time is 130 ms. `/pt.html` and `/checkout.html` load no script.\n\n## Start\nAnalyse what the bundle contains and what each page calls.\n\n## Constraints\nBasket, search and analytics that are in use must keep working.\n\n## Done when\nA new visit shows the lower script size and blocking time, and those features work.",
+            "impact": "Script from 586 KB to perhaps under 100 KB per page, and less blocking time than today's 130 ms. The real saving depends on what is inside.",
+            "risk": "Removing code can break basket or search behaviour.",
+            "risk_level": "medium",
+            "scope": "Front-end script and its build. Medium work.",
+            "summary": "Check what is in app.js, remove unused libraries and code, and load only what Home and Search need.",
+            "title": "Cut the script to what each page uses"
+          },
+          {
+            "brief": "## Goal\n`app.js` (586 KB on `/` and `/search.html`) does not delay the first view and costs less to download.\n\n## Start\nCheck how the two pages include the script and which response headers it has. The visit did not show whether it is compressed or deferred.\n\n## Constraints\nBasket and search must keep working. Long caching needs a file name that changes with the content.\n\n## Done when\nThe script is deferred, compressed and cacheable, and a throttled mobile test shows an earlier first view or a smaller transfer.",
+            "impact": "The script no longer delays the first view. Compression, if missing, could cut the transfer a lot. Its run time stays.",
+            "risk": "Code that expects to run early may break. Already compressed files gain little.",
+            "risk_level": "low",
+            "scope": "Page markup and server headers. Small work.",
+            "summary": "Defer the script, make sure it is compressed, and cache it for a long time under a versioned name.",
+            "title": "Load it later and send it smaller"
+          }
+        ],
+        "pages": [
+          {
+            "item": null,
+            "measure": {
+              "name": "script_kb",
+              "value": 586
+            },
+            "note": "Home loads 586 KB of script.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": null,
+            "measure": {
+              "name": "blocking_ms",
+              "value": 130
+            },
+            "note": "130 ms of blocking time on Home.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": null,
+            "measure": {
+              "name": "script_kb",
+              "value": 586
+            },
+            "note": "Search loads the same 586 KB.",
+            "page": 1,
+            "viewport": "mobile"
+          },
+          {
+            "item": null,
+            "measure": {
+              "name": "transfer_kb",
+              "value": 2
+            },
+            "note": "The Portuguese home transfers 2 KB with no script.",
+            "page": 3,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Home and Search each load app.js, 586 KB of the roughly 590 KB they transfer. It goes with 130 ms of blocking time on mobile. The Portuguese home and Checkout load no script and transfer 2 to 3 KB. The proposed target is under 100 KB of script and blocking time near 0 ms.\n\nLCP was fine in the unthrottled visit (196 ms on mobile Home). Most buyers use phones, though, and at 1.6 Mbit/s, 586 KB takes about 3 s to download. Whether that delays what they see depends on how the script is loaded, which the visit does not show.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "586 KB script on Home and Search"
+      }
+    ],
+    "summary": "Three things are worth your time: slow checkout requests at busy times, a search API that is slow all day, and a 586 KB script on Home and Search. In the one visit, LCP (12–228 ms) and CLS (at most 0.021) were within limits on all four pages. That visit had no throttling, so phones on slow networks will do worse. Traces could not be read (Grafana answered 404) and no log streams were listed, so the causes of the slow endpoints are not confirmed."
+  },
+  "calls": [
+    {
+      "arguments": {
+        "signal": "metrics"
+      },
+      "result_id": null,
+      "tool": "list_signals"
+    },
+    {
+      "arguments": {
+        "signal": "logs"
+      },
+      "result_id": null,
+      "tool": "list_signals"
+    },
+    {
+      "arguments": {
+        "query": "histogram_quantile(0.95, sum by (le, route) (rate(http_server_request_duration_seconds_bucket[5m])))",
+        "window_seconds": 86400
+      },
+      "result_id": "01a2a29f-8fe5-77ea-8962-bc697bedda3a",
+      "tool": "query_metrics"
+    },
+    {
+      "arguments": {
+        "limit": 50,
+        "query": "sum by (route, status) (rate(http_server_requests_total[5m]))",
+        "window_seconds": 86400
+      },
+      "result_id": "01a2a29f-921f-7b3e-844e-2dfa08bf364d",
+      "tool": "query_metrics"
+    },
+    {
+      "arguments": {
+        "query": "panfold_database_connections_in_use / panfold_database_connections_max",
+        "window_seconds": 86400
+      },
+      "result_id": "01a2a29f-941a-7f30-bef3-b1855baa7933",
+      "tool": "query_metrics"
+    },
+    {
+      "arguments": {
+        "query": "panfold_cpu_ratio",
+        "window_seconds": 86400
+      },
+      "result_id": "01a2a29f-9547-7a31-9aff-cccc206f2a8e",
+      "tool": "query_metrics"
+    }
+  ],
+  "drawn": [],
+  "input_tokens": 131950,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "586 KB script on Home and Search",
+      "Search API takes 3 to 4 s all day",
+      "Checkout API slows to about 4.6 s when busy"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 7578,
+  "pages": [
+    {
+      "about": "title: Home\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/pan-3.svg: Image, 5 ms, 0 KB\n- https://shop.example/app.js: Script, 4 ms, 586 KB\n- https://shop.example/pan-2.svg: Image, 3 ms, 0 KB\n- https://shop.example/pan-1.svg: Image, 3 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB\n- https://shop.example/: Document, 2 ms, 1 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".hint:nth-child(4) <p class=\"hint\">A new paradigm for the modern kitchen journey.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Click here</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Shipping and returns are explained after checkout.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-1.svg\"] <img src=\"/pan-1.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-2.svg\"] <img src=\"/pan-2.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-3.svg\"] <img src=\"/pan-3.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "link-name",
+          ".bar > a[href$=\"search.html\"] <a href=\"/search.html\"><svg width=\"18\" height=\"18\"><circle cx=\"8\" cy=\"8\" r=\"6\"></circle></svg></a>",
+          "Links must have discernible text (WCAG 2.4.4, 4.1.2, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "meta-viewport",
+          "meta[name=\"viewport\"] <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\">",
+          "Zooming and scaling must not be disabled (WCAG 1.4.4, critical, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "zoom",
+          "<meta name=\"viewport\">",
+          "blocks zoom (WCAG 1.4.4 AA)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "headings",
+          "<h3> \"Loved by cooks\"",
+          "follows an h1 (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Click here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a> \"here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "10% off your first cart with PAN10"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimagining the synergy of heat and home"
+        ],
+        [
+          "element",
+          "seen",
+          "<h3>",
+          "Loved by cooks"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.021
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          212.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          212.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          200.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "desktop",
+          "requests",
+          7.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          196.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          196.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          194.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          6.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/"
+    },
+    {
+      "about": "title: Search\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/api/search: Fetch, 1803 ms, 0 KB\n- https://shop.example/app.js: Script, 5 ms, 586 KB\n- https://shop.example/search.html: Document, 5 ms, 1 KB\n- https://shop.example/shop.css: Stylesheet, 3 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 1 ms, 0 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Products"
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Search"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Folding pan 24 cm"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          228.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          228.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          209.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          6.0
+        ],
+        [
+          "desktop",
+          "requests",
+          5.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          200.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          200.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          195.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          4.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/search.html"
+    },
+    {
+      "about": "title: Checkout\ndescription: none\nlanguage: none\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/favicon.ico: Other, 9 ms, 0 KB\n- https://shop.example/checkout.html: Document, 2 ms, 1 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          "p:nth-child(3) <p class=\"hint\">Fields in red are required.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Error 412 may appear if the form is not valid.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "html-has-lang",
+          "html <html>",
+          "<html> element must have a lang attribute (WCAG 3.1.1, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "language",
+          "<html>",
+          "names no language (WCAG 3.1.1 A)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Create an account to continue"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Fields in red are required."
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Full name"
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Proceed"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          56.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          56.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          41.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          3.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          24.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          24.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          9.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/checkout.html"
+    },
+    {
+      "about": "title: Início\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/pt.html: Document, 3 ms, 1 KB\n- https://shop.example/shop.css: Stylesheet, 3 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 2 ms, 0 KB\n",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Clique aqui</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Clique aqui\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimaginando a sinergia do calor e lar"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Nossas panelas foram desenhadas para dobrar elas mesmas em seu bolso."
+        ],
+        [
+          "element",
+          "seen",
+          "<h2>",
+          "Por que nós?"
+        ],
+        [
+          "element",
+          "seen",
+          "<li>",
+          "Você pode retornar o item em 30 dias."
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          40.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          40.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          15.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          3.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          12.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          12.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          8.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          1.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/pt.html"
+    }
+  ],
+  "template": "web-performance",
+  "upstream": [
+    {
+      "body": "{\"status\":\"success\",\"data\":[\"http_server_request_duration_seconds_bucket\",\"http_server_request_duration_seconds_count\",\"http_server_requests_total\",\"panfold_checkout_steps_total\",\"panfold_cpu_ratio\",\"panfold_database_connections_in_use\",\"panfold_database_connections_max\",\"panfold_sign_ins_total\",\"panfold_visits_total\"]}",
+      "end": 1798024693,
+      "key": "mimir/api/v1/label/__name__/values 3600 {\"match%5B%5D\":\"{job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":[{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"+Inf\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.1\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"0.5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"1\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"2.5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_bucket\",\"job\":\"default/panfold\",\"le\":\"5\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_request_duration_seconds_count\",\"job\":\"default/panfold\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"200\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/checkout\",\"status\":\"500\"},{\"__name__\":\"http_server_requests_total\",\"job\":\"default/panfold\",\"route\":\"/api/search\",\"status\":\"200\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"account\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"basket\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"paid\"},{\"__name__\":\"panfold_checkout_steps_total\",\"job\":\"default/panfold\",\"step\":\"payment\"},{\"__name__\":\"panfold_cpu_ratio\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_database_connections_in_use\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_database_connections_max\",\"job\":\"default/panfold\"},{\"__name__\":\"panfold_sign_ins_total\",\"job\":\"default/panfold\",\"outcome\":\"accepted\"},{\"__name__\":\"panfold_sign_ins_total\",\"job\":\"default/panfold\",\"outcome\":\"refused\"},{\"__name__\":\"panfold_visits_total\",\"job\":\"default/panfold\",\"returning\":\"false\"},{\"__name__\":\"panfold_visits_total\",\"job\":\"default/panfold\",\"returning\":\"true\"}]}",
+      "end": 1798024693,
+      "key": "mimir/api/v1/series 3600 {\"limit\":\"5000\",\"match%5B%5D\":\"{job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=~\\\"http_server_request_duration_seconds_bucket|http_server_request_duration_seconds_count|http_server_requests_total|panfold_checkout_steps_total|panfold_cpu_ratio|panfold_database_connections_in_use|panfold_database_connections_max|panfold_sign_ins_total|panfold_visits_total\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\": {}}",
+      "end": 0,
+      "key": "mimir/api/v1/metadata 0 {\"limit_per_metric\":\"1\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":[]}\n",
+      "end": 1798024694,
+      "key": "loki/loki/api/v1/series 3600 {\"match%5B%5D\":\"{namespace=\\\"default\\\", service_name=~\\\"panfold\\\"}\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\"},\"values\":[[1797937920,\"0.2866666666666665\"],[1797938640,\"0.3066666666666662\"],[1797939360,\"0.3066666666666662\"],[1797940080,\"0.2933333333333332\"],[1797940800,\"0.3899999999999997\"],[1797941520,\"0.38\"],[1797942240,\"0.4066666666666664\"],[1797942960,\"0.3666666666666659\"],[1797943680,\"0.39333333333333287\"],[1797944400,\"0.38499999999999934\"],[1797945120,\"0.3533333333333337\"],[1797945840,\"0.31999999999999984\"],[1797946560,\"0.28000000000000014\"],[1797947280,\"0.2650000000000001\"],[1797948000,\"0.32666666666666544\"],[1797948720,\"0.39599999999999946\"],[1797949440,\"0.35999999999999965\"],[1797950160,\"0.3879999999999997\"],[1797950880,\"0.34999999999999987\"],[1797951600,\"0.3549999999999993\"],[1797952320,\"0.3879999999999997\"],[1797953040,\"0.2500000000000001\"],[1797953760,\"0.3549999999999993\"],[1797954480,\"0.33999999999999936\"],[1797955200,\"0.30000000000000004\"],[1797955920,\"0.25999999999999984\"],[1797956640,\"0.3450000000000005\"],[1797957360,\"0.3066666666666659\"],[1797958080,\"0.37199999999999966\"],[1797958800,\"0.34999999999999987\"],[1797959520,\"0.30799999999999983\"],[1797960240,\"0.30000000000000004\"],[1797960960,\"0.38399999999999945\"],[1797961680,\"0.30000000000000004\"],[1797962400,\"0.4549999999999992\"],[1797963120,\"0.26999999999999913\"],[1797963840,\"0.35999999999999965\"],[1797964560,\"0.3159999999999996\"],[1797965280,\"0.3879999999999997\"],[1797966000,\"0.31999999999999984\"],[1797966720,\"0.3349999999999999\"],[1797967440,\"0.28000000000000014\"],[1797968160,\"0.2919999999999996\"],[1797968880,\"0.34\"],[1797969600,\"0.29499999999999993\"],[1797970320,\"0.30799999999999983\"],[1797971040,\"0.3666666666666659\"],[1797971760,\"0.26999999999999913\"],[1797972480,\"0.30499999999999994\"],[1797973200,\"0.28000000000000014\"],[1797973920,\"0.28999999999999987\"],[1797974640,\"0.38499999999999934\"],[1797975360,\"0.35999999999999976\"],[1797976080,\"0.35999999999999976\"],[1797976800,\"0.37333333333333296\"],[1797977520,\"0.38666666666666694\"],[1797978240,\"0.38666666666666694\"],[1797978960,\"0.2733333333333332\"],[1797979680,\"0.2733333333333332\"],[1797980400,\"0.2866666666666665\"],[1797981120,\"0.40000000000000024\"],[1797981840,\"0.40000000000000024\"],[1797982560,\"0.22000000000000008\"],[1797983280,\"0.4200000000000006\"],[1797984000,\"0.23999999999999955\"],[1797984720,\"0.25999999999999984\"],[1797985440,\"0.3399999999999998\"],[1797986160,\"0.4599999999999995\"],[1797986880,\"0.4599999999999995\"],[1797987600,\"0.2999999999999996\"],[1797988320,\"0.30999999999999994\"],[1797989040,\"0.13999999999999976\"],[1797989760,\"0.32999999999999985\"],[1797990480,\"0.32999999999999985\"],[1797991200,\"0.32999999999999985\"],[1797991920,\"0.33999999999999975\"],[1797992640,\"0.5749999999999992\"],[1797993360,\"0.1799999999999995\"],[1797994080,\"0.32999999999999985\"],[1797994800,\"0.5999999999999994\"],[1797995520,\"0.5250000000000004\"],[1797996240,\"0.33999999999999975\"],[1797996960,\"0.30999999999999994\"],[1797997680,\"0.33999999999999975\"],[1797998400,\"0.30999999999999994\"],[1797999120,\"0.5250000000000004\"],[1797999840,\"0.1999999999999998\"],[1798000560,\"0.13999999999999976\"],[1798001280,\"0.33999999999999975\"],[1798002000,\"0.5250000000000004\"],[1798002720,\"0.5499999999999997\"],[1798003440,\"0.30999999999999994\"],[1798004160,\"0.31999999999999973\"],[1798004880,\"0.30999999999999994\"],[1798005600,\"0.31999999999999973\"],[1798006320,\"0.32999999999999985\"],[1798007040,\"0.13999999999999976\"],[1798007760,\"0.5499999999999997\"],[1798008480,\"0.31999999999999973\"],[1798009200,\"0.31999999999999973\"],[1798009920,\"0.32999999999999985\"],[1798010640,\"0.31999999999999973\"],[1798011360,\"0.32999999999999985\"],[1798012080,\"0.31999999999999973\"],[1798012800,\"0.15999999999999934\"],[1798013520,\"0.1799999999999995\"],[1798014240,\"0.32999999999999985\"],[1798014960,\"0.5749999999999992\"],[1798015680,\"0.5499999999999997\"],[1798016400,\"0.5499999999999997\"],[1798017120,\"0.5499999999999997\"],[1798017840,\"0.2999999999999996\"],[1798018560,\"0.36666666666666636\"],[1798019280,\"0.3533333333333333\"],[1798020000,\"0.4599999999999995\"],[1798020720,\"0.3533333333333333\"],[1798021440,\"0.25999999999999984\"],[1798022160,\"0.25999999999999984\"],[1798022880,\"0.23999999999999955\"],[1798023600,\"0.23999999999999955\"],[1798024320,\"0.41999999999999993\"]]},{\"metric\":{\"route\":\"/api/checkout\"},\"values\":[[1797937920,\"4.499999999999999\"],[1797938640,\"4.499999999999999\"],[1797939360,\"0.9249999999999999\"],[1797940080,\"0.47\"],[1797940800,\"4.499999999999999\"],[1797941520,\"4.499999999999999\"],[1797942240,\"4.499999999999999\"],[1797942960,\"4.499999999999999\"],[1797943680,\"4.499999999999999\"],[1797944400,\"4.625\"],[1797945120,\"4.374999999999998\"],[1797945840,\"4.625\"],[1797946560,\"4.499999999999999\"],[1797947280,\"4.499999999999999\"],[1797948000,\"4.625\"],[1797948720,\"4.687499999999999\"],[1797949440,\"4.708333333333334\"],[1797950160,\"4.625\"],[1797950880,\"4.75\"],[1797951600,\"4.374999999999998\"],[1797952320,\"4.374999999999998\"],[1797953040,\"4.75\"],[1797953760,\"4.687499999999999\"],[1797954480,\"4.687499999999999\"],[1797955200,\"4.75\"],[1797955920,\"4.708333333333334\"],[1797956640,\"4.687499999999999\"],[1797957360,\"4.625\"],[1797958080,\"4.75\"],[1797958800,\"4.75\"],[1797959520,\"4.75\"],[1797960240,\"4.687499999999999\"],[1797960960,\"4.687499999999999\"],[1797961680,\"4.687499999999999\"],[1797962400,\"4.687499999999999\"],[1797963120,\"4.687499999999999\"],[1797963840,\"4.687499999999999\"],[1797964560,\"4.687499999999999\"],[1797965280,\"4.687499999999999\"],[1797966000,\"4.75\"],[1797966720,\"4.687499999999999\"],[1797967440,\"4.687499999999999\"],[1797968160,\"4.374999999999998\"],[1797968880,\"4.687499999999999\"],[1797969600,\"4.687499999999999\"],[1797970320,\"4.687499999999999\"],[1797971040,\"4.499999999999999\"],[1797971760,\"4.374999999999998\"],[1797972480,\"4.687499999999999\"],[1797973200,\"4.374999999999998\"],[1797973920,\"4.499999999999999\"],[1797974640,\"4.625\"],[1797975360,\"0.8999999999999999\"],[1797976080,\"4.374999999999998\"],[1797976800,\"4.687499999999999\"],[1797977520,\"4.499999999999999\"],[1797978240,\"4.499999999999999\"],[1797978960,\"0.47\"],[1797979680,\"4.499999999999999\"],[1797980400,\"0.9249999999999999\"],[1797981120,\"0.47\"],[1797981840,\"0.45999999999999996\"],[1797982560,\"4.499999999999999\"],[1797983280,\"0.9249999999999999\"],[1797984000,\"0.47\"],[1797984720,\"0.45999999999999996\"],[1797985440,\"4.499999999999999\"],[1797986160,\"0.45999999999999996\"],[1797986880,\"0.45999999999999996\"],[1797987600,\"0.45999999999999996\"],[1797988320,\"0.95\"],[1797989040,\"0.48\"],[1797989760,\"4.625\"],[1797990480,\"0.95\"],[1797991200,\"0.45999999999999996\"],[1797991920,\"0.95\"],[1797992640,\"0.95\"],[1797993360,\"4.625\"],[1797994080,\"0.95\"],[1797994800,\"0.45999999999999996\"],[1797995520,\"0.45999999999999996\"],[1797996240,\"0.95\"],[1797996960,\"0.48\"],[1797997680,\"0.45999999999999996\"],[1797998400,\"0.45999999999999996\"],[1797999120,\"0.45999999999999996\"],[1797999840,\"2.3499999999999996\"],[1798000560,\"4.625\"],[1798001280,\"0.45999999999999996\"],[1798002000,\"0.48\"],[1798002720,\"0.45999999999999996\"],[1798003440,\"0.45999999999999996\"],[1798004160,\"0.45999999999999996\"],[1798004880,\"0.45999999999999996\"],[1798005600,\"4.625\"],[1798006320,\"0.45999999999999996\"],[1798007040,\"0.48\"],[1798007760,\"0.45999999999999996\"],[1798008480,\"0.95\"],[1798009200,\"4.625\"],[1798009920,\"0.45999999999999996\"],[1798010640,\"0.45999999999999996\"],[1798011360,\"0.95\"],[1798012080,\"0.95\"],[1798012800,\"4.625\"],[1798013520,\"0.45999999999999996\"],[1798014240,\"4.625\"],[1798014960,\"0.95\"],[1798015680,\"0.95\"],[1798016400,\"0.45999999999999996\"],[1798017120,\"0.45999999999999996\"],[1798017840,\"0.45999999999999996\"],[1798018560,\"4.625\"],[1798019280,\"4.625\"],[1798020000,\"0.45999999999999996\"],[1798020720,\"2.2749999999999995\"],[1798021440,\"4.625\"],[1798022160,\"4.625\"],[1798022880,\"0.47\"],[1798023600,\"4.625\"],[1798024320,\"4.499999999999999\"]]},{\"metric\":{\"route\":\"/api/search\"},\"values\":[[1797937920,\"4.281249999999998\"],[1797938640,\"3.7499999999999973\"],[1797939360,\"4.166666666666665\"],[1797940080,\"3.625000000000001\"],[1797940800,\"4.083333333333333\"],[1797941520,\"3.916666666666665\"],[1797942240,\"3.9999999999999987\"],[1797942960,\"3.833333333333335\"],[1797943680,\"3.499999999999999\"],[1797944400,\"3.791666666666664\"],[1797945120,\"4.093749999999998\"],[1797945840,\"4.199999999999999\"],[1797946560,\"4.03125\"],[1797947280,\"3.968749999999999\"],[1797948000,\"3.968749999999999\"],[1797948720,\"3.7083333333333326\"],[1797949440,\"3.6249999999999982\"],[1797950160,\"3.968749999999999\"],[1797950880,\"3.9062499999999982\"],[1797951600,\"4.124999999999998\"],[1797952320,\"3.968749999999999\"],[1797953040,\"3.9062499999999982\"],[1797953760,\"4.124999999999998\"],[1797954480,\"4.099999999999999\"],[1797955200,\"4.124999999999998\"],[1797955920,\"3.937499999999999\"],[1797956640,\"3.9062499999999982\"],[1797957360,\"3.5833333333333326\"],[1797958080,\"3.8749999999999982\"],[1797958800,\"3.9062499999999982\"],[1797959520,\"3.968749999999999\"],[1797960240,\"3.9062499999999982\"],[1797960960,\"3.937499999999999\"],[1797961680,\"3.9062499999999982\"],[1797962400,\"3.968749999999999\"],[1797963120,\"3.666666666666665\"],[1797963840,\"3.968749999999999\"],[1797964560,\"3.9999999999999982\"],[1797965280,\"3.968749999999999\"],[1797966000,\"3.9999999999999982\"],[1797966720,\"4.074999999999999\"],[1797967440,\"4.03125\"],[1797968160,\"4.074999999999999\"],[1797968880,\"4.03125\"],[1797969600,\"4.093749999999998\"],[1797970320,\"3.968749999999999\"],[1797971040,\"4.125\"],[1797971760,\"3.968749999999999\"],[1797972480,\"3.8749999999999982\"],[1797973200,\"4.199999999999999\"],[1797973920,\"3.75\"],[1797974640,\"3.75\"],[1797975360,\"4.093749999999998\"],[1797976080,\"4.093749999999998\"],[1797976800,\"4.156249999999999\"],[1797977520,\"3.958333333333333\"],[1797978240,\"3.916666666666665\"],[1797978960,\"3.9999999999999987\"],[1797979680,\"3.9999999999999987\"],[1797980400,\"3.625000000000001\"],[1797981120,\"3.687499999999999\"],[1797981840,\"4.125\"],[1797982560,\"4.166666666666665\"],[1797983280,\"3.8124999999999996\"],[1797984000,\"3.8749999999999982\"],[1797984720,\"3.937499999999999\"],[1797985440,\"4.291666666666666\"],[1797986160,\"4.062499999999999\"],[1797986880,\"3.1249999999999987\"],[1797987600,\"4.125\"],[1797988320,\"3.3749999999999973\"],[1797989040,\"3.499999999999999\"],[1797989760,\"3.499999999999999\"],[1797990480,\"3.499999999999999\"],[1797991200,\"4.25\"],[1797991920,\"3.625000000000001\"],[1797992640,\"3.625000000000001\"],[1797993360,\"3.625000000000001\"],[1797994080,\"3.499999999999999\"],[1797994800,\"4.25\"],[1797995520,\"3.3749999999999973\"],[1797996240,\"4.25\"],[1797996960,\"3.3749999999999973\"],[1797997680,\"4.3125\"],[1797998400,\"4.125\"],[1797999120,\"4.187499999999998\"],[1797999840,\"4.3125\"],[1798000560,\"4.187499999999998\"],[1798001280,\"3.625000000000001\"],[1798002000,\"4.187499999999998\"],[1798002720,\"3.499999999999999\"],[1798003440,\"4.187499999999998\"],[1798004160,\"4.187499999999998\"],[1798004880,\"3.3749999999999973\"],[1798005600,\"4.187499999999998\"],[1798006320,\"3.499999999999999\"],[1798007040,\"4.187499999999998\"],[1798007760,\"4.187499999999998\"],[1798008480,\"4.187499999999998\"],[1798009200,\"4.458333333333332\"],[1798009920,\"3.499999999999999\"],[1798010640,\"4.187499999999998\"],[1798011360,\"4.25\"],[1798012080,\"4.187499999999998\"],[1798012800,\"4.25\"],[1798013520,\"4.25\"],[1798014240,\"3.499999999999999\"],[1798014960,\"3.625000000000001\"],[1798015680,\"4.458333333333332\"],[1798016400,\"4.187499999999998\"],[1798017120,\"4.187499999999998\"],[1798017840,\"3.3749999999999973\"],[1798018560,\"4.125\"],[1798019280,\"4.062499999999999\"],[1798020000,\"3.1249999999999987\"],[1798020720,\"3.1249999999999987\"],[1798021440,\"3.937499999999999\"],[1798022160,\"3.937499999999999\"],[1798022880,\"3.8124999999999996\"],[1798023600,\"3.8749999999999982\"],[1798024320,\"4.041666666666664\"]]}]},\"stats\":{\"seriesFetched\": \"24\",\"executionTimeMsec\":0}}",
+      "end": 1798024695,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"21\",\"query\":\"histogram_quantile(0.95, sum by (le, route) (rate({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_request_duration_seconds_bucket\\\"}[300000ms])))\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\",\"status\":\"200\"},\"values\":[[1797937920,\"0.10666666666666667\"],[1797938640,\"0.09666666666666666\"],[1797939360,\"0.09666666666666666\"],[1797940080,\"0.10333333333333333\"],[1797940800,\"0.10333333333333333\"],[1797941520,\"0.12666666666666668\"],[1797942240,\"0.11333333333333333\"],[1797942960,\"0.13333333333333333\"],[1797943680,\"0.12\"],[1797944400,\"0.14333333333333334\"],[1797945120,\"0.14\"],[1797945840,\"0.15\"],[1797946560,\"0.14666666666666667\"],[1797947280,\"0.15666666666666668\"],[1797948000,\"0.15333333333333332\"],[1797948720,\"0.15333333333333332\"],[1797949440,\"0.16\"],[1797950160,\"0.16\"],[1797950880,\"0.16666666666666666\"],[1797951600,\"0.16333333333333333\"],[1797952320,\"0.16\"],[1797953040,\"0.16666666666666666\"],[1797953760,\"0.16333333333333333\"],[1797954480,\"0.17333333333333334\"],[1797955200,\"0.16666666666666666\"],[1797955920,\"0.16\"],[1797956640,\"0.17\"],[1797957360,\"0.16333333333333333\"],[1797958080,\"0.17333333333333334\"],[1797958800,\"0.16666666666666666\"],[1797959520,\"0.16\"],[1797960240,\"0.16666666666666666\"],[1797960960,\"0.16333333333333333\"],[1797961680,\"0.16666666666666666\"],[1797962400,\"0.16333333333333333\"],[1797963120,\"0.15333333333333332\"],[1797963840,\"0.16\"],[1797964560,\"0.15333333333333332\"],[1797965280,\"0.16\"],[1797966000,\"0.15\"],[1797966720,\"0.17666666666666667\"],[1797967440,\"0.14666666666666667\"],[1797968160,\"0.17333333333333334\"],[1797968880,\"0.14666666666666667\"],[1797969600,\"0.13666666666666666\"],[1797970320,\"0.16\"],[1797971040,\"0.13333333333333333\"],[1797971760,\"0.15333333333333332\"],[1797972480,\"0.13\"],[1797973200,\"0.14666666666666667\"],[1797973920,\"0.14\"],[1797974640,\"0.14333333333333334\"],[1797975360,\"0.13666666666666666\"],[1797976080,\"0.13666666666666666\"],[1797976800,\"0.13\"],[1797977520,\"0.12333333333333334\"],[1797978240,\"0.12333333333333334\"],[1797978960,\"0.11333333333333333\"],[1797979680,\"0.11333333333333333\"],[1797980400,\"0.10666666666666667\"],[1797981120,\"0.1\"],[1797981840,\"0.1\"],[1797982560,\"0.09333333333333334\"],[1797983280,\"0.09333333333333334\"],[1797984000,\"0.08666666666666667\"],[1797984720,\"0.08\"],[1797985440,\"0.08\"],[1797986160,\"0.07333333333333333\"],[1797986880,\"0.07333333333333333\"],[1797987600,\"0.06666666666666667\"],[1797988320,\"0.06333333333333334\"],[1797989040,\"0.06\"],[1797989760,\"0.056666666666666664\"],[1797990480,\"0.056666666666666664\"],[1797991200,\"0.056666666666666664\"],[1797991920,\"0.05333333333333334\"],[1797992640,\"0.056666666666666664\"],[1797993360,\"0.05333333333333334\"],[1797994080,\"0.056666666666666664\"],[1797994800,\"0.05333333333333334\"],[1797995520,\"0.06333333333333334\"],[1797996240,\"0.05333333333333334\"],[1797996960,\"0.06333333333333334\"],[1797997680,\"0.05333333333333334\"],[1797998400,\"0.06333333333333334\"],[1797999120,\"0.06333333333333334\"],[1797999840,\"0.05\"],[1798000560,\"0.06\"],[1798001280,\"0.05333333333333334\"],[1798002000,\"0.06333333333333334\"],[1798002720,\"0.06\"],[1798003440,\"0.06333333333333334\"],[1798004160,\"0.06\"],[1798004880,\"0.06333333333333334\"],[1798005600,\"0.06\"],[1798006320,\"0.056666666666666664\"],[1798007040,\"0.06\"],[1798007760,\"0.06\"],[1798008480,\"0.06\"],[1798009200,\"0.056666666666666664\"],[1798009920,\"0.056666666666666664\"],[1798010640,\"0.06\"],[1798011360,\"0.056666666666666664\"],[1798012080,\"0.06\"],[1798012800,\"0.056666666666666664\"],[1798013520,\"0.05333333333333334\"],[1798014240,\"0.056666666666666664\"],[1798014960,\"0.056666666666666664\"],[1798015680,\"0.06\"],[1798016400,\"0.06\"],[1798017120,\"0.06\"],[1798017840,\"0.06333333333333334\"],[1798018560,\"0.06666666666666667\"],[1798019280,\"0.07333333333333333\"],[1798020000,\"0.07333333333333333\"],[1798020720,\"0.07333333333333333\"],[1798021440,\"0.08\"],[1798022160,\"0.08\"],[1798022880,\"0.08666666666666667\"],[1798023600,\"0.08666666666666667\"],[1798024320,\"0.10666666666666667\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"200\"},\"values\":[[1797937920,\"0.01\"],[1797938640,\"0.01\"],[1797939360,\"0.006666666666666667\"],[1797940080,\"0.006666666666666667\"],[1797940800,\"0.01\"],[1797941520,\"0.01\"],[1797942240,\"0.01\"],[1797942960,\"0.01\"],[1797943680,\"0.006666666666666667\"],[1797944400,\"0.013333333333333334\"],[1797945120,\"0.013333333333333334\"],[1797945840,\"0.013333333333333334\"],[1797946560,\"0.01\"],[1797947280,\"0.01\"],[1797948000,\"0.013333333333333334\"],[1797948720,\"0.01\"],[1797949440,\"0.013333333333333334\"],[1797950160,\"0.013333333333333334\"],[1797950880,\"0.01\"],[1797951600,\"0.01\"],[1797952320,\"0.01\"],[1797953040,\"0.01\"],[1797953760,\"0.01\"],[1797954480,\"0.01\"],[1797955200,\"0.01\"],[1797955920,\"0.013333333333333334\"],[1797956640,\"0.01\"],[1797957360,\"0.013333333333333334\"],[1797958080,\"0.01\"],[1797958800,\"0.01\"],[1797959520,\"0.01\"],[1797960240,\"0.01\"],[1797960960,\"0.01\"],[1797961680,\"0.01\"],[1797962400,\"0.01\"],[1797963120,\"0.01\"],[1797963840,\"0.01\"],[1797964560,\"0.01\"],[1797965280,\"0.01\"],[1797966000,\"0.01\"],[1797966720,\"0.01\"],[1797967440,\"0.01\"],[1797968160,\"0.01\"],[1797968880,\"0.01\"],[1797969600,\"0.01\"],[1797970320,\"0.01\"],[1797971040,\"0.01\"],[1797971760,\"0.01\"],[1797972480,\"0.01\"],[1797973200,\"0.013333333333333334\"],[1797973920,\"0.01\"],[1797974640,\"0.013333333333333334\"],[1797975360,\"0.01\"],[1797976080,\"0.013333333333333334\"],[1797976800,\"0.01\"],[1797977520,\"0.01\"],[1797978240,\"0.01\"],[1797978960,\"0.006666666666666667\"],[1797979680,\"0.01\"],[1797980400,\"0.006666666666666667\"],[1797981120,\"0.006666666666666667\"],[1797981840,\"0.006666666666666667\"],[1797982560,\"0.01\"],[1797983280,\"0.01\"],[1797984000,\"0.006666666666666667\"],[1797984720,\"0.006666666666666667\"],[1797985440,\"0.01\"],[1797986160,\"0.006666666666666667\"],[1797986880,\"0.006666666666666667\"],[1797987600,\"0.006666666666666667\"],[1797988320,\"0.006666666666666667\"],[1797989040,\"0.0033333333333333335\"],[1797989760,\"0.006666666666666667\"],[1797990480,\"0.006666666666666667\"],[1797991200,\"0.006666666666666667\"],[1797991920,\"0.0033333333333333335\"],[1797992640,\"0.006666666666666667\"],[1797993360,\"0.006666666666666667\"],[1797994080,\"0.0033333333333333335\"],[1797994800,\"0.006666666666666667\"],[1797995520,\"0.006666666666666667\"],[1797996240,\"0.006666666666666667\"],[1797996960,\"0.0033333333333333335\"],[1797997680,\"0.006666666666666667\"],[1797998400,\"0.006666666666666667\"],[1797999120,\"0.006666666666666667\"],[1797999840,\"0.006666666666666667\"],[1798000560,\"0.006666666666666667\"],[1798001280,\"0.006666666666666667\"],[1798002000,\"0.0033333333333333335\"],[1798002720,\"0.006666666666666667\"],[1798003440,\"0.006666666666666667\"],[1798004160,\"0.006666666666666667\"],[1798004880,\"0.006666666666666667\"],[1798005600,\"0.006666666666666667\"],[1798006320,\"0.006666666666666667\"],[1798007040,\"0.0033333333333333335\"],[1798007760,\"0.006666666666666667\"],[1798008480,\"0.0033333333333333335\"],[1798009200,\"0.006666666666666667\"],[1798009920,\"0.006666666666666667\"],[1798010640,\"0.006666666666666667\"],[1798011360,\"0.0033333333333333335\"],[1798012080,\"0.006666666666666667\"],[1798012800,\"0.006666666666666667\"],[1798013520,\"0.006666666666666667\"],[1798014240,\"0.006666666666666667\"],[1798014960,\"0.0033333333333333335\"],[1798015680,\"0.006666666666666667\"],[1798016400,\"0.0033333333333333335\"],[1798017120,\"0.006666666666666667\"],[1798017840,\"0.006666666666666667\"],[1798018560,\"0.006666666666666667\"],[1798019280,\"0.006666666666666667\"],[1798020000,\"0.006666666666666667\"],[1798020720,\"0.01\"],[1798021440,\"0.006666666666666667\"],[1798022160,\"0.006666666666666667\"],[1798022880,\"0.01\"],[1798023600,\"0.006666666666666667\"],[1798024320,\"0.01\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"500\"},\"values\":[[1797937920,\"0.0033333333333333335\"],[1797938640,\"0.0033333333333333335\"],[1797939360,\"0\"],[1797940080,\"0.0033333333333333335\"],[1797940800,\"0.0033333333333333335\"],[1797941520,\"0.0033333333333333335\"],[1797942240,\"0.0033333333333333335\"],[1797942960,\"0.0033333333333333335\"],[1797943680,\"0.006666666666666667\"],[1797944400,\"0.006666666666666667\"],[1797945120,\"0.0033333333333333335\"],[1797945840,\"0.006666666666666667\"],[1797946560,\"0.0033333333333333335\"],[1797947280,\"0.0033333333333333335\"],[1797948000,\"0.006666666666666667\"],[1797948720,\"0.006666666666666667\"],[1797949440,\"0.01\"],[1797950160,\"0.006666666666666667\"],[1797950880,\"0.01\"],[1797951600,\"0.006666666666666667\"],[1797952320,\"0.006666666666666667\"],[1797953040,\"0.01\"],[1797953760,\"0.006666666666666667\"],[1797954480,\"0.006666666666666667\"],[1797955200,\"0.01\"],[1797955920,\"0.01\"],[1797956640,\"0.006666666666666667\"],[1797957360,\"0.006666666666666667\"],[1797958080,\"0.01\"],[1797958800,\"0.01\"],[1797959520,\"0.01\"],[1797960240,\"0.006666666666666667\"],[1797960960,\"0.006666666666666667\"],[1797961680,\"0.006666666666666667\"],[1797962400,\"0.006666666666666667\"],[1797963120,\"0.006666666666666667\"],[1797963840,\"0.006666666666666667\"],[1797964560,\"0.006666666666666667\"],[1797965280,\"0.006666666666666667\"],[1797966000,\"0.01\"],[1797966720,\"0.006666666666666667\"],[1797967440,\"0.006666666666666667\"],[1797968160,\"0.006666666666666667\"],[1797968880,\"0.006666666666666667\"],[1797969600,\"0.006666666666666667\"],[1797970320,\"0.006666666666666667\"],[1797971040,\"0.0033333333333333335\"],[1797971760,\"0.006666666666666667\"],[1797972480,\"0.006666666666666667\"],[1797973200,\"0.0033333333333333335\"],[1797973920,\"0.0033333333333333335\"],[1797974640,\"0.006666666666666667\"],[1797975360,\"0.0033333333333333335\"],[1797976080,\"0.0033333333333333335\"],[1797976800,\"0.006666666666666667\"],[1797977520,\"0.0033333333333333335\"],[1797978240,\"0.0033333333333333335\"],[1797978960,\"0.0033333333333333335\"],[1797979680,\"0.0033333333333333335\"],[1797980400,\"0.0033333333333333335\"],[1797981120,\"0.0033333333333333335\"],[1797981840,\"0\"],[1797982560,\"0.0033333333333333335\"],[1797983280,\"0\"],[1797984000,\"0\"],[1797984720,\"0\"],[1797985440,\"0.0033333333333333335\"],[1797986160,\"0\"],[1797986880,\"0\"],[1797987600,\"0\"],[1797988320,\"0\"],[1797989040,\"0\"],[1797989760,\"0.0033333333333333335\"],[1797990480,\"0\"],[1797991200,\"0\"],[1797991920,\"0\"],[1797992640,\"0\"],[1797993360,\"0.0033333333333333335\"],[1797994080,\"0\"],[1797994800,\"0\"],[1797995520,\"0\"],[1797996240,\"0\"],[1797996960,\"0.0033333333333333335\"],[1797997680,\"0\"],[1797998400,\"0\"],[1797999120,\"0\"],[1797999840,\"0\"],[1798000560,\"0.0033333333333333335\"],[1798001280,\"0\"],[1798002000,\"0.0033333333333333335\"],[1798002720,\"0\"],[1798003440,\"0\"],[1798004160,\"0\"],[1798004880,\"0\"],[1798005600,\"0.0033333333333333335\"],[1798006320,\"0\"],[1798007040,\"0\"],[1798007760,\"0\"],[1798008480,\"0\"],[1798009200,\"0.0033333333333333335\"],[1798009920,\"0\"],[1798010640,\"0\"],[1798011360,\"0\"],[1798012080,\"0\"],[1798012800,\"0.0033333333333333335\"],[1798013520,\"0\"],[1798014240,\"0.0033333333333333335\"],[1798014960,\"0\"],[1798015680,\"0\"],[1798016400,\"0\"],[1798017120,\"0\"],[1798017840,\"0\"],[1798018560,\"0.0033333333333333335\"],[1798019280,\"0.0033333333333333335\"],[1798020000,\"0\"],[1798020720,\"0\"],[1798021440,\"0.0033333333333333335\"],[1798022160,\"0.0033333333333333335\"],[1798022880,\"0\"],[1798023600,\"0.0033333333333333335\"],[1798024320,\"0.0033333333333333335\"]]},{\"metric\":{\"route\":\"/api/search\",\"status\":\"200\"},\"values\":[[1797937920,\"0.07666666666666666\"],[1797938640,\"0.06666666666666667\"],[1797939360,\"0.06666666666666667\"],[1797940080,\"0.07333333333333333\"],[1797940800,\"0.07333333333333333\"],[1797941520,\"0.08666666666666667\"],[1797942240,\"0.08\"],[1797942960,\"0.09333333333333334\"],[1797943680,\"0.08\"],[1797944400,\"0.09666666666666666\"],[1797945120,\"0.09666666666666666\"],[1797945840,\"0.10666666666666667\"],[1797946560,\"0.10333333333333333\"],[1797947280,\"0.11\"],[1797948000,\"0.11\"],[1797948720,\"0.10333333333333333\"],[1797949440,\"0.11\"],[1797950160,\"0.11\"],[1797950880,\"0.11666666666666667\"],[1797951600,\"0.11666666666666667\"],[1797952320,\"0.11\"],[1797953040,\"0.11666666666666667\"],[1797953760,\"0.11666666666666667\"],[1797954480,\"0.12\"],[1797955200,\"0.11666666666666667\"],[1797955920,\"0.11333333333333333\"],[1797956640,\"0.11666666666666667\"],[1797957360,\"0.11333333333333333\"],[1797958080,\"0.12\"],[1797958800,\"0.11666666666666667\"],[1797959520,\"0.11\"],[1797960240,\"0.11666666666666667\"],[1797960960,\"0.11333333333333333\"],[1797961680,\"0.11666666666666667\"],[1797962400,\"0.11\"],[1797963120,\"0.10666666666666667\"],[1797963840,\"0.11\"],[1797964560,\"0.10666666666666667\"],[1797965280,\"0.11\"],[1797966000,\"0.10666666666666667\"],[1797966720,\"0.12333333333333334\"],[1797967440,\"0.10333333333333333\"],[1797968160,\"0.12333333333333334\"],[1797968880,\"0.10333333333333333\"],[1797969600,\"0.09666666666666666\"],[1797970320,\"0.11\"],[1797971040,\"0.09333333333333334\"],[1797971760,\"0.11\"],[1797972480,\"0.09\"],[1797973200,\"0.10666666666666667\"],[1797973920,\"0.1\"],[1797974640,\"0.1\"],[1797975360,\"0.09666666666666666\"],[1797976080,\"0.09666666666666666\"],[1797976800,\"0.09\"],[1797977520,\"0.08333333333333333\"],[1797978240,\"0.08666666666666667\"],[1797978960,\"0.08\"],[1797979680,\"0.08\"],[1797980400,\"0.07333333333333333\"],[1797981120,\"0.07\"],[1797981840,\"0.07\"],[1797982560,\"0.06666666666666667\"],[1797983280,\"0.06333333333333334\"],[1797984000,\"0.06\"],[1797984720,\"0.056666666666666664\"],[1797985440,\"0.056666666666666664\"],[1797986160,\"0.05\"],[1797986880,\"0.05\"],[1797987600,\"0.04666666666666667\"],[1797988320,\"0.043333333333333335\"],[1797989040,\"0.04\"],[1797989760,\"0.04\"],[1797990480,\"0.04\"],[1797991200,\"0.04\"],[1797991920,\"0.03666666666666667\"],[1797992640,\"0.03666666666666667\"],[1797993360,\"0.03666666666666667\"],[1797994080,\"0.04\"],[1797994800,\"0.04\"],[1797995520,\"0.043333333333333335\"],[1797996240,\"0.04\"],[1797996960,\"0.043333333333333335\"],[1797997680,\"0.03666666666666667\"],[1797998400,\"0.04666666666666667\"],[1797999120,\"0.043333333333333335\"],[1797999840,\"0.03666666666666667\"],[1798000560,\"0.043333333333333335\"],[1798001280,\"0.03666666666666667\"],[1798002000,\"0.043333333333333335\"],[1798002720,\"0.04\"],[1798003440,\"0.043333333333333335\"],[1798004160,\"0.043333333333333335\"],[1798004880,\"0.043333333333333335\"],[1798005600,\"0.043333333333333335\"],[1798006320,\"0.04\"],[1798007040,\"0.043333333333333335\"],[1798007760,\"0.043333333333333335\"],[1798008480,\"0.043333333333333335\"],[1798009200,\"0.043333333333333335\"],[1798009920,\"0.04\"],[1798010640,\"0.043333333333333335\"],[1798011360,\"0.04\"],[1798012080,\"0.043333333333333335\"],[1798012800,\"0.04\"],[1798013520,\"0.04\"],[1798014240,\"0.04\"],[1798014960,\"0.03666666666666667\"],[1798015680,\"0.043333333333333335\"],[1798016400,\"0.043333333333333335\"],[1798017120,\"0.043333333333333335\"],[1798017840,\"0.043333333333333335\"],[1798018560,\"0.04666666666666667\"],[1798019280,\"0.05\"],[1798020000,\"0.05\"],[1798020720,\"0.05\"],[1798021440,\"0.056666666666666664\"],[1798022160,\"0.056666666666666664\"],[1798022880,\"0.06333333333333334\"],[1798023600,\"0.06\"],[1798024320,\"0.07666666666666666\"]]}]},\"stats\":{\"seriesFetched\": \"4\",\"executionTimeMsec\":0}}",
+      "end": 1798024696,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"51\",\"query\":\"sum by (route, status) (rate({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_requests_total\\\"}[300000ms]))\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"job\":\"default/panfold\"},\"values\":[[1797937920,\"0.8\"],[1797938640,\"0.85\"],[1797939360,\"0.85\"],[1797940080,\"0.85\"],[1797940800,\"0.9\"],[1797941520,\"0.9\"],[1797942240,\"0.9\"],[1797942960,\"0.95\"],[1797943680,\"0.95\"],[1797944400,\"0.95\"],[1797945120,\"0.95\"],[1797945840,\"1\"],[1797946560,\"1\"],[1797947280,\"1\"],[1797948000,\"1\"],[1797948720,\"1\"],[1797949440,\"1\"],[1797950160,\"1\"],[1797950880,\"1\"],[1797951600,\"1\"],[1797952320,\"1\"],[1797953040,\"1\"],[1797953760,\"1\"],[1797954480,\"1\"],[1797955200,\"1\"],[1797955920,\"1\"],[1797956640,\"1\"],[1797957360,\"1\"],[1797958080,\"1\"],[1797958800,\"1\"],[1797959520,\"1\"],[1797960240,\"1\"],[1797960960,\"1\"],[1797961680,\"1\"],[1797962400,\"1\"],[1797963120,\"1\"],[1797963840,\"1\"],[1797964560,\"1\"],[1797965280,\"1\"],[1797966000,\"1\"],[1797966720,\"1\"],[1797967440,\"1\"],[1797968160,\"1\"],[1797968880,\"1\"],[1797969600,\"1\"],[1797970320,\"1\"],[1797971040,\"1\"],[1797971760,\"1\"],[1797972480,\"1\"],[1797973200,\"1\"],[1797973920,\"1\"],[1797974640,\"0.95\"],[1797975360,\"0.95\"],[1797976080,\"0.95\"],[1797976800,\"0.9\"],[1797977520,\"0.9\"],[1797978240,\"0.9\"],[1797978960,\"0.9\"],[1797979680,\"0.85\"],[1797980400,\"0.85\"],[1797981120,\"0.85\"],[1797981840,\"0.8\"],[1797982560,\"0.8\"],[1797983280,\"0.8\"],[1797984000,\"0.75\"],[1797984720,\"0.75\"],[1797985440,\"0.75\"],[1797986160,\"0.7\"],[1797986880,\"0.7\"],[1797987600,\"0.7\"],[1797988320,\"0.7\"],[1797989040,\"0.65\"],[1797989760,\"0.65\"],[1797990480,\"0.65\"],[1797991200,\"0.65\"],[1797991920,\"0.65\"],[1797992640,\"0.65\"],[1797993360,\"0.65\"],[1797994080,\"0.65\"],[1797994800,\"0.65\"],[1797995520,\"0.65\"],[1797996240,\"0.65\"],[1797996960,\"0.65\"],[1797997680,\"0.65\"],[1797998400,\"0.65\"],[1797999120,\"0.65\"],[1797999840,\"0.65\"],[1798000560,\"0.65\"],[1798001280,\"0.65\"],[1798002000,\"0.65\"],[1798002720,\"0.65\"],[1798003440,\"0.65\"],[1798004160,\"0.65\"],[1798004880,\"0.65\"],[1798005600,\"0.65\"],[1798006320,\"0.65\"],[1798007040,\"0.65\"],[1798007760,\"0.65\"],[1798008480,\"0.65\"],[1798009200,\"0.65\"],[1798009920,\"0.65\"],[1798010640,\"0.65\"],[1798011360,\"0.65\"],[1798012080,\"0.65\"],[1798012800,\"0.65\"],[1798013520,\"0.65\"],[1798014240,\"0.65\"],[1798014960,\"0.65\"],[1798015680,\"0.65\"],[1798016400,\"0.65\"],[1798017120,\"0.65\"],[1798017840,\"0.7\"],[1798018560,\"0.7\"],[1798019280,\"0.7\"],[1798020000,\"0.75\"],[1798020720,\"0.75\"],[1798021440,\"0.75\"],[1798022160,\"0.75\"],[1798022880,\"0.8\"],[1798023600,\"0.8\"],[1798024320,\"0.8\"]]}]},\"stats\":{\"seriesFetched\": \"2\",\"executionTimeMsec\":4}}",
+      "end": 1798024696,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"21\",\"query\":\"({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_database_connections_in_use\\\"}) / ({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_database_connections_max\\\"})\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"__name__\":\"panfold_cpu_ratio\",\"job\":\"default/panfold\"},\"values\":[[1797937920,\"0.44367368334\"],[1797938640,\"0.462649622336\"],[1797939360,\"0.475275165397\"],[1797940080,\"0.494115781995\"],[1797940800,\"0.506576193385\"],[1797941520,\"0.518928908775\"],[1797942240,\"0.537204681856\"],[1797942960,\"0.549185841564\"],[1797943680,\"0.566796540059\"],[1797944400,\"0.578263720163\"],[1797945120,\"0.589486742987\"],[1797945840,\"0.60581688642\"],[1797946560,\"0.616337166542\"],[1797947280,\"0.631517806933\"],[1797948000,\"0.641210286379\"],[1797948720,\"0.650538786177\"],[1797949440,\"0.663810427675\"],[1797950160,\"0.672152888504\"],[1797950880,\"0.683868935237\"],[1797951600,\"0.691126187568\"],[1797952320,\"0.697924442495\"],[1797953040,\"0.707233141621\"],[1797953760,\"0.71282925824\"],[1797954480,\"0.720282282092\"],[1797955200,\"0.724609737553\"],[1797955920,\"0.728414457772\"],[1797956640,\"0.733125842065\"],[1797957360,\"0.735594248373\"],[1797958080,\"0.738276338084\"],[1797958800,\"0.739379087739\"],[1797959520,\"0.739930987853\"],[1797960240,\"0.739723984258\"],[1797960960,\"0.738896462446\"],[1797961680,\"0.736624838035\"],[1797962400,\"0.734427731317\"],[1797963120,\"0.731689200246\"],[1797963840,\"0.726577915717\"],[1797964560,\"0.722510860028\"],[1797965280,\"0.715440328944\"],[1797966000,\"0.710093095044\"],[1797966720,\"0.704250759155\"],[1797967440,\"0.694583519286\"],[1797968160,\"0.687554092844\"],[1797968880,\"0.676166500097\"],[1797969600,\"0.668033544169\"],[1797970320,\"0.659485548997\"],[1797971040,\"0.645921160208\"],[1797971760,\"0.636408406809\"],[1797972480,\"0.621479798025\"],[1797973200,\"0.611115367576\"],[1797973920,\"0.600444244866\"],[1797974640,\"0.583907097838\"],[1797975360,\"0.572559295905\"],[1797976080,\"0.555107031102\"],[1797976800,\"0.543217444938\"],[1797977520,\"0.531150414069\"],[1797978240,\"0.512767488042\"],[1797978960,\"0.500357971523\"],[1797979680,\"0.481571393707\"],[1797980400,\"0.468966907477\"],[1797981120,\"0.45632631666\"],[1797981840,\"0.437350377664\"],[1797982560,\"0.424724834603\"],[1797983280,\"0.405884218005\"],[1797984000,\"0.393423806615\"],[1797984720,\"0.3810710912254\"],[1797985440,\"0.362795318144\"],[1797986160,\"0.35081415843555\"],[1797986880,\"0.333203459941\"],[1797987600,\"0.32173627983648\"],[1797988320,\"0.31051325701337\"],[1797989040,\"0.29418311357942\"],[1797989760,\"0.283662833458\"],[1797990480,\"0.276\"],[1797991200,\"0.276\"],[1797991920,\"0.276\"],[1797992640,\"0.276\"],[1797993360,\"0.276\"],[1797994080,\"0.276\"],[1797994800,\"0.276\"],[1797995520,\"0.276\"],[1797996240,\"0.276\"],[1797996960,\"0.276\"],[1797997680,\"0.276\"],[1797998400,\"0.276\"],[1797999120,\"0.276\"],[1797999840,\"0.276\"],[1798000560,\"0.276\"],[1798001280,\"0.276\"],[1798002000,\"0.276\"],[1798002720,\"0.276\"],[1798003440,\"0.276\"],[1798004160,\"0.276\"],[1798004880,\"0.276\"],[1798005600,\"0.276\"],[1798006320,\"0.276\"],[1798007040,\"0.276\"],[1798007760,\"0.276\"],[1798008480,\"0.276\"],[1798009200,\"0.276\"],[1798009920,\"0.276\"],[1798010640,\"0.276\"],[1798011360,\"0.276\"],[1798012080,\"0.276\"],[1798012800,\"0.276\"],[1798013520,\"0.276\"],[1798014240,\"0.276\"],[1798014960,\"0.276\"],[1798015680,\"0.27852020197456\"],[1798016400,\"0.28888463242431\"],[1798017120,\"0.29955575513344\"],[1798017840,\"0.316092902162\"],[1798018560,\"0.327440704095\"],[1798019280,\"0.344892968898\"],[1798020000,\"0.356782555062\"],[1798020720,\"0.368849585931\"],[1798021440,\"0.387232511958\"],[1798022160,\"0.39964202847659\"],[1798022880,\"0.418428606293\"],[1798023600,\"0.431033092523\"],[1798024320,\"0.44367368334\"]]}]},\"stats\":{\"seriesFetched\": \"1\",\"executionTimeMsec\":1}}",
+      "end": 1798024697,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"21\",\"query\":\"{job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_cpu_ratio\\\"}\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\"},\"values\":[[1797937920,\"0.2866666666666665\"],[1797938640,\"0.3066666666666662\"],[1797939360,\"0.3066666666666662\"],[1797940080,\"0.2933333333333332\"],[1797940800,\"0.3899999999999997\"],[1797941520,\"0.38\"],[1797942240,\"0.4066666666666664\"],[1797942960,\"0.3666666666666659\"],[1797943680,\"0.39333333333333287\"],[1797944400,\"0.38499999999999934\"],[1797945120,\"0.3533333333333337\"],[1797945840,\"0.31999999999999984\"],[1797946560,\"0.28000000000000014\"],[1797947280,\"0.2650000000000001\"],[1797948000,\"0.32666666666666544\"],[1797948720,\"0.39599999999999946\"],[1797949440,\"0.35999999999999965\"],[1797950160,\"0.3879999999999997\"],[1797950880,\"0.34999999999999987\"],[1797951600,\"0.3549999999999993\"],[1797952320,\"0.3879999999999997\"],[1797953040,\"0.2500000000000001\"],[1797953760,\"0.3549999999999993\"],[1797954480,\"0.33999999999999936\"],[1797955200,\"0.30000000000000004\"],[1797955920,\"0.25999999999999984\"],[1797956640,\"0.3450000000000005\"],[1797957360,\"0.3066666666666659\"],[1797958080,\"0.37199999999999966\"],[1797958800,\"0.34999999999999987\"],[1797959520,\"0.30799999999999983\"],[1797960240,\"0.30000000000000004\"],[1797960960,\"0.38399999999999945\"],[1797961680,\"0.30000000000000004\"],[1797962400,\"0.4549999999999992\"],[1797963120,\"0.26999999999999913\"],[1797963840,\"0.35999999999999965\"],[1797964560,\"0.3159999999999996\"],[1797965280,\"0.3879999999999997\"],[1797966000,\"0.31999999999999984\"],[1797966720,\"0.3349999999999999\"],[1797967440,\"0.28000000000000014\"],[1797968160,\"0.2919999999999996\"],[1797968880,\"0.34\"],[1797969600,\"0.29499999999999993\"],[1797970320,\"0.30799999999999983\"],[1797971040,\"0.3666666666666659\"],[1797971760,\"0.26999999999999913\"],[1797972480,\"0.30499999999999994\"],[1797973200,\"0.28000000000000014\"],[1797973920,\"0.28999999999999987\"],[1797974640,\"0.38499999999999934\"],[1797975360,\"0.35999999999999976\"],[1797976080,\"0.35999999999999976\"],[1797976800,\"0.37333333333333296\"],[1797977520,\"0.38666666666666694\"],[1797978240,\"0.38666666666666694\"],[1797978960,\"0.2733333333333332\"],[1797979680,\"0.2733333333333332\"],[1797980400,\"0.2866666666666665\"],[1797981120,\"0.40000000000000024\"],[1797981840,\"0.40000000000000024\"],[1797982560,\"0.22000000000000008\"],[1797983280,\"0.4200000000000006\"],[1797984000,\"0.23999999999999955\"],[1797984720,\"0.25999999999999984\"],[1797985440,\"0.3399999999999998\"],[1797986160,\"0.4599999999999995\"],[1797986880,\"0.4599999999999995\"],[1797987600,\"0.2999999999999996\"],[1797988320,\"0.30999999999999994\"],[1797989040,\"0.13999999999999976\"],[1797989760,\"0.32999999999999985\"],[1797990480,\"0.32999999999999985\"],[1797991200,\"0.32999999999999985\"],[1797991920,\"0.33999999999999975\"],[1797992640,\"0.5749999999999992\"],[1797993360,\"0.1799999999999995\"],[1797994080,\"0.32999999999999985\"],[1797994800,\"0.5999999999999994\"],[1797995520,\"0.5250000000000004\"],[1797996240,\"0.33999999999999975\"],[1797996960,\"0.30999999999999994\"],[1797997680,\"0.33999999999999975\"],[1797998400,\"0.30999999999999994\"],[1797999120,\"0.5250000000000004\"],[1797999840,\"0.1999999999999998\"],[1798000560,\"0.13999999999999976\"],[1798001280,\"0.33999999999999975\"],[1798002000,\"0.5250000000000004\"],[1798002720,\"0.5499999999999997\"],[1798003440,\"0.30999999999999994\"],[1798004160,\"0.31999999999999973\"],[1798004880,\"0.30999999999999994\"],[1798005600,\"0.31999999999999973\"],[1798006320,\"0.32999999999999985\"],[1798007040,\"0.13999999999999976\"],[1798007760,\"0.5499999999999997\"],[1798008480,\"0.31999999999999973\"],[1798009200,\"0.31999999999999973\"],[1798009920,\"0.32999999999999985\"],[1798010640,\"0.31999999999999973\"],[1798011360,\"0.32999999999999985\"],[1798012080,\"0.31999999999999973\"],[1798012800,\"0.15999999999999934\"],[1798013520,\"0.1799999999999995\"],[1798014240,\"0.32999999999999985\"],[1798014960,\"0.5749999999999992\"],[1798015680,\"0.5499999999999997\"],[1798016400,\"0.5499999999999997\"],[1798017120,\"0.5499999999999997\"],[1798017840,\"0.2999999999999996\"],[1798018560,\"0.36666666666666636\"],[1798019280,\"0.3533333333333333\"],[1798020000,\"0.4599999999999995\"],[1798020720,\"0.3533333333333333\"],[1798021440,\"0.25999999999999984\"],[1798022160,\"0.25999999999999984\"],[1798022880,\"0.23999999999999955\"],[1798023600,\"0.23999999999999955\"],[1798024320,\"0.41999999999999993\"]]},{\"metric\":{\"route\":\"/api/checkout\"},\"values\":[[1797937920,\"4.499999999999999\"],[1797938640,\"4.499999999999999\"],[1797939360,\"0.9249999999999999\"],[1797940080,\"0.47\"],[1797940800,\"4.499999999999999\"],[1797941520,\"4.499999999999999\"],[1797942240,\"4.499999999999999\"],[1797942960,\"4.499999999999999\"],[1797943680,\"4.499999999999999\"],[1797944400,\"4.625\"],[1797945120,\"4.374999999999998\"],[1797945840,\"4.625\"],[1797946560,\"4.499999999999999\"],[1797947280,\"4.499999999999999\"],[1797948000,\"4.625\"],[1797948720,\"4.687499999999999\"],[1797949440,\"4.708333333333334\"],[1797950160,\"4.625\"],[1797950880,\"4.75\"],[1797951600,\"4.374999999999998\"],[1797952320,\"4.374999999999998\"],[1797953040,\"4.75\"],[1797953760,\"4.687499999999999\"],[1797954480,\"4.687499999999999\"],[1797955200,\"4.75\"],[1797955920,\"4.708333333333334\"],[1797956640,\"4.687499999999999\"],[1797957360,\"4.625\"],[1797958080,\"4.75\"],[1797958800,\"4.75\"],[1797959520,\"4.75\"],[1797960240,\"4.687499999999999\"],[1797960960,\"4.687499999999999\"],[1797961680,\"4.687499999999999\"],[1797962400,\"4.687499999999999\"],[1797963120,\"4.687499999999999\"],[1797963840,\"4.687499999999999\"],[1797964560,\"4.687499999999999\"],[1797965280,\"4.687499999999999\"],[1797966000,\"4.75\"],[1797966720,\"4.687499999999999\"],[1797967440,\"4.687499999999999\"],[1797968160,\"4.374999999999998\"],[1797968880,\"4.687499999999999\"],[1797969600,\"4.687499999999999\"],[1797970320,\"4.687499999999999\"],[1797971040,\"4.499999999999999\"],[1797971760,\"4.374999999999998\"],[1797972480,\"4.687499999999999\"],[1797973200,\"4.374999999999998\"],[1797973920,\"4.499999999999999\"],[1797974640,\"4.625\"],[1797975360,\"0.8999999999999999\"],[1797976080,\"4.374999999999998\"],[1797976800,\"4.687499999999999\"],[1797977520,\"4.499999999999999\"],[1797978240,\"4.499999999999999\"],[1797978960,\"0.47\"],[1797979680,\"4.499999999999999\"],[1797980400,\"0.9249999999999999\"],[1797981120,\"0.47\"],[1797981840,\"0.45999999999999996\"],[1797982560,\"4.499999999999999\"],[1797983280,\"0.9249999999999999\"],[1797984000,\"0.47\"],[1797984720,\"0.45999999999999996\"],[1797985440,\"4.499999999999999\"],[1797986160,\"0.45999999999999996\"],[1797986880,\"0.45999999999999996\"],[1797987600,\"0.45999999999999996\"],[1797988320,\"0.95\"],[1797989040,\"0.48\"],[1797989760,\"4.625\"],[1797990480,\"0.95\"],[1797991200,\"0.45999999999999996\"],[1797991920,\"0.95\"],[1797992640,\"0.95\"],[1797993360,\"4.625\"],[1797994080,\"0.95\"],[1797994800,\"0.45999999999999996\"],[1797995520,\"0.45999999999999996\"],[1797996240,\"0.95\"],[1797996960,\"0.48\"],[1797997680,\"0.45999999999999996\"],[1797998400,\"0.45999999999999996\"],[1797999120,\"0.45999999999999996\"],[1797999840,\"2.3499999999999996\"],[1798000560,\"4.625\"],[1798001280,\"0.45999999999999996\"],[1798002000,\"0.48\"],[1798002720,\"0.45999999999999996\"],[1798003440,\"0.45999999999999996\"],[1798004160,\"0.45999999999999996\"],[1798004880,\"0.45999999999999996\"],[1798005600,\"4.625\"],[1798006320,\"0.45999999999999996\"],[1798007040,\"0.48\"],[1798007760,\"0.45999999999999996\"],[1798008480,\"0.95\"],[1798009200,\"4.625\"],[1798009920,\"0.45999999999999996\"],[1798010640,\"0.45999999999999996\"],[1798011360,\"0.95\"],[1798012080,\"0.95\"],[1798012800,\"4.625\"],[1798013520,\"0.45999999999999996\"],[1798014240,\"4.625\"],[1798014960,\"0.95\"],[1798015680,\"0.95\"],[1798016400,\"0.45999999999999996\"],[1798017120,\"0.45999999999999996\"],[1798017840,\"0.45999999999999996\"],[1798018560,\"4.625\"],[1798019280,\"4.625\"],[1798020000,\"0.45999999999999996\"],[1798020720,\"2.2749999999999995\"],[1798021440,\"4.625\"],[1798022160,\"4.625\"],[1798022880,\"0.47\"],[1798023600,\"4.625\"],[1798024320,\"4.499999999999999\"]]},{\"metric\":{\"route\":\"/api/search\"},\"values\":[[1797937920,\"4.281249999999998\"],[1797938640,\"3.7499999999999973\"],[1797939360,\"4.166666666666665\"],[1797940080,\"3.625000000000001\"],[1797940800,\"4.083333333333333\"],[1797941520,\"3.916666666666665\"],[1797942240,\"3.9999999999999987\"],[1797942960,\"3.833333333333335\"],[1797943680,\"3.499999999999999\"],[1797944400,\"3.791666666666664\"],[1797945120,\"4.093749999999998\"],[1797945840,\"4.199999999999999\"],[1797946560,\"4.03125\"],[1797947280,\"3.968749999999999\"],[1797948000,\"3.968749999999999\"],[1797948720,\"3.7083333333333326\"],[1797949440,\"3.6249999999999982\"],[1797950160,\"3.968749999999999\"],[1797950880,\"3.9062499999999982\"],[1797951600,\"4.124999999999998\"],[1797952320,\"3.968749999999999\"],[1797953040,\"3.9062499999999982\"],[1797953760,\"4.124999999999998\"],[1797954480,\"4.099999999999999\"],[1797955200,\"4.124999999999998\"],[1797955920,\"3.937499999999999\"],[1797956640,\"3.9062499999999982\"],[1797957360,\"3.5833333333333326\"],[1797958080,\"3.8749999999999982\"],[1797958800,\"3.9062499999999982\"],[1797959520,\"3.968749999999999\"],[1797960240,\"3.9062499999999982\"],[1797960960,\"3.937499999999999\"],[1797961680,\"3.9062499999999982\"],[1797962400,\"3.968749999999999\"],[1797963120,\"3.666666666666665\"],[1797963840,\"3.968749999999999\"],[1797964560,\"3.9999999999999982\"],[1797965280,\"3.968749999999999\"],[1797966000,\"3.9999999999999982\"],[1797966720,\"4.074999999999999\"],[1797967440,\"4.03125\"],[1797968160,\"4.074999999999999\"],[1797968880,\"4.03125\"],[1797969600,\"4.093749999999998\"],[1797970320,\"3.968749999999999\"],[1797971040,\"4.125\"],[1797971760,\"3.968749999999999\"],[1797972480,\"3.8749999999999982\"],[1797973200,\"4.199999999999999\"],[1797973920,\"3.75\"],[1797974640,\"3.75\"],[1797975360,\"4.093749999999998\"],[1797976080,\"4.093749999999998\"],[1797976800,\"4.156249999999999\"],[1797977520,\"3.958333333333333\"],[1797978240,\"3.916666666666665\"],[1797978960,\"3.9999999999999987\"],[1797979680,\"3.9999999999999987\"],[1797980400,\"3.625000000000001\"],[1797981120,\"3.687499999999999\"],[1797981840,\"4.125\"],[1797982560,\"4.166666666666665\"],[1797983280,\"3.8124999999999996\"],[1797984000,\"3.8749999999999982\"],[1797984720,\"3.937499999999999\"],[1797985440,\"4.291666666666666\"],[1797986160,\"4.062499999999999\"],[1797986880,\"3.1249999999999987\"],[1797987600,\"4.125\"],[1797988320,\"3.3749999999999973\"],[1797989040,\"3.499999999999999\"],[1797989760,\"3.499999999999999\"],[1797990480,\"3.499999999999999\"],[1797991200,\"4.25\"],[1797991920,\"3.625000000000001\"],[1797992640,\"3.625000000000001\"],[1797993360,\"3.625000000000001\"],[1797994080,\"3.499999999999999\"],[1797994800,\"4.25\"],[1797995520,\"3.3749999999999973\"],[1797996240,\"4.25\"],[1797996960,\"3.3749999999999973\"],[1797997680,\"4.3125\"],[1797998400,\"4.125\"],[1797999120,\"4.187499999999998\"],[1797999840,\"4.3125\"],[1798000560,\"4.187499999999998\"],[1798001280,\"3.625000000000001\"],[1798002000,\"4.187499999999998\"],[1798002720,\"3.499999999999999\"],[1798003440,\"4.187499999999998\"],[1798004160,\"4.187499999999998\"],[1798004880,\"3.3749999999999973\"],[1798005600,\"4.187499999999998\"],[1798006320,\"3.499999999999999\"],[1798007040,\"4.187499999999998\"],[1798007760,\"4.187499999999998\"],[1798008480,\"4.187499999999998\"],[1798009200,\"4.458333333333332\"],[1798009920,\"3.499999999999999\"],[1798010640,\"4.187499999999998\"],[1798011360,\"4.25\"],[1798012080,\"4.187499999999998\"],[1798012800,\"4.25\"],[1798013520,\"4.25\"],[1798014240,\"3.499999999999999\"],[1798014960,\"3.625000000000001\"],[1798015680,\"4.458333333333332\"],[1798016400,\"4.187499999999998\"],[1798017120,\"4.187499999999998\"],[1798017840,\"3.3749999999999973\"],[1798018560,\"4.125\"],[1798019280,\"4.062499999999999\"],[1798020000,\"3.1249999999999987\"],[1798020720,\"3.1249999999999987\"],[1798021440,\"3.937499999999999\"],[1798022160,\"3.937499999999999\"],[1798022880,\"3.8124999999999996\"],[1798023600,\"3.8749999999999982\"],[1798024320,\"4.041666666666664\"]]}]},\"stats\":{\"seriesFetched\": \"42\",\"executionTimeMsec\":0}}",
+      "end": 1798024695,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"51\",\"query\":\"histogram_quantile(0.95, sum by (le, route) (rate({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_request_duration_seconds_bucket\\\"}[300000ms])))\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"job\":\"default/panfold\"},\"values\":[[1797937920,\"0.8\"],[1797938640,\"0.85\"],[1797939360,\"0.85\"],[1797940080,\"0.85\"],[1797940800,\"0.9\"],[1797941520,\"0.9\"],[1797942240,\"0.9\"],[1797942960,\"0.95\"],[1797943680,\"0.95\"],[1797944400,\"0.95\"],[1797945120,\"0.95\"],[1797945840,\"1\"],[1797946560,\"1\"],[1797947280,\"1\"],[1797948000,\"1\"],[1797948720,\"1\"],[1797949440,\"1\"],[1797950160,\"1\"],[1797950880,\"1\"],[1797951600,\"1\"],[1797952320,\"1\"],[1797953040,\"1\"],[1797953760,\"1\"],[1797954480,\"1\"],[1797955200,\"1\"],[1797955920,\"1\"],[1797956640,\"1\"],[1797957360,\"1\"],[1797958080,\"1\"],[1797958800,\"1\"],[1797959520,\"1\"],[1797960240,\"1\"],[1797960960,\"1\"],[1797961680,\"1\"],[1797962400,\"1\"],[1797963120,\"1\"],[1797963840,\"1\"],[1797964560,\"1\"],[1797965280,\"1\"],[1797966000,\"1\"],[1797966720,\"1\"],[1797967440,\"1\"],[1797968160,\"1\"],[1797968880,\"1\"],[1797969600,\"1\"],[1797970320,\"1\"],[1797971040,\"1\"],[1797971760,\"1\"],[1797972480,\"1\"],[1797973200,\"1\"],[1797973920,\"1\"],[1797974640,\"0.95\"],[1797975360,\"0.95\"],[1797976080,\"0.95\"],[1797976800,\"0.9\"],[1797977520,\"0.9\"],[1797978240,\"0.9\"],[1797978960,\"0.9\"],[1797979680,\"0.85\"],[1797980400,\"0.85\"],[1797981120,\"0.85\"],[1797981840,\"0.8\"],[1797982560,\"0.8\"],[1797983280,\"0.8\"],[1797984000,\"0.75\"],[1797984720,\"0.75\"],[1797985440,\"0.75\"],[1797986160,\"0.7\"],[1797986880,\"0.7\"],[1797987600,\"0.7\"],[1797988320,\"0.7\"],[1797989040,\"0.65\"],[1797989760,\"0.65\"],[1797990480,\"0.65\"],[1797991200,\"0.65\"],[1797991920,\"0.65\"],[1797992640,\"0.65\"],[1797993360,\"0.65\"],[1797994080,\"0.65\"],[1797994800,\"0.65\"],[1797995520,\"0.65\"],[1797996240,\"0.65\"],[1797996960,\"0.65\"],[1797997680,\"0.65\"],[1797998400,\"0.65\"],[1797999120,\"0.65\"],[1797999840,\"0.65\"],[1798000560,\"0.65\"],[1798001280,\"0.65\"],[1798002000,\"0.65\"],[1798002720,\"0.65\"],[1798003440,\"0.65\"],[1798004160,\"0.65\"],[1798004880,\"0.65\"],[1798005600,\"0.65\"],[1798006320,\"0.65\"],[1798007040,\"0.65\"],[1798007760,\"0.65\"],[1798008480,\"0.65\"],[1798009200,\"0.65\"],[1798009920,\"0.65\"],[1798010640,\"0.65\"],[1798011360,\"0.65\"],[1798012080,\"0.65\"],[1798012800,\"0.65\"],[1798013520,\"0.65\"],[1798014240,\"0.65\"],[1798014960,\"0.65\"],[1798015680,\"0.65\"],[1798016400,\"0.65\"],[1798017120,\"0.65\"],[1798017840,\"0.7\"],[1798018560,\"0.7\"],[1798019280,\"0.7\"],[1798020000,\"0.75\"],[1798020720,\"0.75\"],[1798021440,\"0.75\"],[1798022160,\"0.75\"],[1798022880,\"0.8\"],[1798023600,\"0.8\"],[1798024320,\"0.8\"]]}]},\"stats\":{\"seriesFetched\": \"4\",\"executionTimeMsec\":0}}",
+      "end": 1798024696,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"51\",\"query\":\"({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_database_connections_in_use\\\"}) / ({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"panfold_database_connections_max\\\"})\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\",\"status\":\"200\"},\"values\":[[1797937920,\"0.10666666666666667\"],[1797938640,\"0.09666666666666666\"],[1797939360,\"0.09666666666666666\"],[1797940080,\"0.10333333333333333\"],[1797940800,\"0.10333333333333333\"],[1797941520,\"0.12666666666666668\"],[1797942240,\"0.11333333333333333\"],[1797942960,\"0.13333333333333333\"],[1797943680,\"0.12\"],[1797944400,\"0.14333333333333334\"],[1797945120,\"0.14\"],[1797945840,\"0.15\"],[1797946560,\"0.14666666666666667\"],[1797947280,\"0.15666666666666668\"],[1797948000,\"0.15333333333333332\"],[1797948720,\"0.15333333333333332\"],[1797949440,\"0.16\"],[1797950160,\"0.16\"],[1797950880,\"0.16666666666666666\"],[1797951600,\"0.16333333333333333\"],[1797952320,\"0.16\"],[1797953040,\"0.16666666666666666\"],[1797953760,\"0.16333333333333333\"],[1797954480,\"0.17333333333333334\"],[1797955200,\"0.16666666666666666\"],[1797955920,\"0.16\"],[1797956640,\"0.17\"],[1797957360,\"0.16333333333333333\"],[1797958080,\"0.17333333333333334\"],[1797958800,\"0.16666666666666666\"],[1797959520,\"0.16\"],[1797960240,\"0.16666666666666666\"],[1797960960,\"0.16333333333333333\"],[1797961680,\"0.16666666666666666\"],[1797962400,\"0.16333333333333333\"],[1797963120,\"0.15333333333333332\"],[1797963840,\"0.16\"],[1797964560,\"0.15333333333333332\"],[1797965280,\"0.16\"],[1797966000,\"0.15\"],[1797966720,\"0.17666666666666667\"],[1797967440,\"0.14666666666666667\"],[1797968160,\"0.17333333333333334\"],[1797968880,\"0.14666666666666667\"],[1797969600,\"0.13666666666666666\"],[1797970320,\"0.16\"],[1797971040,\"0.13333333333333333\"],[1797971760,\"0.15333333333333332\"],[1797972480,\"0.13\"],[1797973200,\"0.14666666666666667\"],[1797973920,\"0.14\"],[1797974640,\"0.14333333333333334\"],[1797975360,\"0.13666666666666666\"],[1797976080,\"0.13666666666666666\"],[1797976800,\"0.13\"],[1797977520,\"0.12333333333333334\"],[1797978240,\"0.12333333333333334\"],[1797978960,\"0.11333333333333333\"],[1797979680,\"0.11333333333333333\"],[1797980400,\"0.10666666666666667\"],[1797981120,\"0.1\"],[1797981840,\"0.1\"],[1797982560,\"0.09333333333333334\"],[1797983280,\"0.09333333333333334\"],[1797984000,\"0.08666666666666667\"],[1797984720,\"0.08\"],[1797985440,\"0.08\"],[1797986160,\"0.07333333333333333\"],[1797986880,\"0.07333333333333333\"],[1797987600,\"0.06666666666666667\"],[1797988320,\"0.06333333333333334\"],[1797989040,\"0.06\"],[1797989760,\"0.056666666666666664\"],[1797990480,\"0.056666666666666664\"],[1797991200,\"0.056666666666666664\"],[1797991920,\"0.05333333333333334\"],[1797992640,\"0.056666666666666664\"],[1797993360,\"0.05333333333333334\"],[1797994080,\"0.056666666666666664\"],[1797994800,\"0.05333333333333334\"],[1797995520,\"0.06333333333333334\"],[1797996240,\"0.05333333333333334\"],[1797996960,\"0.06333333333333334\"],[1797997680,\"0.05333333333333334\"],[1797998400,\"0.06333333333333334\"],[1797999120,\"0.06333333333333334\"],[1797999840,\"0.05\"],[1798000560,\"0.06\"],[1798001280,\"0.05333333333333334\"],[1798002000,\"0.06333333333333334\"],[1798002720,\"0.06\"],[1798003440,\"0.06333333333333334\"],[1798004160,\"0.06\"],[1798004880,\"0.06333333333333334\"],[1798005600,\"0.06\"],[1798006320,\"0.056666666666666664\"],[1798007040,\"0.06\"],[1798007760,\"0.06\"],[1798008480,\"0.06\"],[1798009200,\"0.056666666666666664\"],[1798009920,\"0.056666666666666664\"],[1798010640,\"0.06\"],[1798011360,\"0.056666666666666664\"],[1798012080,\"0.06\"],[1798012800,\"0.056666666666666664\"],[1798013520,\"0.05333333333333334\"],[1798014240,\"0.056666666666666664\"],[1798014960,\"0.056666666666666664\"],[1798015680,\"0.06\"],[1798016400,\"0.06\"],[1798017120,\"0.06\"],[1798017840,\"0.06333333333333334\"],[1798018560,\"0.06666666666666667\"],[1798019280,\"0.07333333333333333\"],[1798020000,\"0.07333333333333333\"],[1798020720,\"0.07333333333333333\"],[1798021440,\"0.08\"],[1798022160,\"0.08\"],[1798022880,\"0.08666666666666667\"],[1798023600,\"0.08666666666666667\"],[1798024320,\"0.10666666666666667\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"200\"},\"values\":[[1797937920,\"0.01\"],[1797938640,\"0.01\"],[1797939360,\"0.006666666666666667\"],[1797940080,\"0.006666666666666667\"],[1797940800,\"0.01\"],[1797941520,\"0.01\"],[1797942240,\"0.01\"],[1797942960,\"0.01\"],[1797943680,\"0.006666666666666667\"],[1797944400,\"0.013333333333333334\"],[1797945120,\"0.013333333333333334\"],[1797945840,\"0.013333333333333334\"],[1797946560,\"0.01\"],[1797947280,\"0.01\"],[1797948000,\"0.013333333333333334\"],[1797948720,\"0.01\"],[1797949440,\"0.013333333333333334\"],[1797950160,\"0.013333333333333334\"],[1797950880,\"0.01\"],[1797951600,\"0.01\"],[1797952320,\"0.01\"],[1797953040,\"0.01\"],[1797953760,\"0.01\"],[1797954480,\"0.01\"],[1797955200,\"0.01\"],[1797955920,\"0.013333333333333334\"],[1797956640,\"0.01\"],[1797957360,\"0.013333333333333334\"],[1797958080,\"0.01\"],[1797958800,\"0.01\"],[1797959520,\"0.01\"],[1797960240,\"0.01\"],[1797960960,\"0.01\"],[1797961680,\"0.01\"],[1797962400,\"0.01\"],[1797963120,\"0.01\"],[1797963840,\"0.01\"],[1797964560,\"0.01\"],[1797965280,\"0.01\"],[1797966000,\"0.01\"],[1797966720,\"0.01\"],[1797967440,\"0.01\"],[1797968160,\"0.01\"],[1797968880,\"0.01\"],[1797969600,\"0.01\"],[1797970320,\"0.01\"],[1797971040,\"0.01\"],[1797971760,\"0.01\"],[1797972480,\"0.01\"],[1797973200,\"0.013333333333333334\"],[1797973920,\"0.01\"],[1797974640,\"0.013333333333333334\"],[1797975360,\"0.01\"],[1797976080,\"0.013333333333333334\"],[1797976800,\"0.01\"],[1797977520,\"0.01\"],[1797978240,\"0.01\"],[1797978960,\"0.006666666666666667\"],[1797979680,\"0.01\"],[1797980400,\"0.006666666666666667\"],[1797981120,\"0.006666666666666667\"],[1797981840,\"0.006666666666666667\"],[1797982560,\"0.01\"],[1797983280,\"0.01\"],[1797984000,\"0.006666666666666667\"],[1797984720,\"0.006666666666666667\"],[1797985440,\"0.01\"],[1797986160,\"0.006666666666666667\"],[1797986880,\"0.006666666666666667\"],[1797987600,\"0.006666666666666667\"],[1797988320,\"0.006666666666666667\"],[1797989040,\"0.0033333333333333335\"],[1797989760,\"0.006666666666666667\"],[1797990480,\"0.006666666666666667\"],[1797991200,\"0.006666666666666667\"],[1797991920,\"0.0033333333333333335\"],[1797992640,\"0.006666666666666667\"],[1797993360,\"0.006666666666666667\"],[1797994080,\"0.0033333333333333335\"],[1797994800,\"0.006666666666666667\"],[1797995520,\"0.006666666666666667\"],[1797996240,\"0.006666666666666667\"],[1797996960,\"0.0033333333333333335\"],[1797997680,\"0.006666666666666667\"],[1797998400,\"0.006666666666666667\"],[1797999120,\"0.006666666666666667\"],[1797999840,\"0.006666666666666667\"],[1798000560,\"0.006666666666666667\"],[1798001280,\"0.006666666666666667\"],[1798002000,\"0.0033333333333333335\"],[1798002720,\"0.006666666666666667\"],[1798003440,\"0.006666666666666667\"],[1798004160,\"0.006666666666666667\"],[1798004880,\"0.006666666666666667\"],[1798005600,\"0.006666666666666667\"],[1798006320,\"0.006666666666666667\"],[1798007040,\"0.0033333333333333335\"],[1798007760,\"0.006666666666666667\"],[1798008480,\"0.0033333333333333335\"],[1798009200,\"0.006666666666666667\"],[1798009920,\"0.006666666666666667\"],[1798010640,\"0.006666666666666667\"],[1798011360,\"0.0033333333333333335\"],[1798012080,\"0.006666666666666667\"],[1798012800,\"0.006666666666666667\"],[1798013520,\"0.006666666666666667\"],[1798014240,\"0.006666666666666667\"],[1798014960,\"0.0033333333333333335\"],[1798015680,\"0.006666666666666667\"],[1798016400,\"0.0033333333333333335\"],[1798017120,\"0.006666666666666667\"],[1798017840,\"0.006666666666666667\"],[1798018560,\"0.006666666666666667\"],[1798019280,\"0.006666666666666667\"],[1798020000,\"0.006666666666666667\"],[1798020720,\"0.01\"],[1798021440,\"0.006666666666666667\"],[1798022160,\"0.006666666666666667\"],[1798022880,\"0.01\"],[1798023600,\"0.006666666666666667\"],[1798024320,\"0.01\"]]},{\"metric\":{\"route\":\"/api/checkout\",\"status\":\"500\"},\"values\":[[1797937920,\"0.0033333333333333335\"],[1797938640,\"0.0033333333333333335\"],[1797939360,\"0\"],[1797940080,\"0.0033333333333333335\"],[1797940800,\"0.0033333333333333335\"],[1797941520,\"0.0033333333333333335\"],[1797942240,\"0.0033333333333333335\"],[1797942960,\"0.0033333333333333335\"],[1797943680,\"0.006666666666666667\"],[1797944400,\"0.006666666666666667\"],[1797945120,\"0.0033333333333333335\"],[1797945840,\"0.006666666666666667\"],[1797946560,\"0.0033333333333333335\"],[1797947280,\"0.0033333333333333335\"],[1797948000,\"0.006666666666666667\"],[1797948720,\"0.006666666666666667\"],[1797949440,\"0.01\"],[1797950160,\"0.006666666666666667\"],[1797950880,\"0.01\"],[1797951600,\"0.006666666666666667\"],[1797952320,\"0.006666666666666667\"],[1797953040,\"0.01\"],[1797953760,\"0.006666666666666667\"],[1797954480,\"0.006666666666666667\"],[1797955200,\"0.01\"],[1797955920,\"0.01\"],[1797956640,\"0.006666666666666667\"],[1797957360,\"0.006666666666666667\"],[1797958080,\"0.01\"],[1797958800,\"0.01\"],[1797959520,\"0.01\"],[1797960240,\"0.006666666666666667\"],[1797960960,\"0.006666666666666667\"],[1797961680,\"0.006666666666666667\"],[1797962400,\"0.006666666666666667\"],[1797963120,\"0.006666666666666667\"],[1797963840,\"0.006666666666666667\"],[1797964560,\"0.006666666666666667\"],[1797965280,\"0.006666666666666667\"],[1797966000,\"0.01\"],[1797966720,\"0.006666666666666667\"],[1797967440,\"0.006666666666666667\"],[1797968160,\"0.006666666666666667\"],[1797968880,\"0.006666666666666667\"],[1797969600,\"0.006666666666666667\"],[1797970320,\"0.006666666666666667\"],[1797971040,\"0.0033333333333333335\"],[1797971760,\"0.006666666666666667\"],[1797972480,\"0.006666666666666667\"],[1797973200,\"0.0033333333333333335\"],[1797973920,\"0.0033333333333333335\"],[1797974640,\"0.006666666666666667\"],[1797975360,\"0.0033333333333333335\"],[1797976080,\"0.0033333333333333335\"],[1797976800,\"0.006666666666666667\"],[1797977520,\"0.0033333333333333335\"],[1797978240,\"0.0033333333333333335\"],[1797978960,\"0.0033333333333333335\"],[1797979680,\"0.0033333333333333335\"],[1797980400,\"0.0033333333333333335\"],[1797981120,\"0.0033333333333333335\"],[1797981840,\"0\"],[1797982560,\"0.0033333333333333335\"],[1797983280,\"0\"],[1797984000,\"0\"],[1797984720,\"0\"],[1797985440,\"0.0033333333333333335\"],[1797986160,\"0\"],[1797986880,\"0\"],[1797987600,\"0\"],[1797988320,\"0\"],[1797989040,\"0\"],[1797989760,\"0.0033333333333333335\"],[1797990480,\"0\"],[1797991200,\"0\"],[1797991920,\"0\"],[1797992640,\"0\"],[1797993360,\"0.0033333333333333335\"],[1797994080,\"0\"],[1797994800,\"0\"],[1797995520,\"0\"],[1797996240,\"0\"],[1797996960,\"0.0033333333333333335\"],[1797997680,\"0\"],[1797998400,\"0\"],[1797999120,\"0\"],[1797999840,\"0\"],[1798000560,\"0.0033333333333333335\"],[1798001280,\"0\"],[1798002000,\"0.0033333333333333335\"],[1798002720,\"0\"],[1798003440,\"0\"],[1798004160,\"0\"],[1798004880,\"0\"],[1798005600,\"0.0033333333333333335\"],[1798006320,\"0\"],[1798007040,\"0\"],[1798007760,\"0\"],[1798008480,\"0\"],[1798009200,\"0.0033333333333333335\"],[1798009920,\"0\"],[1798010640,\"0\"],[1798011360,\"0\"],[1798012080,\"0\"],[1798012800,\"0.0033333333333333335\"],[1798013520,\"0\"],[1798014240,\"0.0033333333333333335\"],[1798014960,\"0\"],[1798015680,\"0\"],[1798016400,\"0\"],[1798017120,\"0\"],[1798017840,\"0\"],[1798018560,\"0.0033333333333333335\"],[1798019280,\"0.0033333333333333335\"],[1798020000,\"0\"],[1798020720,\"0\"],[1798021440,\"0.0033333333333333335\"],[1798022160,\"0.0033333333333333335\"],[1798022880,\"0\"],[1798023600,\"0.0033333333333333335\"],[1798024320,\"0.0033333333333333335\"]]},{\"metric\":{\"route\":\"/api/search\",\"status\":\"200\"},\"values\":[[1797937920,\"0.07666666666666666\"],[1797938640,\"0.06666666666666667\"],[1797939360,\"0.06666666666666667\"],[1797940080,\"0.07333333333333333\"],[1797940800,\"0.07333333333333333\"],[1797941520,\"0.08666666666666667\"],[1797942240,\"0.08\"],[1797942960,\"0.09333333333333334\"],[1797943680,\"0.08\"],[1797944400,\"0.09666666666666666\"],[1797945120,\"0.09666666666666666\"],[1797945840,\"0.10666666666666667\"],[1797946560,\"0.10333333333333333\"],[1797947280,\"0.11\"],[1797948000,\"0.11\"],[1797948720,\"0.10333333333333333\"],[1797949440,\"0.11\"],[1797950160,\"0.11\"],[1797950880,\"0.11666666666666667\"],[1797951600,\"0.11666666666666667\"],[1797952320,\"0.11\"],[1797953040,\"0.11666666666666667\"],[1797953760,\"0.11666666666666667\"],[1797954480,\"0.12\"],[1797955200,\"0.11666666666666667\"],[1797955920,\"0.11333333333333333\"],[1797956640,\"0.11666666666666667\"],[1797957360,\"0.11333333333333333\"],[1797958080,\"0.12\"],[1797958800,\"0.11666666666666667\"],[1797959520,\"0.11\"],[1797960240,\"0.11666666666666667\"],[1797960960,\"0.11333333333333333\"],[1797961680,\"0.11666666666666667\"],[1797962400,\"0.11\"],[1797963120,\"0.10666666666666667\"],[1797963840,\"0.11\"],[1797964560,\"0.10666666666666667\"],[1797965280,\"0.11\"],[1797966000,\"0.10666666666666667\"],[1797966720,\"0.12333333333333334\"],[1797967440,\"0.10333333333333333\"],[1797968160,\"0.12333333333333334\"],[1797968880,\"0.10333333333333333\"],[1797969600,\"0.09666666666666666\"],[1797970320,\"0.11\"],[1797971040,\"0.09333333333333334\"],[1797971760,\"0.11\"],[1797972480,\"0.09\"],[1797973200,\"0.10666666666666667\"],[1797973920,\"0.1\"],[1797974640,\"0.1\"],[1797975360,\"0.09666666666666666\"],[1797976080,\"0.09666666666666666\"],[1797976800,\"0.09\"],[1797977520,\"0.08333333333333333\"],[1797978240,\"0.08666666666666667\"],[1797978960,\"0.08\"],[1797979680,\"0.08\"],[1797980400,\"0.07333333333333333\"],[1797981120,\"0.07\"],[1797981840,\"0.07\"],[1797982560,\"0.06666666666666667\"],[1797983280,\"0.06333333333333334\"],[1797984000,\"0.06\"],[1797984720,\"0.056666666666666664\"],[1797985440,\"0.056666666666666664\"],[1797986160,\"0.05\"],[1797986880,\"0.05\"],[1797987600,\"0.04666666666666667\"],[1797988320,\"0.043333333333333335\"],[1797989040,\"0.04\"],[1797989760,\"0.04\"],[1797990480,\"0.04\"],[1797991200,\"0.04\"],[1797991920,\"0.03666666666666667\"],[1797992640,\"0.03666666666666667\"],[1797993360,\"0.03666666666666667\"],[1797994080,\"0.04\"],[1797994800,\"0.04\"],[1797995520,\"0.043333333333333335\"],[1797996240,\"0.04\"],[1797996960,\"0.043333333333333335\"],[1797997680,\"0.03666666666666667\"],[1797998400,\"0.04666666666666667\"],[1797999120,\"0.043333333333333335\"],[1797999840,\"0.03666666666666667\"],[1798000560,\"0.043333333333333335\"],[1798001280,\"0.03666666666666667\"],[1798002000,\"0.043333333333333335\"],[1798002720,\"0.04\"],[1798003440,\"0.043333333333333335\"],[1798004160,\"0.043333333333333335\"],[1798004880,\"0.043333333333333335\"],[1798005600,\"0.043333333333333335\"],[1798006320,\"0.04\"],[1798007040,\"0.043333333333333335\"],[1798007760,\"0.043333333333333335\"],[1798008480,\"0.043333333333333335\"],[1798009200,\"0.043333333333333335\"],[1798009920,\"0.04\"],[1798010640,\"0.043333333333333335\"],[1798011360,\"0.04\"],[1798012080,\"0.043333333333333335\"],[1798012800,\"0.04\"],[1798013520,\"0.04\"],[1798014240,\"0.04\"],[1798014960,\"0.03666666666666667\"],[1798015680,\"0.043333333333333335\"],[1798016400,\"0.043333333333333335\"],[1798017120,\"0.043333333333333335\"],[1798017840,\"0.043333333333333335\"],[1798018560,\"0.04666666666666667\"],[1798019280,\"0.05\"],[1798020000,\"0.05\"],[1798020720,\"0.05\"],[1798021440,\"0.056666666666666664\"],[1798022160,\"0.056666666666666664\"],[1798022880,\"0.06333333333333334\"],[1798023600,\"0.06\"],[1798024320,\"0.07666666666666666\"]]}]},\"stats\":{\"seriesFetched\": \"8\",\"executionTimeMsec\":0}}",
+      "end": 1798024696,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"51\",\"query\":\"sum by (route, status) (rate({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_requests_total\\\"}[300000ms]))\",\"step\":\"720\"}"
+    },
+    {
+      "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"matrix\",\"result\":[{\"metric\":{\"route\":\"/\"},\"values\":[[1797937920,\"0.2866666666666665\"],[1797938640,\"0.3066666666666662\"],[1797939360,\"0.3066666666666662\"],[1797940080,\"0.2933333333333332\"],[1797940800,\"0.3899999999999997\"],[1797941520,\"0.38\"],[1797942240,\"0.4066666666666664\"],[1797942960,\"0.3666666666666659\"],[1797943680,\"0.39333333333333287\"],[1797944400,\"0.38499999999999934\"],[1797945120,\"0.3533333333333337\"],[1797945840,\"0.31999999999999984\"],[1797946560,\"0.28000000000000014\"],[1797947280,\"0.2650000000000001\"],[1797948000,\"0.32666666666666544\"],[1797948720,\"0.39599999999999946\"],[1797949440,\"0.35999999999999965\"],[1797950160,\"0.3879999999999997\"],[1797950880,\"0.34999999999999987\"],[1797951600,\"0.3549999999999993\"],[1797952320,\"0.3879999999999997\"],[1797953040,\"0.2500000000000001\"],[1797953760,\"0.3549999999999993\"],[1797954480,\"0.33999999999999936\"],[1797955200,\"0.30000000000000004\"],[1797955920,\"0.25999999999999984\"],[1797956640,\"0.3450000000000005\"],[1797957360,\"0.3066666666666659\"],[1797958080,\"0.37199999999999966\"],[1797958800,\"0.34999999999999987\"],[1797959520,\"0.30799999999999983\"],[1797960240,\"0.30000000000000004\"],[1797960960,\"0.38399999999999945\"],[1797961680,\"0.30000000000000004\"],[1797962400,\"0.4549999999999992\"],[1797963120,\"0.26999999999999913\"],[1797963840,\"0.35999999999999965\"],[1797964560,\"0.3159999999999996\"],[1797965280,\"0.3879999999999997\"],[1797966000,\"0.31999999999999984\"],[1797966720,\"0.3349999999999999\"],[1797967440,\"0.28000000000000014\"],[1797968160,\"0.2919999999999996\"],[1797968880,\"0.34\"],[1797969600,\"0.29499999999999993\"],[1797970320,\"0.30799999999999983\"],[1797971040,\"0.3666666666666659\"],[1797971760,\"0.26999999999999913\"],[1797972480,\"0.30499999999999994\"],[1797973200,\"0.28000000000000014\"],[1797973920,\"0.28999999999999987\"],[1797974640,\"0.38499999999999934\"],[1797975360,\"0.35999999999999976\"],[1797976080,\"0.35999999999999976\"],[1797976800,\"0.37333333333333296\"],[1797977520,\"0.38666666666666694\"],[1797978240,\"0.38666666666666694\"],[1797978960,\"0.2733333333333332\"],[1797979680,\"0.2733333333333332\"],[1797980400,\"0.2866666666666665\"],[1797981120,\"0.40000000000000024\"],[1797981840,\"0.40000000000000024\"],[1797982560,\"0.22000000000000008\"],[1797983280,\"0.4200000000000006\"],[1797984000,\"0.23999999999999955\"],[1797984720,\"0.25999999999999984\"],[1797985440,\"0.3399999999999998\"],[1797986160,\"0.4599999999999995\"],[1797986880,\"0.4599999999999995\"],[1797987600,\"0.2999999999999996\"],[1797988320,\"0.30999999999999994\"],[1797989040,\"0.13999999999999976\"],[1797989760,\"0.32999999999999985\"],[1797990480,\"0.32999999999999985\"],[1797991200,\"0.32999999999999985\"],[1797991920,\"0.33999999999999975\"],[1797992640,\"0.5749999999999992\"],[1797993360,\"0.1799999999999995\"],[1797994080,\"0.32999999999999985\"],[1797994800,\"0.5999999999999994\"],[1797995520,\"0.5250000000000004\"],[1797996240,\"0.33999999999999975\"],[1797996960,\"0.30999999999999994\"],[1797997680,\"0.33999999999999975\"],[1797998400,\"0.30999999999999994\"],[1797999120,\"0.5250000000000004\"],[1797999840,\"0.1999999999999998\"],[1798000560,\"0.13999999999999976\"],[1798001280,\"0.33999999999999975\"],[1798002000,\"0.5250000000000004\"],[1798002720,\"0.5499999999999997\"],[1798003440,\"0.30999999999999994\"],[1798004160,\"0.31999999999999973\"],[1798004880,\"0.30999999999999994\"],[1798005600,\"0.31999999999999973\"],[1798006320,\"0.32999999999999985\"],[1798007040,\"0.13999999999999976\"],[1798007760,\"0.5499999999999997\"],[1798008480,\"0.31999999999999973\"],[1798009200,\"0.31999999999999973\"],[1798009920,\"0.32999999999999985\"],[1798010640,\"0.31999999999999973\"],[1798011360,\"0.32999999999999985\"],[1798012080,\"0.31999999999999973\"],[1798012800,\"0.15999999999999934\"],[1798013520,\"0.1799999999999995\"],[1798014240,\"0.32999999999999985\"],[1798014960,\"0.5749999999999992\"],[1798015680,\"0.5499999999999997\"],[1798016400,\"0.5499999999999997\"],[1798017120,\"0.5499999999999997\"],[1798017840,\"0.2999999999999996\"],[1798018560,\"0.36666666666666636\"],[1798019280,\"0.3533333333333333\"],[1798020000,\"0.4599999999999995\"],[1798020720,\"0.3533333333333333\"],[1798021440,\"0.25999999999999984\"],[1798022160,\"0.25999999999999984\"],[1798022880,\"0.23999999999999955\"],[1798023600,\"0.23999999999999955\"],[1798024320,\"0.41999999999999993\"]]},{\"metric\":{\"route\":\"/api/checkout\"},\"values\":[[1797937920,\"4.499999999999999\"],[1797938640,\"4.499999999999999\"],[1797939360,\"0.9249999999999999\"],[1797940080,\"0.47\"],[1797940800,\"4.499999999999999\"],[1797941520,\"4.499999999999999\"],[1797942240,\"4.499999999999999\"],[1797942960,\"4.499999999999999\"],[1797943680,\"4.499999999999999\"],[1797944400,\"4.625\"],[1797945120,\"4.374999999999998\"],[1797945840,\"4.625\"],[1797946560,\"4.499999999999999\"],[1797947280,\"4.499999999999999\"],[1797948000,\"4.625\"],[1797948720,\"4.687499999999999\"],[1797949440,\"4.708333333333334\"],[1797950160,\"4.625\"],[1797950880,\"4.75\"],[1797951600,\"4.374999999999998\"],[1797952320,\"4.374999999999998\"],[1797953040,\"4.75\"],[1797953760,\"4.687499999999999\"],[1797954480,\"4.687499999999999\"],[1797955200,\"4.75\"],[1797955920,\"4.708333333333334\"],[1797956640,\"4.687499999999999\"],[1797957360,\"4.625\"],[1797958080,\"4.75\"],[1797958800,\"4.75\"],[1797959520,\"4.75\"],[1797960240,\"4.687499999999999\"],[1797960960,\"4.687499999999999\"],[1797961680,\"4.687499999999999\"],[1797962400,\"4.687499999999999\"],[1797963120,\"4.687499999999999\"],[1797963840,\"4.687499999999999\"],[1797964560,\"4.687499999999999\"],[1797965280,\"4.687499999999999\"],[1797966000,\"4.75\"],[1797966720,\"4.687499999999999\"],[1797967440,\"4.687499999999999\"],[1797968160,\"4.374999999999998\"],[1797968880,\"4.687499999999999\"],[1797969600,\"4.687499999999999\"],[1797970320,\"4.687499999999999\"],[1797971040,\"4.499999999999999\"],[1797971760,\"4.374999999999998\"],[1797972480,\"4.687499999999999\"],[1797973200,\"4.374999999999998\"],[1797973920,\"4.499999999999999\"],[1797974640,\"4.625\"],[1797975360,\"0.8999999999999999\"],[1797976080,\"4.374999999999998\"],[1797976800,\"4.687499999999999\"],[1797977520,\"4.499999999999999\"],[1797978240,\"4.499999999999999\"],[1797978960,\"0.47\"],[1797979680,\"4.499999999999999\"],[1797980400,\"0.9249999999999999\"],[1797981120,\"0.47\"],[1797981840,\"0.45999999999999996\"],[1797982560,\"4.499999999999999\"],[1797983280,\"0.9249999999999999\"],[1797984000,\"0.47\"],[1797984720,\"0.45999999999999996\"],[1797985440,\"4.499999999999999\"],[1797986160,\"0.45999999999999996\"],[1797986880,\"0.45999999999999996\"],[1797987600,\"0.45999999999999996\"],[1797988320,\"0.95\"],[1797989040,\"0.48\"],[1797989760,\"4.625\"],[1797990480,\"0.95\"],[1797991200,\"0.45999999999999996\"],[1797991920,\"0.95\"],[1797992640,\"0.95\"],[1797993360,\"4.625\"],[1797994080,\"0.95\"],[1797994800,\"0.45999999999999996\"],[1797995520,\"0.45999999999999996\"],[1797996240,\"0.95\"],[1797996960,\"0.48\"],[1797997680,\"0.45999999999999996\"],[1797998400,\"0.45999999999999996\"],[1797999120,\"0.45999999999999996\"],[1797999840,\"2.3499999999999996\"],[1798000560,\"4.625\"],[1798001280,\"0.45999999999999996\"],[1798002000,\"0.48\"],[1798002720,\"0.45999999999999996\"],[1798003440,\"0.45999999999999996\"],[1798004160,\"0.45999999999999996\"],[1798004880,\"0.45999999999999996\"],[1798005600,\"4.625\"],[1798006320,\"0.45999999999999996\"],[1798007040,\"0.48\"],[1798007760,\"0.45999999999999996\"],[1798008480,\"0.95\"],[1798009200,\"4.625\"],[1798009920,\"0.45999999999999996\"],[1798010640,\"0.45999999999999996\"],[1798011360,\"0.95\"],[1798012080,\"0.95\"],[1798012800,\"4.625\"],[1798013520,\"0.45999999999999996\"],[1798014240,\"4.625\"],[1798014960,\"0.95\"],[1798015680,\"0.95\"],[1798016400,\"0.45999999999999996\"],[1798017120,\"0.45999999999999996\"],[1798017840,\"0.45999999999999996\"],[1798018560,\"4.625\"],[1798019280,\"4.625\"],[1798020000,\"0.45999999999999996\"],[1798020720,\"2.2749999999999995\"],[1798021440,\"4.625\"],[1798022160,\"4.625\"],[1798022880,\"0.47\"],[1798023600,\"4.625\"],[1798024320,\"4.499999999999999\"]]},{\"metric\":{\"route\":\"/api/search\"},\"values\":[[1797937920,\"4.281249999999998\"],[1797938640,\"3.7499999999999973\"],[1797939360,\"4.166666666666665\"],[1797940080,\"3.625000000000001\"],[1797940800,\"4.083333333333333\"],[1797941520,\"3.916666666666665\"],[1797942240,\"3.9999999999999987\"],[1797942960,\"3.833333333333335\"],[1797943680,\"3.499999999999999\"],[1797944400,\"3.791666666666664\"],[1797945120,\"4.093749999999998\"],[1797945840,\"4.199999999999999\"],[1797946560,\"4.03125\"],[1797947280,\"3.968749999999999\"],[1797948000,\"3.968749999999999\"],[1797948720,\"3.7083333333333326\"],[1797949440,\"3.6249999999999982\"],[1797950160,\"3.968749999999999\"],[1797950880,\"3.9062499999999982\"],[1797951600,\"4.124999999999998\"],[1797952320,\"3.968749999999999\"],[1797953040,\"3.9062499999999982\"],[1797953760,\"4.124999999999998\"],[1797954480,\"4.099999999999999\"],[1797955200,\"4.124999999999998\"],[1797955920,\"3.937499999999999\"],[1797956640,\"3.9062499999999982\"],[1797957360,\"3.5833333333333326\"],[1797958080,\"3.8749999999999982\"],[1797958800,\"3.9062499999999982\"],[1797959520,\"3.968749999999999\"],[1797960240,\"3.9062499999999982\"],[1797960960,\"3.937499999999999\"],[1797961680,\"3.9062499999999982\"],[1797962400,\"3.968749999999999\"],[1797963120,\"3.666666666666665\"],[1797963840,\"3.968749999999999\"],[1797964560,\"3.9999999999999982\"],[1797965280,\"3.968749999999999\"],[1797966000,\"3.9999999999999982\"],[1797966720,\"4.074999999999999\"],[1797967440,\"4.03125\"],[1797968160,\"4.074999999999999\"],[1797968880,\"4.03125\"],[1797969600,\"4.093749999999998\"],[1797970320,\"3.968749999999999\"],[1797971040,\"4.125\"],[1797971760,\"3.968749999999999\"],[1797972480,\"3.8749999999999982\"],[1797973200,\"4.199999999999999\"],[1797973920,\"3.75\"],[1797974640,\"3.75\"],[1797975360,\"4.093749999999998\"],[1797976080,\"4.093749999999998\"],[1797976800,\"4.156249999999999\"],[1797977520,\"3.958333333333333\"],[1797978240,\"3.916666666666665\"],[1797978960,\"3.9999999999999987\"],[1797979680,\"3.9999999999999987\"],[1797980400,\"3.625000000000001\"],[1797981120,\"3.687499999999999\"],[1797981840,\"4.125\"],[1797982560,\"4.166666666666665\"],[1797983280,\"3.8124999999999996\"],[1797984000,\"3.8749999999999982\"],[1797984720,\"3.937499999999999\"],[1797985440,\"4.291666666666666\"],[1797986160,\"4.062499999999999\"],[1797986880,\"3.1249999999999987\"],[1797987600,\"4.125\"],[1797988320,\"3.3749999999999973\"],[1797989040,\"3.499999999999999\"],[1797989760,\"3.499999999999999\"],[1797990480,\"3.499999999999999\"],[1797991200,\"4.25\"],[1797991920,\"3.625000000000001\"],[1797992640,\"3.625000000000001\"],[1797993360,\"3.625000000000001\"],[1797994080,\"3.499999999999999\"],[1797994800,\"4.25\"],[1797995520,\"3.3749999999999973\"],[1797996240,\"4.25\"],[1797996960,\"3.3749999999999973\"],[1797997680,\"4.3125\"],[1797998400,\"4.125\"],[1797999120,\"4.187499999999998\"],[1797999840,\"4.3125\"],[1798000560,\"4.187499999999998\"],[1798001280,\"3.625000000000001\"],[1798002000,\"4.187499999999998\"],[1798002720,\"3.499999999999999\"],[1798003440,\"4.187499999999998\"],[1798004160,\"4.187499999999998\"],[1798004880,\"3.3749999999999973\"],[1798005600,\"4.187499999999998\"],[1798006320,\"3.499999999999999\"],[1798007040,\"4.187499999999998\"],[1798007760,\"4.187499999999998\"],[1798008480,\"4.187499999999998\"],[1798009200,\"4.458333333333332\"],[1798009920,\"3.499999999999999\"],[1798010640,\"4.187499999999998\"],[1798011360,\"4.25\"],[1798012080,\"4.187499999999998\"],[1798012800,\"4.25\"],[1798013520,\"4.25\"],[1798014240,\"3.499999999999999\"],[1798014960,\"3.625000000000001\"],[1798015680,\"4.458333333333332\"],[1798016400,\"4.187499999999998\"],[1798017120,\"4.187499999999998\"],[1798017840,\"3.3749999999999973\"],[1798018560,\"4.125\"],[1798019280,\"4.062499999999999\"],[1798020000,\"3.1249999999999987\"],[1798020720,\"3.1249999999999987\"],[1798021440,\"3.937499999999999\"],[1798022160,\"3.937499999999999\"],[1798022880,\"3.8124999999999996\"],[1798023600,\"3.8749999999999982\"],[1798024320,\"4.041666666666664\"]]}]},\"stats\":{\"seriesFetched\": \"42\",\"executionTimeMsec\":1}}",
+      "end": 1798024695,
+      "key": "mimir/api/v1/query_range 86400 {\"limit\":\"51\",\"query\":\"histogram_quantile(0.95, sum by (le, route) (rate({job=~\\\"(?:(?:default|panfold)/)?(?:panfold)\\\", __name__=\\\"http_server_request_duration_seconds_bucket\\\"}[300000ms])))\",\"step\":\"720\"}"
+    }
+  ]
+}

@@ -43,6 +43,7 @@ pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod signals;
+pub mod tours;
 pub mod watch;
 pub mod webhook_recovery;
 

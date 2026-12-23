@@ -1,0 +1,97 @@
+[[projects]]
+slug = "panfold"
+
+[[projects.context]]
+kind = "note"
+title = "Who it is for"
+body = """
+Panfold sells folding pans online to campers in the United States and in Brazil. Most people come
+from a phone, buy once, and never had an account. English is the main language.
+"""
+
+[[projects.context]]
+kind = "instruction"
+title = "Tone"
+body = """
+Write plain, warm and short. No buzzwords. Brazilian Portuguese must read as if a Brazilian wrote
+it, and it says "você".
+"""
+
+[[projects.context]]
+kind = "note"
+title = "Metrics"
+body = """
+panfold_visits_total has the label returning. panfold_checkout_steps_total counts each step of the
+checkout, in the order basket, account, payment and paid. http_server_requests_total and
+http_server_request_duration_seconds have the label route.
+"""
+
+[[projects.pages]]
+url = "https://shop.example/"
+label = "Home"
+
+[[projects.pages]]
+url = "https://shop.example/search.html"
+label = "Search"
+
+[[projects.pages]]
+url = "https://shop.example/checkout.html"
+label = "Checkout"
+
+[[projects.pages]]
+url = "https://shop.example/pt.html"
+label = "Home in Portuguese"
+
+[[projects.pages]]
+url = "https://rival.example/"
+label = "Tinpan home"
+competitor = true
+
+[[projects.pages]]
+url = "https://rival.example/checkout.html"
+label = "Tinpan checkout"
+competitor = true
+
+[[projects.loops]]
+template = "ux-review"
+
+[[projects.loops]]
+template = "accessibility"
+
+[[projects.loops]]
+template = "web-performance"
+
+[[projects.loops]]
+template = "competitor-parity"
+
+[[projects.loops]]
+template = "marketing-growth"
+
+[[projects.loops]]
+template = "product-analytics"
+
+[[projects.loops]]
+template = "content-copy"
+
+[[projects.loops]]
+template = "trustworthy-tests"
+
+[[projects.loops]]
+template = "reliability"
+
+[[projects.loops]]
+template = "security"
+pages = ["Home", "Checkout"]
+
+[[projects.loops]]
+template = "code-health"
+
+[[projects.loops]]
+template = "ci-speed"
+
+[[projects.loops]]
+template = "alert-quality"
+
+[[projects.loops]]
+template = "better-page"
+redesign = "https://shop.example/checkout.html"

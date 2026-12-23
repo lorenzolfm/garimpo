@@ -1,3 +1,5 @@
+pub(crate) const MESSAGE_BYTES_MAX: usize = 8 * 1024 * 1024;
+
 const VERIFY_READS_MAX: u16 = database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX
     * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX;
 
@@ -111,6 +113,9 @@ const fn proto_rejection(
         },
         database::types::analyses::AnalysisRejection::TooMany => {
             crate::proto::AnalysisRejectionReason::TooMany
+        },
+        database::types::analyses::AnalysisRejection::LacksTemplateEvidence => {
+            crate::proto::AnalysisRejectionReason::LacksTemplateEvidence
         },
     }
 }
@@ -281,10 +286,26 @@ fn parse_usage(
     })
 }
 
+pub(super) fn proto_tour(tour: &database::types::loops::Tour) -> Vec<crate::proto::TourPage> {
+    tour.pages()
+        .iter()
+        .map(|page| crate::proto::TourPage {
+            url: page.url.as_str().to_owned(),
+            label: page.label.as_str().to_owned(),
+            is_competitor: page.is_competitor,
+        })
+        .collect()
+}
+
 fn proto_subject(subject: features::designs::Subject) -> crate::proto::DesignSubject {
     let subject = match subject {
         features::designs::Subject::Page(url) => {
             crate::proto::design_subject::Subject::PageUrl(url.into_string())
+        },
+        features::designs::Subject::Tour(tour) => {
+            crate::proto::design_subject::Subject::Tour(crate::proto::Tour {
+                pages: proto_tour(&tour),
+            })
         },
         features::designs::Subject::Draft { html, css } => {
             crate::proto::design_subject::Subject::Draft(crate::proto::DesignDraft {
@@ -318,6 +339,16 @@ fn parse_length(raw: u32) -> Result<database::types::PositiveSmallint, tonic::St
 fn parse_screens(
     raw: Vec<crate::grpc::whole::public::RenderedScreen>,
 ) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
+    let screens = parse_images(raw)?;
+    if !features::designs::is_at_each_size(&screens) {
+        return Err(invalid("rendering.screens", "must have one screen of each viewport"));
+    }
+    Ok(screens)
+}
+
+fn parse_images(
+    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
+) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
     let mut screens = Vec::with_capacity(raw.len());
     for screen in raw {
         screens.push(database::queries::designs::NewScreen {
@@ -329,9 +360,6 @@ fn parse_screens(
                 .try_into()
                 .map_err(|error| invalid("rendering.screens", error))?,
         });
-    }
-    if !features::designs::is_at_each_size(&screens) {
-        return Err(invalid("rendering.screens", "must have one screen of each viewport"));
     }
     Ok(screens)
 }
@@ -355,7 +383,19 @@ fn parse_rendering(
             screens: parse_screens(variant.screens)?,
         });
     }
-    Ok(features::designs::Rendering { page, variants })
+    if raw.visited.len() > database::types::loops::TOUR_PAGES_MAX {
+        return Err(invalid("rendering.visited", "a tour has at most 8 pages"));
+    }
+    let mut visited = Vec::with_capacity(raw.visited.len());
+    for page in raw.visited {
+        let index = usize::try_from(page.page).unwrap_or(usize::MAX);
+        let screens = parse_images(page.screens)?;
+        visited.push(
+            features::tours::Visited::parse(index, &page.facts_json, screens)
+                .map_err(|error| invalid("rendering.visited", error))?,
+        );
+    }
+    Ok(features::designs::Rendering { page, variants, visited })
 }
 
 fn token_status(error: &features::analyses::Error) -> tonic::Status {
@@ -439,10 +479,11 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         request: tonic::Request<crate::grpc::whole::public::AnalystServiceLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::AnalystServiceLeaseResponse>, tonic::Status> {
         let analyst_id = self.authenticate(request.metadata()).await?;
-        let renders = if request.into_inner().renders_pages {
-            database::queries::analyses::Renders::Pages
-        } else {
-            database::queries::analyses::Renders::Nothing
+        let asked = request.into_inner();
+        let renders = match (asked.renders_pages, asked.tours_pages) {
+            (_, true) => database::queries::analyses::Renders::Tours,
+            (true, false) => database::queries::analyses::Renders::Pages,
+            (false, false) => database::queries::analyses::Renders::Nothing,
         };
         let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
             .await
@@ -653,7 +694,7 @@ impl ProjectAnalysis {
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
-    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const SET_ANALYSIS_ENABLED_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REQUEST_ANALYSIS_TRANSACTIONS: database::Budget = database::Budget::of(3);
 

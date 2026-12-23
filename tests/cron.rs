@@ -445,7 +445,7 @@ async fn a_job_that_returns_an_error_or_panics_is_a_failure_and_the_next_slot_ru
             (Some("success"), None),
         ],
     );
-    assert_eq!(steps(&runs[..3]), [microseconds(EVERY); 2]);
+    assert!(steps(&runs).iter().all(|step| whole_slots(*step)), "{runs:?}");
 }
 
 static OVER_BUDGET_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

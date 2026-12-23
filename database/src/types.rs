@@ -118,6 +118,7 @@ pub use self::ids::SentinelSightingId;
 pub use self::ids::SlotId;
 pub use self::ids::SuggestionId;
 pub use self::ids::TargetId;
+pub use self::ids::TourScreenId;
 pub use self::ids::WorkerId;
 pub use self::integer::Negative;
 pub use self::integer::NonNegativeBigint;
