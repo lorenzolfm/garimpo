@@ -1127,6 +1127,7 @@ describe("machines page", () => {
       drainHtml,
       /id="drain-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"[^>]*aria-controls="drain-row-1"/,
     );
+    assert.match(drainHtml, /aria-label="Cancel drain confirmation for homelab-2"/);
     assert.match(drainHtml, /id="edit-btn-1"/);
     assert.match(drainHtml, /id="revoke-btn-1"/);
     assert.match(drainHtml, /id="confirm-drain-1"[^>]*class="[^"]*border-status-warning-border/);
@@ -1147,6 +1148,8 @@ describe("machines page", () => {
     assert.match(revokeHtml, /id="cancel-revoke-1"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*aria-controls="revoke-row-1"/);
+    assert.match(revokeHtml, /aria-label="Cancel revoke confirmation for homelab-2"/);
+    assert.match(revokeHtml, /Running jobs will be interrupted/);
     assert.match(revokeHtml, /id="drain-btn-1"/);
     assert.match(revokeHtml, /id="edit-btn-1"/);
     assert.match(revokeHtml, /id="confirm-revoke-1"[^>]*class="[^"]*border-status-error-border/);

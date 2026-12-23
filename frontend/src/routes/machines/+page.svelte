@@ -1018,7 +1018,7 @@
   {:else if data.workers.length === 0}
     <SurfaceCard as="div" padding="sm" class="space-y-3">
       <p class="text-sm text-fg-secondary">
-        No machines enrolled yet. Pair a machine below or create a pairing token with
+        No machines enrolled yet. Pair a machine here or create a pairing token with
         <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
         and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
         <code class="font-mono text-fg-primary">--token-file</code>.
@@ -1033,7 +1033,7 @@
             form="machine-controls"
             name="pair"
             disabled={pending !== null}
-            aria-expanded={pairingPanelOpen}
+            aria-expanded="false"
             aria-controls="pairing-panel"
             class="font-mono"
           >
@@ -1313,7 +1313,7 @@
                     aria-expanded={isConfirmingDrain}
                     aria-controls={`drain-row-${worker.id}`}
                     aria-label={isConfirmingDrain
-                      ? `Close drain confirmation for ${worker.name}`
+                      ? `Cancel drain confirmation for ${worker.name}`
                       : `Drain ${worker.name}`}
                     class="font-mono"
                   >
@@ -1373,7 +1373,7 @@
                   aria-expanded={isConfirmingRevoke}
                   aria-controls={`revoke-row-${worker.id}`}
                   aria-label={isConfirmingRevoke
-                    ? `Close revoke confirmation for ${worker.name}`
+                    ? `Cancel revoke confirmation for ${worker.name}`
                     : `Revoke ${worker.name}`}
                   class="font-mono"
                 >
@@ -1406,7 +1406,6 @@
                     size="sm"
                     form="machine-controls"
                     name="cancel"
-                    formnovalidate
                     disabled={busy}
                     aria-label={`Cancel drain ${worker.name}`}
                     class="font-mono"
@@ -1442,7 +1441,7 @@
                 <HiddenInput name="workerId" value={worker.id} />
                 <p class="text-xs text-fg-primary">
                   <span class="font-medium text-status-error-text">Revoke {worker.name}?</span>
-                  This worker will lose access and must be re-paired with a new token to rejoin.
+                  Running jobs will be interrupted, and it needs a new pairing token to rejoin.
                 </p>
                 <div class="flex flex-wrap items-center gap-2">
                   <Button
@@ -1452,7 +1451,6 @@
                     size="sm"
                     form="machine-controls"
                     name="cancel"
-                    formnovalidate
                     disabled={busy}
                     aria-label={`Cancel revoke ${worker.name}`}
                     class="font-mono"
