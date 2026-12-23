@@ -127,7 +127,7 @@ describe("responsive header layout", () => {
     );
     assert.match(body, /aria-label="Quick jump to section"/);
 
-    // Desktop primary nav renders six inline links plus the More menu button (closed in SSR)
+    // Desktop primary nav renders seven inline links plus the More menu button (closed in SSR)
     const primaryNavMatch = body.match(/<nav aria-label="Primary"[^>]*>([\s\S]*?)<\/nav>/);
     assert.ok(primaryNavMatch, "expected Primary nav landmark");
     const primaryLinks = [...primaryNavMatch[1].matchAll(/<a\b[^>]*href="([^"]+)"/g)].map(
@@ -135,6 +135,7 @@ describe("responsive header layout", () => {
     );
     assert.deepEqual(primaryLinks, [
       "/",
+      "/inbox",
       "/projects",
       "/machines",
       "/runs",
