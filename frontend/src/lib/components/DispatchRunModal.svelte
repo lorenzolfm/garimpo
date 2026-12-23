@@ -13,17 +13,20 @@
   import {
     defaultDispatchInputValues,
     formatDispatchInputLabel,
+    isDispatchBranchSynced,
     mergeDispatchInputValues,
     pruneUnsetDispatchInputFormData,
     type DispatchInputSpecView,
   } from "$lib/runs";
+
+  const BRANCH_RELOAD_DEBOUNCE_MS = 300;
 
   export interface DispatchRunProject {
     id: string;
     slug: string;
     repository: string;
     defaultBranch: string;
-    dispatchInputs: readonly DispatchInputSpecView[];
+    dispatchInputs?: readonly DispatchInputSpecView[] | null;
   }
 
   interface Props {
@@ -32,7 +35,8 @@
     initialBranch: string;
     initialSha: string;
     initialInputs?: Record<string, string> | null;
-    errorMessage?: string | null;
+    action?: string;
+    initialProblem?: string | null;
     submitting?: boolean;
     onSubmitStart: () => boolean;
     onSubmitEnd: () => void;
@@ -45,7 +49,8 @@
     initialBranch,
     initialSha,
     initialInputs = null,
-    errorMessage = null,
+    action = "?/run",
+    initialProblem = null,
     submitting = false,
     onSubmitStart,
     onSubmitEnd,
@@ -58,37 +63,80 @@
   const branchId = `${uid}-branch`;
   const shaId = `${uid}-sha`;
 
-  let branch = $state(untrack(() => initialBranch || project?.defaultBranch || ""));
+  function resolveInitialBranch(
+    target: DispatchRunProject | null,
+    requestedBranch: string,
+  ): string {
+    const trimmed = requestedBranch.trim();
+    return trimmed.length > 0 ? trimmed : (target?.defaultBranch ?? "");
+  }
+
+  function initialLoadedBranch(
+    target: DispatchRunProject | null,
+    requestedBranch: string,
+  ): string | null {
+    if (!target?.dispatchInputs) {
+      return null;
+    }
+    const resolved = resolveInitialBranch(target, requestedBranch);
+    return resolved.length > 0 && resolved === target.defaultBranch ? resolved : null;
+  }
+
+  function initialSpecs(
+    target: DispatchRunProject | null,
+    loaded: string | null,
+  ): DispatchInputSpecView[] {
+    return loaded === null ? [] : [...(target?.dispatchInputs ?? [])];
+  }
+
+  let branch = $state(untrack(() => resolveInitialBranch(project, initialBranch)));
   let sha = $state(untrack(() => initialSha || ""));
-  let specs = $state<DispatchInputSpecView[]>(
-    untrack(() => (project ? [...project.dispatchInputs] : [])),
+  let loadedBranch = $state<string | null>(
+    untrack(() => initialLoadedBranch(project, initialBranch)),
   );
+  let specs = $state<DispatchInputSpecView[]>(untrack(() => initialSpecs(project, loadedBranch)));
   let values = $state<Record<string, string>>(
-    untrack(() => {
-      const baseSpecs = project ? project.dispatchInputs : [];
-      const defaults = defaultDispatchInputValues(baseSpecs);
-      return initialInputs ? { ...defaults, ...initialInputs } : defaults;
-    }),
+    untrack(() => ({ ...defaultDispatchInputValues(specs), ...initialInputs })),
   );
+  let submitProblem = $state<string | null>(untrack(() => initialProblem));
   let loadingInputs = $state(false);
   let loadError = $state<string | null>(null);
   let dialogEl = $state<HTMLDivElement | null>(null);
   let wasOpen = false;
   let previouslyFocused: HTMLElement | null = null;
   let fetchEpoch = 0;
+  let branchReloadTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const trimmedBranch = $derived(branch.trim());
+  const branchSynced = $derived(isDispatchBranchSynced(branch, loadedBranch));
+  const submitDisabled = $derived(submitting || loadingInputs || !branchSynced);
+
+  function clearBranchReloadTimer() {
+    if (branchReloadTimer !== null) {
+      clearTimeout(branchReloadTimer);
+      branchReloadTimer = null;
+    }
+  }
+
+  function cancelBranchReload() {
+    clearBranchReloadTimer();
+    fetchEpoch += 1;
+    loadingInputs = false;
+    loadError = null;
+  }
+
+  $effect(() => cancelBranchReload);
 
   $effect(() => {
     if (open && project && !wasOpen) {
-      branch = initialBranch || project.defaultBranch;
+      cancelBranchReload();
+      branch = resolveInitialBranch(project, initialBranch);
       sha = initialSha || "";
-      specs = [...project.dispatchInputs];
-      const defaults = defaultDispatchInputValues(specs);
-      values = initialInputs ? { ...defaults, ...initialInputs } : defaults;
-      loadError = null;
-      loadingInputs = false;
-      if (branch.trim().length > 0 && branch.trim() !== project.defaultBranch) {
-        void reloadInputsForBranch(branch, initialInputs);
-      }
+      loadedBranch = initialLoadedBranch(project, initialBranch);
+      specs = initialSpecs(project, loadedBranch);
+      values = { ...defaultDispatchInputValues(specs), ...initialInputs };
+      submitProblem = initialProblem;
+      reloadInputsIfUnsynced();
       if (typeof document !== "undefined") {
         previouslyFocused =
           document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -97,9 +145,8 @@
         });
       }
     } else if (!open && wasOpen) {
-      fetchEpoch += 1;
-      loadingInputs = false;
-      loadError = null;
+      cancelBranchReload();
+      loadedBranch = null;
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus();
       }
@@ -108,15 +155,21 @@
     wasOpen = open;
   });
 
-  async function reloadInputsForBranch(
-    nextBranch: string,
-    overrideValues?: Record<string, string> | null,
-  ) {
-    if (!project) {
-      return;
+  function scheduleBranchReload() {
+    cancelBranchReload();
+    branchReloadTimer = setTimeout(reloadInputsIfUnsynced, BRANCH_RELOAD_DEBOUNCE_MS);
+  }
+
+  function reloadInputsIfUnsynced() {
+    clearBranchReloadTimer();
+    const trimmed = branch.trim();
+    if (trimmed.length > 0 && trimmed !== loadedBranch) {
+      void reloadInputsForBranch(trimmed);
     }
-    const trimmed = nextBranch.trim();
-    if (trimmed.length === 0) {
+  }
+
+  async function reloadInputsForBranch(nextBranch: string) {
+    if (!project) {
       return;
     }
     const epoch = ++fetchEpoch;
@@ -124,7 +177,7 @@
     loadError = null;
     try {
       const projectId = encodeURIComponent(project.id);
-      const branchParam = encodeURIComponent(trimmed);
+      const branchParam = encodeURIComponent(nextBranch);
       const url = `/api/projects/${projectId}/dispatch-inputs?branch=${branchParam}`;
       const response = await fetch(url);
       const body = (await response.json()) as {
@@ -143,7 +196,9 @@
       const priorSpecs = specs;
       const priorValues = values;
       specs = nextSpecs;
-      values = mergeDispatchInputValues(priorSpecs, priorValues, nextSpecs, overrideValues);
+      const overrides = loadedBranch === null ? initialInputs : null;
+      values = mergeDispatchInputValues(priorSpecs, priorValues, nextSpecs, overrides);
+      loadedBranch = nextBranch;
     } catch {
       if (epoch === fetchEpoch) {
         loadError = "Could not load dispatch inputs for this branch.";
@@ -223,16 +278,34 @@
 
       <form
         method="POST"
-        action="?/run"
+        {action}
         use:enhance={({ formData, cancel }) => {
+          if (submitDisabled) {
+            cancel();
+            if (!loadingInputs) {
+              reloadInputsIfUnsynced();
+            }
+            return;
+          }
           if (!onSubmitStart()) {
             cancel();
             return;
           }
+          submitProblem = null;
           pruneUnsetDispatchInputFormData(formData, specs);
-          return async ({ update }) => {
+          return async ({ result, update }) => {
             try {
+              if (result.type === "failure") {
+                submitProblem =
+                  typeof result.data?.problem === "string"
+                    ? result.data.problem
+                    : "The run could not be started. Please try again.";
+                return;
+              }
               await update({ navigate: false });
+              if (result.type === "redirect") {
+                onClose();
+              }
             } finally {
               onSubmitEnd();
             }
@@ -242,11 +315,23 @@
         <HiddenInput name="projectId" value={project.id} />
 
         <div class="max-h-[70vh] space-y-5 overflow-y-auto px-6 pb-6">
-          {#if errorMessage}
-            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{errorMessage}</AlertBanner>
+          {#if submitProblem}
+            <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{submitProblem}</AlertBanner>
           {/if}
           {#if loadError}
-            <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">{loadError}</AlertBanner>
+            <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
+              {loadError}
+              {#snippet action()}
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onclick={reloadInputsIfUnsynced}
+                >
+                  Retry
+                </Button>
+              {/snippet}
+            </AlertBanner>
           {/if}
 
           <div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -259,7 +344,8 @@
               size="sm"
               mono
               class="w-full"
-              onchange={() => void reloadInputsForBranch(branch)}
+              oninput={scheduleBranchReload}
+              onchange={reloadInputsIfUnsynced}
             />
             <TextInput
               id={shaId}
@@ -284,12 +370,26 @@
               >
                 Dispatch inputs
               </p>
-              {#if loadingInputs}
-                <span class="font-mono text-[11px] text-fg-muted">Loading…</span>
-              {/if}
+              <span
+                role="status"
+                aria-live="polite"
+                class={[
+                  "inline-flex items-center gap-1.5 font-mono text-[11px]",
+                  !loadingInputs && branchSynced ? "text-status-ok-text" : "text-fg-muted",
+                ]}
+              >
+                {#if loadingInputs}
+                  Loading…
+                {:else if branchSynced && loadedBranch}
+                  <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-status-ok-dot"></span>
+                  Synced for {loadedBranch}
+                {:else if trimmedBranch.length > 0 && !loadError}
+                  Loading inputs for {trimmedBranch}…
+                {/if}
+              </span>
             </div>
 
-            {#if specs.length === 0}
+            {#if specs.length === 0 && branchSynced}
               <p class="text-xs text-fg-muted">
                 No dispatch inputs declared in
                 <code class="font-mono text-fg-secondary">ci.toml</code>
@@ -298,6 +398,7 @@
             {:else}
               {#each specs as spec (spec.name)}
                 {@const fieldId = `${uid}-input-${spec.name}`}
+                {@const descriptionId = spec.description ? `${fieldId}-description` : undefined}
                 {@const label = formatDispatchInputLabel(spec.name)}
                 {@const fieldLabel = spec.required ? `${label} *` : label}
                 {#if spec.inputType === "choice"}
@@ -306,6 +407,7 @@
                       id={fieldId}
                       name={`input:${spec.name}`}
                       label={fieldLabel}
+                      aria-describedby={descriptionId}
                       bind:value={values[spec.name]}
                       required={spec.required}
                       size="sm"
@@ -319,7 +421,7 @@
                       {/each}
                     </SelectInput>
                     {#if spec.description}
-                      <p class="text-xs text-fg-muted">{spec.description}</p>
+                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
                     {/if}
                   </div>
                 {:else if spec.inputType === "boolean"}
@@ -346,6 +448,7 @@
                       step="any"
                       name={`input:${spec.name}`}
                       label={fieldLabel}
+                      aria-describedby={descriptionId}
                       value={parseNumericInput(values[spec.name])}
                       oninput={(event) => {
                         values[spec.name] = event.currentTarget.value;
@@ -356,7 +459,7 @@
                       wrapperClass="w-28"
                     />
                     {#if spec.description}
-                      <p class="text-xs text-fg-muted">{spec.description}</p>
+                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
                     {/if}
                   </div>
                 {:else}
@@ -366,6 +469,7 @@
                       type="text"
                       name={`input:${spec.name}`}
                       label={fieldLabel}
+                      aria-describedby={descriptionId}
                       bind:value={values[spec.name]}
                       required={spec.required}
                       placeholder={spec.defaultValue ?? ""}
@@ -374,7 +478,7 @@
                       class="w-full"
                     />
                     {#if spec.description}
-                      <p class="text-xs text-fg-muted">{spec.description}</p>
+                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
                     {/if}
                   </div>
                 {/if}
@@ -396,7 +500,7 @@
           >
             Cancel
           </Button>
-          <Button type="submit" variant="primary" size="sm" disabled={submitting || loadingInputs}>
+          <Button type="submit" variant="primary" size="sm" disabled={submitDisabled}>
             {submitting ? "Queuing…" : "Run now"}
           </Button>
         </div>

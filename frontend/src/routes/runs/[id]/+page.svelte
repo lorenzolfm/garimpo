@@ -13,6 +13,9 @@
     type CargoTiming,
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
@@ -43,6 +46,7 @@
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
+    branchFromRefName,
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
@@ -187,6 +191,20 @@
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
+  let dispatchModalOpen = $state(false);
+  let dispatchSubmitting = $state(false);
+
+  const dispatchProject = $derived<DispatchRunProject | null>(
+    data.project
+      ? {
+          id: data.project.id,
+          slug: data.project.slug,
+          repository: data.project.repository,
+          defaultBranch: data.project.defaultBranch,
+        }
+      : null,
+  );
+  const dispatchBranch = $derived(branchFromRefName(run.refName));
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const createdInsightHref = $derived.by(() => {
@@ -376,6 +394,8 @@
       sidebarGroupOverrides = {};
       mobileJobsOpen = false;
       insightDraft = null;
+      dispatchModalOpen = false;
+      dispatchSubmitting = false;
     };
   });
 
@@ -949,7 +969,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || insightDraft !== null) {
+    if (event.defaultPrevented || insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {
@@ -1282,6 +1302,18 @@
               </Button>
             </form>
           </div>
+        {/if}
+        {#if dispatchProject && dispatchBranch !== null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+            disabled={data.project?.enabled === false || dispatchSubmitting}
+            onclick={() => (dispatchModalOpen = true)}
+          >
+            Edit and re-dispatch
+          </Button>
         {/if}
       </div>
     {/snippet}
@@ -2075,6 +2107,28 @@
       initialAction={insightDraft.action}
       formAction="?/createInsight"
       onclose={() => (insightDraft = null)}
+    />
+  {/if}
+
+  {#if dispatchProject && dispatchBranch !== null}
+    <DispatchRunModal
+      open={dispatchModalOpen}
+      project={dispatchProject}
+      initialBranch={dispatchBranch}
+      initialSha={run.headSha}
+      initialInputs={run.inputs ?? null}
+      submitting={dispatchSubmitting}
+      onSubmitStart={() => {
+        if (dispatchSubmitting) {
+          return false;
+        }
+        dispatchSubmitting = true;
+        return true;
+      }}
+      onSubmitEnd={() => {
+        dispatchSubmitting = false;
+      }}
+      onClose={() => (dispatchModalOpen = false)}
     />
   {/if}
 </div>
