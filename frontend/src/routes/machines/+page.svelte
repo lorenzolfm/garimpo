@@ -291,7 +291,7 @@
         if (!worker) return;
         row = { kind: "drain", id: worker.id };
         failure = null;
-        void focusElementById(`confirm-drain-${worker.id}`);
+        void focusElementById(`cancel-drain-${worker.id}`);
         break;
       }
       case "revoke": {
@@ -299,7 +299,7 @@
         if (!worker) return;
         row = { kind: "revoke", id: worker.id };
         failure = null;
-        void focusElementById(`confirm-revoke-${worker.id}`);
+        void focusElementById(`cancel-revoke-${worker.id}`);
         break;
       }
       case "cancel":
@@ -418,16 +418,6 @@
     "inline-flex items-center justify-center rounded-control border border-border-default " +
     "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
     "transition-colors hover:border-border-strong hover:bg-surface-elevated";
-
-  const compactRowButtonClass = "!px-2 !py-1 font-mono !text-[11px]";
-
-  const editActiveButtonClass =
-    "!px-2 !py-1 font-mono !text-[11px] !border-accent/50 !bg-accent/10 !text-accent " +
-    "hover:!border-accent/60 hover:!bg-accent/15";
-
-  const confirmDrainButtonClass =
-    "!px-2 !py-1 font-mono !text-[11px] !border-status-warning-border !bg-status-warning-bg " +
-    "!text-status-warning-text hover:!border-status-warning-dot/60 hover:!bg-status-warning-bg";
 
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
@@ -1026,16 +1016,31 @@
   {#if data.problem}
     <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
-    <SurfaceCard as="div" padding="sm">
+    <SurfaceCard as="div" padding="sm" class="space-y-3">
       <p class="text-sm text-fg-secondary">
-        No machines enrolled yet. Use <strong class="font-medium text-fg-primary"
-          >Pair machine</strong
-        >
-        above or create a pairing token with
+        No machines enrolled yet. Pair a machine here or create a pairing token with
         <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
         and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
         <code class="font-mono text-fg-primary">--token-file</code>.
       </p>
+      {#if !pairingPanelOpen}
+        <div>
+          <Button
+            id="empty-pair-machine-btn"
+            type="submit"
+            variant="primary"
+            size="sm"
+            form="machine-controls"
+            name="pair"
+            disabled={pending !== null}
+            aria-expanded="false"
+            aria-controls="pairing-panel"
+            class="font-mono"
+          >
+            Pair machine
+          </Button>
+        </div>
+      {/if}
     </SurfaceCard>
   {:else}
     <section aria-label="Fleet capacity summary">
@@ -1247,86 +1252,8 @@
               <span class="font-mono text-[11px] text-fg-muted"
                 >{isRevoked ? "Revoked" : "Unavailable"}</span
               >
-            {:else if isConfirmingRevoke}
-              <div class="inline-flex items-center gap-1.5">
-                <span class="font-mono text-[11px] text-status-error-text">
-                  Revoke {worker.name}?
-                </span>
-                <form
-                  method="POST"
-                  action="?/revoke"
-                  class="inline"
-                  use:enhance={submit({ action: "revoke", id: worker.id })}
-                >
-                  <HiddenInput name="workerId" value={worker.id} />
-                  <Button
-                    id={`confirm-revoke-${worker.id}`}
-                    type="submit"
-                    variant="danger"
-                    size="sm"
-                    disabled={busy}
-                    aria-label={`Confirm revoke ${worker.name}`}
-                    class={compactRowButtonClass}
-                  >
-                    {pending?.action === "revoke" && pending.id === worker.id
-                      ? "Revoking…"
-                      : "Confirm revoke"}
-                  </Button>
-                </form>
-                <Button
-                  type="submit"
-                  variant="secondary"
-                  size="sm"
-                  form="machine-controls"
-                  name="cancel"
-                  disabled={busy}
-                  aria-label={`Cancel revoke ${worker.name}`}
-                  class={compactRowButtonClass}
-                >
-                  Cancel
-                </Button>
-              </div>
-            {:else if isConfirmingDrain}
-              <div class="inline-flex items-center gap-1.5">
-                <span class="font-mono text-[11px] text-status-warning-text">
-                  Drain {worker.name}?
-                </span>
-                <form
-                  method="POST"
-                  action="?/drain"
-                  class="inline"
-                  use:enhance={submit({ action: "drain", id: worker.id })}
-                >
-                  <HiddenInput name="workerId" value={worker.id} />
-                  <Button
-                    id={`confirm-drain-${worker.id}`}
-                    type="submit"
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy}
-                    aria-label={`Confirm drain ${worker.name}`}
-                    class={confirmDrainButtonClass}
-                  >
-                    {pending?.action === "drain" && pending.id === worker.id
-                      ? "Draining…"
-                      : "Confirm drain"}
-                  </Button>
-                </form>
-                <Button
-                  type="submit"
-                  variant="secondary"
-                  size="sm"
-                  form="machine-controls"
-                  name="cancel"
-                  disabled={busy}
-                  aria-label={`Cancel drain ${worker.name}`}
-                  class={compactRowButtonClass}
-                >
-                  Cancel
-                </Button>
-              </div>
             {:else}
-              <div class="inline-flex items-center gap-1.5">
+              <div class="inline-flex items-center justify-end gap-2">
                 <form
                   method="POST"
                   action="?/togglePause"
@@ -1341,7 +1268,7 @@
                     size="sm"
                     disabled={busy}
                     aria-label={`${worker.paused ? "Resume" : "Pause"} ${worker.name}`}
-                    class={compactRowButtonClass}
+                    class="font-mono"
                   >
                     {#if pending?.action === "togglePause" && pending.id === worker.id}
                       {worker.paused ? "Resuming…" : "Pausing…"}
@@ -1366,7 +1293,7 @@
                       size="sm"
                       disabled={busy}
                       aria-label={`Undrain ${worker.name}`}
-                      class={compactRowButtonClass}
+                      class="font-mono"
                     >
                       {pending?.action === "undrain" && pending.id === worker.id
                         ? "Undraining…"
@@ -1377,16 +1304,20 @@
                   <Button
                     id={`drain-btn-${worker.id}`}
                     type="submit"
-                    variant="secondary"
+                    variant={isConfirmingDrain ? "warning" : "secondary"}
                     size="sm"
                     form="machine-controls"
-                    name="drain"
+                    name={isConfirmingDrain ? "cancel" : "drain"}
                     value={worker.id}
                     disabled={busy}
-                    aria-label={`Drain ${worker.name}`}
-                    class={compactRowButtonClass}
+                    aria-expanded={isConfirmingDrain}
+                    aria-controls={`drain-row-${worker.id}`}
+                    aria-label={isConfirmingDrain
+                      ? `Cancel drain confirmation for ${worker.name}`
+                      : `Drain ${worker.name}`}
+                    class="font-mono"
                   >
-                    Drain
+                    {isConfirmingDrain ? "Cancel" : "Drain"}
                   </Button>
                 {/if}
 
@@ -1404,7 +1335,7 @@
                       size="sm"
                       disabled={busy}
                       aria-label={`Switch ${worker.name} to fixed slots`}
-                      class={compactRowButtonClass}
+                      class="font-mono"
                     >
                       {pending?.action === "fixedSlots" && pending.id === worker.id
                         ? "Switching…"
@@ -1416,7 +1347,7 @@
                 <Button
                   id={`edit-btn-${worker.id}`}
                   type="submit"
-                  variant="secondary"
+                  variant={isEditing ? "warning" : "secondary"}
                   size="sm"
                   form="machine-controls"
                   name={isEditing ? "cancel" : "edit"}
@@ -1425,7 +1356,7 @@
                   aria-expanded={isEditing}
                   aria-controls={`edit-row-${worker.id}`}
                   aria-label={`Edit ${worker.name}`}
-                  class={isEditing ? editActiveButtonClass : compactRowButtonClass}
+                  class="font-mono"
                 >
                   Edit
                 </Button>
@@ -1433,25 +1364,119 @@
                 <Button
                   id={`revoke-btn-${worker.id}`}
                   type="submit"
-                  variant="danger"
+                  variant={isConfirmingRevoke ? "secondary" : "danger"}
                   size="sm"
                   form="machine-controls"
-                  name="revoke"
+                  name={isConfirmingRevoke ? "cancel" : "revoke"}
                   value={worker.id}
                   disabled={busy}
-                  aria-label={`Revoke ${worker.name}`}
-                  class={compactRowButtonClass}
+                  aria-expanded={isConfirmingRevoke}
+                  aria-controls={`revoke-row-${worker.id}`}
+                  aria-label={isConfirmingRevoke
+                    ? `Cancel revoke confirmation for ${worker.name}`
+                    : `Revoke ${worker.name}`}
+                  class="font-mono"
                 >
-                  Revoke
+                  {isConfirmingRevoke ? "Cancel" : "Revoke"}
                 </Button>
               </div>
             {/if}
           </td>
         </tr>
 
-        {#if row?.kind === "edit" && isEditing}
+        {#if isConfirmingDrain}
+          <tr data-active-worker-row id={`drain-row-${worker.id}`} class="bg-status-warning-bg">
+            <td colspan={machineColumns.length} class="px-4 py-3">
+              <form
+                method="POST"
+                action="?/drain"
+                class="flex flex-wrap items-center justify-between gap-3"
+                use:enhance={submit({ action: "drain", id: worker.id })}
+              >
+                <HiddenInput name="workerId" value={worker.id} />
+                <p class="text-xs text-fg-primary">
+                  <span class="font-medium text-status-warning-text">Drain {worker.name}?</span>
+                  Running jobs will finish, and no new jobs will be scheduled until undrained.
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button
+                    id={`cancel-drain-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="cancel"
+                    disabled={busy}
+                    aria-label={`Cancel drain ${worker.name}`}
+                    class="font-mono"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    id={`confirm-drain-${worker.id}`}
+                    type="submit"
+                    variant="warning"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Confirm drain ${worker.name}`}
+                    class="font-mono"
+                  >
+                    {pending?.action === "drain" && pending.id === worker.id
+                      ? "Draining…"
+                      : "Confirm drain"}
+                  </Button>
+                </div>
+              </form>
+            </td>
+          </tr>
+        {:else if isConfirmingRevoke}
+          <tr data-active-worker-row id={`revoke-row-${worker.id}`} class="bg-status-error-bg">
+            <td colspan={machineColumns.length} class="px-4 py-3">
+              <form
+                method="POST"
+                action="?/revoke"
+                class="flex flex-wrap items-center justify-between gap-3"
+                use:enhance={submit({ action: "revoke", id: worker.id })}
+              >
+                <HiddenInput name="workerId" value={worker.id} />
+                <p class="text-xs text-fg-primary">
+                  <span class="font-medium text-status-error-text">Revoke {worker.name}?</span>
+                  Running jobs will be interrupted, and it needs a new pairing token to rejoin.
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button
+                    id={`cancel-revoke-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="cancel"
+                    disabled={busy}
+                    aria-label={`Cancel revoke ${worker.name}`}
+                    class="font-mono"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    id={`confirm-revoke-${worker.id}`}
+                    type="submit"
+                    variant="danger"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Confirm revoke ${worker.name}`}
+                    class="font-mono"
+                  >
+                    {pending?.action === "revoke" && pending.id === worker.id
+                      ? "Revoking…"
+                      : "Confirm revoke"}
+                  </Button>
+                </div>
+              </form>
+            </td>
+          </tr>
+        {:else if row?.kind === "edit" && isEditing}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
-            <td colspan="8" class="px-4 py-3">
+            <td colspan={machineColumns.length} class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"

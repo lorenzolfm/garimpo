@@ -2998,7 +2998,7 @@ async fn lease_next_job_finds_ready_work_beyond_a_full_batch_of_blocked_jobs() {
         },
         "refs/heads/topic",
         100,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await
     .unwrap();
@@ -4087,7 +4087,7 @@ async fn lease_next_job_orders_by_priority_then_age_and_promotes_after_one_hour(
             pr(number, true),
             &format!("refs/pull/{number}/head"),
             usize::try_from(number)?,
-            "google-labs-stitch[bot]",
+            "example-bot[bot]",
         )
         .await?;
         assert_eq!(bot.run.priority, database::types::ci::RunPriority::Low);
@@ -4140,7 +4140,7 @@ async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
         pr(10, true),
         "refs/pull/10/head",
         1,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(untouched_bot.run.priority, database::types::ci::RunPriority::Low);
@@ -4166,7 +4166,7 @@ async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
         pr(11, true),
         "refs/pull/11/head",
         3,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(bot_after_human.run.priority, database::types::ci::RunPriority::Normal);
@@ -4179,7 +4179,7 @@ async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
         pr(12, true),
         "refs/pull/12/head",
         4,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(second_pr_bot.run.priority, database::types::ci::RunPriority::Low);
@@ -4209,7 +4209,7 @@ async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
         pr(11, true),
         "refs/pull/11/head",
         5,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(bot_after_clear.run.priority, database::types::ci::RunPriority::Low);
@@ -4241,7 +4241,7 @@ async fn bot_pr_push_inherits_normal_priority_after_human_push_until_cleared()
         pr(13, true),
         "refs/pull/13/head",
         6,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(bot_after_sql_human.run.priority, database::types::ci::RunPriority::Normal);
@@ -4480,7 +4480,7 @@ async fn human_pr_nix_eval_overtakes_busy_bot_pr_and_aged_bot_job_still_promotes
         NixEvalWebhook::PullRequest {
             number: database::types::PositiveInteger::try_from(10)?,
             sender_is_bot: true,
-            actor: "google-labs-stitch[bot]",
+            actor: "example-bot[bot]",
         },
         10,
     )
@@ -4570,7 +4570,7 @@ async fn low_priority_root_limit_leaves_headroom_for_normal_and_high_nix_eval()
             NixEvalWebhook::PullRequest {
                 number: database::types::PositiveInteger::try_from(pr_number)?,
                 sender_is_bot: true,
-                actor: "google-labs-stitch[bot]",
+                actor: "example-bot[bot]",
             },
             sha_seed,
         )
@@ -4601,7 +4601,7 @@ async fn low_priority_root_limit_leaves_headroom_for_normal_and_high_nix_eval()
         NixEvalWebhook::PullRequest {
             number: database::types::PositiveInteger::try_from(pr_number)?,
             sender_is_bot: true,
-            actor: "google-labs-stitch[bot]",
+            actor: "example-bot[bot]",
         },
         sha_seed,
     )
@@ -5011,7 +5011,7 @@ async fn queue_job(
     let (trigger, actor) = match priority {
         database::types::ci::RunPriority::High => (push_trigger(), "lorenzolfm"),
         database::types::ci::RunPriority::Normal => (manual, "lorenzolfm"),
-        database::types::ci::RunPriority::Low => (manual, "google-labs-stitch[bot]"),
+        database::types::ci::RunPriority::Low => (manual, "example-bot[bot]"),
     };
     let mut job = job_spec("check", kind, vec![], 1)?;
     job.required_labels = database::types::ci::Labels::parse(vec![label.to_owned()])?;
@@ -13060,7 +13060,7 @@ async fn a_held_run_leases_nothing_until_it_is_released_at_a_persons_priority()
     let project = project_that_holds_bots(pool, true).await?;
     let (worker, _) = pair_named_worker(pool, "worker", vec!["nix".into()], 4).await?;
     let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
-    let bot = "google-labs-stitch[bot]";
+    let bot = "example-bot[bot]";
 
     let held = create_triggered_run_as(
         pool,
@@ -13119,7 +13119,7 @@ async fn bot_pull_requests_run_at_once_without_the_setting()
         pull_request_by(1, true)?,
         "refs/pull/1/head",
         1,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     assert_eq!(run.run.lifecycle, database::queries::ci_runs::RunLifecycle::Pending);
@@ -13138,7 +13138,7 @@ async fn a_held_run_cannot_finish_or_start_without_being_released()
         pull_request_by(1, true)?,
         "refs/pull/1/head",
         1,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
     )
     .await?;
     let (client, connection) =

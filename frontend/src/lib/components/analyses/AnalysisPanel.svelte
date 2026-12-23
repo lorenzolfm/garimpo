@@ -310,7 +310,7 @@
                       variant="secondary"
                       onclick={() => onTrackInsight(insight)}
                     >
-                      Track in Stitch-Loop
+                      Track in Insights
                     </Button>
                   {/if}
                   <a

@@ -1647,14 +1647,14 @@ mod tests {
             ),
             (
                 slug("palheiro"),
-                author_label("google-labs-stitch[bot]"),
+                author_label("example-bot[bot]"),
                 database::types::PullRequestState::Open,
             ),
         ]);
         let current = [
             database::queries::pull_requests::PullRequestAuthorCount {
                 project_slug: slug("palheiro"),
-                author: author_label("google-labs-stitch[bot]"),
+                author: author_label("example-bot[bot]"),
                 state: database::types::PullRequestState::Open,
                 pull_requests: 53,
             },
@@ -1680,7 +1680,7 @@ mod tests {
                 (
                     (
                         slug("palheiro"),
-                        author_label("google-labs-stitch[bot]"),
+                        author_label("example-bot[bot]"),
                         database::types::PullRequestState::Open,
                     ),
                     53,

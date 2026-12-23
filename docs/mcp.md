@@ -1,6 +1,6 @@
 # Garimpo MCP Server
 
-`garimpo` exposes a scoped Model Context Protocol (MCP) server over HTTP (`POST /mcp` or `POST /` on `MCP_SOCKET`) so coding agents and operational tools can inspect CI runs, job logs, workers, fuzzing/mutation results, recurring schedules, and Stitch-Loop insights — and, when granted `write` scope, trigger/manage runs, acknowledge crashes, and schedule fuzz/mutation capacity.
+`garimpo` exposes a scoped Model Context Protocol (MCP) server over HTTP (`POST /mcp` or `POST /` on `MCP_SOCKET`) so coding agents and operational tools can inspect CI runs, job logs, workers, fuzzing/mutation results, recurring schedules, and CI performance insights — and, when granted `write` scope, trigger/manage runs, acknowledge crashes, and schedule fuzz/mutation capacity.
 
 ## Transport & Protocol
 
@@ -33,7 +33,7 @@ An `analyst` token is for an agent that studies one project. It is bound to that
 - `list_insights` leaves out the fleet's queue insight, as it names the jobs of other projects.
 - `get_project_observability` also names every connected feed, so that `feed_public_id` can be given where several fit.
 - `job_log` masks secrets of known shapes without changing the log's length, so byte offsets stay true. A secret of an unknown shape passes.
-- The [analyst runner](analyst.md) gets such a token for each analysis, and garimpo revokes it when the analysis ends. `mcp-token list` and `revoke` leave these tokens out: revoke the runner, or turn analysis off for the project.
+- The [analyst runner](analyst.md) gets such a token for each analysis, and garimpo revokes it when the analysis ends. The token of a [loop](design/009-loops.md#what-a-run-reads) lists and calls only the tools for what the loop may read. `mcp-token list` and `revoke` leave these tokens out: revoke the runner, or turn analysis off for the project.
 
 ### CLI Commands
 
@@ -218,7 +218,7 @@ Summarize recent mutation runs newest-first with killed vs surviving mutant coun
 
 ### `list_insights`
 
-List tracked Stitch-Loop CI performance insights with lifecycle status, baseline and evaluated metric values, and linked GitHub issues.
+List tracked CI performance insights with lifecycle status, baseline and evaluated metric values, and linked GitHub issues.
 
 | Argument | Type | Required | Default | Description |
 | --- | --- | --- | --- | --- |
