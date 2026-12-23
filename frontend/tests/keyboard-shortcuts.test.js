@@ -463,6 +463,13 @@ describe("keyboard shortcut router", () => {
       moreButton,
     );
 
+    // A trigger outside the container keeps focus instead of jumping to the first control.
+    const detachedHeader = { querySelectorAll: () => [insights, quickJump] };
+    assert.equal(
+      shortcuts.resolveMenuTabFocusTarget(detachedHeader, moreButton, menu, false),
+      moreButton,
+    );
+
     // Handles null trigger safely.
     assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, false), null);
     assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, true), null);

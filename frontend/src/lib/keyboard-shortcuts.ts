@@ -496,20 +496,20 @@ export function resolveMenuTabFocusTarget<T extends FocusableElementLike>(
   menuElement: NodeContainsLike | null | undefined,
   shiftKey: boolean,
 ): T | null {
-  if (shiftKey) {
-    return trigger ?? null;
-  }
   if (!trigger) {
     return null;
+  }
+  if (shiftKey) {
+    return trigger;
   }
   const focusables = getFocusableElements(container).filter(
     (element) => !menuElement?.contains(element),
   );
   const triggerIndex = focusables.indexOf(trigger);
-  if (triggerIndex >= 0 && triggerIndex + 1 < focusables.length) {
-    return focusables[triggerIndex + 1] ?? trigger;
+  if (triggerIndex < 0) {
+    return trigger;
   }
-  return trigger;
+  return focusables[triggerIndex + 1] ?? trigger;
 }
 
 export function trapFocusInContainer<T extends FocusableElementLike>(

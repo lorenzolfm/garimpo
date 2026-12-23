@@ -189,7 +189,8 @@ describe("responsive header layout", () => {
       /<main[^>]*id="main-content"[^>]*class="[^"]*\bpx-4\b[^"]*\bsm:px-6\b[^"]*\blg:px-8\b[^"]*"/,
     );
 
-    // Mobile toggle button renders with 44x44px size, ARIA attributes, and lg:hidden
+    // Mobile toggle button renders with 44x44px size, ARIA attributes, lg:hidden, and an icon
+    // that the shared Button padding can't squash
     assert.match(
       body,
       new RegExp(
@@ -199,6 +200,7 @@ describe("responsive header layout", () => {
           '[^>]*aria-controls="mobile-primary-nav"',
           '[^>]*aria-label="Open navigation menu"',
           '[^>]*class="[^"]*\\bh-11\\b[^"]*\\bw-11\\b[^"]*\\blg:hidden\\b[^"]*"',
+          '[^>]*>(?:\\s|<!--.*?-->)*<svg[^>]*class="[^"]*\\bw-5 shrink-0\\b[^"]*"',
         ].join(""),
       ),
     );

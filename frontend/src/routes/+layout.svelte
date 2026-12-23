@@ -40,11 +40,10 @@
 
   const signOutVariantStyle: Record<SignOutVariant, { formClass?: string; buttonClass: string }> = {
     desktop: {
-      buttonClass: "min-h-9 px-3 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
+      buttonClass: "min-h-9 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "top-bar": {
-      buttonClass:
-        "min-h-11 px-3 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+      buttonClass: "min-h-11 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
     },
     "mobile-drawer": {
       formClass: "w-full",
@@ -79,7 +78,6 @@
   const activeSecondarySection = $derived(
     SECONDARY_NAV_SECTIONS.find((section) => isSectionActive(section)),
   );
-  const isMoreSectionActive = $derived(activeSecondarySection !== undefined);
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
   const clampedQuickJumpIndex = $derived(
@@ -585,7 +583,7 @@
                 aria-haspopup="menu"
                 aria-expanded={isMoreMenuOpen}
                 aria-controls={isMoreMenuOpen ? "desktop-more-menu" : undefined}
-                data-active={isMoreSectionActive ? "true" : undefined}
+                data-active={activeSecondarySection ? "true" : undefined}
                 onclick={toggleMoreMenu}
                 onkeydown={handleMoreButtonKeydown}
                 class="relative -mx-2 inline-flex h-16 items-center gap-1 rounded-sm px-2
@@ -731,10 +729,10 @@
             aria-controls="mobile-primary-nav"
             aria-label={isMobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
             onclick={toggleMobileMenu}
-            class="h-11 w-11 shrink-0 px-0 py-0 lg:hidden"
+            class="h-11 w-11 shrink-0 lg:hidden"
           >
             <svg
-              class="h-5 w-5"
+              class="h-5 w-5 shrink-0"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
