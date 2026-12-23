@@ -1391,6 +1391,7 @@
 
   {#if runSummaryItems.length > 0}
     <RunSummaryPanel
+      {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onSelectJob={(job) => void jumpToJob(job, "summary")}

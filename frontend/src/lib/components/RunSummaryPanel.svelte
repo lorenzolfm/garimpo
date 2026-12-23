@@ -4,16 +4,77 @@
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
   import type { AnnotationStyle, JobView } from "$lib/runs";
 
+  type StyleFilter = "all" | AnnotationStyle;
+
   interface Props {
+    runId: string;
     items: readonly RunSummaryItem[];
     selectedJobId: string | null;
     onSelectJob: (job: JobView) => void;
   }
 
-  let { items, selectedJobId, onSelectJob }: Props = $props();
+  const STYLE_FILTER_ORDER: readonly AnnotationStyle[] = ["error", "warning", "success", "info"];
+
+  const STYLE_LABELS: Record<AnnotationStyle, string> = {
+    error: "Error",
+    warning: "Warning",
+    success: "Success",
+    info: "Info",
+  };
+
+  let { runId, items, selectedJobId, onSelectJob }: Props = $props();
 
   let collapsed = $state(false);
-  const partitioned = $derived(partitionRunSummaryItems(items));
+  let activeStyleFilter = $state<StyleFilter>("all");
+  let cardCollapseOverrides = $state<Record<string, boolean>>({});
+
+  $effect(() => {
+    void runId;
+    return () => {
+      collapsed = false;
+      activeStyleFilter = "all";
+      cardCollapseOverrides = {};
+    };
+  });
+
+  const styleCounts = $derived.by(() => {
+    const counts: Record<AnnotationStyle, number> = {
+      error: 0,
+      warning: 0,
+      success: 0,
+      info: 0,
+    };
+    for (const item of items) {
+      counts[item.style] += 1;
+    }
+    return counts;
+  });
+
+  const availableStyles = $derived(STYLE_FILTER_ORDER.filter((style) => styleCounts[style] > 0));
+  const showStyleFilters = $derived(availableStyles.length > 1);
+  const effectiveStyleFilter = $derived<StyleFilter>(
+    activeStyleFilter === "all" || styleCounts[activeStyleFilter] > 0 ? activeStyleFilter : "all",
+  );
+  const filteredItems = $derived(
+    effectiveStyleFilter === "all"
+      ? items
+      : items.filter((item) => item.style === effectiveStyleFilter),
+  );
+  const partitioned = $derived(partitionRunSummaryItems(filteredItems));
+
+  function selectStyleFilter(filter: StyleFilter) {
+    activeStyleFilter = filter;
+    if (collapsed) {
+      collapsed = false;
+    }
+  }
+
+  function toggleCardCollapsed(id: string) {
+    cardCollapseOverrides = {
+      ...cardCollapseOverrides,
+      [id]: !(cardCollapseOverrides[id] ?? false),
+    };
+  }
 
   function styleShellClasses(style: AnnotationStyle): string {
     switch (style) {
@@ -71,14 +132,19 @@
 {#snippet renderItemCard(item: RunSummaryItem)}
   {@const job = item.job}
   {@const isSelected = job !== null && job.id === selectedJobId}
+  {@const canCollapse = item.layout === "card"}
+  {@const isCardCollapsed = canCollapse && (cardCollapseOverrides[item.id] ?? false)}
+  {@const cardBodyId = `run-summary-card-body-${item.id}`}
   <article
     class={`overflow-hidden rounded-lg border transition-colors ${styleShellClasses(item.style)}`}
     data-annotation-style={item.style}
     data-annotation-context={item.context}
   >
     <div
-      class={`flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3
-              ${styleHeaderBorder(item.style)}`}
+      class={[
+        "flex flex-wrap items-center justify-between gap-2 px-4 py-3",
+        !isCardCollapsed && `border-b ${styleHeaderBorder(item.style)}`,
+      ]}
     >
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <span
@@ -102,31 +168,52 @@
           {item.jobName}
         </span>
       </div>
-      {#if job !== null}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          onclick={() => onSelectJob(job)}
-          aria-label={`Jump to job ${item.jobName}`}
-          aria-current={isSelected ? "true" : undefined}
-          class={[
-            "min-h-9 shrink-0 gap-1.5",
-            isSelected && "border-accent/70! hover:border-accent!",
-          ]}
-        >
-          <span>Jump to job</span>
-          <span aria-hidden="true">→</span>
-        </Button>
+      {#if job !== null || canCollapse}
+        <div class="flex shrink-0 items-center gap-1.5">
+          {#if job !== null}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onclick={() => onSelectJob(job)}
+              aria-label={`Jump to job ${item.jobName}`}
+              aria-current={isSelected ? "true" : undefined}
+              class={[
+                "min-h-9 shrink-0 gap-1.5",
+                isSelected && "border-accent/70! hover:border-accent!",
+              ]}
+            >
+              <span>Jump to job</span>
+              <span aria-hidden="true">→</span>
+            </Button>
+          {/if}
+          {#if canCollapse}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-expanded={!isCardCollapsed}
+              aria-controls={cardBodyId}
+              aria-label={`${isCardCollapsed ? "Expand" : "Collapse"} ${item.title}`}
+              onclick={() => toggleCardCollapsed(item.id)}
+              class="min-h-9 shrink-0 gap-1 font-mono text-[11px]"
+            >
+              <span>{isCardCollapsed ? "Expand" : "Collapse"}</span>
+              <span aria-hidden="true">{isCardCollapsed ? "▾" : "▴"}</span>
+            </Button>
+          {/if}
+        </div>
       {/if}
     </div>
-    <div class="px-4 py-3.5">
-      <MarkdownSummary content={item.markdown} embedded={true} />
-    </div>
+    {#if !isCardCollapsed}
+      <div id={cardBodyId} class="px-4 py-3.5">
+        <MarkdownSummary content={item.markdown} embedded={true} tableCaption={item.title} />
+      </div>
+    {/if}
   </article>
 {/snippet}
 
-{#if partitioned.total > 0}
+{#if items.length > 0}
   <SurfaceCard
     as="section"
     padding="none"
@@ -145,28 +232,76 @@
           class="rounded-full border border-border-subtle bg-canvas/70 px-2.5 py-0.5 font-mono
                  text-[11px] tabular-nums text-fg-secondary"
         >
-          {partitioned.total}
-          {partitioned.total === 1 ? "annotation" : "annotations"}
+          {#if effectiveStyleFilter === "all"}
+            {items.length}
+            {items.length === 1 ? "annotation" : "annotations"}
+          {:else}
+            {filteredItems.length} of {items.length} annotations
+          {/if}
         </span>
       </div>
-      <Button
-        type="button"
-        variant="secondary"
-        size="sm"
-        aria-expanded={!collapsed}
-        aria-controls="run-summary-body"
-        onclick={() => {
-          collapsed = !collapsed;
-        }}
-        class="min-h-9 gap-1.5 font-mono text-[11px]"
-      >
-        <span>{collapsed ? "Expand" : "Collapse"}</span>
-        <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if showStyleFilters}
+          <div
+            role="group"
+            aria-label="Filter annotations by style"
+            class="flex flex-wrap items-center gap-1"
+          >
+            <Button
+              type="button"
+              variant="plain"
+              aria-pressed={effectiveStyleFilter === "all"}
+              onclick={() => selectStyleFilter("all")}
+              class={[
+                "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
+                  "text-[11px] font-medium tabular-nums",
+                effectiveStyleFilter === "all"
+                  ? "border-accent/60 bg-surface-elevated text-fg-primary"
+                  : "border-border-subtle bg-canvas/70 text-fg-secondary " +
+                    "hover:border-border-default hover:text-fg-primary",
+              ]}
+            >
+              All ({items.length})
+            </Button>
+            {#each availableStyles as style (style)}
+              <Button
+                type="button"
+                variant="plain"
+                aria-pressed={effectiveStyleFilter === style}
+                onclick={() => selectStyleFilter(style)}
+                class={[
+                  "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
+                    "text-[11px] font-medium tabular-nums",
+                  effectiveStyleFilter === style
+                    ? "border-accent/60 bg-surface-elevated text-fg-primary"
+                    : "border-border-subtle bg-canvas/70 text-fg-secondary " +
+                      "hover:border-border-default hover:text-fg-primary",
+                ]}
+              >
+                {STYLE_LABELS[style]} ({styleCounts[style]})
+              </Button>
+            {/each}
+          </div>
+        {/if}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          aria-expanded={!collapsed}
+          aria-controls="run-summary-body"
+          onclick={() => {
+            collapsed = !collapsed;
+          }}
+          class="min-h-9 gap-1.5 font-mono text-[11px]"
+        >
+          <span>{collapsed ? "Expand" : "Collapse"}</span>
+          <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
+        </Button>
+      </div>
     </div>
 
     {#if !collapsed}
-      <div id="run-summary-body" class="space-y-4 p-5">
+      <div id="run-summary-body" class="max-h-[32rem] space-y-4 overflow-y-auto p-5">
         {#if partitioned.banners.length > 0}
           <div class="space-y-3">
             {#each partitioned.banners as item (item.id)}
