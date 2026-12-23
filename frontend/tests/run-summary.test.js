@@ -341,6 +341,7 @@ describe("run summary rollup and panel", () => {
     for (const card of cards) {
       assert.match(card, /<h3[^>]*class="[^"]*\btext-sm\b[^"]*\bfont-semibold\b[^"]*"/);
       assert.doesNotMatch(card, /<h[12]\b/);
+      assert.match(card, /<span[^>]*class="inline-block max-w-44 truncate\b/);
       const buttons = [...card.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((m) => m[0]);
       if (card.includes('data-annotation-context="orphan-note"')) {
         assert.equal(buttons.length, 0);
@@ -354,6 +355,10 @@ describe("run summary rollup and panel", () => {
       if (card.includes('data-annotation-context="coverage-report"')) {
         assert.match(buttons[0], /aria-label="Jump to job test:unit"/);
         assert.match(buttons[0], /border-accent\/70!/);
+        assert.match(buttons[0], /aria-current="true"/);
+      } else {
+        assert.doesNotMatch(card, /border-accent\/70!/);
+        assert.doesNotMatch(card, /aria-current/);
       }
       if (card.includes('data-annotation-context="step-summary"')) {
         assert.match(card, /<h5[^>]*>\s*Preview ready\s*<\/h5>/);

@@ -94,7 +94,7 @@
         </h3>
         <span
           class={[
-            "inline-flex max-w-44 items-center truncate rounded border border-border-subtle " +
+            "inline-block max-w-44 truncate rounded border border-border-subtle " +
               "bg-canvas/70 px-2 py-0.5 font-mono text-[11px]",
             job !== null ? "text-fg-secondary" : "text-fg-muted",
           ]}
