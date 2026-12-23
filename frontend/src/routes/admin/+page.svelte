@@ -12,6 +12,7 @@
     type StatusTone,
   } from "$lib/components/ui";
   import { formatDuration, shortId } from "$lib/format";
+  import { assertNever } from "$lib/invariant";
   import { permissionLabel } from "$lib/labels";
   import type { ActionData, PageData } from "./$types";
 
@@ -35,10 +36,6 @@
     { label: "Granted" },
     { label: "Origin / Expiry" },
   ];
-
-  function assertNever(value: never): never {
-    throw new Error(`Unexpected variant: ${String(value)}`);
-  }
 
   function cronStatusBadge(state: CronState): { tone: StatusTone; label: string } {
     if (state.kind === "never_changed") {

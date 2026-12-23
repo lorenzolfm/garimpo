@@ -1,10 +1,10 @@
 <script lang="ts">
-  import type { enhance } from "$app/forms";
-  import { Button, StatusBadge, type StatusTone } from "$lib/components/ui";
+  import { Button, StatusBadge } from "$lib/components/ui";
   import {
     buildVisibleDagFocusColumns,
     nextDagFocusId,
     resolveDagEdges,
+    type DagColumnEntry,
     type DagFocusItem,
     type DagGroupEntry,
     type DagNode,
@@ -12,12 +12,8 @@
     type RunDag,
   } from "$lib/run-dag";
   import { jobStatusBadge, type JobView } from "$lib/runs";
-
-  export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
-
-  export type RerunTarget =
-    | { kind: "job"; id: string; name: string; includeDownstream: boolean }
-    | { kind: "failed_only" | "all" };
+  import { horizontalScrollFades, NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
+  import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     dag: RunDag;
@@ -39,31 +35,22 @@
     onAnnounce,
   }: Props = $props();
 
+  let scrollContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let graphContainerEl = $state<HTMLDivElement | undefined>(undefined);
   let focusedItemId = $state<string | null>(null);
   let groupOverrides = $state<Record<string, boolean>>({});
   let lastSelectedJobId = $state<string | null>(null);
+  let horizontalFades = $state.raw(NO_SCROLL_FADES);
+  let verticalFades = $state.raw(NO_SCROLL_FADES);
   let measuredSize = $state({ width: 580, height: 240 });
   let measuredPorts = $state<Record<string, { leftX: number; rightX: number; centerY: number }>>(
     {},
   );
   const instanceId = $props.id();
 
-  const dotToneClasses: Record<StatusTone, string> = {
-    ok: "bg-status-ok-dot",
-    error: "bg-status-error-dot",
-    warning: "bg-status-warning-dot",
-    info: "bg-status-info-dot",
-    neutral: "bg-status-neutral-dot",
-  };
-
-  const statusTextClasses: Record<StatusTone, string> = {
-    ok: "text-status-ok-text",
-    error: "text-status-error-text",
-    warning: "text-status-warning-text",
-    info: "text-status-info-text",
-    neutral: "text-fg-muted",
-  };
+  function entryKey(entry: DagColumnEntry): string {
+    return entry.kind === "single" ? entry.node.job.id : entry.id;
+  }
 
   function isGroupExpanded(entry: DagGroupEntry): boolean {
     if (Object.hasOwn(groupOverrides, entry.id)) {
@@ -127,7 +114,6 @@
     }
     return map;
   });
-
   const activeFocusId = $derived(
     (focusedItemId !== null && focusItemById.has(focusedItemId) ? focusedItemId : null) ??
       (selectedJobId !== null && focusItemById.has(selectedJobId) ? selectedJobId : null) ??
@@ -139,6 +125,14 @@
     dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
       `::${Array.from(collapsedGroupIds).sort().join(",")}::${selectedJobId ?? ""}`,
   );
+
+  function updateScrollFades() {
+    if (!scrollContainerEl) {
+      return;
+    }
+    horizontalFades = horizontalScrollFades(scrollContainerEl);
+    verticalFades = verticalScrollFades(scrollContainerEl);
+  }
 
   function measureGraph() {
     if (!graphContainerEl) {
@@ -167,11 +161,13 @@
       height: Math.max(1, Math.round(containerRect.height)),
     };
     measuredPorts = nextPorts;
+    updateScrollFades();
   }
 
   $effect(() => {
     const container = graphContainerEl;
-    if (!container || typeof ResizeObserver === "undefined") {
+    const scrollContainer = scrollContainerEl;
+    if (!container || !scrollContainer || typeof ResizeObserver === "undefined") {
       return;
     }
     measureGraph();
@@ -179,6 +175,7 @@
       measureGraph();
     });
     observer.observe(container);
+    observer.observe(scrollContainer);
     return () => {
       observer.disconnect();
     };
@@ -376,7 +373,7 @@
               class={[
                 "shrink-0 rounded-full",
                 compact ? "h-1.5 w-1.5" : "h-2 w-2",
-                dotToneClasses[tone],
+                STATUS_DOT_CLASSES[tone],
               ]}
             ></span>
             <span
@@ -396,7 +393,7 @@
             </span>
           {/if}
         </span>
-        <span class={["mt-1 block truncate font-mono text-[11px]", statusTextClasses[tone]]}>
+        <span class={["mt-1 block truncate font-mono text-[11px]", STATUS_TEXT_CLASSES[tone]]}>
           {label}{#if node.job.exitCode !== null && node.job.state === "failed"}
             {" "}· exit {node.job.exitCode}{/if}
         </span>
@@ -417,143 +414,184 @@
     </span>
   </div>
 
-  <div class="max-h-[50vh] overflow-auto pb-1" data-dag-viewport>
+  <div class="relative">
     <div
-      bind:this={graphContainerEl}
-      role="group"
-      aria-label="Job dependency graph"
-      class="relative flex min-h-[15.5rem] items-start"
-      style={`min-width: ${Math.max(1, dag.columns.length) * 11}rem;`}
+      bind:this={scrollContainerEl}
+      onscroll={updateScrollFades}
+      data-dag-scroll-container
+      data-dag-viewport
+      class="max-h-[50vh] scroll-px-8 scroll-py-6 overflow-auto pb-1"
     >
-      <svg
-        aria-hidden="true"
-        class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
-        viewBox={`0 0 ${measuredSize.width} ${measuredSize.height}`}
-        preserveAspectRatio="none"
-      >
-        {#each resolvedEdges as edge (edge.id)}
-          {@const style = edgeVisuals(edge)}
-          <path
-            d={edgePath(edge)}
-            fill="none"
-            stroke={style.stroke}
-            stroke-width={style.strokeWidth}
-            stroke-dasharray={style.dasharray}
-            opacity={style.opacity}
-            class={style.className}
-            data-dag-edge={edge.id}
-            data-dag-edge-from={edge.fromAnchorId}
-            data-dag-edge-to={edge.toAnchorId}
-            data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
-            data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
-          />
-        {/each}
-      </svg>
-
       <div
-        class="relative z-10 grid w-full items-start gap-6"
-        style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, minmax(0, 1fr));`}
+        bind:this={graphContainerEl}
+        role="group"
+        aria-label="Job dependency graph"
+        class="relative flex min-h-[15.5rem] items-start"
+        style={`min-width: ${Math.max(1, dag.columns.length) * 12.5}rem;`}
       >
-        {#each dag.columns as column (column.index)}
-          <div class="flex flex-col gap-2.5 py-1" data-dag-column={column.index}>
-            <span class="px-1 font-mono text-[10px] tracking-wider text-fg-muted uppercase">
-              Stage {column.index + 1}
-            </span>
-            {#each column.entries as entry (entry.kind === "single" ? entry.node.job.id : entry.id)}
-              {#if entry.kind === "single"}
-                {@render jobCard(entry.node, entry.node.job.name, false)}
-              {:else}
-                {@const expanded = isGroupExpanded(entry)}
-                {@const groupPanelId = `${instanceId}-dag-${entry.id}`}
-                {@const groupDimmed =
-                  relatedJobIds !== null &&
-                  !entry.nodes.some((child) => relatedJobIds.has(child.node.job.id))}
-                {@const groupCritical = criticalPathActive && entry.onCriticalPath}
-                <div
-                  data-dag-group={entry.family}
-                  data-dag-node-card={!expanded ? entry.id : undefined}
-                  data-dag-dimmed={groupDimmed ? "true" : undefined}
-                  class={[
-                    "rounded-control border transition-opacity duration-150",
-                    groupDimmed ? "opacity-45" : "opacity-100",
-                    groupCritical
-                      ? "border-accent/60 bg-surface"
-                      : "border-border-default bg-surface",
-                  ]}
-                >
-                  <Button
-                    type="button"
-                    variant="plain"
-                    fullWidth
-                    data-dag-group-toggle={entry.id}
-                    data-dag-focus-id={entry.id}
-                    aria-expanded={expanded}
-                    aria-controls={expanded ? groupPanelId : undefined}
-                    tabindex={activeFocusId === entry.id ? 0 : -1}
-                    aria-label={`${entry.family} matrix group, ${entry.nodes.length} jobs, ` +
-                      `${entry.rollup.label}`}
-                    onmouseenter={() => onHoverJob(null)}
-                    onfocus={() => {
-                      focusedItemId = entry.id;
-                      onHoverJob(null);
-                    }}
-                    onkeydown={(event: KeyboardEvent) => handleFocusKeydown(event, entry.id)}
-                    onclick={() => toggleGroup(entry)}
+        <svg
+          aria-hidden="true"
+          class="pointer-events-none absolute inset-0 h-full w-full overflow-visible"
+          viewBox={`0 0 ${measuredSize.width} ${measuredSize.height}`}
+          preserveAspectRatio="none"
+        >
+          {#each resolvedEdges as edge (edge.id)}
+            {@const style = edgeVisuals(edge)}
+            <path
+              d={edgePath(edge)}
+              fill="none"
+              stroke={style.stroke}
+              stroke-width={style.strokeWidth}
+              stroke-dasharray={style.dasharray}
+              opacity={style.opacity}
+              class={style.className}
+              data-dag-edge={edge.id}
+              data-dag-edge-from={edge.fromAnchorId}
+              data-dag-edge-to={edge.toAnchorId}
+              data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
+              data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
+            />
+          {/each}
+        </svg>
+
+        <div
+          class="relative z-10 grid w-full items-start gap-6"
+          style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, ` +
+            "minmax(0, 1fr));"}
+        >
+          {#each dag.columns as column (column.index)}
+            <div class="flex flex-col gap-2.5 py-1" data-dag-column={column.index}>
+              <span class="px-1 font-mono text-[10px] tracking-wider text-fg-muted uppercase">
+                Stage {column.index + 1}
+              </span>
+              {#each column.entries as entry (entryKey(entry))}
+                {#if entry.kind === "single"}
+                  {@render jobCard(entry.node, entry.node.job.name, false)}
+                {:else}
+                  {@const expanded = isGroupExpanded(entry)}
+                  {@const groupPanelId = `${instanceId}-dag-${entry.id}`}
+                  {@const groupDimmed =
+                    relatedJobIds !== null &&
+                    !entry.nodes.some((child) => relatedJobIds.has(child.node.job.id))}
+                  {@const groupCritical = criticalPathActive && entry.onCriticalPath}
+                  <div
+                    data-dag-group={entry.family}
+                    data-dag-node-card={!expanded ? entry.id : undefined}
+                    data-dag-dimmed={groupDimmed ? "true" : undefined}
                     class={[
-                      "flex min-h-9 flex-wrap items-center justify-between gap-x-2 gap-y-1 " +
-                        "px-2.5 py-2 text-left transition-colors hover:bg-surface-elevated",
-                      expanded
-                        ? "rounded-t-control border-b border-border-subtle bg-surface-header/60"
-                        : "rounded-control",
+                      "rounded-control border transition-opacity duration-150",
+                      groupDimmed ? "opacity-45" : "opacity-100",
+                      groupCritical
+                        ? "border-accent/60 bg-surface"
+                        : "border-border-default bg-surface",
                     ]}
                   >
-                    <span class="flex min-w-0 items-center gap-1.5">
-                      <svg
-                        aria-hidden="true"
-                        viewBox="0 0 16 16"
-                        fill="none"
-                        stroke="currentColor"
-                        stroke-width="1.75"
-                        class={[
-                          "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
-                          expanded && "rotate-90",
-                        ]}
-                      >
-                        <path
-                          d="M6 3.5L10.5 8L6 12.5"
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        />
-                      </svg>
-                      <span class="truncate font-mono text-xs font-semibold text-fg-primary">
-                        {entry.family} ({entry.nodes.length})
-                      </span>
-                    </span>
-                    <StatusBadge
-                      tone={entry.rollup.tone}
-                      label={entry.rollup.shortLabel}
-                      size="sm"
-                      live={false}
-                    />
-                  </Button>
-
-                  {#if expanded}
-                    <div
-                      id={groupPanelId}
-                      class="space-y-1.5 p-1.5"
-                      aria-label={`${entry.family} matrix jobs`}
+                    <Button
+                      type="button"
+                      variant="plain"
+                      fullWidth
+                      data-dag-group-toggle={entry.id}
+                      data-dag-focus-id={entry.id}
+                      aria-expanded={expanded}
+                      aria-controls={expanded ? groupPanelId : undefined}
+                      tabindex={activeFocusId === entry.id ? 0 : -1}
+                      aria-label={`${entry.family} matrix group, ${entry.nodes.length} jobs, ` +
+                        `${entry.rollup.label}`}
+                      onmouseenter={() => onHoverJob(null)}
+                      onfocus={() => {
+                        focusedItemId = entry.id;
+                        onHoverJob(null);
+                      }}
+                      onkeydown={(event: KeyboardEvent) => handleFocusKeydown(event, entry.id)}
+                      onclick={() => toggleGroup(entry)}
+                      class={[
+                        "flex min-h-9 flex-wrap items-center justify-between gap-x-2 gap-y-1 " +
+                          "px-2.5 py-2 text-left transition-colors hover:bg-surface-elevated",
+                        expanded
+                          ? "rounded-t-control border-b border-border-subtle bg-surface-header/60"
+                          : "rounded-control",
+                      ]}
                     >
-                      {#each entry.nodes as child (child.node.job.id)}
-                        {@render jobCard(child.node, child.displayName, true)}
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-            {/each}
-          </div>
-        {/each}
+                      <span class="flex min-w-0 items-center gap-1.5">
+                        <svg
+                          aria-hidden="true"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="1.75"
+                          class={[
+                            "h-3.5 w-3.5 shrink-0 text-fg-secondary transition-transform",
+                            expanded && "rotate-90",
+                          ]}
+                        >
+                          <path
+                            d="M6 3.5L10.5 8L6 12.5"
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                          />
+                        </svg>
+                        <span class="truncate font-mono text-xs font-semibold text-fg-primary">
+                          {entry.family} ({entry.nodes.length})
+                        </span>
+                      </span>
+                      <StatusBadge
+                        tone={entry.rollup.tone}
+                        label={entry.rollup.shortLabel}
+                        size="sm"
+                        live={false}
+                      />
+                    </Button>
+
+                    {#if expanded}
+                      <div
+                        id={groupPanelId}
+                        class="space-y-1.5 p-1.5"
+                        aria-label={`${entry.family} matrix jobs`}
+                      >
+                        {#each entry.nodes as child (child.node.job.id)}
+                          {@render jobCard(child.node, child.displayName, true)}
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+              {/each}
+            </div>
+          {/each}
+        </div>
       </div>
     </div>
+    {#if horizontalFades.showStartFade}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-left="true"
+        class="pointer-events-none absolute inset-y-0 left-0 z-20 w-8 bg-linear-to-r from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if horizontalFades.showEndFade}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-right="true"
+        class="pointer-events-none absolute inset-y-0 right-0 z-20 w-8 bg-linear-to-l from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if verticalFades.showStartFade}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-top="true"
+        class="pointer-events-none absolute inset-x-0 top-0 z-20 h-6 bg-linear-to-b from-surface
+               to-transparent"
+      ></div>
+    {/if}
+    {#if verticalFades.showEndFade}
+      <div
+        aria-hidden="true"
+        data-dag-overflow-bottom="true"
+        class="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-6 bg-linear-to-t
+               from-surface to-transparent"
+      ></div>
+    {/if}
   </div>
 </div>

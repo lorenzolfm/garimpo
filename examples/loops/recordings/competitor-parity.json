@@ -1,0 +1,2012 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "comparison": [
+          {
+            "aspect": "Account before paying",
+            "ours": "Required",
+            "theirs": "Tinpan: not needed"
+          },
+          {
+            "aspect": "Fields shown",
+            "ours": "9, including fax, company, password and email twice",
+            "theirs": "Tinpan: 3 (email, address, card)"
+          },
+          {
+            "aspect": "Order total",
+            "ours": "not shown",
+            "theirs": "Tinpan: $80, shipping included"
+          },
+          {
+            "aspect": "Phone payment",
+            "ours": "not shown",
+            "theirs": "Tinpan: \"Pay with your phone\" button"
+          },
+          {
+            "aspect": "Field labels",
+            "ours": "Text inside the fields only",
+            "theirs": "Tinpan: labels above the fields"
+          },
+          {
+            "aspect": "Error guidance",
+            "ours": "Red fields, and a note about Error 412",
+            "theirs": "Tinpan: not shown"
+          },
+          {
+            "aspect": "Returns at checkout",
+            "ours": "not shown",
+            "theirs": "Tinpan: free returns for 60 days"
+          },
+          {
+            "aspect": "Fit on a 390 px screen",
+            "ours": "Fields fit",
+            "theirs": "Tinpan: fields run past the right edge"
+          }
+        ],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** a first-time buyer on a phone can pay without creating an account.\n\n**Start at:** `/checkout.html` and the server code that accepts its form.\n\n**Constraints:**\n- Plain, warm, short text. Brazilian Portuguese uses \"você\".\n- Keep only fields needed to deliver and charge. Confirm with the owner before dropping phone.\n- Every field has a visible label. Errors say what to fix, with no error codes.\n- Show the total with shipping before the pay button.\n\n**Done when:** a signed-out buyer completes a test order on a 390 px screen with no password, and the `account` step of `panfold_checkout_steps_total` is no longer required to reach `payment`.",
+            "impact": "Removes the account barrier and most of the unnecessary typing.",
+            "risk": "Order handling may assume every order has an account.",
+            "risk_level": "medium",
+            "scope": "Checkout page, order handling and receipt email. Medium work.",
+            "summary": "Make guest checkout the default. Ask only for what is needed to deliver and charge, drop fax, company, password and the repeated email, and show the total with shipping.",
+            "title": "Guest checkout with a short form"
+          },
+          {
+            "brief": "**Goal:** nobody needs an account to pay; an account is an optional step after payment.\n\n**Start at:** `/checkout.html` and the server code that creates accounts and orders.\n\n**Constraints:**\n- Verify the email before showing an order in an account.\n- Remove fax, company and the repeated email.\n- Show the total with shipping before paying.\n- Plain, warm, short text, in English and Brazilian Portuguese with \"você\".\n\n**Done when:** a guest test order succeeds on a phone, and the optional account can be skipped with no loss.",
+            "impact": "Removes the barrier and keeps a way to gain accounts.",
+            "risk": "Linking a later account to an order needs email verification, or someone could see another person's order.",
+            "risk_level": "medium",
+            "scope": "Checkout, confirmation screen and account creation. Medium to large work.",
+            "summary": "Take the order as a guest and, on the confirmation screen, let the buyer set a password to track it.",
+            "title": "Pay first, offer the account afterwards"
+          },
+          {
+            "brief": "**Goal:** an account is created from the email alone, with no password at checkout.\n\n**Start at:** `/checkout.html` and the sign-in code.\n\n**Constraints:**\n- Payment must not wait for the buyer to open the email.\n- Say plainly that an account is created.\n- Remove fax, company and the repeated email.\n\n**Done when:** a new buyer pays on a phone without choosing a password.",
+            "impact": "Less typing, but buyers still have an account created for them.",
+            "risk": "Buyers with poor signal may not get the link, and the account requirement may still put them off.",
+            "risk_level": "medium",
+            "scope": "Checkout and sign-in. Medium work.",
+            "summary": "Keep accounts but replace the password with an emailed link and cut the form to delivery and payment fields.",
+            "title": "Keep the account, make it nearly free"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f62",
+            "measure": null,
+            "note": "Account required, nine fields, no total shown.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f123",
+            "measure": null,
+            "note": "Tinpan offers guest payment.",
+            "page": 5,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f124",
+            "measure": null,
+            "note": "Tinpan states no account is needed and shows the total.",
+            "page": 5,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f125",
+            "measure": null,
+            "note": "Tinpan offers paying with a phone.",
+            "page": 5,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Our checkout opens with \"Create an account to continue\" and shows nine fields, including password, a repeated email, fax and company. No order total or phone payment is shown. Tinpan says no account is needed, shows the total with shipping, offers paying with a phone and labels three fields. Our buyers mostly use a phone, buy once and never had an account, so this hits them at the point of paying. The visit doesn't show since when.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "Checkout requires an account; Tinpan takes guests"
+      },
+      {
+        "comparison": [
+          {
+            "aspect": "Return window on the English home",
+            "ours": "not shown (said to come after checkout)",
+            "theirs": "Tinpan: free returns for 60 days"
+          },
+          {
+            "aspect": "Return window in Portuguese",
+            "ours": "30 days; cost not shown",
+            "theirs": "Tinpan: Portuguese page not shown"
+          },
+          {
+            "aspect": "Delivery time",
+            "ours": "not shown",
+            "theirs": "Tinpan: ships tomorrow"
+          },
+          {
+            "aspect": "Shipping cost",
+            "ours": "English: not shown. Portuguese: free above R$ 200, and free on the first order",
+            "theirs": "Tinpan: checkout total includes shipping"
+          }
+        ],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "**Goal:** shipping cost, delivery time and returns are clear before checkout.\n\n**First:** ask the owner for the real rules in the US and Brazil. The Portuguese page shows 30-day returns, free shipping above R$ 200, and also free shipping on the first order; these need to be reconciled.\n\n**Start at:** `/`, `/pt.html`, `/checkout.html`.\n\n**Constraints:** plain, warm, short; our own wording; Portuguese uses \"você\"; readable contrast.\n\n**Done when:** both languages state the same rules for their market above the products, and the line saying they come after checkout is gone.",
+            "impact": "Buyers know cost and returns before they commit.",
+            "risk": "Publishing a rule that the business doesn't actually apply.",
+            "risk_level": "low",
+            "scope": "Both home pages and checkout text. Small work once the rules are confirmed.",
+            "summary": "Settle the shipping and returns rules, then show them in one short line near the top of both home pages and next to the total at checkout.",
+            "title": "State our real terms up front"
+          },
+          {
+            "brief": "**Goal:** decide on return and shipping terms for the US and Brazil, then show them.\n\n**Start with:** the owner's cost per return and per shipment in each country. Tinpan shows free returns for 60 days; ours shows 30 days in Portuguese, with cost not shown.\n\n**Constraints:** check what Brazilian consumer law requires for online sales. Don't copy competitor wording.\n\n**Done when:** the terms are decided and shown on the home pages and at checkout.",
+            "impact": "Could close the gap in the offer and not only in how it is shown.",
+            "risk": "Higher shipping and return costs.",
+            "risk_level": "high",
+            "scope": "Business decision, pricing, returns process and page text. Larger work.",
+            "summary": "Decide whether to offer a longer return window or free returns, or shipping included in the price, then publish the result.",
+            "title": "Improve the terms themselves"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f3",
+            "measure": null,
+            "note": "Says shipping and returns are explained after checkout.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f86",
+            "measure": null,
+            "note": "30-day returns, plus two different free shipping claims.",
+            "page": 3,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f102",
+            "measure": null,
+            "note": "Tinpan states returns and shipping time at the top.",
+            "page": 4,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f124",
+            "measure": null,
+            "note": "Tinpan's total includes shipping.",
+            "page": 5,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "The English home says shipping and returns are explained after checkout, in small faint text. The Portuguese home gives 30-day returns and free shipping above R$ 200, but also says in English that the first order ships free. Tinpan states free 60-day returns and next-day shipping at the top of its home page. A one-time buyer can't tell the cost or the way back before paying.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "Shipping and returns are hidden or unclear"
+      },
+      {
+        "comparison": [
+          {
+            "aspect": "Headline",
+            "ours": "\"Reimagining the synergy of heat and home\"",
+            "theirs": "Tinpan: says pans fold flat for camping"
+          },
+          {
+            "aspect": "Main button",
+            "ours": "\"Click here\"",
+            "theirs": "Tinpan: invites visitors to choose a pan"
+          },
+          {
+            "aspect": "Ratings and quotes",
+            "ours": "not shown",
+            "theirs": "Tinpan: 4.8 of 5 from 2,140 buyers, one quote, rating per pan"
+          },
+          {
+            "aspect": "Add from home",
+            "ours": "not shown",
+            "theirs": "Tinpan: button on each pan"
+          },
+          {
+            "aspect": "Sort and filter",
+            "ours": "not shown on home; search box on the product page",
+            "theirs": "Tinpan: sort and induction filter"
+          },
+          {
+            "aspect": "Product images on home",
+            "ours": "A drawing for each of 3 products",
+            "theirs": "Tinpan: not shown"
+          }
+        ],
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** on a phone, a new visitor learns that we sell folding pans for camping and can add one from the home page.\n\n**Start at:** `/` and the product list on `/search.html`, where a faint \"+\" sits on each card.\n\n**Constraints:** our own words, plain, warm, short; no buzzwords; a button label that says where it goes; readable contrast; image alt text.\n\n**Done when:** the headline names the product and use, and each pan has a labeled add button that updates the basket.",
+            "impact": "Visitors understand the offer at once and reach the basket in fewer steps.",
+            "risk": "Adding from the home page needs working basket behavior there.",
+            "risk_level": "low",
+            "scope": "Home page text and product cards, plus basket wiring. Small to medium work.",
+            "summary": "Rewrite the headline and button to say what we sell and for whom, and add a clear add-to-basket button to each pan.",
+            "title": "Say it plainly and sell from the home page"
+          },
+          {
+            "brief": "**Goal:** show genuine buyer feedback and photos near the products.\n\n**Start at:** `/` under \"Loved by cooks\".\n\n**Constraints:** real buyers only, with permission; show the count honestly; still say plainly what we sell in the headline.\n\n**Done when:** the home page shows real feedback or, until there is enough, real photos and no unsupported \"loved by\" claim.",
+            "impact": "Gives a first-time buyer a reason to trust us.",
+            "risk": "With few reviews the section may look thin. Invented or filtered reviews are not acceptable.",
+            "risk_level": "medium",
+            "scope": "Review collection, storage, moderation and home page. Medium to large work.",
+            "summary": "Collect ratings or short comments from actual buyers and show them near the pans, along with photos of the pan folded and in use.",
+            "title": "Add real proof from our buyers"
+          },
+          {
+            "brief": "**Goal:** a camper can pick a pan by how they travel.\n\n**Start at:** `/` product cards.\n\n**Constraints:** use only measured specs from the owner; plain, warm, short text; say folding pans and camping in the headline.\n\n**Done when:** each card says who the pan suits and its key measures.",
+            "impact": "Helps people choose in our own way, without ratings.",
+            "risk": "No social proof and no direct add from the home page.",
+            "risk_level": "low",
+            "scope": "Home page text and product data. Small work.",
+            "summary": "Explain in a line per pan who it suits (solo, pair, group), with size, weight and folded thickness, and keep buying on the product list.",
+            "title": "Guide by trip instead of by reviews"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f23",
+            "measure": null,
+            "note": "Headline doesn't name the product or camping.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f12",
+            "measure": null,
+            "note": "Button says only \"Click here\".",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f101",
+            "measure": null,
+            "note": "Tinpan's headline names product and use.",
+            "page": 4,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f103",
+            "measure": null,
+            "note": "Tinpan shows a rating with a buyer count.",
+            "page": 4,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f108",
+            "measure": null,
+            "note": "Tinpan's add to cart button on the home page.",
+            "page": 4,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "The headline, \"Reimagining the synergy of heat and home\", doesn't say folding pans or camping. The button says \"Click here\". \"Loved by cooks\" shows no rating or quote, and no add button is shown beside the pans. Tinpan says what it sells and the starting price, shows a rating with a buyer's quote, and lets people add to the cart from the home page. New campers on a phone have less to go on with us.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "Home page doesn't help a newcomer choose a pan"
+      },
+      {
+        "comparison": [
+          {
+            "aspect": "Portuguese version",
+            "ours": "Yes, at /pt.html",
+            "theirs": "Tinpan: not shown"
+          },
+          {
+            "aspect": "Writing",
+            "ours": "Literal phrasing, one English line, mixed formal and slang tone",
+            "theirs": "Tinpan: plain English"
+          },
+          {
+            "aspect": "Pans and prices on that home page",
+            "ours": "not shown in Portuguese",
+            "theirs": "Tinpan: 2 pans with prices on its English home"
+          },
+          {
+            "aspect": "Declared page language",
+            "ours": "en on the Portuguese page",
+            "theirs": "Tinpan: en on its English page"
+          }
+        ],
+        "impact": "medium",
+        "options": [
+          {
+            "brief": "**Goal:** a Portuguese home page that reads as written by a Brazilian and lets people see what they can buy.\n\n**Start at:** `/pt.html`, using `/` for the product list.\n\n**Constraints:** \"você\"; plain, warm, short; no English; prices and shipping rules confirmed by the owner; language set to `pt-BR`.\n\n**Done when:** a native speaker approves the text, the pans and prices show on a phone, and the button says where it goes.",
+            "impact": "Turns the Portuguese page into a real advantage.",
+            "risk": "Prices in reais need to be confirmed and kept current.",
+            "risk_level": "low",
+            "scope": "Portuguese home page. Small to medium work.",
+            "summary": "Have a Brazilian write the page in \"você\", add the pans with prices, and mark the language as pt-BR.",
+            "title": "Rewrite it and show the pans"
+          },
+          {
+            "brief": "**Goal:** `/` and `/pt.html` share structure and differ only in language and market details.\n\n**Start at:** those two pages.\n\n**Constraints:** Portuguese is written by a Brazilian, not machine translated, and uses \"você\"; confirm prices in reais; keep a language switch on both.\n\n**Done when:** both show the same sections and each declares its language correctly.",
+            "impact": "Stops the two versions drifting apart again.",
+            "risk": "Changes the English page too and may break it.",
+            "risk_level": "medium",
+            "scope": "Both home pages and how text is stored. Medium work.",
+            "summary": "Build both home pages from one template, with text and currency per language, then rewrite the Portuguese text.",
+            "title": "One shared page for both languages"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f83",
+            "measure": null,
+            "note": "Literal-sounding headline; the screenshot also shows an English line, mixed tone and no products.",
+            "page": 3,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f107",
+            "measure": null,
+            "note": "Tinpan's home is in English with no other language listed, and it shows its pans and prices.",
+            "page": 4,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "We have a Portuguese home page and none is shown for Tinpan, but ours reads like a translation, mixes in an English line, and switches from \"Prezado cliente\" to \"Bora cozinhar, galera!\". It shows no pans or prices, and the page is marked as English. Brazilian buyers on a phone may doubt the shop.",
+        "recommended": 0,
+        "runs": [],
+        "signals": [],
+        "title": "Portuguese page wastes our lead over Tinpan"
+      }
+    ],
+    "summary": "Compared with Tinpan, panfold is furthest behind at checkout: the page asks for an account, while Tinpan takes guests. It is also behind on showing shipping and returns before checkout, on saying what it sells and why to trust it, and on adding a pan from the home page.\n\nWhere panfold is ahead: it has a Portuguese home page (none shown for Tinpan), shows drawings of its pans on the home page (Tinpan shows none), and its checkout fields fit a phone screen, while Tinpan's run past the right edge.\n\nThis rests on one visit to each page, signed out. No checkout was submitted, and I had no tool to query metrics, so I don't know how many buyers drop at the account step."
+  },
+  "calls": [],
+  "drawn": [],
+  "input_tokens": 26203,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Portuguese page wastes our lead over Tinpan",
+      "Home page doesn't help a newcomer choose a pan",
+      "Shipping and returns are hidden or unclear",
+      "Checkout requires an account; Tinpan takes guests"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 7354,
+  "pages": [
+    {
+      "about": "title: Home\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/: Document, 52 ms, 1 KB\n- https://shop.example/pan-2.svg: Image, 21 ms, 0 KB\n- https://shop.example/pan-3.svg: Image, 20 ms, 0 KB\n- https://shop.example/app.js: Script, 14 ms, 586 KB\n- https://shop.example/favicon.ico: Other, 9 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 6 ms, 1 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".hint:nth-child(4) <p class=\"hint\">A new paradigm for the modern kitchen journey.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Click here</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Shipping and returns are explained after checkout.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-1.svg\"] <img src=\"/pan-1.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-2.svg\"] <img src=\"/pan-2.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-3.svg\"] <img src=\"/pan-3.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "link-name",
+          ".bar > a[href$=\"search.html\"] <a href=\"/search.html\"><svg width=\"18\" height=\"18\"><circle cx=\"8\" cy=\"8\" r=\"6\"></circle></svg></a>",
+          "Links must have discernible text (WCAG 2.4.4, 4.1.2, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "meta-viewport",
+          "meta[name=\"viewport\"] <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\">",
+          "Zooming and scaling must not be disabled (WCAG 1.4.4, critical, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "zoom",
+          "<meta name=\"viewport\">",
+          "blocks zoom (WCAG 1.4.4 AA)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "headings",
+          "<h3> \"Loved by cooks\"",
+          "follows an h1 (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Click here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a> \"here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "10% off your first cart with PAN10"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimagining the synergy of heat and home"
+        ],
+        [
+          "element",
+          "seen",
+          "<h3>",
+          "Loved by cooks"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.021
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          344.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          344.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          325.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          63.0
+        ],
+        [
+          "desktop",
+          "requests",
+          7.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          216.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          216.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          201.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          3.0
+        ],
+        [
+          "mobile",
+          "requests",
+          6.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/"
+    },
+    {
+      "about": "title: Search\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/api/search: Fetch, 1802 ms, 0 KB\n- https://shop.example/search.html: Document, 205 ms, 1 KB\n- https://shop.example/app.js: Script, 7 ms, 586 KB\n- https://shop.example/shop.css: Stylesheet, 3 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 1 ms, 0 KB",
+      "items": [
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Products"
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Search"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Folding pan 24 cm"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          408.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          408.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          407.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          205.0
+        ],
+        [
+          "desktop",
+          "requests",
+          5.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          212.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          212.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          198.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          4.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/search.html"
+    },
+    {
+      "about": "title: Checkout\ndescription: none\nlanguage: none\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/checkout.html: Document, 226 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 3 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          "p:nth-child(3) <p class=\"hint\">Fields in red are required.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Error 412 may appear if the form is not valid.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "html-has-lang",
+          "html <html>",
+          "<html> element must have a lang attribute (WCAG 3.1.1, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "language",
+          "<html>",
+          "names no language (WCAG 3.1.1 A)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Create an account to continue"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Fields in red are required."
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Full name"
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Proceed"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          272.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          272.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          251.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          229.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          28.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          28.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          19.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/checkout.html"
+    },
+    {
+      "about": "title: Início\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/pt.html: Document, 873 ms, 1 KB\n- https://shop.example/shop.css: Stylesheet, 7 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 7 ms, 0 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Clique aqui</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Clique aqui\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimaginando a sinergia do calor e lar"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Nossas panelas foram desenhadas para dobrar elas mesmas em seu bolso."
+        ],
+        [
+          "element",
+          "seen",
+          "<h2>",
+          "Por que nós?"
+        ],
+        [
+          "element",
+          "seen",
+          "<li>",
+          "Você pode retornar o item em 30 dias."
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          952.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          952.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          912.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          873.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          32.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          32.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          24.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          4.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/pt.html"
+    },
+    {
+      "about": "title: Tinpan: folding pans for camping, from $35\ndescription: Pans that fold flat. Free returns for 60 days.\nlanguage: en\nother languages: none\ncanonical: https://rival.example/\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://rival.example/: Document, 78 ms, 1 KB\n- https://rival.example/rival.css: Stylesheet, 5 ms, 1 KB\n- https://rival.example/favicon.ico: Other, 2 ms, 0 KB",
+      "items": [
+        [
+          "accessibility",
+          "target_size",
+          "<select> \"Most bought Lowest price\"",
+          "is 97 by 19 pixels, less than 24 by 24 unless it has space around it (WCAG 2.5.8 AA)"
+        ],
+        [
+          "accessibility",
+          "target_size",
+          "<input>",
+          "is 13 by 13 pixels, less than 24 by 24 unless it has space around it (WCAG 2.5.8 AA)"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "Pans"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Pans that fold flat for camping"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "From $35. Free returns for 60 days. Ships tomorrow."
+        ],
+        [
+          "element",
+          "seen",
+          "<h2>",
+          "4.8 of 5 from 2,140 buyers"
+        ],
+        [
+          "element",
+          "seen",
+          "<label>",
+          "Sort by Most bought Lowest price"
+        ],
+        [
+          "element",
+          "seen",
+          "<select>",
+          "Sort by"
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Works on induction"
+        ],
+        [
+          "element",
+          "seen",
+          "<li>",
+          "Solo 20 cm, $35, 4.9 of 5 Add to cart"
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Add to cart"
+        ],
+        [
+          "broken",
+          "request",
+          "https://rival.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          34.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          132.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          132.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          118.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          79.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          34.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          24.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          24.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          11.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://rival.example/"
+    },
+    {
+      "about": "title: Checkout, Tinpan\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://rival.example/checkout.html: Document, 92 ms, 1 KB\n- https://rival.example/favicon.ico: Other, 2 ms, 0 KB\n- https://rival.example/rival.css: Stylesheet, 1 ms, 1 KB",
+      "items": [
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "Keep shopping"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Pay as a guest"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "No account needed. Total $80, shipping included."
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Pay with your phone"
+        ],
+        [
+          "element",
+          "seen",
+          "<label>",
+          "Email for the receipt"
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Email for the receipt"
+        ],
+        [
+          "broken",
+          "request",
+          "https://rival.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          23.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          128.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          128.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          106.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          92.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          23.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          16.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          16.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          9.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://rival.example/checkout.html"
+    }
+  ],
+  "template": "competitor-parity",
+  "upstream": []
+}

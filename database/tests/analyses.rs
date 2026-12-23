@@ -1,3 +1,6 @@
+const INTEGRATION_READS_DOWN: &str =
+    include_str!("../../migrations/2026-12-23-180000-0000_integration_reads/down.sql");
+
 #[cfg(test)]
 mod tests {
     const PROJECTS_AND_ANALYST: &str = "
@@ -33,8 +36,8 @@ mod tests {
     fn ask(project: &str, kind: &str, trigger: &str) -> String {
         format!(
             "INSERT INTO analyses (public_id, project_id, kind, trigger, state, attempts,
-                 input_tokens, output_tokens, requested_at)
-             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now()
+                 input_tokens, output_tokens, requested_at, tour_json)
+             SELECT uuidv7(), id, '{kind}', '{trigger}', 'queued', 0, 0, 0, now(), '[]'
                FROM projects WHERE slug = '{project}'"
         )
     }
@@ -173,5 +176,39 @@ mod tests {
         ] {
             assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_rollback_of_database_evidence_leaves_no_insight_that_cites_nothing() {
+        let (_test_database, client) = setup().await;
+        client.batch_execute(&ask("elo", "investigate", "manual")).await.unwrap();
+        let insight = |title: &str| {
+            format!(
+                "INSERT INTO analyst_insights (public_id, analysis_id, project_id, severity, title,
+                     summary, action, fingerprint_sha256, created_at)
+                 SELECT uuidv7(), id, project_id, 'warning', '{title}', 'It is stuck.', 'Look.',
+                     decode(md5('{title}') || md5('b'), 'hex'), now()
+                   FROM analyses"
+            )
+        };
+        let signal = "INSERT INTO analyst_insight_evidence (insight_id, position, result_id, kind,
+                 query, window_start, window_end, measure, cited_value, observed_value)
+             SELECT id, 0, uuidv7(), 'logs', '|= \"stuck\"', now() - INTERVAL '1 hour', now(),
+                 'lines', 4, 4
+               FROM analyst_insights WHERE title IN ('Logs', 'Both')";
+        let database = "INSERT INTO analyst_insight_database_evidence (insight_id, position,
+                 result_id, query, asked_at, cited_value, observed_value)
+             SELECT id, 0, uuidv7(), 'SELECT 1 AS n', now(), 1, 1
+               FROM analyst_insights WHERE title IN ('Rows', 'Both')";
+        for sql in [&insight("Logs"), &insight("Rows"), &insight("Both"), signal, database] {
+            client.batch_execute(sql).await.unwrap();
+        }
+        client.batch_execute(crate::INTEGRATION_READS_DOWN).await.unwrap();
+        let left = client
+            .query("SELECT title::text FROM analyst_insights ORDER BY id", &[])
+            .await
+            .unwrap();
+        let left: Vec<&str> = left.iter().map(|row| row.get(0)).collect();
+        assert_eq!(left, ["Logs", "Both"]);
     }
 }

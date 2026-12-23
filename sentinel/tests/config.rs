@@ -31,7 +31,7 @@ fn the_garimpo_example_scopes_probes_to_garimpo_and_templates_only() {
     let config = sentinel::config::parse(GARIMPO).unwrap();
     assert_eq!(config.policy().default_repo().to_string(), "lorenzolfm/garimpo");
     assert_eq!(config.policy().default_evidence(), sentinel::config::EvidencePolicy::Templates);
-    assert_eq!(config.routes().len(), 0);
+    assert_eq!(config.routes().len(), 1);
     let repos: Vec<String> = config.repos().iter().map(ToString::to_string).collect();
     assert_eq!(repos, ["lorenzolfm/garimpo"]);
     assert_eq!(config.alert_probes().len(), 1);
@@ -78,8 +78,8 @@ fn the_homelab_example_parses_with_its_routes_probes_and_mutes() {
         config.policy().garimpo_url().map(sentinel::config::GarimpoUrl::as_str),
         Some("https://garimpo.lorenzo.sh")
     );
-    assert_eq!(config.policy().max_opened_per_sweep(), 3);
-    assert_eq!(config.policy().max_opened_per_day(), 10);
+    assert_eq!(config.policy().limits().per_hour, 5);
+    assert_eq!(config.policy().limits().per_day, 20);
     assert_eq!(config.policy().max_model_calls_per_day(), 20);
     assert_eq!(config.routes().len(), 6);
     assert_eq!(config.metric_probes().len(), 7);
@@ -125,9 +125,15 @@ fn defaults_fill_in_what_a_minimal_file_leaves_out() {
     let config = sentinel::config::parse(MINIMAL).unwrap();
     let policy = config.policy();
     assert_eq!(policy.min_severity(), sentinel::finding::Severity::Warning);
-    assert_eq!(policy.max_opened_per_sweep(), 3);
-    assert_eq!(policy.max_opened_per_day(), 10);
-    assert_eq!(policy.max_comments_per_sweep(), 5);
+    assert_eq!(
+        policy.limits(),
+        sentinel::budget::Limits {
+            per_hour: 5,
+            per_day: 20,
+            per_repo_per_hour: 3,
+            per_repo_per_day: 10,
+        }
+    );
     assert_eq!(policy.recurrence_after(), time::Duration::hours(24));
     assert_eq!(policy.default_evidence(), sentinel::config::EvidencePolicy::Templates);
     assert!(policy.grafana_url().is_none());
@@ -181,7 +187,7 @@ fn a_file_without_probes_is_refused() {
 
 #[test]
 fn unknown_fields_are_refused_so_typos_surface() {
-    let found = errors(&format!("{MINIMAL}\nmax_opened_per_swep = 3\n"));
+    let found = errors(&format!("{MINIMAL}\nmax_suggestions_per_huor = 3\n"));
     assert!(matches!(found[0], sentinel::config::ValidationError::Syntax { .. }));
 }
 
@@ -191,7 +197,7 @@ fn every_error_is_collected_in_one_pass() {
 [sentinel]
 default_repo = "not a repo"
 grafana_url = "ftp://grafana"
-max_opened_per_sweep = 51
+max_suggestions_per_hour = 51
 recurrence_after_hours = 0
 
 [[route]]
@@ -228,7 +234,7 @@ reason = "unknown probe"
     for expected in [
         "sentinel.default_repo",
         "sentinel.grafana_url",
-        "sentinel.max_opened_per_sweep",
+        "sentinel.max_suggestions_per_hour",
         "sentinel.recurrence_after_hours",
         "route[0].subjects",
         "route[0].labels[0]",
@@ -425,17 +431,19 @@ fn rejects_only(input: &str, path: &str) -> bool {
 #[test]
 fn policy_limits_accept_their_maximum_and_refuse_one_more() {
     for (field, max) in [
-        ("max_opened_per_sweep", 50),
-        ("max_opened_per_day", 200),
-        ("max_comments_per_sweep", 100),
+        ("max_suggestions_per_hour", 50),
+        ("max_suggestions_per_day", 200),
+        ("max_suggestions_per_repo_per_hour", 50),
+        ("max_suggestions_per_repo_per_day", 200),
         ("recurrence_after_hours", 720),
     ] {
         let config = sentinel::config::parse(&with_policy(&format!("{field} = {max}"))).unwrap();
         let policy = config.policy();
         let chosen = match field {
-            "max_opened_per_sweep" => policy.max_opened_per_sweep(),
-            "max_opened_per_day" => policy.max_opened_per_day(),
-            "max_comments_per_sweep" => policy.max_comments_per_sweep(),
+            "max_suggestions_per_hour" => policy.limits().per_hour,
+            "max_suggestions_per_day" => policy.limits().per_day,
+            "max_suggestions_per_repo_per_hour" => policy.limits().per_repo_per_hour,
+            "max_suggestions_per_repo_per_day" => policy.limits().per_repo_per_day,
             _ => u32::try_from(policy.recurrence_after().whole_hours()).unwrap(),
         };
         assert_eq!(chosen, max, "{field}");

@@ -114,6 +114,7 @@ async fn claude_gets_only_the_read_tools_and_no_key() {
     let servers = config["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers["garimpo"]["url"], "http://garimpo.test/mcp");
+    assert_eq!(servers["garimpo"]["timeout"], 180_000);
     let header = &servers["garimpo"]["headers"]["Authorization"];
     assert_eq!(*header, "Bearer ${GARIMPO_MCP_TOKEN}");
     let allowed: Vec<&str> = value("--allowedTools").split(',').collect();

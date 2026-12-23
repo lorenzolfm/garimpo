@@ -1,0 +1,293 @@
+[[projects]]
+slug = "garimpo"
+
+[[projects.context]]
+kind = "note"
+title = "Who it is for"
+body = """\
+A self-hosted CI for people who write Rust and Nix on their own machines. It runs flake checks \
+by day, and fuzzing and mutation tests by night. It is free software, under Apache-2.0. Today \
+one person runs it for a handful of repositories. The people to win over are other solo \
+developers and small teams with spare machines."""
+
+[[projects.context]]
+kind = "instruction"
+title = "Limits"
+body = """\
+It must cost nothing extra each month. It never runs the code of a pull request from a fork on \
+a self-hosted runner. No step of ci.toml may be allowed to fail. Loops only suggest, and a \
+person starts each change. Logs and run names can hold names of private repositories, so never \
+quote those. Don't use the names or the wording of other products for garimpo's own features."""
+
+[[projects.context]]
+kind = "note"
+title = "Signals"
+body = """\
+The service is garimpo. Useful metrics: garimpo.job.queue.wait, garimpo.job.run.duration, \
+garimpo.jobs.completed, garimpo.jobs.leases.overdue, garimpo.worker.eval.cache and \
+garimpo.outbox. In PromQL the dots are underscores."""
+
+[[projects.context]]
+kind = "link"
+title = "Documentation"
+url = "https://garimpo.lorenzo.sh/docs/"
+body = "Built from the docs folder of the repository."
+
+[[projects.pages]]
+url = "https://garimpo.lorenzo.sh/"
+label = "Home"
+
+[[projects.pages]]
+url = "https://garimpo.lorenzo.sh/docs/"
+label = "Docs"
+
+[[projects.pages]]
+url = "https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md"
+label = "Quickstart"
+
+[[projects.pages]]
+url = "https://github.com/nix-community/buildbot-nix"
+label = "buildbot-nix"
+competitor = true
+
+[[projects.pages]]
+url = "https://garnix.io/"
+label = "garnix"
+competitor = true
+
+[[projects.pages]]
+url = "https://github.com/features/actions"
+label = "GitHub Actions"
+competitor = true
+
+[[projects.loops]]
+template = "trustworthy-tests"
+
+[[projects.loops]]
+template = "ci-speed"
+
+[[projects.loops]]
+template = "reliability"
+
+[[projects.loops]]
+template = "alert-quality"
+
+[[projects.loops]]
+template = "security"
+pages = ["Home"]
+
+[[projects.loops]]
+template = "ux-review"
+
+[[projects.loops]]
+template = "accessibility"
+pages = ["Home", "Docs"]
+
+[[projects.loops]]
+template = "marketing-growth"
+
+[[projects.loops]]
+template = "competitor-parity"
+
+[[projects]]
+slug = "lune"
+
+[[projects.context]]
+kind = "note"
+title = "Who it is for"
+body = """\
+A terminal workspace that keeps coding agents running in git worktrees and takes an issue to a \
+landed pull request. It is for developers who live in a terminal and run several agents at a \
+time. It is free and under MIT."""
+
+[[projects.context]]
+kind = "instruction"
+title = "Limits"
+body = """\
+The code has no comments, and its state machines are checked by TLA+ specs, so a change of \
+behavior changes a spec too. The text of the site must work without JavaScript and pass the \
+contrast check. Speech models run on the machine itself."""
+
+[[projects.context]]
+kind = "instruction"
+title = "Tone"
+body = """\
+Short and calm, with a night theme. No exclamation marks, no buzzwords, no promises about what \
+isn't built yet."""
+
+[[projects.pages]]
+url = "https://lune.lorenzo.sh/"
+label = "Home"
+
+[[projects.pages]]
+url = "https://github.com/lorenzolfm/lune"
+label = "README"
+
+[[projects.pages]]
+url = "https://www.onorca.dev/"
+label = "Orca"
+competitor = true
+
+[[projects.pages]]
+url = "https://t3.codes/"
+label = "T3 Code"
+competitor = true
+
+[[projects.pages]]
+url = "https://emdash.com/"
+label = "Emdash"
+competitor = true
+
+[[projects.pages]]
+url = "https://opencode.ai/"
+label = "OpenCode"
+competitor = true
+
+[[projects.loops]]
+template = "trustworthy-tests"
+
+[[projects.loops]]
+template = "code-health"
+
+[[projects.loops]]
+template = "ci-speed"
+
+[[projects.loops]]
+template = "ux-review"
+
+[[projects.loops]]
+template = "accessibility"
+pages = ["Home"]
+
+[[projects.loops]]
+template = "marketing-growth"
+
+[[projects.loops]]
+template = "content-copy"
+
+[[projects.loops]]
+template = "competitor-parity"
+
+[[projects]]
+slug = "elo"
+
+[[projects.context]]
+kind = "note"
+title = "Who it is for"
+body = """\
+A Bitcoin node daemon written from scratch in Rust. It is for people who want to read, learn \
+from and run a small node. Inbound peers, relay, a wallet and block templates are not built \
+yet."""
+
+[[projects.context]]
+kind = "instruction"
+title = "Limits"
+body = """\
+The code follows TigerStyle: bounded everything, many assertions, no unsafe code and three \
+direct dependencies. Don't suggest a new dependency lightly. Never call it a replacement for \
+Bitcoin Core. Claims on the site must match what the code does today."""
+
+[[projects.context]]
+kind = "note"
+title = "Signals"
+body = """\
+Useful metrics: elo_block_height, elo_header_tip_height, elo_peers_connected, \
+elo_peer_block_stall_disconnects_total, elo_utxo_coins and elo_rpc_failures_total."""
+
+[[projects.pages]]
+url = "https://elo.lorenzo.sh/"
+label = "Home"
+
+[[projects.pages]]
+url = "https://github.com/lorenzolfm/elo"
+label = "README"
+
+[[projects.pages]]
+url = "https://github.com/lorenzolfm/elo/blob/main/docs/reference.md"
+label = "Reference"
+
+[[projects.loops]]
+template = "trustworthy-tests"
+
+[[projects.loops]]
+template = "code-health"
+
+[[projects.loops]]
+template = "ci-speed"
+
+[[projects.loops]]
+template = "reliability"
+
+[[projects.loops]]
+template = "accessibility"
+pages = ["Home"]
+
+[[projects.loops]]
+template = "content-copy"
+
+[[projects]]
+slug = "serialmint"
+
+[[projects.context]]
+kind = "note"
+title = "Who it is for"
+body = """\
+A self-hosted Cashu mint on PostgreSQL and LND, for people who want to run a mint for a \
+community. It speaks sat over Bolt11 only. It is free and under MIT."""
+
+[[projects.context]]
+kind = "instruction"
+title = "Limits"
+body = """\
+Migrations are append-only. A mint holds other people's money, so say plainly that it is \
+custodial, and rank anything that could lose funds first. Facts on the site must match the \
+code. The balance metrics tell how much real money the mint holds: read them, but never write \
+their values in a suggestion, because its issue is public."""
+
+[[projects.context]]
+kind = "note"
+title = "Signals"
+body = """\
+The service is serialmint. Useful metrics: serialmint.solvency.solvent, \
+serialmint.lightning.call.duration and serialmint.outbox. In PromQL the dots are underscores."""
+
+[[projects.pages]]
+url = "https://serialmint.lorenzo.sh/"
+label = "Home"
+
+[[projects.pages]]
+url = "https://github.com/lorenzolfm/serialmint"
+label = "README"
+
+[[projects.pages]]
+url = "https://github.com/cashubtc/cdk"
+label = "CDK"
+competitor = true
+
+[[projects.pages]]
+url = "https://github.com/cashubtc/nutshell"
+label = "Nutshell"
+competitor = true
+
+[[projects.loops]]
+template = "trustworthy-tests"
+
+[[projects.loops]]
+template = "reliability"
+
+[[projects.loops]]
+template = "security"
+pages = ["Home"]
+
+[[projects.loops]]
+template = "alert-quality"
+
+[[projects.loops]]
+template = "accessibility"
+pages = ["Home"]
+
+[[projects.loops]]
+template = "marketing-growth"
+
+[[projects.loops]]
+template = "competitor-parity"

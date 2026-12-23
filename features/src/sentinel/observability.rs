@@ -20,6 +20,20 @@ pub struct ProjectProbeTarget {
     pub default_subject: String,
 }
 
+impl ProjectProbeTarget {
+    #[must_use]
+    pub const fn is_slow(&self) -> bool {
+        match self.dispatch {
+            ProjectProbeDispatch::Metrics { .. } => false,
+            ProjectProbeDispatch::Logs
+            | ProjectProbeDispatch::TracesTempo { .. }
+            | ProjectProbeDispatch::TracesPrometheus { .. } => {
+                self.window_seconds.window_minutes() >= sentinel::config::SLOW_WINDOW_MINUTES_MIN
+            },
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct LoadedProjectProbes {
     pub probes: Vec<ProjectProbeTarget>,

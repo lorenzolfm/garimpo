@@ -2,13 +2,15 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import { tick, untrack } from "svelte";
+  import { untrack } from "svelte";
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
   import {
     AlertBanner,
     Button,
+    CopyButton,
+    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
@@ -20,24 +22,15 @@
   import { runStateLabel } from "$lib/labels";
   import {
     GITHUB_APP_SETTINGS_URL,
-    INITIAL_COPY_FEEDBACK,
     STARTER_CI_TEMPLATES,
-    copyAnnouncement,
-    copyButtonAriaLabel,
-    copyButtonLabel,
-    copyButtonVariant,
-    createCopyController,
     formatConfigSyncErrorPreview,
     hasConfigSyncError,
     normalizeDefaultBranch,
     projectStatus,
-    starterCiCopyKey,
     starterCiTemplate,
-    starterInitCommandCopyKey,
-    type CopyFeedback,
     type StarterCiTemplateId,
   } from "$lib/projects";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { shortSha, shouldOpenDispatchModal, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -86,7 +79,6 @@
   let refreshing = false;
   let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
   let undeclaredEpoch = 0;
-  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let starterTemplateId = $state<StarterCiTemplateId>("nix");
   let starterCiOpen = $state(false);
   let starterCiDetails = $state<HTMLDetailsElement | undefined>(undefined);
@@ -103,6 +95,7 @@
     branch: string;
     sha: string;
     inputs: Record<string, string> | null;
+    problem: string | null;
   };
   let dispatchModal = $state<DispatchModalState | null>(null);
   const pollingPausedByForm = $derived(localFormOpen || dispatchModal !== null || pending !== null);
@@ -178,18 +171,6 @@
     });
   }
 
-  const copyController = createCopyController({
-    flushTick: () => tick(),
-    onChange: (next) => {
-      copyFeedback = next;
-    },
-    onError: (caught) => {
-      console.error("Copying snippet failed:", caught);
-    },
-  });
-
-  $effect(() => () => copyController.dispose());
-
   $effect(() => {
     const incoming = data.undeclaredState;
     const epoch = ++undeclaredEpoch;
@@ -250,6 +231,7 @@
       branch: branch.length > 0 ? branch : project.defaultBranch,
       sha,
       inputs: null,
+      problem: null,
     };
   }
 
@@ -257,23 +239,26 @@
     dispatchModal = null;
   }
 
+  let handledForm: ActionData = null;
+
   $effect(() => {
+    if (form === handledForm) {
+      return;
+    }
+    handledForm = form;
     if (form?.action === "run" && form.projectId && form.problem) {
       const target = data.projects.find((candidate) => candidate.id === form.projectId);
-      if (target && (target.dispatchInputs ?? []).length > 0) {
+      if (target) {
         dispatchModal = {
           project: target,
           branch: form.values?.branch ?? target.defaultBranch,
           sha: form.values?.sha ?? "",
           inputs: form.values?.inputs ?? null,
+          problem: form.problem,
         };
       }
     }
   });
-
-  function copySnippet(repository: string, snippet: string) {
-    void copyController.copy(repository, snippet);
-  }
 
   function openStarterCiConfig() {
     if (starterTemplateId === "nix") {
@@ -542,102 +527,67 @@
                 {/if}
               </div>
 
-              {#if hasDispatchInputs}
-                <form
-                  onsubmit={(event) => {
-                    event.preventDefault();
-                    openDispatchModal(project, event.currentTarget);
-                  }}
-                >
-                  <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                    <legend class="sr-only">Run {project.slug}</legend>
-                    <TextInput
-                      id={`run-branch-${project.id}`}
-                      name="branch"
-                      label="Branch"
-                      defaultValue={form?.action === "run" && form.projectId === project.id
-                        ? (form.values?.branch ?? defaultBranch)
-                        : defaultBranch}
-                      required
-                      size="sm"
-                      mono
-                      class="w-32"
-                    />
-                    <TextInput
-                      id={`run-sha-${project.id}`}
-                      name="sha"
-                      label="Commit (optional)"
-                      defaultValue={form?.action === "run" && form.projectId === project.id
-                        ? (form.values?.sha ?? "")
-                        : ""}
-                      placeholder="Latest on branch"
-                      pattern={"[0-9a-fA-F]{40}"}
-                      size="sm"
-                      mono
-                      class="w-44"
-                    />
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      size="sm"
-                      disabled={pending !== null || !project.enabled || !project.appVisible}
-                      aria-label={`Configure inputs and run ${project.slug}`}
-                    >
-                      Run now
-                    </Button>
-                  </fieldset>
-                </form>
-              {:else}
-                <form
-                  method="POST"
-                  action="?/run"
-                  use:enhance={submit({ action: "run", projectId: project.id })}
-                >
-                  <input type="hidden" name="projectId" value={project.id} />
-                  <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                    <legend class="sr-only">Run {project.slug}</legend>
-                    <TextInput
-                      id={`run-branch-${project.id}`}
-                      name="branch"
-                      label="Branch"
-                      defaultValue={form?.action === "run" && form.projectId === project.id
-                        ? (form.values?.branch ?? defaultBranch)
-                        : defaultBranch}
-                      required
-                      size="sm"
-                      mono
-                      class="w-32"
-                    />
-                    <TextInput
-                      id={`run-sha-${project.id}`}
-                      name="sha"
-                      label="Commit (optional)"
-                      defaultValue={form?.action === "run" && form.projectId === project.id
-                        ? (form.values?.sha ?? "")
-                        : ""}
-                      placeholder="Latest on branch"
-                      pattern={"[0-9a-fA-F]{40}"}
-                      size="sm"
-                      mono
-                      class="w-44"
-                    />
-                    <Button
-                      type="submit"
-                      variant="primary"
-                      size="sm"
-                      disabled={pending !== null || !project.enabled || !project.appVisible}
-                      aria-label={queuingProject === project.id
+              <form
+                method="POST"
+                action="?/run"
+                use:enhance={(input) => {
+                  const enteredBranch = String(input.formData.get("branch") ?? defaultBranch);
+                  if (
+                    shouldOpenDispatchModal(project.dispatchInputs, defaultBranch, enteredBranch)
+                  ) {
+                    input.cancel();
+                    openDispatchModal(project, input.formElement);
+                    return;
+                  }
+                  return submit({ action: "run", projectId: project.id })(input);
+                }}
+              >
+                <HiddenInput name="projectId" value={project.id} />
+                <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
+                  <legend class="sr-only">Run {project.slug}</legend>
+                  <TextInput
+                    id={`run-branch-${project.id}`}
+                    name="branch"
+                    label="Branch"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.branch ?? defaultBranch)
+                      : defaultBranch}
+                    required
+                    size="sm"
+                    mono
+                    class="w-32"
+                  />
+                  <TextInput
+                    id={`run-sha-${project.id}`}
+                    name="sha"
+                    label="Commit (optional)"
+                    defaultValue={form?.action === "run" && form.projectId === project.id
+                      ? (form.values?.sha ?? "")
+                      : ""}
+                    placeholder="Latest on branch"
+                    pattern={"[0-9a-fA-F]{40}"}
+                    size="sm"
+                    mono
+                    class="w-44"
+                  />
+                  <Button
+                    type="submit"
+                    variant="primary"
+                    size="sm"
+                    disabled={pending !== null || !project.enabled || !project.appVisible}
+                    aria-label={hasDispatchInputs
+                      ? `Configure inputs and run ${project.slug}`
+                      : queuingProject === project.id
                         ? `Queuing… ${project.slug}`
                         : `Run now for ${project.slug}`}
-                    >
-                      {queuingProject === project.id ? "Queuing…" : "Run now"}
-                    </Button>
-                  </fieldset>
-                </form>
-              {/if}
+                  >
+                    {queuingProject === project.id ? "Queuing…" : "Run now"}
+                  </Button>
+                </fieldset>
+              </form>
             </div>
-            {#if !hasDispatchInputs}
-              {#if form?.action === "run" && form.projectId === project.id && form.problem}
+            {#if form?.action === "run" && form.projectId === project.id && form.problem}
+              {#if dispatchModal?.project.id !== project.id}
                 <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
               {/if}
             {/if}
@@ -714,60 +664,39 @@
               >
                 {activeStarterTemplate.initCommand}
               </code>
-              <Button
-                type="button"
-                variant={copyButtonVariant(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  "secondary",
-                )}
+              <CopyButton
+                value={activeStarterTemplate.initCommand}
+                variant="secondary"
                 size="sm"
-                aria-label={copyButtonAriaLabel(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  `garimpo-worker init command for ${activeStarterTemplate.label}`,
-                )}
-                onclick={() =>
-                  copySnippet(
-                    starterInitCommandCopyKey(activeStarterTemplate.id),
-                    activeStarterTemplate.initCommand,
-                  )}
-              >
-                {copyButtonLabel(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  "Copy command",
-                )}
-              </Button>
+                label="Copy command"
+                ariaLabels={{
+                  idle: `Copy garimpo-worker init command for ${activeStarterTemplate.label}`,
+                  copied: "Copied garimpo-worker init command for " + activeStarterTemplate.label,
+                  failed:
+                    "Copy failed for garimpo-worker init command for " +
+                    activeStarterTemplate.label,
+                }}
+                statusMessage={`Copied garimpo-worker init command (${activeStarterTemplate.id}).`}
+                errorMessage={"Unable to copy garimpo-worker init command " +
+                  `(${activeStarterTemplate.id}).`}
+              />
             </div>
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
                 <span class="font-mono text-[11px] text-fg-muted">ci.toml</span>
-                <Button
-                  type="button"
-                  variant={copyButtonVariant(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    "primary",
-                  )}
+                <CopyButton
+                  value={activeStarterTemplate.ciToml}
+                  variant="primary"
                   size="sm"
-                  aria-label={copyButtonAriaLabel(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    `starter ci.toml for ${activeStarterTemplate.label}`,
-                  )}
-                  onclick={() =>
-                    copySnippet(
-                      starterCiCopyKey(activeStarterTemplate.id),
-                      activeStarterTemplate.ciToml,
-                    )}
-                >
-                  {copyButtonLabel(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    "Copy ci.toml",
-                  )}
-                </Button>
+                  label="Copy ci.toml"
+                  ariaLabels={{
+                    idle: `Copy starter ci.toml for ${activeStarterTemplate.label}`,
+                    copied: `Copied starter ci.toml for ${activeStarterTemplate.label}`,
+                    failed: "Copy failed for starter ci.toml for " + activeStarterTemplate.label,
+                  }}
+                  statusMessage={`Copied starter ci.toml (${activeStarterTemplate.id}).`}
+                  errorMessage={`Unable to copy starter ci.toml (${activeStarterTemplate.id}).`}
+                />
               </div>
               <pre
                 class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
@@ -813,15 +742,19 @@
                     {/if}
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      variant={copyButtonVariant(copyFeedback, repo.repository, "primary")}
+                    <CopyButton
+                      value={repo.projectsTomlSnippet}
+                      variant="primary"
                       size="sm"
-                      aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                      onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                    >
-                      {copyButtonLabel(copyFeedback, repo.repository)}
-                    </Button>
+                      label="Copy TOML"
+                      ariaLabels={{
+                        idle: `Copy TOML snippet for ${repo.repository}`,
+                        copied: `Copied TOML snippet for ${repo.repository}`,
+                        failed: `Copy failed for ${repo.repository}`,
+                      }}
+                      statusMessage={`Copied projects.toml snippet for ${repo.repository}.`}
+                      errorMessage={`Unable to copy projects.toml snippet for ${repo.repository}.`}
+                    />
                     <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
                     <Button
                       type="button"
@@ -864,9 +797,6 @@
         {@render undeclaredContent(undeclaredState)}
       {/await}
     {/if}
-    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-      {copyAnnouncement(copyFeedback)}
-    </span>
   </div>
 
   <SurfaceCard as="section" padding="sm">
@@ -1061,11 +991,7 @@
   initialBranch={dispatchModal?.branch ?? ""}
   initialSha={dispatchModal?.sha ?? ""}
   initialInputs={dispatchModal?.inputs ?? null}
-  errorMessage={form?.action === "run" &&
-  dispatchModal !== null &&
-  form.projectId === dispatchModal.project.id
-    ? (form.problem ?? null)
-    : null}
+  initialProblem={dispatchModal?.problem ?? null}
   submitting={dispatchModal !== null && queuingProject === dispatchModal.project.id}
   onSubmitStart={() => {
     if (pending !== null || dispatchModal === null) {

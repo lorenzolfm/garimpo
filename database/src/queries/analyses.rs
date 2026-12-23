@@ -26,6 +26,11 @@ pair_not_equal!(
     crate::schema::analyst_insights::table
 );
 
+pair_not_equal!(
+    crate::schema::analyst_insight_database_evidence::table,
+    crate::schema::analyst_insights::table
+);
+
 diesel::joinable!(crate::schema::project_analysis_opt_ins -> crate::schema::projects (project_id));
 
 pub const LISTED_MAX: u16 = 50;
@@ -77,6 +82,8 @@ pub struct Analysis {
     pub cost_microusd: Option<crate::types::NonNegativeBigint>,
     pub page_url: Option<crate::types::loops::ContextUrl>,
     pub revises_version_id: Option<crate::types::DesignVersionId>,
+    #[diesel(column_name = tour_json)]
+    pub tour: crate::types::loops::Tour,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,7 +98,7 @@ pub enum Ask {
     Observe,
     Review,
     Explain(crate::types::sentinel::SentinelFingerprint),
-    Suggest(crate::types::LoopId),
+    Suggest { loop_id: crate::types::LoopId, tour: crate::types::loops::Tour },
     Design { loop_id: crate::types::LoopId, page: crate::types::loops::ContextUrl },
     Revise { loop_id: crate::types::LoopId, version_id: crate::types::DesignVersionId },
 }
@@ -102,7 +109,9 @@ impl Ask {
         match self {
             Self::Observe => crate::types::analyses::AnalysisKind::Observe,
             Self::Review | Self::Explain(_) => crate::types::analyses::AnalysisKind::Investigate,
-            Self::Suggest(_) | Self::Design { .. } => crate::types::analyses::AnalysisKind::Suggest,
+            Self::Suggest { .. } | Self::Design { .. } => {
+                crate::types::analyses::AnalysisKind::Suggest
+            },
             Self::Revise { .. } => crate::types::analyses::AnalysisKind::Revise,
         }
     }
@@ -113,7 +122,7 @@ impl Ask {
             Self::Explain(fingerprint) => Some(fingerprint),
             Self::Observe
             | Self::Review
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Design { .. }
             | Self::Revise { .. } => None,
         }
@@ -123,7 +132,7 @@ impl Ask {
     pub const fn loop_id(&self) -> Option<crate::types::LoopId> {
         match self {
             Self::Observe | Self::Review | Self::Explain(_) => None,
-            Self::Suggest(loop_id)
+            Self::Suggest { loop_id, .. }
             | Self::Design { loop_id, .. }
             | Self::Revise { loop_id, .. } => Some(*loop_id),
         }
@@ -136,8 +145,20 @@ impl Ask {
             Self::Observe
             | Self::Review
             | Self::Explain(_)
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Revise { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub fn tour(&self) -> crate::types::loops::Tour {
+        match self {
+            Self::Suggest { tour, .. } => tour.clone(),
+            Self::Observe
+            | Self::Review
+            | Self::Explain(_)
+            | Self::Design { .. }
+            | Self::Revise { .. } => crate::types::loops::Tour::default(),
         }
     }
 
@@ -148,7 +169,7 @@ impl Ask {
             Self::Observe
             | Self::Review
             | Self::Explain(_)
-            | Self::Suggest(_)
+            | Self::Suggest { .. }
             | Self::Design { .. } => None,
         }
     }
@@ -160,7 +181,7 @@ impl Analysis {
         if let Some(loop_id) = self.loop_id {
             return match (self.kind, &self.page_url, self.revises_version_id) {
                 (crate::types::analyses::AnalysisKind::Suggest, None, None) => {
-                    Ask::Suggest(loop_id)
+                    Ask::Suggest { loop_id, tour: self.tour.clone() }
                 },
                 (crate::types::analyses::AnalysisKind::Suggest, Some(page), None) => {
                     Ask::Design { loop_id, page: page.clone() }
@@ -483,6 +504,7 @@ pub async fn enqueue(
             crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
             crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
             crate::schema::analyses::page_url.eq(new.ask.page()),
+            crate::schema::analyses::tour_json.eq(new.ask.tour()),
             crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
             crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
             crate::schema::analyses::attempts.eq(attempts),
@@ -501,6 +523,7 @@ pub async fn enqueue(
 pub enum Renders {
     Nothing,
     Pages,
+    Tours,
 }
 
 pub async fn next_queued(
@@ -518,7 +541,8 @@ pub async fn next_queued(
         .filter(crate::schema::loops::paused_at.is_null())
         .filter(crate::schema::projects::enabled.eq(true))
         .select(crate::schema::loops::id.nullable());
-    let renders_pages = (renders == Renders::Pages).into_sql::<diesel::sql_types::Bool>();
+    let renders_pages = (renders != Renders::Nothing).into_sql::<diesel::sql_types::Bool>();
+    let tours_pages = (renders == Renders::Tours).into_sql::<diesel::sql_types::Bool>();
     let found: Vec<Analysis> = crate::schema::analyses::table
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued))
         .filter(
@@ -526,6 +550,11 @@ pub async fn next_queued(
                 .is_null()
                 .and(crate::schema::analyses::revises_version_id.is_null())
                 .or(renders_pages),
+        )
+        .filter(
+            crate::schema::analyses::tour_json
+                .eq(crate::types::loops::Tour::default())
+                .or(tours_pages),
         )
         .filter(
             crate::schema::analyses::loop_id
@@ -805,6 +834,17 @@ pub struct NewEvidence {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub struct NewDatabaseEvidence {
+    pub result_id: crate::types::Uuidv7,
+    pub saved_query: Option<crate::types::sentinel::SentinelProbeName>,
+    pub query: crate::types::integrations::IntegrationRequest,
+    pub asked_at: time::OffsetDateTime,
+    pub column: Option<crate::types::integrations::DatabaseColumnName>,
+    pub cited_value: f64,
+    pub observed_value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct NewInsight {
     pub severity: crate::types::observability::ProjectProbeSeverity,
     pub title: crate::types::insights::InsightTitle,
@@ -812,6 +852,7 @@ pub struct NewInsight {
     pub action: crate::types::analyses::AnalystProse,
     pub fingerprint: crate::types::Sha256Digest,
     pub evidence: Vec<NewEvidence>,
+    pub database_evidence: Vec<NewDatabaseEvidence>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -868,8 +909,8 @@ pub async fn insert_insight(
     analysis: &Analysis,
     new: &NewInsight,
 ) -> Result<(), crate::Error> {
-    assert_ne!(new.evidence, []);
-    assert!(new.evidence.len() <= usize::from(EVIDENCE_PER_INSIGHT_MAX));
+    let cited = new.evidence.len() + new.database_evidence.len();
+    assert!((1..=usize::from(EVIDENCE_PER_INSIGHT_MAX)).contains(&cited));
     let now = connection.now();
     let insight_id: crate::types::AnalystInsightId =
         diesel::insert_into(crate::schema::analyst_insights::table)
@@ -911,8 +952,47 @@ pub async fn insert_insight(
             )
         })
         .collect();
+    if !rows.is_empty() {
+        let count = rows.len();
+        diesel::insert_into(crate::schema::analyst_insight_evidence::table)
+            .values(rows)
+            .execute_exact(connection, count)
+            .await?;
+    }
+    insert_database_evidence(connection, insight_id, &new.database_evidence).await
+}
+
+async fn insert_database_evidence(
+    connection: &mut crate::WriteConnection<'_>,
+    insight_id: crate::types::AnalystInsightId,
+    evidence: &[NewDatabaseEvidence],
+) -> Result<(), crate::Error> {
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    let rows: Vec<_> = evidence
+        .iter()
+        .enumerate()
+        .map(|(index, evidence)| {
+            (
+                crate::schema::analyst_insight_database_evidence::insight_id.eq(insight_id),
+                crate::schema::analyst_insight_database_evidence::position.eq(position(index)),
+                crate::schema::analyst_insight_database_evidence::result_id.eq(evidence.result_id),
+                crate::schema::analyst_insight_database_evidence::saved_query
+                    .eq(evidence.saved_query.as_ref()),
+                crate::schema::analyst_insight_database_evidence::query.eq(&evidence.query),
+                crate::schema::analyst_insight_database_evidence::asked_at.eq(evidence.asked_at),
+                crate::schema::analyst_insight_database_evidence::column_name
+                    .eq(evidence.column.as_ref()),
+                crate::schema::analyst_insight_database_evidence::cited_value
+                    .eq(evidence.cited_value),
+                crate::schema::analyst_insight_database_evidence::observed_value
+                    .eq(evidence.observed_value),
+            )
+        })
+        .collect();
     let count = rows.len();
-    diesel::insert_into(crate::schema::analyst_insight_evidence::table)
+    diesel::insert_into(crate::schema::analyst_insight_database_evidence::table)
         .values(rows)
         .execute_exact(connection, count)
         .await
@@ -1099,6 +1179,31 @@ pub struct Evidence {
 }
 
 #[derive(
+    Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(
+    table_name = crate::schema::analyst_insight_database_evidence,
+    check_for_backend(diesel::pg::Pg)
+)]
+pub struct DatabaseEvidence {
+    pub insight_id: crate::types::AnalystInsightId,
+    pub result_id: crate::types::Uuidv7,
+    pub saved_query: Option<crate::types::sentinel::SentinelProbeName>,
+    pub query: crate::types::integrations::IntegrationRequest,
+    pub asked_at: time::OffsetDateTime,
+    pub column_name: Option<crate::types::integrations::DatabaseColumnName>,
+    pub cited_value: f64,
+    pub observed_value: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CitedInsight {
+    pub insight: Insight,
+    pub evidence: Vec<Evidence>,
+    pub database_evidence: Vec<DatabaseEvidence>,
+}
+
+#[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
 #[diesel(table_name = crate::schema::analysis_rejections, check_for_backend(diesel::pg::Pg))]
@@ -1112,7 +1217,7 @@ pub struct Rejection {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Results {
     pub proposals: Vec<Proposal>,
-    pub insights: Vec<(Insight, Vec<Evidence>)>,
+    pub insights: Vec<CitedInsight>,
     pub rejections: Vec<Rejection>,
 }
 
@@ -1147,6 +1252,23 @@ pub async fn results_of(
             const { nonzero(LISTED_MAX * INSIGHTS_PER_ANALYSIS_MAX * EVIDENCE_PER_INSIGHT_MAX) },
         )
         .await?;
+    let database_evidence: Vec<DatabaseEvidence> =
+        crate::schema::analyst_insight_database_evidence::table
+            .filter(
+                crate::schema::analyst_insight_database_evidence::insight_id.eq_any(&insight_ids),
+            )
+            .order((
+                crate::schema::analyst_insight_database_evidence::insight_id.asc(),
+                crate::schema::analyst_insight_database_evidence::position.asc(),
+            ))
+            .select(DatabaseEvidence::as_select())
+            .load_up_to(
+                connection,
+                const {
+                    nonzero(LISTED_MAX * INSIGHTS_PER_ANALYSIS_MAX * EVIDENCE_PER_INSIGHT_MAX)
+                },
+            )
+            .await?;
     let rejections = crate::schema::analysis_rejections::table
         .filter(crate::schema::analysis_rejections::analysis_id.eq_any(analyses))
         .order((
@@ -1159,10 +1281,16 @@ pub async fn results_of(
     let insights = insights
         .into_iter()
         .map(|insight| {
-            let own: Vec<Evidence> =
-                evidence.iter().filter(|cited| cited.insight_id == insight.id).cloned().collect();
-            assert!(!own.is_empty(), "an insight is stored with what it cites");
-            (insight, own)
+            let id = insight.id;
+            let evidence: Vec<Evidence> =
+                evidence.iter().filter(|cited| cited.insight_id == id).cloned().collect();
+            let database_evidence: Vec<DatabaseEvidence> =
+                database_evidence.iter().filter(|cited| cited.insight_id == id).cloned().collect();
+            assert!(
+                evidence.len() + database_evidence.len() > 0,
+                "an insight is stored with what it cites"
+            );
+            CitedInsight { insight, evidence, database_evidence }
         })
         .collect();
     Ok(Results { proposals, insights, rejections })

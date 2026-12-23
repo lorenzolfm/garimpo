@@ -1,0 +1,82 @@
+project = "palheiro"
+schema = """
+CREATE SCHEMA loops;
+CREATE TABLE loops.games (started_at timestamptz NOT NULL, finished_at timestamptz);
+CREATE TABLE loops.recorded (query text, calls bigint, mean_ms double precision);
+CREATE FUNCTION loops.statements() RETURNS SETOF loops.recorded
+  LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog
+  AS 'SELECT * FROM loops.recorded';"""
+
+[[case]]
+query = "unfinished-games"
+when = "half of the games never finish"
+rows = """
+INSERT INTO loops.games
+SELECT now() - INTERVAL '3 hours', CASE WHEN n % 2 = 0 THEN now() END
+  FROM generate_series(1, 20) AS n"""
+fires = true
+
+[[case]]
+query = "unfinished-games"
+when = "all games finish, except those that just started"
+rows = """
+INSERT INTO loops.games
+SELECT now() - INTERVAL '3 hours', now() FROM generate_series(1, 20);
+INSERT INTO loops.games SELECT now(), NULL FROM generate_series(1, 20)"""
+fires = false
+
+[[case]]
+query = "unfinished-games"
+when = "nobody played"
+rows = ""
+fires = false
+
+[[case]]
+query = "slowest-queries"
+when = "a frequent query is slow"
+rows = "INSERT INTO loops.recorded VALUES ('SELECT * FROM games WHERE id = $1', 500, 900.4)"
+fires = true
+
+[[case]]
+query = "slowest-queries"
+when = "only a rare query is slow"
+rows = """
+INSERT INTO loops.recorded VALUES ('SELECT count(*) FROM games', 3, 9000),
+  ('SELECT * FROM games WHERE id = $1', 500, 2)"""
+fires = false
+
+[[case]]
+query = "route-errors"
+when = "one route fails 5% of the time"
+answer = """
+{"status": "success", "data": {"resultType": "matrix", "result": [
+  {"metric": {"http_route": "/"}, "values": [[1766400000, "0"], [1766400060, "0.001"]]},
+  {"metric": {"http_route": "/games"}, "values": [[1766400000, "0"], [1766400060, "0.05"]]}
+]}}"""
+fires = true
+
+[[case]]
+query = "route-errors"
+when = "a route failed and recovered, and another has no requests"
+answer = """
+{"status": "success", "data": {"resultType": "matrix", "result": [
+  {"metric": {"http_route": "/"}, "values": [[1766400000, "NaN"], [1766400060, "NaN"]]},
+  {"metric": {"http_route": "/games"}, "values": [[1766400000, "0.05"], [1766400060, "0"]]}
+]}}"""
+fires = false
+
+[[case]]
+query = "panics"
+when = "it panicked once"
+answer = """
+{"status": "success", "data": {"resultType": "streams", "result": [
+  {"stream": {"service_name": "palheiro"},
+   "values": [["1766400000000000000", "thread 'main' panicked at src/main.rs:1:1"]]}
+]}}"""
+fires = true
+
+[[case]]
+query = "panics"
+when = "no line matches"
+answer = '{"status": "success", "data": {"resultType": "streams", "result": []}}'
+fires = false

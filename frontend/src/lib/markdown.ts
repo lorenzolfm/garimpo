@@ -1,3 +1,5 @@
+import { assertInvariant } from "$lib/invariant";
+
 export type MarkdownStrongChild = { type: "text"; text: string } | { type: "code"; text: string };
 
 export type MarkdownInline =
@@ -127,12 +129,6 @@ function isTableStart(lines: string[], index: number): boolean {
   }
   const alignments = parseTableAlignments(lines[index + 1]);
   return alignments !== null && alignments.length === headerCells.length;
-}
-
-function assertInvariant(condition: boolean, message: string): void {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
 }
 
 function matchFenceOpen(

@@ -1,16 +1,18 @@
 <script lang="ts">
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
   import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
   import {
-    computeHorizontalScrollFades,
     isProjectTabActive,
     PROJECT_TABS,
     projectTabHref,
     resolveTabScrollBehavior,
     scrollToProjectTab,
-    type HorizontalScrollFades,
   } from "$lib/project-tabs";
+  import { horizontalScrollFades, NO_SCROLL_FADES } from "$lib/scroll-fades";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -20,19 +22,30 @@
   const unackedCount = $derived(data.unacknowledgedCrashCount);
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
-  let scrollFades = $state<HorizontalScrollFades>({ showStartFade: false, showEndFade: false });
+  let scrollFades = $state.raw(NO_SCROLL_FADES);
   let hasScrolledInitialTab = false;
+  let dispatchModalOpen = $state(false);
+  let dispatchSubmitting = $state(false);
+
+  const dispatchProject = $derived<DispatchRunProject>({
+    id: data.project.id,
+    slug: data.project.slug,
+    repository: data.project.repository,
+    defaultBranch: data.project.defaultBranch,
+  });
+
+  $effect(() => {
+    void slug;
+    dispatchModalOpen = false;
+    dispatchSubmitting = false;
+  });
 
   function updateScrollFades() {
     if (!tabRail) {
-      scrollFades = { showStartFade: false, showEndFade: false };
+      scrollFades = NO_SCROLL_FADES;
       return;
     }
-    scrollFades = computeHorizontalScrollFades({
-      scrollLeft: tabRail.scrollLeft,
-      clientWidth: tabRail.clientWidth,
-      scrollWidth: tabRail.scrollWidth,
-    });
+    scrollFades = horizontalScrollFades(tabRail);
   }
 
   $effect(() => {
@@ -134,7 +147,17 @@
         </p>
       </div>
 
-      <div class="grid w-full grid-cols-3 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+      <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          class="min-h-9"
+          disabled={!data.project.enabled || dispatchSubmitting}
+          onclick={() => (dispatchModalOpen = true)}
+        >
+          Run now
+        </Button>
         <Button
           href={`/runs?project=${encodeURIComponent(slug)}`}
           variant="secondary"
@@ -232,3 +255,23 @@
 
   {@render children()}
 </div>
+
+<DispatchRunModal
+  open={dispatchModalOpen}
+  project={dispatchProject}
+  initialBranch={data.project.defaultBranch}
+  initialSha=""
+  action={`/projects/${encodeURIComponent(slug)}?/run`}
+  submitting={dispatchSubmitting}
+  onSubmitStart={() => {
+    if (dispatchSubmitting) {
+      return false;
+    }
+    dispatchSubmitting = true;
+    return true;
+  }}
+  onSubmitEnd={() => {
+    dispatchSubmitting = false;
+  }}
+  onClose={() => (dispatchModalOpen = false)}
+/>

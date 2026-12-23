@@ -419,11 +419,12 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /Jump to logs/);
     assert.match(body, /Rerun job/);
     assert.match(body, /Rerun with downstream/);
-    assert.equal(body.match(/data-dag-rerun-toolbar/g)?.length ?? 0, 0);
+    assert.doesNotMatch(body, /data-dag-rerun-toolbar/);
     assert.equal(body.match(/data-split-view-action-bar/g)?.length, 1);
     assert.equal(body.match(/name="includeDownstream" value="true"/g)?.length, 1);
     assert.equal(body.match(/name="includeDownstream" value="false"/g)?.length, 1);
-    assert.match(body, /max-h-\[50vh\] overflow-auto/);
+    assert.match(body, /data-dag-scroll-container[^>]*max-h-\[50vh\]/);
+    assert.match(body, /min-width:\s*37\.5rem;/);
     assert.match(body, /data-dag-dimmed="true"/);
     assert.match(body, /data-waterfall-dimmed="true"/);
   });
@@ -472,7 +473,7 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     });
 
     assert.match(body, /data-dag-viewport/);
-    assert.match(body, /max-h-\[50vh\] overflow-auto/);
+    assert.match(body, /data-dag-scroll-container[^>]*max-h-\[50vh\]/);
     assert.match(body, /data-dag-group="build"/);
     assert.match(body, /data-dag-node-card="group:1:build"/);
     assert.match(body, /data-dag-edge-to="group:1:build"/);
@@ -481,6 +482,90 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /data-dag-edge-to="8"/);
     assert.match(body, /build \(6\)/);
     assert.match(body, /test \(12\)/);
+  });
+
+  it("marks only the submitted shared rerun action as rerunning and disables both", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
+      makeJob({ id: "2", name: "publish", state: "cancelled", dependsOn: ["build-worker"] }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    for (const includeDownstream of [false, true]) {
+      const { body } = render(splitViewComponent, {
+        props: {
+          run: sampleRun,
+          jobs,
+          now,
+          timeline,
+          failedJob: jobs[0],
+          selectedJobId: "1",
+          rerunning: { kind: "job", id: "1", name: "build-worker", includeDownstream },
+          submitRerun: () => () => {},
+          onSelectJob: () => {},
+          onJumpToJob: () => {},
+        },
+      });
+      const submits = body.match(/<button[^>]*type="submit"[^>]*>[\s\S]*?<\/button>/g) ?? [];
+      assert.equal(submits.length, 2);
+      assert.ok(submits.every((button) => /\sdisabled(?=[\s>=])/.test(button)));
+      assert.deepEqual(
+        submits.map((button) => button.includes("Rerunning…")),
+        [!includeDownstream, includeDownstream],
+      );
+    }
+  });
+
+  it("omits rerun actions on succeeded runs and non-rerunnable skipped jobs", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
+      makeJob({
+        id: "2",
+        name: "integration-tests",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        dependsOn: ["build-worker"],
+        startedAt: null,
+      }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    const skippedSelected = render(splitViewComponent, {
+      props: {
+        run: sampleRun,
+        jobs,
+        now,
+        timeline,
+        failedJob: jobs[0],
+        selectedJobId: "2",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
+        onJumpToJob: () => {},
+      },
+    }).body;
+    assert.match(skippedSelected, /data-split-view-action-bar/);
+    assert.doesNotMatch(skippedSelected, /action="\?\/rerun"/);
+
+    const succeededRun = { ...sampleRun, state: "succeeded" };
+    const succeededSelected = render(splitViewComponent, {
+      props: {
+        run: succeededRun,
+        jobs: [makeJob({ id: "1", name: "build-worker", state: "succeeded" })],
+        now,
+        timeline,
+        failedJob: null,
+        selectedJobId: "1",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
+        onJumpToJob: () => {},
+      },
+    }).body;
+    assert.match(succeededSelected, /data-split-view-action-bar/);
+    assert.doesNotMatch(succeededSelected, /action="\?\/rerun"/);
   });
 
   it("renders Skipped badge and dual rerun forms in split view and header on /runs/[id]", () => {

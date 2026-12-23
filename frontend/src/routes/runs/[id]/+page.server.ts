@@ -19,6 +19,8 @@ import {
   runJobViews,
   runView,
 } from "$lib/server/ci";
+import { normalizeDefaultBranch } from "$lib/projects";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
@@ -69,20 +71,21 @@ export const load: PageServerLoad = async ({ params, url }) => {
       requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())
         ? requestedJobId.toString()
         : null;
-    const mutations = jobs.some((job) => job.kind === "mutation")
-      ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
-          console.error("ListMutationJobs failed", caught);
-          return [];
-        })
-      : [];
     const runPublicId = response.run.publicId ?? null;
-    const stepArtifacts: StepArtifactView[] =
+    const [mutations, stepArtifacts] = await Promise.all([
+      jobs.some((job) => job.kind === "mutation")
+        ? mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
+            console.error("ListMutationJobs failed", caught);
+            return [];
+          })
+        : [],
       runPublicId !== null && runPublicId.length > 0
-        ? await listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
+        ? listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
             console.error("ListArtifacts(step_artifact) failed:", caught);
             return [] as StepArtifactView[];
           })
-        : [];
+        : ([] as StepArtifactView[]),
+    ]);
     return {
       initialJobId,
       mutations,
@@ -102,8 +105,11 @@ export const load: PageServerLoad = async ({ params, url }) => {
         project === undefined
           ? null
           : {
+              id: project.id.toString(),
               slug: project.slug,
               repository: `${project.githubOwner}/${project.githubRepo}`,
+              defaultBranch: normalizeDefaultBranch(project.defaultBranch),
+              enabled: project.enabled,
               mode: projectMode(project.mode),
             },
     };
@@ -120,6 +126,7 @@ export const load: PageServerLoad = async ({ params, url }) => {
 };
 
 export const actions: Actions = {
+  run: async ({ request }) => handleManualRunAction(request),
   cancel: async ({ params }) => {
     const runId = parseId(params.id);
     if (runId === null) {

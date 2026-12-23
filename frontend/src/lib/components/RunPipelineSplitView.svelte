@@ -8,9 +8,10 @@
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
-  import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
+  import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
+  import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
   import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
 

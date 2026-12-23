@@ -33,23 +33,14 @@ import type {
   TargetLastRun,
 } from "$lib/proto/garimpo/v1/runs";
 import { CrashKind } from "$lib/proto/garimpo/v1/runs";
-import { JobState, ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
+import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
+import { enumName, iso, requireProjectMode } from "$lib/server/proto";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
 const ARTIFACT_CHUNKS_MAX = 4_096;
 const ARTIFACT_DOWNLOAD_TIMEOUT_MS = 30_000;
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
-
-function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
-
-function enumName(names: object, value: number): string {
-  const name: unknown = (names as Record<number, unknown>)[value];
-  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
-}
 
 function nonNegativeBigintToNumber(value: bigint, field: string): number {
   if (value < 0n || value > MAX_SAFE_BIGINT) {
@@ -97,17 +88,6 @@ function projectVisibility(visibility: ProjectVisibility): "public" | "private" 
   }
 }
 
-function projectMode(mode: ProjectMode): "gate" | "shadow" {
-  switch (mode) {
-    case ProjectMode.GATE:
-      return "gate";
-    case ProjectMode.SHADOW:
-      return "shadow";
-    default:
-      throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
-  }
-}
-
 export function domainProjectHeaderView(project: DomainProject): ProjectHeaderView {
   return {
     id: project.id.toString(),
@@ -116,7 +96,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     repository: `${project.githubOwner}/${project.githubRepo}`,
     defaultBranch: project.defaultBranch,
     visibility: projectVisibility(project.visibility),
-    mode: projectMode(project.mode),
+    mode: requireProjectMode(project.mode),
     enabled: project.enabled,
     managedInGit: project.managedInGit,
     configSyncError: project.configSyncError ?? null,

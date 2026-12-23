@@ -121,16 +121,32 @@ describe("markdown GFM tables and safe links", () => {
         embedded: true,
       },
     });
-    assert.match(body, /<table/);
-    assert.match(body, /<th[^>]*>[\s\S]*Suite/);
+    assert.match(body, /<div class="relative overflow-x-auto[^"]*">\s*<table/);
+    assert.match(
+      body,
+      /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Summary table\s*<\/caption>/,
+    );
+    assert.match(body, /<th[^>]*scope="col"[^>]*>[\s\S]*Suite/);
     assert.match(body, /text-right tabular-nums/);
     assert.match(body, /href="https:\/\/preview\.example\.com\/"/);
     assert.match(body, /rel="noopener noreferrer"/);
     assert.ok(!body.includes("<script>alert(1)</script>"));
     assert.ok(!body.includes('href="data:'));
+
+    const customCaptionBody = render(MarkdownSummary, {
+      props: {
+        content: "| Suite | Pass |\n| --- | ---: |\n| `unit` | 100% |",
+        embedded: true,
+        tableCaption: "Unit Coverage",
+      },
+    }).body;
+    assert.match(
+      customCaptionBody,
+      /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Unit Coverage\s*<\/caption>/,
+    );
   });
 
-  it("demotes embedded headings to h4/h5 and keeps standalone headings at h2/h3/h4", () => {
+  it("demotes embedded headings to h4/h5/h6 and keeps standalone headings at h2/h3/h4", () => {
     const markdown = [
       "# Top heading",
       "## Section heading",
@@ -170,8 +186,8 @@ describe("markdown GFM tables and safe links", () => {
     assert.match(
       embeddedHtml,
       new RegExp(
-        '<h5[^>]*class="[^"]*\\bfont-mono\\b[^"]*\\btext-\\[11px\\][^"]*\\buppercase\\b[^"]*"' +
-          "[^>]*>\\s*Deep heading\\s*<\\/h5>",
+        '<h6[^>]*class="[^"]*\\bfont-mono\\b[^"]*\\btext-\\[11px\\][^"]*\\buppercase\\b[^"]*"' +
+          "[^>]*>\\s*Deep heading\\s*<\\/h6>",
       ),
     );
 
@@ -184,7 +200,7 @@ describe("markdown GFM tables and safe links", () => {
     assert.match(standaloneHtml, /<h2[^>]*>\s*Section heading\s*<\/h2>/);
     assert.match(standaloneHtml, /<h3[^>]*>\s*Subheading\s*<\/h3>/);
     assert.match(standaloneHtml, /<h4[^>]*>\s*Deep heading\s*<\/h4>/);
-    assert.doesNotMatch(standaloneHtml, /<h5\b/);
+    assert.doesNotMatch(standaloneHtml, /<h[56]\b/);
   });
 });
 
@@ -283,7 +299,6 @@ describe("run summary rollup and panel", () => {
     const partitioned = runSummaryLib.partitionRunSummaryItems(items);
     assert.equal(partitioned.banners.length, 1);
     assert.equal(partitioned.cards.length, 2);
-    assert.equal(partitioned.total, 3);
   });
 
   it("does not repeat a distilled annotation as a separate job summary", () => {
@@ -309,6 +324,7 @@ describe("run summary rollup and panel", () => {
     ]);
     const body = render(RunSummaryPanel, {
       props: {
+        runId: "55",
         items,
         selectedJobId: "101",
         onSelectJob: () => {},
@@ -323,11 +339,23 @@ describe("run summary rollup and panel", () => {
     );
     assert.match(body, /<h2[^>]*id="run-summary-heading"[^>]*>\s*Run Summary\s*<\/h2>/);
     assert.match(body, /4\s+annotations/);
+    assert.match(body, /<div[^>]*role="group"[^>]*aria-label="Filter annotations by style"[^>]*>/);
+    assert.match(body, /<button[^>]*aria-pressed="true"[^>]*>\s*All \(4\)\s*<\/button>/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>\s*Warning \(1\)\s*<\/button>/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>\s*Success \(1\)\s*<\/button>/);
+    assert.match(body, /<button[^>]*aria-pressed="false"[^>]*>\s*Info \(2\)\s*<\/button>/);
     assert.match(
       body,
       new RegExp(
         '<button[^>]*aria-controls="run-summary-body"[^>]*' +
           'class="[^"]*\\bmin-h-9\\b[^"]*"[^>]*>[\\s\\S]*Collapse',
+      ),
+    );
+    assert.match(
+      body,
+      new RegExp(
+        '<div[^>]*id="run-summary-body"[^>]*' +
+          'class="[^"]*\\bmax-h-\\[32rem\\][^"]*\\boverflow-y-auto\\b[^"]*"',
       ),
     );
     assert.match(body, /Migration Drift/);
@@ -343,19 +371,36 @@ describe("run summary rollup and panel", () => {
       assert.doesNotMatch(card, /<h[12]\b/);
       assert.match(card, /<span[^>]*class="inline-block max-w-44 truncate\b/);
       const buttons = [...card.matchAll(/<button\b[^>]*>[\s\S]*?<\/button>/g)].map((m) => m[0]);
+      const jumpButtons = buttons.filter((button) => button.includes('aria-label="Jump to job '));
+      const collapseButtons = buttons.filter((button) =>
+        button.includes('aria-controls="run-summary-card-body-'),
+      );
       if (card.includes('data-annotation-context="orphan-note"')) {
-        assert.equal(buttons.length, 0);
+        assert.equal(jumpButtons.length, 0);
+        assert.equal(collapseButtons.length, 1);
+        assert.match(collapseButtons[0], /aria-expanded="true"/);
         assert.match(card, /<span[^>]*>\s*job #999\s*<\/span>/);
         assert.match(card, /<h4[^>]*>\s*Detached report\s*<\/h4>/);
+      } else if (card.includes('data-annotation-context="migration-drift"')) {
+        assert.equal(jumpButtons.length, 1);
+        assert.equal(collapseButtons.length, 0);
+        assert.match(jumpButtons[0], /\bmin-h-9\b/);
       } else {
-        assert.equal(buttons.length, 1);
-        assert.match(buttons[0], /\bmin-h-9\b/);
-        assert.match(buttons[0], /aria-label="Jump to job /);
+        assert.equal(jumpButtons.length, 1);
+        assert.equal(collapseButtons.length, 1);
+        assert.match(jumpButtons[0], /\bmin-h-9\b/);
+        assert.match(collapseButtons[0], /aria-expanded="true"/);
       }
       if (card.includes('data-annotation-context="coverage-report"')) {
-        assert.match(buttons[0], /aria-label="Jump to job test:unit"/);
-        assert.match(buttons[0], /border-accent\/70!/);
-        assert.match(buttons[0], /aria-current="true"/);
+        assert.match(jumpButtons[0], /aria-label="Jump to job test:unit"/);
+        assert.match(collapseButtons[0], /aria-label="Collapse Coverage Report for test:unit"/);
+        assert.match(jumpButtons[0], /border-accent\/70!/);
+        assert.match(jumpButtons[0], /aria-current="true"/);
+        assert.match(
+          card,
+          /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Coverage Report\s*<\/caption>/,
+        );
+        assert.match(card, /<th[^>]*scope="col"/);
       } else {
         assert.doesNotMatch(card, /border-accent\/70!/);
         assert.doesNotMatch(card, /aria-current/);
@@ -364,6 +409,16 @@ describe("run summary rollup and panel", () => {
         assert.match(card, /<h5[^>]*>\s*Preview ready\s*<\/h5>/);
       }
     }
+
+    const singleStyleBody = render(RunSummaryPanel, {
+      props: {
+        runId: "55",
+        items: items.filter((item) => item.style === "info"),
+        selectedJobId: null,
+        onSelectJob: () => {},
+      },
+    }).body;
+    assert.doesNotMatch(singleStyleBody, /aria-label="Filter annotations by style"/);
   });
 
   it("validates RunAnnotation gRPC boundary values strictly", () => {

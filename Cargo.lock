@@ -782,6 +782,7 @@ dependencies = [
  "ed25519-dalek",
  "getrandom 0.4.3",
  "indexmap",
+ "integrations",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -980,6 +981,7 @@ dependencies = [
  "ed25519-dalek",
  "features",
  "flate2",
+ "futures-core",
  "garimpo",
  "garimpo-analyst",
  "garimpo-worker",
@@ -990,6 +992,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "integrations",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
@@ -1076,6 +1079,7 @@ dependencies = [
  "artifacts",
  "base64",
  "ed25519-dalek",
+ "json_logging",
  "project_config",
  "prost",
  "prost-types",
@@ -1197,6 +1201,7 @@ dependencies = [
  "features",
  "getrandom 0.4.3",
  "heck",
+ "integrations",
  "password",
  "project_config",
  "prost",
@@ -1389,6 +1394,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "integrations"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+ "sentinel",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
 name = "itertools"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,6 +1438,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json_logging"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -2555,6 +2580,7 @@ dependencies = [
  "async-trait",
  "http",
  "http-body",
+ "json_logging",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",

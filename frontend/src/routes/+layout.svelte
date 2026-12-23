@@ -2,6 +2,7 @@
   import { afterNavigate, goto } from "$app/navigation";
   import { page } from "$app/state";
   import { Button, TextInput } from "$lib/components/ui";
+  import { assertNever } from "$lib/invariant";
   import {
     createKeyboardShortcutRouter,
     filterQuickJumpSections,
@@ -91,10 +92,6 @@
       ? `quick-jump-option-${filteredSections[clampedQuickJumpIndex].chordKey}`
       : undefined,
   );
-
-  function assertNever(value: never): never {
-    throw new Error(`Unexpected variant: ${String(value)}`);
-  }
 
   function isSectionActive(section: NavSection): boolean {
     return routeId !== null && section.owns(routeId);
