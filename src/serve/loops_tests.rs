@@ -19,6 +19,8 @@ pub(super) fn settings(name: &str) -> crate::proto::LoopSettings {
         runs_per_week_max: 2,
         tokens_per_week_max: 100_000,
         page_url: None,
+        template: None,
+        tour: Vec::new(),
     }
 }
 
@@ -565,5 +567,30 @@ async fn the_next_run_learns_why_a_suggestion_was_dismissed() {
     assert_eq!(project.project_public_id, bench.analyses.project());
     let logged = "SELECT count(*) FROM admin_logs WHERE method LIKE '%LoopsService/%'";
     assert_eq!(bench.analyses.signals.count(logged).await, 9);
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_session_that_is_due_for_a_touch_still_reads() {
+    let bench = Box::pin(Bench::start()).await;
+    let id = bench.create("Tests").await.unwrap();
+    let client = &bench.analyses.signals.client;
+    let earlier = crate::serve::admin_tests::SIGN_IN_WAS_EARLIER;
+    assert!(client.execute(earlier, &[]).await.unwrap() > 0);
+    let age = async || {
+        let aged = "UPDATE admin_sessions SET last_seen_at = created_at";
+        assert!(client.execute(aged, &[]).await.unwrap() > 0);
+    };
+    age().await;
+    bench.get(&id).await;
+    age().await;
+    bench.inbox(crate::proto::InboxTray::NeedsYou).await;
+    age().await;
+    bench.analyses.list().await;
+    age().await;
+    let request = crate::proto::GetProjectLoopsRequest { project_slug: "elo".to_owned() };
+    let request = bench.analyses.with_session(request);
+    let found = bench.loops.clone().get_project_loops(request).await.unwrap().into_inner();
+    assert_eq!(found.templates.len(), features::loops::templates::ALL.len());
     bench.analyses.signals.closer.close();
 }

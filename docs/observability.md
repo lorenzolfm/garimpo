@@ -35,6 +35,14 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.job.peak_memory` | `garimpo_job_peak_memory_{bucket,count,sum}` | Histogram (`f64`) | `MiBy` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.peak_memory_mib` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_time` | `garimpo_job_cpu_time_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_time_ms` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_cores` | `garimpo_job_cpu_cores_{bucket,count,sum}` | Histogram (`f64`) | `{core}` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_cores_millicores` (no PR-controlled `check.name` label). |
+| `garimpo.sentinel.sweeps` | `garimpo_sentinel_sweeps` | Counter (`u64`) | `{sweep}` | `sentinel.trigger`, `sentinel.result` | When a Sentinel sweep ends, or is refused because another runs or Sentinel is paused. |
+| `garimpo.sentinel.probe.failures` | `garimpo_sentinel_probe_failures` | Counter (`u64`) | `{probe}` | *(none)* | When a finished sweep had probes that failed. |
+| `garimpo.sentinel.budget.refusals` | `garimpo_sentinel_budget_refusals` | Counter (`u64`) | `{suggestion}` | `sentinel.budget` | When a finished sweep held a suggestion back because a budget was spent. A finding counts again in each sweep that holds it. |
+| `garimpo.sentinel.github.writes` | `garimpo_sentinel_github_writes` | Counter (`u64`) | `{write}` | `sentinel.write`, `sentinel.result` | When the outbox delivers a write that a person filed, or gives up on it. Issues filed are `sentinel.write="open"` with `sentinel.result="written"`. |
+| `garimpo.sentinel.findings` | `garimpo_sentinel_findings` | Gauge (`u64`) | `{finding}` | `sentinel.state` | Leader-only periodic DB query (`10s`); always emits all six states. |
+| `garimpo.sentinel.suggestions.waiting` | `garimpo_sentinel_suggestions_waiting` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions that wait for a person. |
+| `garimpo.sentinel.suggestions.last_day` | `garimpo_sentinel_suggestions_last_day` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions made in the last 24 hours, which the daily budget counts. |
+| `garimpo.sentinel.paused` | `garimpo_sentinel_paused` | Gauge (`u64`) | `{state}` | *(none)* | Leader-only periodic DB query (`10s`); `1` while Sentinel is paused, else `0`. |
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters and `_seconds` to duration histograms.
 
@@ -58,6 +66,14 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
 | `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
 | `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
+| `sentinel.trigger` | What started the sweep: `schedule` or `person`. | `garimpo.sentinel.sweeps` |
+| `sentinel.result` | Sweeps: `finished`, `paused`, `already_running`, `timed_out`, `failed`. Writes: `written`, `refused`. | `garimpo.sentinel.sweeps`, `garimpo.sentinel.github.writes` |
+| `sentinel.budget` | The spent budget: `hour`, `day`, `repository_hour`, `repository_day`. | `garimpo.sentinel.budget.refusals` |
+| `sentinel.write` | `open`, `comment`, `reopen`, `quiet`. | `garimpo.sentinel.github.writes` |
+| `sentinel.state` | Finding state: `held`, `open`, `quiet`, `closed_completed`, `closed_not_planned`, `muted`. | `garimpo.sentinel.findings` |
+
+[`dashboards/sentinel.json`](dashboards/sentinel.json) is a Grafana dashboard of the Sentinel
+metrics. Import it and choose the Mimir data source.
 
 #### Time Held, Waiting and Running
 

@@ -2,7 +2,13 @@ use base64::Engine as _;
 
 pub const NAME: &str = "claude";
 
-pub const READ_TOOLS: [&str; 14] = [
+pub const READ_TOOLS: [&str; 20] = [
+    "list_integrations",
+    "run_saved_query",
+    "query_database",
+    "read_github",
+    "read_page",
+    "audit_page",
     "list_signals",
     "query_metrics",
     "query_logs",
@@ -18,6 +24,8 @@ pub const READ_TOOLS: [&str; 14] = [
     "list_insights",
     "get_project_observability",
 ];
+
+pub const TOOL_CALL_MAX: std::time::Duration = std::time::Duration::from_mins(3);
 
 const MCP_SERVER: &str = "garimpo";
 const MCP_TOKEN_VARIABLE: &str = "GARIMPO_MCP_TOKEN";
@@ -224,6 +232,7 @@ impl Claude {
         let mcp_config = serde_json::json!({ "mcpServers": { MCP_SERVER: {
             "type": "http",
             "url": ask.mcp_url,
+            "timeout": u64::try_from(TOOL_CALL_MAX.as_millis()).unwrap_or(u64::MAX),
             "headers": { "Authorization": format!("Bearer ${{{MCP_TOKEN_VARIABLE}}}") }
         } } });
         let mut command = self.command(work_dir);

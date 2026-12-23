@@ -75,6 +75,7 @@ in
     existing_files tracked_files \
       ':(exclude)README.md' \
       ':(exclude)docs' \
+      ':(exclude)examples/loops/recordings' \
       ':(exclude)fuzz/corpus' \
       ':(exclude)frontend/package-lock.json' \
       ':(exclude)prototypes' \

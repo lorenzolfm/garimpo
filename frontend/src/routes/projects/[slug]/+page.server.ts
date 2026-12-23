@@ -4,9 +4,10 @@ import { RunState } from "$lib/proto/garimpo/v1/types";
 import type { RunView } from "$lib/runs";
 import type { CiScheduleView } from "$lib/schedule";
 import { grpcProblem, parseId, runView } from "$lib/server/ci";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import { control, unary } from "$lib/server/grpc";
 import { listCiSchedules, scheduleProblem } from "$lib/server/schedule";
-import type { PageServerLoad } from "./$types";
+import type { Actions, PageServerLoad } from "./$types";
 
 const RECENT_RUNS_LIMIT = 15;
 
@@ -66,4 +67,8 @@ export const load: PageServerLoad = async ({ parent, url }) => {
     ciSchedulesProblem,
     badge: projectBadge(project, url.origin, env.GARIMPO_PUBLIC_BADGE_URL, env.GARIMPO_REST_URL),
   };
+};
+
+export const actions: Actions = {
+  run: async ({ request }) => handleManualRunAction(request),
 };

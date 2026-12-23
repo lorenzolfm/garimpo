@@ -295,6 +295,8 @@ fn rendered_issue_and_comments_embed_ai_triage_and_preserve_marker_rules() {
     .unwrap();
     let context = sentinel::render::Context {
         grafana_url: config.policy().grafana_url(),
+        garimpo_url: None,
+        audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
     };

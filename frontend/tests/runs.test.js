@@ -89,6 +89,32 @@ describe("runs helpers", () => {
     assert.equal(runsLib.buildRunsUrl({}), "/runs");
   });
 
+  it("detects text filter drafts that differ from the applied filters", () => {
+    const initialApplied = { branch: null, actor: null, sha: null };
+    const drafts = { branch: "release/v2.4", actor: "lorenzo", sha: "9f3a" };
+
+    assert.deepEqual(runsLib.pendingTextFilterFields(drafts, initialApplied), {
+      branch: true,
+      actor: true,
+      sha: true,
+      any: true,
+    });
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: " main ", actor: " lorenzo ", sha: " A1B2C3D " },
+        { branch: "main", actor: "lorenzo", sha: "a1b2c3d" },
+      ),
+      { branch: false, actor: false, sha: false, any: false },
+    );
+    assert.deepEqual(
+      runsLib.pendingTextFilterFields(
+        { branch: "", actor: "", sha: "" },
+        { branch: "main", actor: null, sha: null },
+      ),
+      { branch: true, actor: false, sha: false, any: true },
+    );
+  });
+
   it("identifies rerunnable job states", () => {
     for (const state of ["failed", "cancelled", "timed_out", "worker_lost"]) {
       assert.equal(runsLib.isRerunnableJob(state), true, `${state} should be rerunnable`);
@@ -333,11 +359,13 @@ describe("runs list page", () => {
       },
     });
     assert.match(body, /<form[^>]*method="get"[^>]*action="\/runs"/);
-    for (const name of ["project", "state", "trigger", "branch", "actor", "sha"]) {
+    for (const name of ["project", "trigger", "branch", "actor", "sha"]) {
       assert.ok(body.includes(`name="${name}"`), name);
     }
+    assert.match(body, /<input type="hidden" name="state" value="failed"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
+    assert.doesNotMatch(body, /Filter by state/);
     assert.match(body, /Filter by project/);
-    assert.match(body, /Filter by state/);
     assert.match(body, /Filter by trigger/);
     assert.match(body, /Filter by branch or ref/);
     assert.match(body, /Filter by actor/);
@@ -544,14 +572,17 @@ describe("runs list page", () => {
     });
 
     assert.match(body, /aria-label="State presets"/);
+    assert.doesNotMatch(body, /<select[^>]*name="state"/);
     assert.match(body, /<a[^>]*href="\/runs"[^>]*>[\s\S]*?All[\s\S]*?<\/a>/);
     assert.match(
       body,
       /<a[^>]*href="\/runs"[^>]*aria-current="page"[^>]*>[\s\S]*?Failed[\s\S]*?<\/a>/,
     );
-    assert.match(body, /<a[^>]*href="\/runs\?state=running"[^>]*>[\s\S]*?Running[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=pending"[^>]*>[\s\S]*?Pending[\s\S]*?<\/a>/);
-    assert.match(body, /<a[^>]*href="\/runs\?state=cancelled"[^>]*>[\s\S]*?Cancelled[\s\S]*?<\/a>/);
+    const presets = body.match(/<nav aria-label="State presets"[\s\S]*?<\/nav>/)?.[0] ?? "";
+    assert.equal(presets.match(/<a\b/g)?.length, runsLib.RUN_STATES.length + 1);
+    for (const state of runsLib.RUN_STATES.filter((state) => state !== "failed")) {
+      assert.match(presets, new RegExp(`<a[^>]*href="/runs\\?state=${state}"`), state);
+    }
 
     assert.match(
       body,
@@ -579,6 +610,99 @@ describe("runs list page", () => {
           "lorenzolfm[\\s\\S]*?</a>",
       ),
     );
+  });
+
+  it("renders held duration, em-dash waited/ran times, and inline release action", () => {
+    const heldRun = {
+      id: "1842",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/tokio",
+      headSha: "9f3a2c10e4b10000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "held",
+      priority: "low",
+      prSenderIsBot: true,
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 840,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const releasedRun = {
+      id: "1841",
+      projectId: "1",
+      trigger: "pull_request",
+      refName: "refs/heads/dependabot/cargo/serde",
+      headSha: "4c8d1f2a7e900000000000000000000000000000",
+      actor: "dependabot[bot]",
+      state: "succeeded",
+      priority: "normal",
+      prSenderIsBot: true,
+      cancelReason: null,
+      createdAt: "2026-12-13T09:00:00.000Z",
+      startedAt: "2026-12-13T09:05:00.000Z",
+      finishedAt: "2026-12-13T09:08:00.000Z",
+      activity: {
+        heldSeconds: 300,
+        waitingSeconds: 12,
+        runningSeconds: 171,
+        stateSince: null,
+        releasedAt: "2026-12-13T09:05:00.000Z",
+      },
+    };
+
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, releasedRun],
+          projectSummaries: { 1: { slug: "acme/api", mode: "gate", holdBotPullRequests: true } },
+          projects: [{ id: "1", slug: "acme/api" }],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    const rows = body.match(/<tr\b[^>]*>[\s\S]*?<\/tr>/g) ?? [];
+    const heldRow = rows.find((row) => row.includes("#1842"));
+    const releasedRow = rows.find((row) => row.includes("#1841"));
+    assert.ok(heldRow, "expected held row #1842");
+    assert.ok(releasedRow, "expected previously held row #1841");
+
+    const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(heldCells.length, 12);
+    assert.match(heldCells[8], /14m/);
+    assert.match(heldCells[9], /—/);
+    assert.doesNotMatch(heldCells[9], /\b0s\b/);
+    assert.match(heldCells[10], /—/);
+    assert.doesNotMatch(heldCells[10], /\b0s\b/);
+    assert.match(heldCells[11], /action="\?\/release"/);
+    assert.match(heldCells[11], /name="runId" value="1842"/);
+    assert.match(heldCells[11], /Run now/);
+
+    const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
+    assert.equal(releasedCells.length, 12);
+    assert.match(releasedCells[8], /5m/);
+    assert.match(releasedCells[9], /12s/);
+    assert.match(releasedCells[10], /2m 51s/);
+    assert.doesNotMatch(releasedCells[11], /Run now/);
   });
 
   it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {

@@ -340,6 +340,7 @@ pub struct FeedUsed {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Page<T> {
     pub items: Vec<T>,
+    pub found: usize,
     pub cuts: std::collections::BTreeSet<Cut>,
     pub redacted: usize,
     pub bytes: usize,
@@ -606,7 +607,13 @@ impl Cleaner {
 
     fn page<T>(self, items: Vec<T>) -> Page<T> {
         assert!(self.bytes <= RESULT_BYTES_MAX);
-        Page { items, cuts: self.cuts, redacted: self.redacted, bytes: self.bytes }
+        Page {
+            found: items.len(),
+            items,
+            cuts: self.cuts,
+            redacted: self.redacted,
+            bytes: self.bytes,
+        }
     }
 }
 
@@ -651,6 +658,7 @@ fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<Lo
     if found.len() > limit {
         cleaner.cuts.insert(Cut::Lines);
     }
+    let lines_found = found.len().min(limit);
     let mut kept = Vec::new();
     for found in found.into_iter().take(limit) {
         let line =
@@ -661,7 +669,7 @@ fn logs_page(found: Vec<sentinel::sources::StreamLine>, limit: usize) -> Page<Lo
         }
         kept.push(LogLine { at: found.at, service, line });
     }
-    cleaner.page(kept)
+    Page { found: lines_found, ..cleaner.page(kept) }
 }
 
 fn spans_page(
@@ -956,6 +964,7 @@ pub async fn list_signals(
 pub const BACKTEST_SECONDS: u32 = WINDOW_SECONDS_MAX;
 const BACKTEST_STEP: std::num::NonZeroU32 = std::num::NonZeroU32::new(3_600).unwrap();
 const BACKTEST_TRACE_SAMPLES: u32 = 14;
+pub const CHART_POINTS_MAX: usize = 60;
 const BACKTEST_SERIES_MAX: u32 = 500;
 
 const _: () = assert!(BACKTEST_SECONDS / BACKTEST_STEP.get() < POINTS_PER_SERIES_MAX);
@@ -978,6 +987,22 @@ fn cited_series<'a>(
     });
     let only = matching.next()?;
     matching.next().is_none().then_some(only)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Measurement {
+    pub value: Option<f64>,
+    pub points: Vec<(i64, f64)>,
+}
+
+fn thinned(series: &sentinel::sources::Series) -> Vec<(i64, f64)> {
+    let points: Vec<(i64, f64)> =
+        series.points.iter().copied().filter(|(_, value)| value.is_finite()).collect();
+    let every = points.len().div_ceil(CHART_POINTS_MAX).max(1);
+    let skipped = points.len().saturating_sub(1) % every;
+    let thinned: Vec<(i64, f64)> = points.into_iter().skip(skipped).step_by(every).collect();
+    assert!(thinned.len() <= CHART_POINTS_MAX);
+    thinned
 }
 
 fn count_of(items: usize) -> f64 {
@@ -1009,10 +1034,10 @@ pub async fn measure_again(
     garimpo: Garimpo<'_>,
     project_id: database::types::ProjectId,
     citation: Citation<'_>,
-) -> Result<Outcome<Option<f64>>, database::Error> {
+) -> Result<Outcome<Measurement>, database::Error> {
     let Citation { result, measure, series } = citation;
     if !measure.measures(result.kind) {
-        return Ok(Outcome::Read(None));
+        return Ok(Outcome::Read(Measurement::default()));
     }
     let window = Window {
         start: result.window_start.to_offset(time::UtcOffset::UTC),
@@ -1023,6 +1048,7 @@ pub async fn measure_again(
     let kind = SignalKind::of(result.kind);
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, feed).await?);
     let place = grounds.place(window);
+    let mut points = Vec::new();
     let value = match kind {
         SignalKind::Metrics => {
             let step = result
@@ -1034,7 +1060,9 @@ pub async fn measure_again(
             let scoped = or_refuse!(scope.scope(&result.query, window.seconds()));
             let limit = u32::from(SERIES_MAX) + 1;
             let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
-            cited_series(&found, series).and_then(|series| measured(series, measure))
+            let cited = cited_series(&found, series);
+            points = cited.map_or_default(thinned);
+            cited.and_then(|series| measured(series, measure))
         },
         SignalKind::Logs => {
             let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&result.query)));
@@ -1059,7 +1087,7 @@ pub async fn measure_again(
             }
         },
     };
-    Ok(Outcome::Read(value))
+    Ok(Outcome::Read(Measurement { value, points }))
 }
 
 impl SignalKind {

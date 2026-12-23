@@ -15,7 +15,7 @@ Nothing installs or starts the runner for you.
 | --- | --- |
 | `observe` | Probes for the project |
 | `investigate` | An explanation of one finding, or a review of the project |
-| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options. For a loop with a page, designs of it |
+| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options. For a loop with a page to redesign, designs of it |
 | `revise` | A new version of one [design](design/010-design-canvas.md), from a person's comments |
 
 An analysis is queued by:
@@ -37,8 +37,9 @@ tokens. A disabled project is never analyzed.
 Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
 reads signals, and pausing it cancels its open run and revokes the token.
 
-**What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
-attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:
+**What the agent reads goes to the harness's provider.** That includes job logs, log lines, span
+attributes, and what the project's [integrations](integrations.md) allow. garimpo masks secrets of
+known shapes first. This catches accidents and isn't a boundary:
 a secret of an unknown shape passes.
 
 ### Budgets
@@ -64,6 +65,9 @@ expires one minute after the run's deadline. For a loop, garimpo also refuses th
 the loop may read. garimpo revokes it as soon as the attempt ends, so an old
 attempt can't keep reading.
 
+One tool call can take up to 3 minutes. The runner sets that limit because Claude Code drops a call
+to a remote server after one minute, and [a website audit](integrations.md) can take two.
+
 ## Verification
 
 The agent returns JSON that matches a schema. garimpo then checks each item, and lists what it
@@ -81,8 +85,8 @@ A proposed probe must run inside the project's scope and return data. It is reje
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
 are already waiting.
 
-A suggestion must have two or three options and cite a signal or a CI run of the project. See
-[what is checked](design/009-loops.md#what-is-checked).
+A suggestion must have two or three options and cite a signal, a CI run of the project or a page that
+the run visited. See [what is checked](design/009-loops.md#what-is-checked).
 
 Proposed probes are stored and shown, and don't run. Accepting them is
 [#375](https://github.com/lorenzolfm/garimpo/issues/375).
@@ -120,16 +124,24 @@ that file, with mode 0600.
 `--server` is plain `http://`, so reach it inside the cluster or over the tailnet. Choose the model with
 `--claude-model`, and the binary with `--claude-binary`.
 
-### Designs Need a Browser
+### Pages Need a Browser
 
-A loop with a page needs a runner that can open it. Name a Chrome or Chromium:
+A loop with pages needs a runner that can open them. Name a Chrome or Chromium:
 
 ```sh
 garimpo-analyst run … --browser-binary google-chrome
 ```
 
 The runner starts it once to check it, and exits with an error when it doesn't answer. Without the
-option, the runner never gets a design, and designs wait in the queue for one that has it.
+option, the runner never gets such a loop, and it waits in the queue for a runner that has it.
+
+For more accessibility checks on [the pages of a tour](design/011-loop-templates.md#pages), give it
+axe-core. garimpo doesn't ship it, because it has its own license, MPL-2.0:
+
+```sh
+axe="$(nix build --no-link --print-out-paths github:lorenzolfm/garimpo#axe-core)"
+garimpo-analyst run … --browser-binary google-chrome --axe-script "$axe/axe.min.js"
+```
 
 The runner drives the browser, and the agent never does: it only sees the screenshots. Each capture
 starts the browser headless, with a new profile that is deleted after it and a `HOME` of its own, so
@@ -146,7 +158,7 @@ CI publishes the private image `ghcr.io/lorenzolfm/garimpo-analyst` from `main`.
 `garimpo-analyst`, a `claude` pinned by `flake.lock`, and CA certificates. It has no shell and no
 login. Build it with `nix build .#analystImage`.
 
-The image has no browser, so it doesn't take designs. A browser that opens web pages doesn't belong
+The image has no browser, so it takes no designs and no loops with pages. A browser that opens web pages doesn't belong
 in the pod that holds the Claude login, where its own sandbox can't start either. Run a second
 runner with `--browser-binary` on a workstation for them.
 
@@ -241,12 +253,12 @@ The environment is cleared too. Only `HOME`,
 | --- | --- |
 | `--tools ""` | No shell, file or web tool |
 | `--strict-mcp-config`, `--mcp-config` | garimpo is the only MCP server |
-| `--allowedTools` | Only garimpo's read and signal tools |
+| `--allowedTools` | Only garimpo's read, signal and integration tools |
 | `--permission-mode dontAsk`, `--permission-prompts none` | Anything else is refused |
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |
 | `--json-schema`, `--output-format json`, `--verbose` | A checked answer, and the limit's reset time |
-| `--input-format stream-json`, `--output-format stream-json` | For designs: the screenshots go in on stdin, beside the prompt |
+| `--input-format stream-json`, `--output-format stream-json` | For designs and pages: the screenshots go in on stdin, beside the prompt |
 | `--max-turns` | A bound on the run |
 
 Before each run, the runner asks `claude auth status --json`. It goes on only with a subscription login

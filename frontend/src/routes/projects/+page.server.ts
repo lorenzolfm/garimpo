@@ -1,5 +1,4 @@
 import {
-  manualRunJobs,
   PROJECTS_LIMIT,
   RUNS_FETCH_MAX,
   getDispatchInputs,
@@ -8,15 +7,13 @@ import {
   listProjects,
   listUndeclaredRepos,
   parseBranch,
-  parseCommit,
   parseId,
   projectMode,
-  resolveCommit,
   resolveGitHubRepoId,
-  runActor,
   runView,
   type ProjectModeName,
 } from "$lib/server/ci";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import {
   DEFAULT_BRANCH_PROJECTS_MAX,
   DEFAULT_BRANCH_RUNS_MAX,
@@ -25,7 +22,7 @@ import {
   type DefaultBranchRunSummary,
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility, RunState } from "$lib/proto/garimpo/v1/types";
-import { DISPATCH_INPUT_FIELD_PREFIX, type DispatchInputSpecView, type RunView } from "$lib/runs";
+import { type DispatchInputSpecView, type RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -177,7 +174,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     configSyncError: string | null;
     configSyncErrorAt: string | null;
     defaultBranchRun: DefaultBranchRunSummary | null;
-    dispatchInputs: DispatchInputSpecView[];
+    dispatchInputs: DispatchInputSpecView[] | null;
   }[] = [];
   let problem: string | null = null;
   try {
@@ -215,7 +212,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         configSyncError: project.configSyncError ?? null,
         configSyncErrorAt: iso(project.configSyncErrorAt),
         defaultBranchRun: null,
-        dispatchInputs: [],
+        dispatchInputs: null,
       };
     });
   } catch (caught) {
@@ -224,8 +221,8 @@ export const load: PageServerLoad = async ({ depends, url }) => {
   }
 
   const DISPATCH_INPUTS_CONCURRENCY_MAX = 8;
-  const loadDispatchInputsForProjects = async (): Promise<DispatchInputSpecView[][]> => {
-    const results: DispatchInputSpecView[][] = projects.map(() => []);
+  const loadDispatchInputsForProjects = async (): Promise<(DispatchInputSpecView[] | null)[]> => {
+    const results: (DispatchInputSpecView[] | null)[] = projects.map(() => null);
     let nextIndex = 0;
     const workerCount = Math.min(DISPATCH_INPUTS_CONCURRENCY_MAX, projects.length);
     const workers = Array.from({ length: workerCount }, async () => {
@@ -276,7 +273,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
       ...project,
       heldRunCount: effectiveHeldCounts[project.id] ?? 0,
       defaultBranchRun: matchedRuns[project.id] ?? null,
-      dispatchInputs: resolvedDispatchInputs[index] ?? [],
+      dispatchInputs: resolvedDispatchInputs[index],
     }));
   }
 
@@ -301,37 +298,6 @@ type UpsertValues = {
   createOnly: boolean;
 };
 
-type RunValues = {
-  branch: string;
-  sha: string;
-  inputs?: Record<string, string>;
-};
-
-function collectDispatchInputs(form: FormData): Record<string, string> {
-  const inputs: Record<string, string> = {};
-  for (const [key, value] of form.entries()) {
-    if (!key.startsWith(DISPATCH_INPUT_FIELD_PREFIX) || typeof value !== "string") {
-      continue;
-    }
-    const name = key.slice(DISPATCH_INPUT_FIELD_PREFIX.length);
-    if (name.length > 0) {
-      inputs[name] = value;
-    }
-  }
-  return inputs;
-}
-
-type RunSubmission = { projectId: string; values: RunValues };
-
-function runFail(status: number, submission: RunSubmission | null, problem: string) {
-  return fail(status, {
-    action: "run" as const,
-    ...(submission ?? { projectId: null, values: null }),
-    advancedNeeded: false,
-    problem,
-  });
-}
-
 function upsertFail(status: number, values: UpsertValues, problem: string, advancedNeeded = false) {
   return fail(status, {
     action: "upsert" as const,
@@ -348,97 +314,7 @@ function text(form: FormData, name: string): string {
 }
 
 export const actions: Actions = {
-  run: async ({ request }) => {
-    const form = await request.formData();
-    const projectId = parseId(text(form, "projectId"));
-    if (projectId === null) {
-      return runFail(400, null, "Choose a project before starting a run.");
-    }
-    const inputs = collectDispatchInputs(form);
-    const values: RunValues =
-      Object.keys(inputs).length > 0
-        ? { branch: text(form, "branch"), sha: text(form, "sha"), inputs }
-        : { branch: text(form, "branch"), sha: text(form, "sha") };
-    const submission: RunSubmission = {
-      projectId: projectId.toString(),
-      values,
-    };
-    const branch = parseBranch(submission.values.branch);
-    if (branch === null) {
-      return runFail(
-        400,
-        submission,
-        "Enter a valid branch name (letters, numbers, dots, underscores, hyphens, " +
-          "or slashes, without '..' or leading/trailing slashes).",
-      );
-    }
-    const pasted = submission.values.sha.trim();
-    let projects;
-    try {
-      projects = await listProjects();
-    } catch (caught) {
-      console.error("ListProjects before TriggerRun failed:", caught);
-      return runFail(502, submission, grpcProblem(caught));
-    }
-    const project = projects.find((candidate) => candidate.id === projectId);
-    if (project === undefined) {
-      return runFail(404, null, "That project could not be found. Refresh the page and try again.");
-    }
-    if (project.installationId === undefined || project.githubRepoId === undefined) {
-      return runFail(
-        400,
-        submission,
-        `GitHub App cannot see ${project.githubOwner}/${project.githubRepo}; ` +
-          "grant App access to run builds.",
-      );
-    }
-    let headSha: string;
-    if (pasted.length > 0) {
-      const parsed = parseCommit(pasted);
-      if (parsed === null) {
-        return runFail(
-          400,
-          submission,
-          "Enter a full 40-character hexadecimal commit SHA, " +
-            "or leave the commit field blank to use the latest commit on the branch.",
-        );
-      }
-      headSha = parsed;
-    } else {
-      const resolved = await resolveCommit(project, branch);
-      if (!resolved.ok) {
-        return runFail(502, submission, resolved.problem);
-      }
-      headSha = resolved.sha;
-    }
-    let runId: string;
-    try {
-      const client = control();
-      const response = await unary(client, client.triggerRun, {
-        projectId,
-        trigger: { oneofKind: "manual", manual: { inputs } },
-        refName: `refs/heads/${branch}`,
-        headSha,
-        actor: runActor(),
-        jobs: manualRunJobs(project),
-      });
-      if (response.run === undefined) {
-        console.error("TriggerRun returned no run in response");
-        return runFail(
-          502,
-          submission,
-          "The run could not be started because the control plane returned " +
-            "an incomplete response. Please try again.",
-        );
-      }
-      runId = response.run.id.toString();
-    } catch (caught) {
-      console.error("TriggerRun failed:", caught);
-      const error = describeGrpcError(caught, { service: "control" });
-      return runFail(grpcStatusToHttp(error.code), submission, error.message);
-    }
-    redirect(303, `/runs/${runId}`);
-  },
+  run: async ({ request }) => handleManualRunAction(request),
 
   upsert: async ({ request }) => {
     const form = await request.formData();

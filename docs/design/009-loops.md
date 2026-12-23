@@ -50,7 +50,7 @@ list is a later slice, on the way to the single ranked inbox of
                ├─ runs       analyses of kind `suggest`: tokens, cost, what was rejected
                └─ suggestions
                     ├─ options    2 or 3: impact, scope, risk, brief
-                    ├─ evidence   signals and runs
+                    ├─ evidence   signals, runs and pages
                     └─ events     each state it entered, and when
 ```
 
@@ -110,9 +110,12 @@ outside what the loop may read, on the server, so the prompt is not what enforce
 | `signals` | `list_signals`, `query_metrics`, `query_logs`, `query_traces`, `get_project_observability` |
 | `insights` | `list_insights` |
 
+No read covers a project's [integrations](../integrations.md), so a loop can't use their tools.
+
 A loop reads at least one of `runs`, `tests` and `signals`, because only those give evidence that
-garimpo can check. A loop with a page to redesign needs none of them: its evidence is the page, which
-the runner opens itself. See [the design canvas](010-design-canvas.md).
+garimpo can check. A loop with pages needs none of them: its evidence is the pages, which the runner
+opens itself. See [the design canvas](010-design-canvas.md) and
+[the pages of a template](011-loop-templates.md#pages).
 
 **What a loop reads goes to Anthropic.** Creating a loop is the consent, and the form says so. It is
 separate from the opt-in on the Observability page, which covers analyses that garimpo queues by
@@ -143,6 +146,9 @@ A suggestion is rejected, with the reason shown on its run, when:
 - it cites a signal that this run didn't read, or whose value is more than 5% off when garimpo runs
   the query again
 - it cites a CI run that isn't in the project
+- it cites a page that this run didn't visit, something that the page doesn't have, or a measure that
+  is more than 5% off
+- it lacks the evidence that the loop's [template](011-loop-templates.md#the-templates) asks for
 - an earlier suggestion of the project has the same title, whatever its state
 - the loop already has 20 new suggestions
 
@@ -184,7 +190,7 @@ Start needs an admin session and is written to the audit log, like handing off a
 | Route | Shows |
 | --- | --- |
 | `/inbox` | Suggestions of every project: **Needs you**, **In flight** and **Done** |
-| `/projects/<slug>/loops` | The project's context, its loops with their last run, and a form for a new loop |
+| `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
 | `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
 | `/suggestions/<id>` | Evidence, options side by side, the editable issue, and the history. A design suggestion also has [a canvas](010-design-canvas.md) |
 
@@ -197,7 +203,7 @@ Start needs an admin session and is written to the audit log, like handing off a
 
 ## Slices
 
-This change ships the whole path with one template, "Trustworthy tests": model, runs, inbox, Start,
+The first slice shipped the whole path with one template, "Trustworthy tests": model, runs, inbox, Start,
 tracking and a Reflect that a person fills in.
 
 Later slices, each an issue of its own:
@@ -212,7 +218,7 @@ Later slices, each an issue of its own:
   ([#602](https://github.com/lorenzolfm/garimpo/issues/602))
 
 Already planned: learning beyond the prompt
-([#590](https://github.com/lorenzolfm/garimpo/issues/590)), more data to read
-([#595](https://github.com/lorenzolfm/garimpo/issues/595)) and templates beyond engineering
-([#597](https://github.com/lorenzolfm/garimpo/issues/597)). [The design canvas](010-design-canvas.md)
-([#596](https://github.com/lorenzolfm/garimpo/issues/596)) builds on this model.
+([#590](https://github.com/lorenzolfm/garimpo/issues/590)) and more data to read
+([#595](https://github.com/lorenzolfm/garimpo/issues/595)). [The design canvas](010-design-canvas.md)
+([#596](https://github.com/lorenzolfm/garimpo/issues/596)) and [the templates](011-loop-templates.md)
+([#597](https://github.com/lorenzolfm/garimpo/issues/597)) build on this model.

@@ -8,6 +8,7 @@ import {
   type SentinelAction,
   type SentinelFinding,
   type SentinelFindingStateChoice,
+  type SentinelSuggestion,
   type SentinelSeverityChoice,
 } from "$lib/proto/garimpo/v1/sentinel";
 import type { StepUpProof } from "$lib/proto/garimpo/admin/v1/admin";
@@ -92,6 +93,23 @@ function findingView(finding: SentinelFinding) {
       return href ? [{ label, href }] : [];
     }),
     issue: issueLink(finding),
+    suggested:
+      finding.suggested === undefined ? null : label(SentinelActionKind[finding.suggested]),
+    snoozedUntil: finding.snoozedUntil ? timestampToIso(finding.snoozedUntil) : null,
+  };
+}
+
+function suggestionView(suggestion: SentinelSuggestion) {
+  return {
+    digest: suggestion.digest,
+    kind: label(SentinelActionKind[suggestion.kind]),
+    createdAt: timestampToIso(suggestion.createdAt),
+    repo: suggestion.repo,
+    issueNumber: suggestion.issueNumber === undefined ? undefined : String(suggestion.issueNumber),
+    title: suggestion.title ?? null,
+    body: suggestion.body,
+    labels: suggestion.labels,
+    closesIssue: suggestion.closesIssue,
   };
 }
 
@@ -106,6 +124,7 @@ function actionView(action: SentinelAction) {
 }
 
 export async function listFindings(params: URLSearchParams) {
+  const suggestedOnly = params.get("state") === "suggested";
   const state = choice(STATES, params.get("state"));
   const severity = choice(SEVERITIES, params.get("severity"));
   const client = sentinel();
@@ -114,13 +133,32 @@ export async function listFindings(params: URLSearchParams) {
     minSeverity: severity && { severity },
     limit: FINDINGS_PAGE_SIZE,
     pageToken: params.get("after") ?? undefined,
+    suggestedOnly,
   });
   return {
-    state: state?.oneofKind ?? "",
+    state: suggestedOnly ? "suggested" : (state?.oneofKind ?? ""),
     severity: severity?.oneofKind ?? "",
     findings: result.findings.map(findingView),
     after: params.get("after"),
     next: result.nextPageToken,
+  };
+}
+
+export async function getSentinelStatus() {
+  const client = sentinel();
+  const { pause, sweptAt, waiting, budget } = await unary(client, client.getSentinelStatus, {});
+  return {
+    pause: pause ? { at: timestampToIso(pause.pausedAt), reason: pause.reason } : null,
+    sweptAt: sweptAt ? timestampToIso(sweptAt) : null,
+    waiting,
+    budget: budget
+      ? {
+          lastHour: budget.suggestedLastHour,
+          perHour: budget.maxPerHour,
+          lastDay: budget.suggestedLastDay,
+          perDay: budget.maxPerDay,
+        }
+      : null,
   };
 }
 
@@ -144,20 +182,32 @@ function filingView(filing: GetFilingStatusResponse["filing"]) {
 
 export async function getFilingStatus(fingerprint: string, actionId: string | null) {
   const client = sentinel();
-  const { finding, filing } = await unary(client, client.getFilingStatus, {
+  const { finding, filing, suggestion } = await unary(client, client.getFilingStatus, {
     fingerprint,
     actionId: parseId(actionId) ?? undefined,
   });
   if (!finding || finding.fingerprint !== fingerprint) {
     throw new InvalidResponseError("GetFilingStatus returned the wrong finding");
   }
-  return { finding: findingView(finding), filing: filingView(filing) };
+  return {
+    finding: findingView(finding),
+    filing: filingView(filing),
+    suggestion: suggestion ? suggestionView(suggestion) : null,
+  };
 }
 
-export async function fileIssue(token: string, proof: StepUpProof, fingerprint: string) {
+export async function fileIssue(
+  token: string,
+  proof: StepUpProof,
+  fingerprint: string,
+  suggestionDigest: string,
+) {
   await verifyStepUp(token, proof);
   const client = sentinel();
-  const { action } = await unary(client, client.fileIssue, { fingerprint });
+  const { action } = await unary(client, client.fileIssue, {
+    fingerprint,
+    suggestionDigest: suggestionDigest || undefined,
+  });
   if (!action || action.id <= 0n || action.fingerprint !== fingerprint) {
     throw new InvalidResponseError("FileIssue returned no matching action");
   }
@@ -167,6 +217,11 @@ export async function fileIssue(token: string, proof: StepUpProof, fingerprint: 
 export async function muteFinding(fingerprint: string, reason: string) {
   const client = sentinel();
   await unary(client, client.mute, { fingerprint, reason });
+}
+
+export async function snoozeFinding(fingerprint: string, hours: number) {
+  const client = sentinel();
+  await unary(client, client.snooze, { fingerprint, hours });
 }
 
 export async function sweepNow() {
@@ -183,6 +238,7 @@ export async function sweepNow() {
       quieted: tally.quieted,
       kept: tally.kept,
       held: tally.held,
+      waiting: tally.waiting,
     },
     actions: result.actions.map(actionView),
   };

@@ -1,0 +1,99 @@
+{
+  "answer": {
+    "impact": "high",
+    "problem": "Most panfold buyers come from a phone, buy once and have never had an account, yet the page says \"Create an account to continue\". It asks for the email twice, a fax and a company. The fields have only placeholders, which disappear on typing. Required fields are marked by red borders alone, in a color that can read as an error. The hint and the footnote are very faint, and the footnote talks about \"Error 412\". A large empty gap pushes the button far below the last field, and the button looks disabled.",
+    "recommended": 0,
+    "summary": "Checkout asks a one-time buyer to create an account and fill in a long form with no labels, on a page that is hard to read. I suggest three routes: guest checkout on one page (recommended), guest checkout with payment as its own step, or a smaller fix that keeps the account. I had no metric values, so how many buyers leave here is still unmeasured.",
+    "title": "Account and unclear form block checkout",
+    "variants": [
+      {
+        "design": {
+          "css": "*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;font-size:16px;color:#222222;background:#ffffff}.wrap{max-width:992px;margin:0 auto;padding:0 16px 32px}header{padding:16px 0;border-bottom:1px solid #cccccc}header a{color:#1b5fa8;font-size:20px;font-weight:bold}main{max-width:420px}h1{font-size:30px;margin:20px 0 8px}p{margin:0 0 16px}fieldset{border:0;padding:0;margin:24px 0 0;min-width:0}legend{font-size:20px;font-weight:bold;padding:0;margin-bottom:12px}label{display:block;margin:12px 0 4px}legend+label{margin-top:0}input{width:100%;font:16px Arial,sans-serif;padding:12px;border:1px solid #767676;border-radius:6px;background:#ffffff;color:#222222}fieldset p{margin:8px 0 0}details{margin-top:12px}summary{color:#1b5fa8;cursor:pointer;padding:8px 0}button{width:100%;margin-top:24px;padding:12px;border:0;border-radius:6px;background:#1b5fa8;color:#ffffff;font:16px Arial,sans-serif;cursor:pointer}",
+          "html": "<div class=\"wrap\"><header><a href=\"#\">panfold</a></header><main><h1>Checkout</h1><p>No account needed.</p><form><fieldset><legend>Contact</legend><label for=\"n\">Full name</label><input id=\"n\" autocomplete=\"name\"><label for=\"e\">Email</label><input id=\"e\" type=\"email\" autocomplete=\"email\"><label for=\"p\">Phone</label><input id=\"p\" type=\"tel\" autocomplete=\"tel\"></fieldset><fieldset><legend>Delivery</legend><label for=\"a\">Address</label><input id=\"a\" autocomplete=\"street-address\"><details><summary>Add a company name</summary><label for=\"c\">Company</label><input id=\"c\" autocomplete=\"organization\"></details></fieldset><fieldset><legend>Payment</legend><label for=\"k\">Card number</label><input id=\"k\" inputmode=\"numeric\" autocomplete=\"cc-number\"></fieldset><fieldset><legend>Next time (optional)</legend><label for=\"w\">Password (optional)</label><input id=\"w\" type=\"password\" autocomplete=\"new-password\" aria-describedby=\"wh\"><p id=\"wh\">Add one to create an account. Or leave it empty.</p></fieldset><button type=\"button\">Pay</button></form></main></div>",
+          "improves": [
+            "clarity",
+            "conversion",
+            "accessibility",
+            "consistency"
+          ],
+          "rationale": "It removes the biggest obstacle for one-time buyers instead of only tidying it. Labels stay visible while typing, and groups make a long form easy to scan. Field borders are a darker gray than today's so fields are easier to see, and spacing moves to a 4px grid."
+        },
+        "option": {
+          "brief": "## Goal\nLet people buy without an account, on one page.\n\n## Do\n- Heading: \"Checkout\".\n- Groups: Contact (full name, email, phone), Delivery (address), Payment (card number).\n- Remove Fax and \"Mail again\". Put Company behind \"Add a company name\".\n- Password is optional, last before the button. An empty password means a guest order.\n- Visible label on every field, with the matching `autocomplete` and input type.\n- Remove the red required borders, the \"Error 412\" note and the empty gap. Use red only for errors, with a plain message under the field.\n- Keep the button enabled. On submit, show what is missing.\n- Brazilian Portuguese: \"Finalizar compra\", \"Contato\", \"Nome completo\", \"E-mail\", \"Telefone\", \"Entrega\", \"Endereço\", \"Pagamento\", \"Número do cartão\", \"Senha (opcional)\", \"Pagar\".\n\n## Keep\nHeader, blue button, 6px corners, one narrow column.\n\n## Check first\nThe page shows only a card number field. Confirm how expiry and security code are collected. Confirm what needs Company and Phone.\n\n## Done when\n- An order can be paid with no password.\n- Every field has a label, and text contrast is at least 4.5:1.\n- Nothing scrolls sideways at 390px.\n- `panfold_checkout_steps_total` still counts basket, account, payment and paid. Decide what `account` means for guests and write it down, so before and after can be compared.",
+          "impact": "A first-time buyer can pay without making up a password. Fewer fields, all labeled, and the button follows the form.",
+          "risk": "Orders, order emails or support tools may assume every order has an account.",
+          "risk_level": "medium",
+          "scope": "Checkout page and the order backend, which must accept orders without an account. Medium to large work.",
+          "summary": "Removes the required account. One page with three short groups (contact, delivery, payment) and an optional password at the end.",
+          "title": "Guest checkout on one page"
+        }
+      },
+      {
+        "design": {
+          "css": "*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;font-size:16px;color:#222222;background:#ffffff}.wrap{max-width:992px;margin:0 auto;padding:0 16px 32px}header{padding:16px 0;border-bottom:1px solid #cccccc}header a{color:#1b5fa8;font-size:20px;font-weight:bold}main{max-width:420px}ol{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;list-style:none;padding:0;margin:20px 0}li{border-top:4px solid #cccccc;padding-top:8px}li:first-child{border-color:#1b5fa8}li[aria-current]{border-color:#1b5fa8;font-weight:bold;color:#1b5fa8}h1{font-size:30px;margin:0 0 8px}p{margin:0 0 20px}label{display:block;margin:16px 0 4px}input{width:100%;font:16px Arial,sans-serif;padding:12px;border:1px solid #767676;border-radius:6px;background:#ffffff;color:#222222}details{margin-top:12px}summary{color:#1b5fa8;cursor:pointer;padding:8px 0}button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:6px;background:#1b5fa8;color:#ffffff;font:16px Arial,sans-serif;cursor:pointer}",
+          "html": "<div class=\"wrap\"><header><a href=\"#\">panfold</a></header><main><ol aria-label=\"Checkout steps\"><li>Basket</li><li aria-current=\"step\">Details</li><li>Payment</li><li>Done</li></ol><h1>Where should we send it?</h1><p>No account needed.</p><form><label for=\"n\">Full name</label><input id=\"n\" autocomplete=\"name\"><label for=\"e\">Email</label><input id=\"e\" type=\"email\" autocomplete=\"email\"><label for=\"p\">Phone</label><input id=\"p\" type=\"tel\" autocomplete=\"tel\"><label for=\"a\">Address</label><input id=\"a\" autocomplete=\"street-address\"><details><summary>Add a company name</summary><label for=\"c\">Company</label><input id=\"c\" autocomplete=\"organization\"></details><button type=\"button\">Continue to payment</button></form></main></div>",
+          "improves": [
+            "clarity",
+            "conversion",
+            "accessibility"
+          ],
+          "rationale": "Splitting the form gives phone users a short first screen and a clear next action. The progress line reuses the blue and the dark text of the current page. Field borders are a darker gray than today's so fields are easier to see."
+        },
+        "option": {
+          "brief": "## Goal\nGuest checkout in short steps that match the order the checkout is counted in: basket, details (counted as `account` today), payment, paid.\n\n## Do\n- This page: full name, email, phone, address. Company is behind \"Add a company name\".\n- Remove Fax, \"Mail again\", Password and Card number from this page. The card goes to the payment step.\n- Show the progress line: Basket, Details (current), Payment, Done.\n- Offer an account only after payment, asking for a password alone.\n- Visible labels, correct `autocomplete`, plain error messages under fields, button always enabled.\n- Remove the \"Error 412\" note.\n- Brazilian Portuguese: \"Carrinho\", \"Seus dados\", \"Pagamento\", \"Pronto\", \"Para onde vamos enviar?\", \"Ir para o pagamento\".\n\n## Keep\nHeader, blue button, 6px corners, one narrow column.\n\n## Done when\n- A guest can get from basket to paid with no password.\n- Going back keeps what was typed.\n- Nothing scrolls sideways at 390px.\n- `panfold_checkout_steps_total` still counts all four steps; note that `account` now means details.",
+          "impact": "The first phone screen is short, people see where they are, and no password comes up before paying.",
+          "risk": "One more page load on phones, and more of the flow to build and test.",
+          "risk_level": "high",
+          "scope": "Checkout flow: this page, a payment step, the paid page and guest orders in the backend. Large work.",
+          "summary": "Asks only for contact and address first, with a progress line. The card moves to a payment step, and an account can be offered after paying.",
+          "title": "Guest checkout in two short steps"
+        }
+      },
+      {
+        "design": {
+          "css": "*{box-sizing:border-box}body{margin:0;font-family:Arial,sans-serif;font-size:16px;color:#222222;background:#ffffff}.wrap{max-width:992px;margin:0 auto;padding:0 16px 32px}header{padding:16px 0;border-bottom:1px solid #cccccc}header a{color:#1b5fa8;font-size:20px;font-weight:bold}main{max-width:420px}h1{font-size:30px;margin:20px 0 12px}p{margin:0}label{display:block;margin:12px 0 4px}input{width:100%;font:16px Arial,sans-serif;padding:12px;border:1px solid #767676;border-radius:6px;background:#ffffff;color:#222222}#wh{margin-top:4px}button{width:100%;margin-top:20px;padding:12px;border:0;border-radius:6px;background:#1b5fa8;color:#ffffff;font:16px Arial,sans-serif;cursor:pointer}",
+          "html": "<div class=\"wrap\"><header><a href=\"#\">panfold</a></header><main><h1>Create your account and pay</h1><p>Fill in every field. Company is optional.</p><form><label for=\"n\">Full name</label><input id=\"n\" autocomplete=\"name\" required><label for=\"e\">Email</label><input id=\"e\" type=\"email\" autocomplete=\"email\" required><label for=\"w\">Password</label><input id=\"w\" type=\"password\" autocomplete=\"new-password\" required aria-describedby=\"wh\"><p id=\"wh\">This is for your new panfold account.</p><label for=\"p\">Phone</label><input id=\"p\" type=\"tel\" autocomplete=\"tel\" required><label for=\"c\">Company (optional)</label><input id=\"c\" autocomplete=\"organization\"><label for=\"a\">Address</label><input id=\"a\" autocomplete=\"street-address\" required><label for=\"k\">Card number</label><input id=\"k\" inputmode=\"numeric\" autocomplete=\"cc-number\" required><button type=\"button\">Create account and pay</button></form></main></div>",
+          "improves": [
+            "clarity",
+            "accessibility",
+            "consistency"
+          ],
+          "rationale": "It fixes the reading and filling problems at low cost and keeps the page familiar. It doesn't remove the required account. Field borders are a darker gray than today's so fields are easier to see."
+        },
+        "option": {
+          "brief": "## Goal\nMake the current form clear without changing how accounts work.\n\n## Do\n- Heading: \"Create your account and pay\".\n- Remove Fax and \"Mail again\". Label Company as optional; all other fields are required, and the page says so in text.\n- Visible label on every field, with the matching `autocomplete` and input type. \"Mail\" becomes \"Email\".\n- Replace the red borders with neutral ones; use red only for errors, with a plain message under the field.\n- Remove the \"Error 412\" note and the empty gap. The button says \"Create account and pay\" and stays enabled.\n- Brazilian Portuguese: \"Crie sua conta e pague\", \"Preencha todos os campos. Empresa é opcional.\", \"Criar conta e pagar\".\n\n## Keep\nHeader, field order, blue button, 6px corners, one narrow column.\n\n## Check first\nThat submitting this page both creates the account and charges the card. If payment comes later, the button should say \"Continue to payment\".\n\n## Done when\n- Every field has a label, text contrast is at least 4.5:1, and the button follows the last field.\n- Nothing scrolls sideways at 390px.",
+          "impact": "Easier to read and fill in. The required account, likely the biggest obstacle for one-time buyers, remains.",
+          "risk": "The backend may still expect the removed fields. Buyers who don't want an account may still leave.",
+          "risk_level": "low",
+          "scope": "This page only, plus dropping fax and the repeated email from validation. Small work.",
+          "summary": "The account stays required, but the form gets labels, fewer fields, a plain reason for the password and a button right after the last field.",
+          "title": "Keep the account, fix the form"
+        }
+      }
+    ]
+  },
+  "calls": [],
+  "drawn": [
+    "[]",
+    "[]",
+    "[]"
+  ],
+  "input_tokens": 9203,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Account and unclear form block checkout"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 6551,
+  "pages": [
+    {
+      "facts_json": "{\"colors\":[{\"uses\":10,\"value\":\"#ffffff\"},{\"uses\":7,\"value\":\"#e06666\"},{\"uses\":2,\"value\":\"#1b5fa8\"},{\"uses\":2,\"value\":\"#b4b4b4\"},{\"uses\":2,\"value\":\"#cccccc\"},{\"uses\":1,\"value\":\"#222222\"}],\"components\":[{\"uses\":7,\"value\":\"field: text #000000 16px/400, background #ffffff, padding 10px 10px, radius 6px, border 1px #e06666\"},{\"uses\":2,\"value\":\"field: text #000000 16px/400, background #ffffff, padding 10px 10px, radius 6px, border 1px #cccccc\"},{\"uses\":1,\"value\":\"button: text #ffffff 16px/400, background #1b5fa8, padding 12px 12px, radius 6px, border none\"}],\"fonts\":[{\"uses\":4,\"value\":\"sans-serif\"},{\"uses\":1,\"value\":\"Arial\"}],\"inconsistencies\":[\"4 spacings are off a 4px grid, such as 10px, 14px, 20.1px, 11px.\",\"At least 2 texts have too little contrast: <p.hint> \\\"Fields in red are required.\\\" has a contrast of 2.07:1 and needs 4.5:1.\",\"At least 9 controls or images have no name: <input.need> has a placeholder \\\"Full name\\\" and no label.\"],\"radii\":[{\"uses\":10,\"value\":\"6px\"}],\"spacing\":[{\"uses\":19,\"value\":\"10px\"},{\"uses\":2,\"value\":\"12px\"},{\"uses\":1,\"value\":\"14px\"},{\"uses\":1,\"value\":\"20px\"},{\"uses\":1,\"value\":\"20.1px\"},{\"uses\":1,\"value\":\"16px\"},{\"uses\":1,\"value\":\"11px\"}],\"type_sizes\":[{\"uses\":2,\"value\":\"16px\"},{\"uses\":1,\"value\":\"20px\"},{\"uses\":1,\"value\":\"30px\"},{\"uses\":1,\"value\":\"11px\"}]}",
+      "outline": "a: panfold\nh1: Create an account to continue\np: Fields in red are required.\ninput: Full name\ninput: Mail\ninput: Mail again\ninput: Password\ninput: Phone\ninput: Fax\ninput: Company\ninput: Address\ninput: Card number\nbutton: Proceed\np: Error 412 may appear if the form is not valid.",
+      "url": "https://shop.example/checkout.html"
+    }
+  ],
+  "template": "better-page",
+  "upstream": []
+}

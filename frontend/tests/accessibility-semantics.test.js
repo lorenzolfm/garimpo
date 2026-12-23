@@ -4,6 +4,11 @@ import { createServer } from "vite";
 
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -512,6 +517,7 @@ describe("machines route accessibility", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -581,6 +587,7 @@ describe("machines route accessibility", () => {
     const drainingHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [{ ...worker, status: "draining", acceptingWork: false }],
@@ -592,6 +599,7 @@ describe("machines route accessibility", () => {
     const confirmDrainHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: "7", revoke: null },
@@ -609,6 +617,7 @@ describe("machines route accessibility", () => {
     const confirmRevokeHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: null, revoke: "7" },

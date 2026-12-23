@@ -83,6 +83,11 @@ struct Issue {
 }
 
 #[derive(serde::Deserialize)]
+struct Repository {
+    private: bool,
+}
+
+#[derive(serde::Deserialize)]
 struct Created {
     number: u64,
     html_url: String,
@@ -194,6 +199,12 @@ impl GitHub {
             }
         }
         Err(Error::TooMany { repo: repo.to_string() })
+    }
+
+    pub async fn is_private(&self, repo: &sentinel::config::Repo) -> Result<bool, Error> {
+        let path = format!("/repos/{}/{}", repo.owner(), repo.name());
+        let response = self.client.get(&path).await?;
+        Ok(decode::<Repository>("repository", &response.body)?.private)
     }
 
     pub async fn open(

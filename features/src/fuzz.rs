@@ -180,7 +180,7 @@ struct ResolvedCrashMeta {
     stack_lines: Vec<String>,
 }
 
-fn format_sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn format_sha256_hex(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len().saturating_mul(2));
     for &byte in bytes {

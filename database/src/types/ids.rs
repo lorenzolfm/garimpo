@@ -88,6 +88,7 @@ diesel_ids!(
     RunAnnotationId(i64) as BigInt,
     McpTokenId(i64) as BigInt,
     InsightId(i64) as BigInt,
+    IntegrationReadId(i64) as BigInt,
     NixCacheId(i64) as BigInt,
     NixCacheNarId(i64) as BigInt,
     NixCacheNarinfoId(i64) as BigInt,
@@ -108,6 +109,7 @@ diesel_ids!(
     LoopId(i64) as BigInt,
     SuggestionId(i64) as BigInt,
     DesignVersionId(i64) as BigInt,
+    TourScreenId(i64) as BigInt,
 );
 
 diesel_ids!(
@@ -126,6 +128,7 @@ positive_ids!(
     RunAnnotationId,
     McpTokenId,
     InsightId,
+    IntegrationReadId,
     NixCacheId,
     NixCacheNarId,
     NixCacheNarinfoId,
@@ -146,6 +149,7 @@ positive_ids!(
     LoopId,
     SuggestionId,
     DesignVersionId,
+    TourScreenId,
     LeaseId,
 );
 

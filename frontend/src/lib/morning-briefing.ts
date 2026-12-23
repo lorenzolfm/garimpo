@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import {
   filterAndRankInsights,
   insightStage,
@@ -25,16 +26,6 @@ export const BRIEFING_SLOTS_MAX = 5;
 
 const HEADS_PREFIX = "refs/heads/";
 const SENTINEL_FINGERPRINT_PATTERN = /^[0-9a-f]{16}$/;
-
-function assertInvariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 assertInvariant(BRIEFING_WORKERS_MAX > 0, "BRIEFING_WORKERS_MAX must be positive");
 assertInvariant(BRIEFING_PROJECTS_MAX > 0, "BRIEFING_PROJECTS_MAX must be positive");

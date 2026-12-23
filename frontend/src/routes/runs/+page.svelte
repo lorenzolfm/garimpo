@@ -19,7 +19,6 @@
   } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
-    RUN_STATES,
     RUN_TRIGGERS,
     buildRunsUrl,
     formatRunSeconds,
@@ -30,8 +29,8 @@
     normalizeActorFilter,
     normalizeBranchFilter,
     normalizeShaFilter,
-    parseRunStateFilter,
     parseRunTriggerFilter,
+    pendingTextFilterFields,
     runTimes,
     shortSha,
     stateTone,
@@ -69,6 +68,7 @@
     { label: "Waiting", value: "waiting" },
     { label: "Pending", value: "pending" },
     { label: "Held", value: "held" },
+    { label: "Succeeded", value: "succeeded" },
     { label: "Cancelled", value: "cancelled" },
   ];
 
@@ -94,11 +94,16 @@
   const actorFilter = $derived(data.filters.actor ?? null);
   const shaFilter = $derived(data.filters.sha ?? null);
   let projectInput = $derived(projectFilter ?? "");
-  let stateInput = $derived<string>(stateFilter ?? "");
   let triggerInput = $derived(triggerFilter === null ? "" : triggerFilterParam(triggerFilter));
   let branchInput = $derived(branchFilter ?? "");
   let actorInput = $derived(actorFilter ?? "");
   let shaInput = $derived(shaFilter ?? "");
+  const pendingText = $derived(
+    pendingTextFilterFields(
+      { branch: branchInput, actor: actorInput, sha: shaInput },
+      { branch: branchFilter, actor: actorFilter, sha: shaFilter },
+    ),
+  );
   const hasMetadataFilters = $derived(
     stateFilter !== null ||
       branchFilter !== null ||
@@ -138,11 +143,7 @@
       console.error("Filtering runs failed:", caught);
       filterError = "Could not apply filters. Try again.";
       projectInput = projectFilter ?? "";
-      stateInput = stateFilter ?? "";
       triggerInput = triggerFilter === null ? "" : triggerFilterParam(triggerFilter);
-      branchInput = branchFilter ?? "";
-      actorInput = actorFilter ?? "";
-      shaInput = shaFilter ?? "";
     } finally {
       applyingFilters = false;
     }
@@ -323,6 +324,9 @@
     class="flex flex-wrap items-end justify-between gap-3 rounded-card border border-border-subtle
            bg-surface/80 px-4 py-3"
   >
+    {#if stateFilter !== null}
+      <HiddenInput name="state" value={stateFilter} />
+    {/if}
     <div class="flex flex-wrap items-end gap-3">
       <SelectInput
         name="project"
@@ -345,22 +349,6 @@
         {/each}
       </SelectInput>
       <SelectInput
-        name="state"
-        label="State"
-        aria-label="Filter by state"
-        size="sm"
-        class="min-h-9 font-mono"
-        bind:value={stateInput}
-        disabled={applyingFilters}
-        onchange={(event) =>
-          void applyFilters({ state: parseRunStateFilter(event.currentTarget.value) })}
-      >
-        <option value="">All states</option>
-        {#each RUN_STATES as state (state)}
-          <option value={state}>{runStateLabel(state)}</option>
-        {/each}
-      </SelectInput>
-      <SelectInput
         name="trigger"
         label="Trigger"
         aria-label="Filter by trigger"
@@ -378,40 +366,77 @@
       </SelectInput>
       <TextInput
         name="branch"
-        label="Branch"
         aria-label="Filter by branch or ref"
         placeholder="main or refs/heads/main"
         size="sm"
         mono
         wrapperClass="w-44"
-        class="min-h-9"
+        class={pendingText.branch ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.branch ? "branch-draft" : undefined}
         bind:value={branchInput}
-      />
+      >
+        {#snippet label()}
+          <span class="flex items-center justify-between gap-2">
+            <span>Branch</span>
+            {#if pendingText.branch}
+              <span id="branch-draft" class="font-mono text-[10px] text-accent">draft</span>
+            {/if}
+          </span>
+        {/snippet}
+      </TextInput>
       <TextInput
         name="actor"
-        label="Actor"
         aria-label="Filter by actor"
         placeholder="username"
         size="sm"
         mono
         wrapperClass="w-36"
-        class="min-h-9"
+        class={pendingText.actor ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.actor ? "actor-draft" : undefined}
         bind:value={actorInput}
-      />
+      >
+        {#snippet label()}
+          <span class="flex items-center justify-between gap-2">
+            <span>Actor</span>
+            {#if pendingText.actor}
+              <span id="actor-draft" class="font-mono text-[10px] text-accent">draft</span>
+            {/if}
+          </span>
+        {/snippet}
+      </TextInput>
       <TextInput
         name="sha"
-        label="Commit"
         aria-label="Filter by commit SHA"
         placeholder="sha prefix"
         size="sm"
         mono
         wrapperClass="w-32"
-        class="min-h-9"
+        class={pendingText.sha ? "min-h-9 border-accent!" : "min-h-9"}
+        aria-describedby={pendingText.sha ? "sha-draft" : undefined}
         bind:value={shaInput}
-      />
+      >
+        {#snippet label()}
+          <span class="flex items-center justify-between gap-2">
+            <span>Commit</span>
+            {#if pendingText.sha}
+              <span id="sha-draft" class="font-mono text-[10px] text-accent">draft</span>
+            {/if}
+          </span>
+        {/snippet}
+      </TextInput>
     </div>
     <div class="flex items-center gap-2">
-      <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={applyingFilters}>
+      <Button
+        type="submit"
+        variant={pendingText.any ? "primary" : "secondary"}
+        size="sm"
+        class="min-h-9 gap-1.5"
+        data-pending={pendingText.any ? "true" : "false"}
+        disabled={applyingFilters}
+      >
+        {#if pendingText.any}
+          <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-canvas"></span>
+        {/if}
         Apply
       </Button>
       <Button
@@ -640,10 +665,10 @@
             {formatRunSeconds(times?.held)}
           </td>
           <td class="px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary">
-            {formatRunSeconds(times?.waiting)}
+            {run.state === "held" ? "—" : formatRunSeconds(times?.waiting)}
           </td>
           <td class="px-4 py-3 font-mono text-xs tabular-nums text-fg-secondary">
-            {formatRunSeconds(times?.running)}
+            {run.state === "held" ? "—" : formatRunSeconds(times?.running)}
           </td>
           <td class="px-4 py-3 text-right whitespace-nowrap">
             {#if run.state === "held"}

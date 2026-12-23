@@ -1,3 +1,4 @@
+pub mod budget;
 pub mod config;
 pub mod detect;
 pub mod explain;
