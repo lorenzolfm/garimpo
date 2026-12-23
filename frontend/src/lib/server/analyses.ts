@@ -44,13 +44,14 @@ const KINDS: Partial<Record<AnalysisKind, AnalysisKindName>> = {
   [AnalysisKind.INVESTIGATE]: "investigate",
 };
 
-const TRIGGERS: Partial<Record<AnalysisTrigger, AnalysisTriggerName>> = {
+export const TRIGGERS: Partial<Record<AnalysisTrigger, AnalysisTriggerName>> = {
   [AnalysisTrigger.MANUAL]: "manual",
   [AnalysisTrigger.FINDING]: "finding",
   [AnalysisTrigger.DAILY]: "daily",
+  [AnalysisTrigger.CADENCE]: "cadence",
 };
 
-const STATES: Partial<Record<AnalysisState, AnalysisStateName>> = {
+export const STATES: Partial<Record<AnalysisState, AnalysisStateName>> = {
   [AnalysisState.QUEUED]: "queued",
   [AnalysisState.LEASED]: "leased",
   [AnalysisState.VERIFYING]: "verifying",
@@ -59,7 +60,7 @@ const STATES: Partial<Record<AnalysisState, AnalysisStateName>> = {
   [AnalysisState.CANCELLED]: "cancelled",
 };
 
-const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
+export const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
   [AnalysisFailure.INVALID_RESULT]: "invalid_result",
   [AnalysisFailure.HARNESS_ERROR]: "harness_error",
   [AnalysisFailure.TIMEOUT]: "timeout",
@@ -67,7 +68,7 @@ const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
   [AnalysisFailure.VERIFICATION_UNAVAILABLE]: "verification_unavailable",
 };
 
-const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejectionName>> = {
+export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejectionName>> = {
   [AnalysisRejectionReason.INVALID]: "invalid",
   [AnalysisRejectionReason.CITES_NOTHING]: "cites_nothing",
   [AnalysisRejectionReason.UNKNOWN_RESULT]: "unknown_result",
@@ -84,7 +85,7 @@ const ITEMS: Partial<Record<AnalysisItem, "probe" | "insight">> = {
   [AnalysisItem.INSIGHT]: "insight",
 };
 
-function named<Value extends number, Name>(
+export function named<Value extends number, Name>(
   names: Partial<Record<Value, Name>>,
   value: Value,
   field: string,
@@ -96,7 +97,7 @@ function named<Value extends number, Name>(
   return name;
 }
 
-function iso(timestamp: Timestamp | undefined): string | null {
+export function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
 }
 

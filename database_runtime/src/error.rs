@@ -108,9 +108,49 @@ impl Error {
         )
     }
 
+    #[must_use]
+    pub fn is_lock_timeout(&self) -> bool {
+        matches!(
+            self,
+            Self::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::Unknown,
+                information
+            )) if information.message() == LOCK_TIMEOUT_MESSAGE
+        )
+    }
+
     pub(crate) fn serialization_failure(self) -> Result<SerializationFailure, Self> {
         if self.is_serialization_failure() { Ok(SerializationFailure(self)) } else { Err(self) }
     }
+}
+
+const DEADLOCK_MESSAGE: &str = "deadlock detected";
+
+const LOCK_TIMEOUT_MESSAGE: &str = "canceling statement due to lock timeout";
+
+pub(crate) fn deadlock_as_serialization_failure(
+    error: diesel::result::Error,
+) -> diesel::result::Error {
+    match error {
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            information,
+        ) if information.message() == DEADLOCK_MESSAGE => diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::SerializationFailure,
+            information,
+        ),
+        other => other,
+    }
+}
+
+pub(crate) fn is_deadlock(error: &diesel::result::Error) -> bool {
+    matches!(
+        error,
+        diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::SerializationFailure,
+            information,
+        ) if information.message() == DEADLOCK_MESSAGE
+    )
 }
 
 pub(crate) struct SerializationFailure(Error);
@@ -118,6 +158,10 @@ pub(crate) struct SerializationFailure(Error);
 impl SerializationFailure {
     pub(crate) fn into_error(self) -> Error {
         self.0
+    }
+
+    pub(crate) fn is_deadlock(&self) -> bool {
+        matches!(&self.0, Error::Query(error) if is_deadlock(error))
     }
 }
 

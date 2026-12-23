@@ -117,6 +117,11 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   the two budgets, shedding, a hard veto and `garimpo-worker-ctl`)
 - `nixosWorkstationBatch` (Linux): `nix build .#checks.<sys>.nixosWorkstationBatch` (a VM with the
   real worker, its Podman and a private registry: confinement, limits and results of mutation runs)
+- `quickstart` (Linux): `nix build .#checks.<sys>.quickstart` (boots two VMs and follows
+  `docs/quickstart.md` with its own files and commands, the real server, web app and workers, and
+  `scripts/fake-github.py`, up to a deploy with a secret; slower without `/dev/kvm`)
+- `quickstartFlags` (Linux): `nix build .#checks.<sys>.quickstartFlags` (each command, option,
+  setting and worker module in `docs/quickstart.md` still exists)
 - Flake assertions: `nix flake check` (`mutants.toml` vs `nextest.toml` timeout
   invariants)
 - CI `dev deny`: `dev deny` (RustSec advisories, banned crates, allowed sources)
@@ -173,6 +178,8 @@ is broken.
 
 - Add each new check, extra output and ordinary step to both `needs` lists. Add a package to
   `extra_outputs` if no gate builds it or its runtime closure needs a separate cache upload.
+  garimpo itself fails the evaluation if `deploy` misses one, and `nix/deploy-gates.nix` also
+  rejects unknown names and covers `publish-batch-images`, which never runs on a push.
   `deploy` references all four service images, `serviceClosures` references the service binaries
   and web app, and `formatter` references `dev`. The entrypoint check writes an empty file, so
   `runnerEntrypoint` has its own job. `nix/deploy-gates.nix` checks coverage by derivation path
@@ -191,6 +198,10 @@ is broken.
   the one deploy worker, so on a push each deploy would wait for it.
 - Don't pass `--cores` in `ci.toml`; the deploy worker's `/etc/nix/nix.conf` controls build
   parallelism. `nix/deploy-gates.nix` rejects `--cores` and `--option cores`.
+- `eval_workers` times `max_memory_size_mib` in `ci.toml` must fit the `--memory-ceiling-mib` of
+  every worker that evaluates garimpo, or that worker refuses the evaluation. Raise homelab-2's
+  ceiling in homelab first. `packages.<sys>.deploy` alone needs about 4 GiB, because
+  `nix/deploy-gates.nix` forces every check.
 - `ci.yml` has its own copy of the worker's and the analyst's inputs. `workerDeploy` checks it.
   `nix/deploy.nix` derives them from the `Cargo.toml` files.
 

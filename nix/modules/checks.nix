@@ -2238,6 +2238,15 @@ let
     // import ./workstation-check.nix {
       inherit self pkgs runnerEntrypoint;
       logindOwnerActive = lib.getExe nixosBudgetedCfg.services.garimpo-worker.ownerActiveCommand;
+    }
+    // import ./quickstart-check.nix {
+      inherit
+        self
+        pkgs
+        assertAllPassed
+        evalDarwin
+        evalNixos
+        ;
     };
 in
 {

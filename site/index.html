@@ -3,297 +3,275 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Garimpo — Self-hosted CI, fuzzing and mutation testing</title>
-    <meta name="description" content="Run CI on your own machines with Garimpo.
-      Schedule fuzzing and mutation tests, investigate crashes and track fixes." />
-    <meta name="theme-color" content="#faf9f4" />
+    <title>Garimpo, self-hosted CI for Rust and Nix</title>
+    <meta name="description" content="Garimpo tests pushes and pull requests on your own machines, then
+      spends the night fuzzing and mutating your code. For repositories with a Nix flake." />
+    <meta name="theme-color" content="#f7c93d" />
+    <meta property="og:title" content="Garimpo, self-hosted CI for Rust and Nix" />
+    <meta property="og:description" content="Checks pull requests on your own machines. Fuzzes and
+      mutates the code overnight and shows what to fix next." />
     <meta property="og:type" content="website" />
-    <meta property="og:title" content="Garimpo — Self-hosted CI, fuzzing and mutation testing" />
-    <meta property="og:description" content="Check pull requests on your own machines.
-      Run deeper tests overnight and see what to fix next." />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
-    <link rel="preload" href="fonts/geist-latin.woff2" as="font" crossorigin />
-    <link rel="preload" href="fonts/instrument-serif-italic.woff2" as="font" crossorigin />
-    <link rel="stylesheet" href="styles.css" />
-    <script src="app.js" defer></script>
+    <link rel="preload" href="fonts/londrina-solid-black.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="fonts/bitter-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="stylesheet" href="home.css" />
   </head>
   <body id="top">
     <a class="skip" href="#main">Skip to content</a>
-    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
-      <symbol id="arrow" viewBox="0 0 24 24">
-        <path d="M4 12h16m-7-7 7 7-7 7" />
-      </symbol>
-      <symbol id="brackets" viewBox="0 0 24 24">
-        <path d="m6 7-5 5 5 5m12-10 5 5-5 5M14 3l-4 18" />
-      </symbol>
-    </svg>
-    <header>
-      <div class="wrap bar">
-        <a class="brand" href="#top" aria-label="Garimpo home">
-          <img src="favicon.svg" width="40" height="40" alt="" />garimpo
-        </a>
-        <nav class="site-links" aria-label="Primary">
-          <div>
-            <a href="#features">Features</a>
-            <a href="#how">How it works</a>
-            <a href="#roadmap">Roadmap</a>
-          </div>
-          <div>
-            <a href="/docs/">Docs</a>
-            <a href="https://github.com/lorenzolfm/garimpo"
-              aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
-          </div>
-        </nav>
-        <a class="button dark" href="#config">
-          <svg aria-hidden="true"><use href="#brackets" /></svg>View config
-        </a>
-      </div>
-    </header>
+    <div class="wash" aria-hidden="true">
+      <div class="pan"><img src="assets/bateia.svg" alt="" /></div>
+      <div class="pan big"><img src="assets/bateia.svg" alt="" /></div>
+      <canvas></canvas>
+      <p class="count"><b>0</b><span>stones in the pan</span></p>
+    </div>
+
     <main id="main" tabindex="-1">
-      <section class="hero" aria-labelledby="title">
-        <img class="landscape" src="mine.webp" width="1536" height="1024" alt=""
-          fetchpriority="high" />
-        <div class="wrap">
-          <h1 id="title">Self-hosted CI<br /><em>that digs deeper.</em></h1>
-          <p>
-            Check pull requests on your own machines. Schedule fuzzing and mutation tests
-            overnight, then see what to fix next.
+      <section class="hero" data-beat>
+        <div class="stage">
+          <header class="over">
+            <a class="brand" href="/" aria-label="Garimpo home">garimpo</a>
+            <nav aria-label="Primary">
+              <a href="/docs/">Docs</a>
+              <a href="https://github.com/lorenzolfm/garimpo">GitHub</a>
+            </nav>
+          </header>
+          <div class="words over">
+            <h1>CI that pans your code for bugs</h1>
+            <p class="lede">Garimpo is self-hosted CI for Rust and Nix. It tests pushes and pull requests on
+              your own machines, then spends the night fuzzing and mutating the code. The name is Portuguese
+              for prospecting for gold.</p>
+            <p class="go">
+              <a class="button" href="#start"><span>Set it up</span></a>
+              <a href="https://github.com/lorenzolfm/garimpo">Read the source</a>
+            </p>
+          </div>
+          <div class="land" aria-hidden="true">
+            <div class="sun"><img class="rays" src="assets/sun-rays.svg" alt="" /><img class="face" src="assets/sun-face.svg" alt="" /></div>
+            <img class="birds" src="assets/birds.svg" alt="" />
+            <img class="hills" src="assets/hills.svg" alt="" />
+            <img class="cactus" src="assets/mandacaru.svg" alt="" />
+            <img class="cactus far" src="assets/mandacaru-small.svg" alt="" />
+            <img class="bank" src="assets/bank.svg" alt="" />
+            <div class="person"><img src="assets/squat.svg" alt="" /><div class="grip"><img class="still" src="assets/bateia.svg" alt="" /></div></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="aqua gravel" id="features" data-beat>
+        <img class="edge waves" src="assets/waves.svg" alt="" />
+        <div class="stage" id="how">
+          <div class="words over" id="checks">
+            <h2>A push shovels the gravel in</h2>
+            <p>GitHub tells garimpo about the push. A worker evaluates your flake and finds every
+              check in it. If you need more than checks, add steps in a <code>ci.toml</code>.</p>
+            <p>Every stone is something that might be wrong.</p>
+          </div>
+          <img class="still pic" src="assets/pan-full.svg" alt="" loading="lazy" />
+        </div>
+      </section>
+
+      <section class="aqua built" data-beat>
+        <div class="stage">
+          <div class="words over">
+            <h2>What’s already built washes straight out</h2>
+            <p>Garimpo looks up each check before it builds anything. If this machine or a cache has the
+              result, there is nothing to build. New results go into a signed cache for the next
+              worker.</p>
+            <pre><span>discovered flake check `fmt` (checks.x86_64-linux.fmt, cache=Local)</span>
+<span>discovered flake check `clippy` (checks.x86_64-linux.clippy, cache=Cached)</span>
+<span>discovered flake check `test` (checks.x86_64-linux.test, cache=NotBuilt)</span></pre>
+            <p class="note">An example, in the words a worker logs. Only <code>test</code> gets built.</p>
+          </div>
+          <img class="still pic" src="assets/pan-few.svg" alt="" loading="lazy" />
+        </div>
+      </section>
+
+      <section class="pink rest" data-beat>
+        <img class="edge dusk" src="assets/dusk.svg" alt="" />
+        <div class="stage">
+          <div class="words over">
+            <h2>Your machines do the work</h2>
+            <p>Workers run on NixOS and macOS. The desktop you’re using can take fewer jobs while you sit
+              at it and more once you leave. A new worker runs nobody’s code until you say whose, and
+              pull requests from forks stay out by default.</p>
+          </div>
+          <div class="siesta" aria-hidden="true">
+            <img class="machines" src="assets/machines.svg" alt="" />
+            <img class="hammock" src="assets/hammock.svg" alt="" />
+            <img class="ground" src="assets/hills.svg" alt="" />
+          </div>
+        </div>
+      </section>
+
+      <section class="night swirl" data-beat>
+        <img class="stars" src="assets/night.svg" alt="" />
+        <div class="stage" id="fuzzing">
+          <div class="words over">
+            <h2>All night it keeps swirling</h2>
+            <p>Fuzzers throw strange input at your parsers. A mutation run breaks your code on purpose,
+              one small change at a time, and checks that a test notices. You choose the hours.</p>
+            <p class="left"><b>0</b> stones left</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="night gold" id="mutations" data-beat>
+        <div class="stage">
+          <div class="words over">
+            <h2>By morning, only gold is left</h2>
+            <div class="finds">
+              <div>
+                <img class="nugget" src="assets/nugget-a.svg" width="460" height="400" alt="" />
+                <h3>An input that crashes you</h3>
+                <p>Garimpo saves the input, so you can replay the crash.</p>
+                <pre><span>thread '&lt;unnamed&gt;' panicked at src/pgn.rs:88:13:</span>
+<span>attempt to subtract with overflow</span>
+<span>Test unit written to ./crash-da39a3ee5e6b4b0d3255bfef95601890afd80709</span></pre>
+              </div>
+              <div>
+                <img class="nugget" src="assets/nugget-b.svg" width="460" height="400" alt="" />
+                <h3>A bug your tests let through</h3>
+                <p>This change broke the code and every test still passed.</p>
+                <pre><span>file         src/pgn.rs, line 41</span>
+<span>function     parse_move</span>
+<span>replacement  !=</span>
+<span>summary      MissedMutant</span></pre>
+              </div>
+            </div>
+            <p class="note">Both examples come from garimpo’s own test data.</p>
+          </div>
+        </div>
+      </section>
+
+      <section class="green pass" data-beat>
+        <img class="edge dawn" src="assets/dawn.svg" alt="" />
+        <div class="stage">
+          <div class="words over">
+            <div>
+              <h2>Fix it, push again, go green</h2>
+              <p>The pull request gets one check, <code>garimpo / all</code>. A deploy waits for every
+                other job in the run. Pull requests never get your secrets.</p>
+            </div>
+            <pre><span># an example step in ci.toml</span>
+<span>[[steps]]</span>
+<span>name = "deploy"</span>
+<span>needs = ["lint", "test"]</span>
+<span>command = "./scripts/deploy.sh"</span>
+<span>secrets = ["DEPLOY_TOKEN"]</span>
+<span>when.event = ["push"]</span>
+<span>when.branch = ["main"]</span></pre>
+          </div>
+          <img class="track" src="assets/bank.svg" alt="" />
+        </div>
+      </section>
+
+      <section class="green start" id="start" data-beat>
+        <div class="words over">
+          <h2>Start with one machine</h2>
+          <p>Garimpo is for people who keep their code in a Nix flake and have a machine to spare. The
+            quick start takes you from nothing to a passing check on a pull request.</p>
+          <p class="go">
+            <a class="button" href="https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md"><span>Open the quick start</span></a>
+            <a href="https://github.com/lorenzolfm/garimpo/blob/main/llms.txt">llms.txt</a>
           </p>
-          <div class="actions">
-            <a class="button gold" href="#features">
-              Explore features<svg class="down" aria-hidden="true"><use href="#arrow" /></svg>
-            </a>
-            <a class="button" href="#how">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4v16l14-8Z" /></svg>
-              See it in action
-            </a>
+          <h3>Or hand it to your AI agent</h3>
+          <div class="prompt">
+            <p id="prompt">Set up garimpo for me. Follow
+              https://github.com/lorenzolfm/garimpo/blob/main/docs/quickstart.md from top to bottom.</p>
+            <button class="button" type="button" data-copy="prompt"><span>Copy</span></button>
           </div>
+          <h3>What you need</h3>
+          <p>A Linux machine for the server (the guide uses NixOS), PostgreSQL 18, Nix with flakes on every
+            worker, a GitHub App of your own, and one public HTTPS address for webhooks. For a server
+            and a worker on the same machine, plan on at least 4 cores, 8&nbsp;GiB of memory and
+            100&nbsp;GiB of disk. The first install compiles garimpo from source.</p>
         </div>
-      </section>
-      <section class="features" id="features" aria-label="Features">
-        <div class="wrap grid">
-          <article>
-            <svg viewBox="0 0 40 40" aria-hidden="true">
-              <path d="M10 12v16m0-2c0-10 20-3 20-14" />
-              <circle cx="10" cy="8" r="4.5" /><circle cx="10" cy="32" r="4.5" />
-              <circle cx="30" cy="8" r="4.5" />
-            </svg>
-            <h2>Self-hosted CI</h2>
-            <p>Run builds and tests on your workers and report results directly to GitHub.</p>
-            <a href="#checks">Follow a check</a>
-          </article>
-          <article>
-            <svg viewBox="0 0 40 40" aria-hidden="true">
-              <path d="m13 4 4 5m10-5-4 5M13 15a7 7 0 0 1 14 0M4 10l6 7m20 0 6-7M3 23h34
-                M4 35l7-7m18 0 7 7" />
-              <path fill="var(--gold)" d="M10 19q0-5 5-5h10q5 0 5 5v7a10 10 0 0 1-20 0Z" />
-              <path d="M20 21v15" />
-            </svg>
-            <h2>Scheduled fuzzing</h2>
-            <p>Try unexpected inputs overnight and save the ones that cause crashes.</p>
-            <a href="#fuzzing">Inspect a crash</a>
-          </article>
-          <article>
-            <svg viewBox="0 0 40 40" aria-hidden="true">
-              <path d="M5 4c0 21 30 11 30 32M35 4c0 21-30 11-30 32" />
-              <path stroke="var(--gold)" stroke-width="4" d="M9 8h22M14 14h12M14 26h12M9 32h22" />
-              <path d="M5 4c0 21 30 11 30 32M35 4c0 21-30 11-30 32" />
-            </svg>
-            <h2>Mutation testing</h2>
-            <p>Introduce small changes to your code and see which ones your tests miss.</p>
-            <a href="#mutations">Inspect a mutation</a>
-          </article>
-          <article>
-            <svg viewBox="0 0 40 40" aria-hidden="true">
-              <path d="M5 17A15 15 0 0 1 33 12m0-8v9h-9m11 10A15 15 0 0 1 7 28m0 8v-9h9" />
-              <path fill="var(--gold)" d="m20 11 6 9-6 9-6-9Z" />
-            </svg>
-            <h2>Self-improving loop</h2>
-            <p>Rank findings, open GitHub issues and track whether fixes work.</p>
-            <a href="#insights">Track a fix</a>
-          </article>
-        </div>
-      </section>
-      <section class="walkthrough" id="how" aria-labelledby="how-title">
-        <div class="wrap">
-          <div class="kicker">How it works</div>
-          <h2 id="how-title">From pull request <em>to regression test.</em></h2>
-          <div class="demo">
-            <div class="steps">
-              <article id="checks">
-                <h3>Check a pull request</h3>
-                <p>A contributor changes the packet parser. A worker picks up the commit,
-                  runs the build and tests, then reports the result on the pull request.</p>
-              </article>
-              <article id="fuzzing">
-                <h3>Reproduce a crash</h3>
-                <p>After the merge, a scheduled fuzz run finds a packet shorter than its header.
-                  Garimpo saves the input so you can reproduce the crash locally.</p>
-              </article>
-              <article id="mutations">
-                <h3>Find a gap in the tests</h3>
-                <p>A separate sweep changes the length check from <code>&lt;</code> to
-                  <code>&lt;=</code>. The tests still pass. None of them check that a packet
-                  exactly four bytes long is valid.</p>
-              </article>
-              <article id="insights">
-                <h3>Verify the fix</h3>
-                <p>Open a GitHub issue from Insights. Fix the crash and add tests for short
-                  and four-byte packets. The next sweep catches the mutation, and Insights
-                  tracks the improvement.</p>
-              </article>
-            </div>
-            <div class="example">
-              <div class="file">parser <span>Example run</span></div>
-              <div class="output" aria-live="polite">
-                <pre id="checks-example"><b>PR #42</b>  Update packet parser
-
-<span>✓</span> Build
-<span>✓</span> Unit tests
-<span>✓</span> Lint
-
-<span>✓ garimpo / all</span></pre>
-                <pre id="fuzzing-example"><b>01:00</b>  Fuzzing · packet
-
-<strong>Crash</strong>  Packet parser · line 18
-index out of bounds
-length 2, index 2
-
-<b>Saved input</b>  0x00 0x02</pre>
-                <pre id="mutations-example"><b>03:00</b>  Mutation testing
-
-Packet parser · line 12
-<strong>- if len &lt; HEADER_SIZE</strong>
-<span>+ if len &lt;= HEADER_SIZE</span>
-
-<b>Missed</b>  All tests passed</pre>
-                <pre id="insights-example"><b>Issue #43</b>  Packet length
-
-<span>✓</span> rejects_short_packet
-<span>✓</span> accepts_exact_header
-
-Missed mutations   1 → 0
-<span>Improved</span></pre>
-              </div>
-              <div class="controls" hidden>
-                <button class="previous" aria-label="Previous step">
-                  <svg aria-hidden="true"><use href="#arrow" /></svg>
-                </button>
-                <span class="counter"></span>
-                <button class="next" aria-label="Next step">
-                  <svg aria-hidden="true"><use href="#arrow" /></svg>
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-      <section id="config" aria-labelledby="config-title">
-        <div class="wrap split">
-          <div>
-            <div class="kicker">Configuration</div>
-            <h2 id="config-title">Keep it <em>in Git.</em></h2>
-            <p>Connect your GitHub App and pair a worker with the Garimpo server.
-              These example snippets show how to add a project, define checks and
-              choose targets for the scheduler.</p>
-            <p>For agent workflows, Garimpo’s MCP server lets you inspect runs and crashes
-              with a read token. A write token also lets an agent retry failed jobs.</p>
-            <a class="button gold" href="/docs/">Read the docs
-              <svg aria-hidden="true"><use href="#arrow" /></svg>
-            </a>
-          </div>
+        <div class="words over" id="config">
+          <h2>Three files, all in Git</h2>
+          <p>One file names your projects, one adds steps to a run, and one says what to fuzz and mutate.
+            These are examples to start from. The
+            <a href="/docs/">developer guide</a> walks through the first check.</p>
           <div class="files">
-            <details open>
+            <details>
               <summary>projects.toml</summary>
-              <p>Give the GitHub App access to the repository. Replace the example owner and
-                login with yours. The login must also be in the server’s
-                <code>GITHUB_TRUSTED_SENDERS</code> list.</p>
-              <pre translate="no"><code>[[projects]]
-slug = "parser"
-repo = "your-org/parser"
-trusted_authors = ["your-login"]</code></pre>
+              <p>The server reads this file. Replace the example owner and login with yours. The login must also be in the server’s <code>GITHUB_TRUSTED_SENDERS</code>.</p>
+              <pre id="projects-example"><span>[[projects]]</span>
+<span>slug = "parser"</span>
+<span>repo = "your-org/parser"</span>
+<span>trusted_authors = ["your-login"]</span></pre>
+              <button class="button" type="button" data-copy="projects-example"><span>Copy</span></button>
             </details>
             <details>
               <summary>ci.toml</summary>
-              <p>Run the repository’s test script on a Linux worker.</p>
-              <pre translate="no"><code>[nix]
-systems = ["x86_64-linux"]
-
-[[steps]]
-name = "test"
-arch = "x86_64-linux"
-command = ["./scripts/test"]</code></pre>
+              <p>This one runs the repository’s test script on a Linux worker.</p>
+              <pre id="ci-example"><span>[nix]</span>
+<span>systems = ["x86_64-linux"]</span>
+<span>[[steps]]</span>
+<span>name = "test"</span>
+<span>arch = "x86_64-linux"</span>
+<span>command = ["./scripts/test"]</span></pre>
+              <button class="button" type="button" data-copy="ci-example"><span>Copy</span></button>
             </details>
             <details>
               <summary>garimpo.toml</summary>
-              <p>This example uses the current Rust mutation testing integration.
-                Set a time budget for each target, then choose slots in the Schedule view.</p>
-              <pre translate="no"><code>[project]
-slug = "parser"
-repo_url = "https://github.com/your-org/parser"
-default_branch = "main"
-
-[[fuzz_targets]]
-name = "packet"
-image = "ghcr.io/your-org/fuzz:main"
-binary = "/targets/packet"
-default_duration_seconds = 1800
-cpu_millicores = 1000
-memory_mib = 1024
-
-[[mutation_targets]]
-name = "parser-mutants"
-image = "ghcr.io/your-org/mutants:main"
-tool = "cargo_mutants"
-scope = ["--package", "parser"]
-default_duration_seconds = 7200
-default_overrun_policy = "kill_at_end"
-cpu_millicores = 4000
-memory_mib = 4096</code></pre>
+              <p>Targets for the nightly runs, each with its own time budget. You pick the slots in the Schedule view.</p>
+              <pre id="night-example"><span>[project]</span>
+<span>slug = "parser"</span>
+<span>repo_url = "https://github.com/your-org/parser"</span>
+<span>default_branch = "main"</span>
+<span>[[fuzz_targets]]</span>
+<span>name = "packet"</span>
+<span>image = "ghcr.io/your-org/fuzz:main"</span>
+<span>binary = "/targets/packet"</span>
+<span>default_duration_seconds = 1800</span>
+<span>cpu_millicores = 1000</span>
+<span>memory_mib = 1024</span>
+<span>[[mutation_targets]]</span>
+<span>name = "parser-mutants"</span>
+<span>image = "ghcr.io/your-org/mutants:main"</span>
+<span>tool = "cargo_mutants"</span>
+<span>scope = ["--package", "parser"]</span>
+<span>default_duration_seconds = 7200</span>
+<span>default_overrun_policy = "kill_at_end"</span>
+<span>cpu_millicores = 4000</span>
+<span>memory_mib = 4096</span></pre>
+              <button class="button" type="button" data-copy="night-example"><span>Copy</span></button>
             </details>
           </div>
+          <h3 id="insights">Know what to fix first</h3>
+          <p>Insights ranks what costs you the most time, opens a GitHub issue when you hand one off, and
+            checks later whether the fix worked.</p>
+          <h3>Let your agents look</h3>
+          <p>Agents read runs, logs and crashes over MCP. With a write token they can also retry failed
+            jobs.</p>
         </div>
-      </section>
-      <section id="roadmap" aria-labelledby="roadmap-title">
-        <div class="wrap split">
-          <div>
-            <div class="kicker">Roadmap</div>
-            <h2 id="roadmap-title">What’s <em>next?</em></h2>
-            <p>Garimpo is in development. We plan to release it as open source
-              so you can run the whole system on your own infrastructure.</p>
-          </div>
-          <div class="plans">
-            <article>
-              <h3>Mutation testing across languages</h3>
-              <p>Our goal is to support any language with a mutation testing tool.
-                You’ll be able to schedule runs and review results in Garimpo across projects.</p>
-            </article>
-            <article>
-              <h3>From findings to draft PRs</h3>
-              <p>Have an agent investigate logs, metrics and traces, then propose
-                a patch for you to review.</p>
-            </article>
-            <article>
-              <h3>Shared build cache</h3>
-              <p>Share builds across workers without managing a separate cache service.</p>
-            </article>
-            <article>
-              <h3>Container jobs</h3>
-              <p>Run each CI job in a container with the tools your project needs.</p>
-            </article>
-          </div>
+        <div class="words over" id="roadmap">
+          <h2>Still digging</h2>
+          <p>Garimpo is open source and in development. The code is
+            <a href="https://github.com/lorenzolfm/garimpo">on GitHub</a> under the
+            <a href="https://github.com/lorenzolfm/garimpo/blob/main/LICENSE">Apache License 2.0</a>. These
+            come next:</p>
+          <h3>Mutation testing beyond Rust</h3>
+          <p>Any language with a mutation testing tool, with the results in the same place.</p>
+          <h3>From a finding to a draft PR</h3>
+          <p>An agent looks through logs, metrics and traces, then proposes a patch for you to review.</p>
+          <h3>Jobs in containers</h3>
+          <p>Each job runs in a container with the tools your project needs.</p>
+        </div>
+        <div class="morning" aria-hidden="true">
+          <img class="hills" src="assets/hills.svg" alt="" />
+          <img class="cactus" src="assets/mandacaru-green.svg" alt="" />
+          <div class="person"><img src="assets/stand.svg" alt="" /><img class="nug" src="assets/nugget-a.svg" alt="" /><img class="held" src="assets/bateia.svg" alt="" /></div>
+          <img class="bank" src="assets/bank.svg" alt="" />
         </div>
       </section>
     </main>
+    <p class="said" role="status"></p>
     <footer>
-      <div class="wrap bar">
-        <a class="brand" href="#top">
-          <img src="favicon.svg" width="34" height="34" alt="" />garimpo
-        </a>
-        <a href="https://github.com/lorenzolfm/garimpo"
-          aria-label="Garimpo on GitHub (private)">GitHub (private)</a>
-        <a href="#top">Back to top ↑</a>
-      </div>
+      <p><a href="https://github.com/lorenzolfm/garimpo">GitHub</a>
+        <a href="/docs/">Docs</a>
+        <a href="https://github.com/lorenzolfm/garimpo/blob/main/LICENSE">Apache 2.0</a></p>
     </footer>
+    <script src="home.js"></script>
   </body>
 </html>

@@ -1264,11 +1264,8 @@ fail_on_survivor = true
         let env = vec![("PATH".to_owned(), runtime.path)];
         let shutdown = tokio_util::sync::CancellationToken::new();
         let keeper = tokio::spawn(std::future::pending());
-        let mut stopper = crate::process::Stopper::new(
-            shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            keeper,
-        );
+        let mut stopper =
+            crate::process::Stopper::new(shutdown, std::time::Duration::from_secs(30), keeper);
 
         let docs_files = super::list_changed_files(&temp, &base_sha, &docs_sha, &env, &mut stopper)
             .await
@@ -1460,11 +1457,8 @@ fail_on_survivor = true
         let env = vec![("PATH".to_owned(), runtime.path)];
         let shutdown = tokio_util::sync::CancellationToken::new();
         let keeper = tokio::spawn(std::future::pending());
-        let mut stopper = crate::process::Stopper::new(
-            shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            keeper,
-        );
+        let mut stopper =
+            crate::process::Stopper::new(shutdown, std::time::Duration::from_secs(30), keeper);
 
         let docs_files =
             super::list_changed_files(&temp, &moved_main_sha, &pr_docs_sha, &env, &mut stopper)

@@ -535,6 +535,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "prune-webhook-payloads",
         "reflect-insights",
         "sentinel-sweep",
+        "track-suggestions",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =

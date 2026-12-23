@@ -993,9 +993,9 @@ async fn the_migration_keeps_paired_workers_and_reads_pushers_from_earlier_runs(
                number, earlier.actor, state, version, created_at, updated_at, is_bot
              FROM runs, (VALUES
                ('push', 'refs/heads/main', 'a', NULL, NULL, 'owner', NULL),
-               ('push', 'refs/heads/main', 'b', NULL, NULL, 'stitch[bot]', NULL),
+               ('push', 'refs/heads/main', 'b', NULL, NULL, 'app[bot]', NULL),
                ('push', 'refs/heads/main', 'c', NULL, NULL, 'owner', NULL),
-               ('pull_request', 'refs/pull/1/head', 'c', repeat('f', 40), 1, 'stitch[bot]', TRUE),
+               ('pull_request', 'refs/pull/1/head', 'c', repeat('f', 40), 1, 'app[bot]', TRUE),
                ('push', 'refs/tags/v1', 'd', NULL, NULL, 'owner', NULL)
              ) AS earlier (event, ref, digit, base, number, actor, is_bot)",
         )

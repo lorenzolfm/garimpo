@@ -17,10 +17,11 @@ const fn proto_kind(kind: database::types::analyses::AnalysisKind) -> crate::pro
         database::types::analyses::AnalysisKind::Investigate => {
             crate::proto::AnalysisKind::Investigate
         },
+        database::types::analyses::AnalysisKind::Suggest => crate::proto::AnalysisKind::Suggest,
     }
 }
 
-const fn proto_trigger(
+pub(super) const fn proto_trigger(
     trigger: database::types::analyses::AnalysisTrigger,
 ) -> crate::proto::AnalysisTrigger {
     match trigger {
@@ -29,10 +30,13 @@ const fn proto_trigger(
             crate::proto::AnalysisTrigger::Finding
         },
         database::types::analyses::AnalysisTrigger::Daily => crate::proto::AnalysisTrigger::Daily,
+        database::types::analyses::AnalysisTrigger::Cadence => {
+            crate::proto::AnalysisTrigger::Cadence
+        },
     }
 }
 
-const fn proto_state(
+pub(super) const fn proto_state(
     state: database::types::analyses::AnalysisState,
 ) -> crate::proto::AnalysisState {
     match state {
@@ -51,7 +55,7 @@ const fn proto_state(
     }
 }
 
-const fn proto_failure(
+pub(super) const fn proto_failure(
     failure: database::types::analyses::AnalysisFailure,
 ) -> crate::proto::AnalysisFailure {
     match failure {
@@ -119,11 +123,11 @@ const fn proto_spent(
     }
 }
 
-fn unsigned(value: i32) -> u32 {
+pub(super) fn unsigned(value: i32) -> u32 {
     u32::try_from(value).unwrap_or_else(|_| unreachable!("{value} isn't negative"))
 }
 
-fn tokens(value: database::types::NonNegativeBigint) -> u64 {
+pub(super) fn tokens(value: database::types::NonNegativeBigint) -> u64 {
     u64::try_from(*value).unwrap_or_else(|_| unreachable!("{} isn't negative", *value))
 }
 
@@ -175,6 +179,23 @@ fn proto_insight(
     }
 }
 
+pub(super) fn proto_rejected(
+    rejection: &database::queries::analyses::Rejection,
+) -> crate::proto::AnalysisRejection {
+    let item = match rejection.item {
+        database::types::analyses::AnalysisItem::Probe => crate::proto::AnalysisItem::Probe,
+        database::types::analyses::AnalysisItem::Insight => crate::proto::AnalysisItem::Insight,
+        database::types::analyses::AnalysisItem::Suggestion => {
+            crate::proto::AnalysisItem::Suggestion
+        },
+    };
+    crate::proto::AnalysisRejection {
+        item: item.into(),
+        title: rejection.title.as_str().to_owned(),
+        reason: proto_rejection(rejection.reason).into(),
+    }
+}
+
 fn proto_analysis(
     analysis: &database::queries::analyses::Analysis,
     results: &database::queries::analyses::Results,
@@ -218,24 +239,12 @@ fn proto_analysis(
             .rejections
             .iter()
             .filter(|rejection| rejection.analysis_id == id)
-            .map(|rejection| crate::proto::AnalysisRejection {
-                item: match rejection.item {
-                    database::types::analyses::AnalysisItem::Probe => {
-                        crate::proto::AnalysisItem::Probe
-                    },
-                    database::types::analyses::AnalysisItem::Insight => {
-                        crate::proto::AnalysisItem::Insight
-                    },
-                }
-                .into(),
-                title: rejection.title.as_str().to_owned(),
-                reason: proto_rejection(rejection.reason).into(),
-            })
+            .map(proto_rejected)
             .collect(),
     }
 }
 
-fn invalid(field: &'static str, error: impl std::fmt::Display) -> tonic::Status {
+pub(super) fn invalid(field: &'static str, error: impl std::fmt::Display) -> tonic::Status {
     tonic::Status::invalid_argument(format!("{field}: {error}"))
 }
 
@@ -261,6 +270,10 @@ fn parse_usage(
             .map_err(|error: database::types::DomainTextError| invalid("usage.model", error))?,
         input_tokens: parse_count("usage.input_tokens", raw.input_tokens)?,
         output_tokens: parse_count("usage.output_tokens", raw.output_tokens)?,
+        cost_microusd: raw
+            .cost_microusd
+            .map(|cost| parse_count("usage.cost_microusd", cost))
+            .transpose()?,
     })
 }
 
@@ -520,6 +533,7 @@ fn parse_ask(
         (crate::proto::AnalysisKind::Observe, Some(_)) => {
             Err(invalid("finding_fingerprint", "only an investigation explains a finding"))
         },
+        (crate::proto::AnalysisKind::Suggest, _) => Err(invalid("kind", "is run by a loop")),
         (crate::proto::AnalysisKind::Unspecified, _) => Err(invalid("kind", "must be given")),
     }
 }
@@ -666,7 +680,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
     }
 }
 
-fn budget_message(spent: features::analyses::Spent) -> String {
+pub(super) fn budget_message(spent: features::analyses::Spent) -> String {
     match spent {
         features::analyses::Spent::Day => format!(
             "all projects together used today's {} analyses: more at 00:00 UTC",

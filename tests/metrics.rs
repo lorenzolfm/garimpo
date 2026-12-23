@@ -1639,7 +1639,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
     for number in 1..=53 {
         page1.push(pr_record(
             number,
-            "google-labs-stitch[bot]",
+            "example-bot[bot]",
             database::types::PullRequestState::Open,
             base_time + time::Duration::seconds(number),
         ));
@@ -1648,18 +1648,13 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         let number = 54 + offset;
         page1.push(pr_record(
             number,
-            "google-labs-stitch[bot]",
+            "example-bot[bot]",
             database::types::PullRequestState::Merged,
             base_time + time::Duration::seconds(number),
         ));
     }
     let mut page2 = vec![
-        pr_record(
-            53,
-            "google-labs-stitch[bot]",
-            database::types::PullRequestState::Closed,
-            base_time,
-        ),
+        pr_record(53, "example-bot[bot]", database::types::PullRequestState::Closed, base_time),
         pr_record(
             100,
             "lorenzolfm",
@@ -1716,9 +1711,9 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         (key("ghost", "open"), 0),
         (key("ghost", "merged"), 0),
         (key("ghost", "closed"), 1),
-        (key("google-labs-stitch[bot]", "open"), 53),
-        (key("google-labs-stitch[bot]", "merged"), 20),
-        (key("google-labs-stitch[bot]", "closed"), 0),
+        (key("example-bot[bot]", "open"), 53),
+        (key("example-bot[bot]", "merged"), 20),
+        (key("example-bot[bot]", "closed"), 0),
         (key("lorenzolfm", "open"), 1),
         (key("lorenzolfm", "merged"), 11),
         (key("lorenzolfm", "closed"), 0),
@@ -1733,7 +1728,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         "palheiro",
         "opened",
         200,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
         "open",
         false,
         true,
@@ -1754,7 +1749,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
 
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let after_draft_open = pr_gauge_map(&latest_resource_metrics(&meters, &exporter));
-    assert_eq!(after_draft_open.get(&key("google-labs-stitch[bot]", "open")), Some(&54));
+    assert_eq!(after_draft_open.get(&key("example-bot[bot]", "open")), Some(&54));
 
     let t_merge = t_open + time::Duration::minutes(1);
     let merge_bytes = pr_webhook_bytes(
@@ -1762,7 +1757,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         "palheiro",
         "closed",
         200,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
         "closed",
         true,
         false,
@@ -1786,7 +1781,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         "palheiro",
         "opened",
         200,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
         "open",
         false,
         true,
@@ -1809,7 +1804,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
         "palheiro",
         "closed",
         201,
-        "google-labs-stitch[bot]",
+        "example-bot[bot]",
         "closed",
         false,
         false,
@@ -1830,9 +1825,9 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
     let mut restarted_gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut restarted_gauges).await.unwrap();
     let after_restart = pr_gauge_map(&latest_resource_metrics(&meters, &exporter));
-    assert_eq!(after_restart.get(&key("google-labs-stitch[bot]", "open")), Some(&53));
-    assert_eq!(after_restart.get(&key("google-labs-stitch[bot]", "merged")), Some(&21));
-    assert_eq!(after_restart.get(&key("google-labs-stitch[bot]", "closed")), Some(&1));
+    assert_eq!(after_restart.get(&key("example-bot[bot]", "open")), Some(&53));
+    assert_eq!(after_restart.get(&key("example-bot[bot]", "merged")), Some(&21));
+    assert_eq!(after_restart.get(&key("example-bot[bot]", "closed")), Some(&1));
     assert_eq!(after_restart.get(&key("lorenzolfm", "merged")), Some(&11));
 
     let skipped =
@@ -1847,13 +1842,13 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
                 pull_requests: vec![
                     pr_record(
                         202,
-                        "google-labs-stitch[bot]",
+                        "example-bot[bot]",
                         database::types::PullRequestState::Merged,
                         t_merge + time::Duration::minutes(5),
                     ),
                     pr_record(
                         1,
-                        "google-labs-stitch[bot]",
+                        "example-bot[bot]",
                         database::types::PullRequestState::Open,
                         base_time - time::Duration::minutes(30),
                     ),
@@ -1877,7 +1872,7 @@ async fn pull_request_gauge_counts_backfill_webhooks_restart_and_failed_refresh(
 
     features::metrics::sample_domain_gauges(&pool, &mut restarted_gauges).await.unwrap();
     let after_reconcile = pr_gauge_map(&latest_resource_metrics(&meters, &exporter));
-    assert_eq!(after_reconcile.get(&key("google-labs-stitch[bot]", "merged")), Some(&22));
+    assert_eq!(after_reconcile.get(&key("example-bot[bot]", "merged")), Some(&22));
 
     let (warns, _warn_guard) = WarnCapture::install();
     let failing_github = MockPullRequestPages::from_pages([(

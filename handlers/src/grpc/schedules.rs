@@ -19,6 +19,40 @@ fn proto_slot_status(status: database::types::SlotStatus) -> i32 {
     }
 }
 
+fn proto_ci_schedule_readiness(readiness: features::ci_schedules::CiScheduleReadiness) -> i32 {
+    match readiness {
+        features::ci_schedules::CiScheduleReadiness::Ready => {
+            crate::proto::CiScheduleReadiness::Ready.into()
+        },
+        features::ci_schedules::CiScheduleReadiness::ProjectDisabled => {
+            crate::proto::CiScheduleReadiness::ProjectDisabled.into()
+        },
+        features::ci_schedules::CiScheduleReadiness::AppNotInstalled => {
+            crate::proto::CiScheduleReadiness::AppNotInstalled.into()
+        },
+        features::ci_schedules::CiScheduleReadiness::MissingBranchHead => {
+            crate::proto::CiScheduleReadiness::MissingBranchHead.into()
+        },
+    }
+}
+
+fn proto_ci_schedule(view: &features::ci_schedules::CiScheduleView) -> crate::proto::CiSchedule {
+    crate::proto::CiSchedule {
+        public_id: view.schedule.public_id.to_string(),
+        project_public_id: view.project_public_id.to_string(),
+        project_slug: view.project_slug.clone().into_string(),
+        name: view.schedule.name.as_deref().map(str::to_owned),
+        cron_expression: (*view.schedule.cron_expression).to_owned(),
+        ref_name: view.schedule.ref_name.as_str().to_owned(),
+        time_zone: view.schedule.time_zone.as_str().to_owned(),
+        next_run_at: view.next_run_at.map(crate::grpc::timestamp),
+        last_fired_at: view.schedule.last_fired_minute.map(crate::grpc::timestamp),
+        readiness: proto_ci_schedule_readiness(view.readiness),
+        created_at: Some(crate::grpc::timestamp(view.schedule.created_at)),
+        updated_at: Some(crate::grpc::timestamp(view.schedule.updated_at)),
+    }
+}
+
 const fn proto_days_of_week(mask: database::types::DaysOfWeekMask) -> crate::proto::DaysOfWeek {
     crate::proto::DaysOfWeek {
         monday: mask.contains(time::Weekday::Monday),
@@ -236,14 +270,77 @@ fn parse_time_zone(raw: &str) -> Result<database::types::IanaTimeZone, tonic::St
         .map_err(|error| tonic::Status::invalid_argument(format!("time_zone: {error}")))
 }
 
-fn extract_bearer_token(
-    metadata: &tonic::metadata::MetadataMap,
-) -> Option<features::admin_sessions::Token> {
-    metadata
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|text| text.strip_prefix(crate::grpc::admin::BEARER))
-        .and_then(|token| features::admin_sessions::Token::from_text(token).ok())
+struct ScheduleFields<'a> {
+    kind: database::types::BatchKind,
+    capacity_unit: &'a str,
+    days_of_week: &'a crate::grpc::whole::public::DaysOfWeek,
+    start_minute_of_day: u32,
+    time_zone: &'a str,
+    duration_seconds: u32,
+    enabled: bool,
+    shard_count: Option<u32>,
+}
+
+enum ScheduleTarget<'a> {
+    Project { public_id: &'a str },
+    Schedule { public_id: &'a str },
+}
+
+struct ParsedScheduleFields {
+    kind: features::schedules::ScheduleKindRequest,
+    capacity_unit: database::types::CapacityUnitId,
+    days_of_week: database::types::DaysOfWeekMask,
+    start_minute_of_day: database::types::MinuteOfDay,
+    time_zone: database::types::IanaTimeZone,
+    duration_seconds: database::types::ScheduleDurationSeconds,
+}
+
+fn schedule_audit_body(
+    target: &ScheduleTarget<'_>,
+    fields: &ScheduleFields<'_>,
+) -> serde_json::Value {
+    let (target_key, target_public_id) = match target {
+        ScheduleTarget::Project { public_id } => ("project_public_id", public_id),
+        ScheduleTarget::Schedule { public_id } => ("public_id", public_id),
+    };
+    serde_json::json!({
+        (target_key): target_public_id,
+        "kind": fields.kind.as_str(),
+        "capacity_unit": fields.capacity_unit,
+        "days_of_week": {
+            "monday": fields.days_of_week.monday,
+            "tuesday": fields.days_of_week.tuesday,
+            "wednesday": fields.days_of_week.wednesday,
+            "thursday": fields.days_of_week.thursday,
+            "friday": fields.days_of_week.friday,
+            "saturday": fields.days_of_week.saturday,
+            "sunday": fields.days_of_week.sunday,
+        },
+        "start_minute_of_day": fields.start_minute_of_day,
+        "time_zone": fields.time_zone,
+        "duration_seconds": fields.duration_seconds,
+        "enabled": fields.enabled,
+        "shard_count": fields.shard_count,
+    })
+}
+
+fn parse_schedule_fields(
+    fields: &ScheduleFields<'_>,
+) -> Result<ParsedScheduleFields, tonic::Status> {
+    let kind = parse_schedule_kind(fields.kind, fields.shard_count)?;
+    let capacity_unit = parse_capacity_unit(fields.capacity_unit)?;
+    let days_of_week = parse_days_of_week(fields.days_of_week)?;
+    let start_minute_of_day = parse_minute_of_day(fields.start_minute_of_day)?;
+    let time_zone = parse_time_zone(fields.time_zone)?;
+    let duration_seconds = parse_duration_seconds(fields.duration_seconds)?;
+    Ok(ParsedScheduleFields {
+        kind,
+        capacity_unit,
+        days_of_week,
+        start_minute_of_day,
+        time_zone,
+        duration_seconds,
+    })
 }
 
 fn conflict_status(conflict: &features::schedules::SlotConflict) -> tonic::Status {
@@ -252,30 +349,6 @@ fn conflict_status(conflict: &features::schedules::SlotConflict) -> tonic::Statu
 
 fn window_error_status(error: features::schedules::TimeWindowError) -> tonic::Status {
     tonic::Status::invalid_argument(error.to_string())
-}
-
-fn schedule_method(rpc_name: &'static str) -> database::queries::admin_logs::Method {
-    database::queries::admin_logs::Method::new(
-        database::queries::admin_logs::SCHEDULES_SERVICE,
-        rpc_name,
-    )
-    .unwrap_or_else(|error| unreachable!("static SchedulesService method is valid: {error}"))
-}
-
-fn serialize_audit_body(value: &serde_json::Value) -> Vec<u8> {
-    let bytes = serde_json::to_vec(value)
-        .unwrap_or_else(|error| unreachable!("serde_json::Value serialization failed: {error}"));
-    if bytes.len() <= features::admin_logs::BODY_BYTES_MAX {
-        return bytes;
-    }
-    let summary = serde_json::json!({
-        "truncated": true,
-        "original_bytes": bytes.len(),
-    });
-    let summary_bytes = serde_json::to_vec(&summary)
-        .unwrap_or_else(|error| unreachable!("truncated summary JSON failed: {error}"));
-    assert!(summary_bytes.len() <= features::admin_logs::BODY_BYTES_MAX);
-    summary_bytes
 }
 
 impl Schedules {
@@ -290,47 +363,11 @@ impl Schedules {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<R, tonic::Status>>,
     {
-        let token = extract_bearer_token(metadata);
-        let body = serialize_audit_body(audit_body);
-        let trace_id = telemetry::trace_id().and_then(database::queries::admin_logs::TraceId::new);
-        let call = features::admin_logs::Call {
-            token: token.as_ref(),
-            method: schedule_method(rpc_name),
-            body: &body,
-            trace_id,
-            commit: self.state.commit,
-        };
-        let (opened, auth) = features::admin_logs::open_authenticated(
-            &self.state.database,
-            &*self.state.cipher,
-            call,
-        )
-        .await
-        .map_err(crate::grpc::admin::log_error)?;
-
-        let result = match auth {
-            features::admin_sessions::AuthenticateOutcome::NoSession => {
-                Err(tonic::Status::unauthenticated(crate::grpc::admin::NO_SESSION))
-            },
-            features::admin_sessions::AuthenticateOutcome::MustChangePassword => {
-                Err(tonic::Status::permission_denied(crate::grpc::admin::MUST_CHANGE))
-            },
-            features::admin_sessions::AuthenticateOutcome::Full(_) => {
-                action().await.map(tonic::Response::new)
-            },
-        };
-
-        let code = crate::grpc::admin::logged_code(
-            result.as_ref().map_or_else(tonic::Status::code, |_| tonic::Code::Ok),
+        let method = crate::grpc::audited::method(
+            database::queries::admin_logs::SCHEDULES_SERVICE,
+            rpc_name,
         );
-        if let Err(error) = features::admin_logs::answer(&self.state.database, opened, code).await {
-            tracing::error!(
-                %error,
-                rpc = rpc_name,
-                "schedule write ran and its audit log has no code"
-            );
-        }
-        result
+        crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
     }
 }
 
@@ -347,6 +384,7 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
     const UPDATE_SLOT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CANCEL_SLOT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const START_SLOT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_CI_SCHEDULES_TRANSACTIONS: database::Budget = database::Budget::of(1);
 
     async fn list_schedules(
         &self,
@@ -382,6 +420,32 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         }
     }
 
+    async fn list_ci_schedules(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ListCiSchedulesRequest>,
+    ) -> Result<tonic::Response<crate::proto::ListCiSchedulesResponse>, tonic::Status> {
+        let req = request.into_inner();
+        let project_public_id = req
+            .project_public_id
+            .as_deref()
+            .map(|raw| crate::grpc::domain::parse_uuid("project_public_id", raw))
+            .transpose()?;
+        let outcome =
+            features::ci_schedules::list_ci_schedules(&self.state.database, project_public_id)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+        match outcome {
+            features::ci_schedules::ListCiSchedulesOutcome::Listed(views) => {
+                Ok(tonic::Response::new(crate::proto::ListCiSchedulesResponse {
+                    schedules: views.iter().map(proto_ci_schedule).collect(),
+                }))
+            },
+            features::ci_schedules::ListCiSchedulesOutcome::ProjectNotFound => {
+                Err(tonic::Status::not_found("project not found"))
+            },
+        }
+    }
+
     async fn get_schedule(
         &self,
         request: tonic::Request<crate::grpc::whole::public::GetScheduleRequest>,
@@ -408,45 +472,34 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         request: tonic::Request<crate::grpc::whole::public::CreateScheduleRequest>,
     ) -> Result<tonic::Response<crate::proto::CreateScheduleResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
-        let kind = parse_batch_kind(&req.kind);
-        let audit_body = serde_json::json!({
-            "project_public_id": req.project_public_id,
-            "kind": kind.as_str(),
-            "capacity_unit": req.capacity_unit,
-            "days_of_week": {
-                "monday": req.days_of_week.monday,
-                "tuesday": req.days_of_week.tuesday,
-                "wednesday": req.days_of_week.wednesday,
-                "thursday": req.days_of_week.thursday,
-                "friday": req.days_of_week.friday,
-                "saturday": req.days_of_week.saturday,
-                "sunday": req.days_of_week.sunday,
-            },
-            "start_minute_of_day": req.start_minute_of_day,
-            "time_zone": req.time_zone,
-            "duration_seconds": req.duration_seconds,
-            "enabled": req.enabled,
-            "shard_count": req.shard_count,
-        });
+        let fields = ScheduleFields {
+            kind: parse_batch_kind(&req.kind),
+            capacity_unit: &req.capacity_unit,
+            days_of_week: &req.days_of_week,
+            start_minute_of_day: req.start_minute_of_day,
+            time_zone: &req.time_zone,
+            duration_seconds: req.duration_seconds,
+            enabled: req.enabled,
+            shard_count: req.shard_count,
+        };
+        let audit_body = schedule_audit_body(
+            &ScheduleTarget::Project { public_id: &req.project_public_id },
+            &fields,
+        );
         self.run_admin_write(&metadata, "CreateSchedule", &audit_body, || async {
             let project_public_id =
                 crate::grpc::domain::parse_uuid("project_public_id", &req.project_public_id)?;
-            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
-            let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let days_of_week = parse_days_of_week(&req.days_of_week)?;
-            let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
-            let time_zone = parse_time_zone(&req.time_zone)?;
-            let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
+            let parsed = parse_schedule_fields(&fields)?;
             let outcome = features::schedules::create_schedule(
                 &self.state.database,
                 features::schedules::CreateScheduleRequest {
                     project_public_id,
-                    kind: schedule_kind,
-                    capacity_unit,
-                    days_of_week,
-                    start_minute_of_day,
-                    time_zone,
-                    duration_seconds,
+                    kind: parsed.kind,
+                    capacity_unit: parsed.capacity_unit,
+                    days_of_week: parsed.days_of_week,
+                    start_minute_of_day: parsed.start_minute_of_day,
+                    time_zone: parsed.time_zone,
+                    duration_seconds: parsed.duration_seconds,
                     enabled: req.enabled,
                 },
             )
@@ -485,44 +538,31 @@ impl crate::grpc::whole::public::SchedulesService for Schedules {
         request: tonic::Request<crate::grpc::whole::public::UpdateScheduleRequest>,
     ) -> Result<tonic::Response<crate::proto::UpdateScheduleResponse>, tonic::Status> {
         let (metadata, _, req) = request.into_parts();
-        let kind = parse_batch_kind(&req.kind);
-        let audit_body = serde_json::json!({
-            "public_id": req.public_id,
-            "kind": kind.as_str(),
-            "capacity_unit": req.capacity_unit,
-            "days_of_week": {
-                "monday": req.days_of_week.monday,
-                "tuesday": req.days_of_week.tuesday,
-                "wednesday": req.days_of_week.wednesday,
-                "thursday": req.days_of_week.thursday,
-                "friday": req.days_of_week.friday,
-                "saturday": req.days_of_week.saturday,
-                "sunday": req.days_of_week.sunday,
-            },
-            "start_minute_of_day": req.start_minute_of_day,
-            "time_zone": req.time_zone,
-            "duration_seconds": req.duration_seconds,
-            "enabled": req.enabled,
-            "shard_count": req.shard_count,
-        });
+        let fields = ScheduleFields {
+            kind: parse_batch_kind(&req.kind),
+            capacity_unit: &req.capacity_unit,
+            days_of_week: &req.days_of_week,
+            start_minute_of_day: req.start_minute_of_day,
+            time_zone: &req.time_zone,
+            duration_seconds: req.duration_seconds,
+            enabled: req.enabled,
+            shard_count: req.shard_count,
+        };
+        let audit_body =
+            schedule_audit_body(&ScheduleTarget::Schedule { public_id: &req.public_id }, &fields);
         self.run_admin_write(&metadata, "UpdateSchedule", &audit_body, || async {
             let public_id = crate::grpc::domain::parse_uuid("public_id", &req.public_id)?;
-            let schedule_kind = parse_schedule_kind(kind, req.shard_count)?;
-            let capacity_unit = parse_capacity_unit(&req.capacity_unit)?;
-            let days_of_week = parse_days_of_week(&req.days_of_week)?;
-            let start_minute_of_day = parse_minute_of_day(req.start_minute_of_day)?;
-            let time_zone = parse_time_zone(&req.time_zone)?;
-            let duration_seconds = parse_duration_seconds(req.duration_seconds)?;
+            let parsed = parse_schedule_fields(&fields)?;
             let outcome = features::schedules::update_schedule(
                 &self.state.database,
                 features::schedules::UpdateScheduleRequest {
                     public_id,
-                    kind: schedule_kind,
-                    capacity_unit,
-                    days_of_week,
-                    start_minute_of_day,
-                    time_zone,
-                    duration_seconds,
+                    kind: parsed.kind,
+                    capacity_unit: parsed.capacity_unit,
+                    days_of_week: parsed.days_of_week,
+                    start_minute_of_day: parsed.start_minute_of_day,
+                    time_zone: parsed.time_zone,
+                    duration_seconds: parsed.duration_seconds,
                     enabled: req.enabled,
                 },
             )

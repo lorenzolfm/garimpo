@@ -9,7 +9,7 @@ export const ANALYSES_SHOWN = 10;
 export const ANALYSIS_KINDS = ["observe", "investigate"] as const;
 export type AnalysisKindName = (typeof ANALYSIS_KINDS)[number];
 
-export type AnalysisTriggerName = "manual" | "finding" | "daily";
+export type AnalysisTriggerName = "manual" | "finding" | "daily" | "cadence";
 
 export type AnalysisStateName =
   "queued" | "leased" | "verifying" | "completed" | "failed" | "cancelled";

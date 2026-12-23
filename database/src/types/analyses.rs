@@ -9,6 +9,7 @@ crate::types::ci::sql_enum! {
     pub AnalysisKind as crate::schema::sql_types::AnalysisKind, "an", "analysis_kind" {
         Observe => "observe",
         Investigate => "investigate",
+        Suggest => "suggest",
     }
 }
 
@@ -17,6 +18,7 @@ crate::types::ci::sql_enum! {
         Manual => "manual",
         Finding => "finding",
         Daily => "daily",
+        Cadence => "cadence",
     }
 }
 
@@ -33,14 +35,6 @@ crate::types::ci::sql_enum! {
 
 impl AnalysisState {
     pub const OPEN: [Self; 3] = [Self::Queued, Self::Leased, Self::Verifying];
-
-    #[must_use]
-    pub const fn is_open(self) -> bool {
-        match self {
-            Self::Queued | Self::Leased | Self::Verifying => true,
-            Self::Completed | Self::Failed | Self::Cancelled => false,
-        }
-    }
 }
 
 crate::types::ci::sql_enum! {
@@ -57,6 +51,7 @@ crate::types::ci::sql_enum! {
     pub AnalysisItem as crate::schema::sql_types::AnalysisItem, "an", "analysis_item" {
         Probe => "probe",
         Insight => "insight",
+        Suggestion => "suggestion",
     }
 }
 

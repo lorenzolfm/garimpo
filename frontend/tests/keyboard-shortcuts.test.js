@@ -84,6 +84,7 @@ describe("keyboard shortcut router", () => {
   it("routes all 10 g-chords to their matching section paths", () => {
     const expectedChords = [
       ["o", "/"],
+      ["b", "/inbox"],
       ["p", "/projects"],
       ["m", "/machines"],
       ["r", "/runs"],
@@ -421,10 +422,10 @@ describe("keyboard shortcut router", () => {
     assert.deepEqual(selectorsQueried, ["input, textarea, select"]);
   });
 
-  it("partitions NAV_SECTIONS into six primary and four secondary links", () => {
+  it("partitions NAV_SECTIONS into seven primary and four secondary links", () => {
     assert.deepEqual(
       shortcuts.PRIMARY_NAV_SECTIONS.map((s) => s.href),
-      ["/", "/projects", "/machines", "/runs", "/schedule", "/insights"],
+      ["/", "/inbox", "/projects", "/machines", "/runs", "/schedule", "/insights"],
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
@@ -434,5 +435,44 @@ describe("keyboard shortcut router", () => {
       shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,
       shortcuts.NAV_SECTIONS.length,
     );
+  });
+
+  it("resolves Tab and Shift+Tab focus handoff targets for disclosure menus", () => {
+    const insights = { focus() {} };
+    const moreButton = { focus() {} };
+    const perfItem = { focus() {} };
+    const adminItem = { focus() {} };
+    const quickJump = { focus() {} };
+    const menuItems = new Set([perfItem, adminItem]);
+    const header = {
+      querySelectorAll: () => [insights, moreButton, perfItem, adminItem, quickJump],
+    };
+    const menu = {
+      contains: (/** @type {unknown} */ node) => menuItems.has(/** @type {any} */ (node)),
+    };
+
+    // Forward Tab skips menu items inside the closing menu and lands on Quick Jump.
+    assert.equal(shortcuts.resolveMenuTabFocusTarget(header, moreButton, menu, false), quickJump);
+
+    // Shift+Tab hands focus back to the More trigger button.
+    assert.equal(shortcuts.resolveMenuTabFocusTarget(header, moreButton, menu, true), moreButton);
+
+    // Falls back to trigger when no next focusable element exists after it.
+    const trailingHeader = { querySelectorAll: () => [insights, moreButton, perfItem] };
+    assert.equal(
+      shortcuts.resolveMenuTabFocusTarget(trailingHeader, moreButton, menu, false),
+      moreButton,
+    );
+
+    // A trigger outside the container keeps focus instead of jumping to the first control.
+    const detachedHeader = { querySelectorAll: () => [insights, quickJump] };
+    assert.equal(
+      shortcuts.resolveMenuTabFocusTarget(detachedHeader, moreButton, menu, false),
+      moreButton,
+    );
+
+    // Handles null trigger safely.
+    assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, false), null);
+    assert.equal(shortcuts.resolveMenuTabFocusTarget(header, null, menu, true), null);
   });
 });
