@@ -4,8 +4,8 @@ garimpo can ask an agent what is worth watching in a project, and why something 
 on your own subscription, in a separate program, `garimpo-analyst`. garimpo queues the work, gives the
 agent a read-only token for one project, and checks the answer before it stores it.
 
-The analyst gives garimpo no AI credential: it sends only the answer, the model's name and the token
-counts. The runner never reads, copies or sends the harness's login files.
+The analyst gives garimpo no AI credential: it sends only the answer, the model's name, the token
+counts and the cost that the harness reports. The runner never reads, copies or sends the harness's login files.
 
 Nothing installs or starts the runner for you.
 
@@ -15,20 +15,25 @@ Nothing installs or starts the runner for you.
 | --- | --- |
 | `observe` | Probes for the project |
 | `investigate` | An explanation of one finding, or a review of the project |
+| `suggest` | Changes that serve the objective of a [loop](design/009-loops.md), with options |
 
 An analysis is queued by:
 
 - **Propose probes** or **Review project**, on the project's Observability page.
 - A new finding of the project, less than 24 hours old.
 - Each new day (UTC), as one review.
+- **Run now** on a loop, or the loop's cadence.
 
-The `enqueue-analyses` cron queues the last two. It runs every 5 minutes.
+The `enqueue-analyses` cron queues what no person asked for. It runs every 5 minutes.
 
 ### Opt-In
 
 Analysis is off for every project until you turn it on, on the project's Observability page. The
 project needs an enabled scope first. Turning it off cancels the open analyses and revokes their
 tokens. A disabled project is never analyzed.
+
+Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
+reads signals, and pausing it cancels its open run and revokes the token.
 
 **What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
 attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:
@@ -42,7 +47,8 @@ a secret of an unknown shape passes.
 | One project, per day | 5 |
 | One finding, per 7 days | 2 |
 
-Days are UTC. The page shows the two daily budgets and says when one is reached.
+Days are UTC. The page shows the two daily budgets and says when one is reached. Runs of loops count
+in both, and each loop also has its own weekly budget of runs and tokens.
 
 ### Leases
 
@@ -51,7 +57,8 @@ A runner leases one analysis at a time, for 60 seconds, and renews every 20. A r
 SIGTERM, the analysis returns to the queue.
 
 Each attempt gets its own `analyst` [MCP token](mcp.md#analyst-tokens), bound to the project. It
-expires one minute after the run's deadline. garimpo revokes it as soon as the attempt ends, so an old
+expires one minute after the run's deadline. For a loop, garimpo also refuses the tools outside what
+the loop may read. garimpo revokes it as soon as the attempt ends, so an old
 attempt can't keep reading.
 
 ## Verification
@@ -70,6 +77,9 @@ again, through the same scope, and rejects the insight when:
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
 are already waiting.
+
+A suggestion must have two or three options and cite a signal or a CI run of the project. See
+[what is checked](design/009-loops.md#what-is-checked).
 
 Proposed probes are stored and shown, and don't run. Accepting them is
 [#375](https://github.com/lorenzolfm/garimpo/issues/375).
@@ -96,7 +106,8 @@ as the user that runs the analyst.
    ```
 
    It exchanges the token for a credential, kept in `<state-dir>/credential` with mode 0600. Later
-   starts don't need `--token-file`.
+   starts don't need `--token-file`. Give each runner its own `--state-dir`: a second runner on the
+   same one exits with an error.
 
 With `--token-file` and no credential yet, the runner doesn't exit. It looks at the file every 5
 seconds, and logs what it waits for: the file, a token in it, a new token after garimpo refused one,
@@ -124,7 +135,7 @@ needs two volumes:
 | Mount | Holds |
 | --- | --- |
 | `/var/lib/garimpo-analyst` | `HOME`, with the Claude login, and the state directory. Persistent |
-| `/tmp` | An empty folder for each run. An `emptyDir` is enough |
+| `/tmp` | Temporary files of `claude`. An `emptyDir` is enough |
 
 User 65532 must own the first volume, with mode 0700. If you use `fsGroup`, set
 `fsGroupChangePolicy: OnRootMismatch`, or each start makes the login readable by the group.
@@ -196,7 +207,9 @@ Anyone who can exec into the pod, or read its volume, can use the subscription.
 
 ### `claude`
 
-Each run starts `claude -p` in an empty temporary folder, with a cleared environment. Only `HOME`,
+Each run starts `claude -p` in a new, empty folder with mode 0700 and a random name, under
+`<state-dir>/work`. The runner removes it after the run, and clears `<state-dir>/work` at each start.
+The environment is cleared too. Only `HOME`,
 `PATH`, `USER`, `LOGNAME`, `LANG`, `LC_ALL`, `TMPDIR`, `CLAUDE_CONFIG_DIR`, `SSL_CERT_FILE` and
 `NIX_SSL_CERT_FILE` pass through, so `ANTHROPIC_API_KEY` never does.
 

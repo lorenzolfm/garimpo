@@ -18,6 +18,7 @@ import {
   parseTimeOfDayToMinute,
   startOfWeekDateKey,
   type BatchKindName,
+  type CiScheduleView,
   type DaysOfWeekValue,
   type RepeatMode,
   type ScheduleQueryPrefill,
@@ -31,6 +32,7 @@ import {
   cancelSlot,
   createSchedule,
   getSlotDetail,
+  listCiSchedules,
   listProjectOptions,
   listSchedules,
   listSlotsForWeekAndHorizon,
@@ -215,27 +217,38 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
   const kindFilter = parseBatchKind(rawKind);
 
   try {
-    const [projects, workers, schedules, slots, selectedSlotState] = await Promise.all([
-      listProjectOptions(),
-      listWorkerOptions().catch((caught) => {
-        console.error("ListWorkers failed on schedule page:", caught);
-        return [];
-      }),
-      listSchedules(),
-      listSlotsForWeekAndHorizon(weekStart, now),
-      loadSelectedSlotState(selectedSlotId),
-    ]);
+    let ciSchedulesProblem: string | null = null;
+    const [projects, workers, schedules, ciSchedules, slots, selectedSlotState] = await Promise.all(
+      [
+        listProjectOptions(),
+        listWorkerOptions().catch((caught) => {
+          console.error("ListWorkers failed on schedule page:", caught);
+          return [];
+        }),
+        listSchedules(),
+        listCiSchedules().catch((caught): CiScheduleView[] => {
+          console.error("ListCiSchedules failed on schedule page:", caught);
+          ciSchedulesProblem = scheduleProblem(caught).message;
+          return [];
+        }),
+        listSlotsForWeekAndHorizon(weekStart, now),
+        loadSelectedSlotState(selectedSlotId),
+      ],
+    );
 
     let projectFilter = isValidProjectSlug(rawProject) ? rawProject : null;
     if (isValidUuid(rawProject)) {
       const knownSlug =
         projects.some((project) => project.slug === rawProject) ||
         schedules.some((schedule) => schedule.projectSlug === rawProject) ||
+        ciSchedules.some((schedule) => schedule.projectSlug === rawProject) ||
         slots.some((slot) => slot.projectSlug === rawProject);
       if (!knownSlug) {
         projectFilter =
           projects.find((project) => project.publicId.toLowerCase() === rawProject)?.slug ??
           schedules.find((schedule) => schedule.projectPublicId.toLowerCase() === rawProject)
+            ?.projectSlug ??
+          ciSchedules.find((schedule) => schedule.projectPublicId.toLowerCase() === rawProject)
             ?.projectSlug ??
           slots.find((slot) => slot.projectPublicId.toLowerCase() === rawProject)?.projectSlug ??
           null;
@@ -246,6 +259,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
 
     return {
       problem: null as string | null,
+      ciSchedulesProblem,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
@@ -257,6 +271,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       projects,
       workers,
       schedules,
+      ciSchedules,
       slots,
     };
   } catch (caught) {
@@ -269,6 +284,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
         : null;
     return {
       problem: message,
+      ciSchedulesProblem: message,
       loadedAt: now.toISOString(),
       weekStart,
       machineFilter,
@@ -280,6 +296,7 @@ export const load: PageServerLoad = async ({ url, locals, depends }) => {
       projects: [],
       workers: [],
       schedules: [],
+      ciSchedules: [] as CiScheduleView[],
       slots: [],
     };
   }

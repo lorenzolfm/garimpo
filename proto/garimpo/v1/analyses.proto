@@ -23,6 +23,7 @@ enum AnalysisKind {
   ANALYSIS_KIND_UNSPECIFIED = 0;
   ANALYSIS_KIND_OBSERVE = 1;
   ANALYSIS_KIND_INVESTIGATE = 2;
+  ANALYSIS_KIND_SUGGEST = 3;
 }
 
 enum AnalysisTrigger {
@@ -30,6 +31,7 @@ enum AnalysisTrigger {
   ANALYSIS_TRIGGER_MANUAL = 1;
   ANALYSIS_TRIGGER_FINDING = 2;
   ANALYSIS_TRIGGER_DAILY = 3;
+  ANALYSIS_TRIGGER_CADENCE = 4;
 }
 
 enum AnalysisState {
@@ -55,6 +57,7 @@ enum AnalysisItem {
   ANALYSIS_ITEM_UNSPECIFIED = 0;
   ANALYSIS_ITEM_PROBE = 1;
   ANALYSIS_ITEM_INSIGHT = 2;
+  ANALYSIS_ITEM_SUGGESTION = 3;
 }
 
 enum AnalysisRejectionReason {
@@ -86,6 +89,7 @@ message HarnessUsage {
   optional string model = 2;
   uint64 input_tokens = 3;
   uint64 output_tokens = 4;
+  optional uint64 cost_microusd = 5;
 }
 
 message AnalystServicePairRequest {

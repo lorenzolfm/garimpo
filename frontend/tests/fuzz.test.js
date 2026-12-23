@@ -238,6 +238,7 @@ before(async () => {
   });
 
   register(SchedulesService, {
+    ListCiSchedules: () => ({ schedules: [] }),
     ListSchedules: ({ request }) => {
       assert.equal(request.projectPublicId, projectPublicId);
       return {

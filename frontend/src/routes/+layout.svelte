@@ -8,12 +8,14 @@
     hasExternalOpenDialog,
     NAV_SECTIONS,
     PRIMARY_NAV_SECTIONS,
+    resolveMenuTabFocusTarget,
     SECONDARY_NAV_SECTIONS,
     trapFocusInContainer,
     type NavSection,
     type NavSectionHref,
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
+  import { SUGGESTION_SHORTCUTS } from "$lib/loops";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
@@ -37,22 +39,16 @@
 
   const DESKTOP_MEDIA_QUERY = "(min-width: 64rem)";
 
-  const signOutBaseClass = [
-    "inline-flex items-center rounded-control border border-border-default",
-    "bg-surface-subtle px-3 text-xs font-medium transition-colors hover:border-border-strong",
-  ].join(" ");
-
   const signOutVariantStyle: Record<SignOutVariant, { formClass?: string; buttonClass: string }> = {
     desktop: {
-      buttonClass: "min-h-9 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
+      buttonClass: "min-h-9 whitespace-nowrap text-fg-secondary hover:text-fg-primary",
     },
     "top-bar": {
-      buttonClass:
-        "min-h-11 py-1.5 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
+      buttonClass: "min-h-11 whitespace-nowrap text-fg-secondary hover:text-fg-primary sm:min-h-9",
     },
     "mobile-drawer": {
       formClass: "w-full",
-      buttonClass: "min-h-11 w-full justify-center py-2 text-fg-primary hover:bg-surface-elevated",
+      buttonClass: "min-h-11 py-2 text-fg-primary",
     },
   };
 
@@ -80,8 +76,8 @@
   const isQuickJumpOpen = $derived(isAuthenticated && overlay.kind === "quick-jump");
   const isShortcutHelpOpen = $derived(isAuthenticated && overlay.kind === "shortcut-help");
   const isDialogOpen = $derived(isQuickJumpOpen || isShortcutHelpOpen);
-  const isMoreSectionActive = $derived(
-    SECONDARY_NAV_SECTIONS.some((section) => isSectionActive(section)),
+  const activeSecondarySection = $derived(
+    SECONDARY_NAV_SECTIONS.find((section) => isSectionActive(section)),
   );
   const quickJumpQuery = $derived(overlay.kind === "quick-jump" ? overlay.query : "");
   const filteredSections = $derived(filterQuickJumpSections(sections, quickJumpQuery));
@@ -216,7 +212,17 @@
       event.preventDefault();
       items[items.length - 1]?.focus();
     } else if (event.key === "Tab") {
+      event.preventDefault();
+      const target = resolveMenuTabFocusTarget<HTMLElement>(
+        headerElement,
+        moreMenuButton,
+        moreMenuElement,
+        event.shiftKey,
+      );
       closeMoreMenu(false);
+      if (target?.isConnected) {
+        target.focus();
+      }
     } else if (event.key === " ") {
       event.preventDefault();
       items[currentIndex]?.click();
@@ -444,7 +450,15 @@
 {#snippet signOut(variant: SignOutVariant)}
   {@const style = signOutVariantStyle[variant]}
   <form method="POST" action="/logout" class={style.formClass}>
-    <button type="submit" class={`${signOutBaseClass} ${style.buttonClass}`}>Sign out</button>
+    <Button
+      type="submit"
+      variant="secondary"
+      size="sm"
+      fullWidth={variant === "mobile-drawer"}
+      class={style.buttonClass}
+    >
+      Sign out
+    </Button>
   </form>
 {/snippet}
 
@@ -464,6 +478,10 @@
       <rect width="7" height="5" x="14" y="3" rx="1" />
       <rect width="7" height="9" x="14" y="12" rx="1" />
       <rect width="7" height="5" x="3" y="16" rx="1" />
+    {:else if icon === "inbox"}
+      <path d="M22 12h-6l-2 3h-4l-2-3H2" />
+      <path d="M2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6" />
+      <path d="M2 12 5.5 5a2 2 0 0 1 1.8-1h9.4a2 2 0 0 1 1.8 1l3.5 7" />
     {:else if icon === "projects"}
       <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
     {:else if icon === "machines"}
@@ -564,10 +582,13 @@
                 bind:element={moreMenuButton}
                 id="desktop-more-menu-button"
                 variant="plain"
+                aria-label={activeSecondarySection
+                  ? `${activeSecondarySection.label}, more sections`
+                  : undefined}
                 aria-haspopup="menu"
                 aria-expanded={isMoreMenuOpen}
                 aria-controls={isMoreMenuOpen ? "desktop-more-menu" : undefined}
-                data-active={isMoreSectionActive ? "true" : undefined}
+                data-active={activeSecondarySection ? "true" : undefined}
                 onclick={toggleMoreMenu}
                 onkeydown={handleMoreButtonKeydown}
                 class="relative -mx-2 inline-flex h-16 items-center gap-1 rounded-sm px-2
@@ -578,7 +599,7 @@
                        data-[active=true]:after:rounded-full data-[active=true]:after:bg-accent
                        xl:-mx-2.5 xl:px-2.5"
               >
-                <span>More</span>
+                <span>{activeSecondarySection?.label ?? "More"}</span>
                 <svg
                   class={[
                     "h-3.5 w-3.5 shrink-0 transition-transform",
@@ -604,8 +625,8 @@
                   aria-labelledby="desktop-more-menu-button"
                   tabindex="-1"
                   onkeydown={handleMoreMenuKeydown}
-                  class="absolute left-0 top-full z-40 mt-1 max-h-[calc(100dvh-4.5rem)]
-                         w-48 overflow-y-auto rounded-control border border-border-default
+                  class="absolute right-0 top-full z-40 mt-1 max-h-[calc(100dvh-4.5rem)]
+                         w-56 overflow-y-auto rounded-control border border-border-default
                          bg-surface p-1 shadow-2xl"
                 >
                   {#each SECONDARY_NAV_SECTIONS as section (section.href)}
@@ -615,14 +636,19 @@
                       role="menuitem"
                       aria-current={active ? "page" : undefined}
                       onclick={() => closeMoreMenu(false)}
-                      class="flex min-h-9 items-center gap-2.5 rounded-control px-3 py-2 text-sm
-                             font-medium text-fg-secondary transition-colors
+                      class="flex min-h-9 items-center justify-between gap-3 rounded-control
+                             px-3 py-2 text-sm font-medium text-fg-secondary transition-colors
                              hover:bg-surface-elevated hover:text-fg-primary
                              aria-[current=page]:bg-surface-elevated
                              aria-[current=page]:text-fg-primary"
                     >
-                      {@render sectionIcon(section.icon, active)}
-                      <span>{section.label}</span>
+                      <span class="flex items-center gap-2.5">
+                        {@render sectionIcon(section.icon, active)}
+                        <span>{section.label}</span>
+                      </span>
+                      <kbd class="font-mono text-[11px] text-fg-muted">
+                        g {section.chordKey}
+                      </kbd>
                     </a>
                   {/each}
                 </div>
@@ -700,19 +726,18 @@
               <line x1="21" x2="16.65" y1="21" y2="16.65" />
             </svg>
           </Button>
-          <button
-            bind:this={menuButton}
-            type="button"
+          <Button
+            bind:element={menuButton}
+            variant="secondary"
+            size="sm"
             aria-expanded={isMobileMenuOpen}
             aria-controls="mobile-primary-nav"
             aria-label={isMobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
             onclick={toggleMobileMenu}
-            class="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-control border
-                   border-border-default bg-surface-subtle text-fg-primary transition-colors
-                   hover:border-border-strong hover:bg-surface-elevated lg:hidden"
+            class="h-11 w-11 shrink-0 lg:hidden"
           >
             <svg
-              class="h-5 w-5"
+              class="h-5 w-5 shrink-0"
               viewBox="0 0 24 24"
               fill="none"
               stroke="currentColor"
@@ -730,7 +755,7 @@
                 <line x1="4" x2="20" y1="18" y2="18" />
               {/if}
             </svg>
-          </button>
+          </Button>
         </div>
       {:else if data.admin?.status === "must_change_password"}
         <div class="flex items-center gap-4">
@@ -1023,13 +1048,33 @@
                 </dd>
               </div>
               <div class="flex items-center justify-between gap-4">
-                <dt class="text-fg-secondary">Close dialog or mobile menu</dt>
+                <dt class="text-fg-secondary">Close dialog or menu</dt>
                 <dd class="font-mono text-xs text-fg-primary">
                   <kbd class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5">
                     Esc
                   </kbd>
                 </dd>
               </div>
+            </dl>
+          </div>
+
+          <div class="space-y-2 border-t border-border-subtle pt-4">
+            <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
+              Suggestions
+            </h3>
+            <dl class="space-y-1.5 text-sm">
+              {#each SUGGESTION_SHORTCUTS as shortcut (shortcut.keys)}
+                <div class="flex items-center justify-between gap-4">
+                  <dt class="text-fg-secondary">{shortcut.label}</dt>
+                  <dd class="font-mono text-xs text-fg-primary">
+                    <kbd
+                      class="rounded-control border border-border-default bg-canvas px-1.5 py-0.5"
+                    >
+                      {shortcut.keys}
+                    </kbd>
+                  </dd>
+                </div>
+              {/each}
             </dl>
           </div>
 

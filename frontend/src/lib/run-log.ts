@@ -173,7 +173,12 @@ export function hasJobLogOutput(log: JobLog | undefined): boolean {
   return log.segments.some((segment) => segment.text.length > 0);
 }
 
-export function joinJobLogText(log: JobLog | undefined): string {
+export type LogTimeContext = { readonly startedAt: string | null; readonly zone: string };
+
+export function joinJobLogText(
+  log: JobLog | undefined,
+  times: LogTimeContext | null = null,
+): string {
   if (log === undefined) {
     return "";
   }
@@ -185,7 +190,34 @@ export function joinJobLogText(log: JobLog | undefined): string {
   if (log.segments.length === 0) {
     return "";
   }
-  return stripAnsi(log.segments.map((segment) => segment.text).join(""));
+  const text =
+    times === null
+      ? log.segments.map((segment) => segment.text).join("")
+      : joinTimedSegments(log.segments, times);
+  return stripAnsi(text);
+}
+
+function joinTimedSegments(segments: readonly LogSegment[], times: LogTimeContext): string {
+  const parts: string[] = [];
+  let partial: LogStreamName | null = null;
+  for (const { stream, text, receivedAt } of segments) {
+    if (text === "") {
+      continue;
+    }
+    const terminated = text.endsWith("\n");
+    if (receivedAt === undefined) {
+      parts.push(text);
+    } else {
+      const prefix = `${logTimeLabel(receivedAt, times.startedAt, times.zone)} `;
+      if (partial !== stream) {
+        parts.push(partial === null ? prefix : `\n${prefix}`);
+      }
+      const body = terminated ? text.slice(0, -1) : text;
+      parts.push(body.replaceAll("\n", `\n${prefix}`), terminated ? "\n" : "");
+    }
+    partial = terminated ? null : stream;
+  }
+  return parts.join("");
 }
 
 export function segmentStreamBadge(

@@ -11,6 +11,7 @@
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
   import { shortSha, stateTone } from "$lib/runs";
+  import { ciScheduleReadinessLabel, ciScheduleReadinessTone } from "$lib/schedule";
   import type { PageData } from "./$types";
 
   let { data }: { data: PageData } = $props();
@@ -18,6 +19,8 @@
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
   const fuzzTargetCount = $derived(data.fuzzTargetCount);
+  const ciSchedules = $derived(data.ciSchedules);
+  const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
 
   const copyButtonClass =
     "inline-flex min-h-8 items-center rounded-control border border-border-default " +
@@ -31,6 +34,16 @@
     { label: "Commit" },
     { label: "Trigger" },
     { label: "Created", align: "right" },
+  ];
+
+  const ciScheduleColumns: DataTableColumns = [
+    { label: "Name" },
+    { label: "Cron" },
+    { label: "Branch" },
+    { label: "Time zone" },
+    { label: "Next run" },
+    { label: "Last fired" },
+    { label: "Readiness", align: "right" },
   ];
 </script>
 
@@ -74,6 +87,97 @@
         Open Fuzzing tab
       </Button>
     </div>
+  </SurfaceCard>
+
+  <SurfaceCard as="section" ariaLabelledby="scheduled-ci-heading" class="space-y-4">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <div>
+        <h2 id="scheduled-ci-heading" class="text-lg font-semibold tracking-tight text-fg-primary">
+          Scheduled CI
+        </h2>
+        <p class="mt-1 text-sm text-fg-secondary">
+          {#if ciSchedulesProblem}
+            Declarative CI schedules synced read-only from
+            <code class="font-mono text-fg-primary">garimpo.toml</code>.
+          {:else if ciSchedules.length === 0}
+            No declarative CI schedules synced from
+            <code class="font-mono text-fg-primary">garimpo.toml</code>.
+          {:else}
+            {ciSchedules.length} declarative CI
+            {ciSchedules.length === 1 ? "schedule" : "schedules"} synced read-only from
+            <code class="font-mono text-fg-primary">garimpo.toml</code>.
+          {/if}
+        </p>
+      </div>
+      <div class="flex flex-wrap items-center gap-2">
+        <a
+          href={`/runs?project=${encodeURIComponent(slug)}&trigger=schedule`}
+          class="inline-flex min-h-9 items-center rounded-control border border-border-default
+                 bg-surface-subtle px-3 text-xs font-medium text-fg-primary transition-colors
+                 hover:border-border-strong hover:bg-surface-elevated"
+        >
+          Scheduled runs
+        </a>
+        <a
+          href={`/schedule?project=${encodeURIComponent(slug)}`}
+          class="inline-flex min-h-9 items-center rounded-control border border-accent/50
+                 bg-accent/10 px-3.5 text-xs font-semibold text-accent transition-colors
+                 hover:bg-accent/20"
+        >
+          View schedule
+        </a>
+      </div>
+    </div>
+
+    {#if ciSchedulesProblem}
+      <AlertBanner tone="error">Could not load CI schedules: {ciSchedulesProblem}</AlertBanner>
+    {:else if ciSchedules.length === 0}
+      <p class="text-sm text-fg-secondary">
+        Add <code class="font-mono text-fg-primary">[[triggers.schedules]]</code> entries to
+        <code class="font-mono text-fg-primary">garimpo.toml</code> to run CI on a cron schedule.
+      </p>
+    {:else}
+      <DataTable
+        caption={`Declarative CI schedules for ${slug}`}
+        columns={ciScheduleColumns}
+        density="compact"
+      >
+        {#each ciSchedules as schedule (schedule.publicId)}
+          <tr class="hover:bg-surface-subtle">
+            <td class="px-4 py-2.5 text-sm font-medium text-fg-primary">
+              {schedule.name ?? "—"}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs tabular-nums text-fg-primary">
+              {schedule.cronExpression}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {schedule.branch}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs text-fg-secondary">
+              {schedule.timeZone}
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs tabular-nums text-fg-primary">
+              <Timestamp iso={schedule.nextRunAt} />
+            </td>
+            <td class="px-4 py-2.5 font-mono text-xs tabular-nums text-fg-muted">
+              {#if schedule.lastFiredAt}
+                <Timestamp iso={schedule.lastFiredAt} />
+              {:else}
+                Never
+              {/if}
+            </td>
+            <td class="px-4 py-2.5 text-right">
+              <StatusBadge
+                tone={ciScheduleReadinessTone(schedule.readiness)}
+                label={ciScheduleReadinessLabel(schedule.readiness)}
+                size="sm"
+                live={false}
+              />
+            </td>
+          </tr>
+        {/each}
+      </DataTable>
+    {/if}
   </SurfaceCard>
 
   {#if data.badge}

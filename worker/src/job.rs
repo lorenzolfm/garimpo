@@ -12632,7 +12632,7 @@ command = "echo publish"
                 head_sha: head_sha.clone(),
                 base_sha: None,
                 pr_number: Some(42),
-                actor: "google-labs-stitch[bot]".to_owned(),
+                actor: "example-bot[bot]".to_owned(),
                 state: i32::from(crate::proto::RunState::Running),
                 cancel_reason: None,
                 superseded_by_run_id: None,

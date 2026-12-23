@@ -746,7 +746,7 @@
     </SurfaceCard>
 
     {#if createdInsight}
-      <AlertBanner tone="ok" title="Insight added to Stitch-Loop">
+      <AlertBanner tone="ok" title="Insight added">
         {#snippet action()}
           <Button href={projectInsightsHref} variant="secondary" size="sm">
             Open project insights →
@@ -783,7 +783,7 @@
           />
           <p class="text-xs text-fg-secondary">
             Active probes run during Sentinel sweeps and feed directly into {data.project.slug}
-            findings and Stitch-Loop insights.
+            findings and insights.
           </p>
         </div>
       </div>

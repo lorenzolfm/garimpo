@@ -154,6 +154,14 @@ pub mod sql_types {
     pub struct CommitPusher;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_kind"))]
+    pub struct ContextKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "context_url"))]
+    pub struct ContextUrl;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "cron_error"))]
     pub struct CronError;
 
@@ -220,6 +228,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "github_actor"))]
     pub struct GithubActor;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "github_issue_url"))]
+    pub struct GithubIssueUrl;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "github_login"))]
@@ -308,6 +320,18 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "kubernetes_namespace"))]
     pub struct KubernetesNamespace;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "loop_cadence"))]
+    pub struct LoopCadence;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "loop_name"))]
+    pub struct LoopName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "loop_text"))]
+    pub struct LoopText;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "mcp_observability_tool"))]
@@ -548,6 +572,18 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "slot_status"))]
     pub struct SlotStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "suggestion_level"))]
+    pub struct SuggestionLevel;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "suggestion_outcome"))]
+    pub struct SuggestionOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "suggestion_state"))]
+    pub struct SuggestionState;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "target_name"))]
@@ -851,6 +887,8 @@ diesel::table! {
         summary -> Nullable<AnalystProse>,
         requested_at -> Timestamptz,
         finished_at -> Nullable<Timestamptz>,
+        loop_id -> Nullable<Int8>,
+        cost_microusd -> Nullable<NonNegativeBigint>,
     }
 }
 
@@ -1395,6 +1433,35 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::LoopName;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::LoopCadence;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::PositiveBigint;
+
+    loops (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        name -> LoopName,
+        objective -> AnalystProse,
+        cadence -> LoopCadence,
+        reads_runs -> Bool,
+        reads_job_logs -> Bool,
+        reads_tests -> Bool,
+        reads_signals -> Bool,
+        reads_insights -> Bool,
+        runs_per_week_max -> PositiveSmallint,
+        tokens_per_week_max -> PositiveBigint,
+        paused_at -> Nullable<Timestamptz>,
+        created_at -> Timestamptz,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::McpObservabilityTool;
 
     mcp_observability_actions (admin_log_id) {
@@ -1689,6 +1756,26 @@ diesel::table! {
     project_analysis_opt_ins (project_id) {
         project_id -> Int8,
         enabled_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ContextKind;
+    use super::sql_types::LoopName;
+    use super::sql_types::ContextUrl;
+    use super::sql_types::LoopText;
+
+    project_context_items (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        project_id -> Int8,
+        kind -> ContextKind,
+        title -> LoopName,
+        url -> Nullable<ContextUrl>,
+        body -> Nullable<LoopText>,
+        created_at -> Timestamptz,
     }
 }
 
@@ -2092,6 +2179,114 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::SuggestionState;
+
+    suggestion_events (id) {
+        id -> Int8,
+        suggestion_id -> Int8,
+        state -> SuggestionState,
+        at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::SuggestionLevel;
+    use super::sql_types::LoopText;
+
+    suggestion_options (suggestion_id, position) {
+        suggestion_id -> Int8,
+        position -> NonNegativeSmallint,
+        title -> InsightTitle,
+        summary -> AnalystProse,
+        impact -> AnalystProse,
+        scope -> AnalystProse,
+        risk -> AnalystProse,
+        risk_level -> SuggestionLevel,
+        brief -> LoopText,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::AnalystProse;
+
+    suggestion_runs (suggestion_id, position) {
+        suggestion_id -> Int8,
+        position -> NonNegativeSmallint,
+        note -> AnalystProse,
+        run_id -> Int8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::ProjectProbeKind;
+    use super::sql_types::SignalQueryText;
+    use super::sql_types::EvidenceMeasure;
+    use super::sql_types::AnalystSeries;
+
+    suggestion_signals (suggestion_id, position) {
+        suggestion_id -> Int8,
+        position -> NonNegativeSmallint,
+        note -> AnalystProse,
+        result_id -> Uuidv7,
+        kind -> ProjectProbeKind,
+        query -> SignalQueryText,
+        window_start -> Timestamptz,
+        window_end -> Timestamptz,
+        measure -> EvidenceMeasure,
+        series -> Nullable<AnalystSeries>,
+        cited_value -> Float8,
+        observed_value -> Float8,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::SuggestionLevel;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::SuggestionState;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::GithubIssueUrl;
+    use super::sql_types::SuggestionOutcome;
+
+    suggestions (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        loop_id -> Int8,
+        project_id -> Int8,
+        analysis_id -> Int8,
+        title -> InsightTitle,
+        problem -> AnalystProse,
+        impact -> SuggestionLevel,
+        recommended_position -> NonNegativeSmallint,
+        state -> SuggestionState,
+        handoff_until -> Nullable<Timestamptz>,
+        chosen_position -> Nullable<NonNegativeSmallint>,
+        issue_number -> Nullable<PositiveInteger>,
+        issue_url -> Nullable<GithubIssueUrl>,
+        pull_request_number -> Nullable<PositiveInteger>,
+        dismiss_reason -> Nullable<AnalystProse>,
+        outcome -> Nullable<SuggestionOutcome>,
+        outcome_note -> Nullable<AnalystProse>,
+        created_at -> Timestamptz,
+        state_changed_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::TargetName;
     use super::sql_types::JobKind;
@@ -2226,6 +2421,7 @@ diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
 diesel::joinable!(jobs -> targets (target_id));
+diesel::joinable!(loops -> projects (project_id));
 diesel::joinable!(mcp_observability_actions -> admin_logs (admin_log_id));
 diesel::joinable!(mcp_observability_actions -> mcp_tokens (token_id));
 diesel::joinable!(mcp_run_actions -> admin_logs (admin_log_id));
@@ -2248,6 +2444,7 @@ diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_upstream_paths -> nix_cache_narinfos (narinfo_id));
 diesel::joinable!(project_analysis_opt_ins -> project_observability (project_id));
+diesel::joinable!(project_context_items -> projects (project_id));
 diesel::joinable!(project_notification_channels -> projects (project_id));
 diesel::joinable!(project_observability -> projects (project_id));
 diesel::joinable!(project_probes -> projects (project_id));
@@ -2261,4 +2458,8 @@ diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));
 diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
 diesel::joinable!(slots -> projects (project_id));
 diesel::joinable!(slots -> runs (run_id));
+diesel::joinable!(suggestion_events -> suggestions (suggestion_id));
+diesel::joinable!(suggestion_runs -> runs (run_id));
+diesel::joinable!(suggestion_runs -> suggestions (suggestion_id));
+diesel::joinable!(suggestion_signals -> suggestions (suggestion_id));
 diesel::joinable!(targets -> projects (project_id));

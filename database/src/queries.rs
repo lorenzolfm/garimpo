@@ -28,6 +28,7 @@ pub mod github_webhook_deliveries;
 pub mod insights;
 pub mod job_resources;
 pub mod key_checks;
+pub mod loops;
 pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
@@ -45,6 +46,22 @@ pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod signal_queries;
+pub mod suggestions;
+
+fn retried_on(error: crate::Error, constraints: &[&str]) -> crate::Error {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if info.constraint_name().is_some_and(|name| constraints.contains(&name)) => {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                info,
+            ))
+        },
+        other => other,
+    }
+}
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {

@@ -12,7 +12,7 @@ import {
   type BriefingSource,
   type MorningBriefing,
 } from "$lib/morning-briefing";
-import type { StitchInsightView } from "$lib/insights";
+import type { InsightCardView } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import type { RunView } from "$lib/runs";
 import type { SlotView } from "$lib/schedule";
@@ -43,7 +43,7 @@ export interface MorningBriefingLoaderDeps {
   readonly listWorkers: () => Promise<WorkerView[]>;
   readonly listProjects: () => Promise<BriefingProject[]>;
   readonly listRecentRuns: () => Promise<RunView[]>;
-  readonly listInsights: () => Promise<StitchInsightView[]>;
+  readonly listInsights: () => Promise<InsightCardView[]>;
   readonly listSlots: (now: Date) => Promise<SlotView[]>;
   readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
 }
