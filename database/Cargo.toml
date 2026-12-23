@@ -12,6 +12,7 @@ testing = ["database_runtime/testing"]
 blind_index = { workspace = true }
 database_runtime = { workspace = true }
 diesel = { workspace = true }
+nix_cache_core = { workspace = true }
 password = { workspace = true }
 scheduler = { workspace = true }
 seal = { workspace = true }
