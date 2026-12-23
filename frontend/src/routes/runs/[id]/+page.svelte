@@ -1928,6 +1928,19 @@
                 <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
               </Button>
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+                {@const rerunningJobOnly =
+                  rerunning?.kind === "job" &&
+                  rerunning.id === selectedJob.id &&
+                  !rerunning.includeDownstream}
+                {@const rerunningWithDownstream =
+                  rerunning?.kind === "job" &&
+                  rerunning.id === selectedJob.id &&
+                  rerunning.includeDownstream}
+                {@const hasDownstream = jobs.some(
+                  (candidate) =>
+                    candidate.id !== selectedJob.id &&
+                    (candidate.dependsOn?.includes(selectedJob.name) ?? false),
+                )}
                 <form
                   method="POST"
                   action="?/rerun"
@@ -1935,24 +1948,47 @@
                     kind: "job",
                     id: selectedJob.id,
                     name: selectedJob.name,
-                    includeDownstream: true,
+                    includeDownstream: false,
                   }))}
                 >
                   <HiddenInput name="jobId" value={selectedJob.id} />
-                  <HiddenInput name="includeDownstream" value="true" />
+                  <HiddenInput name="includeDownstream" value="false" />
                   <Button
                     type="submit"
-                    variant="warning"
+                    variant="secondary"
                     size="sm"
                     disabled={rerunning !== null}
                     aria-label={`Rerun job ${selectedJob.name}`}
-                    class="min-h-9"
+                    class="min-h-9 whitespace-nowrap"
                   >
-                    {rerunning?.kind === "job" && rerunning.id === selectedJob.id
-                      ? "Rerunning…"
-                      : "Rerun job"}
+                    {rerunningJobOnly ? "Rerunning…" : "Rerun job"}
                   </Button>
                 </form>
+                {#if hasDownstream}
+                  <form
+                    method="POST"
+                    action="?/rerun"
+                    use:enhance={submitRerun(() => ({
+                      kind: "job",
+                      id: selectedJob.id,
+                      name: selectedJob.name,
+                      includeDownstream: true,
+                    }))}
+                  >
+                    <HiddenInput name="jobId" value={selectedJob.id} />
+                    <HiddenInput name="includeDownstream" value="true" />
+                    <Button
+                      type="submit"
+                      variant="warning"
+                      size="sm"
+                      disabled={rerunning !== null}
+                      aria-label={`Rerun ${selectedJob.name} with downstream`}
+                      class="min-h-9 whitespace-nowrap"
+                    >
+                      {rerunningWithDownstream ? "Rerunning…" : "Rerun with downstream"}
+                    </Button>
+                  </form>
+                {/if}
               {/if}
             </div>
           </header>

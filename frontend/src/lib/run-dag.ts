@@ -1,4 +1,5 @@
 import { formatDuration } from "$lib/format";
+import { groupJobsByMatrixPrefix, type MatrixGroupRollup } from "$lib/run-matrix-groups";
 import { computeJobTimings, type JobTiming } from "$lib/run-waterfall";
 import type { JobView, RunView } from "$lib/runs";
 
@@ -14,9 +15,27 @@ export type DagNode = {
   downstreamIds: ReadonlySet<string>;
 };
 
+export type DagGroupChild = {
+  readonly node: DagNode;
+  readonly displayName: string;
+};
+
+export type DagGroupEntry = {
+  readonly kind: "group";
+  readonly id: string;
+  readonly column: number;
+  readonly family: string;
+  readonly nodes: readonly [DagGroupChild, ...DagGroupChild[]];
+  readonly rollup: MatrixGroupRollup;
+  readonly onCriticalPath: boolean;
+};
+
+export type DagColumnEntry = { readonly kind: "single"; readonly node: DagNode } | DagGroupEntry;
+
 export type DagColumn = {
   index: number;
   nodes: DagNode[];
+  entries: DagColumnEntry[];
 };
 
 export type DagEdge = {
@@ -30,6 +49,35 @@ export type DagEdge = {
   onCriticalPath: boolean;
   isFailurePropagation: boolean;
 };
+
+export type ResolvedDagEdge = {
+  readonly id: string;
+  readonly fromAnchorId: string;
+  readonly toAnchorId: string;
+  readonly fromColumn: number;
+  readonly fromRow: number;
+  readonly toColumn: number;
+  readonly toRow: number;
+  readonly onCriticalPath: boolean;
+  readonly isFailurePropagation: boolean;
+  readonly edges: readonly DagEdge[];
+};
+
+export type DagFocusItem =
+  | {
+      readonly kind: "group";
+      readonly id: string;
+      readonly column: number;
+      readonly row: number;
+      readonly entry: DagGroupEntry;
+    }
+  | {
+      readonly kind: "node";
+      readonly id: string;
+      readonly column: number;
+      readonly row: number;
+      readonly node: DagNode;
+    };
 
 export type JobLineage = {
   focusedId: string;
@@ -347,7 +395,36 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
       nodeById.set(job.id, node);
       return node;
     });
-    return { index: colIndex, nodes: colNodes };
+    const entries: DagColumnEntry[] = [];
+    for (const grouped of groupJobsByMatrixPrefix(colJobs)) {
+      if (grouped.kind === "single") {
+        const node = nodeById.get(grouped.job.id);
+        if (node !== undefined) {
+          entries.push({ kind: "single", node });
+        }
+      } else {
+        const children: DagGroupChild[] = [];
+        for (const item of grouped.items) {
+          const node = nodeById.get(item.job.id);
+          if (node !== undefined) {
+            children.push({ node, displayName: item.displayName });
+          }
+        }
+        if (children.length > 0) {
+          const [firstChild, ...restChildren] = children;
+          entries.push({
+            kind: "group",
+            id: `group:${colIndex}:${grouped.family}`,
+            column: colIndex,
+            family: grouped.family,
+            nodes: [firstChild, ...restChildren],
+            rollup: grouped.rollup,
+            onCriticalPath: children.some((child) => child.node.onCriticalPath),
+          });
+        }
+      }
+    }
+    return { index: colIndex, nodes: colNodes, entries };
   });
 
   const edges: DagEdge[] = [];
@@ -455,6 +532,173 @@ export function nextDagNodeId(dag: RunDag, currentJobId: string, key: string): s
     case "End": {
       const lastCol = dag.columns[dag.columns.length - 1];
       return lastCol?.nodes[lastCol.nodes.length - 1]?.job.id ?? null;
+    }
+    default:
+      return null;
+  }
+}
+
+export function resolveDagEdges(
+  dag: RunDag,
+  collapsedGroupIds: ReadonlySet<string>,
+): ResolvedDagEdge[] {
+  const anchorByJobId = new Map<string, string>();
+  for (const column of dag.columns) {
+    for (const entry of column.entries) {
+      if (entry.kind === "group" && collapsedGroupIds.has(entry.id)) {
+        for (const child of entry.nodes) {
+          anchorByJobId.set(child.node.job.id, entry.id);
+        }
+      }
+    }
+  }
+
+  const bundles = new Map<
+    string,
+    {
+      fromAnchorId: string;
+      toAnchorId: string;
+      fromColumn: number;
+      fromRow: number;
+      toColumn: number;
+      toRow: number;
+      onCriticalPath: boolean;
+      isFailurePropagation: boolean;
+      edges: DagEdge[];
+    }
+  >();
+
+  for (const edge of dag.edges) {
+    const fromAnchorId = anchorByJobId.get(edge.fromJobId) ?? edge.fromJobId;
+    const toAnchorId = anchorByJobId.get(edge.toJobId) ?? edge.toJobId;
+    if (fromAnchorId === toAnchorId) {
+      continue;
+    }
+    const key = `${fromAnchorId}->${toAnchorId}`;
+    const existing = bundles.get(key);
+    if (existing === undefined) {
+      bundles.set(key, {
+        fromAnchorId,
+        toAnchorId,
+        fromColumn: edge.fromColumn,
+        fromRow: edge.fromRow,
+        toColumn: edge.toColumn,
+        toRow: edge.toRow,
+        onCriticalPath: edge.onCriticalPath,
+        isFailurePropagation: edge.isFailurePropagation,
+        edges: [edge],
+      });
+    } else {
+      existing.onCriticalPath = existing.onCriticalPath || edge.onCriticalPath;
+      existing.isFailurePropagation = existing.isFailurePropagation || edge.isFailurePropagation;
+      existing.edges.push(edge);
+    }
+  }
+
+  return Array.from(bundles.entries(), ([key, bundle]) => ({
+    id: bundle.edges.length === 1 ? bundle.edges[0].id : key,
+    fromAnchorId: bundle.fromAnchorId,
+    toAnchorId: bundle.toAnchorId,
+    fromColumn: bundle.fromColumn,
+    fromRow: bundle.fromRow,
+    toColumn: bundle.toColumn,
+    toRow: bundle.toRow,
+    onCriticalPath: bundle.onCriticalPath,
+    isFailurePropagation: bundle.isFailurePropagation,
+    edges: bundle.edges,
+  }));
+}
+
+export function buildVisibleDagFocusColumns(
+  dag: RunDag,
+  collapsedGroupIds: ReadonlySet<string>,
+): DagFocusItem[][] {
+  return dag.columns.map((column) => {
+    const items: DagFocusItem[] = [];
+    for (const entry of column.entries) {
+      if (entry.kind === "single") {
+        items.push({
+          kind: "node",
+          id: entry.node.job.id,
+          column: column.index,
+          row: items.length,
+          node: entry.node,
+        });
+      } else {
+        items.push({
+          kind: "group",
+          id: entry.id,
+          column: column.index,
+          row: items.length,
+          entry,
+        });
+        if (!collapsedGroupIds.has(entry.id)) {
+          for (const child of entry.nodes) {
+            items.push({
+              kind: "node",
+              id: child.node.job.id,
+              column: column.index,
+              row: items.length,
+              node: child.node,
+            });
+          }
+        }
+      }
+    }
+    return items;
+  });
+}
+
+export function nextDagFocusId(
+  columns: readonly (readonly DagFocusItem[])[],
+  currentFocusId: string,
+  key: string,
+): string | null {
+  let current: DagFocusItem | undefined;
+  for (const col of columns) {
+    const found = col.find((item) => item.id === currentFocusId);
+    if (found !== undefined) {
+      current = found;
+      break;
+    }
+  }
+  if (current === undefined) {
+    return null;
+  }
+  const currentCol = columns[current.column];
+  if (currentCol === undefined || currentCol.length === 0) {
+    return null;
+  }
+  switch (key) {
+    case "ArrowDown": {
+      const nextRow = Math.min(currentCol.length - 1, current.row + 1);
+      return currentCol[nextRow]?.id ?? null;
+    }
+    case "ArrowUp": {
+      const prevRow = Math.max(0, current.row - 1);
+      return currentCol[prevRow]?.id ?? null;
+    }
+    case "ArrowRight": {
+      const nextCol = columns[current.column + 1];
+      if (nextCol === undefined || nextCol.length === 0) {
+        return currentFocusId;
+      }
+      const targetRow = Math.min(current.row, nextCol.length - 1);
+      return nextCol[targetRow]?.id ?? null;
+    }
+    case "ArrowLeft": {
+      const prevCol = columns[current.column - 1];
+      if (prevCol === undefined || prevCol.length === 0) {
+        return currentFocusId;
+      }
+      const targetRow = Math.min(current.row, prevCol.length - 1);
+      return prevCol[targetRow]?.id ?? null;
+    }
+    case "Home":
+      return columns[0]?.[0]?.id ?? null;
+    case "End": {
+      const lastCol = columns[columns.length - 1];
+      return lastCol?.[lastCol.length - 1]?.id ?? null;
     }
     default:
       return null;

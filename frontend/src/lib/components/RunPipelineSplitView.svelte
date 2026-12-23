@@ -1,10 +1,19 @@
 <script lang="ts">
-  import { Button, SectionHeading, SegmentedToggle, SurfaceCard } from "$lib/components/ui";
+  import { enhance } from "$app/forms";
+  import {
+    Button,
+    HiddenInput,
+    SectionHeading,
+    SegmentedToggle,
+    StatusBadge,
+    SurfaceCard,
+  } from "$lib/components/ui";
   import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
+  import { jobStateLabel } from "$lib/labels";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
-  import type { JobView, RunView } from "$lib/runs";
+  import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
 
   interface Props {
     run: RunView;
@@ -43,6 +52,9 @@
   const lineage = $derived(lineageForJob(dag, activeFocusJobId));
   const focusedNode = $derived(
     activeFocusJobId !== null ? (dag.nodeById.get(activeFocusJobId) ?? null) : null,
+  );
+  const selectedNode = $derived(
+    selectedJobId !== null ? (dag.nodeById.get(selectedJobId) ?? null) : null,
   );
   const hasMultipleStages = $derived(dag.columns.length > 1 || dag.edges.length > 0);
   const relatedJobIds = $derived(hasMultipleStages ? (lineage?.relatedIds ?? null) : null);
@@ -139,18 +151,17 @@
 
   <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
     <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
-      <RunDag
-        {run}
-        {dag}
-        {selectedJobId}
-        {relatedJobIds}
-        {criticalPathActive}
-        {rerunning}
-        {submitRerun}
-        {onSelectJob}
-        onHoverJob={handleHoverJob}
-        {onAnnounce}
-      />
+      {#key run.id}
+        <RunDag
+          {dag}
+          {selectedJobId}
+          {relatedJobIds}
+          {criticalPathActive}
+          {onSelectJob}
+          onHoverJob={handleHoverJob}
+          {onAnnounce}
+        />
+      {/key}
     </div>
     <div class={mobileTab === "timeline" ? "block" : "hidden lg:block"}>
       {#key run.id}
@@ -169,4 +180,95 @@
       {/key}
     </div>
   </div>
+
+  {#if selectedNode !== null}
+    {@const selectedJob = selectedNode.job}
+    {@const canRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+    {@const hasDownstream = selectedNode.downstreamIds.size > 0}
+    {@const rerunningJobOnly =
+      rerunning?.kind === "job" && rerunning.id === selectedJob.id && !rerunning.includeDownstream}
+    {@const rerunningWithDownstream =
+      rerunning?.kind === "job" && rerunning.id === selectedJob.id && rerunning.includeDownstream}
+    <div
+      data-split-view-action-bar
+      class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
+             bg-surface-header/60 px-4 py-2.5"
+    >
+      <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+        <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
+          {selectedJob.name}
+        </span>
+        <StatusBadge
+          tone={stateTone(selectedJob.state)}
+          label={jobStateLabel(selectedJob.state)}
+          size="sm"
+          live={false}
+        />
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          class="min-h-9 whitespace-nowrap"
+          onclick={() => onJumpToJob(selectedJob, "waterfall")}
+        >
+          Jump to logs
+        </Button>
+
+        {#if canRerun}
+          <form
+            method="POST"
+            action="?/rerun"
+            use:enhance={submitRerun(() => ({
+              kind: "job",
+              id: selectedJob.id,
+              name: selectedJob.name,
+              includeDownstream: false,
+            }))}
+          >
+            <HiddenInput name="jobId" value={selectedJob.id} />
+            <HiddenInput name="includeDownstream" value="false" />
+            <Button
+              type="submit"
+              variant="secondary"
+              size="sm"
+              disabled={rerunning !== null}
+              aria-label={`Rerun job ${selectedJob.name}`}
+              class="min-h-9 whitespace-nowrap"
+            >
+              {rerunningJobOnly ? "Rerunning…" : "Rerun job"}
+            </Button>
+          </form>
+
+          {#if hasDownstream}
+            <form
+              method="POST"
+              action="?/rerun"
+              use:enhance={submitRerun(() => ({
+                kind: "job",
+                id: selectedJob.id,
+                name: selectedJob.name,
+                includeDownstream: true,
+              }))}
+            >
+              <HiddenInput name="jobId" value={selectedJob.id} />
+              <HiddenInput name="includeDownstream" value="true" />
+              <Button
+                type="submit"
+                variant="warning"
+                size="sm"
+                disabled={rerunning !== null}
+                aria-label={`Rerun ${selectedJob.name} with downstream`}
+                class="min-h-9 whitespace-nowrap"
+              >
+                {rerunningWithDownstream ? "Rerunning…" : "Rerun with downstream"}
+              </Button>
+            </form>
+          {/if}
+        {/if}
+      </div>
+    </div>
+  {/if}
 </SurfaceCard>
