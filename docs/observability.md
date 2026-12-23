@@ -146,6 +146,14 @@ For completeness, the server also exports these infrastructure instruments:
 | `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
 | `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
 
+Every database transaction that fails with a serialization failure (`40001`) or a deadlock
+(`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
+and adds at most 4.26 s in all. `db.transaction.serialization_failures` counts both, and
+`error.type` tells them apart as `serialization_failure` and `deadlock_detected`. After the last
+attempt, or when a statement times out on a lock, the client gets `503` or `ABORTED`. A lock timeout
+during the `COMMIT` leaves its outcome unknown, so the client gets `500` or `UNKNOWN`. The sweep for
+missed webhooks delivers a GitHub webhook again after either answer.
+
 ### UploadNar
 
 The existing `rpc.server.call.duration` histogram keeps its labels and finite buckets through

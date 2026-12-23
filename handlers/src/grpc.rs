@@ -151,9 +151,17 @@ mod tests {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }
 
+    fn lock_timeout() -> database::Error {
+        database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new("canceling statement due to lock timeout".to_owned()),
+        ))
+    }
+
     #[test]
     fn a_database_error_is_a_code_for_what_the_client_can_do_and_says_no_more() {
         let cases = [
+            (lock_timeout(), tonic::Code::Aborted),
             (
                 database::Error::Pool(database::PoolError::Timeout(
                     deadpool::managed::TimeoutType::Wait,
@@ -219,7 +227,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_conflict_that_the_client_retries_is_logged_below_error() {
+    fn only_a_conflict_or_lock_timeout_that_the_client_retries_is_logged_below_error() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let conflict =
@@ -230,12 +238,18 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(levels.clone());
         tracing::subscriber::with_default(subscriber, || {
             drop(crate::grpc::retried_database_status(&conflict));
+            drop(crate::grpc::retried_database_status(&lock_timeout()));
             drop(crate::grpc::retried_database_status(&unknown));
             drop(crate::grpc::database_status(&conflict));
         });
         assert_eq!(
             *levels.0.lock().unwrap(),
-            [tracing::Level::WARN, tracing::Level::ERROR, tracing::Level::ERROR]
+            [
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::ERROR,
+                tracing::Level::ERROR
+            ]
         );
     }
 }
