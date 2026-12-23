@@ -1,6 +1,9 @@
 [nix]
 systems = ["x86_64-linux"]
+eval_workers = 1
+max_memory_size_mib = 6144
 extra_outputs = [
+  "packages.{system}.axe-core",
   "packages.{system}.deploy",
   "packages.{system}.runnerEntrypoint",
   "packages.{system}.serviceClosures",
@@ -57,7 +60,13 @@ needs = [
   "lintFrontend",
   "migrations",
   "nixosModule",
+  "nixosModuleBoot",
+  "nixosWorkstationShare",
+  "nixosWorkstationBatch",
+  "nixosWorkstationSteps",
   "preCommitHook",
+  "quickstart",
+  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
   "shared-ci-actionlint",
@@ -74,6 +83,7 @@ needs = [
   "webCheck",
   "workerDeploy",
   "workerImage",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",
@@ -108,7 +118,13 @@ needs = [
   "lintFrontend",
   "migrations",
   "nixosModule",
+  "nixosModuleBoot",
+  "nixosWorkstationShare",
+  "nixosWorkstationBatch",
+  "nixosWorkstationSteps",
   "preCommitHook",
+  "quickstart",
+  "quickstartFlags",
   "runnerEntrypoint",
   "selectExpressionsAreOneValue",
   "shared-ci-actionlint",
@@ -125,6 +141,7 @@ needs = [
   "webCheck",
   "workerDeploy",
   "workerImage",
+  "packages.x86_64-linux.axe-core",
   "packages.x86_64-linux.deploy",
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",

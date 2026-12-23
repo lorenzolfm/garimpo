@@ -9,6 +9,8 @@ crate::types::ci::sql_enum! {
     pub AnalysisKind as crate::schema::sql_types::AnalysisKind, "an", "analysis_kind" {
         Observe => "observe",
         Investigate => "investigate",
+        Suggest => "suggest",
+        Revise => "revise",
     }
 }
 
@@ -17,6 +19,7 @@ crate::types::ci::sql_enum! {
         Manual => "manual",
         Finding => "finding",
         Daily => "daily",
+        Cadence => "cadence",
     }
 }
 
@@ -33,14 +36,6 @@ crate::types::ci::sql_enum! {
 
 impl AnalysisState {
     pub const OPEN: [Self; 3] = [Self::Queued, Self::Leased, Self::Verifying];
-
-    #[must_use]
-    pub const fn is_open(self) -> bool {
-        match self {
-            Self::Queued | Self::Leased | Self::Verifying => true,
-            Self::Completed | Self::Failed | Self::Cancelled => false,
-        }
-    }
 }
 
 crate::types::ci::sql_enum! {
@@ -50,6 +45,7 @@ crate::types::ci::sql_enum! {
         Timeout => "timeout",
         LeaseExpired => "lease_expired",
         VerificationUnavailable => "verification_unavailable",
+        PageUnreadable => "page_unreadable",
     }
 }
 
@@ -57,6 +53,7 @@ crate::types::ci::sql_enum! {
     pub AnalysisItem as crate::schema::sql_types::AnalysisItem, "an", "analysis_item" {
         Probe => "probe",
         Insight => "insight",
+        Suggestion => "suggestion",
     }
 }
 
@@ -72,6 +69,7 @@ crate::types::ci::sql_enum! {
         NoData => "no_data",
         AlwaysFiring => "always_firing",
         TooMany => "too_many",
+        LacksTemplateEvidence => "lacks_template_evidence",
     }
 }
 

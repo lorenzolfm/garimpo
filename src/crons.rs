@@ -120,7 +120,7 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
 
 pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
-    std::time::Duration::from_mins(15),
+    std::time::Duration::from_mins(5),
     std::time::Duration::from_mins(2),
     database::Budget::of(3),
     |context, _stop| {
@@ -128,10 +128,16 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
             let Some(runtime) = context.sentinel else {
                 return Ok(crate::cron::JobEnd::Finished);
             };
-            let summary = match runtime.run_sweep(&context.database.pool()).await {
+            let pool = context.database.pool();
+            let sweep = runtime.run_sweep(&pool, features::sentinel::Trigger::Schedule);
+            let summary = match sweep.await {
                 Ok(summary) => summary,
                 Err(features::sentinel::SweepError::AlreadyRunning) => {
                     tracing::info!("skipping scheduled sentinel sweep because one is running");
+                    return Ok(crate::cron::JobEnd::Finished);
+                },
+                Err(features::sentinel::SweepError::Paused) => {
+                    tracing::info!("skipping scheduled sentinel sweep because sentinel is paused");
                     return Ok(crate::cron::JobEnd::Finished);
                 },
                 Err(error) => return Err(error.into()),
@@ -139,12 +145,15 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
             tracing::info!(
                 findings_observed = summary.findings_observed,
                 probe_failures = summary.probe_failures,
+                slow = summary.slow,
+                refused_by_budget = summary.refusals.values().sum::<u32>(),
                 opened = summary.tally.opened,
                 commented = summary.tally.commented,
                 reopened = summary.tally.reopened,
                 quieted = summary.tally.quieted,
                 kept = summary.tally.kept,
                 held = summary.tally.held,
+                waiting = summary.tally.waiting,
                 "completed sentinel sweep"
             );
             Ok(crate::cron::JobEnd::Finished)
@@ -206,14 +215,17 @@ pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     "enqueue-analyses",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_secs(30),
-    database::Budget::of(1),
+    database::Budget::of(2),
     |context, _stop| {
         Box::pin(async move {
+            let looped = features::loops::enqueue_due(&context.database.pool()).await?;
             let enqueued = features::analyses::enqueue_due(&context.database.pool()).await?;
             tracing::info!(
                 findings = enqueued.findings,
                 reviews = enqueued.reviews,
                 over_budget = enqueued.over_budget,
+                loop_runs = looped.runs,
+                loops_over_budget = looped.over_budget,
                 "queued the analyses that were due"
             );
             Ok(crate::cron::JobEnd::Finished)
@@ -221,7 +233,31 @@ pub const ENQUEUE_ANALYSES: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 9] {
+pub const TRACK_SUGGESTIONS: crate::cron::Cron = crate::cron::Cron::new(
+    "track-suggestions",
+    std::time::Duration::from_mins(5),
+    std::time::Duration::from_mins(4),
+    database::Budget::of(features::loops::TRACK_TRANSACTIONS_MAX),
+    |context, _stop| {
+        Box::pin(async move {
+            let Some(tracker) = context.github.as_deref() else {
+                return Ok(crate::cron::JobEnd::Finished);
+            };
+            let tracked = features::loops::track(&context.database.pool(), tracker).await?;
+            if tracked.moved > 0 || tracked.errors > 0 {
+                tracing::info!(
+                    read = tracked.read,
+                    moved = tracked.moved,
+                    errors = tracked.errors,
+                    "followed the issues of started suggestions"
+                );
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -232,6 +268,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 9] {
         SENTINEL_SWEEP,
         PRUNE_WEBHOOK_PAYLOADS,
         ENQUEUE_ANALYSES,
+        TRACK_SUGGESTIONS,
     ]
 }
 

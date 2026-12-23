@@ -44,6 +44,8 @@ describe("runs helpers", () => {
     assert.equal(runsLib.parseRunStateFilter("failed"), "failed");
     assert.equal(runsLib.parseRunStateFilter("RUNNING"), "running");
     assert.equal(runsLib.parseRunStateFilter("pending"), "pending");
+    assert.equal(runsLib.parseRunStateFilter("held"), "held");
+    assert.equal(runsLib.parseRunStateFilter("waiting"), "waiting");
     assert.equal(runsLib.parseRunStateFilter("unknown"), null);
     assert.equal(runsLib.parseRunStateFilter(""), null);
     assert.equal(runsLib.parseRunStateFilter(null), null);
@@ -105,6 +107,51 @@ describe("runs helpers", () => {
     assert.equal(runsLib.formatWorkerLabel("toString", names), "worker #toString");
     assert.equal(runsLib.formatWorkerLabel(null, names), null);
     assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
+  });
+
+  it("formats compact priority badges and ranks", () => {
+    const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
+      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+    assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
+    assert.deepEqual(badge("normal"), {
+      tone: "neutral",
+      label: "Normal",
+      title: "normal priority",
+    });
+    assert.deepEqual(badge("low"), { tone: "neutral", label: "Low", title: "low priority" });
+    assert.equal(badge(null), null);
+
+    assert.equal(runsLib.runPriorityRank("high"), 3);
+    assert.equal(runsLib.runPriorityRank("normal"), 2);
+    assert.equal(runsLib.runPriorityRank("low"), 1);
+    assert.equal(runsLib.runPriorityRank(null), 0);
+  });
+
+  it("resolves unified job status badges for replaced, deploy-wait, and regular states", () => {
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped", replacedByRunId: "4824" }), {
+      tone: "neutral",
+      label: "Replaced",
+    });
+    assert.deepEqual(
+      runsLib.jobStatusBadge({
+        state: "queued",
+        replacedByRunId: "4824",
+        waitsForDeployWorker: true,
+      }),
+      { tone: "neutral", label: "Replaced" },
+    );
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "queued", waitsForDeployWorker: true }), {
+      tone: "warning",
+      label: "Waiting for a deploy worker",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped" }), {
+      tone: "neutral",
+      label: "Skipped",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "running" }), {
+      tone: "info",
+      label: "Running",
+    });
   });
 });
 
@@ -235,6 +282,7 @@ describe("runs list page", () => {
       headSha: "a1b2c3d4e5f60000000000000000000000000000",
       actor: "lorenzolfm",
       state: "failed",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -248,6 +296,7 @@ describe("runs list page", () => {
       headSha: "f0e1d2c3b4a50000000000000000000000000000",
       actor: "lorenzolfm",
       state: "succeeded",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -406,6 +455,72 @@ describe("runs list page", () => {
       ),
     );
   });
+
+  it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [
+            {
+              ...sampleRuns[0],
+              id: "418",
+              trigger: "push",
+              priority: "high",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "416",
+              trigger: "pull_request",
+              priority: "normal",
+              prSenderIsBot: false,
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "415",
+              trigger: "pull_request",
+              priority: "low",
+              prSenderIsBot: true,
+              actor: "dependabot[bot]",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[1],
+              id: "414",
+              priority: null,
+            },
+          ],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+            2: { slug: "lune", mode: "gate" },
+          },
+          projects: [
+            { id: "1", slug: "garimpo" },
+            { id: "2", slug: "lune" },
+          ],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    assert.match(body, /<th[^>]*>[\s\S]*?priority[\s\S]*?<\/th>/);
+    assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
+    assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
+  });
 });
 
 describe("run detail page", () => {
@@ -424,6 +539,50 @@ describe("run detail page", () => {
     finishedAt: "2026-12-13T10:04:20.000Z",
   };
 
+  it("splits a run's time by state and adds the time since the last change", () => {
+    const run = {
+      ...baseRun,
+      priority: /** @type {const} */ ("high"),
+      supersededByRunId: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 30,
+        waitingSeconds: 5,
+        runningSeconds: 60,
+        stateSince: "2026-12-13T10:02:00.000Z",
+        releasedAt: null,
+      },
+    };
+    const now = new Date("2026-12-13T10:02:10.000Z");
+    const times = (/** @type {string} */ state) => runsLib.runTimes({ ...run, state }, now);
+    assert.deepEqual(times("held"), { held: 40, waiting: 5, running: 60 });
+    assert.deepEqual(times("pending"), { held: 30, waiting: 15, running: 60 });
+    assert.deepEqual(times("waiting"), { held: 30, waiting: 15, running: 60 });
+    assert.deepEqual(times("running"), { held: 30, waiting: 5, running: 70 });
+    assert.deepEqual(times("succeeded"), { held: 30, waiting: 5, running: 60 });
+    assert.equal(runsLib.runTimes({ ...run, activity: null }, now), null);
+  });
+
+  it("offers Run now only for a held run", () => {
+    const page = (/** @type {string} */ state) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            pageTitle: "Run #142",
+            run: { ...baseRun, state, startedAt: null, finishedAt: null },
+            jobs: [],
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+            workerNames: {},
+            mcpActions: [],
+          },
+          form: null,
+        },
+      }).body;
+    assert.match(page("held"), /action="\?\/release"/);
+    assert.match(page("held"), /waits for a person to ask for it/);
+    assert.doesNotMatch(page("pending"), /action="\?\/release"/);
+  });
+
   it("explains pull request priority using sender type and earlier human pushes", () => {
     const label = (
       /** @type {boolean | undefined} */ prSenderIsBot,
@@ -431,7 +590,6 @@ describe("run detail page", () => {
     ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
@@ -442,6 +600,15 @@ describe("run detail page", () => {
     assert.equal(label(undefined, true), "normal priority (earlier push by a person)");
     assert.equal(label(true), "low priority (bot sender)");
     assert.equal(label(undefined), "low priority (sender type unavailable)");
+    assert.equal(
+      runsLib.runPriorityLabel({
+        ...baseRun,
+        trigger: "pull_request",
+        priority: "normal",
+        prSenderIsBot: true,
+      }),
+      "normal priority (started by a person)",
+    );
 
     const { body } = render(runDetailPage, {
       props: {
@@ -451,7 +618,7 @@ describe("run detail page", () => {
             ...baseRun,
             id: "143",
             trigger: "pull_request",
-            actor: "google-labs-stitch[bot]",
+            actor: "example-bot[bot]",
             priority: "normal",
             prSenderIsBot: true,
             prPriorHumanPush: true,
@@ -582,6 +749,54 @@ describe("run detail page", () => {
     t.mock.method(console, "error", () => {});
     omitRun = true;
     assert.equal((await submit("mode=all")).status, 502);
+  });
+
+  it("starts a held run through TriggerRun and refuses a run that is no longer held", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/[id]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 142n,
+      projectId: 7n,
+      refName: "refs/heads/topic",
+      headSha: "a".repeat(40),
+      state: RunState.HELD,
+    };
+    let startedRunId = 142n;
+    const respond =
+      (/** @type {() => unknown} */ body) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, body());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run, jobs: [] })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, defaultLabels: ["nix"] }] })),
+    );
+    const trigger = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { ...run, id: startedRunId } })),
+    );
+    const release = () => actions.release({ params: { id: "142" } });
+    assert.deepEqual(await release(), { released: true });
+    const request = trigger.mock.calls[0].arguments[0];
+    assert.equal(request.headSha, run.headSha);
+    assert.deepEqual(request.trigger, { oneofKind: "manual", manual: { inputs: {} } });
+    assert.deepEqual(request.jobs[0].requiredLabels, ["nix"]);
+    assert.equal(request.jobs[0].kind.kind.oneofKind, "nixEval");
+    startedRunId = 143n;
+    await assert.rejects(release(), { status: 303, location: "/runs/143" });
+    run.state = RunState.PENDING;
+    assert.equal((await release()).status, 409);
+    assert.equal(trigger.mock.callCount(), 2);
   });
 
   it("validates includeDownstream on job rerun and forwards exact scope to RerunJob", async (t) => {

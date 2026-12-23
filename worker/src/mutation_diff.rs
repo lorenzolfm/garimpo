@@ -972,7 +972,15 @@ pub fn classify_mutation_outcome(
             ),
         );
     }
-    let clean_state = sanitize_inline(&format!("{batch_state:?}"), BATCH_STATE_REASON_MAX_BYTES);
+    let clean_state = match batch_state {
+        runner::JobState::Failed { exit_code: Some(code), reason } => {
+            sanitize_inline(&format!("{reason} (exit code {code})"), BATCH_STATE_REASON_MAX_BYTES)
+        },
+        runner::JobState::Failed { exit_code: None, reason } => {
+            sanitize_inline(reason, BATCH_STATE_REASON_MAX_BYTES)
+        },
+        other => sanitize_inline(&format!("{other:?}"), BATCH_STATE_REASON_MAX_BYTES),
+    };
     crate::job::Ending::Complete(crate::proto::complete_job_request::Outcome::Failed(
         crate::proto::JobFailedInput {
             exit_code: None,
@@ -1253,11 +1261,8 @@ fail_on_survivor = true
         let env = vec![("PATH".to_owned(), runtime.path)];
         let shutdown = tokio_util::sync::CancellationToken::new();
         let keeper = tokio::spawn(std::future::pending());
-        let mut stopper = crate::process::Stopper::new(
-            shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            keeper,
-        );
+        let mut stopper =
+            crate::process::Stopper::new(shutdown, std::time::Duration::from_secs(30), keeper);
 
         let docs_files = super::list_changed_files(&temp, &base_sha, &docs_sha, &env, &mut stopper)
             .await
@@ -1449,11 +1454,8 @@ fail_on_survivor = true
         let env = vec![("PATH".to_owned(), runtime.path)];
         let shutdown = tokio_util::sync::CancellationToken::new();
         let keeper = tokio::spawn(std::future::pending());
-        let mut stopper = crate::process::Stopper::new(
-            shutdown,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
-            keeper,
-        );
+        let mut stopper =
+            crate::process::Stopper::new(shutdown, std::time::Duration::from_secs(30), keeper);
 
         let docs_files =
             super::list_changed_files(&temp, &moved_main_sha, &pr_docs_sha, &env, &mut stopper)

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { navigating } from "$app/state";
@@ -19,7 +20,7 @@
     RUN_STATES,
     RUN_TRIGGERS,
     buildRunsUrl,
-    formatDuration,
+    formatRunSeconds,
     isTerminalRun,
     isValidActorFilter,
     isValidBranchFilter,
@@ -29,6 +30,7 @@
     normalizeShaFilter,
     parseRunStateFilter,
     parseRunTriggerFilter,
+    runTimes,
     shortSha,
     stateTone,
     triggerFilterParam,
@@ -45,19 +47,23 @@
   const runColumns: DataTableColumns = [
     { label: "run" },
     { label: "state" },
+    { label: "priority" },
     { label: "project" },
     { label: "ref" },
     { label: "commit" },
     { label: "trigger" },
     { label: "created" },
-    { label: "took" },
+    { label: "waited" },
+    { label: "ran" },
   ];
 
   const STATE_PRESETS: readonly { label: string; value: RunStateFilter | null }[] = [
     { label: "All", value: null },
     { label: "Failed", value: "failed" },
     { label: "Running", value: "running" },
+    { label: "Waiting", value: "waiting" },
     { label: "Pending", value: "pending" },
+    { label: "Held", value: "held" },
     { label: "Cancelled", value: "cancelled" },
   ];
 
@@ -450,6 +456,7 @@
         {@const refLabel = run.refName.replace(/^refs\/heads\//, "")}
         {@const commitShort = shortSha(run.headSha)}
         {@const commitFilter = commitShort.toLowerCase()}
+        {@const times = runTimes(run, now)}
         {@const parsedTrigger = parseRunTriggerFilter(run.trigger)}
         <tr class="transition-colors hover:bg-surface-subtle">
           <td class="px-4 py-3 font-mono text-xs">
@@ -468,6 +475,15 @@
               size="sm"
               live={false}
             />
+          </td>
+          <td class="px-4 py-3">
+            {#if run.priority !== null}
+              <span class="inline-flex items-center gap-1.5">
+                <RunPriorityBadge {run} />
+              </span>
+            {:else}
+              <span class="font-mono text-xs text-fg-muted">—</span>
+            {/if}
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-primary">
             <span class="inline-flex items-center gap-1.5">
@@ -549,7 +565,10 @@
             <Timestamp iso={run.createdAt} />
           </td>
           <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-            {formatDuration(run.startedAt, run.finishedAt, now)}
+            {formatRunSeconds(times?.waiting)}
+          </td>
+          <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            {formatRunSeconds(times?.running)}
           </td>
         </tr>
       {/each}

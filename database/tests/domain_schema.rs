@@ -59,9 +59,9 @@ async fn seed_project_and_worker(
     let token_id: i64 = client
         .query_one(
             "INSERT INTO pairing_tokens (
-               token_sha256, labels, created_at, expires_at, consumed_at
+               code_rule, token_sha256, labels, created_at, expires_at, consumed_at
              ) VALUES (
-               decode(repeat('aa', 32), 'hex'), ARRAY['homelab'],
+               'any_run', decode(repeat('aa', 32), 'hex'), ARRAY['homelab'],
                now(), now() + INTERVAL '1 hour', now()
              ) RETURNING id",
             &[],
@@ -72,12 +72,13 @@ async fn seed_project_and_worker(
     let worker_id: i64 = client
         .query_one(
             "INSERT INTO workers (
-               name, paired_from_token_id, token_sha256, status, os, arch,
+               code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
                cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs,
                cap_podman, cap_docker, labels, max_concurrency, paused,
                accepting_work, created_at, last_heartbeat_at, revoked_at
              ) VALUES (
-               'homelab-2', $1, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
+               'any_run', 'homelab-2', $1, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
+               'x86_64',
                8, 16384, 100000, true, true,
                true, false, ARRAY['homelab'], 2, false,
                true, now(), now(), NULL

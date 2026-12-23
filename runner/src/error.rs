@@ -6,6 +6,7 @@ pub enum RunnerError {
     CapacityExceeded { active: u32, max: u32 },
     AlreadyExists { handle: String },
     NotFound { handle: String },
+    MissingImage { image: String },
     Io { context: &'static str, source: std::io::Error },
     Http { context: &'static str, message: String },
     JobRefused { status: u16, reason: String, message: String },
@@ -34,6 +35,9 @@ impl std::fmt::Display for RunnerError {
             },
             Self::NotFound { handle } => {
                 write!(formatter, "job handle '{handle}' was not found")
+            },
+            Self::MissingImage { image } => {
+                write!(formatter, "image '{image}' is not on this machine yet")
             },
             Self::Io { context, source } => {
                 write!(formatter, "{context}: {source}")
@@ -67,6 +71,7 @@ impl std::error::Error for RunnerError {
             | Self::CapacityExceeded { .. }
             | Self::AlreadyExists { .. }
             | Self::NotFound { .. }
+            | Self::MissingImage { .. }
             | Self::Http { .. }
             | Self::JobRefused { .. }
             | Self::KubernetesApi { .. }

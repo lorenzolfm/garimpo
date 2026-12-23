@@ -5,19 +5,11 @@ const PROJECT_PROBES_TIME_MAX: std::time::Duration = std::time::Duration::from_s
 const TEMPO_SEARCH_LIMIT: u32 = 50;
 const GITHUB_LEDGER_CONCURRENCY_MAX: usize = 8;
 const MODEL_CONCURRENCY_MAX: usize = 4;
-const GITHUB_WRITE_CONCURRENCY_MAX: usize = 4;
 
 const _: () = assert!(SAMPLED_SUBJECTS_MAX > 0);
 const _: () = assert!(GRAFANA_CONCURRENCY_MAX > 0);
 const _: () = assert!(GITHUB_LEDGER_CONCURRENCY_MAX > 0);
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
-const _: () = assert!(GITHUB_WRITE_CONCURRENCY_MAX > 0);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct Options {
-    pub act: bool,
-    pub bodies: bool,
-}
 
 #[derive(Debug)]
 pub enum Error {
@@ -57,7 +49,6 @@ impl From<std::io::Error> for Error {
 pub struct Outcome {
     pub findings: usize,
     pub probe_failures: usize,
-    pub action_failures: usize,
     pub model_calls: usize,
     pub model_failures: usize,
     pub model_cap_skips: usize,
@@ -67,7 +58,7 @@ pub struct Outcome {
 impl Outcome {
     #[must_use]
     pub const fn clean(&self) -> bool {
-        self.probe_failures == 0 && self.action_failures == 0
+        self.probe_failures == 0
     }
 }
 
@@ -80,13 +71,25 @@ pub struct Clients<'c> {
     pub model: Option<&'c crate::sentinel::model::Model>,
 }
 
+#[derive(Default)]
 pub(crate) struct Observed {
+    pub(crate) skipped: Vec<sentinel::config::ProbeName>,
     pub(crate) findings: Vec<sentinel::finding::Finding>,
     pub(crate) failures: Vec<(sentinel::config::ProbeName, String)>,
 }
 
 async fn acquire_permit(limit: &tokio::sync::Semaphore) -> tokio::sync::SemaphorePermit<'_> {
     limit.acquire().await.unwrap_or_else(|_| unreachable!("concurrency semaphore is never closed"))
+}
+
+async fn with_permit<Fut, T>(limit: &tokio::sync::Semaphore, make_future: impl FnOnce() -> Fut) -> T
+where
+    Fut: std::future::Future<Output = T>,
+{
+    let permit = acquire_permit(limit).await;
+    let output = make_future().await;
+    drop(permit);
+    output
 }
 
 pub(crate) async fn run_bounded<T, Fut, R>(
@@ -172,10 +175,10 @@ async fn observe_metric_probe(
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
-    let permit = acquire_permit(&limit).await;
-    let result =
-        grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now).await;
-    drop(permit);
+    let result = with_permit(&limit, || {
+        grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now)
+    })
+    .await;
     match result {
         Ok(samples) => Ok(sentinel::detect::metric(&probe, &samples)),
         Err(error) => Err((probe.name().clone(), error.to_string())),
@@ -188,10 +191,11 @@ async fn observe_log_probe(
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
-    match observe_logs(&probe, &grafana, &limit, now).await {
-        Ok(found) => Ok(found),
-        Err(error) => Err((probe.name().clone(), error.to_string())),
-    }
+    observe_logs(&probe, &grafana, &limit, now, |flag, lines| {
+        sentinel::detect::log_finding(&probe, flag, lines)
+    })
+    .await
+    .map_err(|error| (probe.name().clone(), error.to_string()))
 }
 
 fn tempo_search_limit(threshold: f64) -> u32 {
@@ -225,20 +229,17 @@ async fn observe_project_probe(
             default_subject: target.default_subject.clone(),
         }
     };
-    match target.dispatch {
+    let result = match target.dispatch {
         features::sentinel::observability::ProjectProbeDispatch::Metrics {
             comparison,
             threshold,
         } => {
             let context = make_context(comparison, threshold);
-            let permit = acquire_permit(&limit).await;
-            let result =
-                grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
-            drop(permit);
-            match result {
-                Ok(samples) => Ok(sentinel::detect::project_metric(&context, &samples)),
-                Err(error) => Err((target.probe_name, error.to_string())),
-            }
+            with_permit(&limit, || {
+                grafana.prometheus_instant(&target.datasource_uid, &target.query, now)
+            })
+            .await
+            .map(|samples| sentinel::detect::project_metric(&context, &samples))
         },
         features::sentinel::observability::ProjectProbeDispatch::Logs => {
             if let Ok(selector) = sentinel::config::StreamSelector::parse(&target.query) {
@@ -249,19 +250,16 @@ async fn observe_project_probe(
                     window_minutes,
                     target.severity,
                 );
-                match observe_project_logs(
-                    &log_probe,
-                    &grafana,
-                    &limit,
-                    now,
-                    &target.project_slug,
-                    &target.project_repo,
-                )
+                observe_logs(&log_probe, &grafana, &limit, now, |flag, lines| {
+                    sentinel::detect::project_log_finding(
+                        &log_probe,
+                        flag,
+                        lines,
+                        &target.project_slug,
+                        &target.project_repo,
+                    )
+                })
                 .await
-                {
-                    Ok(found) => Ok(found),
-                    Err(error) => Err((target.probe_name, error.to_string())),
-                }
             } else {
                 let context = make_context(sentinel::config::Comparison::Above, 0.0);
                 let query = if target.query.starts_with('{') {
@@ -272,13 +270,9 @@ async fn observe_project_probe(
                 } else {
                     target.query.clone()
                 };
-                let permit = acquire_permit(&limit).await;
-                let result = grafana.loki_instant(&target.datasource_uid, &query, now).await;
-                drop(permit);
-                match result {
-                    Ok(samples) => Ok(sentinel::detect::project_log_metric(&context, &samples)),
-                    Err(error) => Err((target.probe_name, error.to_string())),
-                }
+                with_permit(&limit, || grafana.loki_instant(&target.datasource_uid, &query, now))
+                    .await
+                    .map(|samples| sentinel::detect::project_log_metric(&context, &samples))
             }
         },
         features::sentinel::observability::ProjectProbeDispatch::TracesTempo {
@@ -287,99 +281,31 @@ async fn observe_project_probe(
         } => {
             let context = make_context(comparison, threshold);
             let start = now - time::Duration::seconds(i64::from(window_seconds));
-            let permit = acquire_permit(&limit).await;
-            let result = grafana
-                .tempo_search(
+            with_permit(&limit, || {
+                grafana.tempo_search(
                     &target.datasource_uid,
                     &target.query,
                     start,
                     now,
                     tempo_search_limit(threshold),
                 )
-                .await;
-            drop(permit);
-            match result {
-                Ok(traces) => Ok(sentinel::detect::project_tempo_traces(&context, &traces)),
-                Err(error) => Err((target.probe_name, error.to_string())),
-            }
+            })
+            .await
+            .map(|traces| sentinel::detect::project_tempo_traces(&context, &traces))
         },
         features::sentinel::observability::ProjectProbeDispatch::TracesPrometheus {
             comparison,
             threshold,
         } => {
             let context = make_context(comparison, threshold);
-            let permit = acquire_permit(&limit).await;
-            let result =
-                grafana.prometheus_instant(&target.datasource_uid, &target.query, now).await;
-            drop(permit);
-            match result {
-                Ok(samples) => Ok(sentinel::detect::project_mimir_traces(&context, &samples)),
-                Err(error) => Err((target.probe_name, error.to_string())),
-            }
+            with_permit(&limit, || {
+                grafana.prometheus_instant(&target.datasource_uid, &target.query, now)
+            })
+            .await
+            .map(|samples| sentinel::detect::project_mimir_traces(&context, &samples))
         },
-    }
-}
-
-async fn observe_project_logs(
-    probe: &sentinel::config::LogProbe,
-    grafana: &crate::sentinel::grafana::Grafana,
-    limit: &std::sync::Arc<tokio::sync::Semaphore>,
-    now: time::OffsetDateTime,
-    project_slug: &str,
-    project_repo: &sentinel::config::Repo,
-) -> Result<Vec<sentinel::finding::Finding>, crate::sentinel::grafana::Error> {
-    let uid = probe.datasource_uid();
-    let current_query = sentinel::detect::log_volume_query(probe, false);
-    let baseline_query = sentinel::detect::log_volume_query(probe, true);
-    let (current, baseline) = tokio::try_join!(
-        async {
-            let permit = acquire_permit(limit).await;
-            let result = grafana.loki_instant(uid, &current_query, now).await;
-            drop(permit);
-            result
-        },
-        async {
-            let permit = acquire_permit(limit).await;
-            let result = grafana.loki_instant(uid, &baseline_query, now).await;
-            drop(permit);
-            result
-        },
-    )?;
-    let flags = sentinel::detect::log_flags(probe, &current, &baseline);
-    let start = now - time::Duration::minutes(i64::from(probe.window_minutes()));
-    let sample_count = flags.len().min(SAMPLED_SUBJECTS_MAX);
-    assert!(sample_count <= SAMPLED_SUBJECTS_MAX);
-    let sample_lines = probe.sample_lines();
-    let queries: Vec<String> = flags[..sample_count]
-        .iter()
-        .map(|flag| sentinel::detect::log_lines_query(probe, flag.label_value()))
-        .collect();
-    let sampled = try_run_bounded(queries, GRAFANA_CONCURRENCY_MAX, |query| {
-        sample_log_lines(
-            grafana.clone(),
-            uid.clone(),
-            query,
-            start,
-            now,
-            sample_lines,
-            std::sync::Arc::clone(limit),
-        )
-    })
-    .await?;
-    assert_eq!(sampled.len(), sample_count);
-    let mut findings = Vec::with_capacity(flags.len());
-    for (index, flag) in flags.iter().enumerate() {
-        let lines = sampled.get(index).map_or(&[][..], Vec::as_slice);
-        findings.push(sentinel::detect::project_log_finding(
-            probe,
-            flag,
-            lines,
-            project_slug,
-            project_repo,
-        ));
-    }
-    assert_eq!(findings.len(), flags.len());
-    Ok(findings)
+    };
+    result.map_err(|error| (target.probe_name, error.to_string()))
 }
 
 pub(crate) type ConnectedGrafanas = std::collections::BTreeMap<
@@ -440,7 +366,7 @@ pub(crate) async fn observe_project_probes(
     .await;
     results.extend(answered.into_iter().flatten());
     assert_eq!(results.len(), expected);
-    let mut observed = Observed { findings: Vec::new(), failures: Vec::new() };
+    let mut observed = Observed::default();
     for result in results {
         match result {
             Ok(found) => observed.findings.extend(found),
@@ -454,10 +380,13 @@ pub(crate) async fn observe(
     config: &sentinel::config::Config,
     grafana: &crate::sentinel::grafana::Grafana,
     now: time::OffsetDateTime,
+    slow: bool,
 ) -> Observed {
     let grafana_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(GRAFANA_CONCURRENCY_MAX));
     let metric_probes: Vec<sentinel::config::MetricProbe> = config.metric_probes().to_vec();
-    let log_probes: Vec<sentinel::config::LogProbe> = config.log_probes().to_vec();
+    let (log_probes, skipped_probes): (Vec<_>, Vec<_>) =
+        config.log_probes().iter().cloned().partition(|probe| slow || !probe.is_slow());
+    let log_probe_count = log_probes.len();
     let metric_fut = run_bounded(metric_probes, GRAFANA_CONCURRENCY_MAX, |probe| {
         observe_metric_probe(probe, grafana.clone(), std::sync::Arc::clone(&grafana_limit), now)
     });
@@ -469,17 +398,17 @@ pub(crate) async fn observe(
         if !has_alert_probes {
             return None;
         }
-        let permit = acquire_permit(&grafana_limit).await;
-        let result = grafana.alerts().await;
-        drop(permit);
-        Some(result)
+        Some(with_permit(&grafana_limit, || grafana.alerts()).await)
     };
     let (metric_results, log_results, alert_result) = tokio::join!(metric_fut, log_fut, alert_fut);
     assert_eq!(metric_results.len(), config.metric_probes().len());
-    assert_eq!(log_results.len(), config.log_probes().len());
+    assert_eq!(log_results.len(), log_probe_count);
     assert_eq!(alert_result.is_some(), has_alert_probes);
 
-    let mut observed = Observed { findings: Vec::new(), failures: Vec::new() };
+    let mut observed = Observed {
+        skipped: skipped_probes.into_iter().map(|probe| probe.name().clone()).collect(),
+        ..Observed::default()
+    };
     for result in metric_results {
         match result {
             Ok(found) => observed.findings.extend(found),
@@ -518,10 +447,7 @@ async fn sample_log_lines(
     sample_lines: u32,
     limit: std::sync::Arc<tokio::sync::Semaphore>,
 ) -> Result<Vec<sentinel::sources::LogLine>, crate::sentinel::grafana::Error> {
-    let permit = acquire_permit(&limit).await;
-    let result = grafana.loki_lines(&uid, &query, start, end, sample_lines).await;
-    drop(permit);
-    result
+    with_permit(&limit, || grafana.loki_lines(&uid, &query, start, end, sample_lines)).await
 }
 
 async fn observe_logs(
@@ -529,23 +455,17 @@ async fn observe_logs(
     grafana: &crate::sentinel::grafana::Grafana,
     limit: &std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
+    mut build_finding: impl FnMut(
+        &sentinel::detect::LogFlag,
+        &[sentinel::sources::LogLine],
+    ) -> sentinel::finding::Finding,
 ) -> Result<Vec<sentinel::finding::Finding>, crate::sentinel::grafana::Error> {
     let uid = probe.datasource_uid();
     let current_query = sentinel::detect::log_volume_query(probe, false);
     let baseline_query = sentinel::detect::log_volume_query(probe, true);
     let (current, baseline) = tokio::try_join!(
-        async {
-            let permit = acquire_permit(limit).await;
-            let result = grafana.loki_instant(uid, &current_query, now).await;
-            drop(permit);
-            result
-        },
-        async {
-            let permit = acquire_permit(limit).await;
-            let result = grafana.loki_instant(uid, &baseline_query, now).await;
-            drop(permit);
-            result
-        },
+        with_permit(limit, || grafana.loki_instant(uid, &current_query, now)),
+        with_permit(limit, || grafana.loki_instant(uid, &baseline_query, now)),
     )?;
     let flags = sentinel::detect::log_flags(probe, &current, &baseline);
     let start = now - time::Duration::minutes(i64::from(probe.window_minutes()));
@@ -572,7 +492,7 @@ async fn observe_logs(
     let mut findings = Vec::with_capacity(flags.len());
     for (index, flag) in flags.iter().enumerate() {
         let lines = sampled.get(index).map_or(&[][..], Vec::as_slice);
-        findings.push(sentinel::detect::log_finding(probe, flag, lines));
+        findings.push(build_finding(flag, lines));
     }
     assert_eq!(findings.len(), flags.len());
     Ok(findings)
@@ -643,7 +563,7 @@ enum TriageOutcome {
 }
 
 struct PreparedWrite {
-    write: std::sync::Arc<RenderedWrite>,
+    write: RenderedWrite,
     note: Option<String>,
 }
 
@@ -652,15 +572,18 @@ pub async fn sweep(
     clients: &Clients<'_>,
     budget: &mut sentinel::explain::CallBudget,
     now: time::OffsetDateTime,
-    options: Options,
     out: &mut impl std::io::Write,
 ) -> Result<Outcome, Error> {
     budget.clamp_limit(config.policy().max_model_calls_per_day());
     assert!(budget.limit() <= config.policy().max_model_calls_per_day());
     let tests = match clients.pool {
-        Some(pool) => features::sentinel::signals::load(pool, Some(config), true)
-            .await
-            .map_err(Error::Projects)?,
+        Some(pool) => features::sentinel::signals::load(
+            pool,
+            Some(config),
+            features::sentinel::signals::Scope::All,
+        )
+        .await
+        .map_err(Error::Projects)?,
         None if config.test_probes().is_empty() => {
             features::sentinel::signals::Observations::default()
         },
@@ -668,7 +591,7 @@ pub async fn sweep(
     };
     let project_probe_count = tests.project_probes.len();
     let (mut observed, ledger_result) = tokio::join!(
-        observe(config, clients.grafana, now),
+        observe(config, clients.grafana, now, true),
         fetch_ledger(config, clients.github, clients.login, tests.repos),
     );
     observed.findings.extend(tests.findings);
@@ -703,18 +626,18 @@ pub async fn sweep(
         ledger.extend(repo_ledger.entries);
     }
     let plan = sentinel::triage::plan(&observed.findings, &ledger, config, now);
-    let mode = if options.act { "acting" } else { "dry run: pass --act to carry it out" };
+    let limits = config.policy().limits();
     writeln!(
         out,
-        "plan ({mode}; {} opened in the last 24 hours of {} allowed):",
-        plan.opened_last_day(),
-        config.policy().max_opened_per_day()
+        "plan (a preview that stores and files nothing; {} suggestions an hour and {} a day \
+         allowed):",
+        limits.per_hour, limits.per_day
     )?;
     if clients.model.is_some() {
         writeln!(out, "triage model: {} of {} daily calls used", budget.used(now), budget.limit())?;
     }
 
-    let has_planned_writes = plan.items().iter().any(|item| item.decision.writes());
+    let has_planned_writes = plan.items().iter().any(|item| item.decision.suggestion().is_some());
     let mcp_context = if clients.model.is_some() && has_planned_writes && budget.can_call(now) {
         if let Some(mcp) = clients.mcp {
             let (gathered, warnings) = mcp.gather_context().await;
@@ -729,9 +652,8 @@ pub async fn sweep(
         sentinel::explain::McpContext::default()
     };
 
+    let nothing_else = sentinel::explain::McpContext::default();
     let allowed_hosts = sentinel::explain::AllowedHosts::from_policy(config.policy());
-    let show_bodies = !options.act || options.bodies;
-    let mut action_failures = 0_usize;
     let mut model_calls = 0_usize;
     let mut model_failures = 0_usize;
     let mut model_cap_skips = 0_usize;
@@ -745,7 +667,9 @@ pub async fn sweep(
                 plan_slots.push(PlanSlot::NonWrite(non_write));
             },
             ClassifiedDecision::Write(planned) => {
-                let triage = if clients.model.is_some() {
+                let repo = planned.repo();
+                let audience = config.audience(item.finding, repo, tests.visibilities.of(repo));
+                let triage = if clients.model.is_some() && audience.explained() {
                     if budget.try_reserve(now) {
                         model_calls += 1;
                         let packet = sentinel::explain::EvidencePacket::build(
@@ -754,7 +678,11 @@ pub async fn sweep(
                             config.policy().grafana_url(),
                             config.policy().garimpo_url(),
                             now,
-                            &mcp_context,
+                            if audience == sentinel::render::Audience::Private {
+                                &mcp_context
+                            } else {
+                                &nothing_else
+                            },
                         );
                         model_jobs.push(packet);
                         TriagePlan::Queued
@@ -815,35 +743,21 @@ pub async fn sweep(
             TriageOutcome::Note(note) => (None, Some(note)),
             TriageOutcome::Explained(explanation) => (Some(explanation), None),
         };
-        let write = std::sync::Arc::new(render_write(
+        let context = features::sentinel::suggestions::render_context(
             config,
             write_plan.finding,
-            write_plan.planned,
+            write_plan.planned.repo(),
+            &tests.visibilities,
             now,
-            explanation.as_ref(),
-        ));
+        );
+        let write =
+            render_write(write_plan.finding, write_plan.planned, context, explanation.as_ref());
         prepared_writes.push(PreparedWrite { write, note });
     }
     assert!(model_outcomes_iter.next().is_none());
 
-    let write_results: Option<Vec<Result<String, crate::sentinel::github::Error>>> = if options.act
-    {
-        let writes: Vec<std::sync::Arc<RenderedWrite>> =
-            prepared_writes.iter().map(|prepared| std::sync::Arc::clone(&prepared.write)).collect();
-        let results = run_bounded(writes, GITHUB_WRITE_CONCURRENCY_MAX, |write| {
-            let github = clients.github.clone();
-            async move { carry_out(&github, &write).await }
-        })
-        .await;
-        assert_eq!(results.len(), prepared_writes.len());
-        Some(results)
-    } else {
-        None
-    };
-
     assert_eq!(plan_slots.len(), plan.items().len());
     let mut prepared_iter = prepared_writes.into_iter();
-    let mut write_results_iter = write_results.map(IntoIterator::into_iter);
     for (item, slot) in plan.items().iter().zip(plan_slots) {
         match slot {
             PlanSlot::NonWrite(non_write) => {
@@ -853,59 +767,27 @@ pub async fn sweep(
                 let Some(prepared) = prepared_iter.next() else {
                     unreachable!("each PlanSlot::Write has a matching PreparedWrite");
                 };
-                describe_write(
-                    item.finding,
-                    &prepared.write,
-                    prepared.note.as_deref(),
-                    show_bodies,
-                    out,
-                )?;
-                if let Some(results) = write_results_iter.as_mut() {
-                    let Some(result) = results.next() else {
-                        unreachable!("each active write has a matching GitHub outcome");
-                    };
-                    match result {
-                        Ok(url) => writeln!(out, "    -> {url}")?,
-                        Err(error) => {
-                            action_failures += 1;
-                            writeln!(out, "    ! {error}")?;
-                        },
-                    }
-                }
+                describe_write(item.finding, &prepared.write, prepared.note.as_deref(), out)?;
             },
         }
     }
     assert!(prepared_iter.next().is_none());
-    if let Some(mut results) = write_results_iter {
-        assert!(results.next().is_none());
-    }
 
     let tally = plan.tally();
     assert!(model_failures <= model_calls);
-    let failed_suffix =
-        if action_failures > 0 { format!(", {action_failures} failed") } else { String::new() };
     writeln!(
         out,
-        "done: {} to open, {} to comment, {} to reopen, {} kept, {} held{failed_suffix}",
+        "done: {} to open, {} to comment, {} to reopen, {} kept, {} held",
         tally.opened, tally.commented, tally.reopened, tally.kept, tally.held,
     )?;
     Ok(Outcome {
         findings: observed.findings.len(),
         probe_failures: observed.failures.len(),
-        action_failures,
         model_calls,
         model_failures,
         model_cap_skips,
         tally,
     })
-}
-
-fn context(
-    config: &sentinel::config::Config,
-    evidence: sentinel::config::EvidencePolicy,
-    now: time::OffsetDateTime,
-) -> sentinel::render::Context<'_> {
-    sentinel::render::Context { grafana_url: config.policy().grafana_url(), evidence, now }
 }
 
 #[derive(Clone, Copy)]
@@ -915,7 +797,14 @@ enum PlannedWrite<'p> {
     Reopen { entry: &'p sentinel::ledger::LedgerEntry },
 }
 
-impl PlannedWrite<'_> {
+impl<'p> PlannedWrite<'p> {
+    const fn repo(self) -> &'p sentinel::config::Repo {
+        match self {
+            Self::Open { route } => route.repo,
+            Self::Comment { entry } | Self::Reopen { entry } => entry.repo(),
+        }
+    }
+
     const fn kind(self) -> sentinel::explain::PlannedAction {
         match self {
             Self::Open { .. } => sentinel::explain::PlannedAction::Open,
@@ -964,37 +853,29 @@ enum RenderedWrite {
 }
 
 fn render_write(
-    config: &sentinel::config::Config,
     finding: &sentinel::finding::Finding,
     action: PlannedWrite<'_>,
-    now: time::OffsetDateTime,
+    context: sentinel::render::Context<'_>,
     explanation: Option<&sentinel::explain::Explanation>,
 ) -> RenderedWrite {
     match action {
         PlannedWrite::Open { route } => {
-            let evidence = config.evidence_for_repo(route.repo);
-            let draft = sentinel::render::issue_with_explanation(
-                finding,
-                route,
-                context(config, evidence, now),
-                explanation,
-            );
+            let draft =
+                sentinel::render::issue_with_explanation(finding, route, context, explanation);
             RenderedWrite::Open { repo: route.repo.clone(), draft }
         },
         PlannedWrite::Comment { entry } => {
-            let evidence = config.evidence_for_repo(entry.repo());
             let body = sentinel::render::recurrence_comment_with_explanation(
                 finding,
-                context(config, evidence, now),
+                context,
                 explanation,
             );
             RenderedWrite::Comment { repo: entry.repo().clone(), number: entry.number(), body }
         },
         PlannedWrite::Reopen { entry } => {
-            let evidence = config.evidence_for_repo(entry.repo());
             let body = sentinel::render::regression_comment_with_explanation(
                 finding,
-                context(config, evidence, now),
+                context,
                 explanation,
             );
             RenderedWrite::Reopen { repo: entry.repo().clone(), number: entry.number(), body }
@@ -1024,7 +905,6 @@ fn describe_write(
     finding: &sentinel::finding::Finding,
     rendered: &RenderedWrite,
     note: Option<&str>,
-    show_bodies: bool,
     out: &mut impl std::io::Write,
 ) -> std::io::Result<()> {
     let title = sentinel::render::title(finding);
@@ -1036,11 +916,9 @@ fn describe_write(
             if let Some(note) = note {
                 writeln!(out, "    note: {note}")?;
             }
-            if show_bodies {
-                writeln!(out, "    labels: {}", draft.labels.join(", "))?;
-                for line in draft.body.lines() {
-                    writeln!(out, "    | {line}")?;
-                }
+            writeln!(out, "    labels: {}", draft.labels.join(", "))?;
+            for line in draft.body.lines() {
+                writeln!(out, "    | {line}")?;
             }
         },
         RenderedWrite::Comment { repo, number, body } => {
@@ -1048,10 +926,8 @@ fn describe_write(
             if let Some(note) = note {
                 writeln!(out, "    note: {note}")?;
             }
-            if show_bodies {
-                for line in body.lines() {
-                    writeln!(out, "    | {line}")?;
-                }
+            for line in body.lines() {
+                writeln!(out, "    | {line}")?;
             }
         },
         RenderedWrite::Reopen { repo, number, body } => {
@@ -1059,28 +935,10 @@ fn describe_write(
             if let Some(note) = note {
                 writeln!(out, "    note: {note}")?;
             }
-            if show_bodies {
-                for line in body.lines() {
-                    writeln!(out, "    | {line}")?;
-                }
+            for line in body.lines() {
+                writeln!(out, "    | {line}")?;
             }
         },
     }
     Ok(())
-}
-
-async fn carry_out(
-    github: &crate::sentinel::github::GitHub,
-    write: &RenderedWrite,
-) -> Result<String, crate::sentinel::github::Error> {
-    match write {
-        RenderedWrite::Open { repo, draft } => Ok(github.open(repo, draft).await?.url),
-        RenderedWrite::Comment { repo, number, body } => {
-            Ok(github.comment(repo, *number, body).await?.url)
-        },
-        RenderedWrite::Reopen { repo, number, body } => {
-            github.reopen(repo, *number).await?;
-            Ok(github.comment(repo, *number, body).await?.url)
-        },
-    }
 }

@@ -163,6 +163,9 @@ async fn start_worker(
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some(name.to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -172,6 +175,8 @@ async fn start_worker(
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: grpc_url.to_owned(),
         name: name.to_owned(),
         state_dir: state_dir.to_path_buf(),
@@ -814,6 +819,14 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     assert_eq!(fuzz_still_queued.jobs[0].attempt, 0);
     no_batch_shutdown.cancel();
     no_batch_task.await.unwrap().unwrap();
+    control
+        .update_worker(crate::proto::UpdateWorkerRequest {
+            worker_id: ci_only.id,
+            paused: Some(true),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
 
     let priority_ci_run = control
         .trigger_run(crate::proto::TriggerRunRequest {
@@ -866,6 +879,9 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("priority-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -938,6 +954,7 @@ async fn capability_gating_ci_first_priority_and_ci_leasing_while_fuzz_runs() {
     worker_client
         .release_lease(bearer_request(
             crate::proto::ReleaseLeaseRequest {
+                shed: false,
                 job_id: leased_fuzz_job.id,
                 lease_id: batch_at_ci_cap.lease_id,
                 refund_attempt: false,
@@ -1091,6 +1108,9 @@ async fn upload_artifact_and_complete_job_enforce_payload_idempotency_and_size_b
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("bounds-probe".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1269,7 +1289,11 @@ consecutive_failures = 1
     .unwrap();
     let tests = database::within(
         database::Budget::of(1),
-        features::sentinel::signals::load(&database.pool(), Some(&config), true),
+        features::sentinel::signals::load(
+            &database.pool(),
+            Some(&config),
+            features::sentinel::signals::Scope::All,
+        ),
     )
     .await
     .unwrap();
@@ -1697,7 +1721,7 @@ esac
         }
         let args = std::fs::read_to_string(temp.path().join("args")).unwrap();
         assert!(args.contains("--network=none"));
-        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,size=2048m"));
+        assert!(args.contains("--tmpfs=/tmp:rw,exec,nosuid,nodev,mode=1777,size=2560m"));
         assert!(args.contains("CARGO_NET_OFFLINE=true"));
         let mutants = "elo-mutants:main cargo mutants --package elo";
         assert!(args.contains(&format!("{mutants} --jobs 1 -- --test-threads=2")), "{args}");
@@ -2129,6 +2153,9 @@ esac
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("mut-diff-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2138,6 +2165,8 @@ esac
     let token_file = state_dir.join("pairing-token");
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "mut-diff-worker".to_owned(),
         state_dir,
@@ -2494,7 +2523,7 @@ esac
         Some(garimpo_worker::options::BatchConfig {
             backend: garimpo_worker::batch::BatchBackend::Podman { binary },
             data_dir: temp.path().join("data"),
-            max_cpu_millicores: garimpo_worker::options::BATCH_MAX_CPU_MILLICORES_DEFAULT,
+            max_cpu_millicores: std::num::NonZeroU32::new(8_000).unwrap(),
             max_memory_mib: garimpo_worker::options::BATCH_MAX_MEMORY_MIB_DEFAULT,
         }),
         std::time::Duration::from_secs(3),
@@ -2806,6 +2835,9 @@ ci_slot_weight = 3
             labels: vec!["homelab".to_owned()],
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: Some("slot-weight-worker".to_owned()),
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -2816,6 +2848,8 @@ ci_slot_weight = 3
     std::fs::write(&token_file, format!("{}\n", pairing.token)).unwrap();
 
     let options = garimpo_worker::options::RunOptions {
+        workstation: None,
+        pause_file: None,
         server: served.grpc_url.clone(),
         name: "slot-weight-worker".to_owned(),
         state_dir,

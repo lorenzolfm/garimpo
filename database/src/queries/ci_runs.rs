@@ -28,6 +28,8 @@ pair_not_equal!(crate::schema::workers::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::runs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::jobs::table);
 pair_not_equal!(crate::schema::job_worker_gate_releases::table, crate::schema::workers::table);
+pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::runs::table);
+pair_not_equal!(crate::schema::commit_pushes::table, crate::schema::projects::table);
 
 pub const LEASE_TTL_MIN: std::time::Duration = std::time::Duration::from_secs(1);
 pub const LEASE_TTL_MAX: std::time::Duration = std::time::Duration::from_hours(1);
@@ -150,7 +152,11 @@ pub enum RunCancellation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunLifecycle {
+    Held,
     Pending,
+    Waiting {
+        started_at: time::OffsetDateTime,
+    },
     Running {
         started_at: time::OffsetDateTime,
     },
@@ -181,7 +187,9 @@ impl RunLifecycle {
     #[must_use]
     pub const fn state(self) -> crate::types::RunState {
         match self {
+            Self::Held => crate::types::RunState::Held,
             Self::Pending => crate::types::RunState::Pending,
+            Self::Waiting { .. } => crate::types::RunState::Waiting,
             Self::Running { .. } => crate::types::RunState::Running,
             Self::Succeeded { .. } => crate::types::RunState::Succeeded,
             Self::Failed { .. } => crate::types::RunState::Failed,
@@ -299,6 +307,68 @@ impl RecordedRunTrigger {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunActivity {
+    pub held: std::time::Duration,
+    pub waiting: std::time::Duration,
+    pub running: std::time::Duration,
+    pub since: time::OffsetDateTime,
+    pub released_at: Option<time::OffsetDateTime>,
+}
+
+impl RunActivity {
+    #[must_use]
+    pub const fn starting_at(since: time::OffsetDateTime) -> Self {
+        Self {
+            held: std::time::Duration::ZERO,
+            waiting: std::time::Duration::ZERO,
+            running: std::time::Duration::ZERO,
+            since,
+            released_at: None,
+        }
+    }
+
+    pub(crate) fn from_columns(
+        held: crate::types::NonNegativeBigint,
+        waiting: crate::types::NonNegativeBigint,
+        running: crate::types::NonNegativeBigint,
+        since: time::OffsetDateTime,
+        released_at: Option<time::OffsetDateTime>,
+    ) -> Self {
+        let duration = |micros: crate::types::NonNegativeBigint| {
+            std::time::Duration::from_micros(
+                u64::try_from(*micros)
+                    .unwrap_or_else(|_| unreachable!("a non-negative bigint fits in u64")),
+            )
+        };
+        Self {
+            held: duration(held),
+            waiting: duration(waiting),
+            running: duration(running),
+            since,
+            released_at,
+        }
+    }
+
+    #[must_use]
+    pub fn measured_at(self, state: crate::types::RunState, now: time::OffsetDateTime) -> Self {
+        let elapsed = std::time::Duration::try_from(now - self.since).unwrap_or_default();
+        let mut measured = self;
+        match state {
+            crate::types::RunState::Held => measured.held += elapsed,
+            crate::types::RunState::Pending | crate::types::RunState::Waiting => {
+                measured.waiting += elapsed;
+            },
+            crate::types::RunState::Running => measured.running += elapsed,
+            crate::types::RunState::Succeeded
+            | crate::types::RunState::Failed
+            | crate::types::RunState::Cancelled => return self,
+        }
+        measured.since = self.since.max(now);
+        measured
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunRecord {
     pub id: crate::types::RunId,
@@ -310,6 +380,7 @@ pub struct RunRecord {
     pub actor: crate::types::GithubActor,
     pub priority: crate::types::ci::RunPriority,
     pub lifecycle: RunLifecycle,
+    pub activity: RunActivity,
     pub version: crate::types::PositiveBigint,
     pub root_flake_has_x86_64_linux_checks: Option<bool>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -343,6 +414,11 @@ struct RunRow {
     finished_at: Option<time::OffsetDateTime>,
     updated_at: time::OffsetDateTime,
     inputs_json: Option<crate::types::ci::RunInputs>,
+    held_micros: crate::types::NonNegativeBigint,
+    waiting_micros: crate::types::NonNegativeBigint,
+    running_micros: crate::types::NonNegativeBigint,
+    state_since: time::OffsetDateTime,
+    released_at: Option<time::OffsetDateTime>,
 }
 
 impl RunRecord {
@@ -371,6 +447,11 @@ impl RunRecord {
             finished_at,
             updated_at,
             inputs_json,
+            held_micros,
+            waiting_micros,
+            running_micros,
+            state_since,
+            released_at,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -469,7 +550,11 @@ impl RunRecord {
             _ => return Err(corrupt(format!("run {} has an invalid replacement", *id))),
         };
         let lifecycle = match (state, started_at, finished_at, cancellation) {
+            (crate::types::RunState::Held, None, None, None) => RunLifecycle::Held,
             (crate::types::RunState::Pending, None, None, None) => RunLifecycle::Pending,
+            (crate::types::RunState::Waiting, Some(started_at), None, None) => {
+                RunLifecycle::Waiting { started_at }
+            },
             (crate::types::RunState::Running, Some(started_at), None, None) => {
                 RunLifecycle::Running { started_at }
             },
@@ -494,6 +579,13 @@ impl RunRecord {
             actor,
             priority,
             lifecycle,
+            activity: RunActivity::from_columns(
+                held_micros,
+                waiting_micros,
+                running_micros,
+                state_since,
+                released_at,
+            ),
             version,
             root_flake_has_x86_64_linux_checks,
             github_check_run_id,
@@ -597,6 +689,7 @@ pub enum JobLifecycle {
 pub enum WorkerLostReason {
     LeaseLost { summary_markdown: Option<crate::types::SummaryMarkdown> },
     InfraFailed { summary_markdown: crate::types::SummaryMarkdown },
+    NetworkFailed { summary_markdown: crate::types::SummaryMarkdown },
 }
 
 impl WorkerLostReason {
@@ -604,7 +697,9 @@ impl WorkerLostReason {
     pub const fn summary_markdown(&self) -> Option<&crate::types::SummaryMarkdown> {
         match self {
             Self::LeaseLost { summary_markdown } => summary_markdown.as_ref(),
-            Self::InfraFailed { summary_markdown } => Some(summary_markdown),
+            Self::InfraFailed { summary_markdown } | Self::NetworkFailed { summary_markdown } => {
+                Some(summary_markdown)
+            },
         }
     }
 }
@@ -704,6 +799,7 @@ pub struct JobRecord {
     pub attempt: crate::types::NonNegativeSmallint,
     pub max_attempts: crate::types::ci::MaxAttempts,
     pub lost_on_workers: Option<crate::types::ci::LostWorkers>,
+    pub placement: Option<crate::types::NonEmptyText>,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
@@ -733,6 +829,14 @@ impl JobRecord {
         matches!(
             self.lifecycle,
             JobLifecycle::WorkerLost { reason: WorkerLostReason::LeaseLost { .. }, .. }
+        )
+    }
+
+    #[must_use]
+    pub const fn failed_on_the_network(&self) -> bool {
+        matches!(
+            self.lifecycle,
+            JobLifecycle::WorkerLost { reason: WorkerLostReason::NetworkFailed { .. }, .. }
         )
     }
 
@@ -770,11 +874,13 @@ struct JobRow {
     max_attempts: crate::types::ci::MaxAttempts,
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
     lost_lease_terminal: Option<crate::types::Tautology>,
+    network_failure: Option<crate::types::Tautology>,
     worker_id: Option<crate::types::WorkerId>,
     lease_lane: Option<crate::types::JobLeaseLane>,
     require_build_slot: Option<crate::types::Tautology>,
     leased_expected_memory_mib: Option<crate::types::PositiveInteger>,
     leased_expected_cores_millicores: Option<crate::types::PositiveInteger>,
+    placement: Option<crate::types::NonEmptyText>,
     lease_id: crate::types::NonNegativeBigint,
     lease_expires_at: Option<time::OffsetDateTime>,
     github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -806,11 +912,13 @@ impl JobRecord {
             max_attempts,
             lost_on_workers,
             lost_lease_terminal,
+            network_failure,
             worker_id,
             lease_lane,
             require_build_slot,
             leased_expected_memory_mib,
             leased_expected_cores_millicores,
+            placement,
             lease_id,
             lease_expires_at,
             github_check_run_id,
@@ -849,7 +957,10 @@ impl JobRecord {
             (None, None) => {},
             (Some(mem), Some(cores))
                 if worker_id.is_some()
-                    && lease_lane == Some(crate::types::JobLeaseLane::Build)
+                    && matches!(
+                        lease_lane,
+                        Some(crate::types::JobLeaseLane::Build | crate::types::JobLeaseLane::Batch)
+                    )
                     && *mem <= crate::queries::ci_workers::WORKER_BUDGET_MEMORY_MIB_MAX
                     && *cores <= crate::queries::ci_workers::WORKER_BUDGET_CORES_MILLICORES_MAX => {
             },
@@ -859,10 +970,17 @@ impl JobRecord {
         }
         if lost_lease_terminal.is_some()
             && (state != crate::types::JobState::WorkerLost
-                || lost_on_workers.is_none()
+                || (lost_on_workers.is_none() && !kind.is_batch())
                 || summary_markdown.is_none())
         {
             return Err(corrupt(format!("job {} has invalid lost_lease_terminal fields", *id)));
+        }
+        if network_failure.is_some()
+            && (state != crate::types::JobState::WorkerLost
+                || lost_lease_terminal.is_some()
+                || summary_markdown.is_none())
+        {
+            return Err(corrupt(format!("job {} has invalid network_failure fields", *id)));
         }
         if let Some(ref lost) = lost_on_workers {
             if kind.is_batch() {
@@ -1135,7 +1253,11 @@ impl JobRecord {
                 let reason = if lost_lease_terminal.is_some() {
                     WorkerLostReason::LeaseLost { summary_markdown }
                 } else if let Some(summary) = summary_markdown {
-                    WorkerLostReason::InfraFailed { summary_markdown: summary }
+                    if network_failure.is_some() {
+                        WorkerLostReason::NetworkFailed { summary_markdown: summary }
+                    } else {
+                        WorkerLostReason::InfraFailed { summary_markdown: summary }
+                    }
                 } else {
                     WorkerLostReason::LeaseLost { summary_markdown: None }
                 };
@@ -1204,6 +1326,7 @@ impl JobRecord {
             attempt,
             max_attempts,
             lost_on_workers,
+            placement,
             github_check_run_id,
             created_at,
             updated_at,
@@ -1262,8 +1385,30 @@ pub const GATE_RELEASE_HOLD_AFTER: i16 = 2;
 
 const _: () = assert!(GATE_RELEASE_HOLD_AFTER >= 2);
 
+pub const SHED_HOLD_FIRST: time::Duration = time::Duration::minutes(10);
+pub const SHED_HOLD_DOUBLINGS_MAX: i16 = 4;
+
+const _: () = assert!(SHED_HOLD_FIRST.is_positive());
+const _: () = assert!(SHED_HOLD_DOUBLINGS_MAX > 0);
+
+#[must_use]
+pub fn shed_hold(release_count: crate::types::PositiveSmallint) -> time::Duration {
+    let doublings = (*release_count - 1).min(SHED_HOLD_DOUBLINGS_MAX);
+    assert!(doublings >= 0);
+    let hold = SHED_HOLD_FIRST * 2_i32.pow(u32::from(doublings.unsigned_abs()));
+    assert!(hold >= SHED_HOLD_FIRST);
+    hold
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateStop {
+    Everything,
+    Shed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateReleaseInput {
+    stop: GateStop,
     kind: crate::types::WorkerGateKind,
     reason: crate::types::ci::GateReason,
     disk_free_mib: Option<crate::types::NonNegativeBigint>,
@@ -1271,6 +1416,7 @@ pub struct GateReleaseInput {
 
 impl GateReleaseInput {
     pub fn try_new(
+        stop: GateStop,
         kind: crate::types::WorkerGateKind,
         reason: crate::types::ci::GateReason,
         disk_free_mib: Option<crate::types::NonNegativeBigint>,
@@ -1280,7 +1426,12 @@ impl GateReleaseInput {
                 "disk_free_mib is only valid for disk gate releases",
             ));
         }
-        Ok(Self { kind, reason, disk_free_mib })
+        Ok(Self { stop, kind, reason, disk_free_mib })
+    }
+
+    #[must_use]
+    pub const fn stop(&self) -> GateStop {
+        self.stop
     }
 
     #[must_use]
@@ -1331,6 +1482,42 @@ pub struct JobWorkerGateRelease {
     pub held_at: Option<time::OffsetDateTime>,
     pub baseline_disk_free_mib: Option<crate::types::NonNegativeBigint>,
     pub updated_at: time::OffsetDateTime,
+    pub held_until: Option<time::OffsetDateTime>,
+}
+
+impl JobWorkerGateRelease {
+    #[must_use]
+    pub fn is_held(&self, now: time::OffsetDateTime) -> bool {
+        self.held_at.is_some() && self.held_until.is_none_or(|until| until > now)
+    }
+
+    fn describe_hold(&self, now: time::OffsetDateTime) -> String {
+        assert!(self.is_held(now));
+        let Some(until) = self.held_until else {
+            return format!("after {} gate releases", *self.release_count);
+        };
+        let minutes_left = (until - now).whole_seconds().unsigned_abs().div_ceil(60);
+        assert!(minutes_left > 0);
+        format!("for {minutes_left} more min after it was shed")
+    }
+}
+
+type HoldApplies = diesel::dsl::And<
+    diesel::dsl::IsNotNull<crate::schema::job_worker_gate_releases::held_at>,
+    diesel::dsl::Or<
+        diesel::dsl::IsNull<crate::schema::job_worker_gate_releases::held_until>,
+        diesel::dsl::Gt<crate::schema::job_worker_gate_releases::held_until, time::OffsetDateTime>,
+        diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+    >,
+    diesel::sql_types::Nullable<diesel::sql_types::Bool>,
+>;
+
+pub(super) fn hold_applies(now: time::OffsetDateTime) -> HoldApplies {
+    crate::schema::job_worker_gate_releases::held_at.is_not_null().and(
+        crate::schema::job_worker_gate_releases::held_until
+            .is_null()
+            .or(crate::schema::job_worker_gate_releases::held_until.gt(now)),
+    )
 }
 
 #[derive(Debug, Clone)]
@@ -1343,20 +1530,23 @@ pub struct JobWaitTarget {
     pub is_deploy: bool,
 }
 
-fn worker_matches_job_target(
+pub(super) fn worker_matches_job(
     worker: &crate::queries::ci_workers::Worker,
-    job: &JobWaitTarget,
+    kind: crate::types::JobKind,
+    required_arch: crate::types::WorkerArch,
+    required_labels: &crate::types::ci::Labels,
+    is_deploy: bool,
 ) -> bool {
-    if worker.target.arch() != job.required_arch {
+    if worker.target.arch() != required_arch {
         return false;
     }
-    if !worker.labels.contains_all(&job.required_labels) {
+    if !worker.labels.contains_all(required_labels) {
         return false;
     }
-    if worker.labels.reserve_for_deploys() != job.is_deploy {
+    if worker.labels.reserve_for_deploys() != is_deploy {
         return false;
     }
-    match job.kind {
+    match kind {
         crate::types::JobKind::NixEval => worker.capabilities.nix_eval_jobs(),
         crate::types::JobKind::NixBuild => worker.capabilities.nix(),
         crate::types::JobKind::Step => true,
@@ -1364,11 +1554,20 @@ fn worker_matches_job_target(
     }
 }
 
+fn worker_matches_job_target(
+    worker: &crate::queries::ci_workers::Worker,
+    job: &JobWaitTarget,
+) -> bool {
+    worker_matches_job(worker, job.kind, job.required_arch, &job.required_labels, job.is_deploy)
+}
+
 #[must_use]
 pub fn compute_job_wait_reasons(
     jobs: &[JobWaitTarget],
     releases: &[JobWorkerGateRelease],
     workers: &[crate::queries::ci_workers::Worker],
+    refusals: &std::collections::BTreeSet<(crate::types::JobId, crate::types::WorkerId)>,
+    now: time::OffsetDateTime,
 ) -> JobWaitReasons {
     assert!(workers.len() <= usize::from(crate::queries::ci_workers::ACTIVE_BATCH_WORKERS_MAX));
     let mut result = JobWaitReasons::new();
@@ -1393,7 +1592,7 @@ pub fn compute_job_wait_reasons(
             &JobWorkerGateRelease,
         > = std::collections::BTreeMap::new();
         for &release in job_releases {
-            if release.held_at.is_none() {
+            if !release.is_held(now) {
                 continue;
             }
             held_by_worker
@@ -1407,8 +1606,11 @@ pub fn compute_job_wait_reasons(
                 })
                 .or_insert(release);
         }
-        let matching: Vec<&crate::queries::ci_workers::Worker> =
-            workers.iter().filter(|worker| worker_matches_job_target(worker, job)).collect();
+        let matching: Vec<&crate::queries::ci_workers::Worker> = workers
+            .iter()
+            .filter(|worker| worker_matches_job_target(worker, job))
+            .filter(|worker| !refusals.contains(&(job.id, worker.id)))
+            .collect();
         let has_available = matching.iter().any(|worker| {
             worker.lifecycle.is_schedulable() && !held_by_worker.contains_key(&worker.id)
         });
@@ -1419,9 +1621,9 @@ pub fn compute_job_wait_reasons(
                     let gate = worker.lifecycle.gate()?;
                     let mut entry = format!("{}: {}", worker.name.as_str(), gate.reason.as_str());
                     if let Some(hold) = held_by_worker.get(&worker.id) {
-                        entry.push_str(" (held after ");
-                        entry.push_str(&(*hold.release_count).to_string());
-                        entry.push_str(" gate releases)");
+                        entry.push_str(" (held ");
+                        entry.push_str(&hold.describe_hold(now));
+                        entry.push(')');
                     }
                     Some(entry)
                 })
@@ -1435,9 +1637,9 @@ pub fn compute_job_wait_reasons(
                 .filter_map(|worker| {
                     let hold = held_by_worker.get(&worker.id)?;
                     Some(format!(
-                        "{} after {} gate releases ({})",
+                        "{} {} ({})",
                         worker.name.as_str(),
-                        *hold.release_count,
+                        hold.describe_hold(now),
                         hold.reason.as_str()
                     ))
                 })
@@ -1450,7 +1652,7 @@ pub fn compute_job_wait_reasons(
         if let Some(latest_hold) = job_releases
             .iter()
             .copied()
-            .filter(|release| release.held_at.is_some())
+            .filter(|release| release.is_held(now))
             .max_by_key(|release| (release.updated_at, *release.worker_id))
         {
             let worker_name = workers_by_id
@@ -1459,8 +1661,8 @@ pub fn compute_job_wait_reasons(
             result.insert(
                 job.id,
                 format!(
-                    "held from {worker_name} after {} gate releases ({})",
-                    *latest_hold.release_count,
+                    "held from {worker_name} {} ({})",
+                    latest_hold.describe_hold(now),
                     latest_hold.reason.as_str()
                 ),
             );
@@ -1515,7 +1717,91 @@ pub async fn load_job_wait_reasons(
         releases.extend(batch);
     }
     let workers = crate::queries::ci_workers::list_non_revoked_workers(connection).await?;
-    Ok(compute_job_wait_reasons(targets, &releases, &workers))
+    let mut ready = Vec::new();
+    for chunk in queued_ids.chunks(usize::from(RUN_JOBS_MAX)) {
+        let rows: Vec<ReadyJobRow> = crate::schema::runs::table
+            .inner_join(
+                crate::schema::jobs::table
+                    .on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+            )
+            .filter(crate::schema::jobs::id.eq_any(chunk))
+            .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+            .filter(job_ready(connection.now().get()))
+            .filter(declares_no_secrets())
+            .select(ReadyJobRow::as_select())
+            .load_at_most(connection, RUN_JOBS_MAX)
+            .await?;
+        ready.extend(rows.into_iter().map(|row| {
+            let lane = row.lane();
+            let batch_size = (lane == crate::types::JobLeaseLane::Batch)
+                .then(|| batch_spec_size(row.spec_json.as_value()))
+                .flatten();
+            crate::queries::placement::ReadyJob { placement: row.job, lane, batch_size }
+        }));
+    }
+    let waits =
+        crate::queries::placement::load_placement_waits(connection, &ready, &workers).await?;
+    let mut reasons = compute_job_wait_reasons(
+        targets,
+        &releases,
+        &workers,
+        &waits.refusals,
+        connection.now().get(),
+    );
+    for (job_id, reason) in waits.reasons {
+        reasons.entry(job_id).or_insert(reason);
+    }
+    Ok(reasons)
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+struct ReadyJobRow {
+    #[diesel(embed)]
+    job: crate::queries::placement::PlacementJob,
+    require_build_slot: Option<crate::types::Tautology>,
+    spec_json: crate::types::ci::JobSpecJson,
+}
+
+fn batch_spec_size(spec: &serde_json::Value) -> Option<scheduler::PlacementHeadroom> {
+    let read = |key: &str, max: i32| {
+        let value = spec.get(key)?.as_u64()?;
+        let max = u32::try_from(max).unwrap_or_else(|_| unreachable!("budget maximums fit u32"));
+        u32::try_from(value).ok().filter(|value| (1..=max).contains(value))
+    };
+    Some(scheduler::PlacementHeadroom {
+        memory_mib: read("memory_mib", crate::queries::ci_workers::WORKER_BUDGET_MEMORY_MIB_MAX)?,
+        cores_millicores: read(
+            "cpu_millicores",
+            crate::queries::ci_workers::WORKER_BUDGET_CORES_MILLICORES_MAX,
+        )?,
+    })
+}
+
+impl ReadyJobRow {
+    fn lane(&self) -> crate::types::JobLeaseLane {
+        let spec = self.spec_json.as_value();
+        let cached = matches!(
+            spec.get("cache_status").and_then(serde_json::Value::as_str),
+            Some("local" | "cached")
+        );
+        let rebuild = spec.get("rebuild").and_then(serde_json::Value::as_bool).unwrap_or(false);
+        match self.job.kind {
+            crate::types::JobKind::NixEval => crate::types::JobLeaseLane::NixEval,
+            crate::types::JobKind::NixBuild
+                if cached && !rebuild && self.require_build_slot.is_none() =>
+            {
+                crate::types::JobLeaseLane::CachedBuild
+            },
+            crate::types::JobKind::NixBuild | crate::types::JobKind::Step => {
+                crate::types::JobLeaseLane::Build
+            },
+            crate::types::JobKind::Fuzz | crate::types::JobKind::Mutation => {
+                crate::types::JobLeaseLane::Batch
+            },
+        }
+    }
 }
 
 fn wait_targets_for_records(jobs: &[JobRecord]) -> Vec<JobWaitTarget> {
@@ -1857,6 +2143,44 @@ fn lost_lease_summary(lost: &crate::types::ci::LostWorkers) -> crate::types::Sum
         .unwrap_or_else(|error| unreachable!("at most three worker names fit: {error}"))
 }
 
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+struct WorkerLastSeenRow {
+    name: crate::types::WorkerName,
+    last_heartbeat_at: time::OffsetDateTime,
+}
+
+pub(super) async fn lost_batch_summary(
+    connection: &mut crate::ReadConnection<'_>,
+    worker_id: Option<crate::types::WorkerId>,
+) -> Result<crate::types::SummaryMarkdown, crate::Error> {
+    let worker: Option<WorkerLastSeenRow> = match worker_id {
+        Some(id) => {
+            crate::schema::workers::table
+                .find(id)
+                .select(WorkerLastSeenRow::as_select())
+                .load_at_most_one(connection)
+                .await?
+        },
+        None => None,
+    };
+    let text = match worker {
+        Some(WorkerLastSeenRow { name, last_heartbeat_at: seen }) => {
+            let seen = seen.to_offset(time::UtcOffset::UTC);
+            format!(
+                "`{}` did not report this run's results; it last reported at {} {:02}:{:02} UTC.",
+                name.as_str(),
+                seen.date(),
+                seen.hour(),
+                seen.minute(),
+            )
+        },
+        None => "No worker reported this run's results.".to_owned(),
+    };
+    Ok(crate::types::SummaryMarkdown::try_from(text)
+        .unwrap_or_else(|error| unreachable!("a worker name and a time are short: {error}")))
+}
+
 #[must_use]
 enum LeaseReleaseOutcome {
     Requeued(#[cfg(feature = "testing")] Box<JobRecord>),
@@ -1896,6 +2220,7 @@ async fn release_or_lose_job_lease(
                     crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
                     crate::schema::jobs::leased_expected_memory_mib
                         .eq(None::<crate::types::PositiveInteger>),
+                    crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
                     crate::schema::jobs::leased_expected_cores_millicores
                         .eq(None::<crate::types::PositiveInteger>),
                     crate::schema::jobs::aged_lease_priority
@@ -1921,9 +2246,12 @@ async fn release_or_lose_job_lease(
                 return Ok(LeaseReleaseOutcome::Requeued());
             }
         }
+        let summary = lost_batch_summary(connection, Some(lease.worker_id)).await?;
         let lost: JobRow = diesel::update(target)
             .set((
                 crate::schema::jobs::state.eq(crate::types::JobState::WorkerLost),
+                crate::schema::jobs::summary_markdown.eq(Some(summary)),
+                crate::schema::jobs::lost_lease_terminal.eq(Some(crate::types::Tautology)),
                 crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::finished_at.eq(Some(now.get())),
                 crate::schema::jobs::updated_at.eq(now),
@@ -1964,6 +2292,7 @@ async fn release_or_lose_job_lease(
                 crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
                 crate::schema::jobs::leased_expected_memory_mib
                     .eq(None::<crate::types::PositiveInteger>),
+                crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
                 crate::schema::jobs::leased_expected_cores_millicores
                     .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
@@ -2045,6 +2374,7 @@ struct ProjectRunEligibilityRow {
     enabled: bool,
     github_repo_id: Option<crate::types::PositiveBigint>,
     installation_id: Option<crate::types::PositiveBigint>,
+    hold_bot_pull_requests: Option<crate::types::Tautology>,
 }
 
 pub async fn create_run(
@@ -2093,7 +2423,7 @@ async fn insert_run(
         .select(ProjectRunEligibilityRow::as_select())
         .load_at_most_one(connection)
         .await?;
-    match project_state {
+    let hold = match project_state {
         None => return Ok(CreateRunOutcome::ProjectNotFound),
         Some(ProjectRunEligibilityRow { enabled: false, .. }) => {
             return Ok(CreateRunOutcome::ProjectDisabled);
@@ -2108,8 +2438,17 @@ async fn insert_run(
             enabled: true,
             github_repo_id: Some(_),
             installation_id: Some(_),
-        }) => {},
-    }
+            hold_bot_pull_requests,
+        }) => hold_bot_pull_requests.is_some(),
+    };
+    let state = if hold
+        && webhook_role == crate::types::WebhookRole::Primary
+        && input.trigger.pr_sender_is_bot() == Some(true)
+    {
+        crate::types::RunState::Held
+    } else {
+        crate::types::RunState::Pending
+    };
     let now = connection.now();
     let one = crate::types::PositiveBigint::try_from(1).unwrap_or_else(|_| unreachable!());
     let run_public_id = crate::types::Uuidv7::new(now);
@@ -2129,7 +2468,7 @@ async fn insert_run(
             crate::schema::runs::pr_number.eq(input.trigger.pr_number()),
             crate::schema::runs::pr_sender_is_bot.eq(input.trigger.pr_sender_is_bot()),
             crate::schema::runs::actor.eq(&input.actor),
-            crate::schema::runs::state.eq(crate::types::RunState::Pending),
+            crate::schema::runs::state.eq(state),
             crate::schema::runs::cancel_reason.eq(None::<crate::types::RunCancelReason>),
             crate::schema::runs::version.eq(one),
             crate::schema::runs::github_check_run_id.eq(None::<crate::types::PositiveBigint>),
@@ -2198,6 +2537,143 @@ pub async fn find_matching_webhook_run(
         .into_iter()
         .next();
     Ok(run_id)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldRunLookup {
+    Commit(crate::types::Commit),
+    PullRequest(crate::types::PositiveInteger),
+}
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+pub struct HeldRun {
+    pub id: crate::types::RunId,
+    pub created_at: time::OffsetDateTime,
+}
+
+pub async fn find_held_run(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    lookup: HeldRunLookup,
+) -> Result<Option<HeldRun>, crate::Error> {
+    let mut query = crate::schema::runs::table
+        .filter(crate::schema::runs::project_id.eq(project_id))
+        .filter(crate::schema::runs::state.eq(crate::types::RunState::Held))
+        .select(HeldRun::as_select())
+        .order(crate::schema::runs::id.desc())
+        .into_boxed();
+    query = match lookup {
+        HeldRunLookup::Commit(head_sha) => query.filter(crate::schema::runs::head_sha.eq(head_sha)),
+        HeldRunLookup::PullRequest(pr_number) => {
+            query.filter(crate::schema::runs::pr_number.eq(Some(pr_number)))
+        },
+    };
+    Ok(query.load_up_to(connection, std::num::NonZeroU16::MIN).await?.into_iter().next())
+}
+
+async fn move_unstarted_run(
+    connection: &mut crate::WriteConnection<'_>,
+    row: &RunRow,
+    from: crate::types::RunState,
+    to: crate::types::RunState,
+) -> Result<(), crate::Error> {
+    assert_eq!(row.state, from);
+    let now = connection.now();
+    let next_version = next_run_version(row.version)?;
+    diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(row.id))
+            .filter(crate::schema::runs::state.eq(from))
+            .filter(crate::schema::runs::version.eq(row.version)),
+    )
+    .set((
+        crate::schema::runs::state.eq(to),
+        crate::schema::runs::version.eq(next_version),
+        crate::schema::runs::updated_at.eq(now),
+    ))
+    .execute_exact(connection, 1)
+    .await?;
+    notify_run_changed(connection, row.id).await
+}
+
+pub async fn release_held_run(
+    connection: &mut crate::WriteConnection<'_>,
+    run_id: crate::types::RunId,
+) -> Result<Option<RunWithJobs>, crate::Error> {
+    let row: Option<RunRow> = crate::schema::runs::table
+        .filter(crate::schema::runs::id.eq(run_id))
+        .filter(crate::schema::runs::state.eq(crate::types::RunState::Held))
+        .select(RunRow::as_select())
+        .for_update()
+        .load_at_most_one(connection)
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    move_unstarted_run(
+        connection,
+        &row,
+        crate::types::RunState::Held,
+        crate::types::RunState::Pending,
+    )
+    .await?;
+    let released = get_run(connection, run_id)
+        .await?
+        .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *run_id));
+    assert_eq!(released.run.lifecycle, RunLifecycle::Pending);
+    assert_eq!(released.run.priority, crate::types::ci::RunPriority::Normal);
+    assert!(released.run.activity.released_at.is_some());
+    Ok(Some(released))
+}
+
+const HOLD_RUNS_PAGE: std::num::NonZeroU16 = std::num::NonZeroU16::new(64).unwrap();
+
+pub async fn hold_pending_bot_runs(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+) -> Result<Vec<RunWithJobs>, crate::Error> {
+    let mut held = Vec::new();
+    loop {
+        let rows: Vec<RunRow> = crate::schema::runs::table
+            .filter(crate::schema::runs::project_id.eq(project_id))
+            .filter(crate::schema::runs::state.eq(crate::types::RunState::Pending))
+            .filter(
+                crate::schema::runs::trigger_event.eq(crate::types::RunTriggerEvent::PullRequest),
+            )
+            .filter(crate::schema::runs::pr_sender_is_bot.eq(Some(true)))
+            .filter(crate::schema::runs::released_at.is_null())
+            .select(RunRow::as_select())
+            .order(crate::schema::runs::id.asc())
+            .for_update()
+            .load_up_to(connection, HOLD_RUNS_PAGE)
+            .await?;
+        for row in &rows {
+            move_unstarted_run(
+                connection,
+                row,
+                crate::types::RunState::Pending,
+                crate::types::RunState::Held,
+            )
+            .await?;
+            let run = get_run(connection, row.id)
+                .await?
+                .unwrap_or_else(|| unreachable!("run {} is locked in this transaction", *row.id));
+            assert_eq!(run.run.lifecycle, RunLifecycle::Held);
+            held.push(run);
+        }
+        if rows.len() < usize::from(HOLD_RUNS_PAGE.get()) {
+            return Ok(held);
+        }
+    }
 }
 
 pub async fn find_job_by_github_check_run_id(
@@ -2571,10 +3047,9 @@ async fn apply_cancellation(
     }
     let next_version = next_run_version(run.version)?;
     let updated_run_row: RunRow = diesel::update(
-        crate::schema::runs::table.filter(crate::schema::runs::id.eq(run_id)).filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
-        ),
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_id))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED)),
     )
     .set((
         crate::schema::runs::state.eq(crate::types::RunState::Cancelled),
@@ -2672,6 +3147,27 @@ pub struct WebhookRefUpdate {
     head_sha: crate::types::Commit,
     previous_sha: Option<crate::types::Commit>,
     follows_tip: bool,
+}
+
+pub async fn record_commit_push(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    head_sha: &crate::types::Commit,
+    pusher: crate::types::CommitPusher,
+) -> Result<(), crate::Error> {
+    let now = connection.now();
+    let inserted = diesel::insert_into(crate::schema::commit_pushes::table)
+        .values((
+            crate::schema::commit_pushes::project_id.eq(project_id),
+            crate::schema::commit_pushes::head_sha.eq(head_sha),
+            crate::schema::commit_pushes::pusher.eq(pusher),
+            crate::schema::commit_pushes::recorded_at.eq(now),
+        ))
+        .on_conflict_do_nothing()
+        .execute_at_most(connection, 1)
+        .await?;
+    assert!(inserted <= 1);
+    Ok(())
 }
 
 pub async fn record_pr_human_push(
@@ -2912,7 +3408,8 @@ async fn superseded_run_ids(
             source_head
                 .field(crate::schema::github_ref_heads::ref_name)
                 .ne(default_ref)
-                .or(crate::schema::runs::state.eq(crate::types::RunState::Pending)),
+                .or(crate::schema::runs::state
+                    .eq_any([crate::types::RunState::Held, crate::types::RunState::Pending])),
         );
     let protected_refs = crate::schema::github_run_refs::table
         .filter(crate::schema::github_run_refs::run_id.eq(crate::schema::runs::id))
@@ -2936,10 +3433,7 @@ async fn superseded_run_ids(
             crate::schema::runs::webhook_role
                 .is_distinct_from(Some(crate::types::WebhookRole::Independent)),
         )
-        .filter(
-            crate::schema::runs::state
-                .eq_any([crate::types::RunState::Pending, crate::types::RunState::Running]),
-        )
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::UNFINISHED))
         .select(crate::schema::runs::id)
         .order(crate::schema::runs::id.asc())
         .load_page(connection, SUPERSEDED_RUNS_PAGE)
@@ -2956,7 +3450,14 @@ pub struct LeasedJob {
     pub lease_id: crate::types::LeaseId,
     pub lease_lane: crate::types::JobLeaseLane,
     pub lease_expires_at: time::OffsetDateTime,
-    pub assigned_cores: Option<std::num::NonZeroU32>,
+    pub budget_footprint: Option<LeasedFootprint>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeasedFootprint {
+    pub expected_memory_mib: crate::types::PositiveInteger,
+    pub expected_cores_millicores: crate::types::PositiveInteger,
+    pub assigned_cores: std::num::NonZeroU32,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3059,9 +3560,6 @@ fn run_may_receive_secrets() -> RunMayReceiveSecrets {
     )
 }
 
-const ACTIVE_RUN_STATES: [crate::types::RunState; 2] =
-    [crate::types::RunState::Pending, crate::types::RunState::Running];
-
 fn declares_secrets() -> diesel::dsl::NotEq<JobSecretNames, Vec<String>> {
     job_secret_names().ne(Vec::new())
 }
@@ -3090,7 +3588,7 @@ async fn steps_waiting_for_deploy_worker(
         )
         .filter(crate::schema::jobs::id.eq_any(&queued))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(job_ready(connection.now().get()))
         .filter(run_may_receive_secrets())
         .select(crate::schema::jobs::id)
@@ -3122,7 +3620,7 @@ pub async fn deploy_waits_begun_by(
             crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::runs::id.eq(run_id))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
         .filter(
             crate::schema::jobs::name
@@ -3148,11 +3646,11 @@ fn fuzz_lease_grace_period() -> scheduler::GracePeriod {
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
 struct EligibleJob {
     id: crate::types::JobId,
-    name: crate::types::JobName,
     kind: crate::types::JobKind,
-    required_arch: crate::types::WorkerArch,
     attempt: crate::types::NonNegativeSmallint,
     lease_id: crate::types::NonNegativeBigint,
+    #[diesel(embed)]
+    placement: crate::queries::placement::PlacementJob,
     #[diesel(embed)]
     run: RunRow,
     #[diesel(
@@ -3210,11 +3708,15 @@ struct WorkerLeaseEligibilityRow {
     budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     budget_reserved_job_id: Option<crate::types::JobId>,
     budget_reserved_skips: Option<crate::types::PositiveSmallint>,
+    code_rule: crate::types::WorkerCodeRule,
+    code_projects: Option<crate::types::ci::CodeProjects>,
+    owner_budget: Option<crate::types::WorkerOwnerBudget>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
-struct ActiveJobRow {
+pub(super) struct ActiveJobRow {
+    pub(super) worker_id: Option<crate::types::WorkerId>,
     kind: crate::types::JobKind,
     lease_lane: Option<crate::types::JobLeaseLane>,
     aged_lease_priority: Option<crate::types::ci::RunPriority>,
@@ -3224,15 +3726,65 @@ struct ActiveJobRow {
 }
 
 impl ActiveJobRow {
-    const fn effective_lane(&self) -> crate::types::JobLeaseLane {
+    pub(super) const fn effective_lane(&self) -> crate::types::JobLeaseLane {
         match self.lease_lane {
             Some(lane) => lane,
             None if self.kind.is_batch() => crate::types::JobLeaseLane::Batch,
             None => crate::types::JobLeaseLane::Build,
         }
     }
+
+    pub(super) const fn counts_against_budget(&self, has_owner_budget: bool) -> bool {
+        match self.effective_lane() {
+            crate::types::JobLeaseLane::Build => true,
+            crate::types::JobLeaseLane::Batch => has_owner_budget,
+            crate::types::JobLeaseLane::NixEval | crate::types::JobLeaseLane::CachedBuild => false,
+        }
+    }
+
+    pub(super) fn footprint(
+        &self,
+        default_memory_mib: u32,
+        default_cores_millicores: u32,
+        headroom_reported_at: time::OffsetDateTime,
+    ) -> ActiveBuildFootprint {
+        let or_default = |leased: Option<crate::types::PositiveInteger>, default: u32| {
+            leased.map_or(default, |value| {
+                u32::try_from(*value).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
+            })
+        };
+        ActiveBuildFootprint {
+            expected_memory_mib: or_default(self.leased_expected_memory_mib, default_memory_mib),
+            expected_cores_millicores: or_default(
+                self.leased_expected_cores_millicores,
+                default_cores_millicores,
+            ),
+            observed_by_headroom: self
+                .started_at
+                .is_some_and(|started| started < headroom_reported_at),
+        }
+    }
 }
 
+pub(super) async fn load_active_jobs(
+    connection: &mut crate::ReadConnection<'_>,
+    workers: &[crate::types::WorkerId],
+    limit: std::num::NonZeroU16,
+) -> Result<Vec<ActiveJobRow>, crate::Error> {
+    crate::schema::jobs::table
+        .filter(crate::schema::jobs::worker_id.eq_any(workers.iter().copied().map(Some)))
+        .filter(crate::schema::jobs::state.eq_any([
+            crate::types::JobState::Leased,
+            crate::types::JobState::Running,
+            crate::types::JobState::Stopping,
+        ]))
+        .select(ActiveJobRow::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
+const ACTIVE_JOBS_PER_WORKER_MAX: std::num::NonZeroU16 =
+    std::num::NonZeroU16::new(RUN_JOBS_MAX).unwrap();
 pub const BUDGET_CANDIDATE_SCAN_MAX: u16 = 64;
 const BUDGET_CANDIDATE_SCAN_MAX_NZ: std::num::NonZeroU16 =
     match std::num::NonZeroU16::new(BUDGET_CANDIDATE_SCAN_MAX) {
@@ -3286,6 +3838,37 @@ pub enum BudgetLeaseDecision {
     },
 }
 
+pub(super) fn budget_free(
+    budget: crate::queries::ci_workers::WorkerBudget,
+    live: scheduler::PlacementHeadroom,
+    active_builds: &[ActiveBuildFootprint],
+) -> scheduler::PlacementHeadroom {
+    let mut by_budget = scheduler::PlacementHeadroom {
+        memory_mib: budget.memory_mib_u32(),
+        cores_millicores: budget.cores_millicores_u32(),
+    };
+    let mut by_headroom = scheduler::PlacementHeadroom {
+        memory_mib: live.memory_mib.saturating_sub(budget.memory_floor_mib_u32()),
+        cores_millicores: live.cores_millicores,
+    };
+    for active in active_builds {
+        assert!(active.expected_memory_mib > 0);
+        assert!(active.expected_cores_millicores > 0);
+        let used = scheduler::PlacementHeadroom {
+            memory_mib: active.expected_memory_mib,
+            cores_millicores: active.expected_cores_millicores,
+        };
+        by_budget = by_budget.after(used);
+        if !active.observed_by_headroom {
+            by_headroom = by_headroom.after(used);
+        }
+    }
+    scheduler::PlacementHeadroom {
+        memory_mib: by_budget.memory_mib.min(by_headroom.memory_mib),
+        cores_millicores: by_budget.cores_millicores.min(by_headroom.cores_millicores),
+    }
+}
+
 #[must_use]
 pub fn select_budget_candidate(
     budget: crate::queries::ci_workers::WorkerBudget,
@@ -3319,33 +3902,22 @@ pub fn select_budget_candidate(
     }
     let budget_mem = budget.memory_mib_u32();
     let budget_cores = budget.cores_millicores_u32();
-    let mut active_mem: u32 = 0;
-    let mut active_cores: u32 = 0;
-    let mut unobserved_mem: u32 = 0;
-    let mut unobserved_cores: u32 = 0;
-    for active in active_builds {
-        assert!(active.expected_memory_mib > 0);
-        assert!(active.expected_cores_millicores > 0);
-        active_mem = active_mem.saturating_add(active.expected_memory_mib);
-        active_cores = active_cores.saturating_add(active.expected_cores_millicores);
-        if !active.observed_by_headroom {
-            unobserved_mem = unobserved_mem.saturating_add(active.expected_memory_mib);
-            unobserved_cores = unobserved_cores.saturating_add(active.expected_cores_millicores);
-        }
-    }
-    let budget_free_mem = budget_mem.saturating_sub(active_mem);
-    let budget_free_cores = budget_cores.saturating_sub(active_cores);
-    let headroom_free_mem =
-        live_memory_available_mib.saturating_sub(floor_mib).saturating_sub(unobserved_mem);
-    let headroom_free_cores = live_cores_free_millicores.saturating_sub(unobserved_cores);
-    let free_mem = budget_free_mem.min(headroom_free_mem);
-    let free_cores = budget_free_cores.min(headroom_free_cores);
+    let free = budget_free(
+        budget,
+        scheduler::PlacementHeadroom {
+            memory_mib: live_memory_available_mib,
+            cores_millicores: live_cores_free_millicores,
+        },
+        active_builds,
+    );
 
     let fits_normal = |candidate: BudgetCandidate| -> bool {
         assert!(candidate.expected_memory_mib > 0);
         assert!(candidate.expected_cores_millicores > 0);
-        candidate.expected_memory_mib <= free_mem
-            && candidate.expected_cores_millicores <= free_cores
+        free.fits(scheduler::PlacementHeadroom {
+            memory_mib: candidate.expected_memory_mib,
+            cores_millicores: candidate.expected_cores_millicores,
+        })
     };
     let is_oversized = |candidate: BudgetCandidate| -> bool {
         candidate.expected_memory_mib > budget_mem
@@ -3397,7 +3969,9 @@ const _: () = assert!(BATCH_CONCURRENCY_MAX > 0);
 const _: () = assert!(NIX_EVAL_CONCURRENCY_MAX > 0);
 const _: () = assert!(NIX_CACHED_BUILD_CONCURRENCY_MAX > 0);
 
-const LEASE_AGING_AFTER: time::Duration = time::Duration::HOUR;
+pub(super) const LEASE_AGING_AFTER_SECONDS: u64 = 3_600;
+pub(super) const LEASE_AGING_AFTER: time::Duration = time::Duration::HOUR;
+const _: () = assert!(LEASE_AGING_AFTER.whole_seconds() == 3_600);
 
 pub const NIX_ROOTED_RUNS_MAX: usize = 64;
 pub const NIX_ROOTED_RUNS_NORMAL_MAX: usize = 48;
@@ -3417,7 +3991,7 @@ const _: () = assert!(NIX_ROOTED_RUNS_NORMAL_MAX_SQL == 48);
 const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX == 16);
 const _: () = assert!(NIX_ROOTED_RUNS_LOW_MAX_SQL == 16);
 
-const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i32 {
+pub(super) const fn nix_rooted_runs_limit_sql(priority: crate::types::ci::RunPriority) -> i32 {
     match priority {
         crate::types::ci::RunPriority::High => NIX_ROOTED_RUNS_MAX_SQL,
         crate::types::ci::RunPriority::Normal => NIX_ROOTED_RUNS_NORMAL_MAX_SQL,
@@ -3522,7 +4096,7 @@ async fn find_eligible_jobs(
     let held_for_worker = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(worker_id))
-        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
+        .filter(hold_applies(connection.now().get()));
     let eligible = || {
         crate::schema::runs::table
             .inner_join(
@@ -3533,7 +4107,13 @@ async fn find_eligible_jobs(
             .filter(crate::schema::jobs::required_arch.eq(worker.arch))
             .filter(crate::schema::jobs::required_labels.is_contained_by(&worker.labels))
             .filter(job_ready(connection.now().get()))
-            .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+            .filter(crate::queries::sql_functions::worker_accepts_commit(
+                worker.code_rule,
+                worker.code_projects.as_ref(),
+                crate::schema::runs::project_id,
+                crate::schema::runs::head_sha,
+            ))
             .filter(diesel::dsl::not(diesel::dsl::exists(held_for_worker)))
             .filter(
                 deploys.into_sql::<diesel::sql_types::Bool>().and(run_may_receive_secrets()).or(
@@ -3545,7 +4125,7 @@ async fn find_eligible_jobs(
     let held_for_fallback = crate::schema::job_worker_gate_releases::table
         .filter(crate::schema::job_worker_gate_releases::job_id.eq(crate::schema::jobs::id))
         .filter(crate::schema::job_worker_gate_releases::worker_id.eq(crate::schema::workers::id))
-        .filter(crate::schema::job_worker_gate_releases::held_at.is_not_null());
+        .filter(hold_applies(connection.now().get()));
     let matching_fallback = crate::schema::workers::table
         .filter(crate::schema::workers::fallback.is_not_null())
         .filter(crate::schema::workers::status.eq(crate::types::WorkerStatus::Online))
@@ -3566,6 +4146,12 @@ async fn find_eligible_jobs(
                 .or(crate::schema::workers::cap_nix.eq(true)),
         )
         .filter(crate::schema::workers::labels.contains(deploy_labels).eq(deploys))
+        .filter(crate::queries::sql_functions::worker_accepts_commit(
+            crate::schema::workers::code_rule,
+            crate::schema::workers::code_projects,
+            crate::schema::runs::project_id,
+            crate::schema::runs::head_sha,
+        ))
         .filter(diesel::dsl::not(diesel::dsl::exists(held_for_fallback)));
     let eval_limit = diesel::dsl::case_when(
         crate::schema::runs::priority.eq(crate::types::ci::RunPriority::High),
@@ -3620,13 +4206,21 @@ async fn find_eligible_jobs(
                 .or(diesel::dsl::not(diesel::dsl::exists(matching_fallback))),
         );
     let rows = match queue {
-        LeaseQueue::AnyCi => {
-            ci.order(order)
-                .select(EligibleJob::as_select())
-                .for_update()
-                .skip_locked()
-                .load_up_to(connection, limit)
-                .await?
+        LeaseQueue::AnyCi => match lock {
+            CandidateLock::ForUpdateSkipLocked => {
+                ci.order(order)
+                    .select(EligibleJob::as_select())
+                    .for_update()
+                    .skip_locked()
+                    .load_up_to(connection, limit)
+                    .await?
+            },
+            CandidateLock::Unlocked => {
+                ci.order(order)
+                    .select(EligibleJob::as_select())
+                    .load_up_to(connection, limit)
+                    .await?
+            },
         },
         LeaseQueue::BuildOnly => match lock {
             CandidateLock::ForUpdateSkipLocked => {
@@ -3648,21 +4242,19 @@ async fn find_eligible_jobs(
         },
         LeaseQueue::NixEval => {
             assert!(worker.cap_nix_eval_jobs);
+            assert_eq!(lock, CandidateLock::Unlocked);
             ci.filter(crate::schema::jobs::kind.eq(crate::types::JobKind::NixEval))
                 .order(order)
                 .select(EligibleJob::as_select())
-                .for_update()
-                .skip_locked()
                 .load_up_to(connection, limit)
                 .await?
         },
         LeaseQueue::CachedBuild => {
             assert!(worker.cap_nix);
+            assert_eq!(lock, CandidateLock::Unlocked);
             ci.filter(cached_build_eligible)
                 .order(order)
                 .select(EligibleJob::as_select())
-                .for_update()
-                .skip_locked()
                 .load_up_to(connection, limit)
                 .await?
         },
@@ -3676,8 +4268,11 @@ async fn find_eligible_jobs(
                 .filter(crate::schema::slots::status.eq(crate::types::SlotStatus::Active))
                 .filter(crate::schema::slots::kind.eq(crate::types::BatchKind::Fuzz))
                 .filter(crate::schema::slots::ends_at.lt(min_slot_end));
+            let slot_worker =
+                crate::queries::sql_functions::slot_worker_name(crate::schema::jobs::run_id);
             let batch = eligible()
                 .filter(crate::schema::jobs::kind.eq_any(crate::types::JobKind::BATCH))
+                .filter(slot_worker.is_null().or(slot_worker.eq(worker.name.as_str())))
                 .filter(diesel::dsl::not(diesel::dsl::exists(expired_fuzz_slot)));
             if yield_to_ready_ci {
                 let ready_ci = if include_dedicated_lanes {
@@ -3710,60 +4305,24 @@ async fn find_eligible_jobs(
     Ok(rows)
 }
 
-async fn load_budget_sizes_for_candidates(
-    connection: &mut crate::WriteConnection<'_>,
-    candidates: &[&EligibleJob],
-    expected_cache: &mut crate::queries::job_resources::MultiProjectExpectedSizes,
-    prior_peaks_cache: &mut crate::queries::job_resources::JobPriorAttemptPeaks,
-) -> Result<(), crate::Error> {
-    let missing_keys: Vec<_> = candidates
-        .iter()
-        .map(|c| (c.run.project_id, c.name.clone(), c.required_arch))
-        .filter(|key| !expected_cache.contains_key(key))
-        .collect();
-    if !missing_keys.is_empty() {
-        let loaded = crate::queries::job_resources::load_expected_sizes_multi_project(
-            connection,
-            &missing_keys,
-        )
-        .await?;
-        for (key, value) in loaded {
-            expected_cache.insert(key, value);
-        }
-    }
-    let missing_retried_ids: Vec<_> = candidates
-        .iter()
-        .filter(|c| *c.attempt > 0 && !prior_peaks_cache.contains_key(&c.id))
-        .map(|c| c.id)
-        .collect();
-    if !missing_retried_ids.is_empty() {
-        let loaded = crate::queries::job_resources::load_prior_attempt_peaks(
-            connection,
-            &missing_retried_ids,
-        )
-        .await?;
-        for id in missing_retried_ids {
-            prior_peaks_cache.insert(id, loaded.get(&id).copied().unwrap_or((None, None)));
-        }
-    }
-    Ok(())
-}
-
-async fn try_lock_budget_candidate(
+async fn lock_candidate(
     connection: &mut crate::WriteConnection<'_>,
     candidate: &EligibleJob,
-) -> Result<bool, crate::Error> {
-    let locked: Option<crate::types::JobId> = crate::schema::jobs::table
+) -> Result<Option<EligibleJob>, crate::Error> {
+    crate::schema::runs::table
+        .inner_join(
+            crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
+        )
         .filter(crate::schema::jobs::id.eq(candidate.id))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
         .filter(crate::schema::jobs::lease_id.eq(candidate.lease_id))
         .filter(crate::schema::jobs::attempt.eq(candidate.attempt))
-        .select(crate::schema::jobs::id)
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
+        .select(EligibleJob::as_select())
         .for_update()
         .skip_locked()
         .load_at_most_one(connection)
-        .await?;
-    Ok(locked.is_some())
+        .await
 }
 
 async fn record_budget_reservation(
@@ -3948,11 +4507,8 @@ struct ChosenLease {
     candidate: EligibleJob,
     ceiling: crate::types::ci::RunPriority,
     assigned_lane: crate::types::JobLeaseLane,
-    budget_footprint: Option<(
-        crate::types::PositiveInteger,
-        crate::types::PositiveInteger,
-        std::num::NonZeroU32,
-    )>,
+    budget_footprint: Option<LeasedFootprint>,
+    placement: crate::types::NonEmptyText,
 }
 
 struct BudgetModeContext {
@@ -3964,6 +4520,32 @@ struct BudgetModeContext {
     max_jobs_cap: usize,
 }
 
+struct BatchRoom {
+    budget: crate::queries::ci_workers::WorkerBudget,
+    free: scheduler::PlacementHeadroom,
+    has_free_job: bool,
+}
+
+impl BatchRoom {
+    fn footprint(&self, spec: &serde_json::Value) -> Option<LeasedFootprint> {
+        let size = batch_spec_size(spec)?;
+        if !self.has_free_job || !self.free.fits(size) {
+            return None;
+        }
+        let positive = |value: u32| {
+            i32::try_from(value)
+                .ok()
+                .and_then(|value| crate::types::PositiveInteger::try_from(value).ok())
+                .unwrap_or_else(|| unreachable!("a batch size is within the budget maximums"))
+        };
+        Some(LeasedFootprint {
+            expected_memory_mib: positive(size.memory_mib),
+            expected_cores_millicores: positive(size.cores_millicores),
+            assigned_cores: self.budget.assigned_build_cores(size.cores_millicores),
+        })
+    }
+}
+
 struct BuildLaneOutcome {
     chosen: Option<ChosenLease>,
     ci_at_capacity: bool,
@@ -3971,7 +4553,7 @@ struct BuildLaneOutcome {
     batch_yield_to_ready_ci: bool,
 }
 
-fn is_hard_reservation(
+pub(super) fn is_hard_reservation(
     reservation: Option<crate::queries::ci_workers::WorkerBudgetReservation>,
 ) -> bool {
     reservation.is_some_and(|res| {
@@ -3979,28 +4561,94 @@ fn is_hard_reservation(
     })
 }
 
+fn is_promoted_by_aging(candidate: &EligibleJob, aged_cutoff: time::OffsetDateTime) -> bool {
+    candidate.queued_at < aged_cutoff
+        && candidate.run.priority > crate::types::ci::RunPriority::High
+}
+
 fn build_budget_candidate(
     candidate: &EligibleJob,
     budget: crate::queries::ci_workers::WorkerBudget,
     max_concurrency: crate::types::ci::MaxConcurrency,
     aged_cutoff: time::OffsetDateTime,
-    expected_map: &crate::queries::job_resources::MultiProjectExpectedSizes,
-    peaks_map: &crate::queries::job_resources::JobPriorAttemptPeaks,
+    sizes: &crate::queries::placement::JobSizes,
 ) -> BudgetCandidate {
-    let expected = expected_map
-        .get(&(candidate.run.project_id, candidate.name.clone(), candidate.required_arch))
-        .copied()
-        .unwrap_or_else(crate::queries::job_resources::JobExpectedSize::default_slot);
-    let (eff_mem, eff_cores) =
-        expected.resolve_for_worker(budget, max_concurrency, peaks_map.get(&candidate.id).copied());
-    let promoted_by_aging = candidate.queued_at < aged_cutoff
-        && candidate.run.priority > crate::types::ci::RunPriority::High;
+    let size = sizes.on_budget(&candidate.placement, budget, max_concurrency);
     BudgetCandidate {
         id: candidate.id,
-        expected_memory_mib: eff_mem,
-        expected_cores_millicores: eff_cores,
-        promoted_by_aging,
+        expected_memory_mib: size.memory_mib,
+        expected_cores_millicores: size.cores_millicores,
+        promoted_by_aging: is_promoted_by_aging(candidate, aged_cutoff),
     }
+}
+
+fn keep_offered_reservation(
+    round: &crate::queries::placement::Round,
+    current: Option<crate::queries::ci_workers::WorkerBudgetReservation>,
+    next: Option<crate::queries::ci_workers::WorkerBudgetReservation>,
+) -> Option<crate::queries::ci_workers::WorkerBudgetReservation> {
+    current.filter(|reservation| round.was_offered(reservation.job_id)).or(next)
+}
+
+async fn place_in_lane(
+    connection: &mut crate::WriteConnection<'_>,
+    worker_id: crate::types::WorkerId,
+    worker: &WorkerLeaseEligibilityRow,
+    active: &[ActiveJobRow],
+    queue: LeaseQueue,
+    ceiling: crate::types::ci::RunPriority,
+    assigned_lane: crate::types::JobLeaseLane,
+) -> Result<Option<ChosenLease>, crate::Error> {
+    assert!(!worker.labels.reserve_for_deploys());
+    let candidates = find_eligible_jobs(
+        connection,
+        worker_id,
+        worker,
+        queue,
+        ceiling,
+        BUDGET_CANDIDATE_SCAN_MAX_NZ,
+        CandidateLock::Unlocked,
+    )
+    .await?;
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    let lane = match queue {
+        LeaseQueue::AnyCi => crate::queries::placement::RequestLane::ByKind,
+        LeaseQueue::BuildOnly | LeaseQueue::NixEval | LeaseQueue::CachedBuild => {
+            crate::queries::placement::RequestLane::Only(assigned_lane)
+        },
+        LeaseQueue::Batch { .. } => unreachable!("batch jobs are not placed by headroom"),
+    };
+    let jobs: Vec<_> = candidates.iter().map(|candidate| &candidate.placement).collect();
+    let mut round =
+        crate::queries::placement::Round::load(connection, worker_id, active, lane, false, &jobs)
+            .await?;
+    let mut chosen = None;
+    for (index, candidate) in candidates.into_iter().enumerate() {
+        let position = crate::queries::placement::QueuePosition::at(index);
+        match round.judge(connection, &candidate.placement, candidate.queued_at, position).await? {
+            crate::queries::placement::Verdict::Offer => {},
+            crate::queries::placement::Verdict::NoRoom
+            | crate::queries::placement::Verdict::OverOwnersBudget => {
+                unreachable!("a free slot has room for one job of any size")
+            },
+            crate::queries::placement::Verdict::Take(placement) => {
+                if let Some(candidate) = lock_candidate(connection, &candidate).await? {
+                    chosen = Some(ChosenLease {
+                        candidate,
+                        ceiling,
+                        assigned_lane,
+                        budget_footprint: None,
+                        placement,
+                    });
+                    break;
+                }
+            },
+        }
+    }
+    round.record_offers(connection).await?;
+    Ok(chosen)
 }
 
 async fn lease_budget_build_candidate(
@@ -4056,27 +4704,59 @@ async fn lease_budget_build_candidate(
     let default_cores = ctx.budget.default_slot_cores_millicores(worker.max_concurrency);
     let active_builds: Vec<ActiveBuildFootprint> = active
         .iter()
-        .filter(|row| row.effective_lane() == crate::types::JobLeaseLane::Build)
-        .map(|row| ActiveBuildFootprint {
-            expected_memory_mib: row.leased_expected_memory_mib.map_or(default_mem, |v| {
-                u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
-            }),
-            expected_cores_millicores: row
-                .leased_expected_cores_millicores
-                .map_or(default_cores, |v| {
-                    u32::try_from(*v).unwrap_or_else(|_| unreachable!("PositiveInteger > 0"))
-                }),
-            observed_by_headroom: row
-                .started_at
-                .is_some_and(|started| started < ctx.headroom_reported_at),
-        })
+        .filter(|row| row.counts_against_budget(worker.owner_budget.is_some()))
+        .map(|row| row.footprint(default_mem, default_cores, ctx.headroom_reported_at))
         .collect();
     let aged_cutoff = now - LEASE_AGING_AFTER;
-    let mut expected_cache = crate::queries::job_resources::MultiProjectExpectedSizes::new();
-    let mut prior_peaks_cache = crate::queries::job_resources::JobPriorAttemptPeaks::new();
+    let jobs: Vec<_> = candidates.iter().map(|candidate| &candidate.placement).collect();
+    let mut round = crate::queries::placement::Round::load(
+        connection,
+        worker_id,
+        active,
+        crate::queries::placement::RequestLane::Only(crate::types::JobLeaseLane::Build),
+        true,
+        &jobs,
+    )
+    .await?;
+    let mut judged: usize = 0;
+    let mut placements: std::collections::BTreeMap<
+        crate::types::JobId,
+        crate::types::NonEmptyText,
+    > = std::collections::BTreeMap::new();
     for _attempt in 0..BUDGET_CLAIM_RETRIES_MAX {
+        while let Some(candidate) = candidates.get(judged) {
+            let position = crate::queries::placement::QueuePosition::at(judged);
+            let is_head = position == crate::queries::placement::QueuePosition::Head;
+            match round
+                .judge(connection, &candidate.placement, candidate.queued_at, position)
+                .await?
+            {
+                crate::queries::placement::Verdict::Offer
+                | crate::queries::placement::Verdict::OverOwnersBudget => {
+                    candidates.remove(judged);
+                },
+                crate::queries::placement::Verdict::Take(placement) => {
+                    placements.insert(candidate.id, placement);
+                    let can_start = is_head || !is_promoted_by_aging(candidate, aged_cutoff);
+                    judged += 1;
+                    if can_start {
+                        break;
+                    }
+                },
+                crate::queries::placement::Verdict::NoRoom => {
+                    let is_reserved = is_hard_reservation(ctx.current_reservation)
+                        && ctx.current_reservation.is_some_and(|res| res.job_id == candidate.id);
+                    judged += 1;
+                    if is_head && is_reserved {
+                        break;
+                    }
+                },
+            }
+        }
+        round.record_offers(connection).await?;
         if candidates.is_empty() {
-            record_budget_reservation(connection, worker_id, ctx.current_reservation, None).await?;
+            let next = keep_offered_reservation(&round, ctx.current_reservation, None);
+            record_budget_reservation(connection, worker_id, ctx.current_reservation, next).await?;
             return Ok(BuildLaneOutcome {
                 chosen: None,
                 ci_at_capacity: false,
@@ -4084,20 +4764,13 @@ async fn lease_budget_build_candidate(
                 batch_yield_to_ready_ci: true,
             });
         }
-        load_budget_sizes_for_candidates(
-            connection,
-            &[&candidates[0]],
-            &mut expected_cache,
-            &mut prior_peaks_cache,
-        )
-        .await?;
+        round.sizes.load(connection, &[&candidates[0].placement]).await?;
         let head_meta = build_budget_candidate(
             &candidates[0],
             ctx.budget,
             worker.max_concurrency,
             aged_cutoff,
-            &expected_cache,
-            &prior_peaks_cache,
+            &round.sizes,
         );
         let head_only_probe: Vec<BudgetCandidate> = std::iter::once(head_meta)
             .chain(candidates[1..].iter().map(|c| BudgetCandidate {
@@ -4127,23 +4800,15 @@ async fn lease_budget_build_candidate(
                 if head_hard_reserved || candidates.len() == 1 {
                     (head_decision, head_only_probe)
                 } else {
-                    let backfill_slice: Vec<&EligibleJob> = candidates[1..]
+                    let backfill_slice: Vec<_> = candidates[1..]
                         .iter()
-                        .filter(|c| {
-                            !(c.queued_at < aged_cutoff
-                                && c.run.priority > crate::types::ci::RunPriority::High)
-                        })
+                        .filter(|c| !is_promoted_by_aging(c, aged_cutoff))
+                        .map(|c| &c.placement)
                         .collect();
                     if backfill_slice.is_empty() {
                         (head_decision, head_only_probe)
                     } else {
-                        load_budget_sizes_for_candidates(
-                            connection,
-                            &backfill_slice,
-                            &mut expected_cache,
-                            &mut prior_peaks_cache,
-                        )
-                        .await?;
+                        round.sizes.load(connection, &backfill_slice).await?;
                         let full_candidates: Vec<BudgetCandidate> = candidates
                             .iter()
                             .map(|c| {
@@ -4152,8 +4817,7 @@ async fn lease_budget_build_candidate(
                                     ctx.budget,
                                     worker.max_concurrency,
                                     aged_cutoff,
-                                    &expected_cache,
-                                    &prior_peaks_cache,
+                                    &round.sizes,
                                 )
                             })
                             .collect();
@@ -4183,6 +4847,8 @@ async fn lease_budget_build_candidate(
                 });
             },
             BudgetLeaseDecision::AtCapacity { next_reservation } => {
+                let next_reservation =
+                    keep_offered_reservation(&round, ctx.current_reservation, next_reservation);
                 record_budget_reservation(
                     connection,
                     worker_id,
@@ -4198,10 +4864,17 @@ async fn lease_budget_build_candidate(
                 });
             },
             BudgetLeaseDecision::Lease { index, next_reservation } => {
-                if !try_lock_budget_candidate(connection, &candidates[index]).await? {
+                assert!(index < judged, "a budget lease must have been judged against its peers");
+                let Some(candidate) = lock_candidate(connection, &candidates[index]).await? else {
                     candidates.remove(index);
+                    judged -= 1;
                     continue;
-                }
+                };
+                let placement = placements.remove(&candidate.id).unwrap_or_else(|| {
+                    unreachable!("the budget and the placement round agree on what has room")
+                });
+                let next_reservation =
+                    keep_offered_reservation(&round, ctx.current_reservation, next_reservation);
                 record_budget_reservation(
                     connection,
                     worker_id,
@@ -4210,7 +4883,6 @@ async fn lease_budget_build_candidate(
                 )
                 .await?;
                 let picked = budget_candidates[index];
-                let candidate = candidates.swap_remove(index);
                 let max_mem =
                     u32::try_from(crate::queries::ci_workers::WORKER_BUDGET_MEMORY_MIB_MAX)
                         .unwrap_or_else(|_| unreachable!("budget memory max fits u32"));
@@ -4234,7 +4906,12 @@ async fn lease_budget_build_candidate(
                         candidate,
                         ceiling,
                         assigned_lane: crate::types::JobLeaseLane::Build,
-                        budget_footprint: Some((mem_pos, cores_pos, assigned_cores)),
+                        budget_footprint: Some(LeasedFootprint {
+                            expected_memory_mib: mem_pos,
+                            expected_cores_millicores: cores_pos,
+                            assigned_cores,
+                        }),
+                        placement,
                     }),
                     ci_at_capacity: false,
                     allow_batch: true,
@@ -4274,17 +4951,7 @@ async fn lease_job_inner(
     {
         return Ok(LeaseJobOutcome::WorkerNotEligible);
     }
-    let active_states = [
-        crate::types::JobState::Leased,
-        crate::types::JobState::Running,
-        crate::types::JobState::Stopping,
-    ];
-    let active: Vec<ActiveJobRow> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::worker_id.eq(Some(worker_id)))
-        .filter(crate::schema::jobs::state.eq_any(active_states))
-        .select(ActiveJobRow::as_select())
-        .load_at_most(connection, RUN_JOBS_MAX)
-        .await?;
+    let active = load_active_jobs(connection, &[worker_id], ACTIVE_JOBS_PER_WORKER_MAX).await?;
 
     let (chosen, at_capacity) = match lane {
         LeaseRequestLane::NixEval => {
@@ -4303,15 +4970,16 @@ async fn lease_job_inner(
                 &active,
                 crate::types::JobLeaseLane::NixEval,
             );
-            let chosen =
-                find_eligible_job(connection, worker_id, &worker, LeaseQueue::NixEval, ceiling)
-                    .await?
-                    .map(|candidate| ChosenLease {
-                        candidate,
-                        ceiling,
-                        assigned_lane: crate::types::JobLeaseLane::NixEval,
-                        budget_footprint: None,
-                    });
+            let chosen = place_in_lane(
+                connection,
+                worker_id,
+                &worker,
+                &active,
+                LeaseQueue::NixEval,
+                ceiling,
+                crate::types::JobLeaseLane::NixEval,
+            )
+            .await?;
             (chosen, false)
         },
         LeaseRequestLane::CachedBuild => {
@@ -4330,15 +4998,16 @@ async fn lease_job_inner(
                 &active,
                 crate::types::JobLeaseLane::CachedBuild,
             );
-            let chosen =
-                find_eligible_job(connection, worker_id, &worker, LeaseQueue::CachedBuild, ceiling)
-                    .await?
-                    .map(|candidate| ChosenLease {
-                        candidate,
-                        ceiling,
-                        assigned_lane: crate::types::JobLeaseLane::CachedBuild,
-                        budget_footprint: None,
-                    });
+            let chosen = place_in_lane(
+                connection,
+                worker_id,
+                &worker,
+                &active,
+                LeaseQueue::CachedBuild,
+                ceiling,
+                crate::types::JobLeaseLane::CachedBuild,
+            )
+            .await?;
             (chosen, false)
         },
         LeaseRequestLane::Any | LeaseRequestLane::Build => {
@@ -4419,6 +5088,32 @@ async fn lease_job_inner(
                 None
             };
 
+            let has_owner_budget = worker.owner_budget.is_some();
+            let batch_room = budget_mode.map(|(budget, live_cores, live_mem, reported_at, _)| {
+                let footprints: Vec<ActiveBuildFootprint> = active
+                    .iter()
+                    .filter(|row| row.counts_against_budget(has_owner_budget))
+                    .map(|row| {
+                        row.footprint(
+                            budget.default_slot_memory_mib(worker.max_concurrency),
+                            budget.default_slot_cores_millicores(worker.max_concurrency),
+                            reported_at,
+                        )
+                    })
+                    .collect();
+                let live = scheduler::PlacementHeadroom {
+                    memory_mib: live_mem,
+                    cores_millicores: live_cores,
+                };
+                BatchRoom {
+                    budget,
+                    free: budget_free(budget, live, &footprints),
+                    has_free_job: footprints.len() < usize::from(budget.max_jobs_u16()),
+                }
+            });
+            let budgeted_leases =
+                active.iter().filter(|row| row.counts_against_budget(has_owner_budget)).count();
+
             let build_outcome = if let Some((
                 budget,
                 live_cores,
@@ -4437,7 +5132,7 @@ async fn lease_job_inner(
                     worker_id,
                     &worker,
                     &active,
-                    active_ci_leases,
+                    budgeted_leases,
                     BudgetModeContext {
                         budget,
                         live_cores,
@@ -4451,17 +5146,16 @@ async fn lease_job_inner(
                 .await?
             } else {
                 let has_ci_capacity = active_ci_leases < ci_limit;
-                let chosen = if has_ci_capacity {
-                    let ceiling = aging_ceiling(
-                        worker.last_ci_lease_promoted.is_some(),
-                        &active,
-                        crate::types::JobLeaseLane::Build,
-                    );
-                    let ci_queue = if include_dedicated_lanes {
-                        LeaseQueue::AnyCi
-                    } else {
-                        LeaseQueue::BuildOnly
-                    };
+                let ceiling = aging_ceiling(
+                    worker.last_ci_lease_promoted.is_some(),
+                    &active,
+                    crate::types::JobLeaseLane::Build,
+                );
+                let ci_queue =
+                    if include_dedicated_lanes { LeaseQueue::AnyCi } else { LeaseQueue::BuildOnly };
+                let chosen = if !has_ci_capacity {
+                    None
+                } else if worker.labels.reserve_for_deploys() {
                     loop {
                         let Some(candidate) =
                             find_eligible_job(connection, worker_id, &worker, ci_queue, ceiling)
@@ -4469,14 +5163,15 @@ async fn lease_job_inner(
                         else {
                             break None;
                         };
-                        if !worker.labels.reserve_for_deploys()
-                            || candidate.run.trigger_event != crate::types::RunTriggerEvent::Push
-                        {
+                        if candidate.run.trigger_event != crate::types::RunTriggerEvent::Push {
                             break Some(ChosenLease {
                                 candidate,
                                 ceiling,
                                 assigned_lane: crate::types::JobLeaseLane::Build,
                                 budget_footprint: None,
+                                placement: crate::queries::placement::note(
+                                    "deploy worker".to_owned(),
+                                ),
                             });
                         }
                         let replacement: Option<crate::types::RunId> = crate::schema::jobs::table
@@ -4492,6 +5187,9 @@ async fn lease_job_inner(
                                 ceiling,
                                 assigned_lane: crate::types::JobLeaseLane::Build,
                                 budget_footprint: None,
+                                placement: crate::queries::placement::note(
+                                    "deploy worker".to_owned(),
+                                ),
                             });
                         };
                         replaced
@@ -4501,7 +5199,16 @@ async fn lease_job_inner(
                         }
                     }
                 } else {
-                    None
+                    place_in_lane(
+                        connection,
+                        worker_id,
+                        &worker,
+                        &active,
+                        ci_queue,
+                        ceiling,
+                        crate::types::JobLeaseLane::Build,
+                    )
+                    .await?
                 };
                 BuildLaneOutcome {
                     chosen,
@@ -4516,13 +5223,14 @@ async fn lease_job_inner(
                 allow_batch,
                 batch_yield_to_ready_ci,
             } = build_outcome;
-            if allow_batch && chosen.is_none() && has_batch_capacity {
+            let may_take_batch = allow_batch && chosen.is_none() && has_batch_capacity;
+            if may_take_batch && (batch_room.is_some() || !has_owner_budget) {
                 let ceiling = aging_ceiling(
                     worker.last_batch_lease_promoted.is_some(),
                     &active,
                     crate::types::JobLeaseLane::Batch,
                 );
-                chosen = find_eligible_job(
+                let candidate = find_eligible_job(
                     connection,
                     worker_id,
                     &worker,
@@ -4532,34 +5240,59 @@ async fn lease_job_inner(
                     },
                     ceiling,
                 )
-                .await?
-                .map(|candidate| ChosenLease {
-                    candidate,
-                    ceiling,
-                    assigned_lane: crate::types::JobLeaseLane::Batch,
-                    budget_footprint: None,
-                });
+                .await?;
+                if let Some(candidate) = candidate {
+                    let footprint = match batch_room.filter(|_| has_owner_budget) {
+                        Some(room) => {
+                            let spec = crate::schema::jobs::table
+                                .find(candidate.id)
+                                .select(JobSpecRow::as_select())
+                                .load_one(connection)
+                                .await?
+                                .spec_json;
+                            let Some(footprint) = room.footprint(&spec) else {
+                                return Ok(if ci_at_capacity {
+                                    LeaseJobOutcome::AtCapacity
+                                } else {
+                                    LeaseJobOutcome::NoEligibleJob
+                                });
+                            };
+                            Some(footprint)
+                        },
+                        None => None,
+                    };
+                    let why = if candidate.placement.slot_worker.is_some() {
+                        "its slot names this worker"
+                    } else {
+                        "first able batch worker"
+                    };
+                    chosen = Some(ChosenLease {
+                        candidate,
+                        ceiling,
+                        assigned_lane: crate::types::JobLeaseLane::Batch,
+                        budget_footprint: footprint,
+                        placement: crate::queries::placement::note(why.to_owned()),
+                    });
+                }
             }
             (chosen, ci_at_capacity)
         },
     };
 
-    let Some(ChosenLease { candidate, ceiling, assigned_lane, budget_footprint }) = chosen else {
+    let Some(ChosenLease { candidate, ceiling, assigned_lane, budget_footprint, placement }) =
+        chosen
+    else {
         if at_capacity {
             return Ok(LeaseJobOutcome::AtCapacity);
         }
         return Ok(LeaseJobOutcome::NoEligibleJob);
     };
-    let (leased_expected_mem, leased_expected_cores, assigned_cores) = match budget_footprint {
-        Some((mem, cores, assigned)) => (Some(mem), Some(cores), Some(assigned)),
-        None => (None, None, None),
-    };
+    let leased_expected_mem = budget_footprint.map(|footprint| footprint.expected_memory_mib);
+    let leased_expected_cores =
+        budget_footprint.map(|footprint| footprint.expected_cores_millicores);
 
     let run_row = candidate.run;
-    assert!(matches!(
-        run_row.state,
-        crate::types::RunState::Pending | crate::types::RunState::Running
-    ));
+    assert!(crate::types::RunState::ACTIVE.contains(&run_row.state));
     let leased_spec = if candidate.kind == crate::types::JobKind::Fuzz {
         let active_slot: Option<ActiveFuzzSlotWindow> = crate::schema::slots::table
             .filter(crate::schema::slots::run_id.eq(Some(run_row.id)))
@@ -4660,6 +5393,9 @@ async fn lease_job_inner(
                 crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
                 crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
                 crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
+                crate::schema::jobs::placement.eq(Some(&placement)),
+                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
                 crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
@@ -4679,6 +5415,9 @@ async fn lease_job_inner(
                 crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
                 crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
                 crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
+                crate::schema::jobs::placement.eq(Some(&placement)),
+                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::lease_id.eq(next_lease_stored),
                 crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
                 crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
@@ -4696,6 +5435,7 @@ async fn lease_job_inner(
     assert_eq!(job.run_id, run_row.id);
     assert_eq!(job.required_arch, worker.arch);
     assert!(worker.labels.contains_all(&job.required_labels));
+    assert!(job.placement.is_some());
     assert_eq!(worker.labels.reserve_for_deploys(), job.is_deploy());
     assert!(assigned_lane.allows_kind(job.kind));
     if lane == LeaseRequestLane::NixEval {
@@ -4722,7 +5462,7 @@ async fn lease_job_inner(
         lease_id: next_lease_id,
         lease_lane: assigned_lane,
         lease_expires_at,
-        assigned_cores,
+        budget_footprint,
     })))
 }
 
@@ -5014,6 +5754,14 @@ pub async fn report_eval_jobs(
         .order(crate::schema::jobs::id.asc())
         .load_at_most(connection, RUN_JOBS_MAX)
         .await?;
+    let mut labelled_jobs = new_jobs.to_vec();
+    for job in &mut labelled_jobs {
+        let Ok(labels) = job.required_labels.merge_unique(&eval_row.required_labels) else {
+            return Ok(ReportEvalJobsOutcome::InvalidDag);
+        };
+        job.required_labels = labels;
+    }
+    let new_jobs = labelled_jobs.as_slice();
     let existing_rows = match match_idempotent_eval_jobs(existing_rows, &eval_row.name, new_jobs)? {
         Ok(matched) => {
             let run = RunRecord::from_row(run_row)?;
@@ -5052,6 +5800,9 @@ pub enum JobCompletion {
     InfraFailed {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+    NetworkFailed {
+        summary_markdown: crate::types::SummaryMarkdown,
+    },
     Incomplete {
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
@@ -5059,6 +5810,12 @@ pub enum JobCompletion {
         exit_code: Option<i32>,
         summary_markdown: Option<crate::types::SummaryMarkdown>,
     },
+}
+
+impl JobCompletion {
+    const fn is_infrastructure(&self) -> bool {
+        matches!(self, Self::InfraFailed { .. } | Self::NetworkFailed { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5173,7 +5930,7 @@ async fn try_requeue_job(
     resources: Option<&JobAttemptResourceReport>,
 ) -> Result<Option<CompleteJobOutcome>, crate::Error> {
     let now = connection.now();
-    let infrastructure = matches!(completion, JobCompletion::InfraFailed { .. });
+    let infrastructure = completion.is_infrastructure();
     let prior_started_at: Option<time::OffsetDateTime> = if !infrastructure
         && resources.is_none_or(|report| report.usage.wall_time_ms().is_none())
     {
@@ -5227,6 +5984,7 @@ async fn try_requeue_job(
         crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
         crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
         crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
+        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
         crate::schema::jobs::leased_expected_cores_millicores
             .eq(None::<crate::types::PositiveInteger>),
         crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
@@ -5245,7 +6003,7 @@ async fn try_requeue_job(
     let job = JobRecord::from_row(requeued)?;
     assert_eq!(job.id, job_id);
     assert_eq!(job.run_id, run_row.id);
-    assert_eq!(run_row.state, crate::types::RunState::Running);
+    assert!(run_row.state.is_started());
     assert!(*job.attempt > 0);
     assert!(*job.attempt < job.max_attempts.get());
     assert!(infrastructure || is_ci_toml_step(job.kind, job.spec_json.as_value()));
@@ -5348,18 +6106,20 @@ pub async fn complete_job_with_summary(
         JobCompletion::Failed { .. }
             | JobCompletion::TimedOut { .. }
             | JobCompletion::InfraFailed { .. }
+            | JobCompletion::NetworkFailed { .. }
     ) && let Some(requeued) =
         try_requeue_job(connection, &run_row, worker_id, job_id, lease_id, completion, resources)
             .await?
     {
         return Ok(requeued);
     }
-    let (summary_json, root_flake_has_x86_64_linux_checks) =
-        if matches!(completion, JobCompletion::InfraFailed { .. }) {
-            (None, None)
-        } else {
-            (summary_json, root_flake_has_x86_64_linux_checks)
-        };
+    let (summary_json, root_flake_has_x86_64_linux_checks) = if completion.is_infrastructure() {
+        (None, None)
+    } else {
+        (summary_json, root_flake_has_x86_64_linux_checks)
+    };
+    let network_failure = matches!(completion, JobCompletion::NetworkFailed { .. })
+        .then_some(crate::types::Tautology);
     let infra_summary;
     let (target_state, exit_code, summary_markdown, allowed_states, required_kind): (
         crate::types::JobState,
@@ -5385,6 +6145,17 @@ pub async fn complete_job_with_summary(
                 None,
             )
         },
+        JobCompletion::NetworkFailed { summary_markdown } => (
+            crate::types::JobState::WorkerLost,
+            None,
+            Some(summary_markdown),
+            &[
+                crate::types::JobState::Leased,
+                crate::types::JobState::Running,
+                crate::types::JobState::Stopping,
+            ],
+            None,
+        ),
         JobCompletion::Succeeded { summary_markdown } => (
             crate::types::JobState::Succeeded,
             Some(0),
@@ -5465,6 +6236,7 @@ pub async fn complete_job_with_summary(
         crate::schema::jobs::exit_code.eq(exit_code),
         crate::schema::jobs::summary_markdown.eq(summary_markdown),
         summary_json.map(|value| crate::schema::jobs::summary_json.eq(value)),
+        crate::schema::jobs::network_failure.eq(network_failure),
         crate::schema::jobs::updated_at.eq(now),
     ))
     .returning(JobRow::as_select())
@@ -5722,9 +6494,13 @@ async fn record_job_gate_release(
         let next_raw = (*row.release_count).saturating_add(1);
         let next_count = crate::types::PositiveSmallint::try_from(next_raw)
             .unwrap_or_else(|_| unreachable!("incremented positive smallint stays positive"));
-        let next_held_at =
-            if next_raw >= GATE_RELEASE_HOLD_AFTER { row.held_at.or(Some(now)) } else { None };
-        assert_eq!(next_raw >= GATE_RELEASE_HOLD_AFTER, next_held_at.is_some());
+        let (next_held_at, next_held_until) = match gate.stop() {
+            GateStop::Shed => (Some(now), Some(now + shed_hold(next_count))),
+            GateStop::Everything if next_raw >= GATE_RELEASE_HOLD_AFTER => {
+                (row.held_at.or(Some(now)), None)
+            },
+            GateStop::Everything => (None, None),
+        };
         if let Some(held_at) = next_held_at {
             assert!(held_at <= now);
         }
@@ -5738,6 +6514,7 @@ async fn record_job_gate_release(
             crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
             crate::schema::job_worker_gate_releases::release_count.eq(next_count),
             crate::schema::job_worker_gate_releases::held_at.eq(next_held_at),
+            crate::schema::job_worker_gate_releases::held_until.eq(next_held_until),
             crate::schema::job_worker_gate_releases::baseline_disk_free_mib
                 .eq(baseline_disk_free_mib),
             crate::schema::job_worker_gate_releases::updated_at.eq(now),
@@ -5747,6 +6524,10 @@ async fn record_job_gate_release(
     } else {
         let first = crate::types::PositiveSmallint::try_from(1_i16)
             .unwrap_or_else(|_| unreachable!("1 is positive"));
+        let (held_at, held_until) = match gate.stop() {
+            GateStop::Shed => (Some(now), Some(now + shed_hold(first))),
+            GateStop::Everything => (None, None),
+        };
         diesel::insert_into(crate::schema::job_worker_gate_releases::table)
             .values((
                 crate::schema::job_worker_gate_releases::job_id.eq(job_id),
@@ -5754,7 +6535,8 @@ async fn record_job_gate_release(
                 crate::schema::job_worker_gate_releases::gate_kind.eq(gate.kind()),
                 crate::schema::job_worker_gate_releases::reason.eq(gate.reason()),
                 crate::schema::job_worker_gate_releases::release_count.eq(first),
-                crate::schema::job_worker_gate_releases::held_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::job_worker_gate_releases::held_at.eq(held_at),
+                crate::schema::job_worker_gate_releases::held_until.eq(held_until),
                 crate::schema::job_worker_gate_releases::baseline_disk_free_mib
                     .eq(baseline_disk_free_mib),
                 crate::schema::job_worker_gate_releases::updated_at.eq(now),
@@ -5797,10 +6579,9 @@ pub async fn release_lease_with_gate(
     let active_lease_lane = active_row.lease_lane;
     let active_require_build_slot = active_row.require_build_slot;
     let active = JobRecord::from_row(active_row)?;
-    assert_eq!(
-        run_row.state,
-        crate::types::RunState::Running,
-        "active lease for job {} must belong to a running run",
+    assert!(
+        run_row.state.is_started(),
+        "active lease for job {} must belong to a started run",
         *job_id,
     );
     assert!(*active.attempt > 0, "active lease must have positive attempt");
@@ -5820,6 +6601,11 @@ pub async fn release_lease_with_gate(
     {
         return Ok(ReleaseLeaseOutcome::RefundUnsupported);
     }
+    let is_shed = gate_release.is_some_and(|gate| gate.stop() == GateStop::Shed);
+    assert!(
+        !is_shed || mode == ReleaseLeaseMode::ConsumeAttempt,
+        "a shed job names no other reason for its release"
+    );
     let requeue_plan = if active.lifecycle.state() == crate::types::JobState::Stopping {
         None
     } else {
@@ -5836,7 +6622,13 @@ pub async fn release_lease_with_gate(
                 Some((previous_attempt, active.max_attempts, next_require_build_slot))
             },
             ReleaseLeaseMode::ConsumeAttempt => {
-                let needed = (*active.attempt).saturating_add(1).max(active.max_attempts.get());
+                let given_back = i16::from(is_shed);
+                let limit = active
+                    .max_attempts
+                    .get()
+                    .saturating_add(given_back)
+                    .min(crate::types::ci::JOB_MAX_ATTEMPTS_MAX);
+                let needed = (*active.attempt).saturating_add(1).max(limit);
                 crate::types::ci::MaxAttempts::try_new(needed).ok().map(|next_max_attempts| {
                     (active.attempt, next_max_attempts, active_require_build_slot)
                 })
@@ -5861,6 +6653,7 @@ pub async fn release_lease_with_gate(
                 crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
                 crate::schema::jobs::leased_expected_memory_mib
                     .eq(None::<crate::types::PositiveInteger>),
+                crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
                 crate::schema::jobs::leased_expected_cores_millicores
                     .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::require_build_slot.eq(next_require_build_slot),
@@ -5985,6 +6778,7 @@ pub async fn release_unstarted_lease(
             crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
             crate::schema::jobs::leased_expected_memory_mib
                 .eq(None::<crate::types::PositiveInteger>),
+            crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
             crate::schema::jobs::leased_expected_cores_millicores
                 .eq(None::<crate::types::PositiveInteger>),
             crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
@@ -6068,7 +6862,7 @@ pub async fn expire_lease(
         .for_update()
         .load_one(connection)
         .await?;
-    if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+    if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
         return Ok(ExpireLeaseOutcome::NotExpiredOrStale);
     }
     let row: Option<JobRow> = crate::schema::jobs::table
@@ -6187,7 +6981,7 @@ pub async fn expire_stale_leases_detailed(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let job_ids: Vec<crate::types::JobId> = expected_leases.keys().copied().collect();
@@ -6343,7 +7137,7 @@ pub async fn refuse_steps_without_secrets(
             crate::schema::jobs::table.on(crate::schema::jobs::run_id.eq(crate::schema::runs::id)),
         )
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued))
-        .filter(crate::schema::runs::state.eq_any(ACTIVE_RUN_STATES))
+        .filter(crate::schema::runs::state.eq_any(crate::types::RunState::ACTIVE))
         .filter(declares_secrets())
         .filter(diesel::dsl::not(run_may_receive_secrets()))
         .filter(job_ready(connection.now().get()))
@@ -6368,7 +7162,7 @@ pub async fn refuse_steps_without_secrets(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let rows: Vec<JobRow> = crate::schema::jobs::table
@@ -6531,7 +7325,7 @@ pub(crate) async fn release_worker_leases(
             .for_update()
             .load_one(connection)
             .await?;
-        if !ACTIVE_RUN_STATES.contains(&run_row.state) {
+        if !crate::types::RunState::ACTIVE.contains(&run_row.state) {
             continue;
         }
         let jobs: Vec<WorkerActiveJobRow> = crate::schema::jobs::table
@@ -6812,6 +7606,7 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::max_attempts.eq(next_max),
                 crate::schema::jobs::lost_on_workers.eq(None::<crate::types::ci::LostWorkers>),
                 crate::schema::jobs::lost_lease_terminal.eq(None::<crate::types::Tautology>),
+                crate::schema::jobs::network_failure.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
                 crate::schema::jobs::condition_skipped.eq(None::<crate::types::Tautology>),
                 crate::schema::jobs::replaced_by_run_id.eq(None::<crate::types::RunId>),
@@ -6819,6 +7614,9 @@ impl<'a> RerunPlan<'a> {
                 crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
                 crate::schema::jobs::leased_expected_memory_mib
                     .eq(None::<crate::types::PositiveInteger>),
+                crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
+                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
+                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
                 crate::schema::jobs::leased_expected_cores_millicores
                     .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
@@ -6854,7 +7652,7 @@ async fn reopen_terminal_run_locked(
     let now = connection.now();
     let next_version = next_run_version(run_row.version)?;
     let reopened_state = if run_row.started_at.is_some() {
-        crate::types::RunState::Running
+        crate::types::RunState::Waiting
     } else {
         crate::types::RunState::Pending
     };
@@ -7368,7 +8166,7 @@ async fn reconcile_run_state_locked(
     let trigger_event = run_row.trigger_event;
     let next_version = next_run_version(run_row.version)?;
     let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
-    if run_row.state != crate::types::RunState::Running {
+    if !run_row.state.is_started() {
         assert_ne!(
             run_row.state,
             crate::types::RunState::Succeeded,
@@ -7474,7 +8272,7 @@ async fn reconcile_run_state_locked(
         let updated: RunRow = diesel::update(
             crate::schema::runs::table
                 .filter(crate::schema::runs::id.eq(run_id))
-                .filter(crate::schema::runs::state.eq(crate::types::RunState::Running))
+                .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
                 .filter(crate::schema::runs::version.eq(run_row.version)),
         )
         .set((
@@ -7493,7 +8291,7 @@ async fn reconcile_run_state_locked(
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
             .filter(crate::schema::runs::id.eq(run_id))
-            .filter(crate::schema::runs::state.eq(crate::types::RunState::Running))
+            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
             .filter(crate::schema::runs::version.eq(run_row.version)),
     )
     .set((

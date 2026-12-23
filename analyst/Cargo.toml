@@ -2,11 +2,14 @@
 name = "garimpo-analyst"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Pull-based runner that lets a subscription's agent analyze a project for garimpo"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
 
 [dependencies]
+base64 = { workspace = true }
+getrandom = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true }
 rustix = { workspace = true, features = ["process"] }

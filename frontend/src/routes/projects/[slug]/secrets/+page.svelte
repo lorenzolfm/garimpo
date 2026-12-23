@@ -187,6 +187,18 @@
         <code class="font-mono text-fg-primary">refs/heads/main</code> overrides
         <code class="font-mono text-fg-primary">refs/heads/*</code>).
       </li>
+      <li>
+        Secret-bearing steps run only on Linux workers started with
+        <code class="font-mono text-fg-primary">--label deploy</code>, isolated from ordinary jobs
+        and Garimpo caches.
+        <a
+          href="/machines?pair=1&preset=deploy"
+          class="font-medium text-accent underline underline-offset-2 hover:text-accent-hover"
+        >
+          Pair a deploy worker
+        </a>
+        on Machines.
+      </li>
     </ul>
   </SurfaceCard>
 

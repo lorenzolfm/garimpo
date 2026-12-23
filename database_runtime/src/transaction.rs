@@ -12,16 +12,26 @@ pub const ATTEMPTS_MAX: u8 = 10;
 
 const _: () = assert!(ATTEMPTS_MAX >= 1);
 
-const PAUSE_STEP_MICROSECONDS: u64 = 10_000;
+const PAUSE_FIRST_MICROSECONDS: u64 = 10_000;
 
-const PAUSE_STEP: std::time::Duration = std::time::Duration::from_micros(PAUSE_STEP_MICROSECONDS);
+const PAUSE_LONGEST_MICROSECONDS: u64 = 500_000;
 
-#[expect(clippy::as_conversions, reason = "a u8 to a u32, which widens, as `From` isn't const")]
-const fn pause_max(attempt: u8) -> std::time::Duration {
-    match PAUSE_STEP.checked_mul(attempt as u32 + 1) {
-        Some(pause) => pause,
-        None => unreachable!(),
+const _: () = assert!(PAUSE_FIRST_MICROSECONDS > 0);
+const _: () = assert!(PAUSE_FIRST_MICROSECONDS <= PAUSE_LONGEST_MICROSECONDS);
+
+const fn pause_least_microseconds(attempt: u8) -> u64 {
+    assert!(attempt >= 1);
+    let mut pause = PAUSE_FIRST_MICROSECONDS;
+    let mut doubled = 1;
+    while doubled < attempt && pause < PAUSE_LONGEST_MICROSECONDS {
+        pause *= 2;
+        doubled += 1;
     }
+    if pause < PAUSE_LONGEST_MICROSECONDS { pause } else { PAUSE_LONGEST_MICROSECONDS }
+}
+
+const fn pause_max(attempt: u8) -> std::time::Duration {
+    std::time::Duration::from_micros(pause_least_microseconds(attempt) * 2)
 }
 
 const PAUSES_MAX: std::time::Duration = {
@@ -49,10 +59,9 @@ pub const ATTEMPTS_END_WITHIN: std::time::Duration =
 
 fn pause_after(attempt: u8) -> std::time::Duration {
     assert!((1..ATTEMPTS_MAX).contains(&attempt), "no pause after attempt {attempt}");
-    let step = PAUSE_STEP * u32::from(attempt);
+    let least = pause_least_microseconds(attempt);
     let random = std::hash::BuildHasher::hash_one(&std::hash::RandomState::new(), attempt);
-    let jitter = std::time::Duration::from_micros(random % PAUSE_STEP_MICROSECONDS);
-    let pause = step + jitter;
+    let pause = std::time::Duration::from_micros(least + random % least);
     assert!(pause < pause_max(attempt), "{pause:?}");
     pause
 }
@@ -284,8 +293,13 @@ pub(crate) async fn run<M: Mode, T>(
         match outcome {
             Attempt::Done(result) => return result,
             Attempt::Retry(failure) => {
-                span.record("error.type", crate::call::ErrorType::SerializationFailure.name());
-                span.record("db.response.status_code", "40001");
+                let (error_type, status_code) = if failure.is_deadlock() {
+                    (crate::call::ErrorType::Deadlock, "40P01")
+                } else {
+                    (crate::call::ErrorType::SerializationFailure, "40001")
+                };
+                span.record("error.type", error_type.name());
+                span.record("db.response.status_code", status_code);
                 span.record("otel.status_code", "error");
                 metrics.serialization_failure::<M>();
                 if attempt == ATTEMPTS_MAX {
@@ -304,6 +318,7 @@ async fn commit<T>(
     result: Result<T, crate::Error>,
 ) -> Attempt<T> {
     if let Err(error) = diesel_async::AnsiTransactionManager::commit_transaction(connection).await {
+        let error = crate::error::deadlock_as_serialization_failure(error);
         let error = match error {
             diesel::result::Error::DatabaseError(
                 diesel::result::DatabaseErrorKind::SerializationFailure
@@ -335,15 +350,16 @@ fn transaction_depth(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn a_pause_is_ten_milliseconds_an_attempt_and_less_than_ten_more() {
-        for attempt in 1..crate::ATTEMPTS_MAX {
-            let step = std::time::Duration::from_millis(10) * u32::from(attempt);
+    fn a_pause_doubles_from_ten_to_500_milliseconds_and_jitters_by_up_to_as_much_again() {
+        let steps = [10, 20, 40, 80, 160, 320, 500, 500, 500].map(std::time::Duration::from_millis);
+        assert_eq!(steps.len(), usize::from(crate::ATTEMPTS_MAX) - 1);
+        for (attempt, step) in (1..).zip(steps) {
             let pauses: std::collections::BTreeSet<_> =
                 (0..100).map(|_| crate::transaction::pause_after(attempt)).collect();
             assert!(pauses.len() > 1, "attempt {attempt}: no jitter in {pauses:?}");
             for pause in pauses {
                 assert!(pause >= step, "attempt {attempt}: {pause:?}");
-                assert!(pause < step + std::time::Duration::from_millis(10), "{pause:?}");
+                assert!(pause < step * 2, "attempt {attempt}: {pause:?}");
             }
         }
     }
@@ -361,12 +377,12 @@ mod tests {
     }
 
     #[test]
-    fn ten_attempts_take_a_hundred_seconds_at_most_and_their_pauses_540_milliseconds() {
+    fn ten_attempts_take_a_hundred_seconds_at_most_and_their_pauses_4260_milliseconds() {
         assert_eq!(crate::ATTEMPTS_MAX, 10);
-        assert_eq!(crate::transaction::PAUSES_MAX, std::time::Duration::from_millis(540));
+        assert_eq!(crate::transaction::PAUSES_MAX, std::time::Duration::from_millis(4_260));
         assert_eq!(
             crate::transaction::ATTEMPTS_END_WITHIN,
-            std::time::Duration::from_millis(100_540)
+            std::time::Duration::from_millis(104_260)
         );
     }
 }

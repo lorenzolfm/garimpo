@@ -2,6 +2,7 @@ import type { FuzzJobSummaryView } from "$lib/fuzz";
 import type { CreateInsightFieldErrors } from "$lib/performance";
 import type { StepArtifactView } from "$lib/runs";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
+import { RunState } from "$lib/proto/garimpo/v1/types";
 import {
   grpcCode,
   grpcProblem,
@@ -10,8 +11,10 @@ import {
   listProjects,
   listRunStepArtifacts,
   listWorkers,
+  manualRunJobs,
   parseId,
   projectMode,
+  runActor,
   runAnnotationView,
   runJobViews,
   runView,
@@ -21,7 +24,7 @@ import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
 import { control, invariant, unary } from "$lib/server/grpc";
 import { status as GrpcStatus } from "@grpc/grpc-js";
-import { error, fail } from "@sveltejs/kit";
+import { error, fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export const load: PageServerLoad = async ({ params, url }) => {
@@ -66,20 +69,21 @@ export const load: PageServerLoad = async ({ params, url }) => {
       requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())
         ? requestedJobId.toString()
         : null;
-    const mutations = jobs.some((job) => job.kind === "mutation")
-      ? await mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
-          console.error("ListMutationJobs failed", caught);
-          return [];
-        })
-      : [];
     const runPublicId = response.run.publicId ?? null;
-    const stepArtifacts: StepArtifactView[] =
+    const [mutations, stepArtifacts] = await Promise.all([
+      jobs.some((job) => job.kind === "mutation")
+        ? mutationReports({ oneofKind: "runId", runId }, url).catch((caught) => {
+            console.error("ListMutationJobs failed", caught);
+            return [];
+          })
+        : [],
       runPublicId !== null && runPublicId.length > 0
-        ? await listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
+        ? listRunStepArtifacts(runPublicId, jobs).catch((caught) => {
             console.error("ListArtifacts(step_artifact) failed:", caught);
             return [] as StepArtifactView[];
           })
-        : [];
+        : ([] as StepArtifactView[]),
+    ]);
     return {
       initialJobId,
       mutations,
@@ -133,6 +137,46 @@ export const actions: Actions = {
       return fail(502, { problem: grpcProblem(caught) });
     }
     return { cancelled: true };
+  },
+  release: async ({ params }) => {
+    const runId = parseId(params.id);
+    if (runId === null) {
+      return fail(404, { problem: "No such run." });
+    }
+    let startedRunId: bigint;
+    try {
+      const client = control();
+      const [current, projects] = await Promise.all([
+        unary(client, client.getRun, { runId }),
+        listProjects(),
+      ]);
+      const run = current.run;
+      invariant(run !== undefined, `GetRun returned no run for #${runId}`);
+      if (run.state !== RunState.HELD) {
+        return fail(409, { problem: "This run is no longer held." });
+      }
+      const project = projects.find((candidate) => candidate.id === run.projectId);
+      if (project === undefined) {
+        return fail(404, { problem: "Project not found for this run." });
+      }
+      const response = await unary(client, client.triggerRun, {
+        projectId: run.projectId,
+        trigger: { oneofKind: "manual", manual: { inputs: {} } },
+        refName: run.refName,
+        headSha: run.headSha,
+        actor: runActor(),
+        jobs: manualRunJobs(project),
+      });
+      invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
+      startedRunId = response.run.id;
+    } catch (caught) {
+      console.error("Releasing a held run failed:", caught);
+      return fail(502, { problem: grpcProblem(caught) });
+    }
+    if (startedRunId !== runId) {
+      redirect(303, `/runs/${startedRunId}`);
+    }
+    return { released: true };
   },
   rerunRun: async ({ params, request }) => {
     const runId = parseId(params.id);

@@ -1,6 +1,7 @@
 syntax = "proto3";
 package garimpo.v1;
 
+import "google/protobuf/duration.proto";
 import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
@@ -25,6 +26,14 @@ enum WorkerGateKind {
   WORKER_GATE_KIND_MEMORY = 8;
   WORKER_GATE_KIND_CONFLICT_UNIT = 9;
   WORKER_GATE_KIND_CUSTOM = 10;
+  WORKER_GATE_KIND_PRESSURE = 11;
+}
+
+enum WorkerOwnerBudget {
+  WORKER_OWNER_BUDGET_UNSPECIFIED = 0;
+  WORKER_OWNER_BUDGET_AWAY = 1;
+  WORKER_OWNER_BUDGET_PRESENT = 2;
+  WORKER_OWNER_BUDGET_SUSPENDED = 3;
 }
 
 message WorkerGateState {
@@ -81,6 +90,8 @@ enum RunState {
   RUN_STATE_SUCCEEDED = 3;
   RUN_STATE_FAILED = 4;
   RUN_STATE_CANCELLED = 5;
+  RUN_STATE_HELD = 6;
+  RUN_STATE_WAITING = 7;
 }
 
 enum RunCancelReason {
@@ -301,6 +312,20 @@ message Worker {
   bool budget_leasing = 19;
   optional WorkerBudget budget = 20;
   bool supports_budget_leasing = 21;
+  WorkerCodeRule code_rule = 22;
+  optional WorkerOwnerBudget owner_budget = 23;
+}
+
+message ProjectNames {
+  repeated string projects = 1;
+}
+
+message WorkerCodeRule {
+  oneof rule {
+    google.protobuf.Empty any_run = 1;
+    google.protobuf.Empty person_pushed = 2;
+    ProjectNames named_projects = 3;
+  }
 }
 
 message TrustPolicy {
@@ -341,6 +366,14 @@ message ProjectSecretMeta {
   google.protobuf.Timestamp updated_at = 6;
 }
 
+message RunActivity {
+  google.protobuf.Duration held = 1;
+  google.protobuf.Duration waiting = 2;
+  google.protobuf.Duration running = 3;
+  google.protobuf.Timestamp state_since = 4;
+  optional google.protobuf.Timestamp released_at = 5;
+}
+
 message Run {
   int64 id = 1;
   int64 project_id = 2;
@@ -364,6 +397,7 @@ message Run {
   optional bool pr_sender_is_bot = 20;
   map<string, string> inputs = 21;
   optional bool pr_prior_human_push = 22;
+  RunActivity activity = 23;
 }
 
 message Job {
@@ -393,6 +427,8 @@ message Job {
   optional string wait_reason = 24;
   optional JobResourceUsage measured_size = 25;
   optional JobExpectedSize expected_size = 26;
+  optional string placement = 27;
+  bool network_failure = 28;
 }
 
 message JobLogChunk {
@@ -520,6 +556,26 @@ message DailyDurationPoint {
   uint32 sample_count = 2;
   optional double p50_seconds = 3;
   optional double p95_seconds = 4;
+}
+
+enum RunSender {
+  RUN_SENDER_UNSPECIFIED = 0;
+  RUN_SENDER_PERSON = 1;
+  RUN_SENDER_BOT = 2;
+}
+
+message DailyRunTimePoint {
+  string date = 1;
+  uint32 sample_count = 2;
+  optional double result_p50_seconds = 3;
+  optional double result_p95_seconds = 4;
+  optional double waiting_p50_seconds = 5;
+  optional double running_p50_seconds = 6;
+}
+
+message RunTimeSeries {
+  RunSender sender = 1;
+  repeated DailyRunTimePoint daily = 2;
 }
 
 message CheckDurationSeries {

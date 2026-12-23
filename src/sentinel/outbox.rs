@@ -2,7 +2,7 @@ const OUTBOX_GITHUB_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::
 
 const _: () = assert!(!OUTBOX_GITHUB_REQUEST_TIMEOUT.is_zero());
 const _: () = assert!(
-    OUTBOX_GITHUB_REQUEST_TIMEOUT.as_millis() * 2
+    OUTBOX_GITHUB_REQUEST_TIMEOUT.as_millis() * 3
         < database::queries::outbox::HANDLING_MAX.as_millis()
 );
 
@@ -21,6 +21,28 @@ fn parse_issue_number(number: u64) -> Result<database::types::PositiveBigint, St
         i64::try_from(number).map_err(|error| format!("issue number overflow: {error}"))?;
     database::types::PositiveBigint::try_from(signed)
         .map_err(|error| format!("invalid issue number {number}: {error}"))
+}
+
+#[derive(Debug)]
+struct IssueTarget {
+    parsed_repo: sentinel::config::Repo,
+    db_repo: database::types::sentinel::SentinelRepo,
+    number: u64,
+    db_number: database::types::PositiveBigint,
+}
+
+fn parse_issue_target(repo: &str, number: u64) -> Result<IssueTarget, String> {
+    let (parsed_repo, db_repo) = parse_repo_pair(repo)?;
+    let db_number = parse_issue_number(number)?;
+    Ok(IssueTarget { parsed_repo, db_repo, number, db_number })
+}
+
+fn parse_non_empty_url(
+    url: String,
+    kind: &'static str,
+) -> Result<database::types::NonEmptyText, String> {
+    database::types::NonEmptyText::try_from(url)
+        .map_err(|error| format!("github returned empty {kind} url: {error}"))
 }
 
 async fn fail_permanently(
@@ -63,6 +85,35 @@ async fn handle_github_error(
     Err(error.into())
 }
 
+async fn post_comment(
+    pool: &database::Pool,
+    action_id: database::types::SentinelActionId,
+    github: &crate::sentinel::github::GitHub,
+    target: IssueTarget,
+    body: &str,
+    operation: &'static str,
+) -> Result<Option<database::queries::sentinel::IssueRef>, crate::outbox::Error> {
+    let posted = match github.comment(&target.parsed_repo, target.number, body).await {
+        Ok(posted) => posted,
+        Err(error) => {
+            handle_github_error(pool, action_id, operation, error).await?;
+            return Ok(None);
+        },
+    };
+    let url = match parse_non_empty_url(posted.url, "comment") {
+        Ok(url) => url,
+        Err(reason) => {
+            fail_permanently(pool, action_id, reason).await?;
+            return Ok(None);
+        },
+    };
+    Ok(Some(database::queries::sentinel::IssueRef {
+        repo: target.db_repo,
+        number: target.db_number,
+        url,
+    }))
+}
+
 impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -85,9 +136,16 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
         };
         let loaded = features::sentinel::load_github_write_job(&pool, action_id).await?;
         let (action, finding, payload) = match loaded {
-            features::sentinel::LoadWriteJobOutcome::Ready { action, finding, payload } => {
-                (action, finding, payload)
+            features::sentinel::LoadWriteJobOutcome::Ready { paused: true, .. } => {
+                let reason = "Sentinel was paused before delivery".to_owned();
+                return fail_permanently(&pool, action_id, reason).await;
             },
+            features::sentinel::LoadWriteJobOutcome::Ready {
+                action,
+                finding,
+                payload,
+                paused: false,
+            } => (action, finding, payload),
             features::sentinel::LoadWriteJobOutcome::AlreadyCompleted => return Ok(()),
             features::sentinel::LoadWriteJobOutcome::NotFound => {
                 tracing::warn!(
@@ -108,24 +166,30 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
             },
         };
 
-        if matches!(
-            action.kind,
-            database::types::sentinel::SentinelActionKind::Open
-                | database::types::sentinel::SentinelActionKind::Reopen
-                | database::types::sentinel::SentinelActionKind::Comment
-        ) && *finding.absent_sweeps > 0
-            && let Ok(sentinel::finding::Evidence::Alert(alert)) =
-                serde_json::from_value(finding.evidence_json.clone())
-            && (alert.ends_at().is_some()
-                || alert.instances() == sentinel::finding::AlertInstances::Shared)
-        {
-            return fail_permanently(&pool, action_id, "alert resolved before delivery".to_owned())
-                .await;
-        }
-
         let github = configured.github().with_timeout(OUTBOX_GITHUB_REQUEST_TIMEOUT);
         let fingerprint = action.fingerprint;
-        match *payload {
+        let repo = payload.target().0.to_owned();
+        let features::sentinel::suggestions::SentinelWrite { audience, write } = *payload;
+        if audience == sentinel::render::Audience::Private {
+            let (parsed_repo, _) = match parse_repo_pair(&repo) {
+                Ok(pair) => pair,
+                Err(reason) => return fail_permanently(&pool, action_id, reason).await,
+            };
+            match github.is_private(&parsed_repo).await {
+                Ok(true) => {},
+                Ok(false) => {
+                    let reason = format!(
+                        "{repo} is public, and this text is for a private repository: set its \
+                         visibility to public"
+                    );
+                    return fail_permanently(&pool, action_id, reason).await;
+                },
+                Err(error) => {
+                    return handle_github_error(&pool, action_id, "visibility", error).await;
+                },
+            }
+        }
+        match write {
             features::sentinel::SentinelWritePayload::Open { repo, title, body, labels } => {
                 if let Some(existing_issue) = finding.issue_ref() {
                     return match finding.state {
@@ -176,16 +240,9 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                     Ok(number) => number,
                     Err(reason) => return fail_permanently(&pool, action_id, reason).await,
                 };
-                let url = match database::types::NonEmptyText::try_from(posted.url) {
+                let url = match parse_non_empty_url(posted.url, "issue") {
                     Ok(url) => url,
-                    Err(error) => {
-                        return fail_permanently(
-                            &pool,
-                            action_id,
-                            format!("github returned empty issue url: {error}"),
-                        )
-                        .await;
-                    },
+                    Err(reason) => return fail_permanently(&pool, action_id, reason).await,
                 };
                 let issue = database::queries::sentinel::IssueRef { repo: db_repo, number, url };
                 features::sentinel::complete_github_open(&pool, action_id, fingerprint, issue)
@@ -202,33 +259,15 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                     )
                     .await;
                 }
-                let (parsed_repo, db_repo) = match parse_repo_pair(&repo) {
-                    Ok(pair) => pair,
+                let target = match parse_issue_target(&repo, number) {
+                    Ok(target) => target,
                     Err(reason) => return fail_permanently(&pool, action_id, reason).await,
                 };
-                let db_number = match parse_issue_number(number) {
-                    Ok(number) => number,
-                    Err(reason) => return fail_permanently(&pool, action_id, reason).await,
+                let Some(issue) =
+                    post_comment(&pool, action_id, &github, target, &body, "comment").await?
+                else {
+                    return Ok(());
                 };
-                let posted = match github.comment(&parsed_repo, number, &body).await {
-                    Ok(posted) => posted,
-                    Err(error) => {
-                        return handle_github_error(&pool, action_id, "comment", error).await;
-                    },
-                };
-                let url = match database::types::NonEmptyText::try_from(posted.url) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        return fail_permanently(
-                            &pool,
-                            action_id,
-                            format!("github returned empty comment url: {error}"),
-                        )
-                        .await;
-                    },
-                };
-                let issue =
-                    database::queries::sentinel::IssueRef { repo: db_repo, number: db_number, url };
                 features::sentinel::complete_github_comment(&pool, action_id, fingerprint, issue)
                     .await?;
             },
@@ -264,37 +303,19 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                     )
                     .await;
                 }
-                let (parsed_repo, db_repo) = match parse_repo_pair(&repo) {
-                    Ok(pair) => pair,
+                let target = match parse_issue_target(&repo, number) {
+                    Ok(target) => target,
                     Err(reason) => return fail_permanently(&pool, action_id, reason).await,
                 };
-                let db_number = match parse_issue_number(number) {
-                    Ok(number) => number,
-                    Err(reason) => return fail_permanently(&pool, action_id, reason).await,
-                };
-                if let Err(error) = github.reopen(&parsed_repo, number).await {
+                if let Err(error) = github.reopen(&target.parsed_repo, target.number).await {
                     return handle_github_error(&pool, action_id, "reopen", error).await;
                 }
-                let posted = match github.comment(&parsed_repo, number, &body).await {
-                    Ok(posted) => posted,
-                    Err(error) => {
-                        return handle_github_error(&pool, action_id, "reopen_comment", error)
-                            .await;
-                    },
+                let Some(issue) =
+                    post_comment(&pool, action_id, &github, target, &body, "reopen_comment")
+                        .await?
+                else {
+                    return Ok(());
                 };
-                let url = match database::types::NonEmptyText::try_from(posted.url) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        return fail_permanently(
-                            &pool,
-                            action_id,
-                            format!("github returned empty comment url: {error}"),
-                        )
-                        .await;
-                    },
-                };
-                let issue =
-                    database::queries::sentinel::IssueRef { repo: db_repo, number: db_number, url };
                 features::sentinel::complete_github_reopen(&pool, action_id, fingerprint, issue)
                     .await?;
             },
@@ -312,36 +333,19 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
                     )
                     .await;
                 }
-                let (parsed_repo, db_repo) = match parse_repo_pair(&repo) {
-                    Ok(pair) => pair,
+                let target = match parse_issue_target(&repo, number) {
+                    Ok(target) => target,
                     Err(reason) => return fail_permanently(&pool, action_id, reason).await,
                 };
-                let db_number = match parse_issue_number(number) {
-                    Ok(number) => number,
-                    Err(reason) => return fail_permanently(&pool, action_id, reason).await,
-                };
-                if close && let Err(error) = github.close(&parsed_repo, number).await {
+                if close && let Err(error) = github.close(&target.parsed_repo, target.number).await
+                {
                     return handle_github_error(&pool, action_id, "quiet_close", error).await;
                 }
-                let posted = match github.comment(&parsed_repo, number, &body).await {
-                    Ok(posted) => posted,
-                    Err(error) => {
-                        return handle_github_error(&pool, action_id, "quiet_comment", error).await;
-                    },
+                let Some(issue) =
+                    post_comment(&pool, action_id, &github, target, &body, "quiet_comment").await?
+                else {
+                    return Ok(());
                 };
-                let url = match database::types::NonEmptyText::try_from(posted.url) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        return fail_permanently(
-                            &pool,
-                            action_id,
-                            format!("github returned empty comment url: {error}"),
-                        )
-                        .await;
-                    },
-                };
-                let issue =
-                    database::queries::sentinel::IssueRef { repo: db_repo, number: db_number, url };
                 features::sentinel::complete_github_quiet(&pool, action_id, issue, close).await?;
             },
         }
@@ -350,7 +354,7 @@ impl crate::outbox::Outside for features::sentinel::SentinelGithubWrite {
 }
 
 impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification {
-    const TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const TRANSACTIONS: database::Budget = database::Budget::of(3);
     type Plan = Option<features::sentinel::CommitSweepInput>;
 
     async fn prepare(
@@ -370,8 +374,49 @@ impl crate::outbox::Prepared for features::sentinel::webhook::TriageNotification
         plan: &Self::Plan,
     ) -> Result<(), database::Error> {
         if let Some(plan) = plan {
-            features::sentinel::commit_plan(connection, plan).await?;
+            match features::sentinel::commit_plan(connection, plan).await? {
+                features::sentinel::CommitPlanOutcome::Committed(_)
+                | features::sentinel::CommitPlanOutcome::Paused => {},
+            }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn parse_non_empty_url_distinguishes_issue_and_comment_errors() {
+        let valid = super::parse_non_empty_url(
+            "https://github.com/lorenzolfm/garimpo/issues/7".to_owned(),
+            "issue",
+        )
+        .unwrap();
+        assert_eq!(&*valid, "https://github.com/lorenzolfm/garimpo/issues/7");
+
+        let issue_err = super::parse_non_empty_url(String::new(), "issue").unwrap_err();
+        assert!(issue_err.starts_with("github returned empty issue url:"), "{issue_err}");
+
+        let comment_err = super::parse_non_empty_url(String::new(), "comment").unwrap_err();
+        assert!(comment_err.starts_with("github returned empty comment url:"), "{comment_err}");
+        assert_ne!(issue_err, comment_err);
+    }
+
+    #[test]
+    fn parse_issue_target_validates_repo_and_number() {
+        let target = super::parse_issue_target("lorenzolfm/garimpo", 42).unwrap();
+        assert_eq!(target.parsed_repo.to_string(), "lorenzolfm/garimpo");
+        assert_eq!(target.db_repo.as_str(), "lorenzolfm/garimpo");
+        assert_eq!(target.number, 42);
+        assert_eq!(*target.db_number, 42);
+
+        let bad_repo = super::parse_issue_target("not-a-repo", 0).unwrap_err();
+        assert!(bad_repo.starts_with("invalid repo not-a-repo:"), "{bad_repo}");
+
+        let zero_number = super::parse_issue_target("lorenzolfm/garimpo", 0).unwrap_err();
+        assert!(zero_number.starts_with("invalid issue number 0:"), "{zero_number}");
+
+        let overflow = super::parse_issue_target("lorenzolfm/garimpo", u64::MAX).unwrap_err();
+        assert!(overflow.starts_with("issue number overflow:"), "{overflow}");
     }
 }

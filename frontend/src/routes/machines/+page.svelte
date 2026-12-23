@@ -12,42 +12,64 @@
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
+    SectionHeading,
+    SegmentedToggle,
     Select,
     StatusBadge,
     SurfaceCard,
     TabList,
     TextInput,
     type DataTableColumns,
+    type SegmentedToggleOption,
   } from "$lib/components/ui";
   import { workerArchLabel, workerOsLabel } from "$lib/labels";
   import {
+    CODE_PROJECTS_INPUT_MAX,
+    CODE_RULE_DEFAULT,
     DEFAULT_WORKER_SERVER_URL,
+    DEPLOY_WORKER_LABEL,
     LABELS_INPUT_MAX,
     MACOS_ALWAYS_ON_AC_COMMANDS,
     MACOS_ALWAYS_ON_ALL_COMMANDS,
     MACOS_ALWAYS_ON_CLAMSHELL_COMMAND,
     MACOS_ALWAYS_ON_VERIFY_COMMANDS,
     PAIRING_TTL_DEFAULT,
+    PUBLISHER_EXAMPLE_KEY_NAME,
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
     WORKER_NAME_SIZE_MAX,
     WORKER_SETUP_PLATFORMS,
+    applyDeployLabel,
+    buildPublisherDaemonConfig,
+    buildPublisherKeygenCommands,
+    buildPublisherPublishCommand,
+    buildPublisherRegisterCommand,
+    buildPublisherRevokeCommand,
+    buildRevokedPublisherCleanupCommand,
     buildSopsTokenCommand,
     buildWorkerSetupSnippets,
     canManageWorker as canManage,
     formatBlockedCiSlots,
+    formatBytes,
+    formatCodeRule,
     formatExpiryCountdown,
     formatMib,
+    formatPublicKeyPreview,
     formatRelativeTime,
     formatWorkerBudget,
     formatWorkerHeadroom,
+    hasDeployLabel,
     isHttpsServerUrl,
     isPairingTokenExpired,
     nextRevokeFocusTargetId,
+    pairingWorkerMode,
     parseWorkerServerUrl,
+    summarizeCacheMachines,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
     type OnboardingPreset,
     type PairingTokenView,
+    type PairingWorkerMode,
     type WorkerSetupPlatform,
     type WorkerView,
   } from "$lib/machines";
@@ -66,6 +88,19 @@
     { label: "Actions", align: "right", class: "whitespace-nowrap" },
   ];
 
+  const publisherColumns: DataTableColumns = [
+    { label: "Machine", class: "whitespace-nowrap" },
+    { label: "Status", class: "whitespace-nowrap" },
+    { label: "Signing key", class: "whitespace-nowrap" },
+    { label: "Registered", class: "whitespace-nowrap" },
+    { label: "CLI commands", align: "right", class: "whitespace-nowrap" },
+  ];
+
+  const pairingModeOptions: readonly SegmentedToggleOption<PairingWorkerMode>[] = [
+    { value: "standard", label: "Standard worker" },
+    { value: "deploy", label: "Deploy worker (secrets)" },
+  ];
+
   let { data, form = null }: { data: PageData; form?: ActionData } = $props();
 
   let paused = $state(false);
@@ -80,6 +115,10 @@
         labels: string;
         originalSlots: string;
         originalLabels: string;
+        codeRule: string;
+        codeProjects: string;
+        originalCodeRule: string;
+        originalCodeProjects: string;
       }
     | { kind: "drain"; id: string }
     | { kind: "revoke"; id: string };
@@ -87,6 +126,8 @@
   function editRow(worker: WorkerView): Extract<Row, { kind: "edit" }> {
     const slots = String(worker.maxConcurrency);
     const labels = worker.labels.join(", ");
+    const rule = worker.codeRule ?? CODE_RULE_DEFAULT;
+    const projects = rule.projects.join(", ");
     return {
       kind: "edit",
       id: worker.id,
@@ -94,6 +135,10 @@
       labels,
       originalSlots: slots,
       originalLabels: labels,
+      codeRule: rule.kind,
+      codeProjects: projects,
+      originalCodeRule: rule.kind,
+      originalCodeProjects: projects,
     };
   }
 
@@ -108,6 +153,10 @@
           labels: form.values.labels,
           originalSlots: form.values.originalSlots,
           originalLabels: form.values.originalLabels,
+          codeRule: form.values.codeRule,
+          codeProjects: form.values.codeProjects,
+          originalCodeRule: form.values.originalCodeRule,
+          originalCodeProjects: form.values.originalCodeProjects,
         };
       }
       if (form.action === "drain") {
@@ -151,7 +200,24 @@
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
-  let pairLabels = $state(untrack(() => (failure?.action === "pair" ? failure.values.labels : "")));
+  let pairLabels = $state(
+    untrack(() => {
+      if (failure?.action === "pair") {
+        return failure.values.labels;
+      }
+      if (form?.action === "pair" && form.ok) {
+        return nextPairLabels(form.pairing);
+      }
+      return data.controls?.preset === "deploy" ? DEPLOY_WORKER_LABEL : "";
+    }),
+  );
+  const pairingMode = $derived(pairingWorkerMode(pairLabels));
+  let pairCodeRule = $state<string>(
+    untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
+  );
+  let pairCodeProjects = $state(
+    untrack(() => (failure?.action === "pair" ? failure.values.codeProjects : "")),
+  );
   let pairTtl = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.ttl : PAIRING_TTL_DEFAULT)),
   );
@@ -174,7 +240,18 @@
   let now = $state<Date | null>(null);
 
   const fleet = $derived(summarizeFleet(data.workers));
+  const publisherKeygenCommand = buildPublisherKeygenCommands(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherDaemonConfig = buildPublisherDaemonConfig(PUBLISHER_EXAMPLE_KEY_NAME);
+  const publisherRegisterCommand = buildPublisherRegisterCommand(
+    PUBLISHER_EXAMPLE_MACHINE_NAME,
+    PUBLISHER_EXAMPLE_KEY_NAME,
+  );
   const parsedServerUrl = $derived(parseWorkerServerUrl(serverUrl));
+  const publisherSetupPublishCommand = $derived(
+    parsedServerUrl.ok
+      ? buildPublisherPublishCommand(PUBLISHER_EXAMPLE_MACHINE_NAME, parsedServerUrl.value)
+      : null,
+  );
   const serverUrlUsesHttps = $derived(isHttpsServerUrl(serverUrl));
 
   const activeRow = $derived(
@@ -207,6 +284,14 @@
     }
   }
 
+  function nextPairLabels(issued: PairingTokenView): string {
+    return hasDeployLabel(issued.labels) ? DEPLOY_WORKER_LABEL : "";
+  }
+
+  function handlePairingModeChange(mode: PairingWorkerMode) {
+    pairLabels = applyDeployLabel(pairLabels, mode === "deploy");
+  }
+
   function cancelActiveRow() {
     const targetId = row ? `${row.kind}-btn-${row.id}` : null;
     row = null;
@@ -230,8 +315,9 @@
     cancelActiveRow();
   }
 
-  function mintFreshToken(machineName: string) {
-    pairMachineName = machineName;
+  function mintFreshToken(issued: PairingTokenView) {
+    pairMachineName = issued.machineName;
+    pairLabels = issued.labels.join(", ");
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -268,7 +354,7 @@
         if (!worker) return;
         row = { kind: "drain", id: worker.id };
         failure = null;
-        void focusElementById(`confirm-drain-${worker.id}`);
+        void focusElementById(`cancel-drain-${worker.id}`);
         break;
       }
       case "revoke": {
@@ -276,7 +362,7 @@
         if (!worker) return;
         row = { kind: "revoke", id: worker.id };
         failure = null;
-        void focusElementById(`confirm-revoke-${worker.id}`);
+        void focusElementById(`cancel-revoke-${worker.id}`);
         break;
       }
       case "cancel":
@@ -309,8 +395,13 @@
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
+              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
+                setupPlatform = "cli";
+              }
               pairMachineName = "";
-              pairLabels = "";
+              pairLabels = nextPairLabels(result.data.pairing);
+              pairCodeRule = CODE_RULE_DEFAULT.kind;
+              pairCodeProjects = "";
               pairTtl = PAIRING_TTL_DEFAULT;
               nextFocusId = isPairingTokenExpired(result.data.pairing.expiresAt)
                 ? "mint-fresh-token-btn"
@@ -394,19 +485,26 @@
     "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
     "transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
-  const compactRowButtonClass = "!px-2 !py-1 font-mono !text-[11px]";
+  const compactCopyButtonClass =
+    "inline-flex items-center justify-center rounded-control border border-border-default " +
+    "bg-surface-subtle px-2 py-1 font-mono text-[11px] font-medium text-fg-primary " +
+    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
 
-  const editActiveButtonClass =
-    "!px-2 !py-1 font-mono !text-[11px] !border-accent/50 !bg-accent/10 !text-accent " +
-    "hover:!border-accent/60 hover:!bg-accent/15";
-
-  const confirmDrainButtonClass =
-    "!px-2 !py-1 font-mono !text-[11px] !border-status-warning-border !bg-status-warning-bg " +
-    "!text-status-warning-text hover:!border-status-warning-dot/60 hover:!bg-status-warning-bg";
+  const warningCopyButtonClass =
+    "inline-flex items-center justify-center rounded-control border " +
+    "border-status-warning-border bg-status-warning-bg px-2.5 py-1 font-mono text-[11px] " +
+    "font-medium text-status-warning-text transition-colors " +
+    "hover:border-status-warning-dot/60 hover:bg-status-warning-bg";
 
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
 </script>
+
+{#snippet codeRuleOptions()}
+  <option value="named-projects">only projects</option>
+  <option value="person-pushed">person-pushed commits</option>
+  <option value="any-run">any run</option>
+{/snippet}
 
 <svelte:window onkeydown={handleWindowKeydown} />
 
@@ -448,8 +546,17 @@
   {#if pairingPanelOpen}
     <section id="pairing-panel" aria-label="Create pairing token">
       <SurfaceCard as="div" padding="sm" class="space-y-4">
-        <div class="flex items-center justify-between">
+        <div class="flex flex-wrap items-center justify-between gap-3">
           <h2 class="text-sm font-semibold text-fg-primary">Create pairing token</h2>
+          <SegmentedToggle
+            label="Worker mode"
+            hideLabel
+            tone="accent"
+            options={pairingModeOptions}
+            value={pairingMode}
+            disabled={pending?.action === "pair"}
+            onchange={handlePairingModeChange}
+          />
         </div>
 
         <form
@@ -472,7 +579,7 @@
               size="sm"
               mono
               required
-              placeholder="homelab-3"
+              placeholder={pairingMode === "deploy" ? "deploy-linux-1" : "homelab-3"}
               maxlength={WORKER_NAME_SIZE_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairMachineName}
@@ -492,7 +599,7 @@
               type="text"
               size="sm"
               mono
-              placeholder="homelab, nix"
+              placeholder={pairingMode === "deploy" ? "deploy, nix" : "homelab, nix"}
               maxlength={LABELS_INPUT_MAX}
               disabled={pending?.action === "pair"}
               bind:value={pairLabels}
@@ -532,7 +639,54 @@
               {pending?.action === "pair" ? "Creating…" : "Create token"}
             </Button>
           </div>
+
+          <div class="space-y-1.5 md:col-span-4">
+            <label
+              for="machine-code-rule"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Accepts
+            </label>
+            <Select
+              id="machine-code-rule"
+              name="codeRule"
+              size="sm"
+              disabled={pending?.action === "pair"}
+              bind:value={pairCodeRule}
+              class="font-mono"
+            >
+              {@render codeRuleOptions()}
+            </Select>
+          </div>
+
+          <div class="space-y-1.5 md:col-span-6">
+            <label
+              for="machine-code-projects"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Accepted projects
+            </label>
+            <TextInput
+              id="machine-code-projects"
+              name="codeProjects"
+              type="text"
+              size="sm"
+              mono
+              placeholder="blank accepts nothing"
+              maxlength={CODE_PROJECTS_INPUT_MAX}
+              disabled={pending?.action === "pair"}
+              bind:value={pairCodeProjects}
+            />
+          </div>
         </form>
+
+        {#if pairingMode === "deploy"}
+          <AlertBanner tone="warning">
+            Deploy workers run only secret-bearing steps on Linux and are isolated from ordinary
+            jobs. Pass <code class={inlineCodeClass}>--label deploy</code> on every start and keep
+            <code class={inlineCodeClass}>services.garimpo-worker.caches</code> empty.
+          </AlertBanner>
+        {/if}
 
         {#if failure?.action === "pair"}
           <AlertBanner tone="error">{failure.problem}</AlertBanner>
@@ -540,10 +694,21 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
+          {@const issuedHasDeploy = hasDeployLabel(issued.labels)}
+          {@const setupPlatformItems = issuedHasDeploy
+            ? WORKER_SETUP_PLATFORMS.map((platform) =>
+                platform.id === "darwin" ? { ...platform, warning: true } : platform,
+              )
+            : WORKER_SETUP_PLATFORMS}
           {@const tokenExpired = isPairingTokenExpired(issued.expiresAt, now ?? new Date())}
           {@const sopsCommand = buildSopsTokenCommand(issued.machineName)}
           {@const setupSnippets = parsedServerUrl.ok
-            ? buildWorkerSetupSnippets(issued.machineName, parsedServerUrl.value, onboardingPreset)
+            ? buildWorkerSetupSnippets(
+                issued.machineName,
+                parsedServerUrl.value,
+                onboardingPreset,
+                issued.labels,
+              )
             : null}
           <div
             role="group"
@@ -596,7 +761,7 @@
                     variant="primary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => mintFreshToken(issued.machineName)}
+                    onclick={() => mintFreshToken(issued)}
                     class="font-mono"
                   >
                     Mint fresh token
@@ -689,7 +854,7 @@
 
               <TabList
                 label="Worker setup platform"
-                items={WORKER_SETUP_PLATFORMS}
+                items={setupPlatformItems}
                 bind:value={setupPlatform}
                 tabIdPrefix="setup-tab"
                 panelIdPrefix="setup-panel"
@@ -812,6 +977,14 @@
                 hidden={setupPlatform !== "darwin"}
                 class="space-y-3"
               >
+                {#if issuedHasDeploy}
+                  <AlertBanner tone="warning" title="macOS workers fail secret-bearing steps">
+                    Secret-bearing steps require Linux for leftover-process cleanup and fail on
+                    macOS (<code class={inlineCodeClass}>nix-darwin</code>) workers. Use the Linux
+                    CLI or NixOS setup tab for a
+                    <code class={inlineCodeClass}>--label deploy</code> worker.
+                  </AlertBanner>
+                {/if}
                 <p class="text-xs text-fg-secondary">
                   Import <code class="font-mono text-fg-primary"
                     >garimpo.darwinModules.garimpo-worker</code
@@ -956,21 +1129,36 @@
   {#if data.problem}
     <AlertBanner tone="error">Could not list machines: {data.problem}</AlertBanner>
   {:else if data.workers.length === 0}
-    <SurfaceCard as="div" padding="sm">
+    <SurfaceCard as="div" padding="sm" class="space-y-3">
       <p class="text-sm text-fg-secondary">
-        No machines enrolled yet. Use <strong class="font-medium text-fg-primary"
-          >Pair machine</strong
-        >
-        above or create a pairing token with
+        No machines enrolled yet. Pair a machine here or create a pairing token with
         <code class="font-mono text-fg-primary">garimpo admin pairing-token create</code>
         and pass it to <code class="font-mono text-fg-primary">garimpo-worker</code> via
         <code class="font-mono text-fg-primary">--token-file</code>.
       </p>
+      {#if !pairingPanelOpen}
+        <div>
+          <Button
+            id="empty-pair-machine-btn"
+            type="submit"
+            variant="primary"
+            size="sm"
+            form="machine-controls"
+            name="pair"
+            disabled={pending !== null}
+            aria-expanded="false"
+            aria-controls="pairing-panel"
+            class="font-mono"
+          >
+            Pair machine
+          </Button>
+        </div>
+      {/if}
     </SurfaceCard>
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
@@ -1015,6 +1203,24 @@
               Offline
             </dt>
             <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.offline}</dd>
+          </div>
+          <div class="space-y-0.5">
+            <dt
+              class={[
+                "font-mono text-[11px] uppercase tracking-wider",
+                fleet.deployWorkers === 0 ? "text-status-warning-text" : "text-fg-secondary",
+              ]}
+            >
+              Deploy workers
+            </dt>
+            <dd
+              class={[
+                "font-mono text-sm font-semibold",
+                fleet.deployWorkers > 0 ? "text-status-ok-text" : "text-status-warning-text",
+              ]}
+            >
+              {fleet.deployWorkers}
+            </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
@@ -1158,6 +1364,11 @@
 
           <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
+            {#if worker.codeRule}
+              <div class="mt-0.5 text-[11px] text-fg-muted">
+                accepts {formatCodeRule(worker.codeRule)}
+              </div>
+            {/if}
           </td>
 
           <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
@@ -1172,86 +1383,8 @@
               <span class="font-mono text-[11px] text-fg-muted"
                 >{isRevoked ? "Revoked" : "Unavailable"}</span
               >
-            {:else if isConfirmingRevoke}
-              <div class="inline-flex items-center gap-1.5">
-                <span class="font-mono text-[11px] text-status-error-text">
-                  Revoke {worker.name}?
-                </span>
-                <form
-                  method="POST"
-                  action="?/revoke"
-                  class="inline"
-                  use:enhance={submit({ action: "revoke", id: worker.id })}
-                >
-                  <HiddenInput name="workerId" value={worker.id} />
-                  <Button
-                    id={`confirm-revoke-${worker.id}`}
-                    type="submit"
-                    variant="danger"
-                    size="sm"
-                    disabled={busy}
-                    aria-label={`Confirm revoke ${worker.name}`}
-                    class={compactRowButtonClass}
-                  >
-                    {pending?.action === "revoke" && pending.id === worker.id
-                      ? "Revoking…"
-                      : "Confirm revoke"}
-                  </Button>
-                </form>
-                <Button
-                  type="submit"
-                  variant="secondary"
-                  size="sm"
-                  form="machine-controls"
-                  name="cancel"
-                  disabled={busy}
-                  aria-label={`Cancel revoke ${worker.name}`}
-                  class={compactRowButtonClass}
-                >
-                  Cancel
-                </Button>
-              </div>
-            {:else if isConfirmingDrain}
-              <div class="inline-flex items-center gap-1.5">
-                <span class="font-mono text-[11px] text-status-warning-text">
-                  Drain {worker.name}?
-                </span>
-                <form
-                  method="POST"
-                  action="?/drain"
-                  class="inline"
-                  use:enhance={submit({ action: "drain", id: worker.id })}
-                >
-                  <HiddenInput name="workerId" value={worker.id} />
-                  <Button
-                    id={`confirm-drain-${worker.id}`}
-                    type="submit"
-                    variant="secondary"
-                    size="sm"
-                    disabled={busy}
-                    aria-label={`Confirm drain ${worker.name}`}
-                    class={confirmDrainButtonClass}
-                  >
-                    {pending?.action === "drain" && pending.id === worker.id
-                      ? "Draining…"
-                      : "Confirm drain"}
-                  </Button>
-                </form>
-                <Button
-                  type="submit"
-                  variant="secondary"
-                  size="sm"
-                  form="machine-controls"
-                  name="cancel"
-                  disabled={busy}
-                  aria-label={`Cancel drain ${worker.name}`}
-                  class={compactRowButtonClass}
-                >
-                  Cancel
-                </Button>
-              </div>
             {:else}
-              <div class="inline-flex items-center gap-1.5">
+              <div class="inline-flex items-center justify-end gap-2">
                 <form
                   method="POST"
                   action="?/togglePause"
@@ -1266,7 +1399,7 @@
                     size="sm"
                     disabled={busy}
                     aria-label={`${worker.paused ? "Resume" : "Pause"} ${worker.name}`}
-                    class={compactRowButtonClass}
+                    class="font-mono"
                   >
                     {#if pending?.action === "togglePause" && pending.id === worker.id}
                       {worker.paused ? "Resuming…" : "Pausing…"}
@@ -1291,7 +1424,7 @@
                       size="sm"
                       disabled={busy}
                       aria-label={`Undrain ${worker.name}`}
-                      class={compactRowButtonClass}
+                      class="font-mono"
                     >
                       {pending?.action === "undrain" && pending.id === worker.id
                         ? "Undraining…"
@@ -1302,16 +1435,20 @@
                   <Button
                     id={`drain-btn-${worker.id}`}
                     type="submit"
-                    variant="secondary"
+                    variant={isConfirmingDrain ? "warning" : "secondary"}
                     size="sm"
                     form="machine-controls"
-                    name="drain"
+                    name={isConfirmingDrain ? "cancel" : "drain"}
                     value={worker.id}
                     disabled={busy}
-                    aria-label={`Drain ${worker.name}`}
-                    class={compactRowButtonClass}
+                    aria-expanded={isConfirmingDrain}
+                    aria-controls={`drain-row-${worker.id}`}
+                    aria-label={isConfirmingDrain
+                      ? `Cancel drain confirmation for ${worker.name}`
+                      : `Drain ${worker.name}`}
+                    class="font-mono"
                   >
-                    Drain
+                    {isConfirmingDrain ? "Cancel" : "Drain"}
                   </Button>
                 {/if}
 
@@ -1329,7 +1466,7 @@
                       size="sm"
                       disabled={busy}
                       aria-label={`Switch ${worker.name} to fixed slots`}
-                      class={compactRowButtonClass}
+                      class="font-mono"
                     >
                       {pending?.action === "fixedSlots" && pending.id === worker.id
                         ? "Switching…"
@@ -1341,7 +1478,7 @@
                 <Button
                   id={`edit-btn-${worker.id}`}
                   type="submit"
-                  variant="secondary"
+                  variant={isEditing ? "warning" : "secondary"}
                   size="sm"
                   form="machine-controls"
                   name={isEditing ? "cancel" : "edit"}
@@ -1350,7 +1487,7 @@
                   aria-expanded={isEditing}
                   aria-controls={`edit-row-${worker.id}`}
                   aria-label={`Edit ${worker.name}`}
-                  class={isEditing ? editActiveButtonClass : compactRowButtonClass}
+                  class="font-mono"
                 >
                   Edit
                 </Button>
@@ -1358,25 +1495,119 @@
                 <Button
                   id={`revoke-btn-${worker.id}`}
                   type="submit"
-                  variant="danger"
+                  variant={isConfirmingRevoke ? "secondary" : "danger"}
                   size="sm"
                   form="machine-controls"
-                  name="revoke"
+                  name={isConfirmingRevoke ? "cancel" : "revoke"}
                   value={worker.id}
                   disabled={busy}
-                  aria-label={`Revoke ${worker.name}`}
-                  class={compactRowButtonClass}
+                  aria-expanded={isConfirmingRevoke}
+                  aria-controls={`revoke-row-${worker.id}`}
+                  aria-label={isConfirmingRevoke
+                    ? `Cancel revoke confirmation for ${worker.name}`
+                    : `Revoke ${worker.name}`}
+                  class="font-mono"
                 >
-                  Revoke
+                  {isConfirmingRevoke ? "Cancel" : "Revoke"}
                 </Button>
               </div>
             {/if}
           </td>
         </tr>
 
-        {#if row?.kind === "edit" && isEditing}
+        {#if isConfirmingDrain}
+          <tr data-active-worker-row id={`drain-row-${worker.id}`} class="bg-status-warning-bg">
+            <td colspan={machineColumns.length} class="px-4 py-3">
+              <form
+                method="POST"
+                action="?/drain"
+                class="flex flex-wrap items-center justify-between gap-3"
+                use:enhance={submit({ action: "drain", id: worker.id })}
+              >
+                <HiddenInput name="workerId" value={worker.id} />
+                <p class="text-xs text-fg-primary">
+                  <span class="font-medium text-status-warning-text">Drain {worker.name}?</span>
+                  Running jobs will finish, and no new jobs will be scheduled until undrained.
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button
+                    id={`cancel-drain-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="cancel"
+                    disabled={busy}
+                    aria-label={`Cancel drain ${worker.name}`}
+                    class="font-mono"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    id={`confirm-drain-${worker.id}`}
+                    type="submit"
+                    variant="warning"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Confirm drain ${worker.name}`}
+                    class="font-mono"
+                  >
+                    {pending?.action === "drain" && pending.id === worker.id
+                      ? "Draining…"
+                      : "Confirm drain"}
+                  </Button>
+                </div>
+              </form>
+            </td>
+          </tr>
+        {:else if isConfirmingRevoke}
+          <tr data-active-worker-row id={`revoke-row-${worker.id}`} class="bg-status-error-bg">
+            <td colspan={machineColumns.length} class="px-4 py-3">
+              <form
+                method="POST"
+                action="?/revoke"
+                class="flex flex-wrap items-center justify-between gap-3"
+                use:enhance={submit({ action: "revoke", id: worker.id })}
+              >
+                <HiddenInput name="workerId" value={worker.id} />
+                <p class="text-xs text-fg-primary">
+                  <span class="font-medium text-status-error-text">Revoke {worker.name}?</span>
+                  Running jobs will be interrupted, and it needs a new pairing token to rejoin.
+                </p>
+                <div class="flex flex-wrap items-center gap-2">
+                  <Button
+                    id={`cancel-revoke-${worker.id}`}
+                    type="submit"
+                    variant="secondary"
+                    size="sm"
+                    form="machine-controls"
+                    name="cancel"
+                    disabled={busy}
+                    aria-label={`Cancel revoke ${worker.name}`}
+                    class="font-mono"
+                  >
+                    Cancel
+                  </Button>
+                  <Button
+                    id={`confirm-revoke-${worker.id}`}
+                    type="submit"
+                    variant="danger"
+                    size="sm"
+                    disabled={busy}
+                    aria-label={`Confirm revoke ${worker.name}`}
+                    class="font-mono"
+                  >
+                    {pending?.action === "revoke" && pending.id === worker.id
+                      ? "Revoking…"
+                      : "Confirm revoke"}
+                  </Button>
+                </div>
+              </form>
+            </td>
+          </tr>
+        {:else if row?.kind === "edit" && isEditing}
           <tr data-active-worker-row class="bg-surface-elevated" id={`edit-row-${worker.id}`}>
-            <td colspan="8" class="px-4 py-3">
+            <td colspan={machineColumns.length} class="px-4 py-3">
               <form
                 method="POST"
                 action="?/update"
@@ -1385,6 +1616,8 @@
               >
                 <HiddenInput name="originalSlots" value={row.originalSlots} />
                 <HiddenInput name="originalLabels" value={row.originalLabels} />
+                <HiddenInput name="originalCodeRule" value={row.originalCodeRule} />
+                <HiddenInput name="originalCodeProjects" value={row.originalCodeProjects} />
                 <HiddenInput name="workerId" value={worker.id} />
                 <div class="flex flex-wrap items-center justify-between gap-4">
                   <div class="flex flex-wrap items-center gap-4">
@@ -1424,6 +1657,35 @@
                         class="max-w-64"
                       />
                     </div>
+                    <div class="flex items-center gap-2">
+                      <label for={`edit-code-rule-${worker.id}`} class={editLabelClass}>
+                        Accepts
+                      </label>
+                      <Select
+                        id={`edit-code-rule-${worker.id}`}
+                        name="codeRule"
+                        size="sm"
+                        disabled={busy}
+                        bind:value={row.codeRule}
+                        class="font-mono"
+                      >
+                        {@render codeRuleOptions()}
+                      </Select>
+                      <TextInput
+                        id={`edit-code-projects-${worker.id}`}
+                        name="codeProjects"
+                        type="text"
+                        size="sm"
+                        mono
+                        placeholder="blank accepts nothing"
+                        aria-label={`Projects that ${worker.name} accepts`}
+                        disabled={busy}
+                        maxlength={CODE_PROJECTS_INPUT_MAX}
+                        bind:value={row.codeProjects}
+                        aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}
+                        class="max-w-64"
+                      />
+                    </div>
                   </div>
 
                   <div class="flex items-center gap-2">
@@ -1456,7 +1718,7 @@
                 </div>
 
                 {#if activeEditErrors}
-                  {@const { labels, maxConcurrency } = activeEditErrors.fieldErrors}
+                  {@const { labels, maxConcurrency, codeRule } = activeEditErrors.fieldErrors}
                   <div role="alert" class="space-y-1 text-xs text-status-error-text">
                     {#if maxConcurrency}
                       <p>{maxConcurrency}</p>
@@ -1464,7 +1726,10 @@
                     {#if labels}
                       <p>{labels}</p>
                     {/if}
-                    {#if !maxConcurrency && !labels}
+                    {#if codeRule}
+                      <p>{codeRule}</p>
+                    {/if}
+                    {#if !maxConcurrency && !labels && !codeRule}
                       <p>{activeEditErrors.problem}</p>
                     {/if}
                   </div>
@@ -1476,4 +1741,341 @@
       {/each}
     </DataTable>
   {/if}
+
+  <section id="publishers" aria-labelledby="publishers-heading" class="space-y-3">
+    <div class="flex flex-wrap items-baseline justify-between gap-2">
+      <SectionHeading id="publishers-heading" title="Trusted Nix build publishers" />
+      <p class="font-mono text-xs text-fg-secondary">Server-wide trust · Managed via CLI</p>
+    </div>
+
+    {#if data.cacheMachinesState.kind === "error"}
+      <AlertBanner tone="error">
+        Could not list Nix build publishers: {data.cacheMachinesState.problem}
+      </AlertBanner>
+    {:else}
+      {@const inventory = data.cacheMachinesState.inventory}
+      {@const publisherSummary = summarizeCacheMachines(inventory.machines)}
+      <section aria-label="Nix build publishers summary">
+        <SurfaceCard as="div" padding="sm">
+          <dl class="grid grid-cols-2 gap-3 tabular-nums sm:grid-cols-4">
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Active
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.active > 0 ? "text-status-ok-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.active}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Revoked
+              </dt>
+              <dd
+                class={[
+                  "font-mono text-sm font-semibold",
+                  publisherSummary.revoked > 0 ? "text-status-error-text" : "text-fg-primary",
+                ]}
+              >
+                {publisherSummary.revoked}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Capacity
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {inventory.machines.length} / {inventory.machinesMax}
+              </dd>
+            </div>
+            <div class="space-y-0.5">
+              <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                Cache budget
+              </dt>
+              <dd class="font-mono text-sm font-semibold text-fg-primary">
+                {formatBytes(inventory.usedBytes)} / {formatBytes(inventory.maxBytes)}
+              </dd>
+            </div>
+          </dl>
+        </SurfaceCard>
+      </section>
+
+      {#if inventory.machines.length === 0}
+        <SurfaceCard as="div" padding="sm">
+          <p class="text-sm text-fg-secondary">
+            No trusted Nix build publishers registered yet. Generate a signing key on your
+            workstation and register it on the server with
+            <code class={inlineCodeClass}>garimpo admin cache machine add</code> below.
+          </p>
+        </SurfaceCard>
+      {:else}
+        <DataTable
+          caption="Trusted Nix build publishers"
+          columns={publisherColumns}
+          density="compact"
+        >
+          {#each inventory.machines as machine (machine.id)}
+            {@const active = machine.revokedAt === null}
+            <tr class="transition-colors hover:bg-surface-subtle">
+              <td class="whitespace-nowrap px-3 py-3">
+                <div
+                  class={[
+                    "font-mono text-xs font-medium",
+                    active ? "text-fg-primary" : "text-fg-secondary",
+                  ]}
+                >
+                  {machine.name}
+                </div>
+                <div class="font-mono text-[11px] text-fg-muted">{machine.keyName}</div>
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <StatusBadge
+                  tone={active ? "ok" : "error"}
+                  label={active ? "active" : "revoked"}
+                  size="sm"
+                  live={false}
+                />
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3">
+                <div class="inline-flex items-center gap-2">
+                  <code
+                    title={machine.publicKey}
+                    class={[
+                      "rounded-control border border-border-default bg-canvas",
+                      "px-2 py-0.5 font-mono text-xs",
+                      active ? "text-fg-secondary" : "text-fg-muted",
+                    ]}
+                  >
+                    {formatPublicKeyPreview(machine.publicKey)}
+                  </code>
+                  <CopyButton
+                    value={machine.publicKey}
+                    label="Copy key"
+                    ariaLabels={{
+                      idle: `Copy public key for ${machine.name}`,
+                      copied: `Copied public key for ${machine.name}`,
+                      failed: `Copy failed for public key for ${machine.name}`,
+                    }}
+                    statusMessage={`Public key for ${machine.name} copied`}
+                    errorMessage={`Could not copy public key for ${machine.name}`}
+                    class={compactCopyButtonClass}
+                  />
+                </div>
+              </td>
+
+              <td
+                class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary tabular-nums"
+              >
+                <div>
+                  {formatRelativeTime(machine.registeredAt)}
+                  <span class="text-fg-muted">
+                    · <Timestamp iso={machine.registeredAt} />
+                  </span>
+                </div>
+                {#if machine.revokedAt}
+                  <div class="mt-0.5 text-[11px] text-status-error-text">
+                    Revoked {formatRelativeTime(machine.revokedAt)}
+                    · <Timestamp iso={machine.revokedAt} />
+                  </div>
+                {/if}
+              </td>
+
+              <td class="whitespace-nowrap px-3 py-3 text-right">
+                <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+                  {#if active}
+                    {#if parsedServerUrl.ok}
+                      <CopyButton
+                        value={buildPublisherPublishCommand(machine.name, parsedServerUrl.value)}
+                        label="Copy publish cmd"
+                        ariaLabels={{
+                          idle: `Copy publish command for ${machine.name}`,
+                          copied: `Copied publish command for ${machine.name}`,
+                          failed: `Copy failed for publish command for ${machine.name}`,
+                        }}
+                        statusMessage={`Publish command for ${machine.name} copied`}
+                        errorMessage={`Could not copy publish command for ${machine.name}`}
+                        class={compactCopyButtonClass}
+                      />
+                    {/if}
+                    <CopyButton
+                      value={buildPublisherRevokeCommand(machine.name)}
+                      label="Copy revoke cmd"
+                      ariaLabels={{
+                        idle: `Copy revoke command for ${machine.name}`,
+                        copied: `Copied revoke command for ${machine.name}`,
+                        failed: `Copy failed for revoke command for ${machine.name}`,
+                      }}
+                      statusMessage={`Revoke command for ${machine.name} copied`}
+                      errorMessage={`Could not copy revoke command for ${machine.name}`}
+                      class={compactCopyButtonClass}
+                    />
+                  {:else}
+                    <CopyButton
+                      value={buildRevokedPublisherCleanupCommand(machine.keyName)}
+                      label="Copy cleanup cmd"
+                      ariaLabels={{
+                        idle: `Copy worker store cleanup command for ${machine.name}`,
+                        copied: `Copied worker store cleanup command for ${machine.name}`,
+                        failed: `Copy failed for worker store cleanup command for ${machine.name}`,
+                      }}
+                      statusMessage={`Cleanup command for ${machine.name} copied`}
+                      errorMessage={`Could not copy cleanup command for ${machine.name}`}
+                      class={warningCopyButtonClass}
+                    />
+                  {/if}
+                </div>
+              </td>
+            </tr>
+          {/each}
+        </DataTable>
+      {/if}
+    {/if}
+
+    <SurfaceCard as="div" padding="none" class="overflow-hidden">
+      <details>
+        <summary
+          class="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-3.5
+                 text-sm font-semibold text-fg-primary transition-colors hover:bg-surface-subtle
+                 select-none"
+        >
+          <span>Register a build publisher (CLI)</span>
+          <span class="font-mono text-xs font-normal text-fg-secondary">Setup reference</span>
+        </summary>
+        <div class="space-y-4 border-t border-border-subtle px-5 py-4">
+          <div class="space-y-1.5">
+            <label
+              for="publisher-server-url"
+              class="block font-mono text-[11px] uppercase tracking-wider text-fg-secondary"
+            >
+              Server URL (plain http:// gRPC)
+            </label>
+            <TextInput
+              id="publisher-server-url"
+              name="publisherServerUrl"
+              type="text"
+              size="sm"
+              mono
+              bind:value={serverUrl}
+              aria-invalid={!parsedServerUrl.ok ? "true" : undefined}
+              placeholder={DEFAULT_WORKER_SERVER_URL}
+            />
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                1. Generate a machine signing key (as root on the workstation)
+              </span>
+              <CopyButton
+                value={publisherKeygenCommand}
+                label="Copy keygen"
+                ariaLabels={{
+                  idle: "Copy signing key generation commands",
+                  copied: "Copied signing key generation commands",
+                  failed: "Copy failed for signing key generation commands",
+                }}
+                statusMessage="Key generation commands copied"
+                errorMessage="Could not copy key generation commands"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherKeygenCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                2. Sign builds with the key (nix.conf on the workstation)
+              </span>
+              <CopyButton
+                value={publisherDaemonConfig}
+                label="Copy nix.conf"
+                ariaLabels={{
+                  idle: "Copy Nix daemon signing settings",
+                  copied: "Copied Nix daemon signing settings",
+                  failed: "Copy failed for Nix daemon signing settings",
+                }}
+                statusMessage="Nix daemon signing settings copied"
+                errorMessage="Could not copy Nix daemon signing settings"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherDaemonConfig}</code
+              ></pre>
+            <p class="text-xs text-fg-secondary">
+              Then restart the Nix daemon. It signs only what it builds from then on. Keep your own
+              user out of <code class={inlineCodeClass}>trusted-users</code>: a trusted user can
+              make the daemon sign a result that it didn't build.
+            </p>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                3. Register the public key on the server
+              </span>
+              <CopyButton
+                value={publisherRegisterCommand}
+                label="Copy register"
+                ariaLabels={{
+                  idle: "Copy publisher registration command",
+                  copied: "Copied publisher registration command",
+                  failed: "Copy failed for publisher registration command",
+                }}
+                statusMessage="Registration command copied"
+                errorMessage="Could not copy registration command"
+                class={copyButtonClass}
+              />
+            </div>
+            <pre
+              class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                     p-3 font-mono text-xs text-fg-primary"><code>{publisherRegisterCommand}</code
+              ></pre>
+          </div>
+
+          <div class="space-y-1.5">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <span class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
+                4. Publish built flake checks from the workstation
+              </span>
+              {#if publisherSetupPublishCommand}
+                <CopyButton
+                  value={publisherSetupPublishCommand}
+                  label="Copy publish"
+                  ariaLabels={{
+                    idle: "Copy garimpo-worker publish command",
+                    copied: "Copied garimpo-worker publish command",
+                    failed: "Copy failed for garimpo-worker publish command",
+                  }}
+                  statusMessage="Publish command copied"
+                  errorMessage="Could not copy publish command"
+                  class={copyButtonClass}
+                />
+              {/if}
+            </div>
+            {#if publisherSetupPublishCommand}
+              <pre
+                class="overflow-x-auto rounded-control border border-border-default bg-canvas
+                       p-3 font-mono text-xs text-fg-primary"><code
+                  >{publisherSetupPublishCommand}</code
+                ></pre>
+            {:else}
+              {@render invalidUrlNotice("the publish command")}
+            {/if}
+          </div>
+        </div>
+      </details>
+    </SurfaceCard>
+  </section>
 </div>

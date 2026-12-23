@@ -1,5 +1,8 @@
+import { assertInvariant } from "$lib/invariant";
+
 export type NavSectionIcon =
   | "overview"
+  | "inbox"
   | "projects"
   | "machines"
   | "runs"
@@ -12,6 +15,7 @@ export type NavSectionIcon =
 
 export type NavSectionHref =
   | "/"
+  | "/inbox"
   | "/projects"
   | "/machines"
   | "/runs"
@@ -22,7 +26,7 @@ export type NavSectionHref =
   | "/data-sources"
   | "/admin";
 
-export type NavChordKey = "o" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
+export type NavChordKey = "o" | "b" | "p" | "m" | "r" | "s" | "f" | "i" | "n" | "d" | "a";
 
 export type NavSectionTier = "primary" | "secondary";
 
@@ -43,12 +47,6 @@ export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
 
 const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
 
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
 export const NAV_SECTIONS: readonly NavSection[] = [
   {
     href: "/",
@@ -58,6 +56,15 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     chordKey: "o",
     keywords: ["home", "dashboard", "summary"],
     owns: (id: string) => id === "/",
+  },
+  {
+    href: "/inbox",
+    label: "Inbox",
+    icon: "inbox",
+    tier: "primary",
+    chordKey: "b",
+    keywords: ["loops", "suggestions", "review"],
+    owns: (id: string) => id === "/inbox" || id.startsWith("/suggestions/"),
   },
   {
     href: "/projects",
@@ -119,7 +126,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "sentinel",
     tier: "secondary",
     chordKey: "n",
-    keywords: ["alerts", "inbox", "sweeps"],
+    keywords: ["alerts", "findings", "sweeps"],
     owns: (id: string) => id === "/sentinel" || id.startsWith("/sentinel/"),
   },
   {
@@ -477,6 +484,10 @@ export interface FocusContainerLike<T extends FocusableElementLike = FocusableEl
   querySelectorAll(selector: string): Iterable<T> | ArrayLike<T>;
 }
 
+export interface NodeContainsLike {
+  contains(node: unknown): boolean;
+}
+
 export function getFocusableElements<T extends FocusableElementLike>(
   container: FocusContainerLike<T> | null | undefined,
 ): T[] {
@@ -484,6 +495,28 @@ export function getFocusableElements<T extends FocusableElementLike>(
     return [];
   }
   return Array.from(container.querySelectorAll(FOCUSABLE_SELECTOR));
+}
+
+export function resolveMenuTabFocusTarget<T extends FocusableElementLike>(
+  container: FocusContainerLike<T> | null | undefined,
+  trigger: T | null | undefined,
+  menuElement: NodeContainsLike | null | undefined,
+  shiftKey: boolean,
+): T | null {
+  if (!trigger) {
+    return null;
+  }
+  if (shiftKey) {
+    return trigger;
+  }
+  const focusables = getFocusableElements(container).filter(
+    (element) => !menuElement?.contains(element),
+  );
+  const triggerIndex = focusables.indexOf(trigger);
+  if (triggerIndex < 0) {
+    return trigger;
+  }
+  return focusables[triggerIndex + 1] ?? trigger;
 }
 
 export function trapFocusInContainer<T extends FocusableElementLike>(

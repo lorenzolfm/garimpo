@@ -2301,6 +2301,7 @@ async fn load_shared_sweep_context(
             &database::queries::sentinel::ListFindingsFilter {
                 state: Some(state),
                 min_severity: None,
+                suggested_only: false,
                 after: None,
             },
             finding_limit,
@@ -3532,7 +3533,7 @@ mod tests {
     }
 
     #[test]
-    fn mutation_suggestions_rank_by_priority_and_emit_three_stitch_loop_options() {
+    fn mutation_suggestions_rank_by_priority_and_emit_three_options() {
         let inputs = super::SuggestionInputs {
             project_slug: "garimpo".to_owned(),
             window_days: crate::insights::BaselineDays::DEFAULT,
@@ -3628,6 +3629,7 @@ mod tests {
             cache_push_branches: database::types::ci::CachePushBranches::default(),
             enabled: true,
             managed_in_git: false,
+            hold_bot_pull_requests: false,
             created_at: now,
             updated_at: now,
         };
@@ -3687,6 +3689,7 @@ mod tests {
             first_seen: now,
             last_seen: now,
             absent_sweeps: database::types::NonNegativeInteger::try_from(0).unwrap(),
+            snoozed_until: None,
             quiet_notified_at: None,
             updated_at: now,
         };

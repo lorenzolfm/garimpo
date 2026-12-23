@@ -23,6 +23,10 @@ A **capacity unit** is one exclusive schedulable execution slice identified by a
 - **Scale-invariant:** on a single-box setup with one worker, a capacity unit represents the
   whole machine; if `garimpo` later scales across multiple machines or isolated workers per
   machine, the booking and scheduling semantics stay unchanged.
+- **A worker's name is a capacity unit.** Nothing else declares it: a slot on `desktop` runs only on
+  the worker `desktop`, whatever labels the project asks for. While that worker is off, paused or
+  vetoed, the job waits for it until the slot ends. The same holds for a slot on the worker
+  `homelab-2`. A capacity unit that names no worker, such as `homelab-2-slot-1`, goes by labels.
 
 ### Slot
 
@@ -77,13 +81,19 @@ Inside a fuzz run, each target tracks its own state (`pending`, `running`, `comp
 fuzz run is preempted after one or more targets already crashed, the overall run ends as
 `preempted` while the per-target breakdown still surfaces every crash found.
 
+A CI run has its own states: `pending`, `waiting`, `running`, then `succeeded`, `failed` or
+`cancelled`. It is `running` while at least one job is on a worker, and `waiting` when it has started
+but all of its unfinished jobs are queued. It can move between the two many times. A project can also
+[hold bot pull requests](../gitops-runbook.md#hold-bot-pull-requests): such a run is `held` until a
+person asks for it, and no worker leases its jobs.
+
 ## Lease Order
 
 A worker that has a free slot leases one job per request. Gate projects come before shadow
 projects. Within each group, jobs go by the run's priority (`high`, `normal`, `low`), then by age.
 
-Run priority is assigned when a run is created and never changes afterward. Pushes get `high`
-priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
+Run priority is assigned when a run is created. It changes only when a person starts a held run,
+which gives the run `normal` priority. Pushes get `high` priority. For pull requests, a delivery whose GitHub sender is a `User` gets `normal` priority
 and marks that open pull request as human-touched: later pushes by a `Bot` or an unknown sender
 type to the same pull request keep `normal` priority while it stays open. Closing the pull
 request clears that mark, and reopening it without a `User` sender starts fresh at `low`. Pull
@@ -136,6 +146,10 @@ bounded aging, then `created_at` and `id`) governs which jobs are tried first, s
   aged head-of-line job. Because an aged head-of-line job already has effective priority `high` and
   an older `created_at` than any newly arriving job, at most `K = 4` non-aged jobs can bypass it
   before the hard reservation drains active jobs and leases it.
+- **Workstations:** while the owner is present, a job larger than the present budget is passed over
+  without a skip or a reservation. A job that a worker shed is held from that worker for 10 to 160
+  minutes, and from no other
+  ([008-placement.md](008-placement.md#step-4-532--implemented-workstations)).
 - **Updated aging bound:** Under budget-based leasing (with live available memory at or above the
   memory floor), each head-of-line aged turn adds at most `K = 4` backfilled leases before the aged
   job itself is leased. With `H >= 1` as above and `n` older jobs waiting ahead of an aged job in
@@ -143,6 +157,28 @@ bounded aging, then `created_at` and `id`) governs which jobs are tried first, s
   `(n + 1) * (2 * H + 5)`), or `(K + 1) + n * (2 * H + K + 1)` (`5 + n * (2 * H + 5)`) if no aged
   job is active and aging did not decide the last lease. In fixed-slot mode (`K = 0`), this reduces
   identically to `(n + 1) * (2 * H + 1)` and `1 + n * (2 * H + 1)`.
+
+### Offers to a Better Worker
+
+The lease order decides which job a worker is considered for first. Placement
+([008-placement.md](008-placement.md#4-offers-how-long-a-worker-waits-for-a-better-one)) then decides
+whether this worker or a better one gets it. A job that is offered to a better worker is passed over
+by the worker that asked, which goes on with the next job in lease order.
+
+- **Bound:** an offer delays a job by at most 15 seconds per attempt, plus the time until the next
+  able worker asks. After that it is back in its place in the order for every able worker.
+- **Aging:** a job that has been ready for more than one hour is never offered. The aging bounds
+  above count leases of aged jobs, so offers do not change them.
+- **Lanes and slots:** offers reserve nothing. They take no slot in any lane, and each lane keeps
+  its limits.
+- **Budget skips:** passing over an offered job is not a skip and does not count toward `K`. If the
+  worker holds a reservation for the offered job, it keeps the reservation with the same count, and
+  the reservation doesn't block its other jobs while the offer lasts. The worker holds one
+  reservation, so skips of the next job are not counted until the offer ends.
+- **Deploy and batch jobs** are never offered.
+
+A job that every able worker's code rule refuses stays in the queue. It takes no turn from the jobs
+behind it, because the worker that refuses it never sees it.
 
 ### Dedicated Lanes
 
@@ -186,6 +222,9 @@ long builds:
     `cached_build`, so it runs once in a regular build slot and cannot loop.
 - **Batch lane (`batch`, concurrency 1):** runs `fuzz` and `mutation` jobs, yielding to ready build
   slots when CI build capacity is free and holding CI build slots during heavy batch jobs as before.
+  On a workstation with owner budgets a batch job counts against the budget by its `cpu_millicores`
+  and `memory_mib` instead, and holds no build slots
+  ([008-placement.md](008-placement.md#step-5-533--implemented-mutation-runs-on-the-desktop)).
 
 Deploy workers (`--label deploy`) only lease `step` jobs declaring secrets on `build` and never
 poll `nix_eval` or `cached_build`. Older workers that omit the requested lane in `LeaseJobRequest`
@@ -236,6 +275,19 @@ Whenever an active run must stop early (slot end, manual preemption, or idle pre
 - **Mutation testing:** does **not** push back the next booking and does **not** auto-resume in
   v1. At `ends_at - grace_period` it enters `stopping`, flushes completed mutant outcomes, and
   ends as `incomplete` (`slot_ended`) preserving `tested / total` progress counts.
+
+### A Slot Whose Worker Doesn't Run It
+
+A run that no worker started before its slot ended is `cancelled`, and says why the worker didn't
+take it, for example:
+
+- `Not started before its slot ended: desktop is offline since 2026-12-17 01:00 UTC`
+- `Not started before its slot ended: waiting for desktop: veto process active`
+- `Not started before its slot ended: desktop: its budget with its owner present is below 4.0 GiB and
+  8.0 cores`
+
+`worker_lost` is only for a run that started on a worker that then went silent. It names the worker
+and when it last reported.
 
 ### Being Preempted
 
@@ -291,6 +343,9 @@ Out of scope for v1, kept compatible with the types and protocols above:
   windows (e.g. overnight) using `IdleCandidate` and the same `preempted` graceful-stop protocol
   whenever a booked slot arrives.
 - **Mutation checkpoint and resume:** resuming an `incomplete` mutation run in a later slot by
-  skipping already-evaluated mutants.
+  skipping already-evaluated mutants. A nightly run doesn't need it: each night takes the next shard,
+  and a shard fits its slot
+  ([measured](008-placement.md#sizes-and-times-measured-on-the-desktop)). It would help a target
+  whose smallest shard, 1 of 31, is longer than its slot, or a machine that stops most nights.
 - **Per-target tuning and booking:** weighting budgets across targets or booking individual
   targets directly on top of the existing per-target breakdown.

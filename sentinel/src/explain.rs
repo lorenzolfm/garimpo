@@ -25,7 +25,7 @@ const _: () = assert!(LINK_REWRITE_PASSES_MAX > 0);
 
 pub const SYSTEM_PROMPT: &str = "\
 You are a read-only triage assistant for garimpo Sentinel.
-Sentinel has already decided to open, comment on, or reopen a GitHub issue for one finding.
+Sentinel suggests that a person open, comment on, or reopen a GitHub issue for one finding.
 You have NO write tools, you CANNOT modify code or open pull requests, and you CANNOT add or \
 change GitHub actions, repositories, labels, or issue markers.
 
@@ -1223,6 +1223,13 @@ impl CallBudget {
         assert!(recent.len() <= max_kept);
         budget.calls = recent;
         budget
+    }
+
+    pub fn learn(&mut self, calls: Vec<time::OffsetDateTime>, now: time::OffsetDateTime) {
+        let known = Self::from_timestamps(self.limit, calls, now);
+        if known.used(now) > self.used(now) {
+            self.calls = known.calls;
+        }
     }
 
     pub fn from_json(limit: u32, raw: &str, now: time::OffsetDateTime) -> Result<Self, StateError> {

@@ -102,6 +102,8 @@ pub struct RunOptions {
     pub nix_daemon_observer: Option<std::path::PathBuf>,
     pub owner_active_cmd: Option<std::path::PathBuf>,
     pub budget: Option<BudgetConfig>,
+    pub workstation: Option<crate::workstation::Config>,
+    pub pause_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -165,6 +167,11 @@ struct Given {
     budget_memory_mib: Option<String>,
     budget_max_jobs: Option<String>,
     budget_memory_floor_mib: Option<String>,
+    present_budget_cores_millicores: Option<String>,
+    present_budget_memory_mib: Option<String>,
+    present_budget_max_jobs: Option<String>,
+    pressure: Vec<String>,
+    pause_file: Option<String>,
 }
 
 fn set_once(
@@ -249,6 +256,11 @@ impl RunOptions {
                 "--budget-memory-mib" => "--budget-memory-mib",
                 "--budget-max-jobs" => "--budget-max-jobs",
                 "--budget-memory-floor-mib" => "--budget-memory-floor-mib",
+                "--present-budget-cores-millicores" => "--present-budget-cores-millicores",
+                "--present-budget-memory-mib" => "--present-budget-memory-mib",
+                "--present-budget-max-jobs" => "--present-budget-max-jobs",
+                "--pressure" => "--pressure",
+                "--pause-file" => "--pause-file",
                 _ => return Err(OptionError::Unknown(flag)),
             };
             let value = iter.next().ok_or(OptionError::MissingValue(name))?;
@@ -303,6 +315,17 @@ impl RunOptions {
                 "--budget-memory-floor-mib" => {
                     set_once(&mut given.budget_memory_floor_mib, name, value)?;
                 },
+                "--present-budget-cores-millicores" => {
+                    set_once(&mut given.present_budget_cores_millicores, name, value)?;
+                },
+                "--present-budget-memory-mib" => {
+                    set_once(&mut given.present_budget_memory_mib, name, value)?;
+                },
+                "--present-budget-max-jobs" => {
+                    set_once(&mut given.present_budget_max_jobs, name, value)?;
+                },
+                "--pressure" => given.pressure.push(value),
+                "--pause-file" => set_once(&mut given.pause_file, name, value)?,
                 _ => unreachable!("{name} is matched above"),
             }
         }
@@ -490,6 +513,15 @@ impl RunOptions {
             given.budget_memory_floor_mib.as_deref(),
             is_deploy,
         )?;
+        let workstation = parse_workstation_config(
+            budget,
+            given.present_budget_cores_millicores.as_deref(),
+            given.present_budget_memory_mib.as_deref(),
+            given.present_budget_max_jobs.as_deref(),
+            &given.pressure,
+        )?;
+        let pause_file =
+            given.pause_file.map(|raw| absolute_path("--pause-file", raw)).transpose()?;
         Ok(Self {
             server,
             name,
@@ -513,8 +545,116 @@ impl RunOptions {
             nix_daemon_observer,
             owner_active_cmd,
             budget,
+            workstation,
+            pause_file,
         })
     }
+}
+
+fn parse_pressure(values: &[String]) -> Result<crate::workstation::Thresholds, OptionError> {
+    const INVALID: OptionError = OptionError::Invalid {
+        flag: "--pressure",
+        reason: "must be <signal>=<hold>:<shed>, where the shed limit is the worse one; signals \
+                 are memory-available-mib, disk-used-percent, cpu-stall-percent, \
+                 memory-stall-percent, io-stall-percent and load-percent",
+    };
+    let mut thresholds = crate::workstation::Thresholds::default();
+    let mut given = std::collections::BTreeSet::new();
+    for value in values {
+        let (name, limits) = value.split_once('=').ok_or(INVALID)?;
+        let (hold, shed) = limits.split_once(':').ok_or(INVALID)?;
+        let signal = crate::workstation::Signal::ALL
+            .into_iter()
+            .find(|signal| signal.flag_name() == name)
+            .ok_or(INVALID)?;
+        if !given.insert(signal) {
+            return Err(OptionError::Repeated("--pressure"));
+        }
+        let hold: u32 = hold.parse().map_err(|_| INVALID)?;
+        let shed: u32 = shed.parse().map_err(|_| INVALID)?;
+        let limits = crate::workstation::Limits::try_new(signal, hold, shed).ok_or(INVALID)?;
+        thresholds.set(signal, limits);
+    }
+    Ok(thresholds)
+}
+
+fn parse_workstation_config(
+    away: Option<BudgetConfig>,
+    cores_raw: Option<&str>,
+    memory_raw: Option<&str>,
+    max_jobs_raw: Option<&str>,
+    pressure: &[String],
+) -> Result<Option<crate::workstation::Config>, OptionError> {
+    let (Some(cores_text), Some(memory_text)) = (cores_raw, memory_raw) else {
+        for (flag, given) in [
+            ("--present-budget-cores-millicores", cores_raw.is_some()),
+            ("--present-budget-memory-mib", memory_raw.is_some()),
+            ("--present-budget-max-jobs", max_jobs_raw.is_some()),
+            ("--pressure", !pressure.is_empty()),
+        ] {
+            if given {
+                return Err(OptionError::Invalid {
+                    flag,
+                    reason: "requires --present-budget-cores-millicores and \
+                             --present-budget-memory-mib",
+                });
+            }
+        }
+        return Ok(None);
+    };
+    let away = away.ok_or(OptionError::Invalid {
+        flag: "--present-budget-cores-millicores",
+        reason: "requires --budget-cores-millicores and --budget-memory-mib, which apply while \
+                 the owner is away",
+    })?;
+    let thresholds = parse_pressure(pressure)?;
+    let cores: u32 = cores_text.parse().map_err(|_| OptionError::Invalid {
+        flag: "--present-budget-cores-millicores",
+        reason: "must be 0 or whole millicores in 1000..=256000",
+    })?;
+    let memory: u32 = memory_text.parse().map_err(|_| OptionError::Invalid {
+        flag: "--present-budget-memory-mib",
+        reason: "must be 0 or whole MiB in 256..=16777216",
+    })?;
+    if (cores == 0) != (memory == 0) {
+        return Err(OptionError::Invalid {
+            flag: "--present-budget-cores-millicores",
+            reason: "must be 0 exactly when --present-budget-memory-mib is 0",
+        });
+    }
+    let present = if cores == 0 {
+        if max_jobs_raw.is_some() {
+            return Err(OptionError::Invalid {
+                flag: "--present-budget-max-jobs",
+                reason: "a present budget of zero holds no jobs",
+            });
+        }
+        crate::workstation::PresentBudget::NoJobs
+    } else {
+        let away_jobs = away.max_jobs.get().to_string();
+        let share = parse_budget_config(
+            Some(cores_text),
+            Some(memory_text),
+            Some(max_jobs_raw.unwrap_or(&away_jobs)),
+            None,
+            false,
+        )?
+        .unwrap_or_else(|| unreachable!("cores and memory are given"));
+        if share.cores_millicores > away.cores_millicores
+            || share.memory_mib > away.memory_mib
+            || share.max_jobs > away.max_jobs
+        {
+            return Err(OptionError::Invalid {
+                flag: "--present-budget-cores-millicores",
+                reason: "the present budget must not be larger than the away budget",
+            });
+        }
+        crate::workstation::PresentBudget::Share(BudgetConfig {
+            memory_floor_mib: away.memory_floor_mib,
+            ..share
+        })
+    };
+    Ok(Some(crate::workstation::Config { away, present, thresholds }))
 }
 
 fn parse_budget_config(
@@ -1193,5 +1333,48 @@ mod tests {
                 "{invalid_budget:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_present_budget_makes_the_worker_a_workstation() {
+        let run = |extra: &[&str]| {
+            let away = ["--budget-cores-millicores", "24000", "--budget-memory-mib", "40960"];
+            parse(&[&REQUIRED[..], &away, extra].concat())
+        };
+        assert_eq!(run(&[]).unwrap().workstation, None);
+
+        let zero = ["--present-budget-cores-millicores", "0", "--present-budget-memory-mib", "0"];
+        let config = run(&zero).unwrap().workstation.unwrap();
+        assert_eq!(config.present, crate::workstation::PresentBudget::NoJobs);
+        assert_eq!(config.away.cores_millicores.get(), 24_000);
+        assert_eq!(config.thresholds, crate::workstation::Thresholds::default());
+
+        let share =
+            ["--present-budget-cores-millicores", "4000", "--present-budget-memory-mib", "8192"];
+        let pressure = ["--pressure", "cpu-stall-percent=30:60"];
+        let config = run(&[&share[..], &pressure].concat()).unwrap().workstation.unwrap();
+        let crate::workstation::PresentBudget::Share(present) = config.present else {
+            panic!("expected a share, got {:?}", config.present);
+        };
+        assert_eq!((present.cores_millicores.get(), present.memory_mib.get()), (4_000, 8_192));
+        assert_eq!(present.max_jobs, config.away.max_jobs);
+        let limits = config.thresholds.get(crate::workstation::Signal::CpuStall);
+        assert_eq!((limits.hold(), limits.shed()), (30, 60));
+
+        for refused in [
+            &["--present-budget-cores-millicores", "0"][..],
+            &["--present-budget-cores-millicores", "0", "--present-budget-memory-mib", "256"],
+            &["--present-budget-cores-millicores", "25000", "--present-budget-memory-mib", "256"],
+            &["--pressure", "cpu-stall-percent=30:60"],
+            &[&share[..], &["--pressure", "cpu-stall-percent=60:30"]].concat(),
+            &[&share[..], &["--pressure", "memory-available-mib=1:2"]].concat(),
+            &[&share[..], &["--pressure", "noise=1:2"]].concat(),
+            &[&share[..], &pressure, &pressure].concat(),
+            &[&zero[..], &["--present-budget-max-jobs", "1"]].concat(),
+        ] {
+            assert!(run(refused).is_err(), "{refused:?}");
+        }
+        assert!(parse(&[&REQUIRED[..], &zero].concat()).is_err(), "it needs an away budget");
+        assert!(run(&["--pause-file", "relative"]).is_err());
     }
 }

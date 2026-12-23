@@ -23,6 +23,14 @@ enum AnalysisKind {
   ANALYSIS_KIND_UNSPECIFIED = 0;
   ANALYSIS_KIND_OBSERVE = 1;
   ANALYSIS_KIND_INVESTIGATE = 2;
+  ANALYSIS_KIND_SUGGEST = 3;
+  ANALYSIS_KIND_REVISE = 4;
+}
+
+enum DesignViewport {
+  DESIGN_VIEWPORT_UNSPECIFIED = 0;
+  DESIGN_VIEWPORT_DESKTOP = 1;
+  DESIGN_VIEWPORT_MOBILE = 2;
 }
 
 enum AnalysisTrigger {
@@ -30,6 +38,7 @@ enum AnalysisTrigger {
   ANALYSIS_TRIGGER_MANUAL = 1;
   ANALYSIS_TRIGGER_FINDING = 2;
   ANALYSIS_TRIGGER_DAILY = 3;
+  ANALYSIS_TRIGGER_CADENCE = 4;
 }
 
 enum AnalysisState {
@@ -49,12 +58,14 @@ enum AnalysisFailure {
   ANALYSIS_FAILURE_TIMEOUT = 3;
   ANALYSIS_FAILURE_LEASE_EXPIRED = 4;
   ANALYSIS_FAILURE_VERIFICATION_UNAVAILABLE = 5;
+  ANALYSIS_FAILURE_PAGE_UNREADABLE = 6;
 }
 
 enum AnalysisItem {
   ANALYSIS_ITEM_UNSPECIFIED = 0;
   ANALYSIS_ITEM_PROBE = 1;
   ANALYSIS_ITEM_INSIGHT = 2;
+  ANALYSIS_ITEM_SUGGESTION = 3;
 }
 
 enum AnalysisRejectionReason {
@@ -68,6 +79,7 @@ enum AnalysisRejectionReason {
   ANALYSIS_REJECTION_REASON_NO_DATA = 7;
   ANALYSIS_REJECTION_REASON_ALWAYS_FIRING = 8;
   ANALYSIS_REJECTION_REASON_TOO_MANY = 9;
+  ANALYSIS_REJECTION_REASON_LACKS_TEMPLATE_EVIDENCE = 10;
 }
 
 enum AnalysisSpentBudget {
@@ -86,6 +98,7 @@ message HarnessUsage {
   optional string model = 2;
   uint64 input_tokens = 3;
   uint64 output_tokens = 4;
+  optional uint64 cost_microusd = 5;
 }
 
 message AnalystServicePairRequest {
@@ -97,7 +110,10 @@ message AnalystServicePairResponse {
   string bearer_token = 2;
 }
 
-message AnalystServiceLeaseRequest {}
+message AnalystServiceLeaseRequest {
+  bool renders_pages = 1;
+  bool tours_pages = 2;
+}
 
 message AnalystServiceLeaseResponse {
   AnalysisAssignment assignment = 1;
@@ -113,6 +129,59 @@ message AnalysisAssignment {
   uint32 turns_max = 7;
   uint32 renew_every_seconds = 8;
   uint32 run_seconds_max = 9;
+  optional DesignSubject design = 10;
+}
+
+message DesignDraft {
+  string html = 1;
+  string css = 2;
+}
+
+message TourPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+}
+
+message Tour {
+  repeated TourPage pages = 1;
+}
+
+message DesignSubject {
+  oneof subject {
+    string page_url = 1;
+    DesignDraft draft = 2;
+    Tour tour = 3;
+  }
+}
+
+message RenderedScreen {
+  DesignViewport viewport = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  bytes image_webp = 4;
+}
+
+message RenderedPage {
+  string facts_json = 1;
+  repeated RenderedScreen screens = 2;
+}
+
+message RenderedVariant {
+  string findings_json = 1;
+  repeated RenderedScreen screens = 2;
+}
+
+message VisitedPage {
+  uint32 page = 1;
+  string facts_json = 2;
+  repeated RenderedScreen screens = 3;
+}
+
+message DesignRendering {
+  optional RenderedPage page = 1;
+  repeated RenderedVariant variants = 2;
+  repeated VisitedPage visited = 3;
 }
 
 message AnalystServiceRenewRequest {
@@ -127,6 +196,7 @@ message AnalystServiceCompleteRequest {
   AnalysisClaim claim = 1;
   HarnessUsage usage = 2;
   string result_json = 3;
+  optional DesignRendering rendering = 4;
 }
 
 message AnalystServiceCompleteResponse {

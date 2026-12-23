@@ -10,7 +10,7 @@ Related tracking: [`lorenzolfm/garimpo#4`](https://github.com/lorenzolfm/garimpo
 
 ### Hard Invariants
 
-1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `homelab-2` regardless of actor (including repo-authorized bots such as `google-labs-stitch`) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
+1. **Zero untrusted execution on self-hosted machines:** CI jobs on `homelab-2` (or any future self-hosted worker, including `garimpo` / `nixos` / `macbook`) **must never** execute code from a fork pull request. All fork PRs on public repositories (`elo`, `serialmint`, `garimpo`, `lune`, `nixos`, `wt`, etc.) must run exclusively on free GitHub-hosted `ubuntu-latest` runners. Same-repo events (`push`, `workflow_dispatch`, `schedule`, and same-repo `pull_request` where `head.repo.full_name == github.repository`) may use `homelab-2` regardless of actor (including repo-authorized bots) while `lorenzolfm` is the sole human contributor ([`#204`](https://github.com/lorenzolfm/garimpo/issues/204), [`lorenzolfm/homelab#704`](https://github.com/lorenzolfm/homelab/issues/704)); once other people contribute, [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks introducing a declared per-repo actor allowlist.
 2. **Zero host or cluster secret exposure.** Keep infrastructure secrets out of runner
    environments, including `sops` age keys, SSH keys, cluster-admin `kubeconfig`, Tailscale
    admin/auth keys, long-lived GitHub PATs, App private keys, and cache signing keys.
@@ -67,7 +67,10 @@ Who may receive a project secret, and where, is the server's decision:
   fails without reaching a worker.
 - The worker has the label `deploy`. It gets no other job, whatever labels the job asks for, so no
   code from a pull request reaches its Nix store. The worker checks this again for each lease.
-- A deploy neither reads from nor uploads to a Garimpo cache.
+- A deploy can't upload to a Garimpo cache, and reads only its flake inputs from one. The server
+  sends just content-addressed paths without references, and the deploy worker accepts one only if it
+  has the hash in the commit's `flake.lock`. See
+  [what crosses over](worker.md#flake-inputs-of-a-deploy).
 
 Anyone who can push to a matching branch or tag can use its secrets, so protect those refs. See
 [how to run a deploy worker](worker.md#steps-with-secrets).
@@ -190,7 +193,7 @@ In production workflows, tighten this into an **explicit event allowlist** with 
 
 1. **Allowlist `github.event_name`** (`push`, `workflow_dispatch`, `schedule`, `pull_request`) instead of `!= 'pull_request'` — prevents accidental self-hosted routing if `pull_request_target`, `issue_comment`, or `workflow_run` is ever added.
 2. **Compare `head.repo.full_name == github.repository`** (fail-closed) rather than `head.repo.fork != true` (which fails open if `head.repo` is `null` after fork deletion).
-3. **Actor gating policy (`#204` / `#203`):** The original `github.actor == 'lorenzolfm' && github.triggering_actor == 'lorenzolfm' && github.event.pull_request.user.login == 'lorenzolfm'` gate was removed in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs (e.g. `google-labs-stitch`) use `homelab-2` instead of slow `ubuntu-latest` builds while `lorenzolfm` is the sole human contributor. [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks reintroducing a declared multi-contributor trust policy when other people gain push access.
+3. **Actor gating policy (`#204` / `#203`):** The original `github.actor == 'lorenzolfm' && github.triggering_actor == 'lorenzolfm' && github.event.pull_request.user.login == 'lorenzolfm'` gate was removed in [`#204`](https://github.com/lorenzolfm/garimpo/issues/204) so same-repo bot PRs use `homelab-2` instead of slow `ubuntu-latest` builds while `lorenzolfm` is the sole human contributor. [`#203`](https://github.com/lorenzolfm/garimpo/issues/203) tracks reintroducing a declared multi-contributor trust policy when other people gain push access.
 
 #### Option A: Inline `runs-on` (Single-Job or Small Workflows)
 

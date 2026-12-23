@@ -319,7 +319,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     assert.doesNotMatch(body, /no data source is connected/);
   });
 
-  it("wires CheckboxInput enabled checkboxes, delete trigger IDs, and Stitch-Loop banner", () => {
+  it("wires CheckboxInput enabled checkboxes, delete trigger IDs, and the insight banner", () => {
     const body = page(
       {
         analysis: {
@@ -389,11 +389,11 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     const enabledCheckboxes = body.match(/type="checkbox"[^>]*name="enabled"/g) ?? [];
     assert.equal(enabledCheckboxes.length, 2, "expected 2 enabled checkboxes via CheckboxInput");
     assert.match(body, /id="delete-probe-trigger-01900000-0000-7000-8000-000000000091"/);
-    assert.match(body, /Insight added to Stitch-Loop/);
+    assert.match(body, /Insight added/);
     assert.match(body, /Open project insights →/);
     assert.match(body, /href="\/insights\?project=garimpo"/);
     assert.match(body, /Load into probe editor/);
     assert.match(body, /Copy query/);
-    assert.match(body, /Track in Stitch-Loop/);
+    assert.match(body, /Track in Insights/);
   });
 });

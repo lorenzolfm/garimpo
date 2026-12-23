@@ -424,10 +424,23 @@ describe("run detail master-detail SSR layout", () => {
     const waiting = page([build, { ...deploy, waitsForDeployWorker: true }]);
     assert.match(waiting, /Step deploy waits for a deploy worker\./);
     assert.match(waiting, /Waiting for a deploy worker…/);
+    assert.equal(
+      (waiting.match(/Waiting for a deploy worker(?=<\/span>)/g) ?? []).length,
+      3,
+      "expected deploy-wait badge in sidebar, mobile selector, and job header",
+    );
 
     const replaced = page([build, { ...deploy, state: "skipped", replacedByRunId: "4824" }]);
     assert.match(replaced, /href="\/runs\/4824"/);
     assert.match(replaced, /Replaced by run #4824/);
+    assert.match(replaced, /· replaced by #4824/);
+    assert.equal(
+      (replaced.match(/tracking-tight">Replaced<\/span>/g) ?? []).length,
+      3,
+      "expected Replaced badge in sidebar, mobile selector, and job header",
+    );
+    assert.doesNotMatch(replaced, /Skipped/);
+    assert.match(replaced, /aria-label="deploy, Replaced, wait /);
 
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);
@@ -442,7 +455,22 @@ describe("run detail master-detail SSR layout", () => {
       },
     ]);
     assert.match(gated, /waiting for macbook: root disk at 85%, limit 85%/);
-    assert.match(gated, /Job ios-build is waiting for a gated worker/);
+    assert.match(gated, /Job ios-build is waiting for a worker/);
+
+    const busy = "no able worker has 6.0 GiB and 2.0 cores free";
+    const shared = page([
+      { ...deploy, waitReason: busy },
+      { ...deploy, id: "303", name: "clippy", waitReason: busy },
+    ]);
+    assert.match(shared, /2 queued jobs are waiting for a worker/);
+    assert.match(shared, /deploy, clippy:/);
+
+    const placement = "best score: 11.2 job slots; next is desktop with 3.4 job slots";
+    assert.match(page([{ ...build, placement }]), /placement:[^]*best score: 11\.2 job slots/);
+
+    const networkNote = /This job failed only on a network fetch/;
+    assert.match(page([{ ...build, state: "worker_lost", networkFailure: true }]), networkNote);
+    assert.doesNotMatch(page([{ ...build, state: "worker_lost" }]), networkNote);
   });
 
   it("omits failure banner on all-passing runs and picks running or first job", () => {

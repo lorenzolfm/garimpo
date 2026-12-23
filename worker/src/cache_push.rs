@@ -207,14 +207,14 @@ fn decode_nixbase32_sha256(text: &str) -> Result<[u8; SHA256_BYTES], String> {
     Ok(out)
 }
 
-fn encode_nixbase32_sha256(digest: &[u8; SHA256_BYTES]) -> String {
-    (0..NIX_BASE32_SHA256_LEN)
+pub(crate) fn encode_nixbase32(bytes: &[u8]) -> String {
+    (0..(bytes.len() * 8).div_ceil(5))
         .rev()
         .map(|n| {
             let bit = n * 5;
             let (i, j) = (bit / 8, bit % 8);
-            let next = digest.get(i + 1).copied().unwrap_or(0);
-            let digit = (u16::from_le_bytes([digest[i], next]) >> j) & 0x1f;
+            let next = bytes.get(i + 1).copied().unwrap_or(0);
+            let digit = (u16::from_le_bytes([bytes[i], next]) >> j) & 0x1f;
             char::from(NIX_BASE32_ALPHABET[usize::from(digit)])
         })
         .collect()
@@ -305,7 +305,7 @@ fn fingerprint(info: &LocalPathInfo) -> String {
     format!(
         "1;{};sha256:{};{};{}",
         info.store_path,
-        encode_nixbase32_sha256(&info.nar_sha256),
+        encode_nixbase32(&info.nar_sha256),
         info.nar_size,
         references.join(",")
     )
@@ -790,7 +790,7 @@ async fn read_bounded_stream<R: tokio::io::AsyncRead + Unpin>(
     Ok((out, truncated))
 }
 
-async fn run_nix_capture(
+pub(crate) async fn run_nix_capture(
     nix_binary: &str,
     args: &[String],
     cwd: &std::path::Path,

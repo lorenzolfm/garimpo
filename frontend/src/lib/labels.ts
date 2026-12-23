@@ -12,7 +12,9 @@ type EnumLabels<T> = Record<Lowercase<keyof T & string>, string>;
 
 const RUN_STATE_LABELS: EnumLabels<typeof RunState> = {
   unspecified: "Unknown",
+  held: "Held",
   pending: "Pending",
+  waiting: "Waiting",
   running: "Running",
   succeeded: "Succeeded",
   failed: "Failed",

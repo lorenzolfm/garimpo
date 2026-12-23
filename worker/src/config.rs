@@ -2,10 +2,13 @@ pub const CONFIG_FILE_NAME: &str = "ci.toml";
 pub const FLAKE_FILE_NAME: &str = "flake.nix";
 pub const MAX_CONFIG_BYTES: usize = 256 * 1024;
 pub const DEFAULT_STEP_TIMEOUT_SECS: u32 = 1_800;
-pub const MAX_STEP_TIMEOUT_SECS: u32 = 14_400;
+pub const DEFAULT_CHECK_TIMEOUT_SECS: u32 = 2_700;
+pub const DEFAULT_BUILD_TIMEOUT_SECS: u32 = 2_700;
+pub const MAX_JOB_TIMEOUT_SECS: u32 = 14_400;
 pub const DEFAULT_STEP_MAX_ATTEMPTS: u32 = 1;
 pub const MAX_STEP_MAX_ATTEMPTS: u32 = 100;
 pub const MAX_STEPS: usize = 256;
+pub const MAX_NIX_TIMEOUTS: usize = 256;
 const MAX_MATRIX_COMBINATIONS: usize = 4_096;
 const MAX_MATRIX_DIMENSIONS: usize = 16;
 const MATRIX_PLACEHOLDER_PREFIX: &str = "{matrix.";
@@ -19,14 +22,21 @@ pub const MAX_ARTIFACT_PATHS: usize = 64;
 pub const MAX_STEP_ARTIFACT_DOWNLOADS: usize = 64;
 pub const MAX_ARTIFACT_PATH_LEN: usize = 255;
 pub const MAX_WHEN_PATHS: usize = 64;
+pub const MAX_EXEMPT_REASON_LEN: usize = 256;
 
 const _: () = assert!(MAX_CONFIG_BYTES > 0);
 const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS > 0);
-const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_STEP_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_STEP_TIMEOUT_SECS <= MAX_JOB_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_CHECK_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_CHECK_TIMEOUT_SECS <= MAX_JOB_TIMEOUT_SECS);
+const _: () = assert!(DEFAULT_BUILD_TIMEOUT_SECS > 0);
+const _: () = assert!(DEFAULT_BUILD_TIMEOUT_SECS <= MAX_JOB_TIMEOUT_SECS);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS > 0);
 const _: () = assert!(DEFAULT_STEP_MAX_ATTEMPTS <= MAX_STEP_MAX_ATTEMPTS);
 const _: () = assert!(MAX_STEPS > 0);
+const _: () = assert!(MAX_NIX_TIMEOUTS > 0);
 const _: () = assert!(MAX_WHEN_PATHS > 0);
+const _: () = assert!(MAX_EXEMPT_REASON_LEN > 0);
 const _: () = assert!(MAX_STEPS <= MAX_MATRIX_COMBINATIONS);
 const _: () = assert!(MAX_MATRIX_DIMENSIONS > 0);
 const _: () = assert!(MAX_IDENTIFIER_LEN > 0);
@@ -50,6 +60,7 @@ pub enum ConfigError {
     InvalidToml(String),
     InvalidEvalLimit { field: &'static str, value: u32, reason: &'static str },
     TooManySteps { count: usize, max: usize },
+    TooManyNixTimeouts { count: usize, max: usize },
     InvalidStepName { value: String, reason: &'static str },
     DuplicateStepName(String),
     InvalidLabel { value: String, reason: &'static str },
@@ -65,6 +76,8 @@ pub enum ConfigError {
     InvalidWhenPath { step: String, value: String, reason: &'static str },
     InvalidArch(String),
     InvalidTimeout { step: String, secs: u32, max_secs: u32 },
+    InvalidNixTimeout { output: String, secs: u32, max_secs: u32 },
+    InvalidExemptReason { job: String, reason: &'static str },
     InvalidRetries { step: String, retries: u32 },
     ConflictingRetries { step: String },
     InvalidMaxAttempts { step: String, attempts: u32, max_attempts: u32 },
@@ -99,6 +112,9 @@ impl std::fmt::Display for ConfigError {
             },
             Self::TooManySteps { count, max } => {
                 write!(f, "ci.toml defines {count} steps, exceeding maximum {max}")
+            },
+            Self::TooManyNixTimeouts { count, max } => {
+                write!(f, "nix.timeout_secs sets {count} limits, exceeding maximum {max}")
             },
             Self::InvalidStepName { value, reason } => {
                 write!(f, "invalid step name {value:?}: {reason}")
@@ -140,6 +156,12 @@ impl std::fmt::Display for ConfigError {
             Self::InvalidArch(value) => write!(f, "unsupported arch or system: {value:?}"),
             Self::InvalidTimeout { step, secs, max_secs } => {
                 write!(f, "step {step:?} timeout_secs={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidNixTimeout { output, secs, max_secs } => {
+                write!(f, "nix.timeout_secs.{output:?}={secs} must be within 1..={max_secs}")
+            },
+            Self::InvalidExemptReason { job, reason } => {
+                write!(f, "deploy_gate_exempt of {job:?} {reason}")
             },
             Self::InvalidRetries { step, retries } => {
                 write!(f, "step {step:?} retries={retries} must be within 0..=3")
@@ -404,6 +426,16 @@ impl FlakeAttr {
     pub fn expand_for_system(&self, system: crate::NixSystem) -> String {
         self.0.replace("{system}", system.as_str())
     }
+
+    #[must_use]
+    pub fn names_output(&self, attr: &str, system: crate::NixSystem) -> bool {
+        let expanded = self.expand_for_system(system);
+        expanded == attr
+            || ["checks", "packages"].iter().any(|root| {
+                attr.strip_prefix(&format!("{root}.{}.", system.as_str()))
+                    .is_some_and(|short| short == expanded)
+            })
+    }
 }
 
 impl std::fmt::Display for FlakeAttr {
@@ -655,6 +687,16 @@ impl RunContext {
         }
         Some(&self.ref_name)
     }
+
+    #[must_use]
+    pub(crate) fn short_ref_name(&self) -> Option<&str> {
+        let stripped = self
+            .ref_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| self.ref_name.strip_prefix("refs/tags/"))
+            .unwrap_or(&self.ref_name);
+        if stripped.is_empty() { None } else { Some(stripped) }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -709,30 +751,47 @@ impl StepArch {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StepTimeout(std::time::Duration);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct JobTimeout(u32);
 
-impl StepTimeout {
-    pub fn from_secs(step: &str, secs: u32) -> Result<Self, ConfigError> {
-        if secs == 0 || secs > MAX_STEP_TIMEOUT_SECS {
-            return Err(ConfigError::InvalidTimeout {
-                step: step.to_owned(),
-                secs,
-                max_secs: MAX_STEP_TIMEOUT_SECS,
-            });
-        }
-        Ok(Self(std::time::Duration::from_secs(u64::from(secs))))
-    }
+impl JobTimeout {
+    pub const DEFAULT_STEP: Self = Self(DEFAULT_STEP_TIMEOUT_SECS);
+    pub const DEFAULT_CHECK: Self = Self(DEFAULT_CHECK_TIMEOUT_SECS);
+    pub const DEFAULT_BUILD: Self = Self(DEFAULT_BUILD_TIMEOUT_SECS);
 
     #[must_use]
-    pub const fn as_duration(self) -> std::time::Duration {
-        self.0
+    pub fn as_duration(self) -> std::time::Duration {
+        std::time::Duration::from_secs(u64::from(self.0))
     }
 }
 
-impl Default for StepTimeout {
-    fn default() -> Self {
-        Self(std::time::Duration::from_secs(u64::from(DEFAULT_STEP_TIMEOUT_SECS)))
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JobTimeoutOutOfRange(u32);
+
+impl std::fmt::Display for JobTimeoutOutOfRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "timeout_secs={} must be within 1..={MAX_JOB_TIMEOUT_SECS}", self.0)
+    }
+}
+
+impl std::error::Error for JobTimeoutOutOfRange {}
+
+impl TryFrom<u32> for JobTimeout {
+    type Error = JobTimeoutOutOfRange;
+
+    fn try_from(secs: u32) -> Result<Self, Self::Error> {
+        if (1..=MAX_JOB_TIMEOUT_SECS).contains(&secs) {
+            Ok(Self(secs))
+        } else {
+            Err(JobTimeoutOutOfRange(secs))
+        }
+    }
+}
+
+impl From<JobTimeout> for u32 {
+    fn from(timeout: JobTimeout) -> Self {
+        timeout.0
     }
 }
 
@@ -865,11 +924,35 @@ pub enum SandboxMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExemptReason(String);
+
+impl ExemptReason {
+    pub fn parse(job: &str, raw: &str) -> Result<Self, ConfigError> {
+        let invalid = |reason| ConfigError::InvalidExemptReason { job: job.to_owned(), reason };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.len() > MAX_EXEMPT_REASON_LEN {
+            return Err(invalid("must give a reason of 1..=256 bytes"));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err(invalid("must be one line without control characters"));
+        }
+        Ok(Self(trimmed.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NixConfig {
     pub enabled: bool,
     pub systems: Vec<crate::NixSystem>,
     pub extra_outputs: Vec<FlakeAttr>,
     pub rebuild_outputs: Vec<FlakeAttr>,
+    pub timeout_secs: std::collections::BTreeMap<FlakeAttr, JobTimeout>,
+    pub deploy_gate_exempt: std::collections::BTreeMap<FlakeAttr, ExemptReason>,
     pub eval_workers: Option<std::num::NonZeroU16>,
     pub max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -881,6 +964,8 @@ impl Default for NixConfig {
             systems: Vec::new(),
             extra_outputs: Vec::new(),
             rebuild_outputs: Vec::new(),
+            timeout_secs: std::collections::BTreeMap::new(),
+            deploy_gate_exempt: std::collections::BTreeMap::new(),
             eval_workers: None,
             max_memory_size_mib: None,
         }
@@ -895,17 +980,36 @@ impl NixConfig {
 
     #[must_use]
     pub fn should_rebuild(&self, attr: &str, system: crate::NixSystem) -> bool {
-        self.rebuild_outputs.iter().any(|configured| {
-            let expanded = configured.expand_for_system(system);
-            expanded == attr
-                || attr
-                    .strip_prefix(&format!("checks.{}.", system.as_str()))
-                    .is_some_and(|short| short == expanded)
-                || attr
-                    .strip_prefix(&format!("packages.{}.", system.as_str()))
-                    .is_some_and(|short| short == expanded)
-        })
+        self.rebuild_outputs.iter().any(|configured| configured.names_output(attr, system))
     }
+
+    #[must_use]
+    pub fn timeout_secs_for(&self, attr: &str, system: crate::NixSystem) -> Option<JobTimeout> {
+        most_specific(&self.timeout_secs, attr, system).copied()
+    }
+
+    #[must_use]
+    pub fn deploy_gate_exemption(
+        &self,
+        attr: &str,
+        system: crate::NixSystem,
+    ) -> Option<&ExemptReason> {
+        most_specific(&self.deploy_gate_exempt, attr, system)
+    }
+}
+
+fn most_specific<'a, T>(
+    outputs: &'a std::collections::BTreeMap<FlakeAttr, T>,
+    attr: &str,
+    system: crate::NixSystem,
+) -> Option<&'a T> {
+    outputs
+        .iter()
+        .filter(|(configured, _)| configured.names_output(attr, system))
+        .max_by_key(|(configured, _)| {
+            (configured.expand_for_system(system) == attr, configured.as_str() == attr)
+        })
+        .map(|(_, value)| value)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1049,9 +1153,10 @@ pub struct StepConfig {
     pub when: StepCondition,
     pub arch: Option<StepArch>,
     pub labels: Vec<Label>,
-    pub timeout: StepTimeout,
+    pub timeout: JobTimeout,
     pub max_attempts: StepMaxAttempts,
     pub allow_failure: bool,
+    pub deploy_gate_exempt: Option<ExemptReason>,
     pub env: std::collections::BTreeMap<EnvKey, String>,
     pub secrets: Vec<SecretName>,
     pub action: StepAction,
@@ -1430,11 +1535,36 @@ fn parse_nix_config(raw: RawNixConfig) -> Result<NixConfig, ConfigError> {
         rebuild_outputs.push(FlakeAttr::parse(&attr)?);
     }
 
+    if raw.timeout_secs.len() > MAX_NIX_TIMEOUTS {
+        return Err(ConfigError::TooManyNixTimeouts {
+            count: raw.timeout_secs.len(),
+            max: MAX_NIX_TIMEOUTS,
+        });
+    }
+    let mut timeout_secs = std::collections::BTreeMap::new();
+    for (attr, secs) in raw.timeout_secs {
+        let output = FlakeAttr::parse(&attr)?;
+        let timeout = JobTimeout::try_from(secs).map_err(|_| ConfigError::InvalidNixTimeout {
+            output: attr,
+            secs,
+            max_secs: MAX_JOB_TIMEOUT_SECS,
+        })?;
+        timeout_secs.insert(output, timeout);
+    }
+
+    let mut deploy_gate_exempt = std::collections::BTreeMap::new();
+    for (attr, reason) in raw.deploy_gate_exempt {
+        let reason = ExemptReason::parse(&attr, &reason)?;
+        deploy_gate_exempt.insert(FlakeAttr::parse(&attr)?, reason);
+    }
+
     Ok(NixConfig {
         enabled: raw.enabled,
         systems,
         extra_outputs,
         rebuild_outputs,
+        timeout_secs,
+        deploy_gate_exempt,
         eval_workers: raw.eval_workers,
         max_memory_size_mib: raw.max_memory_size_mib,
     })
@@ -1740,8 +1870,12 @@ fn parse_step_config(
     }
 
     let timeout = match raw.timeout_secs {
-        Some(secs) => StepTimeout::from_secs(name.as_str(), secs)?,
-        None => StepTimeout::default(),
+        Some(secs) => JobTimeout::try_from(secs).map_err(|_| ConfigError::InvalidTimeout {
+            step: name.as_str().to_owned(),
+            secs,
+            max_secs: MAX_JOB_TIMEOUT_SECS,
+        })?,
+        None => JobTimeout::DEFAULT_STEP,
     };
 
     let max_attempts = match (raw.max_attempts, raw.retries) {
@@ -1780,6 +1914,11 @@ fn parse_step_config(
         }
         secrets.push(secret);
     }
+
+    let deploy_gate_exempt = match raw.deploy_gate_exempt {
+        Some(reason) => Some(ExemptReason::parse(name.as_str(), &reason)?),
+        None => None,
+    };
 
     let action = parse_step_action(name.as_str(), raw.command, raw.nix_run, raw.nix_shell)?;
     let sandbox = parse_sandbox(name.as_str(), raw.sandbox)?;
@@ -1820,6 +1959,7 @@ fn parse_step_config(
         timeout,
         max_attempts,
         allow_failure: raw.allow_failure,
+        deploy_gate_exempt,
         env,
         secrets,
         action,
@@ -2110,6 +2250,10 @@ struct RawNixConfig {
     extra_outputs: Vec<String>,
     #[serde(default)]
     rebuild_outputs: Vec<String>,
+    #[serde(default)]
+    timeout_secs: std::collections::BTreeMap<String, u32>,
+    #[serde(default)]
+    deploy_gate_exempt: std::collections::BTreeMap<String, String>,
     eval_workers: Option<std::num::NonZeroU16>,
     max_memory_size_mib: Option<std::num::NonZeroU32>,
 }
@@ -2129,6 +2273,7 @@ struct RawStepConfig {
     retries: Option<u32>,
     #[serde(default)]
     allow_failure: bool,
+    deploy_gate_exempt: Option<String>,
     #[serde(default)]
     env: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -2156,6 +2301,7 @@ impl RawStepConfig {
             max_attempts: _,
             retries: _,
             allow_failure: _,
+            deploy_gate_exempt: _,
             env,
             secrets: _,
             command,
@@ -2493,6 +2639,87 @@ read_only_workspace = true
         let push_steps: Vec<&str> =
             config.matching_steps(&push_main).iter().map(|s| s.name.as_str()).collect();
         assert!(push_steps.contains(&"publish-ghcr"));
+    }
+
+    #[test]
+    fn a_deploy_gate_exemption_needs_a_short_reason() {
+        let step = |reason: &str| {
+            format!("[[steps]]\nname = 'a'\ncommand = 'true'\ndeploy_gate_exempt = {reason}\n")
+        };
+        let output = |reason: &str| format!("[nix.deploy_gate_exempt]\nimage = {reason}\n");
+        let long = format!("'{}'", "x".repeat(crate::config::MAX_EXEMPT_REASON_LEN + 1));
+        let raws: [&dyn Fn(&str) -> String; 2] = [&step, &output];
+        for raw in raws {
+            assert!(crate::config::CiConfig::parse_toml(&raw("'only advice'")).is_ok());
+            for reason in ["''", "'  '", r#""two\nlines""#, long.as_str()] {
+                assert!(
+                    matches!(
+                        crate::config::CiConfig::parse_toml(&raw(reason)),
+                        Err(crate::config::ConfigError::InvalidExemptReason { .. })
+                    ),
+                    "{reason}"
+                );
+            }
+            assert!(crate::config::CiConfig::parse_toml(&raw("true")).is_err());
+        }
+    }
+
+    #[test]
+    fn the_exemption_of_the_full_attribute_wins() {
+        let config = crate::config::CiConfig::parse_toml(
+            "[nix.deploy_gate_exempt]\nimage = 'short'\n'packages.{system}.image' = 'full'\n",
+        )
+        .unwrap();
+        let reason = |attr: &str| {
+            let system = crate::NixSystem::X86_64Linux;
+            config.nix.deploy_gate_exemption(attr, system).map(crate::config::ExemptReason::as_str)
+        };
+        assert_eq!(reason("packages.x86_64-linux.image"), Some("full"));
+        assert_eq!(reason("checks.x86_64-linux.image"), Some("short"));
+        assert_eq!(reason("checks.x86_64-linux.test"), None);
+    }
+
+    #[test]
+    fn sets_a_time_limit_per_flake_output() {
+        let system = crate::NixSystem::X86_64Linux;
+        let config = crate::config::CiConfig::parse_toml(
+            r#"
+                [nix.timeout_secs]
+                boot = 600
+                "packages.{system}.boot" = 5400
+                "packages.x86_64-linux.image" = 900
+                "packages.{system}.image" = 1200
+            "#,
+        )
+        .unwrap();
+        let limit = |attr: &str| {
+            crate::nix::build_time_limit(attr, config.nix.timeout_secs_for(attr, system)).as_secs()
+        };
+        assert_eq!(limit("checks.x86_64-linux.boot"), 600);
+        assert_eq!(limit("packages.x86_64-linux.boot"), 5_400);
+        assert_eq!(limit("packages.x86_64-linux.image"), 900);
+        assert_eq!(
+            limit("checks.x86_64-linux.other"),
+            u64::from(crate::config::DEFAULT_CHECK_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            limit("packages.x86_64-linux.other"),
+            u64::from(crate::config::DEFAULT_BUILD_TIMEOUT_SECS)
+        );
+        for secs in [0, crate::config::MAX_JOB_TIMEOUT_SECS + 1] {
+            let raw = format!("[nix.timeout_secs]\nboot = {secs}\n");
+            assert!(matches!(
+                crate::config::CiConfig::parse_toml(&raw),
+                Err(crate::config::ConfigError::InvalidNixTimeout { .. })
+            ));
+        }
+        let max = crate::config::MAX_NIX_TIMEOUTS;
+        for (count, accepted) in [(max, true), (max + 1, false)] {
+            let limits: Vec<String> =
+                (0..count).map(|index| format!("output-{index} = 60")).collect();
+            let raw = format!("[nix.timeout_secs]\n{}\n", limits.join("\n"));
+            assert_eq!(crate::config::CiConfig::parse_toml(&raw).is_ok(), accepted, "{count}");
+        }
     }
 
     #[test]
@@ -3699,5 +3926,58 @@ app = ["ios", "web"]
             .map(|step| step.name.as_str())
             .collect();
         assert_eq!(selected, ["app/web"]);
+    }
+
+    #[test]
+    fn rejects_builtin_garimpo_context_env_keys_and_secret_names() {
+        let builtin_keys = [
+            "GARIMPO_SHA",
+            "GARIMPO_REF",
+            "GARIMPO_REF_NAME",
+            "GARIMPO_EVENT",
+            "GARIMPO_PR_NUMBER",
+            "GARIMPO_RUN_ID",
+            "GARIMPO_JOB_ID",
+            "GARIMPO_JOB_NAME",
+            "GARIMPO_JOB_ATTEMPT",
+            "GARIMPO_ACTOR",
+            "GARIMPO_REPOSITORY",
+            "GARIMPO_PROJECT_SLUG",
+            "GARIMPO_DEFAULT_BRANCH",
+        ];
+        for key in builtin_keys {
+            assert!(crate::config::is_reserved_env_key(key), "{key}");
+            assert!(
+                matches!(
+                    crate::config::EnvKey::parse(key),
+                    Err(crate::config::ConfigError::InvalidEnvKey { .. })
+                ),
+                "EnvKey::parse should reject {key}"
+            );
+            assert!(
+                matches!(
+                    crate::config::SecretName::parse(key),
+                    Err(crate::config::ConfigError::InvalidSecretName { .. })
+                ),
+                "SecretName::parse should reject {key}"
+            );
+        }
+    }
+
+    #[test]
+    fn strips_heads_and_tags_prefixes_for_short_ref_name() {
+        for (ref_name, expected) in [
+            ("refs/heads/main", Some("main")),
+            ("refs/heads/feat/ci-vars", Some("feat/ci-vars")),
+            ("refs/tags/v1.2.3", Some("v1.2.3")),
+            ("refs/pull/42/head", Some("refs/pull/42/head")),
+            ("main", Some("main")),
+            ("refs/heads/", None),
+            ("refs/tags/", None),
+            ("", None),
+        ] {
+            let context = crate::config::RunContext::push(ref_name);
+            assert_eq!(context.short_ref_name(), expected, "{ref_name:?}");
+        }
     }
 }

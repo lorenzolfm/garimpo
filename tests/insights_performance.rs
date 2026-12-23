@@ -106,6 +106,7 @@ async fn seed_project_and_worker(
         features::ci_workers::create_pairing_token(
             pool,
             &database::types::ci::Labels::empty(),
+            &database::types::ci::CodeRule::AnyRun,
             Some(worker_name.clone()),
             ttl,
         ),
@@ -2671,7 +2672,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 }
 
 #[tokio::test]
-async fn stitch_loop_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
+async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));

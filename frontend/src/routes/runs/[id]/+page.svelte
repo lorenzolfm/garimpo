@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import { viewerZone } from "$lib/viewer-zone";
   import { enhance } from "$app/forms";
   import { afterNavigate, goto, invalidateAll } from "$app/navigation";
   import { page } from "$app/state";
@@ -45,12 +46,16 @@
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
+    formatRunSeconds,
     formatJobMeasuredSize,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
+    groupWaitReasons,
+    jobStatusBadge,
     queuedWaitJobs,
     runPriorityLabel,
+    runTimes,
     shortSha,
     stateTone,
     deployWaitText,
@@ -154,9 +159,11 @@
   let connection = $state<StreamConnection>("connecting");
   let streamProblem = $state<string | null>(null);
   let now = $state(new Date());
+  const times = $derived(runTimes(run, now));
   let paused = $state(false);
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
+  let showTimes = $state(false);
   let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let copyRequestId = 0;
@@ -165,6 +172,7 @@
   let streamGeneration = $state(0);
   type Rerun = RerunTarget;
   let rerunning = $state.raw<Rerun | null>(null);
+  let releasing = $state(false);
   let cancelState = $state<CancelFlowState>("idle");
   let cancelTriggerButton = $state<HTMLButtonElement | undefined>(undefined);
   let keepRunningButton = $state<HTMLButtonElement | undefined>(undefined);
@@ -618,7 +626,10 @@
   }
 
   async function copyLogs(job: JobView) {
-    const text = joinJobLogText(logs[job.id]);
+    const text = joinJobLogText(
+      logs[job.id],
+      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
+    );
     if (text.length === 0) {
       return;
     }
@@ -807,7 +818,7 @@
       syncJobUrl(job.id);
     }
     if (announce) {
-      statusAnnouncement = `Selected job ${job.name} (${jobStateLabel(job.state)}).`;
+      statusAnnouncement = `Selected job ${job.name} (${jobStatusBadge(job).label}).`;
     }
   }
 
@@ -1050,15 +1061,12 @@
       </span>
     {/if}
     <span class="mt-1 block font-mono text-xs text-fg-muted">
-      created <Timestamp iso={run.createdAt} /> · wait {formatDuration(
-        run.createdAt,
-        run.startedAt ?? run.finishedAt,
-        now,
-      )} · exec {formatDuration(run.startedAt, run.finishedAt, now)} · wall {formatDuration(
-        run.createdAt,
-        run.finishedAt,
-        now,
-      )}
+      created <Timestamp iso={run.createdAt} />
+      {#if times !== null && times.held > 0}
+        · held {formatRunSeconds(times.held)}
+      {/if}
+      · waiting {formatRunSeconds(times?.waiting)} · running {formatRunSeconds(times?.running)}
+      · wall {formatDuration(run.createdAt, run.finishedAt, now)}
       {#if run.cancelReason}
         · cancel reason: {runCancelReasonLabel(run.cancelReason)}
         {#if run.cancelReason === "superseded"}
@@ -1083,6 +1091,11 @@
         {/if}
       {/if}
     </span>
+    {#if run.state === "held"}
+      <span class="mt-1 block text-xs text-fg-secondary">
+        A bot pushed this commit, so the run waits for a person to ask for it.
+      </span>
+    {/if}
     {#each data.mcpActions as action}
       {@const label =
         {
@@ -1150,6 +1163,26 @@
             onToggle={togglePause}
             onRefresh={() => void refresh()}
           />
+        {/if}
+        {#if run.state === "held"}
+          <form
+            method="POST"
+            action="?/release"
+            use:enhance={() => {
+              releasing = true;
+              return async ({ update }) => {
+                try {
+                  await update();
+                } finally {
+                  releasing = false;
+                }
+              };
+            }}
+          >
+            <Button type="submit" variant="primary" size="sm" class="min-h-9" disabled={releasing}>
+              {releasing ? "Starting…" : "Run now"}
+            </Button>
+          </form>
         {/if}
         {#if !isTerminalRun(run.state)}
           {#if cancelState !== "idle"}
@@ -1265,7 +1298,7 @@
   {#if createdInsight}
     <AlertBanner
       tone="ok"
-      title="Insight added to Stitch-Loop"
+      title="Insight added"
       action={createdInsightHref ? createdInsightAction : undefined}
     >
       <p class="text-xs text-fg-secondary">
@@ -1281,21 +1314,26 @@
   {#if deployWait !== null}
     <AlertBanner tone="status" title={deployWait} class="wrap-anywhere">
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
+      {#snippet action()}
+        <Button href="/machines?pair=1&preset=deploy" variant="secondary" size="sm" class="min-h-9">
+          Pair deploy worker
+        </Button>
+      {/snippet}
     </AlertBanner>
   {/if}
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
-        ? `Job ${waitingJobs[0].name} is waiting for a gated worker`
-        : `${waitingJobs.length} queued jobs are waiting for gated workers`}
+        ? `Job ${waitingJobs[0].name} is waiting for a worker`
+        : `${waitingJobs.length} queued jobs are waiting for a worker`}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">
-        {#each waitingJobs as waitingJob (waitingJob.id)}
+        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
           <li>
-            <span class="font-semibold text-fg-primary">{waitingJob.name}:</span>
-            {" "}{waitingJob.waitReason}
+            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
+            {" "}{group.reason}
           </li>
         {/each}
       </ul>
@@ -1353,6 +1391,7 @@
 
   {#if runSummaryItems.length > 0}
     <RunSummaryPanel
+      {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
@@ -1584,6 +1623,7 @@
   )}
     {@const active = selectedJobEntry?.job.id === job.id}
     {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    {@const jobBadge = jobStatusBadge(job)}
     <Button
       type="button"
       variant="plain"
@@ -1606,17 +1646,13 @@
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
           {displayName}
         </span>
-        <StatusBadge
-          tone={stateTone(job.state)}
-          label={job.waitsForDeployWorker
-            ? "Waiting for a deploy worker"
-            : jobStateLabel(job.state)}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
       </div>
       <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
         <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+        {#if job.replacedByRunId}
+          <span>· replaced by #{job.replacedByRunId}</span>
+        {/if}
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
@@ -1742,6 +1778,7 @@
       selectedJob.id,
     )}
     {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1766,8 +1803,8 @@
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <StatusBadge
-              tone={stateTone(selectedJob.state)}
-              label={jobStateLabel(selectedJob.state)}
+              tone={selectedJobBadge.tone}
+              label={selectedJobBadge.label}
               size="sm"
               live={false}
             />
@@ -1830,8 +1867,8 @@
                 {selectedJob.name}
               </h2>
               <StatusBadge
-                tone={stateTone(selectedJob.state)}
-                label={jobStateLabel(selectedJob.state)}
+                tone={selectedJobBadge.tone}
+                label={selectedJobBadge.label}
                 size="sm"
                 live={false}
               />
@@ -1919,6 +1956,23 @@
               {/if}
             </div>
           </header>
+          {#if selectedJob.networkFailure}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 text-[11px]
+                     text-fg-secondary"
+            >
+              This job failed only on a network fetch.
+            </p>
+          {/if}
+          {#if selectedJob.placement}
+            <p
+              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
+                     text-[11px] text-fg-secondary"
+            >
+              <span class="text-fg-muted">placement:</span>
+              {selectedJob.placement}
+            </p>
+          {/if}
           {#if selectedJob.measuredSize || selectedJob.expectedSize}
             <div
               class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle
@@ -1982,6 +2036,7 @@
               {log}
               {connection}
               pinnedPage={pinnedPages[selectedJob.id] ?? null}
+              bind:showTimes
               selectedLines={lineTarget?.jobId === selectedJob.id
                 ? {
                     jobId: lineTarget.jobId,

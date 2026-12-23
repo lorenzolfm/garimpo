@@ -120,6 +120,7 @@ pub enum WorkerGateKind {
     Memory,
     ConflictUnit,
     Custom,
+    Pressure,
 }
 
 impl WorkerGateKind {
@@ -134,6 +135,7 @@ impl WorkerGateKind {
         Self::Memory,
         Self::ConflictUnit,
         Self::Custom,
+        Self::Pressure,
     ];
 
     #[must_use]
@@ -149,11 +151,46 @@ impl WorkerGateKind {
             Self::Memory => "memory",
             Self::ConflictUnit => "conflict_unit",
             Self::Custom => "custom",
+            Self::Pressure => "pressure",
         }
     }
 }
 
 impl_pg_enum!(WorkerGateKind as "worker_gate_kind" over WorkerGateKind);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerOwnerBudget)]
+pub enum WorkerOwnerBudget {
+    Away,
+    Present,
+    Suspended,
+}
+
+impl WorkerOwnerBudget {
+    pub const ALL: &[Self] = &[Self::Away, Self::Present, Self::Suspended];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Away => "away",
+            Self::Present => "present",
+            Self::Suspended => "suspended",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerOwnerBudget as "worker_owner_budget" over WorkerOwnerBudget);
 
 #[derive(
     Debug,
@@ -220,6 +257,74 @@ impl WorkerArch {
 }
 
 impl_pg_enum!(WorkerArch as "worker_arch" over WorkerArch);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::CommitPusher)]
+pub enum CommitPusher {
+    Person,
+    Bot,
+    Unknown,
+}
+
+impl CommitPusher {
+    const ALL: &[Self] = &[Self::Person, Self::Bot, Self::Unknown];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Person => "person",
+            Self::Bot => "bot",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+impl_pg_enum!(CommitPusher as "commit_pusher" over CommitPusher);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
+#[diesel(sql_type = crate::schema::sql_types::WorkerCodeRule)]
+pub enum WorkerCodeRule {
+    AnyRun,
+    PersonPushed,
+    NamedProjects,
+}
+
+impl WorkerCodeRule {
+    const ALL: &[Self] = &[Self::AnyRun, Self::PersonPushed, Self::NamedProjects];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AnyRun => "any_run",
+            Self::PersonPushed => "person_pushed",
+            Self::NamedProjects => "named_projects",
+        }
+    }
+}
+
+impl_pg_enum!(WorkerCodeRule as "worker_code_rule" over WorkerCodeRule);
 
 #[derive(
     Debug,
@@ -421,7 +526,9 @@ impl_pg_enum!(WebhookRole as "webhook_role" over WebhookRole);
 )]
 #[diesel(sql_type = crate::schema::sql_types::RunState)]
 pub enum RunState {
+    Held,
     Pending,
+    Waiting,
     Running,
     Succeeded,
     Failed,
@@ -429,13 +536,26 @@ pub enum RunState {
 }
 
 impl RunState {
-    const ALL: &[Self] =
-        &[Self::Pending, Self::Running, Self::Succeeded, Self::Failed, Self::Cancelled];
+    const ALL: &[Self] = &[
+        Self::Held,
+        Self::Pending,
+        Self::Waiting,
+        Self::Running,
+        Self::Succeeded,
+        Self::Failed,
+        Self::Cancelled,
+    ];
+
+    pub const UNFINISHED: [Self; 4] = [Self::Held, Self::Pending, Self::Waiting, Self::Running];
+    pub const ACTIVE: [Self; 3] = [Self::Pending, Self::Waiting, Self::Running];
+    pub const STARTED: [Self; 2] = [Self::Waiting, Self::Running];
 
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Held => "held",
             Self::Pending => "pending",
+            Self::Waiting => "waiting",
             Self::Running => "running",
             Self::Succeeded => "succeeded",
             Self::Failed => "failed",
@@ -446,9 +566,14 @@ impl RunState {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         match self {
-            Self::Pending | Self::Running => false,
+            Self::Held | Self::Pending | Self::Waiting | Self::Running => false,
             Self::Succeeded | Self::Failed | Self::Cancelled => true,
         }
+    }
+
+    #[must_use]
+    pub const fn is_started(self) -> bool {
+        matches!(self, Self::Waiting | Self::Running)
     }
 }
 
@@ -929,6 +1054,12 @@ mod tests {
         for arch in crate::types::enums::WorkerArch::ALL {
             assert_eq!(arch.as_str().parse(), Ok(*arch));
         }
+        for pusher in crate::types::enums::CommitPusher::ALL {
+            assert_eq!(pusher.as_str().parse(), Ok(*pusher));
+        }
+        for rule in crate::types::enums::WorkerCodeRule::ALL {
+            assert_eq!(rule.as_str().parse(), Ok(*rule));
+        }
         for vis in crate::types::enums::ProjectVisibility::ALL {
             assert_eq!(vis.as_str().parse(), Ok(*vis));
         }
@@ -983,11 +1114,11 @@ mod tests {
 
     #[test]
     fn terminal_states_distinguish_active_runs_and_unsuccessful_jobs() {
-        assert!(!crate::types::RunState::Pending.is_terminal());
-        assert!(!crate::types::RunState::Running.is_terminal());
-        assert!(crate::types::RunState::Succeeded.is_terminal());
-        assert!(crate::types::RunState::Failed.is_terminal());
-        assert!(crate::types::RunState::Cancelled.is_terminal());
+        for state in crate::types::RunState::ALL {
+            assert_eq!(state.is_terminal(), !crate::types::RunState::UNFINISHED.contains(state));
+            assert_eq!(state.is_started(), crate::types::RunState::STARTED.contains(state));
+        }
+        assert!(!crate::types::RunState::ACTIVE.contains(&crate::types::RunState::Held));
 
         assert!(!crate::types::JobState::Stopping.ended_without_success());
         assert!(!crate::types::JobState::Succeeded.ended_without_success());

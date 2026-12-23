@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+    <title>Home</title>
+    <link rel="stylesheet" href="/shop.css" />
+    <script src="/app.js"></script>
+  </head>
+  <body>
+    <div class="bar">
+      <a class="logo" href="/">panfold</a>
+      <a href="/search.html"><svg width="18" height="18"><circle cx="8" cy="8" r="6" /></svg></a>
+      <a href="/checkout.html">Basket</a>
+      <a href="/pt.html">PT</a>
+    </div>
+    <div id="late"></div>
+    <h1>Reimagining the synergy of heat and home</h1>
+    <p class="hint">A new paradigm for the modern kitchen journey.</p>
+    <a class="button" href="/search.html">Click here</a>
+    <h3>Loved by cooks</h3>
+    <div class="cards">
+      <div class="card"><img src="/pan-1.svg" /><p>Folding pan 24 cm</p><b>$49</b></div>
+      <div class="card"><img src="/pan-2.svg" /><p>Folding pan 28 cm</p><b>$59</b></div>
+      <div class="card"><img src="/pan-3.svg" /><p>Travel pot</p><b>$39</b></div>
+    </div>
+    <p class="hint small">Shipping and returns are explained after checkout.</p>
+    <p>Questions? <a href="/contact.html">here</a></p>
+    <script>
+      setTimeout(() => {
+        const banner = "<p class='promo'>10% off your first cart with PAN10</p>";
+        document.getElementById("late").innerHTML = banner;
+      }, 400);
+    </script>
+  </body>
+</html>

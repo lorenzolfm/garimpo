@@ -535,6 +535,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
         "prune-webhook-payloads",
         "reflect-insights",
         "sentinel-sweep",
+        "track-suggestions",
     ];
     switcher.on(&keys).await.unwrap();
     let booted =
@@ -895,6 +896,9 @@ async fn worker_stats_travel_over_grpc_and_export_over_otlp() {
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1195,6 +1199,9 @@ async fn report_run_flake_checks_rpc_persists_once_and_surfaces_in_list_projects
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()
@@ -1413,6 +1420,9 @@ async fn json_log_format_writes_structured_lines_and_ci_spans_carry_run_job_proj
             labels: Vec::new(),
             ttl: Some(prost_types::Duration { seconds: 600, nanos: 0 }),
             machine_name: None,
+            code_rule: Some(crate::proto::WorkerCodeRule {
+                rule: Some(crate::proto::worker_code_rule::Rule::AnyRun(())),
+            }),
         })
         .await
         .unwrap()

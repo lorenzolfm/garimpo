@@ -56,6 +56,7 @@ fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::prot
         root_flake_has_x86_64_linux_checks: Some(true),
         pr_sender_is_bot: None,
         pr_prior_human_push: None,
+        activity: None,
         priority: i32::from(garimpo_cli::proto::RunPriority::Normal),
         superseded_by_run_id: None,
         public_id: None,
@@ -94,6 +95,8 @@ fn sample_job(
         replaced_by_run_id: None,
         public_id: Some("job_public_1".to_owned()),
         wait_reason: None,
+        placement: None,
+        network_failure: false,
         measured_size: None,
         expected_size: None,
     }
@@ -127,6 +130,13 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         &self,
         _request: tonic::Request<garimpo_cli::proto::ListWorkersRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::ListWorkersResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn list_cache_machines(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ListCacheMachinesRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ListCacheMachinesResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 

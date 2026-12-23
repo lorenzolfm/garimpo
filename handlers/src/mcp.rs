@@ -480,7 +480,11 @@ async fn handle_post(
                 outcome = "ok",
                 "mcp call"
             );
-            jsonrpc_ok(id, &crate::mcp::tools::tools_list_json(token.scope), None)
+            jsonrpc_ok(
+                id,
+                &crate::mcp::tools::tools_list_json(crate::mcp::tools::Caller::of(&token)),
+                None,
+            )
         },
         "tools/call" => handle_tool_call(&state, &token, id, params).await,
         other => {
@@ -556,7 +560,9 @@ async fn handle_tool_call(
                 JSONRPC_FORBIDDEN,
                 format!(
                     "token cannot call '{tool_name}': {}",
-                    spec.kind.refusal(token.scope).unwrap_or("active write scope required")
+                    spec.kind
+                        .refusal(crate::mcp::tools::Caller::of(token))
+                        .unwrap_or("active write scope required")
                 ),
             )
         },
@@ -689,7 +695,8 @@ mod tests {
 
     #[test]
     fn every_tool_description_marks_logs_and_commit_messages_as_untrusted_text() {
-        let listed = crate::mcp::tools::tools_list_json(database::types::mcp::McpTokenScope::Write);
+        let listed =
+            crate::mcp::tools::tools_list_json(caller(database::types::mcp::McpTokenScope::Write));
         let tools = listed["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
         assert_eq!(
@@ -730,10 +737,63 @@ mod tests {
         }
     }
 
+    const fn caller(scope: database::types::mcp::McpTokenScope) -> crate::mcp::tools::Caller {
+        crate::mcp::tools::Caller { scope, loop_reads: None }
+    }
+
+    #[test]
+    fn a_loop_lists_only_the_tools_for_what_it_may_read() {
+        let analyst = database::types::mcp::McpTokenScope::Analyst;
+        let listed = |loop_reads| -> Vec<String> {
+            let caller = crate::mcp::tools::Caller { scope: analyst, loop_reads };
+            let mut tools: Vec<String> = crate::mcp::tools::tools_list_json(caller)["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_owned())
+                .filter(|tool| tool != "list_projects")
+                .collect();
+            tools.sort_unstable();
+            tools
+        };
+        let none = database::queries::loops::LoopReads::default();
+        assert_eq!(listed(Some(none)), [""; 0]);
+        for (read, tools) in [
+            (database::types::loops::LoopRead::Runs, &["get_run", "list_runs"][..]),
+            (database::types::loops::LoopRead::JobLogs, &["job_log"]),
+            (
+                database::types::loops::LoopRead::Tests,
+                &[
+                    "list_crashes",
+                    "list_fuzz_targets_and_runs",
+                    "list_mutation_runs",
+                    "list_schedules",
+                ],
+            ),
+            (
+                database::types::loops::LoopRead::Signals,
+                &[
+                    "get_project_observability",
+                    "list_signals",
+                    "query_logs",
+                    "query_metrics",
+                    "query_traces",
+                ],
+            ),
+            (database::types::loops::LoopRead::Insights, &["list_insights"]),
+        ] {
+            assert_eq!(listed(Some(none.with(read))), tools, "{read:?}");
+        }
+        let all = database::types::loops::LoopRead::ALL
+            .into_iter()
+            .fold(none, database::queries::loops::LoopReads::with);
+        assert_eq!(listed(Some(all)), listed(None));
+    }
+
     #[test]
     fn each_scope_lists_exactly_the_tools_it_can_call() {
         let listed = |scope| -> std::collections::BTreeSet<String> {
-            crate::mcp::tools::tools_list_json(scope)["tools"]
+            crate::mcp::tools::tools_list_json(caller(scope))["tools"]
                 .as_array()
                 .unwrap()
                 .iter()
@@ -838,6 +898,11 @@ mod tests {
             started_at: Some("2026-12-13T00:00:01Z".to_owned()),
             finished_at: Some("2026-12-13T00:00:02Z".to_owned()),
             updated_at: "2026-12-13T00:00:02Z".to_owned(),
+            held_ms: 0,
+            waiting_ms: 1_000,
+            running_ms: 2_000,
+            state_since: "2026-12-13T00:00:00Z".to_owned(),
+            released_at: None,
         };
 
         let write_sample = |name| -> ToolSample {
@@ -954,6 +1019,7 @@ mod tests {
                     ("runs[].created_at", "String"),
                     ("runs[].finished_at", "Option<String>"),
                     ("runs[].head_sha", "String"),
+                    ("runs[].held_ms", "u64"),
                     ("runs[].id", "i64"),
                     ("runs[].pr_number", "Option<i32>"),
                     ("runs[].priority", "String"),
@@ -962,10 +1028,14 @@ mod tests {
                     ("runs[].project_slug", "String"),
                     ("runs[].public_id", "String"),
                     ("runs[].ref_name", "String"),
+                    ("runs[].released_at", "Option<String>"),
+                    ("runs[].running_ms", "u64"),
                     ("runs[].started_at", "Option<String>"),
                     ("runs[].state", "String"),
+                    ("runs[].state_since", "String"),
                     ("runs[].trigger_event", "String"),
                     ("runs[].updated_at", "String"),
+                    ("runs[].waiting_ms", "u64"),
                 ],
             ),
             (
@@ -990,6 +1060,11 @@ mod tests {
                         started_at: Some("2026-12-13T00:00:01Z".to_owned()),
                         finished_at: Some("2026-12-13T00:00:02Z".to_owned()),
                         updated_at: "2026-12-13T00:00:02Z".to_owned(),
+                        held_ms: 0,
+                        waiting_ms: 1_000,
+                        running_ms: 2_000,
+                        state_since: "2026-12-13T00:00:00Z".to_owned(),
+                        released_at: None,
                     },
                     jobs: vec![crate::mcp::tools::McpJobOutput {
                         id: 10,
@@ -1004,10 +1079,12 @@ mod tests {
                         max_attempts: 2,
                         worker_name: Some("homelab-2".to_owned()),
                         exit_code: Some(1),
+                        network_failure: false,
                         summary_markdown: Some("failed".to_owned()),
                         wait_reason: Some(
                             "waiting for macbook: root disk at 85%, limit 85%".to_owned(),
                         ),
+                        placement: Some("only able worker with room".to_owned()),
                         measured_size: Some(crate::mcp::tools::McpJobResourceUsageOutput {
                             peak_memory_mib: Some(1_024),
                             cpu_time_ms: Some(4_500),
@@ -1072,6 +1149,8 @@ mod tests {
                     ("jobs[].measured_size.peak_memory_mib", "Option<u32>"),
                     ("jobs[].measured_size.wall_time_ms", "Option<u64>"),
                     ("jobs[].name", "String"),
+                    ("jobs[].network_failure", "bool"),
+                    ("jobs[].placement", "Option<String>"),
                     ("jobs[].public_id", "String"),
                     ("jobs[].required_arch", "String"),
                     ("jobs[].required_labels", "Vec<String>"),
@@ -1089,6 +1168,7 @@ mod tests {
                     ("run.created_at", "String"),
                     ("run.finished_at", "Option<String>"),
                     ("run.head_sha", "String"),
+                    ("run.held_ms", "u64"),
                     ("run.id", "i64"),
                     ("run.pr_number", "Option<i32>"),
                     ("run.priority", "String"),
@@ -1097,10 +1177,14 @@ mod tests {
                     ("run.project_slug", "String"),
                     ("run.public_id", "String"),
                     ("run.ref_name", "String"),
+                    ("run.released_at", "Option<String>"),
+                    ("run.running_ms", "u64"),
                     ("run.started_at", "Option<String>"),
                     ("run.state", "String"),
+                    ("run.state_since", "String"),
                     ("run.trigger_event", "String"),
                     ("run.updated_at", "String"),
+                    ("run.waiting_ms", "u64"),
                 ],
             ),
             (
@@ -1174,6 +1258,9 @@ mod tests {
                             memory_floor_mib: 2_048,
                         }),
                         supports_budget_leasing: true,
+                        owner_budget: Some("away".to_owned()),
+                        code_rule: "named_projects".to_owned(),
+                        code_projects: Some(vec!["garimpo".to_owned()]),
                         os: "linux".to_owned(),
                         arch: "x86_64".to_owned(),
                         cpu_cores: 16,
@@ -1220,6 +1307,8 @@ mod tests {
                     ("workers[].capabilities.nix", "bool"),
                     ("workers[].capabilities.nix_eval_jobs", "bool"),
                     ("workers[].capabilities.podman", "bool"),
+                    ("workers[].code_projects", "Option<Vec<String>>"),
+                    ("workers[].code_rule", "String"),
                     ("workers[].cpu_cores", "i32"),
                     ("workers[].created_at", "String"),
                     ("workers[].current_jobs", "Vec<McpWorkerJobOutput>"),
@@ -1252,6 +1341,7 @@ mod tests {
                     ("workers[].name", "String"),
                     ("workers[].online", "bool"),
                     ("workers[].os", "String"),
+                    ("workers[].owner_budget", "Option<String>"),
                     ("workers[].paused", "bool"),
                     ("workers[].status", "String"),
                     ("workers[].supports_budget_leasing", "bool"),

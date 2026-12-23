@@ -12,7 +12,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Recorded Where |
 | --- | --- | --- | --- | --- | --- |
-| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). |
+| `garimpo.jobs` | `garimpo_jobs` | Gauge (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state` | Leader-only periodic DB query (`10s`); previously non-zero series are zeroed when their count drops to `0` (capped at `1024` groups per tick). Leaves out the jobs of held runs. |
+| `garimpo.runs` | `garimpo_runs` | Gauge (`u64`) | `{run}` | `project.slug`, `run.state` | Leader-only periodic DB query (`10s`) over unfinished runs; a series is zeroed when its count drops to `0`. |
 | `garimpo.jobs.leases.overdue` | `garimpo_jobs_leases_overdue` | Gauge (`u64`) | `{job}` | *(none)* | Leader-only periodic DB query (`10s`); active jobs (`leased`, `running`, `stopping`) whose lease is more than `60s` past expiry. Also emits a `WARN` log while non-zero. |
 | `garimpo.workers` | `garimpo_workers` | Gauge (`u64`) | `{worker}` | `worker.status` | Leader-only periodic DB query (`10s`); always emits all five statuses (`online`, `gated`, `offline`, `draining`, `revoked`). Workers disk-gated for more than `15m` also emit a `WARN` log and one fleet alert per episode on configured notification channels. |
 | `garimpo.jobs.completed` | `garimpo_jobs_completed` | Counter (`u64`) | `{job}` | `project.slug`, `check.name`, `job.state`, `worker.name` *(optional)* | Whenever a job transitions into a terminal state (`complete_job`, `cancel_run`, `ingest_github_webhook` when a newer commit supersedes a queued run, `reap_stale`, `release_unstarted_lease`, `revoke_worker`, `tick_batch_scheduler`). |
@@ -34,6 +35,14 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.job.peak_memory` | `garimpo_job_peak_memory_{bucket,count,sum}` | Histogram (`f64`) | `MiBy` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.peak_memory_mib` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_time` | `garimpo_job_cpu_time_{bucket,count,sum}` | Histogram (`f64`) | `s` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_time_ms` (no PR-controlled `check.name` label). |
 | `garimpo.job.cpu_cores` | `garimpo_job_cpu_cores_{bucket,count,sum}` | Histogram (`f64`) | `{core}` | `project.slug`, `job.kind`, `worker.arch`, `worker.name` | On `CompleteJob` when the worker measured `stats.resources.cpu_cores_millicores` (no PR-controlled `check.name` label). |
+| `garimpo.sentinel.sweeps` | `garimpo_sentinel_sweeps` | Counter (`u64`) | `{sweep}` | `sentinel.trigger`, `sentinel.result` | When a Sentinel sweep ends, or is refused because another runs or Sentinel is paused. |
+| `garimpo.sentinel.probe.failures` | `garimpo_sentinel_probe_failures` | Counter (`u64`) | `{probe}` | *(none)* | When a finished sweep had probes that failed. |
+| `garimpo.sentinel.budget.refusals` | `garimpo_sentinel_budget_refusals` | Counter (`u64`) | `{suggestion}` | `sentinel.budget` | When a finished sweep held a suggestion back because a budget was spent. A finding counts again in each sweep that holds it. |
+| `garimpo.sentinel.github.writes` | `garimpo_sentinel_github_writes` | Counter (`u64`) | `{write}` | `sentinel.write`, `sentinel.result` | When the outbox delivers a write that a person filed, or gives up on it. Issues filed are `sentinel.write="open"` with `sentinel.result="written"`. |
+| `garimpo.sentinel.findings` | `garimpo_sentinel_findings` | Gauge (`u64`) | `{finding}` | `sentinel.state` | Leader-only periodic DB query (`10s`); always emits all six states. |
+| `garimpo.sentinel.suggestions.waiting` | `garimpo_sentinel_suggestions_waiting` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions that wait for a person. |
+| `garimpo.sentinel.suggestions.last_day` | `garimpo_sentinel_suggestions_last_day` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions made in the last 24 hours, which the daily budget counts. |
+| `garimpo.sentinel.paused` | `garimpo_sentinel_paused` | Gauge (`u64`) | `{state}` | *(none)* | Leader-only periodic DB query (`10s`); `1` while Sentinel is paused, else `0`. |
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters and `_seconds` to duration histograms.
 
@@ -41,7 +50,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 | Label | Bounded Values / Source | Present On |
 | --- | --- | --- |
-| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `project.slug` | Registered project slug (`projects.slug`, e.g. `garimpo`). Omitted on `garimpo.github.webhooks` when no registered project matched (invalid signature, malformed request, duplicate, ignored, unregistered repo, or DB error), and on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.runs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.webhooks`, `garimpo.github.webhooks.recovered`, `garimpo.github.check_run.failures`, `garimpo.github.pull_requests`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
+| `run.state` | Unfinished run state (`runs.state`): `held`, `pending`, `waiting`, `running`. | `garimpo.runs` |
 | `check.name` | Job / check name (`jobs.name`, e.g. `nix-flake-check`, `clippy`). Omitted on `garimpo.github.check_run.failures` if DB context lookup failed. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.github.check_run.failures` |
 | `worker.name` | Enrolled worker name (`workers.name`, e.g. `homelab-2`). Omitted on `garimpo.jobs.completed` and `garimpo.job.run.duration` when no worker was assigned (for example, a job cancelled while queued or cascade-cancelled). | `garimpo.jobs.completed`, `garimpo.job.queue.wait`, `garimpo.job.run.duration`, `garimpo.worker.nix.builds`, `garimpo.worker.eval.cache`, `garimpo.worker.phase.duration`, `garimpo.worker.log.bytes_lost` |
 | `job.state` | Job state enum (`jobs.state`): non-terminal (`queued`, `leased`, `running`, `stopping`) and terminal (`succeeded`, `failed`, `cancelled`, `timed_out`, `worker_lost`, `crashed`, `incomplete`, `preempted`). `garimpo.jobs.completed` and `garimpo.job.run.duration` only emit terminal states. | `garimpo.jobs`, `garimpo.jobs.completed`, `garimpo.job.run.duration` |
@@ -56,6 +66,48 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `disk.mount` | Headroom disk mount enum: `root` or `nix_store`. | `garimpo.worker.headroom.disk_free` |
 | `job.kind` | Job kind enum: `nix_eval`, `nix_build`, `step`, `fuzz`, `mutation`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
 | `worker.arch` | Required worker architecture enum: `x86_64`, `aarch64`, `i686`. | `garimpo.job.peak_memory`, `garimpo.job.cpu_time`, `garimpo.job.cpu_cores` |
+| `sentinel.trigger` | What started the sweep: `schedule` or `person`. | `garimpo.sentinel.sweeps` |
+| `sentinel.result` | Sweeps: `finished`, `paused`, `already_running`, `timed_out`, `failed`. Writes: `written`, `refused`. | `garimpo.sentinel.sweeps`, `garimpo.sentinel.github.writes` |
+| `sentinel.budget` | The spent budget: `hour`, `day`, `repository_hour`, `repository_day`. | `garimpo.sentinel.budget.refusals` |
+| `sentinel.write` | `open`, `comment`, `reopen`, `quiet`. | `garimpo.sentinel.github.writes` |
+| `sentinel.state` | Finding state: `held`, `open`, `quiet`, `closed_completed`, `closed_not_planned`, `muted`. | `garimpo.sentinel.findings` |
+
+[`dashboards/sentinel.json`](dashboards/sentinel.json) is a Grafana dashboard of the Sentinel
+metrics. Import it and choose the Mimir data source.
+
+#### Time Held, Waiting and Running
+
+Postgres keeps three totals for each run and updates them when the run changes state:
+
+- `runs.held_micros`: time waiting for a person.
+- `runs.waiting_micros`: time in `pending` or `waiting`, with no job on a worker.
+- `runs.running_micros`: time with at least one job leased, running or stopping.
+
+An unfinished run is also in its current state since `runs.state_since`, which the totals don't
+include yet. The time between a run's end and its rerun counts nowhere.
+
+`/performance` shows push to result per day, with waiting and running apart, and people apart from
+bots. It leaves out held time. A dashboard that reads Postgres, such as Metabase, can use:
+
+```sql
+SELECT
+  date_trunc('day', r.created_at) AS day,
+  r.released_at IS NULL
+    AND (r.pr_sender_is_bot IS TRUE OR r.actor LIKE '%[bot]') AS bot,
+  count(*) AS runs,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY r.waiting_micros / 1e6) AS waiting_p50_seconds,
+  percentile_cont(0.5) WITHIN GROUP (ORDER BY r.running_micros / 1e6) AS running_p50_seconds,
+  percentile_cont(0.95) WITHIN GROUP (
+    ORDER BY (r.waiting_micros + r.running_micros) / 1e6
+  ) AS result_p95_seconds
+FROM runs AS r
+WHERE r.trigger_event IN ('push', 'pull_request')
+  AND r.state IN ('succeeded', 'failed')
+GROUP BY 1, 2
+ORDER BY 1, 2;
+```
+
+A run that a person started counts as a person's run.
 
 #### Pull Request Gauge Sync and GitHub API Budget
 
@@ -109,6 +161,14 @@ For completeness, the server also exports these infrastructure instruments:
 | `db.client.operation.duration` | `database` | Histogram (`f64`) | `s` | `db.system.name`, `db.operation.name`, `error.type` *(optional)* |
 | `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
 | `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
+
+Every database transaction that fails with a serialization failure (`40001`) or a deadlock
+(`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
+and adds at most 4.26 s in all. `db.transaction.serialization_failures` counts both, and
+`error.type` tells them apart as `serialization_failure` and `deadlock_detected`. After the last
+attempt, or when a statement times out on a lock, the client gets `503` or `ABORTED`. A lock timeout
+during the `COMMIT` leaves its outcome unknown, so the client gets `500` or `UNKNOWN`. The sweep for
+missed webhooks delivers a GitHub webhook again after either answer.
 
 ### UploadNar
 

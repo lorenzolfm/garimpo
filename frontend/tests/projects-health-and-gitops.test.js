@@ -25,20 +25,6 @@ let formatConfigSyncErrorPreview;
 let STARTER_CI_TEMPLATES;
 /** @type {typeof import("../src/lib/projects").starterCiTemplate} */
 let starterCiTemplate;
-/** @type {typeof import("../src/lib/projects").starterCiCopyKey} */
-let starterCiCopyKey;
-/** @type {typeof import("../src/lib/projects").starterInitCommandCopyKey} */
-let starterInitCommandCopyKey;
-/** @type {typeof import("../src/lib/projects").createCopyController} */
-let createCopyController;
-/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
-let copyAnnouncement;
-/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
-let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
-let copyButtonLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
-let copyButtonVariant;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -61,13 +47,6 @@ before(async () => {
     formatConfigSyncErrorPreview,
     STARTER_CI_TEMPLATES,
     starterCiTemplate,
-    starterCiCopyKey,
-    starterInitCommandCopyKey,
-    createCopyController,
-    copyAnnouncement,
-    copyButtonAriaLabel,
-    copyButtonLabel,
-    copyButtonVariant,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   projectOverviewPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.svelte"))
@@ -179,23 +158,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
       }),
       { kind: "ready", label: "Ready", tone: "ok" },
     );
-    assert.equal(copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", "primary"), "primary");
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/garimpo" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "success",
-    );
-    assert.equal(
-      copyButtonVariant(
-        { kind: "copied", repository: "lorenzolfm/other" },
-        "lorenzolfm/garimpo",
-        "primary",
-      ),
-      "primary",
-    );
     assert.equal(normalizeDefaultBranch("  trunk  "), "trunk");
     assert.equal(normalizeDefaultBranch("   "), "main");
   });
@@ -258,7 +220,7 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.equal(truncated, `${"a".repeat(19)}…`);
   });
 
-  it("rejects duplicate IDs, corrupt inputs, oversized slices, and invalid idle variants", () => {
+  it("rejects duplicate IDs, corrupt inputs, and oversized slices", () => {
     const validRun = {
       id: "10",
       projectId: "1",
@@ -321,12 +283,6 @@ describe("matchDefaultBranchRuns and project status helpers", () => {
     assert.throws(
       () => matchDefaultBranchRuns([{ id: "1", defaultBranch: "main" }], tooManyRuns),
       /runs length/,
-    );
-
-    assert.throws(
-      () =>
-        copyButtonVariant({ kind: "idle" }, "lorenzolfm/garimpo", /** @type {any} */ ("success")),
-      /idleVariant must be 'primary' or 'secondary'/,
     );
   });
 });
@@ -759,7 +715,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, /aria-label="Copy garimpo-worker init command for Nix"/);
   });
 
-  it("links no_linux_checks to starter ci.toml and handles starter copy feedback", async () => {
+  it("links no_linux_checks to starter ci.toml and defines starter templates", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -806,39 +762,6 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     const node = starterCiTemplate("node");
     assert.equal(node.ciToml.match(/\[\[steps\]\]/g)?.length, 1);
     assert.match(node.ciToml, /command = "npm ci && npm test"/);
-
-    /** @type {string[]} */
-    const written = [];
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: async (text) => {
-          written.push(text);
-        },
-      }),
-    });
-    const ciKey = starterCiCopyKey("rust");
-    const cmdKey = starterInitCommandCopyKey("rust");
-
-    const ciOutcome = await controller.copy(ciKey, rust.ciToml);
-    assert.equal(ciOutcome, "copied");
-    assert.equal(written[0], rust.ciToml);
-    assert.equal(copyButtonLabel(controller.getState(), ciKey, "Copy ci.toml"), "Copied");
-    assert.equal(
-      copyButtonAriaLabel(controller.getState(), ciKey, "starter ci.toml for Rust"),
-      "Copied starter ci.toml for Rust",
-    );
-    assert.equal(copyButtonVariant(controller.getState(), ciKey, "primary"), "success");
-    assert.equal(copyAnnouncement(controller.getState()), "Copied starter ci.toml (rust).");
-
-    const cmdOutcome = await controller.copy(cmdKey, rust.initCommand);
-    assert.equal(cmdOutcome, "copied");
-    assert.equal(written[1], rust.initCommand);
-    assert.equal(copyButtonLabel(controller.getState(), cmdKey, "Copy command"), "Copied");
-    assert.equal(
-      copyAnnouncement(controller.getState()),
-      "Copied garimpo-worker init command (rust).",
-    );
-    controller.dispose();
   });
 
   it("renders top-level banner, Config sync failed badge, and single-line row preview", () => {
@@ -877,6 +800,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     });
 
     assert.match(body, /garimpo\.toml sync failed for 1 project/);
+    assert.match(body, /CI schedules, fuzzing, mutation, and observability settings may be stale/);
     assert.match(body, /Inspect garimpo/);
     assert.match(body, />Config sync failed</);
     assert.doesNotMatch(body, />Ready</);
@@ -892,6 +816,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
           runsProblem: null,
+          ciSchedules: [],
+          ciSchedulesProblem: null,
           recentRuns: [
             {
               id: "42",
@@ -910,5 +836,83 @@ describe("projects page default-branch health and GitOps sync UI", () => {
     assert.match(body, />Succeeded</);
     assert.match(body, /Pull request · lorenzolfm/);
     assert.doesNotMatch(body, /pull_request/);
+    assert.match(body, /Scheduled CI/);
+    assert.match(body, /No declarative CI schedules synced from/);
+  });
+
+  it("renders synced CI schedules and readiness badges on the project overview page", () => {
+    const { body } = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "elo" },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: null,
+          ciSchedules: [
+            {
+              publicId: "01950000-0000-7000-8000-000000000901",
+              projectPublicId: "01950000-0000-7000-8000-000000000001",
+              projectSlug: "elo",
+              name: "nightly-check",
+              cronExpression: "0 3 * * *",
+              refName: "refs/heads/main",
+              branch: "main",
+              timeZone: "UTC",
+              nextRunAt: "2026-12-21T03:00:00.000Z",
+              lastFiredAt: null,
+              readiness: "project_disabled",
+              createdAt: "2026-12-10T00:00:00.000Z",
+              updatedAt: "2026-12-10T00:00:00.000Z",
+            },
+            {
+              publicId: "01950000-0000-7000-8000-000000000902",
+              projectPublicId: "01950000-0000-7000-8000-000000000001",
+              projectSlug: "elo",
+              name: "staging-smoke",
+              cronExpression: "30 4 * * 1-5",
+              refName: "refs/heads/staging",
+              branch: "staging",
+              timeZone: "UTC",
+              nextRunAt: "2026-12-21T04:30:00.000Z",
+              lastFiredAt: "2026-12-18T04:30:00.000Z",
+              readiness: "missing_branch_head",
+              createdAt: "2026-12-10T00:00:00.000Z",
+              updatedAt: "2026-12-18T04:30:00.000Z",
+            },
+          ],
+        },
+      },
+    });
+
+    assert.match(body, /Scheduled CI/);
+    assert.match(body, /2 declarative CI/);
+    assert.match(body, /nightly-check/);
+    assert.match(body, /0 3 \* \* \*/);
+    assert.match(body, />Project disabled</);
+    assert.match(body, /staging-smoke/);
+    assert.match(body, />Missing branch head</);
+    assert.match(body, /href="\/runs\?project=elo&amp;trigger=schedule"/);
+    assert.match(body, /href="\/schedule\?project=elo"/);
+  });
+
+  it("does not claim that no CI schedules are synced when listing them fails", () => {
+    const { body } = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "elo" },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: "Schedule service is temporarily unavailable.",
+          ciSchedules: [],
+        },
+      },
+    });
+
+    assert.match(body, /Could not load CI schedules/);
+    assert.doesNotMatch(body, /No declarative CI schedules synced/);
   });
 });

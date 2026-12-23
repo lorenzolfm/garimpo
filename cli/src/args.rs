@@ -98,7 +98,9 @@ pub enum ProjectSelector {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunStateFilter {
+    Held,
     Pending,
+    Waiting,
     Running,
     Succeeded,
     Failed,
@@ -109,7 +111,9 @@ impl RunStateFilter {
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         match value {
+            "held" => Some(Self::Held),
             "pending" => Some(Self::Pending),
+            "waiting" => Some(Self::Waiting),
             "running" => Some(Self::Running),
             "succeeded" => Some(Self::Succeeded),
             "failed" => Some(Self::Failed),
@@ -121,7 +125,9 @@ impl RunStateFilter {
     #[must_use]
     pub const fn to_proto(self) -> crate::proto::RunState {
         match self {
+            Self::Held => crate::proto::RunState::Held,
             Self::Pending => crate::proto::RunState::Pending,
+            Self::Waiting => crate::proto::RunState::Waiting,
             Self::Running => crate::proto::RunState::Running,
             Self::Succeeded => crate::proto::RunState::Succeeded,
             Self::Failed => crate::proto::RunState::Failed,

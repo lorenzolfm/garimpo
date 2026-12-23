@@ -1033,6 +1033,8 @@ dependencies = [
 name = "garimpo-analyst"
 version = "0.1.0"
 dependencies = [
+ "base64",
+ "getrandom 0.4.3",
  "prost",
  "prost-types",
  "proto_build",
@@ -1074,6 +1076,7 @@ dependencies = [
  "artifacts",
  "base64",
  "ed25519-dalek",
+ "json_logging",
  "project_config",
  "prost",
  "prost-types",
@@ -1083,6 +1086,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "time",
  "tokio",
  "tokio-stream",
  "tokio-util",
@@ -1419,6 +1423,15 @@ dependencies = [
  "cfg-if",
  "futures-util",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "json_logging"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
@@ -1942,6 +1955,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "time",
  "toml",
 ]
 
@@ -2551,6 +2565,7 @@ dependencies = [
  "async-trait",
  "http",
  "http-body",
+ "json_logging",
  "opentelemetry",
  "opentelemetry-appender-tracing",
  "opentelemetry-http",

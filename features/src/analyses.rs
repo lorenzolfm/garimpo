@@ -216,11 +216,18 @@ pub enum RequestOutcome {
     BudgetSpent(Spent),
 }
 
-async fn enqueue_within_budget(
+pub(crate) async fn enqueue_within_budget(
     connection: &mut database::WriteConnection<'_>,
     new: &database::queries::analyses::NewAnalysis,
 ) -> Result<RequestOutcome, database::Error> {
-    if let Some(spent) = budgets(connection, new.project_id).await?.spent() {
+    let budgets = budgets(connection, new.project_id).await?;
+    let spent = match new.ask {
+        database::queries::analyses::Ask::Revise { .. } => {
+            (budgets.used_today >= PER_DAY_MAX).then_some(Spent::Day)
+        },
+        _ => budgets.spent(),
+    };
+    if let Some(spent) = spent {
         return Ok(RequestOutcome::BudgetSpent(spent));
     }
     if let Some(fingerprint) = new.ask.finding() {
@@ -427,6 +434,7 @@ pub struct Assignment {
     pub prompt: String,
     pub schema: serde_json::Value,
     pub mcp_token: zeroize::Zeroizing<String>,
+    pub subject: Option<crate::designs::Subject>,
 }
 
 impl std::fmt::Debug for Assignment {
@@ -458,6 +466,7 @@ pub enum LeaseOutcome {
 pub async fn lease(
     pool: &database::Pool,
     analyst_id: database::types::AnalystId,
+    renders: database::queries::analyses::Renders,
 ) -> Result<LeaseOutcome, crate::mcp_tokens::Error> {
     let (token, digest) = crate::mcp_tokens::generate_token()?;
     let leased = pool
@@ -471,7 +480,9 @@ pub async fn lease(
                 let why = database::queries::analyses::Return::Failed(expired);
                 database::queries::analyses::give_back(connection, &left, why).await?;
             }
-            let Some(queued) = database::queries::analyses::next_queued(connection).await? else {
+            let Some(queued) =
+                database::queries::analyses::next_queued(connection, renders).await?
+            else {
                 return Ok(None);
             };
             let now = connection.now().get();
@@ -495,7 +506,8 @@ pub async fn lease(
     };
     Ok(LeaseOutcome::Leased(Box::new(Assignment {
         prompt: ask::prompt(&background),
-        schema: answer::schema(analysis.kind),
+        schema: answer::schema(&analysis.ask()),
+        subject: background.task.subject(),
         project_slug: background.project_slug,
         mcp_token: token,
         analysis,
@@ -585,7 +597,7 @@ enum Begun {
     Verifying {
         analysis: Box<database::queries::analyses::Analysis>,
         token_id: database::types::McpTokenId,
-        answer: answer::Answer,
+        answer: Box<answer::Answer>,
     },
 }
 
@@ -594,13 +606,14 @@ async fn begin(
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
+    rendering: crate::designs::Rendering,
 ) -> Result<Begun, database::Error> {
     pool.write(async move |connection| {
         let Some(held) = claimed(connection, claim).await? else {
             return Ok(Begun::Ended(EndOutcome::NotHeld));
         };
         database::queries::analyses::record_usage(connection, &held, &usage).await?;
-        let answer = match answer::parse(held.kind, &result_json) {
+        let answer = match answer::parse(&held.ask(), &result_json, rendering.clone()) {
             Ok(answer) => answer,
             Err(error) => {
                 tracing::info!(analysis = %*held.public_id, %error, "an analysis isn't valid");
@@ -616,7 +629,7 @@ async fn begin(
             revoked.unwrap_or_else(|| unreachable!("a leased analysis has a token until it ends"));
         let until = connection.now().get() + VERIFY_LEASE;
         database::queries::analyses::begin_verifying(connection, &held, until).await?;
-        Ok(Begun::Verifying { analysis: Box::new(held), token_id, answer })
+        Ok(Begun::Verifying { analysis: Box::new(held), token_id, answer: Box::new(answer) })
     })
     .await
 }
@@ -626,8 +639,10 @@ pub async fn complete(
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
+    rendering: crate::designs::Rendering,
 ) -> Result<EndOutcome, database::Error> {
-    let (analysis, token_id, answer) = match begin(garimpo.pool, claim, usage, result_json).await? {
+    let begun = begin(garimpo.pool, claim, usage, result_json, rendering).await?;
+    let (analysis, token_id, answer) = match begun {
         Begun::Ended(outcome) => return Ok(outcome),
         Begun::Verifying { analysis, token_id, answer } => (analysis, token_id, answer),
     };

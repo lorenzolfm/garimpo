@@ -49,10 +49,10 @@ export type InsightEvidenceView = {
   affectedProjects?: string[];
 };
 
-export type StitchInsightLifecycleView =
+export type InsightCardLifecycleView =
   InsightLifecycleView | { state: "dismissed"; githubIssueNumber: number | null };
 
-export type StitchInsightView = {
+export type InsightCardView = {
   id: string;
   projectId: string;
   signalKind: InsightSignalKindName;
@@ -82,9 +82,9 @@ export type StitchInsightView = {
   reflectMinRuns: number;
   createdAt: string | null;
   updatedAt: string | null;
-} & StitchInsightLifecycleView;
+} & InsightCardLifecycleView;
 
-export type StitchStage =
+export type InsightStage =
   "open" | "issue_filed" | "tracking" | "improved" | "no_change" | "worse" | "dismissed";
 
 export const STAGE_FILTER_PILLS = Object.freeze([
@@ -96,7 +96,7 @@ export const STAGE_FILTER_PILLS = Object.freeze([
   { id: "no_change", label: "No change" },
   { id: "worse", label: "Worse" },
 ] as const satisfies ReadonlyArray<{
-  id: "all" | Exclude<StitchStage, "dismissed">;
+  id: "all" | Exclude<InsightStage, "dismissed">;
   label: string;
 }>);
 
@@ -104,7 +104,10 @@ export type StageFilterId = (typeof STAGE_FILTER_PILLS)[number]["id"];
 
 type InitialCardSelection = { kind: "none" } | { kind: "focused"; insightId: string };
 
-export type CardSelection = InitialCardSelection | { kind: "dismiss_armed"; insightId: string };
+export type CardAction = "handoff" | "dismiss";
+
+export type CardSelection =
+  InitialCardSelection | { kind: "armed"; action: CardAction; insightId: string };
 
 export type InsightsProjectOption = {
   id: string;
@@ -143,7 +146,7 @@ export function matchesSignalFilter(kind: InsightSignalKindName, filter: SignalF
 }
 
 export function countBySignalTab(
-  insights: readonly StitchInsightView[],
+  insights: readonly InsightCardView[],
 ): Record<SignalFilterId, number> {
   const counts: Record<SignalFilterId, number> = {
     all: insights.length,
@@ -172,17 +175,26 @@ export function parseStageFilter(raw: string | null): StageFilterId {
   return "all";
 }
 
-export function canHandoffStage(stage: StitchStage): boolean {
+export function canHandoffStage(stage: InsightStage): boolean {
   return stage === "open";
 }
 
-export function canDismissStage(stage: StitchStage): boolean {
+export function canDismissStage(stage: InsightStage): boolean {
   return stage === "open" || stage === "issue_filed";
+}
+
+export function canTakeAction(action: CardAction, stage: InsightStage): boolean {
+  switch (action) {
+    case "handoff":
+      return canHandoffStage(stage);
+    case "dismiss":
+      return canDismissStage(stage);
+  }
 }
 
 export function initialCardSelection(
   focusId: string | null | undefined,
-  insights: readonly StitchInsightView[],
+  insights: readonly InsightCardView[],
 ): InitialCardSelection {
   if (!focusId) return { kind: "none" };
   const match = insights.find((item) => item.id === focusId);
@@ -191,14 +203,14 @@ export function initialCardSelection(
 
 export function reconcileCardSelection(
   selection: CardSelection,
-  insights: readonly StitchInsightView[],
+  insights: readonly InsightCardView[],
 ): CardSelection {
   if (selection.kind === "none") return selection;
   const insight = insights.find((item) => item.id === selection.insightId);
   if (insight === undefined) {
     return { kind: "none" };
   }
-  if (selection.kind === "dismiss_armed" && !canDismissStage(stitchStage(insight))) {
+  if (selection.kind === "armed" && !canTakeAction(selection.action, insightStage(insight))) {
     return { kind: "focused", insightId: insight.id };
   }
   return selection;
@@ -206,7 +218,7 @@ export function reconcileCardSelection(
 
 export function stepCardSelection(
   selection: CardSelection,
-  insights: readonly StitchInsightView[],
+  insights: readonly InsightCardView[],
   direction: "next" | "prev",
 ): CardSelection {
   if (insights.length === 0) return { kind: "none" };
@@ -225,27 +237,69 @@ export function stepCardSelection(
   return { kind: "focused", insightId: insights[nextIndex].id };
 }
 
-export function armCardDismiss(insight: StitchInsightView): CardSelection {
-  if (!canDismissStage(stitchStage(insight))) {
-    return { kind: "focused", insightId: insight.id };
-  }
-  return { kind: "dismiss_armed", insightId: insight.id };
+export function selectCard(selection: CardSelection, insightId: string): CardSelection {
+  if (selection.kind !== "none" && selection.insightId === insightId) return selection;
+  return { kind: "focused", insightId };
 }
 
-export function cancelCardDismiss(selection: CardSelection, insightId?: string): CardSelection {
-  if (selection.kind !== "dismiss_armed") return selection;
-  if (insightId !== undefined && selection.insightId !== insightId) return selection;
+export function armCard(insight: InsightCardView, action: CardAction): CardSelection {
+  if (!canTakeAction(action, insightStage(insight))) {
+    return { kind: "focused", insightId: insight.id };
+  }
+  return { kind: "armed", action, insightId: insight.id };
+}
+
+export function cancelCardConfirmation(
+  selection: CardSelection,
+  target?: { insightId: string; action: CardAction },
+): CardSelection {
+  if (selection.kind !== "armed") return selection;
+  if (
+    target !== undefined &&
+    (selection.insightId !== target.insightId || selection.action !== target.action)
+  ) {
+    return selection;
+  }
   return { kind: "focused", insightId: selection.insightId };
 }
 
-export function matchesStageFilter(stage: StitchStage, filter: StageFilterId): boolean {
+export function formatSelectionAnnouncement(
+  selection: CardSelection,
+  insights: readonly InsightCardView[],
+  projectById: ReadonlyMap<string, InsightsProjectOption>,
+  selectedOptionIndex?: number,
+): string {
+  if (selection.kind === "none") return "";
+  const index = insights.findIndex((item) => item.id === selection.insightId);
+  if (index === -1) return "";
+  const insight = insights[index];
+  const position = `Insight ${index + 1} of ${insights.length}`;
+  if (selection.kind === "focused") return `${position}: ${insight.title}`;
+  switch (selection.action) {
+    case "handoff": {
+      const project = projectById.get(insight.projectId) ?? null;
+      const option = insight.options[chosenOptionIndex(insight.options, selectedOptionIndex)];
+      const repoPart = project ? ` in ${project.repository}` : "";
+      const optionPart = option ? ` using '${option.title}'` : "";
+      return (
+        `Confirm filing GitHub issue${repoPart}${optionPart} for ${insight.title}. ` +
+        "Press f or confirm to file, or Escape to cancel."
+      );
+    }
+    case "dismiss":
+      return (
+        `Confirm dismissing ${position}: ${insight.title}. ` +
+        "Press d or confirm to dismiss, or Escape to cancel."
+      );
+  }
+}
+
+export function matchesStageFilter(stage: InsightStage, filter: StageFilterId): boolean {
   if (filter === "all") return true;
   return stage === filter;
 }
 
-export function countByStage(
-  insights: readonly StitchInsightView[],
-): Record<StageFilterId, number> {
+export function countByStage(insights: readonly InsightCardView[]): Record<StageFilterId, number> {
   const counts: Record<StageFilterId, number> = {
     all: insights.length,
     open: 0,
@@ -256,7 +310,7 @@ export function countByStage(
     worse: 0,
   };
   for (const insight of insights) {
-    const stage = stitchStage(insight);
+    const stage = insightStage(insight);
     if (stage !== "dismissed") {
       counts[stage] += 1;
     }
@@ -276,15 +330,15 @@ function compareInsightIdsDesc(left: string, right: string): number {
 }
 
 export function filterAndRankInsights(
-  insights: readonly StitchInsightView[],
+  insights: readonly InsightCardView[],
   filter: SignalFilterId,
   stageFilter: StageFilterId = "all",
-): StitchInsightView[] {
+): InsightCardView[] {
   return insights
     .filter(
       (insight) =>
         matchesSignalFilter(insight.signalKind, filter) &&
-        matchesStageFilter(stitchStage(insight), stageFilter),
+        matchesStageFilter(insightStage(insight), stageFilter),
     )
     .sort((left, right) => {
       if (right.rankScore !== left.rankScore) {
@@ -300,6 +354,16 @@ export function filterAndRankInsights(
 export function defaultOptionIndex(options: readonly InsightOptionView[]): number {
   const rec = options.findIndex((option) => option.recommended);
   return rec >= 0 ? rec : 0;
+}
+
+export function chosenOptionIndex(
+  options: readonly InsightOptionView[],
+  selectedIndex: number | undefined,
+): number {
+  if (selectedIndex !== undefined && selectedIndex >= 0 && selectedIndex < options.length) {
+    return selectedIndex;
+  }
+  return defaultOptionIndex(options);
 }
 
 export function signalKindLabel(kind: InsightSignalKindName): string {
@@ -336,14 +400,14 @@ export function signalKindTone(kind: InsightSignalKindName): StatusTone {
   }
 }
 
-export function stitchStage(insight: StitchInsightView): StitchStage {
+export function insightStage(insight: InsightCardView): InsightStage {
   if (insight.state === "open") {
     return insight.githubIssueNumber !== null ? "issue_filed" : "open";
   }
   return insight.state;
 }
 
-export function stitchStageLabel(stage: StitchStage): string {
+export function insightStageLabel(stage: InsightStage): string {
   switch (stage) {
     case "open":
       return "Open";
@@ -362,17 +426,17 @@ export function stitchStageLabel(stage: StitchStage): string {
   }
 }
 
-export function insightStatus(insight: StitchInsightView): { label: string; tone: StatusTone } {
-  const stage = stitchStage(insight);
+export function insightStatus(insight: InsightCardView): { label: string; tone: StatusTone } {
+  const stage = insightStage(insight);
   if (insight.resolvedReason !== undefined) {
-    const outcome = stage === "issue_filed" ? "" : ` · ${stitchStageLabel(stage)}`;
+    const outcome = stage === "issue_filed" ? "" : ` · ${insightStageLabel(stage)}`;
     return { label: `Resolved${outcome}`, tone: "ok" };
   }
   if (insight.expiryReason !== undefined) return { label: "Expired", tone: "neutral" };
-  return { label: stitchStageLabel(stage), tone: stitchStageTone(stage) };
+  return { label: insightStageLabel(stage), tone: insightStageTone(stage) };
 }
 
-export function stitchStageTone(stage: StitchStage): StatusTone {
+export function insightStageTone(stage: InsightStage): StatusTone {
   switch (stage) {
     case "open":
       return "warning";
@@ -412,7 +476,7 @@ const PERIOD_DAY = new Intl.DateTimeFormat("en-GB", {
   timeZone: "UTC",
 });
 
-export function formatBaselinePeriod(insight: StitchInsightView): string | null {
+export function formatBaselinePeriod(insight: InsightCardView): string | null {
   const { fingerprint, baselineWindowStart, baselineWindowEnd } = insight;
   if (fingerprint !== null && !SWEPT_METRIC.test(fingerprint)) return null;
   if (baselineWindowStart === null || baselineWindowEnd === null) return null;
@@ -427,7 +491,7 @@ export function formatConfidence(confidence: number): string {
   return `${pct}% confidence`;
 }
 
-export function formatReflectSummary(insight: StitchInsightView): string | null {
+export function formatReflectSummary(insight: InsightCardView): string | null {
   const before = formatMetricValue(insight.metric, insight.baselineValue);
   if (insight.state === "improved" || insight.state === "no_change" || insight.state === "worse") {
     const after = formatMetricValue(insight.metric, insight.evaluation.resultValue);
@@ -436,7 +500,7 @@ export function formatReflectSummary(insight: StitchInsightView): string | null 
       insight.evaluation.resultValue,
       insight.metric,
     );
-    return `${stitchStageLabel(insight.state)}: ${before} → ${after} (${delta})`;
+    return `${insightStageLabel(insight.state)}: ${before} → ${after} (${delta})`;
   }
   if (insight.state === "tracking") {
     const windowSummary = `${insight.reflectWindowDays}d / ${insight.reflectMinRuns} runs`;

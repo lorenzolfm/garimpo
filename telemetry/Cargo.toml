@@ -2,12 +2,14 @@
 name = "telemetry"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 publish = false
 
 [dependencies]
 async-trait = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
+json_logging = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics", "trace"] }
 opentelemetry-appender-tracing = { workspace = true }
 opentelemetry-http = { workspace = true }

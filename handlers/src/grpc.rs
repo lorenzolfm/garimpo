@@ -4,6 +4,7 @@ mod audited;
 mod ci;
 mod data_sources;
 mod domain;
+mod loops;
 mod machine_cache;
 mod nar_upload;
 mod observability;
@@ -98,6 +99,23 @@ fn timestamp(at: time::OffsetDateTime) -> prost_types::Timestamp {
     prost_types::Timestamp { seconds: at.unix_timestamp(), nanos }
 }
 
+fn proto_run_activity(
+    activity: database::queries::ci_runs::RunActivity,
+) -> crate::proto::RunActivity {
+    let duration = |value: std::time::Duration| {
+        Some(prost_types::Duration::try_from(value).unwrap_or_else(|error| {
+            unreachable!("a run lasts less than a protobuf duration can hold: {error}")
+        }))
+    };
+    crate::proto::RunActivity {
+        held: duration(activity.held),
+        waiting: duration(activity.waiting),
+        running: duration(activity.running),
+        state_since: Some(timestamp(activity.since)),
+        released_at: activity.released_at.map(timestamp),
+    }
+}
+
 #[must_use]
 pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let timings = features::nextest::Reports::new(state.database.clone());
@@ -111,6 +129,7 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
     let observability = crate::grpc::observability::Observability { state: state.clone() };
     let analyst = crate::grpc::analyses::Analyst { state: state.clone() };
     let project_analysis = crate::grpc::analyses::ProjectAnalysis { state: state.clone() };
+    let loops = crate::grpc::loops::Loops { state: state.clone() };
     let machine_cache = crate::grpc::machine_cache::MachineCache::new(state);
     crate::grpc::whole::public::routes(
         Ci,
@@ -124,6 +143,7 @@ pub fn routes(state: crate::state::AppState) -> tonic::service::Routes {
         observability,
         analyst,
         project_analysis,
+        loops,
         machine_cache,
     )
 }
@@ -134,9 +154,17 @@ mod tests {
         diesel::result::Error::DatabaseError(kind, Box::new("refused on table crons".to_owned()))
     }
 
+    fn lock_timeout() -> database::Error {
+        database::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::Unknown,
+            Box::new("canceling statement due to lock timeout".to_owned()),
+        ))
+    }
+
     #[test]
     fn a_database_error_is_a_code_for_what_the_client_can_do_and_says_no_more() {
         let cases = [
+            (lock_timeout(), tonic::Code::Aborted),
             (
                 database::Error::Pool(database::PoolError::Timeout(
                     deadpool::managed::TimeoutType::Wait,
@@ -202,7 +230,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_conflict_that_the_client_retries_is_logged_below_error() {
+    fn only_a_conflict_or_lock_timeout_that_the_client_retries_is_logged_below_error() {
         use tracing_subscriber::layer::SubscriberExt as _;
 
         let conflict =
@@ -213,12 +241,18 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(levels.clone());
         tracing::subscriber::with_default(subscriber, || {
             drop(crate::grpc::retried_database_status(&conflict));
+            drop(crate::grpc::retried_database_status(&lock_timeout()));
             drop(crate::grpc::retried_database_status(&unknown));
             drop(crate::grpc::database_status(&conflict));
         });
         assert_eq!(
             *levels.0.lock().unwrap(),
-            [tracing::Level::WARN, tracing::Level::ERROR, tracing::Level::ERROR]
+            [
+                tracing::Level::WARN,
+                tracing::Level::WARN,
+                tracing::Level::ERROR,
+                tracing::Level::ERROR
+            ]
         );
     }
 }

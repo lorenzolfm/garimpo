@@ -18,9 +18,9 @@ pub const URL_MAX_LEN: usize = 512;
 pub const RUNBOOK_MAX_CHARS: usize = 1_024;
 pub const REASON_MAX_CHARS: usize = 256;
 pub const MATCHER_VALUE_MAX_LEN: usize = 256;
-pub const OPENED_PER_SWEEP_MAX: u32 = 50;
-pub const OPENED_PER_DAY_MAX: u32 = 200;
-pub const COMMENTS_PER_SWEEP_MAX: u32 = 100;
+pub const SUGGESTIONS_PER_HOUR_MAX: u32 = 50;
+pub const SUGGESTIONS_PER_DAY_MAX: u32 = 200;
+pub const SLOW_WINDOW_MINUTES_MIN: u32 = 60;
 pub const MODEL_CALLS_PER_DAY_MAX: u32 = 200;
 pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
@@ -37,9 +37,10 @@ pub const SAMPLE_LINES_MAX: u32 = 1_000;
 pub const ACTIVE_MINUTES_MAX: u32 = 7 * 24 * 60;
 pub const LOG_TEMPLATES_MAX: u32 = 20;
 
-const DEFAULT_OPENED_PER_SWEEP: u32 = 3;
-const DEFAULT_OPENED_PER_DAY: u32 = 10;
-const DEFAULT_COMMENTS_PER_SWEEP: u32 = 5;
+const DEFAULT_SUGGESTIONS_PER_HOUR: u32 = 5;
+const DEFAULT_SUGGESTIONS_PER_DAY: u32 = 20;
+const DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR: u32 = 3;
+const DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY: u32 = 10;
 const DEFAULT_MODEL_CALLS_PER_DAY: u32 = 20;
 const DEFAULT_RECURRENCE_HOURS: u32 = 24;
 const DEFAULT_QUIET_HOURS: u32 = 24;
@@ -55,9 +56,10 @@ const DEFAULT_ALERT_SUBJECT_LABELS: [&str; 5] =
     ["service_name", "app", "job", "namespace", "alertname"];
 const DEFAULT_ALERT_IDENTITY_LABELS: [&str; 1] = ["alertname"];
 
-const _: () = assert!(DEFAULT_OPENED_PER_SWEEP <= OPENED_PER_SWEEP_MAX);
-const _: () = assert!(DEFAULT_OPENED_PER_DAY <= OPENED_PER_DAY_MAX);
-const _: () = assert!(DEFAULT_COMMENTS_PER_SWEEP <= COMMENTS_PER_SWEEP_MAX);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR <= DEFAULT_SUGGESTIONS_PER_HOUR);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY <= DEFAULT_SUGGESTIONS_PER_DAY);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_HOUR <= SUGGESTIONS_PER_HOUR_MAX);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_DAY <= SUGGESTIONS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_MODEL_CALLS_PER_DAY <= MODEL_CALLS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_SAMPLE_LINES <= SAMPLE_LINES_MAX);
 const _: () = assert!(DEFAULT_LOG_TEMPLATES <= LOG_TEMPLATES_MAX);
@@ -239,7 +241,7 @@ impl Config {
     #[must_use]
     pub fn route_for(&self, subject: &crate::finding::Subject) -> ResolvedRoute<'_> {
         for route in &self.routes {
-            if route.subjects.iter().any(|pattern| pattern.matches(subject.as_str())) {
+            if route.matches(subject) {
                 return ResolvedRoute {
                     repo: &route.repo,
                     labels: &route.labels,
@@ -272,6 +274,52 @@ impl Config {
     }
 
     #[must_use]
+    pub fn visibility_for_repo(&self, repo: &Repo) -> RepoVisibility {
+        let declared: Vec<RepoVisibility> = self
+            .routes
+            .iter()
+            .filter(|route| route.repo.same_repository(repo))
+            .map(|route| route.visibility)
+            .chain(
+                self.policy
+                    .default_repo
+                    .same_repository(repo)
+                    .then_some(self.policy.default_visibility),
+            )
+            .collect();
+        let private = !declared.is_empty()
+            && declared.iter().all(|visibility| *visibility == RepoVisibility::Private);
+        if private { RepoVisibility::Private } else { RepoVisibility::Public }
+    }
+
+    #[must_use]
+    pub fn audience(
+        &self,
+        finding: &crate::finding::Finding,
+        repo: &Repo,
+        project: Option<RepoVisibility>,
+    ) -> crate::render::Audience {
+        match project.unwrap_or_else(|| self.visibility_for_repo(repo)) {
+            RepoVisibility::Private => crate::render::Audience::Private,
+            RepoVisibility::Public => {
+                let claimed = match finding.project_repo() {
+                    Some(owner) => owner.same_repository(repo),
+                    None => self
+                        .routes
+                        .iter()
+                        .find(|route| route.matches(finding.subject()))
+                        .is_some_and(|route| route.repo.same_repository(repo)),
+                };
+                if claimed {
+                    crate::render::Audience::Public
+                } else {
+                    crate::render::Audience::PublicUnclaimed
+                }
+            },
+        }
+    }
+
+    #[must_use]
     pub fn repos(&self) -> Vec<&Repo> {
         let mut repos: Vec<&Repo> = std::iter::once(&self.policy.default_repo)
             .chain(self.routes.iter().map(|route| &route.repo))
@@ -293,12 +341,11 @@ pub struct ResolvedRoute<'c> {
 pub struct Policy {
     pub(crate) default_repo: Repo,
     pub(crate) default_evidence: EvidencePolicy,
+    pub(crate) default_visibility: RepoVisibility,
     pub(crate) grafana_url: Option<GrafanaUrl>,
     pub(crate) garimpo_url: Option<GarimpoUrl>,
     pub(crate) min_severity: crate::finding::Severity,
-    pub(crate) max_opened_per_sweep: u32,
-    pub(crate) max_opened_per_day: u32,
-    pub(crate) max_comments_per_sweep: u32,
+    pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
     pub(crate) quiet_after_hours: u32,
@@ -332,18 +379,8 @@ impl Policy {
     }
 
     #[must_use]
-    pub const fn max_opened_per_sweep(&self) -> u32 {
-        self.max_opened_per_sweep
-    }
-
-    #[must_use]
-    pub const fn max_opened_per_day(&self) -> u32 {
-        self.max_opened_per_day
-    }
-
-    #[must_use]
-    pub const fn max_comments_per_sweep(&self) -> u32 {
-        self.max_comments_per_sweep
+    pub const fn limits(&self) -> crate::budget::Limits {
+        self.limits
     }
 
     #[must_use]
@@ -378,9 +415,20 @@ pub struct Route {
     pub(crate) repo: Repo,
     pub(crate) labels: Vec<GithubLabel>,
     pub(crate) evidence: EvidencePolicy,
+    pub(crate) visibility: RepoVisibility,
 }
 
 impl Route {
+    #[must_use]
+    pub fn matches(&self, subject: &crate::finding::Subject) -> bool {
+        self.subjects.iter().any(|pattern| pattern.matches(subject.as_str()))
+    }
+
+    #[must_use]
+    pub const fn visibility(&self) -> RepoVisibility {
+        self.visibility
+    }
+
     #[must_use]
     pub fn subjects(&self) -> &[SubjectPattern] {
         &self.subjects
@@ -407,6 +455,13 @@ impl Route {
 pub enum EvidencePolicy {
     Templates,
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoVisibility {
+    Public,
+    Private,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -588,6 +643,11 @@ impl LogProbe {
     #[must_use]
     pub const fn subject_label(&self) -> &LabelName {
         &self.subject_label
+    }
+
+    #[must_use]
+    pub const fn is_slow(&self) -> bool {
+        self.window_minutes >= SLOW_WINDOW_MINUTES_MIN
     }
 
     #[must_use]
@@ -1271,12 +1331,14 @@ struct RawTestProbe {
 struct RawPolicy {
     default_repo: String,
     default_evidence: Option<EvidencePolicy>,
+    default_visibility: Option<RepoVisibility>,
     grafana_url: Option<String>,
     garimpo_url: Option<String>,
     min_severity: Option<String>,
-    max_opened_per_sweep: Option<u32>,
-    max_opened_per_day: Option<u32>,
-    max_comments_per_sweep: Option<u32>,
+    max_suggestions_per_hour: Option<u32>,
+    max_suggestions_per_day: Option<u32>,
+    max_suggestions_per_repo_per_hour: Option<u32>,
+    max_suggestions_per_repo_per_day: Option<u32>,
     max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
     quiet_after_hours: Option<u32>,
@@ -1291,6 +1353,7 @@ struct RawRoute {
     #[serde(default)]
     labels: Vec<String>,
     evidence: Option<EvidencePolicy>,
+    visibility: Option<RepoVisibility>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1583,27 +1646,36 @@ impl Errors {
             None => None,
         };
         let min_severity = self.severity("sentinel.min_severity", raw.min_severity.as_deref());
-        let max_opened_per_sweep = self.bounded(
-            "sentinel.max_opened_per_sweep",
-            raw.max_opened_per_sweep,
-            DEFAULT_OPENED_PER_SWEEP,
-            0,
-            OPENED_PER_SWEEP_MAX,
-        );
-        let max_opened_per_day = self.bounded(
-            "sentinel.max_opened_per_day",
-            raw.max_opened_per_day,
-            DEFAULT_OPENED_PER_DAY,
-            0,
-            OPENED_PER_DAY_MAX,
-        );
-        let max_comments_per_sweep = self.bounded(
-            "sentinel.max_comments_per_sweep",
-            raw.max_comments_per_sweep,
-            DEFAULT_COMMENTS_PER_SWEEP,
-            0,
-            COMMENTS_PER_SWEEP_MAX,
-        );
+        let limits = crate::budget::Limits {
+            per_hour: self.bounded(
+                "sentinel.max_suggestions_per_hour",
+                raw.max_suggestions_per_hour,
+                DEFAULT_SUGGESTIONS_PER_HOUR,
+                0,
+                SUGGESTIONS_PER_HOUR_MAX,
+            ),
+            per_day: self.bounded(
+                "sentinel.max_suggestions_per_day",
+                raw.max_suggestions_per_day,
+                DEFAULT_SUGGESTIONS_PER_DAY,
+                0,
+                SUGGESTIONS_PER_DAY_MAX,
+            ),
+            per_repo_per_hour: self.bounded(
+                "sentinel.max_suggestions_per_repo_per_hour",
+                raw.max_suggestions_per_repo_per_hour,
+                DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR,
+                0,
+                SUGGESTIONS_PER_HOUR_MAX,
+            ),
+            per_repo_per_day: self.bounded(
+                "sentinel.max_suggestions_per_repo_per_day",
+                raw.max_suggestions_per_repo_per_day,
+                DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY,
+                0,
+                SUGGESTIONS_PER_DAY_MAX,
+            ),
+        };
         let max_model_calls_per_day = self.bounded(
             "sentinel.max_model_calls_per_day",
             raw.max_model_calls_per_day,
@@ -1629,12 +1701,11 @@ impl Errors {
         Some(Policy {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
+            default_visibility: raw.default_visibility.unwrap_or(RepoVisibility::Public),
             grafana_url,
             garimpo_url,
             min_severity,
-            max_opened_per_sweep,
-            max_opened_per_day,
-            max_comments_per_sweep,
+            limits,
             max_model_calls_per_day,
             recurrence_after_hours,
             quiet_after_hours,
@@ -1676,6 +1747,7 @@ impl Errors {
             repo: repo?,
             labels,
             evidence: raw.evidence.unwrap_or(EvidencePolicy::Templates),
+            visibility: raw.visibility.unwrap_or(RepoVisibility::Public),
         })
     }
 

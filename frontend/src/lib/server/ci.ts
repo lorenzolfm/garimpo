@@ -4,11 +4,19 @@ import type {
   InsightOptionView,
   InsightSignalKindName,
   OptionEffortName,
-  StitchInsightLifecycleView,
-  StitchInsightView,
+  InsightCardLifecycleView,
+  InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { PairingTokenView, WorkerStatusName, WorkerView } from "$lib/machines";
+import type {
+  CacheMachineInventoryView,
+  CacheMachineView,
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerView,
+} from "$lib/machines";
+import { parseMachineKey } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -35,6 +43,7 @@ import {
   type JobView,
   type LogChunkView,
   type LogStreamName,
+  type RunActivityView,
   type RunAnnotationView,
   type RunView,
   type StepArtifactView,
@@ -56,8 +65,10 @@ import {
   type DispatchInputSpec,
   type GetProjectPerformanceResponse,
   type GetRunResponse,
+  type ListCacheMachinesResponse,
   type ListRunsResponse,
   type ListUndeclaredReposResponse,
+  type RegisteredCacheMachine,
 } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
@@ -65,10 +76,12 @@ import type {
   InsightScope,
   Job,
   JobLogChunk,
+  NewJobInput,
   Project,
   ProjectNotificationChannelMeta,
   ProjectSecretMeta,
   Run,
+  RunActivity,
   RunAnnotation,
   WebhookDelivery,
   Worker,
@@ -84,18 +97,18 @@ import {
   JobState,
   NotificationChannelKind,
   NotificationDeliveryStatus,
-  ProjectMode,
   RunCancelReason,
   RunPriority,
+  RunSender,
   RunState,
   RunTriggerEvent,
   WebhookDeliveryStatus,
   WorkerArch,
   WorkerGateKind,
+  WorkerOwnerBudget,
   WorkerOs,
-  WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
+import type { Duration } from "$lib/proto/google/protobuf/duration";
 import {
   InvalidResponseError,
   ServerConfigError,
@@ -108,9 +121,17 @@ import {
   runs,
   unary,
 } from "$lib/server/grpc";
+import {
+  enumName,
+  iso,
+  projectMode,
+  requireIso,
+  workerStatusName,
+  type ProjectModeName,
+} from "$lib/server/proto";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 
-export const MANUAL_JOB_NAME = "nix-eval";
+const MANUAL_JOB_NAME = "nix-eval";
 export const PROJECTS_LIMIT = 200;
 export const RUNS_FETCH_MAX = 250;
 export const RUNS_LOAD_TIMEOUT_MS = 30_000;
@@ -127,13 +148,14 @@ const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,244}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 
-export function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
+export { iso, projectMode, type ProjectModeName };
+
+function missingInsightTimestamp(field: string): Error {
+  return new Error(`insight response missing required timestamp '${field}'`);
 }
 
-function enumName(names: object, value: number): string {
-  const name: unknown = (names as Record<number, unknown>)[value];
-  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
+function missingNotificationChannelTimestamp(field: string): Error {
+  return new Error(`notification channel response missing required timestamp '${field}'`);
 }
 
 function runPriority(priority: RunPriority): RunView["priority"] {
@@ -146,6 +168,31 @@ function runPriority(priority: RunPriority): RunView["priority"] {
       return "low";
     default:
       return null;
+  }
+}
+
+function durationSeconds(duration: Duration | undefined): number {
+  return duration === undefined ? 0 : Number(duration.seconds) + duration.nanos / 1e9;
+}
+
+function runActivityView(activity: RunActivity): RunActivityView {
+  return {
+    heldSeconds: durationSeconds(activity.held),
+    waitingSeconds: durationSeconds(activity.waiting),
+    runningSeconds: durationSeconds(activity.running),
+    stateSince: iso(activity.stateSince),
+    releasedAt: iso(activity.releasedAt),
+  };
+}
+
+function runSenderName(sender: RunSender): "person" | "bot" {
+  switch (sender) {
+    case RunSender.PERSON:
+      return "person";
+    case RunSender.BOT:
+      return "bot";
+    default:
+      throw new InvalidResponseError(`Unknown RunSender: ${String(sender)}`);
   }
 }
 
@@ -169,6 +216,7 @@ export function runView(run: Run): RunView {
     createdAt: iso(run.createdAt),
     startedAt: iso(run.startedAt),
     finishedAt: iso(run.finishedAt),
+    activity: run.activity === undefined ? null : runActivityView(run.activity),
     inputs: { ...(run.inputs ?? {}) },
   };
 }
@@ -238,6 +286,7 @@ export function jobView(job: Job): JobView {
     maxAttempts: job.maxAttempts,
     workerId: job.workerId === undefined ? null : job.workerId.toString(),
     waitReason: job.waitReason ?? null,
+    placement: job.placement ?? null,
     measuredSize:
       job.measuredSize === undefined
         ? null
@@ -267,6 +316,7 @@ export function jobView(job: Job): JobView {
     exitCode: job.exitCode ?? null,
     replacedByRunId: job.replacedByRunId?.toString(),
     summary: job.summaryMarkdown ?? null,
+    networkFailure: job.networkFailure,
     leaseExpiresAt: iso(job.leaseExpiresAt),
     createdAt: iso(job.createdAt),
     updatedAt: iso(job.updatedAt),
@@ -371,6 +421,20 @@ export function grpcProblem(caught: unknown): string {
 const RUN_ACTOR_USER_MESSAGE =
   "Manual runs are not configured on this server. " +
   "Ask an administrator to check the server configuration, then try again.";
+
+export function manualRunJobs(project: Project): NewJobInput[] {
+  return [
+    {
+      name: MANUAL_JOB_NAME,
+      kind: { kind: { oneofKind: "nixEval", nixEval: {} } },
+      dependsOn: [],
+      requiredArch: { arch: { oneofKind: "x8664", x8664: {} } },
+      requiredLabels: project.defaultLabels,
+      specJson: "{}",
+      maxAttempts: 1,
+    },
+  ];
+}
 
 export function runActor(): string {
   const raw = env.GARIMPO_RUN_ACTOR;
@@ -569,9 +633,42 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+export async function listCacheMachines(): Promise<ListCacheMachinesResponse> {
+  const client = control();
+  return unary(client, client.listCacheMachines, {});
+}
+
+function codeRuleInput(rule: CodeRuleView) {
+  switch (rule.kind) {
+    case "any-run":
+      return { rule: { oneofKind: "anyRun" as const, anyRun: {} } };
+    case "person-pushed":
+      return { rule: { oneofKind: "personPushed" as const, personPushed: {} } };
+    case "named-projects":
+      return {
+        rule: { oneofKind: "namedProjects" as const, namedProjects: { projects: rule.projects } },
+      };
+  }
+}
+
+function codeRuleView(worker: Worker): CodeRuleView | undefined {
+  const rule = worker.codeRule?.rule;
+  switch (rule?.oneofKind) {
+    case "anyRun":
+      return { kind: "any-run", projects: [] };
+    case "personPushed":
+      return { kind: "person-pushed", projects: [] };
+    case "namedProjects":
+      return { kind: "named-projects", projects: rule.namedProjects.projects };
+    case undefined:
+      return undefined;
+  }
+}
+
 export type CreatePairingTokenInput = {
   machineName: string;
   labels: string[];
+  codeRule: CodeRuleView;
   ttlSeconds: number;
 };
 
@@ -582,6 +679,7 @@ export async function createPairingToken(
   const response = await unary(client, client.createPairingToken, {
     labels: input.labels,
     machineName: input.machineName,
+    codeRule: codeRuleInput(input.codeRule),
     ttl: { seconds: BigInt(input.ttlSeconds), nanos: 0 },
   });
   const expiresAt = iso(response.expiresAt);
@@ -590,6 +688,7 @@ export async function createPairingToken(
   }
   return {
     machineName: input.machineName,
+    labels: [...input.labels],
     tokenId: response.tokenId.toString(),
     token: response.token,
     expiresAt,
@@ -610,6 +709,7 @@ export type UpdateWorkerInput = {
     memoryFloorMib?: number;
   };
   clearBudget?: boolean;
+  codeRule?: CodeRuleView;
 };
 
 export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
@@ -623,6 +723,7 @@ export async function updateWorker(input: UpdateWorkerInput): Promise<Worker> {
     budgetLeasing: input.budgetLeasing,
     budget: input.budget,
     clearBudget: input.clearBudget ?? false,
+    codeRule: input.codeRule === undefined ? undefined : codeRuleInput(input.codeRule),
   });
   if (response.worker === undefined) {
     throw new Error("UpdateWorker returned no worker.");
@@ -717,20 +818,16 @@ function workerCapabilities(worker: Worker): string[] {
   return caps;
 }
 
-function workerStatusName(status: WorkerStatus): WorkerStatusName {
-  switch (status) {
-    case WorkerStatus.ONLINE:
-      return "online";
-    case WorkerStatus.GATED:
-      return "gated";
-    case WorkerStatus.OFFLINE:
-      return "offline";
-    case WorkerStatus.DRAINING:
-      return "draining";
-    case WorkerStatus.REVOKED:
-      return "revoked";
+function ownerBudgetName(applies: WorkerOwnerBudget | undefined): OwnerBudgetName | null {
+  switch (applies) {
+    case WorkerOwnerBudget.AWAY:
+      return "away";
+    case WorkerOwnerBudget.PRESENT:
+      return "present";
+    case WorkerOwnerBudget.SUSPENDED:
+      return "suspended";
     default:
-      return "unknown";
+      return null;
   }
 }
 
@@ -776,6 +873,8 @@ export function workerView(worker: Worker): WorkerView {
             memoryFloorMib: worker.budget.memoryFloorMib ?? 0,
           },
     supportsBudgetLeasing: worker.supportsBudgetLeasing,
+    ownerBudget: ownerBudgetName(worker.ownerBudget),
+    codeRule: codeRuleView(worker),
     os: enumName(WorkerOs, worker.os),
     arch: enumName(WorkerArch, worker.arch),
     cpuCores: worker.hardware?.cpuCores ?? 0,
@@ -793,24 +892,38 @@ export function workerView(worker: Worker): WorkerView {
   };
 }
 
-export type ProjectModeName = "gate" | "shadow";
+export function cacheMachineView(machine: RegisteredCacheMachine): CacheMachineView {
+  const registeredAt = iso(machine.registeredAt);
+  invariant(registeredAt !== null, `Cache machine ${machine.id} has no registration time`);
+  return {
+    id: machine.id.toString(),
+    name: machine.name,
+    publicKey: machine.publicKey,
+    keyName: parseMachineKey(machine.publicKey).keyName,
+    registeredAt,
+    revokedAt: iso(machine.revokedAt),
+  };
+}
+
+export function cacheMachineInventoryView(
+  response: ListCacheMachinesResponse,
+): CacheMachineInventoryView {
+  invariant(
+    response.machines.length <= response.machinesMax,
+    "ListCacheMachines returned more machines than its maximum",
+  );
+  return {
+    machines: response.machines.map(cacheMachineView),
+    machinesMax: response.machinesMax,
+    usedBytes: response.machineBytesUsed.toString(),
+    maxBytes: response.machineBytesMax.toString(),
+  };
+}
 
 export type ProjectSummary = {
   slug: string;
   mode: ProjectModeName;
 };
-
-export function projectMode(mode: ProjectMode): ProjectModeName {
-  switch (mode) {
-    case ProjectMode.SHADOW:
-      return "shadow";
-    case ProjectMode.GATE:
-    case ProjectMode.UNSPECIFIED:
-      return "gate";
-    default:
-      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
-  }
-}
 
 export function mapProjectSummaries(
   projects: readonly Pick<Project, "id" | "slug" | "mode">[],
@@ -826,14 +939,6 @@ export function mapProjectSummaries(
     };
   }
   return summaries;
-}
-
-function requireIso(timestamp: Timestamp | undefined, field: string): string {
-  const value = iso(timestamp);
-  if (value === null) {
-    throw new Error(`insight response missing required timestamp '${field}'`);
-  }
-  return value;
 }
 
 function insightMetricName(metric: InsightMetric): InsightMetricName {
@@ -891,7 +996,11 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
       return {
         state: "tracking",
         githubIssueNumber: lifecycle.tracking.githubIssueNumber,
-        trackingStartedAt: requireIso(lifecycle.tracking.trackingStartedAt, "tracking_started_at"),
+        trackingStartedAt: requireIso(
+          lifecycle.tracking.trackingStartedAt,
+          "tracking_started_at",
+          missingInsightTimestamp,
+        ),
       };
     case "improved":
     case "noChange":
@@ -914,13 +1023,29 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
       return {
         state,
         githubIssueNumber: resolved.githubIssueNumber,
-        trackingStartedAt: requireIso(resolved.trackingStartedAt, "tracking_started_at"),
+        trackingStartedAt: requireIso(
+          resolved.trackingStartedAt,
+          "tracking_started_at",
+          missingInsightTimestamp,
+        ),
         evaluation: {
           resultValue: resolved.evaluation.resultValue,
-          windowStart: requireIso(resolved.evaluation.windowStart, "evaluation.window_start"),
-          windowEnd: requireIso(resolved.evaluation.windowEnd, "evaluation.window_end"),
+          windowStart: requireIso(
+            resolved.evaluation.windowStart,
+            "evaluation.window_start",
+            missingInsightTimestamp,
+          ),
+          windowEnd: requireIso(
+            resolved.evaluation.windowEnd,
+            "evaluation.window_end",
+            missingInsightTimestamp,
+          ),
           sampleCount: resolved.evaluation.sampleCount,
-          evaluatedAt: requireIso(resolved.evaluation.evaluatedAt, "evaluation.evaluated_at"),
+          evaluatedAt: requireIso(
+            resolved.evaluation.evaluatedAt,
+            "evaluation.evaluated_at",
+            missingInsightTimestamp,
+          ),
         },
       };
     }
@@ -961,7 +1086,7 @@ function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName 
   }
 }
 
-function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsightLifecycleView {
+function insightCardLifecycleView(lifecycle: Insight["lifecycle"]): InsightCardLifecycleView {
   if (lifecycle.oneofKind === "dismissed") {
     return {
       state: "dismissed",
@@ -971,8 +1096,8 @@ function stitchInsightLifecycleView(lifecycle: Insight["lifecycle"]): StitchInsi
   return insightLifecycleView(lifecycle);
 }
 
-export function stitchInsightView(insight: Insight): StitchInsightView {
-  const lifecycle = stitchInsightLifecycleView(insight.lifecycle);
+export function insightCardView(insight: Insight): InsightCardView {
+  const lifecycle = insightCardLifecycleView(insight.lifecycle);
   const evidence: InsightEvidenceView = {
     summary: insight.evidence?.summary ?? "",
     metricName: insight.evidence?.metricName ?? null,
@@ -1078,6 +1203,17 @@ export function projectPerformanceView(
       sampleCount: d.sampleCount,
       p50Seconds: d.p50Seconds ?? null,
       p95Seconds: d.p95Seconds ?? null,
+    })),
+    pushToResult: response.pushToResult.map((series) => ({
+      sender: runSenderName(series.sender),
+      daily: series.daily.map((d) => ({
+        date: d.date,
+        sampleCount: d.sampleCount,
+        resultP50Seconds: d.resultP50Seconds ?? null,
+        resultP95Seconds: d.resultP95Seconds ?? null,
+        waitingP50Seconds: d.waitingP50Seconds ?? null,
+        runningP50Seconds: d.runningP50Seconds ?? null,
+      })),
     })),
     checkDurationSeries: response.checkDurationSeries.map((c) => ({
       checkName: c.checkName,
@@ -1230,7 +1366,7 @@ export type ListInsightsParams = {
   limit?: number;
 };
 
-export async function listInsights(params: ListInsightsParams = {}): Promise<StitchInsightView[]> {
+export async function listInsights(params: ListInsightsParams = {}): Promise<InsightCardView[]> {
   const client = control();
   const response = await unary(client, client.listInsights, {
     projectId: params.projectId,
@@ -1238,7 +1374,7 @@ export async function listInsights(params: ListInsightsParams = {}): Promise<Sti
     focusId: params.focusId,
     limit: params.limit ?? 200,
   });
-  return response.insights.map(stitchInsightView);
+  return response.insights.map(insightCardView);
 }
 
 export async function sweepInsights(
@@ -1264,7 +1400,7 @@ export async function sweepInsights(
 export async function handoffInsight(params: {
   insightId: bigint;
   optionIndex?: number;
-}): Promise<{ insight: StitchInsightView; githubIssueNumber: number; issueUrl: string }> {
+}): Promise<{ insight: InsightCardView; githubIssueNumber: number; issueUrl: string }> {
   const client = control();
   const response = await unary(client, client.handoffInsight, {
     insightId: params.insightId,
@@ -1274,19 +1410,19 @@ export async function handoffInsight(params: {
     throw new Error("HandoffInsight response missing insight payload");
   }
   return {
-    insight: stitchInsightView(response.insight),
+    insight: insightCardView(response.insight),
     githubIssueNumber: response.githubIssueNumber,
     issueUrl: response.issueUrl,
   };
 }
 
-export async function dismissInsight(insightId: bigint): Promise<StitchInsightView> {
+export async function dismissInsight(insightId: bigint): Promise<InsightCardView> {
   const client = control();
   const response = await unary(client, client.dismissInsight, { insightId });
   if (!response.insight) {
     throw new Error("DismissInsight response missing insight payload");
   }
-  return stitchInsightView(response.insight);
+  return insightCardView(response.insight);
 }
 
 function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {
@@ -1553,8 +1689,8 @@ function notificationChannelView(
     lastDeliveryStatus: notificationDeliveryStatusView(channel.lastDeliveryStatus),
     lastDeliveryHttpStatus: channel.lastDeliveryHttpStatus ?? null,
     lastDeliveryError: channel.lastDeliveryError ?? null,
-    createdAt: requireIso(channel.createdAt, "ProjectNotificationChannelMeta.createdAt"),
-    updatedAt: requireIso(channel.updatedAt, "ProjectNotificationChannelMeta.updatedAt"),
+    createdAt: requireIso(channel.createdAt, "created_at", missingNotificationChannelTimestamp),
+    updatedAt: requireIso(channel.updatedAt, "updated_at", missingNotificationChannelTimestamp),
   };
 }
 

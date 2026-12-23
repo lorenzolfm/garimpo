@@ -1,3 +1,5 @@
+use base64::Engine as _;
+
 pub const NAME: &str = "claude";
 
 pub const READ_TOOLS: [&str; 14] = [
@@ -25,6 +27,7 @@ const OUTPUT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const STATUS_BYTES_MAX: u64 = 64 * 1024;
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MODEL_BYTES_MAX: usize = 64;
+const COST_USD_MAX: f64 = 10_000.0;
 const PAUSE_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(8 * 24);
 const PROVIDER_DOWN_PAUSE: std::time::Duration = std::time::Duration::from_mins(5);
@@ -33,6 +36,7 @@ pub struct Claude {
     binary: String,
     model: Option<String>,
     environment: crate::harness::Environment,
+    work_root: std::sync::Arc<crate::work_dir::WorkRoot>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -100,12 +104,47 @@ fn usage(result: &serde_json::Value) -> crate::harness::Usage {
             .saturating_add(count("cache_creation_input_tokens"))
             .saturating_add(count("cache_read_input_tokens")),
         output_tokens: count("output_tokens"),
+        cost_microusd: result["total_cost_usd"].as_f64().and_then(microusd),
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value was checked to be a small positive number"
+)]
+fn microusd(usd: f64) -> Option<u64> {
+    (0.0..=COST_USD_MAX).contains(&usd).then(|| (usd * 1_000_000.0).round() as u64)
+}
+
+fn events(stdout: &[u8]) -> Option<Vec<serde_json::Value>> {
+    if let Ok(events) = serde_json::from_slice(stdout) {
+        return Some(events);
+    }
+    let lines = stdout.split(|byte| *byte == b'\n').filter(|line| !line.is_empty());
+    lines.map(|line| serde_json::from_slice(line).ok()).collect()
+}
+
+fn message(ask: &crate::harness::Ask<'_>) -> String {
+    let mut content = vec![serde_json::json!({ "type": "text", "text": ask.prompt })];
+    for image in ask.images {
+        let data = base64::engine::general_purpose::STANDARD.encode(&image.webp);
+        content.push(serde_json::json!({ "type": "text", "text": image.label }));
+        content.push(serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": "image/webp", "data": data }
+        }));
+    }
+    let message = serde_json::json!({
+        "type": "user", "message": { "role": "user", "content": content }
+    });
+    format!("{message}\n")
 }
 
 fn outcome(stdout: &[u8], now: std::time::Duration) -> crate::harness::Outcome {
     let failed = crate::harness::Outcome::Failed { usage: None };
-    let Ok(events) = serde_json::from_slice::<Vec<serde_json::Value>>(stdout) else {
+    let Some(events) = events(stdout) else {
         return failed;
     };
     let of_type = |kind: &'static str| events.iter().filter(move |event| event["type"] == kind);
@@ -158,15 +197,16 @@ fn allowed_tools() -> String {
 
 impl Claude {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         binary: String,
         model: Option<String>,
         environment: crate::harness::Environment,
+        work_root: impl Into<std::sync::Arc<crate::work_dir::WorkRoot>>,
     ) -> Self {
-        Self { binary, model, environment }
+        Self { binary, model, environment, work_root: work_root.into() }
     }
 
-    fn command(&self, work_dir: &crate::process::WorkDir) -> tokio::process::Command {
+    fn command(&self, work_dir: &crate::work_dir::WorkDir) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.binary);
         self.environment.apply(&mut command);
         command
@@ -179,7 +219,7 @@ impl Claude {
     fn analysis(
         &self,
         ask: &crate::harness::Ask<'_>,
-        work_dir: &crate::process::WorkDir,
+        work_dir: &crate::work_dir::WorkDir,
     ) -> tokio::process::Command {
         let mcp_config = serde_json::json!({ "mcpServers": { MCP_SERVER: {
             "type": "http",
@@ -201,9 +241,12 @@ impl Claude {
             .arg("--no-session-persistence")
             .args(["--setting-sources", ""])
             .args(["--json-schema", ask.result_schema_json])
-            .args(["--output-format", "json"])
+            .args(["--output-format", if ask.images.is_empty() { "json" } else { "stream-json" }])
             .arg("--verbose")
             .args(["--max-turns", &ask.turns_max.to_string()]);
+        if !ask.images.is_empty() {
+            command.args(["--input-format", "stream-json"]);
+        }
         if let Some(model) = &self.model {
             command.args(["--model", model]);
         }
@@ -212,7 +255,7 @@ impl Claude {
 
     async fn refuses(
         &self,
-        work_dir: &crate::process::WorkDir,
+        work_dir: &crate::work_dir::WorkDir,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<crate::harness::Outcome> {
         let mut command = self.command(work_dir);
@@ -240,7 +283,7 @@ impl Claude {
         cancel: tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let failed = crate::harness::Outcome::Failed { usage: None };
-        let work_dir = match crate::process::WorkDir::new() {
+        let work_dir = match crate::work_dir::WorkDir::new(&self.work_root) {
             Ok(work_dir) => work_dir,
             Err(error) => {
                 tracing::error!(%error, "failed to make an empty work folder");
@@ -251,8 +294,8 @@ impl Claude {
             return refused;
         }
         let mut command = self.analysis(ask, &work_dir);
-        let ended =
-            crate::process::run(&mut command, ask.prompt.as_bytes(), OUTPUT_BYTES_MAX, &cancel);
+        let stdin = if ask.images.is_empty() { ask.prompt.to_owned() } else { message(ask) };
+        let ended = crate::process::run(&mut command, stdin.as_bytes(), OUTPUT_BYTES_MAX, &cancel);
         match ended.await {
             crate::process::End::Finished(finished) => {
                 let outcome = outcome(&finished.stdout, since_epoch());
@@ -338,11 +381,24 @@ mod tests {
             model: Some("claude-opus-5-5".to_owned()),
             input_tokens: 321,
             output_tokens: 4,
+            cost_microusd: None,
         }
     }
 
     fn limit(info: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": info })
+    }
+
+    #[test]
+    fn a_cost_is_whole_microdollars_or_missing() {
+        let cost = |usd: serde_json::Value| {
+            crate::claude::usage(&serde_json::json!({ "total_cost_usd": usd })).cost_microusd
+        };
+        assert_eq!(cost(serde_json::json!(0.123_456_7)), Some(123_457));
+        assert_eq!(cost(serde_json::json!(0)), Some(0));
+        assert_eq!(cost(serde_json::json!(-0.5)), None);
+        assert_eq!(cost(serde_json::json!(crate::claude::COST_USD_MAX * 2.0)), None);
+        assert_eq!(cost(serde_json::json!("1")), None);
     }
 
     #[test]

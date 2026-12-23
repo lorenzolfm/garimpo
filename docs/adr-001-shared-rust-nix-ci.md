@@ -121,7 +121,7 @@ Adopt **Option 1: Reusable GitHub Workflows + Shared Nix CI Flake**, hosted in a
   hardware inventories, security policies, and ADRs. **Keep `lorenzolfm/nix-ci` public** with
   **zero private/homelab details** so both public (`elo`, `serialmint`, `garimpo`, `lune`, `wt`)
   and private (`scaffold`, `pg-state-machine`) repositories can call its workflows and import its
-  flake.
+  flake. (Update: `lorenzolfm/garimpo` has been public since 2026-12-22.)
 
 ### Scope Boundary for `lune`
 `lune` has unique requirements (path-based change planner, `nix store verify` pre-check, 3-arch Linux/macOS matrix, `xcode-27` iOS simulator, Swift/TLA+/TypeScript checks). Rather than complicating `rust-nix-ci.yml` with `lune`-only branches, `lune` will:

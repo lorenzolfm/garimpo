@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
 
@@ -25,6 +26,16 @@ export type WorkerBudgetView = {
   memoryFloorMib: number;
 };
 
+export type OwnerBudgetName = "away" | "present" | "suspended";
+
+export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
+export type CodeRuleKind = (typeof CODE_RULE_KINDS)[number];
+
+export type CodeRuleView = {
+  kind: CodeRuleKind;
+  projects: string[];
+};
+
 export type WorkerView = {
   id: string;
   name: string;
@@ -34,6 +45,8 @@ export type WorkerView = {
   budgetLeasing?: boolean;
   budget?: WorkerBudgetView | null;
   supportsBudgetLeasing?: boolean;
+  ownerBudget?: OwnerBudgetName | null;
+  codeRule?: CodeRuleView;
   os: string;
   arch: string;
   cpuCores: number;
@@ -55,7 +68,11 @@ export type PairingTokenView = {
   token: string;
   expiresAt: string;
   machineName: string;
+  labels: string[];
 };
+
+export const DEPLOY_WORKER_LABEL = "deploy";
+export type PairingWorkerMode = "standard" | "deploy";
 
 export const WORKER_NAME_SIZE_MAX = 64;
 export const LABEL_SIZE_MAX = 64;
@@ -76,6 +93,7 @@ export type FleetSummary = {
   draining: number;
   paused: number;
   offline: number;
+  deployWorkers: number;
   totalSlots: number;
   readySlots: number;
 };
@@ -96,6 +114,10 @@ export const MACOS_ALWAYS_ON_ALL_COMMANDS = [
   MACOS_ALWAYS_ON_AC_COMMANDS,
   MACOS_ALWAYS_ON_VERIFY_COMMANDS,
 ].join("\n");
+
+export const CODE_PROJECTS_COUNT_MAX = 64;
+export const CODE_PROJECTS_INPUT_MAX = CODE_PROJECTS_COUNT_MAX * (WORKER_NAME_SIZE_MAX + 2);
+export const CODE_RULE_DEFAULT: CodeRuleView = { kind: "named-projects", projects: [] };
 
 const WORKER_NAME_PATTERN = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LABEL_PATTERN = /^[a-z0-9]+([._-][a-z0-9]+)*$/;
@@ -149,6 +171,49 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
     seen.add(label);
   }
   return { ok: true, value: items };
+}
+
+export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+  const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
+  if (kind === undefined) {
+    return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
+    return { ok: false, problem: "Accepted projects input is too long." };
+  }
+  const projects = rawProjects
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (kind !== "named-projects") {
+    return projects.length === 0
+      ? { ok: true, value: { kind, projects } }
+      : { ok: false, problem: "Projects can be named only with the “only projects” rule." };
+  }
+  if (projects.length > CODE_PROJECTS_COUNT_MAX) {
+    return { ok: false, problem: `At most ${CODE_PROJECTS_COUNT_MAX} projects are allowed.` };
+  }
+  const invalid = projects.find(
+    (slug) => slug.length > WORKER_NAME_SIZE_MAX || !WORKER_NAME_PATTERN.test(slug),
+  );
+  if (invalid !== undefined) {
+    return { ok: false, problem: `Invalid project slug "${invalid}".` };
+  }
+  if (new Set(projects).size !== projects.length) {
+    return { ok: false, problem: "Accepted projects must be unique." };
+  }
+  return { ok: true, value: { kind, projects } };
+}
+
+export function formatCodeRule(rule: CodeRuleView): string {
+  switch (rule.kind) {
+    case "any-run":
+      return "any run";
+    case "person-pushed":
+      return "commits a person pushed";
+    case "named-projects":
+      return rule.projects.length === 0 ? "nothing yet" : `only ${rule.projects.join(", ")}`;
+  }
 }
 
 const SLOTS_RANGE_PROBLEM =
@@ -301,7 +366,7 @@ export function formatWorkerHeadroom(
 }
 
 export function formatWorkerBudget(
-  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing">,
+  worker: Pick<WorkerView, "budgetLeasing" | "budget" | "supportsBudgetLeasing" | "ownerBudget">,
 ): string | null {
   if (worker.budget === null || worker.budget === undefined) {
     return null;
@@ -316,7 +381,17 @@ export function formatWorkerBudget(
   if (worker.supportsBudgetLeasing === false) {
     return `budget waiting on worker upgrade (${summary})`;
   }
-  return `budget ${summary}`;
+  switch (worker.ownerBudget) {
+    case "away":
+      return `budget while its owner is away: ${summary}`;
+    case "present":
+      return `budget while its owner uses it: ${summary}`;
+    case "suspended":
+      return `no jobs while its owner uses it (away: ${summary})`;
+    case null:
+    case undefined:
+      return `budget ${summary}`;
+  }
 }
 
 export function formatRelativeTime(iso: string | null, now: Date = new Date()): string {
@@ -424,16 +499,6 @@ export type WorkerServerUrlResolution =
       readonly source: "fallback";
       readonly rejectedReason: string | null;
     };
-
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never, context: string): never {
-  throw new Error(`Invariant violation: unexpected ${context}: ${String(value)}`);
-}
 
 function assertValidOnboardingPreset(preset: OnboardingPreset): OnboardingPreset {
   switch (preset) {
@@ -599,29 +664,89 @@ function formatShellUrlArg(workerServerUrl: WorkerServerUrl): string {
   return workerServerUrl.includes("[") ? `'${workerServerUrl}'` : workerServerUrl;
 }
 
-export function buildWorkerCliSnippet(machineName: string, workerServerUrl: string): string {
+export function hasDeployLabel(labels: readonly string[]): boolean {
+  return labels.includes(DEPLOY_WORKER_LABEL);
+}
+
+export function pairingWorkerMode(rawLabels: string): PairingWorkerMode {
+  const labels = rawLabels.split(",").map((part) => part.trim());
+  return hasDeployLabel(labels) ? "deploy" : "standard";
+}
+
+export function applyDeployLabel(raw: string, enabled: boolean): string {
+  const items = raw
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0);
+  if (enabled) {
+    if (items.includes(DEPLOY_WORKER_LABEL)) {
+      return items.join(", ");
+    }
+    return [DEPLOY_WORKER_LABEL, ...items].join(", ");
+  }
+  return items.filter((item) => item !== DEPLOY_WORKER_LABEL).join(", ");
+}
+
+function assertValidLabels(labels: readonly string[]): readonly string[] {
+  assertInvariant(
+    labels.length <= LABELS_COUNT_MAX,
+    `labels count ${labels.length} exceeds bound ${LABELS_COUNT_MAX}`,
+  );
+  const seen = new Set<string>();
+  for (const label of labels) {
+    assertInvariant(
+      label.length > 0 && label.length <= LABEL_SIZE_MAX && LABEL_PATTERN.test(label),
+      `label must be a canonical worker label: ${JSON.stringify(label)}`,
+    );
+    assertInvariant(!seen.has(label), `duplicate worker label: ${JSON.stringify(label)}`);
+    seen.add(label);
+  }
+  return labels;
+}
+
+export function buildWorkerCliSnippet(
+  machineName: string,
+  workerServerUrl: string,
+  labels: readonly string[] = [],
+): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
-  const snippet =
-    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)} ` +
-    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`;
+  const validLabels = assertValidLabels(labels);
+  const labelFlags = validLabels.map((label) => `--label ${label}`).join(" ");
+  const parts = [
+    `garimpo-worker run --name ${name} --server ${formatShellUrlArg(url)}`,
+    ...(labelFlags.length > 0 ? [labelFlags] : []),
+    `--state-dir ${DEFAULT_WORKER_STATE_DIR} --token-file ${DEFAULT_WORKER_TOKEN_FILE}`,
+  ];
+  const snippet = parts.join(" ");
   assertInvariant(!snippet.includes("\n"), "CLI snippet must be a single line");
   return snippet;
+}
+
+function formatNixLabelsLine(labels: readonly string[]): string | null {
+  if (labels.length === 0) {
+    return null;
+  }
+  return `  labels = [ ${labels.map((label) => `"${label}"`).join(" ")} ];`;
 }
 
 export function buildWorkerNixosSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
     `  name = "${name}";`,
     `  preset = "${validPreset}";`,
+    ...(labelsLine !== null ? [labelsLine] : []),
     `  serverUrl = "${url}";`,
     "  tokenFile = config.sops.secrets.garimpo_worker_token.path;",
     "};",
@@ -633,10 +758,13 @@ export function buildWorkerDarwinSnippet(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): string {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
+  const labelsLine = formatNixLabelsLine(validLabels);
   const lines = [
     "services.garimpo-worker = {",
     "  enable = true;",
@@ -645,6 +773,9 @@ export function buildWorkerDarwinSnippet(
   ];
   if (validPreset === "dedicated") {
     lines.push("  user = config.system.primaryUser;");
+  }
+  if (labelsLine !== null) {
+    lines.push(labelsLine);
   }
   lines.push(`  serverUrl = "${url}";`);
   lines.push(`  tokenFile = "${DEFAULT_WORKER_TOKEN_FILE}";`);
@@ -656,14 +787,16 @@ export function buildWorkerSetupSnippets(
   machineName: string,
   workerServerUrl: string,
   preset: OnboardingPreset = "dedicated",
+  labels: readonly string[] = [],
 ): Record<WorkerSetupPlatform, string> {
   const name = assertValidMachineName(machineName);
   const url = assertValidWorkerServerUrl(workerServerUrl);
   const validPreset = assertValidOnboardingPreset(preset);
+  const validLabels = assertValidLabels(labels);
   return {
-    cli: buildWorkerCliSnippet(name, url),
-    nixos: buildWorkerNixosSnippet(name, url, validPreset),
-    darwin: buildWorkerDarwinSnippet(name, url, validPreset),
+    cli: buildWorkerCliSnippet(name, url, validLabels),
+    nixos: buildWorkerNixosSnippet(name, url, validPreset, validLabels),
+    darwin: buildWorkerDarwinSnippet(name, url, validPreset, validLabels),
   };
 }
 
@@ -764,6 +897,7 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
   let draining = 0;
   let paused = 0;
   let offline = 0;
+  let deployWorkers = 0;
   let totalSlots = 0;
   let readySlots = 0;
 
@@ -777,6 +911,9 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
         online += 1;
         if (worker.paused) {
           paused += 1;
+        }
+        if (worker.os.trim().toLowerCase() === "linux" && hasDeployLabel(worker.labels)) {
+          deployWorkers += 1;
         }
         totalSlots += worker.maxConcurrency;
         if (!worker.paused && worker.acceptingWork) {
@@ -812,10 +949,153 @@ export function summarizeFleet(workers: readonly WorkerView[]): FleetSummary {
     }
   }
 
+  assertInvariant(deployWorkers <= online, "deployWorkers must not exceed online");
   assertInvariant(readySlots <= totalSlots, "readySlots must not exceed totalSlots");
   assertInvariant(
     online + gated + draining + offline <= workers.length,
     "active status counts must not exceed worker count",
   );
-  return { online, gated, draining, paused, offline, totalSlots, readySlots };
+  return { online, gated, draining, paused, offline, deployWorkers, totalSlots, readySlots };
+}
+
+export type CacheMachineView = {
+  id: string;
+  name: string;
+  publicKey: string;
+  keyName: string;
+  registeredAt: string;
+  revokedAt: string | null;
+};
+
+export type CacheMachineInventoryView = {
+  machines: CacheMachineView[];
+  machinesMax: number;
+  usedBytes: string;
+  maxBytes: string;
+};
+
+export type CacheMachinesLoadState =
+  { kind: "loaded"; inventory: CacheMachineInventoryView } | { kind: "error"; problem: string };
+
+export type CacheMachineSummary = {
+  active: number;
+  revoked: number;
+};
+
+const BYTES_KIB = 1024;
+const BYTES_MIB = BYTES_KIB * 1024;
+const BYTES_GIB = BYTES_MIB * 1024;
+const BYTES_TIB = BYTES_GIB * 1024;
+
+function formatByteUnit(value: number, divisor: number, unit: string): string {
+  const scaled = value / divisor;
+  const fixed = scaled.toFixed(1);
+  return `${fixed.endsWith(".0") ? fixed.slice(0, -2) : fixed} ${unit}`;
+}
+
+export function formatBytes(bytes: number | string): string {
+  if (typeof bytes === "string" && bytes.trim().length === 0) {
+    return "—";
+  }
+  const value = typeof bytes === "string" ? Number(bytes) : bytes;
+  if (!Number.isFinite(value) || value < 0) {
+    return "—";
+  }
+  if (value >= BYTES_TIB) {
+    return formatByteUnit(value, BYTES_TIB, "TiB");
+  }
+  if (value >= BYTES_GIB) {
+    return formatByteUnit(value, BYTES_GIB, "GiB");
+  }
+  if (value >= BYTES_MIB) {
+    return formatByteUnit(value, BYTES_MIB, "MiB");
+  }
+  if (value >= BYTES_KIB) {
+    return formatByteUnit(value, BYTES_KIB, "KiB");
+  }
+  return `${Math.round(value)} B`;
+}
+
+const MACHINE_KEY_NAME_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
+const MACHINE_KEY_MATERIAL_PATTERN = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
+
+function assertValidMachineKeyName(keyName: string): string {
+  assertInvariant(
+    MACHINE_KEY_NAME_PATTERN.test(keyName),
+    `keyName must hold only letters, digits, '.', '_' and '-': ${JSON.stringify(keyName)}`,
+  );
+  return keyName;
+}
+
+export function parseMachineKey(publicKey: string): { keyName: string; material: string } {
+  const separator = publicKey.indexOf(":");
+  assertInvariant(separator > 0, `publicKey has no key name: ${JSON.stringify(publicKey)}`);
+  const keyName = assertValidMachineKeyName(publicKey.slice(0, separator));
+  const material = publicKey.slice(separator + 1);
+  assertInvariant(
+    MACHINE_KEY_MATERIAL_PATTERN.test(material),
+    `publicKey must end in a base64 Ed25519 key: ${JSON.stringify(publicKey)}`,
+  );
+  return { keyName, material };
+}
+
+export function formatPublicKeyPreview(publicKey: string): string {
+  const { keyName, material } = parseMachineKey(publicKey);
+  return `${keyName}:${material.slice(0, 6)}…${material.slice(-4)}`;
+}
+
+export function summarizeCacheMachines(machines: readonly CacheMachineView[]): CacheMachineSummary {
+  const active = machines.filter((machine) => machine.revokedAt === null).length;
+  return { active, revoked: machines.length - active };
+}
+
+export const PUBLISHER_EXAMPLE_MACHINE_NAME = "desktop-linux";
+export const PUBLISHER_EXAMPLE_KEY_NAME = "desktop-1";
+
+function publisherSecretPath(keyName: string): string {
+  return `/etc/nix/${assertValidMachineKeyName(keyName)}.secret`;
+}
+
+export function buildPublisherKeygenCommands(keyName: string): string {
+  const secretPath = publisherSecretPath(keyName);
+  return [
+    `install -m 600 /dev/null ${secretPath}`,
+    `nix key generate-secret --key-name ${keyName} > ${secretPath}`,
+    `nix key convert-secret-to-public < ${secretPath}`,
+  ].join("\n");
+}
+
+export function buildPublisherDaemonConfig(keyName: string): string {
+  return [
+    `secret-key-files = ${publisherSecretPath(keyName)}`,
+    "trusted-users = root",
+    "sandbox = true",
+  ].join("\n");
+}
+
+export function buildPublisherRegisterCommand(machineName: string, keyName: string): string {
+  const name = assertValidMachineName(machineName);
+  const key = assertValidMachineKeyName(keyName);
+  return `garimpo admin cache machine add ${name} "${key}:<public-key>"`;
+}
+
+export function buildPublisherPublishCommand(machineName: string, workerServerUrl: string): string {
+  const name = assertValidMachineName(machineName);
+  const url = assertValidWorkerServerUrl(workerServerUrl);
+  return `garimpo-worker publish --server ${formatShellUrlArg(url)} --machine ${name}`;
+}
+
+export function buildPublisherRevokeCommand(machineName: string): string {
+  const name = assertValidMachineName(machineName);
+  return `garimpo admin cache machine revoke ${name}`;
+}
+
+export function buildRevokedPublisherCleanupCommand(keyName: string): string {
+  const key = assertValidMachineKeyName(keyName);
+  return (
+    "nix path-info --all --json | " +
+    "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+    `startswith("${key}:"))) | .key' | ` +
+    "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete"
+  );
 }

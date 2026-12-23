@@ -79,6 +79,18 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             crate::commands::admin_analyst(crate::environment::Settings::read()?, command).await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply) => {
+            crate::commands::admin_loops_apply(crate::environment::Settings::read()?).await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
+        crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(command)) => {
+            Box::pin(crate::commands::admin_sentinel(
+                crate::environment::Settings::read()?,
+                command,
+            ))
+            .await?;
+            Ok(std::process::ExitCode::SUCCESS)
+        },
         crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
             crate::commands::PairingTokenCommand::Create(args),
         )) => {
@@ -121,9 +133,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
                 .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
-        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(options)) => {
+        crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep) => {
             let settings = crate::environment::SentinelSettings::read()?;
-            Ok(crate::commands::sentinel_sweep(settings, options).await?)
+            Ok(crate::commands::sentinel_sweep(settings).await?)
         },
     }
 }
@@ -282,6 +294,12 @@ async fn serve(
             let writer: std::sync::Arc<dyn features::nix_cache::NarWriter> = cloned;
             writer
         });
+    let nar_reader: Option<std::sync::Arc<dyn features::nix_cache::NarReader>> =
+        cache_store.as_ref().map(|store| {
+            let cloned = std::sync::Arc::clone(store);
+            let reader: std::sync::Arc<dyn features::nix_cache::NarReader> = cloned;
+            reader
+        });
     let sentinel_sweeper: std::sync::Arc<dyn features::sentinel::SweepRunner> =
         std::sync::Arc::<garimpo::sentinel::service::SentinelRuntime>::clone(&sentinel_runtime);
     let retention = cache
@@ -329,6 +347,7 @@ async fn serve(
         repo_file_fetcher,
         issue_opener,
         nar_writer,
+        nar_reader,
         cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
         cache_machine_max_bytes: cache
             .as_ref()

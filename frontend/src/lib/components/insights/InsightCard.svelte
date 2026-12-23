@@ -1,12 +1,14 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import { enhance } from "$app/forms";
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import { tick } from "svelte";
   import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     canDismissStage,
     insightStatus,
     canHandoffStage,
-    defaultOptionIndex,
+    canTakeAction,
+    chosenOptionIndex,
     effortLabel,
     formatBaselinePeriod,
     formatConfidence,
@@ -16,53 +18,49 @@
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
-    stitchStage,
+    insightStage,
+    type CardAction,
     type InsightsProjectOption,
-    type StitchInsightView,
+    type InsightCardView,
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
-  type DismissControlProps =
+  type ConfirmationControlProps =
+    | { armedAction?: undefined; onArm?: undefined; onCancel?: undefined }
     | {
-        dismissArmed?: undefined;
-        onArmDismiss?: undefined;
-        onCancelDismiss?: undefined;
-      }
-    | {
-        dismissArmed: boolean;
-        onArmDismiss: () => void;
-        onCancelDismiss: () => void;
+        armedAction: CardAction | null;
+        onArm: (action: CardAction) => void;
+        onCancel: (action: CardAction, restoreFocus: boolean) => void;
       };
 
   type Props = {
-    insight: StitchInsightView;
+    insight: InsightCardView;
     project?: InsightsProjectOption | null;
     actionQuery?: string;
     focused?: boolean;
-  } & DismissControlProps;
+    selectedOptionIndex?: number;
+  } & ConfirmationControlProps;
 
   let {
     insight,
     project = null,
     actionQuery = "",
     focused = false,
-    dismissArmed,
-    onArmDismiss,
-    onCancelDismiss,
+    selectedOptionIndex = $bindable(),
+    armedAction,
+    onArm,
+    onCancel,
   }: Props = $props();
 
-  let selectedOptionIndex = $state<number | null>(null);
-  let submitting = $state<"handoff" | "dismiss" | null>(null);
-  let localDismissArmed = $state(false);
+  let submitting = $state<CardAction | null>(null);
+  let localArmedAction = $state<CardAction | null>(null);
+  let cancelButton = $state<HTMLButtonElement>();
 
-  const chosenIndex = $derived(
-    selectedOptionIndex !== null && selectedOptionIndex < insight.options.length
-      ? selectedOptionIndex
-      : defaultOptionIndex(insight.options),
-  );
+  const chosenIndex = $derived(chosenOptionIndex(insight.options, selectedOptionIndex));
+  const chosenOption = $derived(insight.options[chosenIndex] ?? null);
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
-  const stage = $derived(stitchStage(insight));
+  const stage = $derived(insightStage(insight));
   const status = $derived(insightStatus(insight));
 
   const baselinePeriod = $derived(formatBaselinePeriod(insight));
@@ -76,7 +74,9 @@
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
-  const isDismissArmed = $derived(canDismiss && (dismissArmed ?? localDismissArmed));
+  const confirmingAction = $derived(submitting ?? armedAction ?? localArmedAction);
+  const isHandoffArmed = $derived(canHandoff && confirmingAction === "handoff");
+  const isDismissArmed = $derived(canDismiss && confirmingAction === "dismiss");
   const githubIssueUrl = $derived(
     insight.githubIssueNumber !== null && project !== null
       ? `https://github.com/${project.repository}/issues/${insight.githubIssueNumber}`
@@ -84,34 +84,65 @@
   );
   const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 
-  function armDismiss() {
-    if (!canDismiss) return;
-    if (onArmDismiss) {
-      onArmDismiss();
+  function focusIsLost(): boolean {
+    return document.activeElement === null || document.activeElement === document.body;
+  }
+
+  async function arm(action: CardAction) {
+    if (!canTakeAction(action, stage)) return;
+    if (onArm) {
+      onArm(action);
     } else {
-      localDismissArmed = true;
+      localArmedAction = action;
+    }
+    await tick();
+    if (focusIsLost()) cancelButton?.focus();
+  }
+
+  function cancel(action: CardAction, restoreFocus: boolean) {
+    if (onCancel) {
+      onCancel(action, restoreFocus);
+    } else if (localArmedAction === action) {
+      localArmedAction = null;
     }
   }
 
-  function cancelDismiss() {
-    if (onCancelDismiss) {
-      onCancelDismiss();
-    } else {
-      localDismissArmed = false;
-    }
+  function selectOption(index: number) {
+    selectedOptionIndex = index;
+    cancel("handoff", false);
   }
 
   function handleConfirmKeydown(event: KeyboardEvent) {
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && confirmingAction !== null) {
       event.preventDefault();
-      cancelDismiss();
+      cancel(confirmingAction, true);
     }
+  }
+
+  function submitConfirmed(action: CardAction): SubmitFunction {
+    return ({ cancel: cancelSubmission }) => {
+      const confirmed = action === "handoff" ? isHandoffArmed : isDismissArmed;
+      if (submitting !== null || !confirmed) {
+        cancelSubmission();
+        return;
+      }
+      submitting = action;
+      return async ({ update }) => {
+        try {
+          await update();
+        } finally {
+          submitting = null;
+          cancel(action, focusIsLost());
+        }
+      };
+    };
   }
 </script>
 
 <SurfaceCard
   as="article"
   id={`insight-card-${insight.id}`}
+  tabindex={focused ? 0 : -1}
   padding="md"
   class={["space-y-4 transition-colors", focused && "border-accent outline-2 outline-accent/80"]
     .filter(Boolean)
@@ -128,7 +159,7 @@
         />
         <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
         {#if insight.recheckNote}
-          <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
+          <StatusBadge tone="neutral" label="Recheck pending" size="sm" live={false} />
         {/if}
         {#if fleet}
           <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
@@ -231,7 +262,7 @@
     >
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono font-semibold uppercase tracking-wide text-fg-secondary">
-          Reflect
+          Impact tracking
         </span>
         <span class="font-mono text-fg-primary">{reflectSummary}</span>
       </div>
@@ -303,6 +334,7 @@
             class={[
               "flex cursor-pointer flex-col justify-between gap-2 rounded-control border p-3.5",
               "transition-colors",
+              "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
               selected && canHandoff
                 ? "border-accent bg-accent/10"
                 : option.recommended
@@ -319,7 +351,7 @@
                   value={index}
                   checked={selected}
                   disabled={!canHandoff}
-                  onchange={() => (selectedOptionIndex = index)}
+                  onchange={() => selectOption(index)}
                   class="mt-1 accent-accent"
                 />
                 <div class="min-w-0 flex-1 space-y-1">
@@ -349,7 +381,19 @@
                   </div>
                 </div>
               </div>
-              <p class="pl-6 text-xs leading-relaxed text-fg-secondary">{option.tradeoffs}</p>
+              {#if option.tradeoffs}
+                <p class="hidden pl-6 text-xs leading-relaxed text-fg-secondary md:block">
+                  {option.tradeoffs}
+                </p>
+                <details class="pl-6 text-xs text-fg-secondary md:hidden">
+                  <summary
+                    class="cursor-pointer font-medium text-fg-secondary hover:text-fg-primary"
+                  >
+                    Tradeoffs
+                  </summary>
+                  <p class="mt-1 leading-relaxed text-fg-secondary">{option.tradeoffs}</p>
+                </details>
+              {/if}
             </div>
           </label>
         {/each}
@@ -358,45 +402,76 @@
   {/if}
 
   <footer
-    class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
+    class={[
+      "flex flex-wrap items-center justify-between gap-3",
+      isHandoffArmed
+        ? "rounded-control border border-accent/35 bg-accent/10 px-4 py-3"
+        : "border-t border-border-subtle pt-3",
+    ]}
   >
-    <p class="text-xs text-fg-secondary">
-      {#if fleet && project}
-        Hand-off opens a tracked GitHub issue in {project.repository}.
-      {:else}
-        Hand-off opens a tracked GitHub issue with your chosen option. garimpo never edits code or
-        opens PRs.
-      {/if}
-    </p>
+    {#if isHandoffArmed}
+      <p class="text-xs text-fg-primary" data-handoff-confirm>
+        File GitHub issue{#if project}
+          {" "}in <span class="font-mono text-accent-hover">{project.repository}</span>
+        {/if}{#if chosenOption}
+          {" "}using <span class="font-semibold">'{chosenOption.title}'</span>
+        {/if}?
+      </p>
+    {:else}
+      <p class="text-xs text-fg-secondary">
+        {#if fleet && project}
+          Creates a tracked GitHub issue in {project.repository}.
+        {:else}
+          Creates a tracked GitHub issue with your chosen option.
+          <span>garimpo never edits code or opens PRs.</span>
+        {/if}
+      </p>
+    {/if}
     <div class="flex flex-wrap items-center gap-2">
       {#if canHandoff}
         <form
           method="POST"
           action={`?/handoff${querySuffix}`}
           data-action="handoff"
-          use:enhance={({ cancel }) => {
-            if (submitting !== null || !canHandoff) {
-              cancel();
-              return;
-            }
-            submitting = "handoff";
-            cancelDismiss();
-            return async ({ update }) => {
-              try {
-                await update();
-              } finally {
-                submitting = null;
-              }
-            };
-          }}
+          class="flex flex-wrap items-center gap-2"
+          use:enhance={submitConfirmed("handoff")}
         >
           <input type="hidden" name="insightId" value={insight.id} />
           {#if insight.options.length > 0}
             <input type="hidden" name="optionIndex" value={chosenIndex} />
           {/if}
-          <Button type="submit" variant="primary" size="sm" disabled={submitting !== null}>
-            {submitting === "handoff" ? "Filing issue…" : "File Issue"}
-          </Button>
+          {#if isHandoffArmed}
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={submitting !== null}
+              onkeydown={handleConfirmKeydown}
+            >
+              {submitting === "handoff" ? "Filing issue…" : "Confirm file issue"}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              bind:element={cancelButton}
+              onclick={() => cancel("handoff", true)}
+              onkeydown={handleConfirmKeydown}
+            >
+              Cancel
+            </Button>
+          {:else}
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={() => arm("handoff")}
+            >
+              File Issue
+            </Button>
+          {/if}
         </form>
       {/if}
       {#if canDismiss}
@@ -405,21 +480,7 @@
           action={`?/dismiss${querySuffix}`}
           data-action="dismiss"
           class="flex flex-wrap items-center gap-2"
-          use:enhance={({ cancel }) => {
-            if (submitting !== null || !isDismissArmed) {
-              cancel();
-              return;
-            }
-            submitting = "dismiss";
-            return async ({ update }) => {
-              try {
-                await update();
-              } finally {
-                submitting = null;
-                cancelDismiss();
-              }
-            };
-          }}
+          use:enhance={submitConfirmed("dismiss")}
         >
           <input type="hidden" name="insightId" value={insight.id} />
           {#if isDismissArmed}
@@ -437,7 +498,8 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={cancelDismiss}
+              bind:element={cancelButton}
+              onclick={() => cancel("dismiss", true)}
               onkeydown={handleConfirmKeydown}
             >
               Cancel
@@ -448,7 +510,7 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={armDismiss}
+              onclick={() => arm("dismiss")}
             >
               Dismiss
             </Button>

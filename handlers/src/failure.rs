@@ -13,7 +13,7 @@ impl DatabaseFailure {
         match error {
             database::Error::Pool(_) => Self::Unavailable,
             database::Error::Query(_) | database::Error::Aborted(_)
-                if error.is_serialization_failure() =>
+                if error.is_serialization_failure() || error.is_lock_timeout() =>
             {
                 Self::Conflicted
             },

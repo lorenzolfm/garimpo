@@ -9,6 +9,7 @@ import "google/protobuf/timestamp.proto";
 service ControlService {
   rpc CreatePairingToken(CreatePairingTokenRequest) returns (CreatePairingTokenResponse);
   rpc ListWorkers(ListWorkersRequest) returns (ListWorkersResponse);
+  rpc ListCacheMachines(ListCacheMachinesRequest) returns (ListCacheMachinesResponse);
   rpc UpdateWorker(UpdateWorkerRequest) returns (UpdateWorkerResponse);
   rpc RevokeWorker(RevokeWorkerRequest) returns (RevokeWorkerResponse);
   rpc ListProjects(ListProjectsRequest) returns (ListProjectsResponse);
@@ -48,6 +49,7 @@ message CreatePairingTokenRequest {
   repeated string labels = 1;
   optional google.protobuf.Duration ttl = 2;
   optional string machine_name = 3;
+  optional WorkerCodeRule code_rule = 4;
 }
 
 message CreatePairingTokenResponse {
@@ -64,6 +66,23 @@ message ListWorkersResponse {
   repeated Worker workers = 1;
 }
 
+message ListCacheMachinesRequest {}
+
+message RegisteredCacheMachine {
+  int64 id = 1;
+  string name = 2;
+  string public_key = 3;
+  google.protobuf.Timestamp registered_at = 4;
+  optional google.protobuf.Timestamp revoked_at = 5;
+}
+
+message ListCacheMachinesResponse {
+  repeated RegisteredCacheMachine machines = 1;
+  int64 machine_bytes_used = 2;
+  int64 machine_bytes_max = 3;
+  uint32 machines_max = 4;
+}
+
 message LabelList {
   repeated string labels = 1;
 }
@@ -77,6 +96,7 @@ message UpdateWorkerRequest {
   optional bool budget_leasing = 6;
   optional WorkerBudget budget = 7;
   bool clear_budget = 8;
+  optional WorkerCodeRule code_rule = 9;
 }
 
 message UpdateWorkerResponse {
@@ -419,6 +439,7 @@ message GetProjectPerformanceResponse {
   repeated DailyFlakyPoint flaky_rate_daily = 10;
   repeated FlakyCheckSummary flaky_checks = 11;
   repeated Insight insights = 12;
+  repeated RunTimeSeries push_to_result = 13;
 }
 
 message ListInsightsRequest {

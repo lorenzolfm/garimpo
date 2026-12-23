@@ -2,6 +2,11 @@ import assert from "node:assert/strict";
 import { after, before, describe, it } from "node:test";
 import { createServer } from "vite";
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -126,11 +131,19 @@ describe("accessible table headers and UTC timestamps", () => {
               refName: "refs/heads/main",
               headSha: "abcdef1234567890abcdef1234567890abcdef12",
               actor: "lorenzolfm",
-              state: "running",
+              state: "succeeded",
+              priority: "normal",
               cancelReason: null,
               createdAt: "2026-12-13T18:40:00.000Z",
               startedAt: "2026-12-13T18:40:05.000Z",
               finishedAt: "2026-12-13T18:41:10.000Z",
+              activity: {
+                heldSeconds: 0,
+                waitingSeconds: 5,
+                runningSeconds: 65,
+                stateSince: "2026-12-13T18:41:10.000Z",
+                releasedAt: null,
+              },
             },
           ],
         },
@@ -138,13 +151,15 @@ describe("accessible table headers and UTC timestamps", () => {
     });
     assertAllThHaveScopeCol(body);
     assert.ok(body.includes(time));
-    assert.match(body, /1m 5s/);
+    assert.match(body, />\s*5s\s*</);
+    assert.match(body, />\s*1m 5s\s*</);
   });
 
   it("renders scope='col' headers and UTC timestamps on /machines", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [

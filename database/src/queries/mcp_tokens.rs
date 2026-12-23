@@ -2,6 +2,7 @@ use crate::Run as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::ExpressionMethods as _;
 use diesel::expression_methods::NullableExpressionMethods as _;
+use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
 pair_not_equal!(crate::schema::mcp_tokens::table, crate::schema::projects::table);
@@ -23,10 +24,19 @@ pub struct McpTokenRow {
     pub project_id: Option<crate::types::ProjectId>,
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
-)]
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::mcp_tokens, check_for_backend(diesel::pg::Pg))]
+struct ActiveToken {
+    id: crate::types::McpTokenId,
+    public_id: crate::types::Uuidv7,
+    name: crate::types::mcp::McpTokenName,
+    scope: crate::types::mcp::McpTokenScope,
+    expires_at: time::OffsetDateTime,
+    project_id: Option<crate::types::ProjectId>,
+    analysis_id: Option<crate::types::AnalysisId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthenticatedMcpToken {
     pub id: crate::types::McpTokenId,
     pub public_id: crate::types::Uuidv7,
@@ -34,6 +44,7 @@ pub struct AuthenticatedMcpToken {
     pub scope: crate::types::mcp::McpTokenScope,
     pub expires_at: time::OffsetDateTime,
     project_id: Option<crate::types::ProjectId>,
+    pub loop_reads: Option<crate::queries::loops::LoopReads>,
 }
 
 impl AuthenticatedMcpToken {
@@ -216,17 +227,40 @@ pub async fn find_active_by_digest(
     digest: &crate::types::mcp::McpTokenDigest,
 ) -> Result<Option<AuthenticatedMcpToken>, crate::Error> {
     let now = connection.now();
-    let found = crate::schema::mcp_tokens::table
+    let found: Option<ActiveToken> = crate::schema::mcp_tokens::table
         .filter(crate::schema::mcp_tokens::token_sha256.eq(Some(digest)))
         .filter(crate::schema::mcp_tokens::revoked_at.is_null())
         .filter(crate::schema::mcp_tokens::expires_at.gt(now))
-        .select(AuthenticatedMcpToken::as_select())
+        .select(ActiveToken::as_select())
         .load_at_most_one(connection)
         .await?;
-    if let Some(token) = &found {
-        assert!(token.expires_at > now.get());
-    }
-    Ok(found)
+    let Some(token) = found else {
+        return Ok(None);
+    };
+    assert!(token.expires_at > now.get());
+    let loop_reads =
+        match token.analysis_id {
+            None => None,
+            Some(analysis_id) => {
+                crate::schema::analyses::table
+                    .inner_join(crate::schema::loops::table.on(
+                        crate::schema::analyses::loop_id.eq(crate::schema::loops::id.nullable()),
+                    ))
+                    .filter(crate::schema::analyses::id.eq(analysis_id))
+                    .select(crate::queries::loops::LoopReads::as_select())
+                    .load_at_most_one(connection)
+                    .await?
+            },
+        };
+    Ok(Some(AuthenticatedMcpToken {
+        id: token.id,
+        public_id: token.public_id,
+        name: token.name,
+        scope: token.scope,
+        expires_at: token.expires_at,
+        project_id: token.project_id,
+        loop_reads,
+    }))
 }
 
 pub async fn list(

@@ -303,7 +303,51 @@ struct Resolved {
     trusted_senders: crate::github::TrustedSenders,
     project: database::queries::ci_projects::Project,
     sha: database::types::Commit,
-    inputs: database::types::ci::RunInputs,
+    dispatch: Dispatch,
+}
+
+enum Dispatch {
+    WithoutInputs(Result<database::types::ci::RunInputs, WriteOutcome>),
+    WithInputs(database::types::ci::RunInputs),
+}
+
+async fn dispatch_inputs(
+    config: &TriggerSettings,
+    project: &database::queries::ci_projects::Project,
+    sha: database::types::Commit,
+    inputs: std::collections::BTreeMap<String, String>,
+) -> Result<database::types::ci::RunInputs, WriteOutcome> {
+    let resolved = if let Some(fetcher) = &config.repo_file_fetcher {
+        let fetched = fetcher
+            .fetch_repo_file(
+                &project.github_owner,
+                &project.github_repo,
+                project.installation_id,
+                crate::github::CI_CONFIG_PATH,
+                sha.as_str(),
+                crate::github::REPO_CONFIG_BYTES_MAX,
+            )
+            .await;
+        let specs = match fetched {
+            Ok(crate::github::RepoFileOutcome::Found(content)) => {
+                project_config::parse_ci_toml_dispatch_inputs(&content).map_err(|error| {
+                    WriteOutcome::Invalid(Some(format!("invalid ci.toml inputs: {error}")))
+                })?
+            },
+            Ok(crate::github::RepoFileOutcome::NotFound) => {
+                project_config::DispatchInputSpecs::default()
+            },
+            Err(error) => {
+                return Err(WriteOutcome::Refused(format!("failed to fetch ci.toml: {error}")));
+            },
+        };
+        project_config::resolve_dispatch_inputs(&specs, &inputs)
+            .map_err(|error| WriteOutcome::Invalid(Some(error.to_string())))?
+    } else {
+        inputs
+    };
+    database::types::ci::RunInputs::try_new(resolved)
+        .map_err(|error| WriteOutcome::Invalid(Some(error.to_string())))
 }
 
 async fn resolve(
@@ -348,52 +392,22 @@ async fn resolve(
             "cannot verify this ref in the GitHub repository".to_owned(),
         )));
     };
-    let resolved_inputs = if let Some(fetcher) = &config.repo_file_fetcher {
-        let fetched = fetcher
-            .fetch_repo_file(
-                &project.github_owner,
-                &project.github_repo,
-                project.installation_id,
-                crate::github::CI_CONFIG_PATH,
-                sha.as_str(),
-                crate::github::REPO_CONFIG_BYTES_MAX,
-            )
-            .await;
-        let specs = match fetched {
-            Ok(crate::github::RepoFileOutcome::Found(content)) => {
-                match project_config::parse_ci_toml_dispatch_inputs(&content) {
-                    Ok(specs) => specs,
-                    Err(error) => {
-                        return Ok(Err(WriteOutcome::Invalid(Some(format!(
-                            "invalid ci.toml inputs: {error}"
-                        )))));
-                    },
-                }
-            },
-            Ok(crate::github::RepoFileOutcome::NotFound) => {
-                project_config::DispatchInputSpecs::default()
-            },
-            Err(error) => {
-                return Ok(Err(WriteOutcome::Refused(format!("failed to fetch ci.toml: {error}"))));
-            },
-        };
-        match project_config::resolve_dispatch_inputs(&specs, &inputs) {
-            Ok(resolved) => resolved,
-            Err(error) => return Ok(Err(WriteOutcome::Invalid(Some(error.to_string())))),
-        }
+    let without_inputs = inputs.is_empty();
+    let resolved = dispatch_inputs(config, &project, sha, inputs).await;
+    let dispatch = if without_inputs {
+        Dispatch::WithoutInputs(resolved)
     } else {
-        inputs
-    };
-    let inputs = match database::types::ci::RunInputs::try_new(resolved_inputs) {
-        Ok(inputs) => inputs,
-        Err(error) => return Ok(Err(WriteOutcome::Invalid(Some(error.to_string())))),
+        match resolved {
+            Ok(inputs) => Dispatch::WithInputs(inputs),
+            Err(refusal) => return Ok(Err(refusal)),
+        }
     };
     Ok(Ok(Prepared::Trigger(Box::new(Resolved {
         project,
         sha,
         requested,
         trusted_senders: config.trusted_senders.clone(),
-        inputs,
+        dispatch,
     }))))
 }
 
@@ -415,6 +429,21 @@ async fn trigger(
         RequestedRef::Branch(name) => Some(name),
         RequestedRef::Sha(sha) if *sha == resolved.sha => None,
         RequestedRef::Sha(_) => return Ok(WriteOutcome::Refused("GitHub SHA mismatch".to_owned())),
+    };
+    let inputs = match &resolved.dispatch {
+        Dispatch::WithInputs(inputs) => inputs,
+        Dispatch::WithoutInputs(inputs) => {
+            if let Some(released) =
+                crate::ci_runs::release_run_for_commit_in_tx(connection, project.id, resolved.sha)
+                    .await?
+            {
+                return Ok(WriteOutcome::Applied(released.run.id));
+            }
+            match inputs {
+                Ok(inputs) => inputs,
+                Err(refusal) => return Ok(refusal.clone()),
+            }
+        },
     };
     let trusted = crate::github::effective_trusted(project, &resolved.trusted_senders);
     if !database::queries::mcp_actions::has_trusted_push(
@@ -438,10 +467,7 @@ async fn trigger(
     };
     let input = crate::github::ci_input(
         project,
-        database::queries::ci_runs::RunTrigger::Manual {
-            base_sha: None,
-            inputs: resolved.inputs.clone(),
-        },
+        database::queries::ci_runs::RunTrigger::Manual { base_sha: None, inputs: inputs.clone() },
         ref_name,
         resolved.sha,
         "garimpo-mcp".parse().unwrap_or_else(|_| unreachable!("valid MCP actor")),

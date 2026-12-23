@@ -1,0 +1,38 @@
+garimpo
+Copyright 2026 lorenzolfm and the garimpo contributors
+
+This repository includes third-party work under its own licenses:
+
+- The Geist and Geist Mono fonts in site/fonts/
+  Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font)
+  SIL Open Font License 1.1, in site/fonts/OFL.txt
+
+- The Instrument Serif fonts in site/fonts/
+  Copyright 2022 The Instrument Serif Project Authors
+  (https://github.com/Instrument/instrument-serif)
+  SIL Open Font License 1.1, in site/fonts/OFL.txt
+
+- The Londrina Solid fonts in site/fonts/, complete and only compressed to WOFF2
+  Copyright 2011 The Londrina Solid Authors (https://github.com/marcelommp/Londrina-Typeface)
+  SIL Open Font License 1.1, in site/fonts/OFL.txt
+
+- The Bitter font in site/fonts/, Latin characters only
+  Copyright 2011 The Bitter Project Authors (https://github.com/solmatas/BitterPro)
+  SIL Open Font License 1.1, in site/fonts/OFL.txt
+
+- The Courier Prime font in site/fonts/, Latin characters only
+  Copyright 2015 The Courier Prime Project Authors
+  (https://github.com/quoteunquoteapps/CourierPrime)
+  SIL Open Font License 1.1, in site/fonts/OFL.txt
+
+- Icons from Feather (https://feathericons.com), inlined in Svelte files in frontend/src/
+  Copyright (c) 2013-2023 Cole Bemis
+  MIT License, in licenses/feather/LICENSE
+
+- Icons from Lucide (https://lucide.dev), inlined in Svelte files in frontend/src/
+  Copyright (c) 2026 Lucide Icons and Contributors
+  ISC License, in licenses/lucide/LICENSE
+
+- An icon from Octicons (https://primer.style/octicons), inlined in a Svelte file in frontend/src/
+  Copyright (c) 2022 GitHub Inc.
+  MIT License, in licenses/octicons/LICENSE

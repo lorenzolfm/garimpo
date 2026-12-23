@@ -200,6 +200,7 @@ impl sealed::Session for ReadConnection<'_> {
     }
 
     fn record_failure(&mut self, error: diesel::result::Error) -> crate::error::Refusal {
+        let error = crate::error::deadlock_as_serialization_failure(error);
         let diesel::result::Error::DatabaseError(kind, _) = &error else {
             return crate::error::Refusal::Query(error);
         };

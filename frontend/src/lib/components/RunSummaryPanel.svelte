@@ -1,19 +1,90 @@
 <script lang="ts">
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
-  import { Button } from "$lib/components/ui";
+  import { Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
-  import type { AnnotationStyle, JobView } from "$lib/runs";
+  import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
+
+  type StyleFilter = "all" | AnnotationStyle;
 
   interface Props {
+    runId: string;
     items: readonly RunSummaryItem[];
     selectedJobId: string | null;
     onSelectJob: (job: JobView) => void;
   }
 
-  let { items, selectedJobId, onSelectJob }: Props = $props();
+  const STYLE_FILTER_LABELS: Record<StyleFilter, string> = {
+    all: "All",
+    error: "Error",
+    warning: "Warning",
+    success: "Success",
+    info: "Info",
+  };
+
+  let { runId, items, selectedJobId, onSelectJob }: Props = $props();
 
   let collapsed = $state(false);
-  const partitioned = $derived(partitionRunSummaryItems(items));
+  let activeStyleFilter = $state<StyleFilter>("all");
+  let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
+  let bodyElement = $state<HTMLDivElement | null>(null);
+
+  $effect(() => {
+    void runId;
+    return () => {
+      collapsed = false;
+      activeStyleFilter = "all";
+      collapsedCardIds = new Set();
+      scrollBodyToTop();
+    };
+  });
+
+  const styleCounts = $derived.by(() => {
+    const counts: Record<AnnotationStyle, number> = {
+      error: 0,
+      warning: 0,
+      success: 0,
+      info: 0,
+    };
+    for (const item of items) {
+      counts[item.style] += 1;
+    }
+    return counts;
+  });
+
+  const availableStyles = $derived(
+    ANNOTATION_STYLES_BY_PRIORITY.filter((style) => styleCounts[style] > 0),
+  );
+  const showStyleFilters = $derived(availableStyles.length > 1);
+  const styleFilters = $derived<readonly StyleFilter[]>(["all", ...availableStyles]);
+  const effectiveStyleFilter = $derived<StyleFilter>(
+    showStyleFilters && styleFilters.includes(activeStyleFilter) ? activeStyleFilter : "all",
+  );
+  const filteredItems = $derived(
+    effectiveStyleFilter === "all"
+      ? items
+      : items.filter((item) => item.style === effectiveStyleFilter),
+  );
+  const partitioned = $derived(partitionRunSummaryItems(filteredItems));
+
+  function scrollBodyToTop() {
+    if (bodyElement !== null) {
+      bodyElement.scrollTop = 0;
+    }
+  }
+
+  function selectStyleFilter(filter: StyleFilter) {
+    activeStyleFilter = filter;
+    collapsed = false;
+    scrollBodyToTop();
+  }
+
+  function toggleCardCollapsed(id: string) {
+    const next = new Set(collapsedCardIds);
+    if (!next.delete(id)) {
+      next.add(id);
+    }
+    collapsedCardIds = next;
+  }
 
   function styleShellClasses(style: AnnotationStyle): string {
     switch (style) {
@@ -71,14 +142,20 @@
 {#snippet renderItemCard(item: RunSummaryItem)}
   {@const job = item.job}
   {@const isSelected = job !== null && job.id === selectedJobId}
+  {@const canCollapse = item.layout === "card"}
+  {@const isCardCollapsed = canCollapse && collapsedCardIds.has(item.id)}
+  {@const cardToggleLabel = isCardCollapsed ? "Expand" : "Collapse"}
+  {@const cardBodyId = `run-summary-card-body-${item.id}`}
   <article
-    class={`overflow-hidden rounded-md border transition-colors ${styleShellClasses(item.style)}`}
+    class={`overflow-hidden rounded-lg border transition-colors ${styleShellClasses(item.style)}`}
     data-annotation-style={item.style}
     data-annotation-context={item.context}
   >
     <div
-      class={`flex flex-wrap items-center justify-between gap-2 border-b px-3.5 py-2.5
-              ${styleHeaderBorder(item.style)}`}
+      class={[
+        "flex flex-wrap items-center justify-between gap-2 px-4 py-3",
+        !isCardCollapsed && `border-b ${styleHeaderBorder(item.style)}`,
+      ]}
     >
       <div class="flex min-w-0 flex-wrap items-center gap-2">
         <span
@@ -89,100 +166,143 @@
         >
           {styleIconLabel(item.style)}
         </span>
-        <h3 class={`truncate text-xs font-semibold tracking-tight ${styleAccentText(item.style)}`}>
+        <h3 class={`truncate text-sm font-semibold tracking-tight ${styleAccentText(item.style)}`}>
           {item.title}
         </h3>
-        {#if job !== null}
-          <Button
-            type="button"
-            variant="plain"
-            size="sm"
-            onclick={() => onSelectJob(job)}
-            aria-label={`Select job ${item.jobName}`}
-            class={`max-w-44 truncate border px-1.5 py-0.5 font-mono text-[11px]
-                    ${
-                      isSelected
-                        ? "border-accent/60 bg-accent/15 text-fg-primary"
-                        : "border-border-subtle bg-canvas/70 text-fg-secondary " +
-                          "hover:border-accent/50 hover:text-fg-primary"
-                    }`}
-          >
-            {item.jobName}
-          </Button>
-        {:else}
-          <span
-            class="inline-flex max-w-44 items-center truncate rounded border border-border-subtle
-                   bg-canvas/70 px-1.5 py-0.5 font-mono text-[11px] text-fg-muted"
-          >
-            {item.jobName}
-          </span>
-        {/if}
-      </div>
-      {#if job !== null}
-        <Button
-          type="button"
-          variant="plain"
-          size="sm"
-          onclick={() => onSelectJob(job)}
-          aria-label={`Jump to job ${item.jobName}`}
-          class="shrink-0 gap-1 px-2 py-1 font-mono text-[11px] font-medium text-fg-secondary
-                 hover:bg-surface-elevated hover:text-fg-primary"
+        <span
+          class={[
+            "inline-block max-w-44 truncate rounded border border-border-subtle " +
+              "bg-canvas/70 px-2 py-0.5 font-mono text-[11px]",
+            job !== null ? "text-fg-secondary" : "text-fg-muted",
+          ]}
         >
-          <span>Jump to job</span>
-          <span aria-hidden="true">→</span>
-        </Button>
+          {item.jobName}
+        </span>
+      </div>
+      {#if job !== null || canCollapse}
+        <div class="flex shrink-0 items-center gap-1.5">
+          {#if job !== null}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              onclick={() => onSelectJob(job)}
+              aria-label={`Jump to job ${item.jobName}`}
+              aria-current={isSelected ? "true" : undefined}
+              class={[
+                "min-h-9 shrink-0 gap-1.5",
+                isSelected && "border-accent/70! hover:border-accent!",
+              ]}
+            >
+              <span>Jump to job</span>
+              <span aria-hidden="true">→</span>
+            </Button>
+          {/if}
+          {#if canCollapse}
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              aria-expanded={!isCardCollapsed}
+              aria-controls={cardBodyId}
+              aria-label={`${cardToggleLabel} ${item.title} for ${item.jobName}`}
+              onclick={() => toggleCardCollapsed(item.id)}
+              class="min-h-9 shrink-0 gap-1 font-mono text-[11px]"
+            >
+              <span>{cardToggleLabel}</span>
+              <span aria-hidden="true">{isCardCollapsed ? "▾" : "▴"}</span>
+            </Button>
+          {/if}
+        </div>
       {/if}
     </div>
-    <div class="px-3.5 py-3">
-      <MarkdownSummary content={item.markdown} embedded={true} />
-    </div>
+    {#if !isCardCollapsed}
+      <div id={cardBodyId} class="px-4 py-3.5">
+        <MarkdownSummary content={item.markdown} embedded={true} tableCaption={item.title} />
+      </div>
+    {/if}
   </article>
 {/snippet}
 
-{#if partitioned.total > 0}
-  <section
-    aria-label="Run Summary"
-    class="overflow-hidden rounded-lg border border-border-subtle bg-surface"
+{#if items.length > 0}
+  <SurfaceCard
+    as="section"
+    padding="none"
+    ariaLabelledby="run-summary-heading"
+    class="overflow-hidden"
   >
     <div
-      class="flex flex-wrap items-center justify-between gap-2 border-b border-border-subtle
-             bg-surface-header px-4 py-3"
+      class={[
+        "flex flex-wrap items-center justify-between gap-2 bg-surface-header/60 px-5 py-3.5",
+        !collapsed && "border-b border-border-subtle",
+      ]}
     >
-      <div class="flex items-center gap-2.5">
+      <div class="flex flex-wrap items-center gap-3">
+        <SectionHeading id="run-summary-heading" title="Run Summary" />
         <span
-          aria-hidden="true"
-          class="inline-flex h-5 w-5 items-center justify-center rounded border border-accent/30
-                 bg-accent/10 font-mono text-[11px] font-semibold text-accent"
-        >
-          ≡
-        </span>
-        <h2 class="text-sm font-semibold tracking-tight text-fg-primary">Run Summary</h2>
-        <span
-          class="rounded-full border border-border-subtle bg-canvas/70 px-2 py-0.5 font-mono
+          class="rounded-full border border-border-subtle bg-canvas/70 px-2.5 py-0.5 font-mono
                  text-[11px] tabular-nums text-fg-secondary"
         >
-          {partitioned.total}
-          {partitioned.total === 1 ? "annotation" : "annotations"}
+          {#if effectiveStyleFilter === "all"}
+            {items.length}
+            {items.length === 1 ? "annotation" : "annotations"}
+          {:else}
+            {filteredItems.length} of {items.length} annotations
+          {/if}
         </span>
       </div>
-      <Button
-        type="button"
-        variant="secondary"
-        size="sm"
-        aria-expanded={!collapsed}
-        aria-controls="run-summary-body"
-        onclick={() => {
-          collapsed = !collapsed;
-        }}
-        class="gap-1.5 font-mono text-[11px]"
-      >
-        <span>{collapsed ? "Expand" : "Collapse"}</span>
-        <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
-      </Button>
+      <div class="flex flex-wrap items-center gap-2">
+        {#if showStyleFilters}
+          <div
+            role="group"
+            aria-label="Filter annotations by style"
+            class="flex flex-wrap items-center gap-1"
+          >
+            {#each styleFilters as filter (filter)}
+              <Button
+                type="button"
+                variant="plain"
+                aria-pressed={effectiveStyleFilter === filter}
+                onclick={() => selectStyleFilter(filter)}
+                class={[
+                  "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
+                    "text-[11px] font-medium tabular-nums",
+                  effectiveStyleFilter === filter
+                    ? "border-accent/60 bg-surface-elevated text-fg-primary"
+                    : "border-border-subtle bg-canvas/70 text-fg-secondary " +
+                      "hover:border-border-default hover:text-fg-primary",
+                ]}
+              >
+                {STYLE_FILTER_LABELS[filter]} ({filter === "all"
+                  ? items.length
+                  : styleCounts[filter]})
+              </Button>
+            {/each}
+          </div>
+        {/if}
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          aria-expanded={!collapsed}
+          aria-controls="run-summary-body"
+          onclick={() => {
+            collapsed = !collapsed;
+          }}
+          class="min-h-9 gap-1.5 font-mono text-[11px]"
+        >
+          <span>{collapsed ? "Expand" : "Collapse"}</span>
+          <span aria-hidden="true">{collapsed ? "▾" : "▴"}</span>
+        </Button>
+      </div>
     </div>
 
     {#if !collapsed}
-      <div id="run-summary-body" class="space-y-4 p-4">
+      <div
+        bind:this={bodyElement}
+        id="run-summary-body"
+        class="max-h-[32rem] space-y-4 overflow-y-auto p-5"
+      >
         {#if partitioned.banners.length > 0}
           <div class="space-y-3">
             {#each partitioned.banners as item (item.id)}
@@ -203,5 +323,5 @@
         {/if}
       </div>
     {/if}
-  </section>
+  </SurfaceCard>
 {/if}

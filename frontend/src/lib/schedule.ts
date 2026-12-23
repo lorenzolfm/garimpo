@@ -1,9 +1,15 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
+import { assertInvariant, assertNever } from "$lib/invariant";
 import { workerArchLabel } from "$lib/labels";
 import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
+import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
+
+export { isValidUuid };
 
 export type BatchKindName = "fuzz" | "mutation";
+export type CiScheduleReadiness =
+  "ready" | "project_disabled" | "app_not_installed" | "missing_branch_head";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
 export type SlotDisplayState = "booked" | "running" | "done" | "crashed" | "missed" | "cancelled";
 export type RepeatMode = "once" | "every_night" | "chosen_days";
@@ -62,7 +68,6 @@ const DATE_KEY_PATTERN = /^(\d{4})-(\d{2})-(\d{2})$/;
 const DATE_KEY_YEAR_MIN = 1970;
 const DATE_KEY_YEAR_MAX = 9998;
 const TIME_OF_DAY_PATTERN = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CAPACITY_UNIT_PATTERN = /^[a-z0-9]([a-z0-9_-]{0,62}[a-z0-9])?$/;
 const IANA_TIME_ZONE_PATTERN = /^[A-Za-z0-9_+.-]+(\/[A-Za-z0-9_+.-]+)*$/;
 const IANA_TIME_ZONE_DOT_SEGMENT_PATTERN = /(^|\/)\.\.?(\/|$)/;
@@ -72,16 +77,6 @@ const MS_PER_MINUTE = 60_000;
 const MS_PER_SECOND = 1_000;
 const MS_PER_DAY = 86_400_000;
 const PARTS_FORMATTERS_MAX = 64;
-
-function assertInvariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never): never {
-  throw new Error(`Invariant violation: unexpected variant ${String(value)}`);
-}
 
 assertInvariant(WEEKDAY_KEYS.length === 7, "WEEKDAY_KEYS must have 7 days");
 assertInvariant(CALENDAR_HOURS.length === 24, "CALENDAR_HOURS must have 24 hours");
@@ -145,7 +140,8 @@ export interface ShardCycleCoverageView {
   coveredShards: number[];
 }
 
-export type RunStateName = "pending" | "running" | "succeeded" | "failed" | "cancelled";
+export type RunStateName =
+  "held" | "pending" | "waiting" | "running" | "succeeded" | "failed" | "cancelled";
 
 export interface ScheduleLastRunView {
   runId: string;
@@ -173,6 +169,61 @@ export interface ScheduleView {
   nextShard: number | null;
   shardCoverage: ShardCycleCoverageView | null;
   lastRun: ScheduleLastRunView | null;
+}
+
+export interface CiScheduleView {
+  publicId: string;
+  projectPublicId: string;
+  projectSlug: string;
+  name: string | null;
+  cronExpression: string;
+  refName: string;
+  branch: string;
+  timeZone: string;
+  nextRunAt: string | null;
+  lastFiredAt: string | null;
+  readiness: CiScheduleReadiness;
+  createdAt: string | null;
+  updatedAt: string | null;
+}
+
+export function ciScheduleReadinessLabel(readiness: CiScheduleReadiness): string {
+  switch (readiness) {
+    case "ready":
+      return "Ready";
+    case "project_disabled":
+      return "Project disabled";
+    case "app_not_installed":
+      return "App not installed";
+    case "missing_branch_head":
+      return "Missing branch head";
+    default:
+      return assertNever(readiness);
+  }
+}
+
+export function ciScheduleReadinessTone(readiness: CiScheduleReadiness): StatusTone {
+  switch (readiness) {
+    case "ready":
+      return "ok";
+    case "project_disabled":
+      return "warning";
+    case "app_not_installed":
+    case "missing_branch_head":
+      return "error";
+    default:
+      return assertNever(readiness);
+  }
+}
+
+export function filterCiSchedulesByProject(
+  schedules: readonly CiScheduleView[],
+  projectSlug: string | null,
+): CiScheduleView[] {
+  if (!projectSlug) {
+    return [...schedules];
+  }
+  return schedules.filter((schedule) => schedule.projectSlug === projectSlug);
 }
 
 export interface SlotView {
@@ -283,10 +334,6 @@ export type BookingConflictCheck =
 export interface NextUpSummary {
   running: SlotView[];
   next: SlotView | null;
-}
-
-export function isValidUuid(value: string | null | undefined): value is string {
-  return typeof value === "string" && UUID_PATTERN.test(value.trim());
 }
 
 export function isValidCapacityUnit(value: string): boolean {

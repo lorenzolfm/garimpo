@@ -15,7 +15,16 @@ pub struct Verified {
     pub summary: database::types::analyses::AnalystProse,
     pub proposals: Vec<database::queries::analyses::NewProposal>,
     pub insights: Vec<database::queries::analyses::NewInsight>,
+    pub suggestions: Vec<database::queries::suggestions::NewSuggestion>,
+    pub revision: Option<database::queries::designs::NewVersion>,
+    pub design_system: Option<DesignSystem>,
     pub rejected: Vec<database::queries::analyses::Rejected>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesignSystem {
+    pub url: database::types::loops::ContextUrl,
+    pub text: database::types::loops::LoopText,
 }
 
 enum Verdict<T> {
@@ -41,14 +50,30 @@ fn clipped(mut text: String, bytes_max: usize) -> String {
     text
 }
 
-fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
+pub(super) fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
     let text = printable(text, true);
     clipped(text, database::types::analyses::ANALYST_PROSE_BYTES_MAX).try_into().ok()
+}
+
+fn brief(text: &str) -> Option<database::types::loops::LoopText> {
+    let text = printable(text, true);
+    clipped(text, database::types::loops::LOOP_TEXT_BYTES_MAX).try_into().ok()
 }
 
 fn title(text: &str) -> Option<database::types::insights::InsightTitle> {
     let text = clipped(printable(text, false), database::types::insights::INSIGHT_TITLE_BYTES_MAX);
     database::types::insights::InsightTitle::parse(text).ok()
+}
+
+fn design_system_title(
+    url: &database::types::loops::ContextUrl,
+) -> database::types::loops::LoopName {
+    let address = url.trim_start_matches("https://").split(['?', '#']).next().unwrap_or_default();
+    let title = clipped(
+        printable(&format!("Design system of {address}"), false),
+        database::types::loops::LOOP_NAME_BYTES_MAX,
+    );
+    title.trim_end().try_into().unwrap_or_else(|error| unreachable!("a short line: {error}"))
 }
 
 fn title_or_untitled(text: &str) -> database::types::insights::InsightTitle {
@@ -221,12 +246,17 @@ fn series_text(labels: &crate::signals::Labels) -> String {
     format!("{{{}}}", pairs.join(", "))
 }
 
+struct Evidence {
+    accepted: database::queries::analyses::NewEvidence,
+    points: Vec<(i64, f64)>,
+}
+
 async fn verify_evidence(
     garimpo: crate::signals::Garimpo<'_>,
     project_id: database::types::ProjectId,
     results: &[database::queries::signal_queries::Recorded],
     cited: &crate::analyses::answer::Evidence,
-) -> Result<Verdict<database::queries::analyses::NewEvidence>, database::Error> {
+) -> Result<Verdict<Evidence>, database::Error> {
     let reject = |reason| Ok(Verdict::Rejected(reason));
     let measure = database::types::analyses::EvidenceMeasure::ALL
         .iter()
@@ -246,7 +276,7 @@ async fn verify_evidence(
         cited.series.iter().map(|label| (label.name.clone(), label.value.clone())).collect();
     let citation = crate::signals::Citation { result, measure, series: &labels };
     let measured = crate::signals::measure_again(garimpo, project_id, citation).await?;
-    let observed = match measured {
+    let crate::signals::Measurement { value: observed, points } = match measured {
         crate::signals::Outcome::Read(observed) => observed,
         crate::signals::Outcome::Refused(refusal) => return Ok(refused(&refusal)),
     };
@@ -263,7 +293,7 @@ async fn verify_evidence(
         database::types::observability::ProjectProbeKind::Logs
         | database::types::observability::ProjectProbeKind::Traces => None,
     };
-    Ok(Verdict::Accepted(database::queries::analyses::NewEvidence {
+    let accepted = database::queries::analyses::NewEvidence {
         result_id: result.public_id,
         kind: result.kind,
         query: result.query.clone(),
@@ -274,7 +304,8 @@ async fn verify_evidence(
         series,
         cited_value: cited.value,
         observed_value,
-    }))
+    };
+    Ok(Verdict::Accepted(Evidence { accepted, points }))
 }
 
 fn fingerprint(
@@ -322,7 +353,7 @@ async fn verify_insight(
     let mut evidence = Vec::with_capacity(insight.evidence.len());
     for cited in &insight.evidence {
         match verify_evidence(garimpo, project_id, results, cited).await? {
-            Verdict::Accepted(accepted) => evidence.push(accepted),
+            Verdict::Accepted(found) => evidence.push(found.accepted),
             Verdict::Rejected(reason) => return reject(reason),
             Verdict::Unavailable => return Ok(Verdict::Unavailable),
         }
@@ -342,16 +373,273 @@ async fn verify_insight(
 }
 
 fn cited_ids(answer: &crate::analyses::answer::Answer) -> Vec<database::types::Uuidv7> {
-    let crate::analyses::answer::Answer::Investigated(investigated) = answer else {
+    let evidence: Vec<&crate::analyses::answer::Evidence> = match answer {
+        crate::analyses::answer::Answer::Observed(_)
+        | crate::analyses::answer::Answer::Designed(..)
+        | crate::analyses::answer::Answer::Revised(..) => Vec::new(),
+        crate::analyses::answer::Answer::Investigated(investigated) => {
+            investigated.insights.iter().flat_map(|insight| &insight.evidence).collect()
+        },
+        crate::analyses::answer::Answer::Suggested(suggested, _) => suggested
+            .suggestions
+            .iter()
+            .flat_map(|suggestion| &suggestion.signals)
+            .map(|signal| &signal.evidence)
+            .collect(),
+    };
+    let cited: std::collections::BTreeSet<database::types::Uuidv7> =
+        evidence.iter().filter_map(|evidence| evidence.result_id.parse().ok()).collect();
+    cited.into_iter().collect()
+}
+
+fn cited_run_ids(answer: &crate::analyses::answer::Answer) -> Vec<database::types::Uuidv7> {
+    let crate::analyses::answer::Answer::Suggested(suggested, _) = answer else {
         return Vec::new();
     };
-    let cited: std::collections::BTreeSet<database::types::Uuidv7> = investigated
-        .insights
+    let cited: std::collections::BTreeSet<database::types::Uuidv7> = suggested
+        .suggestions
         .iter()
-        .flat_map(|insight| &insight.evidence)
-        .filter_map(|evidence| evidence.result_id.parse().ok())
+        .flat_map(|suggestion| &suggestion.runs)
+        .filter_map(|run| run.run_public_id.parse().ok())
         .collect();
     cited.into_iter().collect()
+}
+
+struct Suggested {
+    titles: Vec<database::types::insights::InsightTitle>,
+    new: u32,
+}
+
+async fn suggested(
+    connection: &mut database::ReadConnection<'_>,
+    project_id: database::types::ProjectId,
+    loop_id: Option<database::types::LoopId>,
+) -> Result<Suggested, database::Error> {
+    let Some(loop_id) = loop_id else {
+        return Ok(Suggested { titles: Vec::new(), new: 0 });
+    };
+    Ok(Suggested {
+        titles: database::queries::suggestions::titles_of_project(connection, project_id).await?,
+        new: database::queries::suggestions::count_new(connection, loop_id).await?,
+    })
+}
+
+impl Suggested {
+    fn refusal(
+        &self,
+        title: &database::types::insights::InsightTitle,
+    ) -> Option<database::types::analyses::AnalysisRejection> {
+        let words = same_words(title.as_str());
+        if self.titles.iter().any(|earlier| same_words(earlier.as_str()) == words) {
+            return Some(database::types::analyses::AnalysisRejection::Duplicate);
+        }
+        (self.new >= database::queries::suggestions::NEW_PER_LOOP_MAX)
+            .then_some(database::types::analyses::AnalysisRejection::TooMany)
+    }
+
+    fn add(&mut self, title: &database::types::insights::InsightTitle) {
+        self.titles.push(title.clone());
+        self.new += 1;
+    }
+}
+
+fn choice(
+    choice: &crate::analyses::answer::Choice,
+) -> Option<database::queries::suggestions::SuggestedOption> {
+    Some(database::queries::suggestions::SuggestedOption {
+        title: title(&choice.title)?,
+        summary: prose(&choice.summary)?,
+        impact: prose(&choice.impact)?,
+        scope: prose(&choice.scope)?,
+        risk: prose(&choice.risk)?,
+        risk_level: level(&choice.risk_level)?,
+        brief: brief(&choice.brief)?,
+    })
+}
+
+fn level(label: &str) -> Option<database::types::loops::SuggestionLevel> {
+    database::types::loops::SuggestionLevel::ALL
+        .iter()
+        .copied()
+        .find(|level| level.label() == label)
+}
+
+struct Grounds<'a> {
+    project_id: database::types::ProjectId,
+    results: &'a [database::queries::signal_queries::Recorded],
+    runs: &'a [database::queries::suggestions::RunRef],
+    tour: &'a database::types::loops::Tour,
+    visited: &'a [crate::tours::Visited],
+    template: Option<&'static crate::loops::templates::Template>,
+}
+
+fn verify_page(
+    grounds: &Grounds<'_>,
+    cited: &crate::analyses::answer::CitedPage,
+) -> Result<database::queries::tours::CitedPage, database::types::analyses::AnalysisRejection> {
+    let viewport = cited.viewport.into();
+    let at = grounds.tour.pages().get(cited.page);
+    let visited = grounds.visited.iter().find(|visited| visited.page() == cited.page);
+    let screen = visited.and_then(|visited| visited.screen(viewport));
+    let (Some(at), Some(visited), Some(screen)) = (at, visited, screen) else {
+        return Err(database::types::analyses::AnalysisRejection::UnknownResult);
+    };
+    let note = prose(&cited.note).ok_or(database::types::analyses::AnalysisRejection::Invalid)?;
+    let finding_json = match &cited.item {
+        None => None,
+        Some(id) => {
+            let item = visited.item(id);
+            Some(item.ok_or(database::types::analyses::AnalysisRejection::UnknownResult)?.json())
+        },
+    };
+    let measured = match &cited.measure {
+        None => None,
+        Some(value) => {
+            let measure = database::types::loops::PageMeasure::ALL
+                .iter()
+                .copied()
+                .find(|measure| measure.label() == value.name)
+                .ok_or(database::types::analyses::AnalysisRejection::Invalid)?;
+            let observed = visited
+                .measure(viewport, measure)
+                .filter(|observed| reproduces(value.value, *observed))
+                .ok_or(database::types::analyses::AnalysisRejection::ValueNotReproduced)?;
+            Some(database::queries::tours::Measured { measure, cited: value.value, observed })
+        },
+    };
+    Ok(database::queries::tours::CitedPage { at: at.clone(), screen, note, finding_json, measured })
+}
+
+async fn verify_suggestion(
+    garimpo: crate::signals::Garimpo<'_>,
+    earlier: &Suggested,
+    grounds: &Grounds<'_>,
+    suggestion: &crate::analyses::answer::Suggestion,
+) -> Result<Verdict<database::queries::suggestions::NewSuggestion>, database::Error> {
+    let reject = |reason| Ok(Verdict::Rejected(reason));
+    if suggestion.signals.is_empty() && suggestion.runs.is_empty() && suggestion.pages.is_empty() {
+        return reject(database::types::analyses::AnalysisRejection::CitesNothing);
+    }
+    let options: Option<Vec<_>> = suggestion.options.iter().map(choice).collect();
+    let (Some(title), Some(problem), Some(impact), Some(options)) =
+        (title(&suggestion.title), prose(&suggestion.problem), level(&suggestion.impact), options)
+    else {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    };
+    let counts = database::queries::suggestions::OPTIONS_MIN
+        ..=usize::from(database::queries::suggestions::OPTIONS_MAX);
+    if !counts.contains(&options.len()) || suggestion.recommended >= options.len() {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    }
+    if let Some(reason) = earlier.refusal(&title) {
+        return reject(reason);
+    }
+    let mut runs = Vec::with_capacity(suggestion.runs.len());
+    for cited in &suggestion.runs {
+        let found =
+            grounds.runs.iter().find(|run| run.public_id.to_string() == cited.run_public_id);
+        let Some(run) = found else {
+            return reject(database::types::analyses::AnalysisRejection::UnknownResult);
+        };
+        let Some(note) = prose(&cited.note) else {
+            return reject(database::types::analyses::AnalysisRejection::Invalid);
+        };
+        runs.push(database::queries::suggestions::CitedRun { run_id: run.id, note });
+    }
+    let mut pages = Vec::with_capacity(suggestion.pages.len());
+    for cited in &suggestion.pages {
+        match verify_page(grounds, cited) {
+            Ok(accepted) => pages.push(accepted),
+            Err(reason) => return reject(reason),
+        }
+    }
+    let Some(comparison_json) = crate::tours::comparison(&suggestion.comparison) else {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    };
+    let mut signals = Vec::with_capacity(suggestion.signals.len());
+    for cited in &suggestion.signals {
+        let Some(note) = prose(&cited.note) else {
+            return reject(database::types::analyses::AnalysisRejection::Invalid);
+        };
+        let verdict =
+            verify_evidence(garimpo, grounds.project_id, grounds.results, &cited.evidence).await?;
+        let Evidence { accepted: evidence, points } = match verdict {
+            Verdict::Accepted(evidence) => evidence,
+            Verdict::Rejected(reason) => return reject(reason),
+            Verdict::Unavailable => return Ok(Verdict::Unavailable),
+        };
+        signals.push(database::queries::suggestions::SignalEvidence {
+            note,
+            result_id: evidence.result_id,
+            kind: evidence.kind,
+            query: evidence.query,
+            window_start: evidence.window_start,
+            window_end: evidence.window_end,
+            measure: evidence.measure,
+            series: evidence.series,
+            cited_value: evidence.cited_value,
+            observed_value: evidence.observed_value,
+            points_json: serde_json::json!(points),
+        });
+    }
+    let new = database::queries::suggestions::NewSuggestion {
+        title,
+        problem,
+        impact,
+        options,
+        recommended: suggestion.recommended,
+        signals,
+        runs,
+        pages,
+        comparison_json,
+        design: None,
+    };
+    if grounds.template.is_some_and(|template| !template.proof.is_given(&new)) {
+        return reject(database::types::analyses::AnalysisRejection::LacksTemplateEvidence);
+    }
+    Ok(Verdict::Accepted(new))
+}
+
+fn verify_design(
+    url: &database::types::loops::ContextUrl,
+    earlier: &Suggested,
+    designed: &crate::analyses::answer::Designed,
+    page: &crate::designs::Page,
+    versions: &[database::queries::designs::NewVersion],
+) -> Result<
+    database::queries::suggestions::NewSuggestion,
+    database::types::analyses::AnalysisRejection,
+> {
+    let options: Option<Vec<_>> =
+        designed.variants.iter().map(|variant| choice(&variant.option)).collect();
+    let (Some(title), Some(problem), Some(impact), Some(options)) =
+        (title(&designed.title), prose(&designed.problem), level(&designed.impact), options)
+    else {
+        return Err(database::types::analyses::AnalysisRejection::Invalid);
+    };
+    if designed.recommended >= options.len() {
+        return Err(database::types::analyses::AnalysisRejection::Invalid);
+    }
+    if let Some(reason) = earlier.refusal(&title) {
+        return Err(reason);
+    }
+    Ok(database::queries::suggestions::NewSuggestion {
+        title,
+        problem,
+        impact,
+        options,
+        recommended: designed.recommended,
+        signals: Vec::new(),
+        runs: Vec::new(),
+        pages: Vec::new(),
+        comparison_json: serde_json::json!([]),
+        design: Some(database::queries::designs::NewDesign {
+            url: url.clone(),
+            system_json: page.system.json(),
+            screens: page.screens.clone(),
+            versions: versions.to_vec(),
+        }),
+    })
 }
 
 pub(crate) async fn verify(
@@ -360,28 +648,41 @@ pub(crate) async fn verify(
     token_id: database::types::McpTokenId,
     answer: &crate::analyses::answer::Answer,
 ) -> Result<Result<Verified, Unavailable>, database::Error> {
-    let project_id = analysis.project_id;
+    let (project_id, loop_id) = (analysis.project_id, analysis.loop_id);
     let cited = cited_ids(answer);
-    let (mut known, results, now) = garimpo
+    let cited_runs = cited_run_ids(answer);
+    let (mut known, results, mut earlier, known_runs, template, now) = garimpo
         .pool
         .read(async move |connection| {
             let known = database::queries::analyses::known(connection, project_id).await?;
             let results =
                 database::queries::signal_queries::list_of_token(connection, token_id, &cited)
                     .await?;
-            Ok((known, results, connection.now().get()))
+            let earlier = suggested(connection, project_id, loop_id).await?;
+            let runs = database::queries::suggestions::runs_of_project(
+                connection,
+                project_id,
+                &cited_runs,
+            )
+            .await?;
+            let template = match loop_id {
+                None => None,
+                Some(loop_id) => crate::loops::templates::of(
+                    &database::queries::loops::get_by_id(connection, loop_id).await?,
+                ),
+            };
+            Ok((known, results, earlier, runs, template, connection.now().get()))
         })
         .await?;
-    let said = match answer {
-        crate::analyses::answer::Answer::Observed(observed) => &observed.summary,
-        crate::analyses::answer::Answer::Investigated(investigated) => &investigated.summary,
-    };
     let mut verified = Verified {
-        summary: prose(said).unwrap_or_else(|| {
+        summary: prose(answer.summary()).unwrap_or_else(|| {
             prose("The analyst gave no summary.").unwrap_or_else(|| unreachable!("a sentence"))
         }),
         proposals: Vec::new(),
         insights: Vec::new(),
+        suggestions: Vec::new(),
+        revision: None,
+        design_system: None,
         rejected: Vec::new(),
     };
     match answer {
@@ -435,6 +736,54 @@ pub(crate) async fn verify(
                 }
             }
         },
+        crate::analyses::answer::Answer::Designed(designed, page, versions) => {
+            let url = analysis
+                .page_url
+                .as_ref()
+                .unwrap_or_else(|| unreachable!("only a run with a page answers with designs"));
+            verified.design_system =
+                brief(&page.system.text()).map(|text| DesignSystem { url: url.clone(), text });
+            if !versions.is_empty() {
+                match verify_design(url, &earlier, designed, page, versions) {
+                    Ok(accepted) => verified.suggestions.push(accepted),
+                    Err(reason) => verified.rejected.push(database::queries::analyses::Rejected {
+                        item: database::types::analyses::AnalysisItem::Suggestion,
+                        title: title_or_untitled(&designed.title),
+                        reason,
+                    }),
+                }
+            }
+        },
+        crate::analyses::answer::Answer::Revised(_, version) => {
+            verified.revision = Some(version.clone());
+        },
+        crate::analyses::answer::Answer::Suggested(suggested, visited) => {
+            let grounds = Grounds {
+                project_id,
+                results: &results,
+                runs: &known_runs,
+                tour: &analysis.tour,
+                visited,
+                template,
+            };
+            for suggestion in &suggested.suggestions {
+                let verdict = verify_suggestion(garimpo, &earlier, &grounds, suggestion).await?;
+                match verdict {
+                    Verdict::Accepted(accepted) => {
+                        earlier.add(&accepted.title);
+                        verified.suggestions.push(accepted);
+                    },
+                    Verdict::Rejected(reason) => {
+                        verified.rejected.push(database::queries::analyses::Rejected {
+                            item: database::types::analyses::AnalysisItem::Suggestion,
+                            title: title_or_untitled(&suggestion.title),
+                            reason,
+                        });
+                    },
+                    Verdict::Unavailable => return Ok(Err(Unavailable)),
+                }
+            }
+        },
     }
     Ok(Ok(verified))
 }
@@ -473,6 +822,41 @@ pub(crate) async fn store(
             continue;
         }
         database::queries::analyses::insert_insight(connection, analysis, insight).await?;
+    }
+    let mut earlier = suggested(connection, analysis.project_id, analysis.loop_id).await?;
+    for suggestion in &verified.suggestions {
+        if let Some(reason) = earlier.refusal(&suggestion.title) {
+            rejected.push(database::queries::analyses::Rejected {
+                item: database::types::analyses::AnalysisItem::Suggestion,
+                title: suggestion.title.clone(),
+                reason,
+            });
+            continue;
+        }
+        database::queries::suggestions::insert(connection, analysis, suggestion).await?;
+        earlier.add(&suggestion.title);
+    }
+    if let Some(version) = &verified.revision {
+        let inserted =
+            database::queries::designs::insert_revision(connection, analysis, version).await?;
+        if inserted == database::queries::designs::InsertRevisionOutcome::TooMany {
+            rejected.push(database::queries::analyses::Rejected {
+                item: database::types::analyses::AnalysisItem::Suggestion,
+                title: title_or_untitled(&verified.summary),
+                reason: database::types::analyses::AnalysisRejection::TooMany,
+            });
+        }
+    }
+    if let Some(DesignSystem { url, text }) = &verified.design_system {
+        let project_id = analysis.project_id;
+        database::queries::loops::refresh_design_system(
+            connection,
+            project_id,
+            &design_system_title(url),
+            url,
+            text,
+        )
+        .await?;
     }
     database::queries::analyses::insert_rejections(connection, analysis, &rejected).await?;
     database::queries::analyses::complete(connection, analysis, &verified.summary).await

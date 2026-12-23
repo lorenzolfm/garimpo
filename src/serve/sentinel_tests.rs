@@ -34,6 +34,7 @@ struct MockState {
     next_issue_number: u64,
     github_requests: Vec<RecordedRequest>,
     reject_open_status: Option<u16>,
+    ops_is_public: bool,
 }
 
 struct MockServers {
@@ -62,6 +63,7 @@ impl MockServers {
             next_issue_number: 1,
             github_requests: Vec::new(),
             reject_open_status: None,
+            ops_is_public: false,
         }));
 
         let grafana_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -146,6 +148,14 @@ impl MockServers {
         self.state.lock().unwrap().github_requests.clone()
     }
 
+    fn github_writes(&self) -> Vec<(String, String)> {
+        self.github_requests()
+            .into_iter()
+            .filter(|request| request.method != "GET")
+            .map(|request| (request.method, request.target))
+            .collect()
+    }
+
     fn set_reject_open_status(&self, status: Option<u16>) {
         self.state.lock().unwrap().reject_open_status = status;
     }
@@ -156,6 +166,9 @@ fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> 
     guard.github_requests.push(req.clone());
     if req.method == "GET" && req.target == "/user" {
         return (200, r#"{"login":"sentinel-bot"}"#.to_owned());
+    }
+    if req.method == "GET" && req.target == "/repos/acme/ops" {
+        return (200, serde_json::json!({ "private": !guard.ops_is_public }).to_string());
     }
     if req.method == "POST" && req.target == "/repos/acme/default/issues" {
         return (
@@ -277,6 +290,7 @@ struct SentinelHarness {
         tonic::transport::Channel,
     >,
     mocks: MockServers,
+    runtime: std::sync::Arc<garimpo::sentinel::service::SentinelRuntime>,
     test_db: database::testing::TestDatabase,
     pool: database::Pool,
     tasks: stop::Tasks,
@@ -356,6 +370,7 @@ impl SentinelHarness {
             signal_reader: None,
             cache_url: None,
             nar_writer: None,
+            nar_reader: None,
             cache_upload_limiter: std::sync::Arc::new(features::nix_cache::RunUploadLimiter::new()),
             cache_machine_max_bytes: features::nix_cache_machines::MACHINE_BYTES_MAX_DEFAULT,
             grafana_webhook_secret: Some(std::sync::Arc::new("grafana-key".parse().unwrap())),
@@ -377,7 +392,7 @@ impl SentinelHarness {
             database: outbox_db,
             github: None,
             notifications: None,
-            sentinel: Some(runtime),
+            sentinel: Some(std::sync::Arc::clone(&runtime)),
         };
 
         let mut tasks = stop::Tasks::new();
@@ -409,6 +424,7 @@ impl SentinelHarness {
             observability_client,
             data_sources_client,
             mocks,
+            runtime,
             test_db,
             pool,
             tasks,
@@ -457,6 +473,80 @@ impl SentinelHarness {
             .into_inner()
             .filing
             .unwrap()
+    }
+
+    async fn suggestion(
+        &mut self,
+        fingerprint: &str,
+        kind: crate::proto::SentinelActionKind,
+    ) -> crate::proto::SentinelSuggestion {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let waiting = self.detail(fingerprint).await.suggestion;
+            if let Some(found) = waiting.clone().filter(|found| found.kind == i32::from(kind)) {
+                return found;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {kind:?} of {fingerprint}, got {waiting:?}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
+    async fn press(&mut self, fingerprint: &str, kind: crate::proto::SentinelActionKind) -> i64 {
+        let suggestion = self.suggestion(fingerprint, kind).await;
+        let queued = self.file(fingerprint, Some(suggestion.digest)).await.unwrap().action.unwrap();
+        assert_eq!(queued.id, suggestion.id);
+        assert_eq!(queued.status, i32::from(crate::proto::SentinelActionStatus::Enqueued));
+        queued.id
+    }
+
+    async fn file(
+        &mut self,
+        fingerprint: &str,
+        suggestion_digest: Option<String>,
+    ) -> Result<crate::proto::FileIssueResponse, tonic::Status> {
+        let fingerprint = fingerprint.to_owned();
+        self.client
+            .file_issue(crate::proto::FileIssueRequest { fingerprint, suggestion_digest })
+            .await
+            .map(tonic::Response::into_inner)
+    }
+
+    async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
+        self.client
+            .get_finding(crate::proto::GetFindingRequest { fingerprint: fingerprint.to_owned() })
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn sweep(&mut self) -> crate::proto::SweepNowResponse {
+        self.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner()
+    }
+
+    async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
+        self.client
+            .get_sentinel_status(crate::proto::GetSentinelStatusRequest {})
+            .await
+            .unwrap()
+            .into_inner()
+    }
+
+    async fn sweep_on_schedule(
+        &self,
+    ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
+        let trigger = features::sentinel::Trigger::Schedule;
+        let sweep = self.runtime.run_sweep(&self.pool, trigger);
+        Box::pin(database::within(database::Budget::of(3), sweep)).await
+    }
+
+    async fn sql(&self) -> tokio_postgres::Client {
+        let (client, connection) =
+            tokio_postgres::connect(self.test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
     }
 
     async fn wait_for_state(
@@ -576,13 +666,13 @@ async fn insert_abandoned_filing_before_history(harness: &SentinelHarness, finge
 }
 
 #[tokio::test]
-async fn sweep_now_uses_outbox_for_opens_and_file_issue_spends_budget() {
+async fn a_sweep_only_suggests_and_a_person_files() {
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
 grafana_url = "https://grafana.test"
-max_opened_per_sweep = 1
-max_opened_per_day = 10
+default_visibility = "private"
+max_suggestions_per_hour = 1
 
 [[alert_probe]]
 name = "alerts"
@@ -615,13 +705,43 @@ min_active_minutes = 0
         .fingerprint
         .clone();
 
+    let suggestion = harness.suggestion(&open_fp, crate::proto::SentinelActionKind::Open).await;
+    assert_eq!(suggestion.repo, "acme/ops");
+    assert_eq!(suggestion.issue_number, None);
+    assert!(suggestion.title.unwrap().contains("db"), "{}", suggestion.body);
+    assert!(suggestion.labels.contains(&"sentinel".to_owned()));
+    for section in ["What happened", "Evidence", "Likely cause", "Suggested fix"] {
+        assert!(suggestion.body.contains(section), "{}", suggestion.body);
+    }
+    let suggested = harness
+        .client
+        .list_findings(crate::proto::ListFindingsRequest {
+            suggested_only: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .findings;
+    assert_eq!(suggested.len(), 1);
+    assert_eq!(suggested[0].fingerprint, open_fp);
+    assert_eq!(suggested[0].suggested, Some(suggestion.kind));
+    let again = harness.sweep().await;
+    assert_eq!(again.tally.unwrap().waiting, 1);
+    assert_eq!(harness.mocks.github_writes(), []);
+    for unread in [Some("0".repeat(64)), None] {
+        let stale = harness.file(&open_fp, unread).await.unwrap_err();
+        assert_eq!(stale.code(), tonic::Code::Aborted);
+    }
+
+    harness.press(&open_fp, crate::proto::SentinelActionKind::Open).await;
     let opened_detail =
         harness.wait_for_state(&open_fp, crate::proto::SentinelFindingState::Open).await;
     let opened_finding = opened_detail.finding.unwrap();
     assert_eq!(opened_finding.issue_repo.as_deref(), Some("acme/ops"));
     assert_eq!(opened_finding.issue_number, Some(1));
     assert_eq!(opened_finding.issue_url.as_deref(), Some("https://github.com/acme/ops/issues/1"));
-    assert_eq!(opened_detail.sightings.len(), 1);
+    assert_eq!(opened_detail.sightings.len(), 2);
     assert!(
         opened_finding.links.iter().any(|link| link.url == "https://grafana.test/alerting/rule/1")
     );
@@ -637,13 +757,16 @@ min_active_minutes = 0
             min_severity: None,
             limit: None,
             page_token: None,
+            suggested_only: false,
         })
         .await
         .unwrap()
         .into_inner();
     assert_eq!(held_list.findings.len(), 1);
     assert_eq!(held_list.findings[0].fingerprint, held_fp);
-    assert!(held_list.findings[0].hold_reason.as_deref().unwrap().contains("max_opened_per_sweep"));
+    assert!(
+        held_list.findings[0].hold_reason.as_deref().unwrap().contains("max_suggestions_per_hour")
+    );
 
     let critical_list = harness
         .client
@@ -654,6 +777,7 @@ min_active_minutes = 0
             }),
             limit: None,
             page_token: None,
+            suggested_only: false,
         })
         .await
         .unwrap()
@@ -669,7 +793,10 @@ min_active_minutes = 0
 
     let filed = harness
         .client
-        .file_issue(crate::proto::FileIssueRequest { fingerprint: held_fp.clone() })
+        .file_issue(crate::proto::FileIssueRequest {
+            fingerprint: held_fp.clone(),
+            suggestion_digest: None,
+        })
         .await
         .unwrap()
         .into_inner();
@@ -695,7 +822,10 @@ min_active_minutes = 0
 
     let duplicate = harness
         .client
-        .file_issue(crate::proto::FileIssueRequest { fingerprint: held_fp })
+        .file_issue(crate::proto::FileIssueRequest {
+            fingerprint: held_fp,
+            suggestion_digest: None,
+        })
         .await
         .unwrap_err();
     assert_eq!(duplicate.code(), tonic::Code::AlreadyExists);
@@ -708,7 +838,7 @@ async fn mute_and_github_ledger_states_drive_triage_and_quiet_closes_issues() {
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
-max_opened_per_sweep = 5
+max_suggestions_per_repo_per_hour = 5
 quiet_after_hours = 1
 close_on_quiet = true
 
@@ -737,6 +867,7 @@ min_active_minutes = 0
         .fingerprint
         .clone();
 
+    harness.press(&real_fp, crate::proto::SentinelActionKind::Open).await;
     harness.wait_for_state(&real_fp, crate::proto::SentinelFindingState::Open).await;
 
     let muted = harness
@@ -751,7 +882,10 @@ min_active_minutes = 0
     assert_eq!(muted.finding.unwrap().state, i32::from(crate::proto::SentinelFindingState::Muted));
     let file_muted = harness
         .client
-        .file_issue(crate::proto::FileIssueRequest { fingerprint: noise_fp.clone() })
+        .file_issue(crate::proto::FileIssueRequest {
+            fingerprint: noise_fp.clone(),
+            suggestion_digest: None,
+        })
         .await
         .unwrap_err();
     assert_eq!(file_muted.code(), tonic::Code::FailedPrecondition);
@@ -775,6 +909,7 @@ min_active_minutes = 0
     let third_sweep =
         harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
     assert_eq!(third_sweep.tally.unwrap().reopened, 1);
+    harness.press(&real_fp, crate::proto::SentinelActionKind::Reopen).await;
     harness.wait_for_state(&real_fp, crate::proto::SentinelFindingState::Open).await;
 
     let (client, connection) =
@@ -794,6 +929,9 @@ min_active_minutes = 0
     let quiet_sweep =
         harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
     assert_eq!(quiet_sweep.tally.unwrap().quieted, 1);
+    let quiet = harness.suggestion(&real_fp, crate::proto::SentinelActionKind::Quiet).await;
+    assert!(quiet.closes_issue);
+    harness.press(&real_fp, crate::proto::SentinelActionKind::Quiet).await;
 
     let closed_detail =
         harness.wait_for_state(&real_fp, crate::proto::SentinelFindingState::ClosedCompleted).await;
@@ -828,7 +966,6 @@ async fn muted_closed_finding_stays_muted_and_permanent_github_errors_do_not_wed
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
-max_opened_per_sweep = 5
 
 [[alert_probe]]
 name = "alerts"
@@ -841,6 +978,7 @@ min_active_minutes = 0
     let first =
         harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
     let fp = first.actions[0].fingerprint.clone();
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
 
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
@@ -864,7 +1002,10 @@ min_active_minutes = 0
     harness.mocks.set_reject_open_status(None);
     let filed = harness
         .client
-        .file_issue(crate::proto::FileIssueRequest { fingerprint: fp.clone() })
+        .file_issue(crate::proto::FileIssueRequest {
+            fingerprint: fp.clone(),
+            suggestion_digest: None,
+        })
         .await
         .unwrap()
         .into_inner();
@@ -945,7 +1086,7 @@ fn signature(body: &[u8]) -> String {
 }
 
 #[tokio::test]
-async fn grafana_webhook_files_and_quiets_only_the_signed_alerts() {
+async fn grafana_webhook_suggests_for_only_the_signed_alerts() {
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
@@ -1010,6 +1151,7 @@ min_active_minutes = 0
     let findings = harness.client.list_findings(list.clone()).await.unwrap().into_inner().findings;
     assert_eq!(findings.len(), 2);
     let fp = &findings.iter().find(|row| row.title == "DiskFull").unwrap().fingerprint;
+    harness.press(fp, crate::proto::SentinelActionKind::Open).await;
     let opened = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Open).await;
     assert_eq!(opened.sightings.len(), 1);
     assert_eq!(opened.finding.unwrap().issue_repo.as_deref(), Some("acme/ops"));
@@ -1031,6 +1173,7 @@ min_active_minutes = 0
         post_notification(&harness.router, &resolved, &[&signature(&resolved)]).await,
         axum::http::StatusCode::ACCEPTED
     );
+    harness.press(fp, crate::proto::SentinelActionKind::Quiet).await;
     let quiet = harness.wait_for_state(fp, crate::proto::SentinelFindingState::Quiet).await;
     assert_eq!(quiet.sightings.len(), 2);
     assert_eq!(quiet.finding.unwrap().absent_sweeps, 1);
@@ -1071,18 +1214,17 @@ min_active_minutes = 0
 }
 
 #[tokio::test]
-async fn grafana_webhook_bursts_respect_openings_still_waiting_for_github() {
+async fn grafana_webhook_bursts_share_the_suggestion_budget() {
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
-max_opened_per_day = 1
+max_suggestions_per_day = 1
 
 [[alert_probe]]
 name = "alerts"
 min_active_minutes = 0
 "#;
     let mut harness = SentinelHarness::start(config, "[]".to_owned()).await;
-    harness.mocks.set_reject_open_status(Some(503));
     for name in ["First", "Second"] {
         let mut alerts: Vec<serde_json::Value> =
             serde_json::from_str(&alerts_json(&[(name, "db", "critical")])).unwrap();
@@ -1102,7 +1244,7 @@ min_active_minutes = 0
         if response
             .findings
             .iter()
-            .any(|row| row.hold_reason.as_deref() == Some("max_opened_per_day reached"))
+            .any(|row| row.hold_reason.as_deref() == Some("max_suggestions_per_day reached"))
         {
             break;
         }
@@ -1118,6 +1260,7 @@ min_active_minutes = 0
         .unwrap()
         .get(0);
     assert_eq!(count, 1);
+    assert_eq!(harness.mocks.github_writes(), []);
     harness.stop().await;
 }
 
@@ -1172,6 +1315,7 @@ min_active_minutes = 0
         .findings[0]
         .fingerprint
         .clone();
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
     harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
     let mut sibling = first.clone();
     sibling["labels"]["instance"] = "second".into();
@@ -1220,6 +1364,7 @@ min_active_minutes = 0
     first["endsAt"] = sibling["endsAt"].clone();
     first["status"] = "resolved".into();
     send_alert(&harness.router, &first).await;
+    harness.press(&fp, crate::proto::SentinelActionKind::Quiet).await;
     harness.wait_for_state(&fp, crate::proto::SentinelFindingState::ClosedCompleted).await;
     sibling["status"] = "firing".into();
     send_alert(&harness.router, &sibling).await;
@@ -1242,7 +1387,7 @@ async fn grafana_webhook_counts_a_delivered_reopen_against_the_next_notification
     let config = r#"
 [sentinel]
 default_repo = "acme/ops"
-max_opened_per_day = 1
+max_suggestions_per_day = 1
 
 [[alert_probe]]
 name = "alerts"
@@ -1281,6 +1426,8 @@ min_active_minutes = 0
         updated_at: ago,
     });
     send_alert(&harness.router, &alerts[0]).await;
+    let fingerprint = finding.fingerprint().to_string();
+    harness.press(&fingerprint, crate::proto::SentinelActionKind::Reopen).await;
     harness
         .wait_for_state(
             &finding.fingerprint().to_string(),
@@ -1291,7 +1438,7 @@ min_active_minutes = 0
     wait_for_webhook_sql(
         &db,
         "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
-         AND hold_reason = 'max_opened_per_day reached')",
+         AND hold_reason = 'max_suggestions_per_day reached')",
     )
     .await;
     assert!(
@@ -1383,6 +1530,7 @@ min_active_minutes = 0
         .findings[0]
         .fingerprint
         .clone();
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
     harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
 
     let (db, connection) =
@@ -1415,13 +1563,16 @@ min_active_minutes = 0
             harness.mocks.set_issue_state(1, "closed", Some("completed"));
         }
         let id = database::types::SentinelActionId::try_from(id).unwrap();
-        for _ in 0..2 {
+        for attempt in 0..2 {
             database::within(
                 database::Budget::of(1),
                 features::sentinel::complete_github_quiet(&harness.pool, id, issue.clone(), closed),
             )
             .await
             .unwrap();
+            if closed && attempt == 0 {
+                harness.press(&fp, crate::proto::SentinelActionKind::Reopen).await;
+            }
             let response =
                 harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
             let finding = response.finding.unwrap();
@@ -1445,7 +1596,7 @@ async fn target_streaks_use_the_project_ledger_and_share_the_sweep_budget() {
     let config = r#"
 [sentinel]
 default_repo = "acme/default"
-max_opened_per_sweep = 1
+max_suggestions_per_hour = 1
 
 [[test_probe]]
 name = "tests"
@@ -1469,13 +1620,16 @@ min_active_minutes = 0
          INSERT INTO targets (public_id, project_id, name, kind, cpu_millicores, memory_mib,
             default_duration_seconds, enabled, created_at, updated_at)
          SELECT uuidv7(), id, 'reader', 'fuzz', 1000, 512, 300, true, now(), now() FROM projects;
-         INSERT INTO pairing_tokens (token_sha256, labels, created_at, expires_at, consumed_at)
-         VALUES (decode(repeat('aa', 32), 'hex'), '{ci}', now(), now() + interval '1 hour', now());
-         INSERT INTO workers (name, paired_from_token_id, token_sha256, status, os, arch,
+         INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at, expires_at,
+         consumed_at)
+         VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{ci}', now(),
+         now() + interval '1 hour', now());
+         INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status, os, arch,
             cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs, cap_podman,
             cap_docker, labels, max_concurrency, paused, accepting_work,
             created_at, last_heartbeat_at)
-         SELECT 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux', 'x86_64',
+         SELECT 'any_run', 'builder', id, decode(repeat('bb', 32), 'hex'), 'online', 'linux',
+         'x86_64',
             4, 8192, 16384, true, true, true, false, '{ci}', 1, false, true,
             now(), now() FROM pairing_tokens;",
     )
@@ -1548,10 +1702,16 @@ min_active_minutes = 0
         assert_eq!(finding.kind, i32::from(crate::proto::SentinelProbeKind::Failures));
         assert!(finding.title.contains("fuzz:reader"));
         harness.mocks.set_alerts("[]".to_owned());
+        db.batch_execute(
+            "UPDATE sentinel_actions SET created_at = created_at - INTERVAL '2 hours'",
+        )
+        .await
+        .unwrap();
         let next =
             harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner();
         assert_eq!(next.findings_observed, 1);
         assert_eq!(next.tally.unwrap().opened, 1);
+        harness.press(&held.fingerprint, crate::proto::SentinelActionKind::Open).await;
         let detail = harness
             .wait_for_state(&held.fingerprint, crate::proto::SentinelFindingState::Open)
             .await;
@@ -1677,8 +1837,6 @@ async fn db_project_observability_probes_sweep_and_audit_grpc_writes() {
 [sentinel]
 default_repo = "acme/default"
 grafana_url = "https://grafana.example"
-max_opened_per_sweep = 4
-max_opened_per_day = 10
 
 [[alert_probe]]
 name = "alerts"
@@ -1898,6 +2056,7 @@ min_active_minutes = 0
 
     let mut seen_kinds = std::collections::BTreeSet::new();
     for action in &sweep.actions {
+        harness.press(&action.fingerprint, crate::proto::SentinelActionKind::Open).await;
         let detail = harness
             .wait_for_state(&action.fingerprint, crate::proto::SentinelFindingState::Open)
             .await;
@@ -1957,5 +2116,239 @@ min_active_minutes = 0
     assert_eq!(after.probes.len(), 1);
     assert!(!after.probes[0].enabled);
 
+    harness.stop().await;
+}
+
+const ONE_ALERT_CONFIG: &str = r#"
+[sentinel]
+default_repo = "acme/ops"
+default_visibility = "private"
+quiet_after_hours = 1
+
+[[alert_probe]]
+name = "alerts"
+min_active_minutes = 0
+"#;
+
+#[tokio::test]
+async fn pausing_stops_sweeps_filings_and_queued_writes_until_someone_resumes() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    let before = harness.status().await;
+    assert_eq!(before.pause, None);
+    assert_eq!(before.waiting, 1);
+    assert!(before.swept_at.is_some());
+    let budget = before.budget.unwrap();
+    assert_eq!((budget.suggested_last_hour, budget.max_per_hour), (1, 5));
+    assert_eq!((budget.suggested_last_day, budget.max_per_day), (1, 20));
+
+    let reason = database::types::NonEmptyText::try_from("too noisy".to_owned()).unwrap();
+    let paused = features::sentinel::suggestions::pause(&harness.pool, reason);
+    assert!(database::within(database::Budget::of(1), paused).await.unwrap().paused());
+    let refused = harness.file(&fp, None).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    let pause = harness.status().await.pause.unwrap();
+    assert_eq!(pause.reason, "too noisy");
+    let refused = harness.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
+    assert!(matches!(
+        Box::pin(harness.sweep_on_schedule()).await,
+        Err(features::sentinel::SweepError::Paused)
+    ));
+    let mut alert: serde_json::Value =
+        serde_json::from_str::<Vec<_>>(&alerts_json(&[("Second", "db", "critical")]))
+            .unwrap()
+            .remove(0);
+    alert["status"] = "firing".into();
+    send_alert(&harness.router, &alert).await;
+    let db = harness.sql().await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT NOT EXISTS (SELECT FROM outbox WHERE address = 'sentinel-webhook-triage')",
+    )
+    .await;
+    assert_eq!(harness.status().await.waiting, 1);
+
+    let resumed = features::sentinel::suggestions::resume(&harness.pool);
+    let control = database::within(database::Budget::of(1), resumed).await.unwrap();
+    assert!(!control.paused());
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_write_that_was_queued_before_a_pause_is_not_delivered() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    let db = harness.sql().await;
+    db.batch_execute(
+        "CREATE FUNCTION pause_sentinel() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            UPDATE sentinel_control SET paused_at = NOW(), pause_reason = 'pressed too soon';
+            RETURN NEW;
+         END $$;
+         CREATE TRIGGER pause_sentinel AFTER INSERT ON outbox FOR EACH ROW
+         WHEN (NEW.address = 'sentinel-github-write') EXECUTE FUNCTION pause_sentinel()",
+    )
+    .await
+    .unwrap();
+    let id = harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT EXISTS (SELECT FROM sentinel_actions WHERE status = 'failed'
+         AND error_message = 'Sentinel was paused before delivery')",
+    )
+    .await;
+    assert_eq!(
+        harness.filing(&fp, Some(id)).await,
+        crate::proto::get_filing_status_response::Filing::Failed(())
+    );
+    assert_eq!(harness.mocks.github_writes(), []);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn text_for_a_private_repository_is_not_sent_once_the_repository_is_public() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    harness.mocks.state.lock().unwrap().ops_is_public = true;
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
+    let db = harness.sql().await;
+    wait_for_webhook_sql(
+        &db,
+        "SELECT EXISTS (SELECT FROM sentinel_actions WHERE status = 'failed'
+         AND error_message LIKE 'acme/ops is public%')",
+    )
+    .await;
+    assert_eq!(harness.mocks.github_writes(), []);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_snooze_withdraws_the_suggestion_and_holds_the_finding_until_it_ends() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    let suggestion = harness.suggestion(&fp, crate::proto::SentinelActionKind::Open).await;
+    let snooze = |hours: u32| crate::proto::SnoozeRequest { fingerprint: fp.clone(), hours };
+    for hours in [0, 90 * 24 + 1, u32::MAX] {
+        let error = harness.client.snooze(snooze(hours)).await.unwrap_err();
+        assert_eq!(error.code(), tonic::Code::InvalidArgument);
+    }
+    let snoozed = harness.client.snooze(snooze(24)).await.unwrap().into_inner();
+    assert!(snoozed.finding.unwrap().snoozed_until.is_some());
+    let action = snoozed.action.unwrap();
+    assert_eq!(action.kind, i32::from(crate::proto::SentinelActionKind::Snooze));
+    let detail = harness.detail(&fp).await;
+    assert_eq!(detail.suggestion, None);
+    let withdrawn = detail.actions.iter().find(|action| action.id == suggestion.id).unwrap();
+    assert_eq!(withdrawn.status, i32::from(crate::proto::SentinelActionStatus::Withdrawn));
+    let late = harness.file(&fp, Some(suggestion.digest)).await.unwrap_err();
+    assert_eq!(late.code(), tonic::Code::Aborted);
+
+    let held = harness.sweep().await.tally.unwrap();
+    assert_eq!((held.held, held.opened, held.waiting), (1, 0, 0));
+    let reason = harness.detail(&fp).await.finding.unwrap().hold_reason.unwrap();
+    assert!(reason.starts_with("snoozed until"), "{reason}");
+
+    let db = harness.sql().await;
+    db.execute("UPDATE sentinel_findings SET snoozed_until = NOW() - INTERVAL '1 minute'", &[])
+        .await
+        .unwrap();
+    assert_eq!(harness.sweep().await.tally.unwrap().opened, 1);
+    assert_eq!(harness.mocks.github_writes(), []);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_suggestion_is_withdrawn_when_its_finding_stops_before_anyone_acts() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    harness.suggestion(&fp, crate::proto::SentinelActionKind::Open).await;
+    harness.mocks.set_alerts("[]".to_owned());
+    harness.sweep().await;
+    assert!(harness.detail(&fp).await.suggestion.is_some());
+    let db = harness.sql().await;
+    db.execute(
+        "UPDATE sentinel_findings SET first_seen = NOW() - INTERVAL '3 hours',
+         last_seen = NOW() - INTERVAL '2 hours'",
+        &[],
+    )
+    .await
+    .unwrap();
+    harness.sweep().await;
+    assert_eq!(harness.detail(&fp).await.suggestion, None);
+    assert_eq!(harness.status().await.waiting, 0);
+    assert_eq!(harness.mocks.github_writes(), []);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn scheduled_sweeps_read_the_slow_signals_once_an_hour() {
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, "[]".to_owned()).await;
+    assert!(Box::pin(harness.sweep_on_schedule()).await.unwrap().slow);
+    assert!(!Box::pin(harness.sweep_on_schedule()).await.unwrap().slow);
+    harness.sweep().await;
+    let db = harness.sql().await;
+    db.execute("UPDATE sentinel_control SET slow_swept_at = NOW() - INTERVAL '1 hour'", &[])
+        .await
+        .unwrap();
+    assert!(Box::pin(harness.sweep_on_schedule()).await.unwrap().slow);
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_suggestion_that_was_rewritten_is_not_filed_by_someone_who_read_the_old_text() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    let read = harness.suggestion(&fp, crate::proto::SentinelActionKind::Open).await;
+    assert!(read.labels.contains(&"sentinel:critical".to_owned()), "{:?}", read.labels);
+
+    harness.mocks.set_alerts(alerts_json(&[("DiskFull", "db", "warning")]));
+    assert_eq!(harness.sweep().await.tally.unwrap().waiting, 1);
+    let rewritten = harness.suggestion(&fp, crate::proto::SentinelActionKind::Open).await;
+    assert_eq!(rewritten.id, read.id);
+    assert!(rewritten.labels.contains(&"sentinel:warning".to_owned()), "{:?}", rewritten.labels);
+    let stale = harness.file(&fp, Some(read.digest)).await.unwrap_err();
+    assert_eq!(stale.code(), tonic::Code::Aborted);
+    assert_eq!(harness.mocks.github_writes(), []);
+
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+    harness.stop().await;
+}
+
+#[tokio::test]
+async fn a_quiet_suggestion_is_refused_once_the_finding_was_active_again() {
+    let alerts = alerts_json(&[("DiskFull", "db", "critical")]);
+    let mut harness = SentinelHarness::start(ONE_ALERT_CONFIG, alerts).await;
+    let fp = harness.sweep().await.actions[0].fingerprint.clone();
+    harness.press(&fp, crate::proto::SentinelActionKind::Open).await;
+    harness.wait_for_state(&fp, crate::proto::SentinelFindingState::Open).await;
+    harness.mocks.set_alerts("[]".to_owned());
+    let db = harness.sql().await;
+    db.execute(
+        "UPDATE sentinel_findings SET first_seen = NOW() - INTERVAL '3 hours',
+         last_seen = NOW() - INTERVAL '2 hours'",
+        &[],
+    )
+    .await
+    .unwrap();
+    harness.sweep().await;
+    let quiet = harness.suggestion(&fp, crate::proto::SentinelActionKind::Quiet).await;
+    let writes = harness.mocks.github_writes();
+    db.execute("UPDATE sentinel_findings SET last_seen = NOW() - INTERVAL '5 minutes'", &[])
+        .await
+        .unwrap();
+    let refused = harness.file(&fp, Some(quiet.digest)).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Aborted);
+    assert_eq!(harness.detail(&fp).await.suggestion, None);
+    assert_eq!(harness.mocks.github_writes(), writes);
     harness.stop().await;
 }

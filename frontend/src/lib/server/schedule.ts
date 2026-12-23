@@ -1,4 +1,3 @@
-import type { WorkerStatusName } from "$lib/machines";
 import type {
   ListDomainProjectsResponse,
   ProjectWithTargets,
@@ -7,8 +6,10 @@ import type {
 import type { DomainJob, DomainRun } from "$lib/proto/garimpo/v1/runs";
 import {
   BatchKind,
+  CiScheduleReadiness,
   SlotStatus,
   type BatchKindChoice,
+  type CiSchedule,
   type DaysOfWeek,
   type Schedule,
   type ScheduleLastRun,
@@ -38,6 +39,8 @@ import {
   parseJobShard,
   stripJobKindPrefix,
   type BatchKindName,
+  type CiScheduleReadiness as CiScheduleReadinessName,
+  type CiScheduleView,
   type DaysOfWeekValue,
   type ProjectConfigState,
   type ProjectScheduleOption,
@@ -64,6 +67,7 @@ import {
   schedules,
   unary,
 } from "$lib/server/grpc";
+import { enumName, iso, requireIso, workerStatusName } from "$lib/server/proto";
 
 const PROJECTS_PAGE_LIMIT = 100;
 const PROJECTS_MAX_PAGES = 20;
@@ -80,21 +84,8 @@ invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
 invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
 invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
 
-function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
-
-function requireIso(timestamp: Timestamp | undefined, field: string): string {
-  const value = iso(timestamp);
-  if (value === null) {
-    throw new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
-  }
-  return value;
-}
-
-function enumName(names: object, value: number): string {
-  const name: unknown = (names as Record<number, unknown>)[value];
-  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
+function missingScheduleTimestamp(field: string): InvalidResponseError {
+  return new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
 }
 
 function batchKindName(kind: BatchKind): BatchKindName {
@@ -123,6 +114,58 @@ function slotStatusName(status: SlotStatus): SlotStatusName {
     default:
       throw new InvalidResponseError(`Unexpected SlotStatus enum value: ${String(status)}`);
   }
+}
+
+function ciScheduleReadinessName(readiness: CiScheduleReadiness): CiScheduleReadinessName {
+  switch (readiness) {
+    case CiScheduleReadiness.READY:
+      return "ready";
+    case CiScheduleReadiness.PROJECT_DISABLED:
+      return "project_disabled";
+    case CiScheduleReadiness.APP_NOT_INSTALLED:
+      return "app_not_installed";
+    case CiScheduleReadiness.MISSING_BRANCH_HEAD:
+      return "missing_branch_head";
+    default:
+      throw new InvalidResponseError(
+        `Unexpected CiScheduleReadiness enum value: ${String(readiness)}`,
+      );
+  }
+}
+
+function ciScheduleView(schedule: CiSchedule): CiScheduleView {
+  if (!isValidUuid(schedule.publicId)) {
+    throw new InvalidResponseError("CiSchedule response has invalid public_id");
+  }
+  if (!isValidUuid(schedule.projectPublicId)) {
+    throw new InvalidResponseError("CiSchedule response has invalid project_public_id");
+  }
+  if (schedule.projectSlug.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty project_slug");
+  }
+  if (schedule.cronExpression.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty cron_expression");
+  }
+  if (schedule.timeZone.trim().length === 0) {
+    throw new InvalidResponseError("CiSchedule response has empty time_zone");
+  }
+  const refName = schedule.refName;
+  const branch = refName.replace(/^refs\/heads\//, "");
+  return {
+    publicId: schedule.publicId,
+    projectPublicId: schedule.projectPublicId,
+    projectSlug: schedule.projectSlug,
+    name: schedule.name !== undefined && schedule.name.length > 0 ? schedule.name : null,
+    cronExpression: schedule.cronExpression,
+    refName,
+    branch,
+    timeZone: schedule.timeZone,
+    nextRunAt: iso(schedule.nextRunAt),
+    lastFiredAt: iso(schedule.lastFiredAt),
+    readiness: ciScheduleReadinessName(schedule.readiness),
+    createdAt: iso(schedule.createdAt),
+    updatedAt: iso(schedule.updatedAt),
+  };
 }
 
 function toBatchKindChoice(kind: BatchKindName): BatchKindChoice {
@@ -173,23 +216,6 @@ function projectScheduleOption(item: ProjectWithTargets): ProjectScheduleOption 
     config,
     configSyncError: item.project.configSyncError ?? null,
   };
-}
-
-function workerStatusName(status: WorkerStatus): WorkerStatusName {
-  switch (status) {
-    case WorkerStatus.ONLINE:
-      return "online";
-    case WorkerStatus.GATED:
-      return "gated";
-    case WorkerStatus.OFFLINE:
-      return "offline";
-    case WorkerStatus.DRAINING:
-      return "draining";
-    case WorkerStatus.REVOKED:
-      return "revoked";
-    default:
-      return "unknown";
-  }
 }
 
 function workerOption(worker: Worker): WorkerOption {
@@ -270,8 +296,12 @@ function shardCoverageView(
 
 function runStateName(state: RunState, context: string): RunStateName {
   switch (state) {
+    case RunState.HELD:
+      return "held";
     case RunState.PENDING:
       return "pending";
+    case RunState.WAITING:
+      return "waiting";
     case RunState.RUNNING:
       return "running";
     case RunState.SUCCEEDED:
@@ -304,8 +334,8 @@ function scheduleLastRunView(
     lastRun.failureReason !== undefined && lastRun.failureReason.trim().length > 0
       ? lastRun.failureReason.trim()
       : null;
-  if (failureReason !== null && state !== "failed") {
-    throw new InvalidResponseError(`${context} has failure_reason on non-failed state '${state}'`);
+  if (failureReason !== null && state !== "failed" && state !== "cancelled") {
+    throw new InvalidResponseError(`${context} has failure_reason on state '${state}'`);
   }
   return {
     runId,
@@ -394,8 +424,8 @@ export function scheduleView(schedule: Schedule): ScheduleView {
 }
 
 export function slotView(slot: Slot): SlotView {
-  const startsAt = requireIso(slot.startsAt, "starts_at");
-  const endsAt = requireIso(slot.endsAt, "ends_at");
+  const startsAt = requireIso(slot.startsAt, "starts_at", missingScheduleTimestamp);
+  const endsAt = requireIso(slot.endsAt, "ends_at", missingScheduleTimestamp);
   if (Date.parse(endsAt) <= Date.parse(startsAt)) {
     throw new InvalidResponseError(`Slot ${slot.publicId} ends_at is not after starts_at`);
   }
@@ -576,6 +606,22 @@ export async function listSchedules(): Promise<ScheduleView[]> {
     );
   }
   return response.schedules.map(scheduleView);
+}
+
+export async function listCiSchedules(projectPublicId?: string): Promise<CiScheduleView[]> {
+  if (projectPublicId !== undefined) {
+    invariant(
+      isValidUuid(projectPublicId),
+      "listCiSchedules requires a valid project UUID when provided",
+    );
+  }
+  const client = schedules();
+  const response = await unary(
+    client,
+    client.listCiSchedules,
+    projectPublicId !== undefined ? { projectPublicId } : {},
+  );
+  return response.schedules.map(ciScheduleView);
 }
 
 export async function listProjectMutationSchedules(

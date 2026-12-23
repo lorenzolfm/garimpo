@@ -248,11 +248,15 @@ mod cache_tests;
 #[cfg(test)]
 mod ci_tests;
 #[cfg(test)]
+mod designs_tests;
+#[cfg(test)]
 mod fuzz_tests;
 #[cfg(test)]
 mod github_tests;
 #[cfg(test)]
 mod log_upload_tests;
+#[cfg(test)]
+mod loops_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
@@ -263,3 +267,7 @@ mod schedules_tests;
 mod sentinel_tests;
 #[cfg(test)]
 mod signals_tests;
+#[cfg(test)]
+mod templates_tests;
+#[cfg(test)]
+mod tours_tests;

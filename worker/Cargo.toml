@@ -2,6 +2,7 @@
 name = "garimpo-worker"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 description = "Standalone black-box worker agent for the garimpo compute platform"
 repository = "https://github.com/lorenzolfm/garimpo"
 publish = false
@@ -11,6 +12,7 @@ aho-corasick = { workspace = true }
 artifacts = { workspace = true }
 base64 = { workspace = true }
 ed25519-dalek = { workspace = true }
+json_logging = { workspace = true }
 project_config = { workspace = true }
 prost = { workspace = true }
 prost-types = { workspace = true, features = ["std"] }
@@ -19,6 +21,7 @@ rustix = { workspace = true, features = ["fs", "param", "process", "system"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+time = { workspace = true }
 tokio = { workspace = true, features = [
   "fs",
   "io-util",
@@ -45,6 +48,7 @@ zstd = { workspace = true }
 proto_build = { workspace = true }
 
 [dev-dependencies]
+rustix = { workspace = true, features = ["time"] }
 tokio = { workspace = true, features = ["test-util"] }
 uuid = { workspace = true, features = ["v4"] }
 

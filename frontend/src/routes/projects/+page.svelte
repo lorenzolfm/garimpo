@@ -2,13 +2,14 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance } from "$app/forms";
   import { invalidate } from "$app/navigation";
-  import { tick, untrack } from "svelte";
+  import { untrack } from "svelte";
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
   import {
     AlertBanner,
     Button,
+    CopyButton,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
@@ -20,21 +21,12 @@
   import { runStateLabel } from "$lib/labels";
   import {
     GITHUB_APP_SETTINGS_URL,
-    INITIAL_COPY_FEEDBACK,
     STARTER_CI_TEMPLATES,
-    copyAnnouncement,
-    copyButtonAriaLabel,
-    copyButtonLabel,
-    copyButtonVariant,
-    createCopyController,
     formatConfigSyncErrorPreview,
     hasConfigSyncError,
     normalizeDefaultBranch,
     projectStatus,
-    starterCiCopyKey,
     starterCiTemplate,
-    starterInitCommandCopyKey,
-    type CopyFeedback,
     type StarterCiTemplateId,
   } from "$lib/projects";
   import { shortSha, stateTone } from "$lib/runs";
@@ -86,7 +78,6 @@
   let refreshing = false;
   let settledUndeclared = $state<ResolvedUndeclaredState | null>(null);
   let undeclaredEpoch = 0;
-  let copyFeedback = $state<CopyFeedback>(INITIAL_COPY_FEEDBACK);
   let starterTemplateId = $state<StarterCiTemplateId>("nix");
   let starterCiOpen = $state(false);
   let starterCiDetails = $state<HTMLDetailsElement | undefined>(undefined);
@@ -178,18 +169,6 @@
     });
   }
 
-  const copyController = createCopyController({
-    flushTick: () => tick(),
-    onChange: (next) => {
-      copyFeedback = next;
-    },
-    onError: (caught) => {
-      console.error("Copying snippet failed:", caught);
-    },
-  });
-
-  $effect(() => () => copyController.dispose());
-
   $effect(() => {
     const incoming = data.undeclaredState;
     const epoch = ++undeclaredEpoch;
@@ -270,10 +249,6 @@
       }
     }
   });
-
-  function copySnippet(repository: string, snippet: string) {
-    void copyController.copy(repository, snippet);
-  }
 
   function openStarterCiConfig() {
     if (starterTemplateId === "nix") {
@@ -361,7 +336,7 @@
       }`}
     >
       <p class="text-xs">
-        Fuzzing, mutation, and observability settings may be stale until fixed.
+        CI schedules, fuzzing, mutation, and observability settings may be stale until fixed.
         {#each syncFailedProjects.slice(0, SYNC_ERROR_LINKS_MAX) as project (project.id)}
           <a
             href={`/projects/${project.slug}`}
@@ -714,60 +689,39 @@
               >
                 {activeStarterTemplate.initCommand}
               </code>
-              <Button
-                type="button"
-                variant={copyButtonVariant(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  "secondary",
-                )}
+              <CopyButton
+                value={activeStarterTemplate.initCommand}
+                variant="secondary"
                 size="sm"
-                aria-label={copyButtonAriaLabel(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  `garimpo-worker init command for ${activeStarterTemplate.label}`,
-                )}
-                onclick={() =>
-                  copySnippet(
-                    starterInitCommandCopyKey(activeStarterTemplate.id),
-                    activeStarterTemplate.initCommand,
-                  )}
-              >
-                {copyButtonLabel(
-                  copyFeedback,
-                  starterInitCommandCopyKey(activeStarterTemplate.id),
-                  "Copy command",
-                )}
-              </Button>
+                label="Copy command"
+                ariaLabels={{
+                  idle: `Copy garimpo-worker init command for ${activeStarterTemplate.label}`,
+                  copied: "Copied garimpo-worker init command for " + activeStarterTemplate.label,
+                  failed:
+                    "Copy failed for garimpo-worker init command for " +
+                    activeStarterTemplate.label,
+                }}
+                statusMessage={`Copied garimpo-worker init command (${activeStarterTemplate.id}).`}
+                errorMessage={"Unable to copy garimpo-worker init command " +
+                  `(${activeStarterTemplate.id}).`}
+              />
             </div>
             <div class="space-y-1.5">
               <div class="flex items-center justify-between gap-2">
                 <span class="font-mono text-[11px] text-fg-muted">ci.toml</span>
-                <Button
-                  type="button"
-                  variant={copyButtonVariant(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    "primary",
-                  )}
+                <CopyButton
+                  value={activeStarterTemplate.ciToml}
+                  variant="primary"
                   size="sm"
-                  aria-label={copyButtonAriaLabel(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    `starter ci.toml for ${activeStarterTemplate.label}`,
-                  )}
-                  onclick={() =>
-                    copySnippet(
-                      starterCiCopyKey(activeStarterTemplate.id),
-                      activeStarterTemplate.ciToml,
-                    )}
-                >
-                  {copyButtonLabel(
-                    copyFeedback,
-                    starterCiCopyKey(activeStarterTemplate.id),
-                    "Copy ci.toml",
-                  )}
-                </Button>
+                  label="Copy ci.toml"
+                  ariaLabels={{
+                    idle: `Copy starter ci.toml for ${activeStarterTemplate.label}`,
+                    copied: `Copied starter ci.toml for ${activeStarterTemplate.label}`,
+                    failed: "Copy failed for starter ci.toml for " + activeStarterTemplate.label,
+                  }}
+                  statusMessage={`Copied starter ci.toml (${activeStarterTemplate.id}).`}
+                  errorMessage={`Unable to copy starter ci.toml (${activeStarterTemplate.id}).`}
+                />
               </div>
               <pre
                 class="overflow-x-auto rounded-control border border-border-subtle bg-canvas px-3
@@ -813,15 +767,19 @@
                     {/if}
                   </div>
                   <div class="flex flex-wrap items-center gap-2">
-                    <Button
-                      type="button"
-                      variant={copyButtonVariant(copyFeedback, repo.repository, "primary")}
+                    <CopyButton
+                      value={repo.projectsTomlSnippet}
+                      variant="primary"
                       size="sm"
-                      aria-label={copyButtonAriaLabel(copyFeedback, repo.repository)}
-                      onclick={() => copySnippet(repo.repository, repo.projectsTomlSnippet)}
-                    >
-                      {copyButtonLabel(copyFeedback, repo.repository)}
-                    </Button>
+                      label="Copy TOML"
+                      ariaLabels={{
+                        idle: `Copy TOML snippet for ${repo.repository}`,
+                        copied: `Copied TOML snippet for ${repo.repository}`,
+                        failed: `Copy failed for ${repo.repository}`,
+                      }}
+                      statusMessage={`Copied projects.toml snippet for ${repo.repository}.`}
+                      errorMessage={`Unable to copy projects.toml snippet for ${repo.repository}.`}
+                    />
                     <span aria-hidden="true" class="h-4 w-px bg-border-default"></span>
                     <Button
                       type="button"
@@ -864,9 +822,6 @@
         {@render undeclaredContent(undeclaredState)}
       {/await}
     {/if}
-    <span class="sr-only" role="status" aria-live="polite" aria-atomic="true">
-      {copyAnnouncement(copyFeedback)}
-    </span>
   </div>
 
   <SurfaceCard as="section" padding="sm">

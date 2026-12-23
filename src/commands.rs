@@ -1,4 +1,5 @@
 use std::io::BufRead as _;
+use std::io::Read as _;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,7 +18,11 @@ commands:
   admin analyst create    make a pairing token for an analyst runner (--name <machine>)
   admin analyst list      list analyst runners
   admin analyst revoke    revoke an analyst runner (--name <machine>)
+  admin loops apply       add the loops and context of a TOML file (reads it from stdin), and
+                          change nothing that a project already has
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
+                          [--accept <any-run | person-pushed | nothing>
+                            | --accept-project <slug>...]
                           create a one-time worker pairing token (prints token on stdout)
   admin worker list       list paired workers
   admin worker update --machine <name> [--pause | --resume] [--drain]
@@ -26,7 +31,10 @@ commands:
                             [--budget-max-jobs <n>] [--budget-memory-floor-mib <n>]]
                           [--budget | --fixed-slots | --clear-budget]
                           [--label <label>...]
-                          update worker pause, drain, fallback, budget, concurrency, or labels
+                          [--accept <any-run | person-pushed | nothing>
+                            | --accept-project <slug>...]
+                          update worker pause, drain, fallback, budget, concurrency, labels,
+                          or whose code the worker accepts (a new worker accepts nothing)
   admin worker revoke --machine <name>
                           revoke an active worker so it cannot lease jobs \
                           (frees name for re-pairing)
@@ -49,8 +57,14 @@ commands:
                           list the machines that can or could publish builds
   admin cache machine revoke <name>
                           refuse a machine's uploads and stop serving its builds
-  sentinel sweep [--act] [--bodies]
-                          run one Sentinel sweep against Grafana and GitHub
+  admin sentinel status   print whether Sentinel is paused, its last sweeps and what waits
+  admin sentinel pause [--reason <text>]
+                          stop Sentinel: no sweep, no suggestion and no write to GitHub
+  admin sentinel resume   let Sentinel sweep again
+  admin sentinel list     list the suggestions that wait for a person
+  admin sentinel file <fingerprint>
+                          file the finding's suggestion on GitHub
+  sentinel sweep          print what one Sentinel sweep would suggest, and change nothing
   --version               print garimpo version
   --help                  show this help message";
 
@@ -68,7 +82,16 @@ pub(crate) enum Command {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SentinelCommand {
-    Sweep(garimpo::sentinel::sweep::Options),
+    Sweep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdminSentinelCommand {
+    Status,
+    Pause { reason: database::types::NonEmptyText },
+    Resume,
+    List,
+    File { fingerprint: database::types::sentinel::SentinelFingerprint },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -76,6 +99,7 @@ pub(crate) struct PairingTokenCreateArgs {
     pub(crate) machine: database::types::WorkerName,
     pub(crate) ttl: database::queries::ci_workers::PairingTokenTtl,
     pub(crate) labels: database::types::ci::Labels,
+    pub(crate) code_rule: database::types::ci::CodeRule,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,6 +205,8 @@ pub(crate) enum AdminCommand {
     RemovePasskeys,
     McpToken(McpTokenCommand),
     Analyst(AnalystCommand),
+    LoopsApply,
+    Sentinel(AdminSentinelCommand),
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
@@ -201,6 +227,8 @@ pub(crate) enum UsageError {
     MissingAnalystSubcommand,
     UnknownAnalystSubcommand,
     InvalidAnalystArguments(&'static str),
+    InvalidLoopsArguments,
+    InvalidAdminSentinelArguments(&'static str),
     MissingPairingTokenSubcommand,
     UnknownPairingTokenSubcommand,
     InvalidPairingTokenArgs(&'static str),
@@ -215,7 +243,7 @@ pub(crate) enum UsageError {
     InvalidCacheArgs(&'static str),
     MissingSentinelSubcommand,
     UnknownSentinelSubcommand,
-    InvalidSentinelSweepArgs(&'static str),
+    InvalidSentinelSweepArgs,
 }
 
 impl std::fmt::Display for UsageError {
@@ -242,6 +270,12 @@ impl std::fmt::Display for UsageError {
             },
             Self::InvalidMcpTokenArguments(reason) | Self::InvalidAnalystArguments(reason) => {
                 write!(f, "{reason}\n\n{USAGE}")
+            },
+            Self::InvalidAdminSentinelArguments(reason) => {
+                write!(f, "invalid arguments for 'admin sentinel': {reason}\n\n{USAGE}")
+            },
+            Self::InvalidLoopsArguments => {
+                write!(f, "expected 'admin loops apply', with the file on stdin\n\n{USAGE}")
             },
             Self::MissingAnalystSubcommand => write!(f, "missing analyst subcommand\n\n{USAGE}"),
             Self::UnknownAnalystSubcommand => write!(f, "unknown analyst subcommand\n\n{USAGE}"),
@@ -279,8 +313,8 @@ impl std::fmt::Display for UsageError {
             Self::UnknownSentinelSubcommand => {
                 write!(f, "unknown sentinel subcommand\n\n{USAGE}")
             },
-            Self::InvalidSentinelSweepArgs(reason) => {
-                write!(f, "invalid arguments for 'sentinel sweep': {reason}\n\n{USAGE}")
+            Self::InvalidSentinelSweepArgs => {
+                write!(f, "'sentinel sweep' takes no argument\n\n{USAGE}")
             },
         }
     }
@@ -554,6 +588,7 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
     let mut machine: Option<&str> = None;
     let mut ttl_raw: Option<&str> = None;
     let mut labels_raw: Vec<String> = Vec::new();
+    let mut code_rule = CodeRuleFlags::default();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
@@ -580,6 +615,8 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidPairingTokenArgs("--label requires a value"))?;
             labels_raw.push(value.to_owned());
+        } else if CodeRuleFlags::owns(arg) {
+            code_rule.take(arg, args, &mut index).map_err(UsageError::InvalidPairingTokenArgs)?;
         } else {
             return Err(UsageError::InvalidPairingTokenArgs("unknown flag or positional argument"));
         }
@@ -604,7 +641,65 @@ fn parse_pairing_token_create(args: &[&str]) -> Result<PairingTokenCreateArgs, U
             "--label must be valid unique labels, at most 32 entries",
         )
     })?;
-    Ok(PairingTokenCreateArgs { machine, ttl, labels })
+    let code_rule =
+        code_rule.finish().map_err(UsageError::InvalidPairingTokenArgs)?.unwrap_or_default();
+    Ok(PairingTokenCreateArgs { machine, ttl, labels, code_rule })
+}
+
+#[derive(Default)]
+struct CodeRuleFlags {
+    accept: Option<database::types::ci::CodeRule>,
+    projects: Vec<String>,
+}
+
+impl CodeRuleFlags {
+    fn owns(arg: &str) -> bool {
+        arg == "--accept"
+            || arg.starts_with("--accept=")
+            || arg == "--accept-project"
+            || arg.starts_with("--accept-project=")
+    }
+
+    fn take<'a>(
+        &mut self,
+        arg: &'a str,
+        args: &[&'a str],
+        index: &mut usize,
+    ) -> Result<(), &'static str> {
+        assert!(Self::owns(arg));
+        if arg.starts_with("--accept-project") {
+            let value =
+                next_flag_value(arg, args, index).ok_or("--accept-project requires a value")?;
+            if self.projects.len() >= database::types::ci::CODE_PROJECTS_COUNT_MAX {
+                return Err("--accept-project can be given at most 64 times");
+            }
+            self.projects.push(value.to_owned());
+            return Ok(());
+        }
+        if self.accept.is_some() {
+            return Err("--accept specified twice");
+        }
+        let value = next_flag_value(arg, args, index).ok_or("--accept requires a value")?;
+        self.accept = Some(match value {
+            "any-run" => database::types::ci::CodeRule::AnyRun,
+            "person-pushed" => database::types::ci::CodeRule::PersonPushed,
+            "nothing" => database::types::ci::CodeRule::default(),
+            _ => return Err("--accept must be any-run, person-pushed, or nothing"),
+        });
+        Ok(())
+    }
+
+    fn finish(self) -> Result<Option<database::types::ci::CodeRule>, &'static str> {
+        if self.projects.is_empty() {
+            return Ok(self.accept);
+        }
+        if self.accept.is_some() {
+            return Err("--accept and --accept-project cannot be combined");
+        }
+        database::types::ci::CodeProjects::parse(self.projects)
+            .map(|projects| Some(database::types::ci::CodeRule::NamedProjects(projects)))
+            .map_err(|_| "--accept-project must be valid unique project slugs")
+    }
 }
 
 fn parse_worker_revoke(args: &[&str]) -> Result<database::types::WorkerName, UsageError> {
@@ -651,6 +746,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
     let mut budget_memory_floor_mib: Option<u32> = None;
     let mut mode_flag: Option<BudgetModeFlag> = None;
     let mut labels_raw: Vec<String> = Vec::new();
+    let mut code_rule = CodeRuleFlags::default();
     let mut index = 0;
     while index < args.len() {
         let arg = args[index];
@@ -797,6 +893,8 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             let value = next_flag_value(arg, args, &mut index)
                 .ok_or(UsageError::InvalidWorkerArgs("--label requires a value"))?;
             labels_raw.push(value.to_owned());
+        } else if CodeRuleFlags::owns(arg) {
+            code_rule.take(arg, args, &mut index).map_err(UsageError::InvalidWorkerArgs)?;
         } else {
             return Err(UsageError::InvalidWorkerArgs("unknown flag or positional argument"));
         }
@@ -816,6 +914,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             UsageError::InvalidWorkerArgs("--label must be valid unique labels, at most 32 entries")
         })?)
     };
+    let code_rule = code_rule.finish().map_err(UsageError::InvalidWorkerArgs)?;
     let any_budget_param = budget_cores_millicores.is_some()
         || budget_memory_mib.is_some()
         || budget_max_jobs.is_some()
@@ -870,11 +969,13 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
         && fallback.is_none()
         && max_concurrency.is_none()
         && labels.is_none()
+        && code_rule.is_none()
         && scheduling == database::queries::ci_workers::WorkerSchedulingUpdate::Keep
     {
         return Err(UsageError::InvalidWorkerArgs(
             "at least one of --pause, --resume, --drain, --fallback, --no-fallback, \
-             --max-concurrency, --budget, --fixed-slots, --clear-budget, or --label is required",
+             --max-concurrency, --budget, --fixed-slots, --clear-budget, --label, --accept, \
+             or --accept-project is required",
         ));
     }
     Ok(WorkerUpdateArgs {
@@ -885,6 +986,7 @@ fn parse_worker_update(args: &[&str]) -> Result<WorkerUpdateArgs, UsageError> {
             labels,
             drain,
             fallback,
+            code_rule,
             scheduling,
         },
     })
@@ -1173,20 +1275,34 @@ fn parse_cache_machine(args: &[&str]) -> Result<CacheCommand, UsageError> {
     Ok(CacheCommand::Machine(command))
 }
 
-fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
-    let mut options = garimpo::sentinel::sweep::Options::default();
-    for &flag in args {
-        let slot = match flag {
-            "--act" => &mut options.act,
-            "--bodies" => &mut options.bodies,
-            _ => return Err(UsageError::InvalidSentinelSweepArgs("unknown flag")),
-        };
-        if *slot {
-            return Err(UsageError::InvalidSentinelSweepArgs("flag given twice"));
-        }
-        *slot = true;
+const PAUSE_REASON_DEFAULT: &str = "paused from the command line";
+
+fn parse_admin_sentinel(args: &[&str]) -> Result<AdminSentinelCommand, UsageError> {
+    let refused = UsageError::InvalidAdminSentinelArguments;
+    let pause = |reason: &str| {
+        let reason = reason.trim();
+        let fits = reason.chars().count()
+            <= features::sentinel::suggestions::PAUSE_REASON_CHARS_MAX
+            && !reason.chars().any(char::is_control);
+        database::types::NonEmptyText::try_from(reason.to_owned())
+            .ok()
+            .filter(|_| fits)
+            .map(|reason| AdminSentinelCommand::Pause { reason })
+            .ok_or(refused("the reason must be 1 to 256 characters on one line"))
+    };
+    match args {
+        ["status"] => Ok(AdminSentinelCommand::Status),
+        ["pause"] => pause(PAUSE_REASON_DEFAULT),
+        ["pause", "--reason", reason] => pause(reason),
+        ["resume"] => Ok(AdminSentinelCommand::Resume),
+        ["list"] => Ok(AdminSentinelCommand::List),
+        ["file", fingerprint] => {
+            database::types::sentinel::SentinelFingerprint::parse((*fingerprint).to_owned())
+                .map(|fingerprint| AdminSentinelCommand::File { fingerprint })
+                .map_err(|_| refused("a fingerprint is 16 lowercase hexadecimal digits"))
+        },
+        _ => Err(refused("expected status, pause, resume, list or file <fingerprint>")),
     }
-    Ok(options)
 }
 
 impl Command {
@@ -1209,6 +1325,11 @@ impl Command {
             ["admin", "analyst", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::Analyst(parse_analyst(rest)?)))
             },
+            ["admin", "loops", "apply"] => Ok(Self::Admin(AdminCommand::LoopsApply)),
+            ["admin", "sentinel", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Sentinel(parse_admin_sentinel(rest)?)))
+            },
+            ["admin", "loops", ..] => Err(UsageError::InvalidLoopsArguments),
             ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
             ["admin", "pairing-token", "create", rest @ ..] => {
                 let args = parse_pairing_token_create(rest)?;
@@ -1263,9 +1384,8 @@ impl Command {
                 }
             },
             ["sentinel"] => Err(UsageError::MissingSentinelSubcommand),
-            ["sentinel", "sweep", rest @ ..] => {
-                Ok(Self::Sentinel(SentinelCommand::Sweep(parse_sentinel_sweep(rest)?)))
-            },
+            ["sentinel", "sweep"] => Ok(Self::Sentinel(SentinelCommand::Sweep)),
+            ["sentinel", "sweep", ..] => Err(UsageError::InvalidSentinelSweepArgs),
             ["sentinel", _, ..] => Err(UsageError::UnknownSentinelSubcommand),
             [command, rest @ ..] => {
                 let command = match *command {
@@ -1293,13 +1413,18 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
     out.flush()
 }
 
+fn read_sentinel_config(path: &std::path::Path) -> Result<sentinel::config::Config, String> {
+    let named =
+        |error: &dyn std::fmt::Display| format!("SENTINEL_CONFIG={}: {error}", path.display());
+    let text =
+        read_bounded(path, sentinel::config::CONFIG_BYTES_MAX).map_err(|error| named(&error))?;
+    sentinel::config::parse(&text).map_err(|error| named(&error))
+}
+
 pub(crate) fn build_configured_sentinel(
     settings: &crate::environment::SentinelSettings,
 ) -> Result<garimpo::sentinel::service::Configured, String> {
-    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
-    let config = sentinel::config::parse(&text)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = read_sentinel_config(&settings.config)?;
     let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
     let grafana = garimpo::sentinel::http::Client::new_with_tls(
         settings.grafana_url.clone(),
@@ -1364,12 +1489,8 @@ pub(crate) fn build_configured_sentinel(
 
 pub(crate) async fn sentinel_sweep(
     settings: crate::environment::SentinelSettings,
-    options: garimpo::sentinel::sweep::Options,
 ) -> Result<std::process::ExitCode, String> {
-    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
-    let config = sentinel::config::parse(&text)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = read_sentinel_config(&settings.config)?;
     let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
     let grafana = garimpo::sentinel::http::Client::new_with_tls(
         settings.grafana_url,
@@ -1449,7 +1570,7 @@ pub(crate) async fn sentinel_sweep(
     let mut out = std::io::stdout();
     let sweep_result = Box::pin(database::within(
         database::Budget::of(1),
-        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out),
+        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, &mut out),
     ))
     .await
     .map_err(|error| format!("sentinel sweep: {error}"));
@@ -1746,6 +1867,7 @@ async fn pairing_token_create(
         features::ci_workers::create_pairing_token(
             &pool,
             &args.labels,
+            &args.code_rule,
             Some(args.machine.clone()),
             args.ttl,
         ),
@@ -1798,15 +1920,19 @@ async fn worker_list(
             .map_err(|error| format!("admin worker list: {error}"))?;
     for worker in workers {
         let role = if worker.fallback { "\tfallback" } else { "" };
+        let owner = worker
+            .owner_budget
+            .map_or_else(String::new, |applies| format!("\t{} budget", applies.as_str()));
         writeln!(
             out,
-            "{}\t{}\t{}\t{}/{}\t{}{role}",
+            "{}\t{}\t{}\t{}/{}\t{}\taccepts {}{role}{owner}",
             *worker.id,
             worker.name.as_str(),
             worker.lifecycle.status().as_str(),
             worker.target.os().as_str(),
             worker.target.arch().as_str(),
-            worker.last_heartbeat_at
+            worker.last_heartbeat_at,
+            worker.code_rule,
         )
         .map_err(|error| format!("admin worker list: {error}"))?;
     }
@@ -1906,7 +2032,7 @@ async fn worker_update(
             writeln!(
                 out,
                 "updated worker {} (id {}, status={}, paused={}, fallback={}, max_concurrency={}, \
-                 scheduling={}, labels={})",
+                 scheduling={}, labels={}, accepts={})",
                 worker.name.as_str(),
                 *worker.id,
                 worker.lifecycle.status().as_str(),
@@ -1915,6 +2041,7 @@ async fn worker_update(
                 worker.max_concurrency.get(),
                 scheduling,
                 labels.join(","),
+                worker.code_rule,
             )
             .and_then(|()| out.flush())
             .map_err(|error| format!("the worker was updated, and it wasn't shown: {error}"))
@@ -2155,6 +2282,191 @@ const EMAIL_TAKEN: &str = "admin create: an admin has that email already";
 const PASSWORD_LABEL: &str = "password: ";
 const MCP_TOKEN_LABEL: &str = "token: ";
 const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
+
+pub(crate) async fn admin_sentinel(
+    settings: crate::environment::Settings,
+    command: AdminSentinelCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, sentinel, .. } = settings;
+    let config = sentinel.map(|sentinel| sentinel.config);
+    with_command_database(database_url, async |database, sessions, out| {
+        run_admin_sentinel(database, sessions, config.as_deref(), command, out).await
+    })
+    .await
+}
+
+async fn run_admin_sentinel(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    config: Option<&std::path::Path>,
+    command: AdminSentinelCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    ensure_no_pending_migrations(sessions).await?;
+    let pool = database.pool();
+    let failed = |error: &dyn std::fmt::Display| format!("admin sentinel: {error}");
+    let budget = database::Budget::of(1);
+    let text = match command {
+        AdminSentinelCommand::Status => {
+            let status = features::sentinel::suggestions::status(&pool);
+            let status = database::within(budget, status).await.map_err(|error| failed(&error))?;
+            sentinel_status_text(&status)
+        },
+        AdminSentinelCommand::Pause { reason } => {
+            let paused = features::sentinel::suggestions::pause(&pool, reason);
+            let control = database::within(budget, paused).await.map_err(|error| failed(&error))?;
+            sentinel_pause_text(&control)
+        },
+        AdminSentinelCommand::Resume => {
+            let resumed = features::sentinel::suggestions::resume(&pool);
+            let control =
+                database::within(budget, resumed).await.map_err(|error| failed(&error))?;
+            sentinel_pause_text(&control)
+        },
+        AdminSentinelCommand::List => {
+            let waiting = features::sentinel::suggestions::list_waiting(&pool);
+            let waiting =
+                database::within(budget, waiting).await.map_err(|error| failed(&error))?;
+            waiting.iter().map(sentinel_suggestion_line).collect()
+        },
+        AdminSentinelCommand::File { fingerprint } => {
+            let path = config.ok_or_else(|| failed(&"SENTINEL_CONFIG: not set"))?;
+            let config = read_sentinel_config(path)?;
+            let filing = features::sentinel::file_issue(
+                &pool,
+                std::sync::Arc::new(config),
+                fingerprint,
+                features::sentinel::suggestions::FilingRequest::WhateverWaits,
+            );
+            let outcome = database::within(budget, filing).await.map_err(|error| failed(&error))?;
+            sentinel_filed_text(&outcome).map_err(|reason| failed(&reason))?
+        },
+    };
+    out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|error| failed(&error))
+}
+
+fn sentinel_pause_text(control: &database::queries::sentinel::SentinelControl) -> String {
+    control.pause().map_or_else(
+        || "running\n".to_owned(),
+        |pause| format!("paused since {}: {}\n", pause.at, &**pause.reason),
+    )
+}
+
+fn sentinel_status_text(status: &features::sentinel::suggestions::Status) -> String {
+    let at = |at: Option<time::OffsetDateTime>| {
+        at.map_or_else(|| "never".to_owned(), |at| at.to_string())
+    };
+    format!(
+        "{}last sweep: {}\nlast sweep of the slow signals: {}\nwaiting suggestions: {}\n\
+         suggested in the last hour: {}\nsuggested in the last day: {}\n",
+        sentinel_pause_text(&status.control),
+        at(status.control.swept_at),
+        at(status.control.slow_swept_at),
+        status.waiting,
+        status.suggested_last_hour,
+        status.suggested_last_day,
+    )
+}
+
+fn sentinel_suggestion_line(suggestion: &features::sentinel::suggestions::Suggestion) -> String {
+    let (repo, number) = suggestion.write.target();
+    let issue = number.map_or_else(|| "new issue".to_owned(), |number| format!("#{number}"));
+    let action = &suggestion.action;
+    format!(
+        "{}\t{}\t{repo}\t{issue}\t{}\n",
+        action.fingerprint,
+        action.kind.label(),
+        action.created_at
+    )
+}
+
+fn sentinel_filed_text(
+    outcome: &features::sentinel::FileIssueOutcome,
+) -> Result<String, &'static str> {
+    match outcome {
+        features::sentinel::FileIssueOutcome::Queued { action, .. } => {
+            Ok(format!("queued action {} for GitHub\n", *action.id))
+        },
+        features::sentinel::FileIssueOutcome::AlreadyQueued { action, .. } => {
+            Ok(format!("action {} was already queued for GitHub\n", *action.id))
+        },
+        features::sentinel::FileIssueOutcome::AlreadyOpen(_) => {
+            Err("the finding has an open issue, and no suggestion waits")
+        },
+        features::sentinel::FileIssueOutcome::Muted(_) => Err("the finding is muted"),
+        features::sentinel::FileIssueOutcome::Paused => {
+            Err("Sentinel is paused: run 'admin sentinel resume' first")
+        },
+        features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
+            Err("the suggestion no longer fits the finding, so it was withdrawn")
+        },
+        features::sentinel::FileIssueOutcome::CorruptEvidence(_) => {
+            Err("the finding's stored evidence is invalid")
+        },
+        features::sentinel::FileIssueOutcome::NotFound => Err("no finding has that fingerprint"),
+    }
+}
+
+pub(crate) async fn admin_loops_apply(
+    settings: crate::environment::Settings,
+) -> Result<(), String> {
+    let projects = read_loops(std::io::stdin().lock())
+        .map_err(|error| format!("admin loops apply: {error}"))?;
+    let crate::environment::Settings { database_url, .. } = settings;
+    with_command_database(database_url, async |database, sessions, out| {
+        apply_loops(database, sessions, &projects, out).await
+    })
+    .await
+}
+
+fn read_loops(input: impl std::io::Read) -> Result<Vec<features::loops::setup::Project>, String> {
+    let limit = u64::try_from(features::loops::setup::FILE_BYTES_MAX + 1)
+        .unwrap_or_else(|error| unreachable!("a file of loops is 256 KiB: {error}"));
+    let mut file = String::new();
+    input.take(limit).read_to_string(&mut file).map_err(|error| format!("stdin: {error}"))?;
+    features::loops::setup::parse(&file).map_err(|error| error.to_string())
+}
+
+async fn apply_loops(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    projects: &[features::loops::setup::Project],
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    ensure_no_pending_migrations(sessions).await?;
+    let pool = database.pool();
+    let mut skipped = Vec::new();
+    for project in projects {
+        let slug = project.slug.as_str();
+        let applying = features::loops::setup::apply(&pool, project);
+        let outcome = database::within(database::Budget::of(1), applying)
+            .await
+            .map_err(|error| format!("admin loops apply: {slug}: {error}"))?;
+        let applied = match outcome {
+            features::loops::setup::ApplyOutcome::Applied(applied) => applied,
+            features::loops::setup::ApplyOutcome::ProjectNotFound => {
+                skipped.push(format!("no project has the slug '{slug}'"));
+                continue;
+            },
+            features::loops::setup::ApplyOutcome::TooMany => {
+                skipped.push(format!("'{slug}' would have more than 20 loops or context items"));
+                continue;
+            },
+        };
+        let lines = applied
+            .added
+            .iter()
+            .map(|name| format!("{slug}: added {name}\n"))
+            .chain(applied.kept.iter().map(|name| format!("{slug}: kept {name}\n")));
+        out.write_all(lines.collect::<String>().as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|error| format!("admin loops apply: {error}"))?;
+    }
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    Err(format!("admin loops apply: skipped a project: {}", skipped.join("; ")))
+}
 
 pub(crate) async fn admin_analyst(
     settings: crate::environment::Settings,
@@ -2669,6 +2981,72 @@ mod tests {
         assert_eq!(admins(&client).await, 1);
     }
 
+    #[tokio::test]
+    async fn admin_sentinel_pauses_lists_and_files_only_what_a_person_names() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("sentinel-garimpo.toml");
+        let run = async |command, config: Option<&std::path::Path>| {
+            let mut out = Writes(Vec::new());
+            crate::commands::run_admin_sentinel(&database, &sessions, config, command, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+        let file = || crate::commands::AdminSentinelCommand::File {
+            fingerprint: "00000000000000ab".parse().unwrap(),
+        };
+        client
+            .batch_execute(
+                r#"INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity,
+                     title, state, hold_reason, evidence_json, first_seen, last_seen,
+                     absent_sweeps, updated_at)
+                   VALUES ('00000000000000ab', 'errors', 'metric', 'garimpo', 'warning',
+                     'Errors rise', 'held', 'suggested', '{}', now(), now(), 0, now());
+                   INSERT INTO sentinel_actions
+                     (fingerprint, kind, status, payload_json, created_at)
+                   VALUES ('00000000000000ab', 'open', 'suggested',
+                     '{"op": "open", "repo": "lorenzolfm/garimpo", "title": "Errors rise",
+                       "body": "Errors rise", "labels": ["sentinel"], "audience": "public"}',
+                     now());"#,
+            )
+            .await
+            .unwrap();
+
+        let listed = run(crate::commands::AdminSentinelCommand::List, None).await.unwrap();
+        assert!(
+            listed.starts_with("00000000000000ab\topen\tlorenzolfm/garimpo\tnew issue\t"),
+            "{listed}"
+        );
+        assert_eq!(listed.lines().count(), 1, "{listed}");
+        let reason = "noisy deploy".to_owned().try_into().unwrap();
+        let pause = crate::commands::AdminSentinelCommand::Pause { reason };
+        let paused = run(pause, None).await.unwrap();
+        assert!(paused.starts_with("paused since "), "{paused}");
+        assert!(paused.ends_with(": noisy deploy\n"), "{paused}");
+        let status = run(crate::commands::AdminSentinelCommand::Status, None).await.unwrap();
+        assert!(status.starts_with(&paused), "{status}");
+        assert!(status.contains("\nlast sweep: never\n"), "{status}");
+        assert!(status.contains("\nwaiting suggestions: 1\n"), "{status}");
+        let refused = run(file(), Some(&config)).await.unwrap_err();
+        assert!(refused.contains("Sentinel is paused"), "{refused}");
+        let queued = "SELECT count(*) FROM outbox";
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 0);
+
+        let resumed = run(crate::commands::AdminSentinelCommand::Resume, None).await.unwrap();
+        assert_eq!(resumed, "running\n");
+        let unset = run(file(), None).await.unwrap_err();
+        assert_eq!(unset, "admin sentinel: SENTINEL_CONFIG: not set");
+        let filed = run(file(), Some(&config)).await.unwrap();
+        assert!(filed.starts_with("queued action "), "{filed}");
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 1);
+        let again = run(file(), Some(&config)).await.unwrap();
+        assert!(again.ends_with(" was already queued for GitHub\n"), "{again}");
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 1);
+        let listed = run(crate::commands::AdminSentinelCommand::List, None).await.unwrap();
+        assert_eq!(listed, "");
+    }
+
     async fn deactivated(client: &tokio_postgres::Client) -> bool {
         let select = "SELECT deactivated_at IS NOT NULL FROM admin_users";
         client.query_one(select, &[]).await.unwrap().get(0)
@@ -3052,6 +3430,83 @@ mod tests {
         assert!(shown.contains("desk state=revoked ("), "{shown}");
     }
 
+    #[test]
+    fn admin_loops_takes_only_apply() {
+        assert_eq!(
+            parse(&["admin", "loops", "apply"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply))
+        );
+        for refused in [&["admin", "loops"][..], &["admin", "loops", "apply", "loops.toml"]] {
+            let error = parse(refused).unwrap_err();
+            assert_eq!(error, crate::commands::UsageError::InvalidLoopsArguments);
+        }
+    }
+
+    #[test]
+    fn the_loops_of_the_public_projects_fit_their_templates() {
+        let file = include_str!("../examples/loops/public.toml");
+        let projects = crate::commands::read_loops(file.as_bytes()).unwrap();
+        let slugs: Vec<&str> = projects.iter().map(|project| project.slug.as_str()).collect();
+        assert_eq!(slugs, ["garimpo", "lune", "elo", "serialmint"]);
+        assert!(projects.iter().all(|project| !project.loops.is_empty()));
+        let too_long = "#".repeat(features::loops::setup::FILE_BYTES_MAX + 1);
+        assert!(crate::commands::read_loops(too_long.as_bytes()).unwrap_err().contains("256 KiB"));
+    }
+
+    #[tokio::test]
+    async fn admin_loops_apply_adds_what_is_missing_and_changes_nothing_else() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let apply = async |file: &str| {
+            let projects = crate::commands::read_loops(file.as_bytes()).unwrap();
+            let mut out = Writes(Vec::new());
+            let applied =
+                crate::commands::apply_loops(&database, &sessions, &projects, &mut out).await;
+            (applied, String::from_utf8(out.0.concat()).unwrap())
+        };
+        client
+            .batch_execute(
+                "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+                     installation_id, default_branch, visibility, trusted_authors_only,
+                     trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
+                 VALUES (uuidv7(), 'elo', 'acme', 'elo', 1, 1, 'main', 'private', false, '{}',
+                     false, '{}', true, now(), now())",
+            )
+            .await
+            .unwrap();
+        let file = "[[projects]]
+            slug = 'nothing'
+            [[projects]]
+            slug = 'elo'
+            [[projects.context]]
+            kind = 'note'
+            title = 'Tone'
+            body = 'Plain.'
+            [[projects.loops]]
+            template = 'ci-speed'";
+        let (skipped, shown) = apply(file).await;
+        let skipped = skipped.unwrap_err();
+        assert!(skipped.ends_with("no project has the slug 'nothing'"), "{skipped}");
+        assert_eq!(shown, "elo: added context 'Tone'\nelo: added loop 'CI speed'\n");
+
+        client.execute("UPDATE loops SET runs_per_week_max = 7", &[]).await.unwrap();
+        let more = format!("{file}\n[[projects.loops]]\ntemplate = 'code-health'");
+        let (_, shown) = apply(&more).await;
+        let kept = "elo: kept context 'Tone'\nelo: kept loop 'CI speed'\n";
+        assert_eq!(shown, format!("elo: added loop 'Code health'\n{kept}"));
+        let runs = "SELECT runs_per_week_max::int4 FROM loops WHERE name = 'CI speed'";
+        assert_eq!(client.query_one(runs, &[]).await.unwrap().get::<_, i32>(0), 7);
+
+        let repeated =
+            "INSERT INTO project_context_items (public_id, project_id, kind, title, body,
+                        created_at)
+                    SELECT uuidv7(), id, 'note', 'Same title', 'Text.', now()
+                      FROM projects, generate_series(1, 19) WHERE slug = 'elo'";
+        assert_eq!(client.execute(repeated, &[]).await.unwrap(), 19);
+        let (full, shown) = apply(&file.replace("'Tone'", "'Voice'")).await;
+        assert!(full.unwrap_err().contains("more than 20"), "{shown}");
+        assert_eq!(shown, "");
+    }
+
     #[tokio::test]
     async fn admin_mcp_token_create_binds_an_analyst_token_to_a_project_that_exists() {
         let (_test_database, database, sessions, client) = setup().await;
@@ -3216,6 +3671,57 @@ mod tests {
     }
 
     #[test]
+    fn parses_whose_code_a_worker_accepts() {
+        let create = |flags: &[&str]| {
+            let arguments = [&["admin", "pairing-token", "create", "--machine=nixos"], flags];
+            match parse(&arguments.concat())? {
+                crate::commands::Command::Admin(crate::commands::AdminCommand::PairingToken(
+                    crate::commands::PairingTokenCommand::Create(args),
+                )) => Ok::<_, crate::commands::UsageError>(args.code_rule),
+                other => panic!("expected a pairing token, got {other:?}"),
+            }
+        };
+        let update = |flags: &[&str]| {
+            let arguments = [&["admin", "worker", "update", "--machine=nixos"], flags];
+            match parse(&arguments.concat())? {
+                crate::commands::Command::Admin(crate::commands::AdminCommand::Worker(
+                    crate::commands::WorkerCommand::Update(args),
+                )) => Ok::<_, crate::commands::UsageError>(args.patch.code_rule),
+                other => panic!("expected a worker update, got {other:?}"),
+            }
+        };
+        let named = |slugs: &[&str]| {
+            let slugs = slugs.iter().map(|&slug| slug.to_owned()).collect();
+            database::types::ci::CodeRule::NamedProjects(
+                database::types::ci::CodeProjects::parse(slugs).unwrap(),
+            )
+        };
+        for (flags, rule) in [
+            (&["--accept", "any-run"][..], database::types::ci::CodeRule::AnyRun),
+            (&["--accept=person-pushed"][..], database::types::ci::CodeRule::PersonPushed),
+            (&["--accept=nothing"][..], named(&[])),
+            (&["--accept-project", "elo", "--accept-project=lune"][..], named(&["elo", "lune"])),
+        ] {
+            assert_eq!(create(flags), Ok(rule.clone()), "{flags:?}");
+            assert_eq!(update(flags), Ok(Some(rule)), "{flags:?}");
+        }
+        assert_eq!(create(&[]), Ok(named(&[])));
+        assert_eq!(update(&["--pause"]), Ok(None));
+        for bad in [
+            &["--accept"][..],
+            &["--accept=everything"][..],
+            &["--accept=nothing", "--accept=any-run"][..],
+            &["--accept=any-run", "--accept-project=elo"][..],
+            &["--accept-project"][..],
+            &["--accept-project=Bad Slug"][..],
+            &["--accept-project=elo", "--accept-project=elo"][..],
+        ] {
+            assert!(create(bad).is_err(), "{bad:?}");
+            assert!(update(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_pairing_token_and_worker_admin_commands() {
         let parsed = parse(&[
             "admin",
@@ -3245,6 +3751,7 @@ mod tests {
                             "homelab-2".to_owned(),
                         ])
                         .unwrap(),
+                        code_rule: database::types::ci::CodeRule::default(),
                     }
                 )
             ))
@@ -3263,6 +3770,7 @@ mod tests {
                         )
                         .unwrap(),
                         labels: database::types::ci::Labels::empty(),
+                        code_rule: database::types::ci::CodeRule::default(),
                     }
                 )
             ))
@@ -3314,6 +3822,7 @@ mod tests {
                         ),
                         drain: Some(true),
                         fallback: None,
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3330,6 +3839,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3346,6 +3856,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(true),
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3362,6 +3873,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: Some(false),
+                        code_rule: None,
                         scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                     },
                 }),
@@ -3392,6 +3904,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling:
                             database::queries::ci_workers::WorkerSchedulingUpdate::SetBudget {
                                 budget: database::queries::ci_workers::WorkerBudget::try_from_raw(
@@ -3419,6 +3932,7 @@ mod tests {
                         labels: None,
                         drain: None,
                         fallback: None,
+                        code_rule: None,
                         scheduling: fixed_slots,
                     },
                 }),
@@ -3522,6 +4036,7 @@ mod tests {
             )
             .unwrap(),
             labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            code_rule: database::types::ci::CodeRule::default(),
         };
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
@@ -3657,6 +4172,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3673,6 +4189,7 @@ mod tests {
             )
             .unwrap(),
             labels: database::types::ci::Labels::parse(vec!["nix".to_owned()]).unwrap(),
+            code_rule: database::types::ci::CodeRule::default(),
         };
         let mut token_out = Vec::new();
         crate::commands::pairing_token_create(
@@ -3733,6 +4250,7 @@ mod tests {
                     ),
                     drain: Some(true),
                     fallback: Some(true),
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3767,6 +4285,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: Some(false),
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3791,6 +4310,7 @@ mod tests {
                     labels: None,
                     drain: None,
                     fallback: None,
+                    code_rule: None,
                     scheduling: database::queries::ci_workers::WorkerSchedulingUpdate::Keep,
                 },
             },
@@ -3802,34 +4322,68 @@ mod tests {
     }
 
     #[test]
-    fn parses_sentinel_sweep_command_and_refuses_bad_flags() {
+    fn parses_the_sentinel_commands_and_refuses_the_rest() {
         assert_eq!(
             parse(&["sentinel", "sweep"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: false, bodies: false }
-            )))
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep))
+        );
+        let admin = |args: &[&str]| match parse(args) {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(
+                command,
+            ))) => command,
+            other => panic!("{args:?} parsed as {other:?}"),
+        };
+        assert_eq!(
+            admin(&["admin", "sentinel", "status"]),
+            crate::commands::AdminSentinelCommand::Status
         );
         assert_eq!(
-            parse(&["sentinel", "sweep", "--act"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: true, bodies: false }
-            )))
+            admin(&["admin", "sentinel", "pause", "--reason", " noisy deploy "]),
+            crate::commands::AdminSentinelCommand::Pause {
+                reason: "noisy deploy".to_owned().try_into().unwrap()
+            }
         );
         assert_eq!(
-            parse(&["sentinel", "sweep", "--bodies", "--act"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: true, bodies: true }
-            )))
+            admin(&["admin", "sentinel", "pause"]),
+            crate::commands::AdminSentinelCommand::Pause {
+                reason: crate::commands::PAUSE_REASON_DEFAULT.to_owned().try_into().unwrap()
+            }
         );
-        for bad in [
+        assert_eq!(
+            admin(&["admin", "sentinel", "resume"]),
+            crate::commands::AdminSentinelCommand::Resume
+        );
+        assert_eq!(
+            admin(&["admin", "sentinel", "list"]),
+            crate::commands::AdminSentinelCommand::List
+        );
+        assert_eq!(
+            admin(&["admin", "sentinel", "file", "00000000000000ab"]),
+            crate::commands::AdminSentinelCommand::File {
+                fingerprint: database::types::sentinel::SentinelFingerprint::parse(
+                    "00000000000000ab".to_owned()
+                )
+                .unwrap()
+            }
+        );
+        let long = "x".repeat(features::sentinel::suggestions::PAUSE_REASON_CHARS_MAX + 1);
+        for args in [
             &["sentinel"][..],
             &["sentinel", "other"][..],
-            &["sentinel", "sweep", "--act", "--act"][..],
-            &["sentinel", "sweep", "--bodies", "--bodies"][..],
-            &["sentinel", "sweep", "--dry-run"][..],
+            &["sentinel", "sweep", "--act"][..],
+            &["sentinel", "sweep", "--bodies"][..],
+            &["admin", "sentinel"][..],
+            &["admin", "sentinel", "stop"][..],
+            &["admin", "sentinel", "status", "now"][..],
+            &["admin", "sentinel", "pause", "--reason"][..],
+            &["admin", "sentinel", "pause", "--reason", " "][..],
+            &["admin", "sentinel", "pause", "--reason", "two\nlines"][..],
+            &["admin", "sentinel", "pause", "--reason", &long][..],
+            &["admin", "sentinel", "file"][..],
+            &["admin", "sentinel", "file", "not-a-fingerprint"][..],
         ] {
-            let error = parse(bad).unwrap_err();
-            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+            let error = parse(args).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{args:?}: {error}");
         }
     }
 

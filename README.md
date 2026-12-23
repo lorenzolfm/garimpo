@@ -4,6 +4,11 @@
 
 Self-hosted Rust + Nix CI, continuous fuzzing and mutation testing for `lorenzolfm`'s repositories: `garimpo` (server), `garimpo-worker` and `garimpo-web`. This repo was called `ci`; it takes over the earlier standalone `garimpo` project (#29).
 
+## Quick start
+
+To run garimpo yourself, follow [docs/quickstart.md](docs/quickstart.md), or give it to your AI agent.
+[llms.txt](llms.txt) points an agent to it and to the reference docs.
+
 ## Goals
 
 1. **Order-of-magnitude faster PR CI** (target: 1–3 min per PR instead of 10–90 min) at **$0/month** marginal infra cost.
@@ -89,12 +94,34 @@ For immediate retries, `max_attempts` still accepts 1 to 100 including the first
 Choose either `retries` or `max_attempts`. With `allow_failure = true`, an exhausted failure or
 timeout stays visible and counts as success for dependencies and the run.
 
+Every job has a time limit. A step gets 30 minutes, and a flake check or another flake output gets
+45. A job that reaches its limit is stopped, ends as timed out with the limit and the last lines of
+its log in its summary, and fails the run. To change a limit, set 1 to 14400 seconds:
+
+```toml
+[nix.timeout_secs]
+nixosModuleBoot = 5400
+"packages.{system}.image" = 3600
+
+[[steps]]
+name = "deploy"
+command = "./scripts/deploy.sh"
+timeout_secs = 5400
+```
+
+A name under `nix.timeout_secs` is the full flake attribute, which wins, or its last part, which
+covers the check and the package of that name. An attribute that names its system wins over one
+with `{system}`. At most 256 names can have a limit. The log of each evaluation lists the names that
+match no job of its system.
+Upgrade every worker before using `nix.timeout_secs`, because older workers reject the key.
+[Time limits](docs/worker.md#time-limits) has the measurements behind the defaults.
+
 To give a step project secrets, add them on the project's Secrets tab and list their names:
 
 ```toml
 [[steps]]
 name = "deploy"
-needs = ["test"]
+needs = ["lint", "test"]
 command = "./scripts/deploy.sh"
 secrets = ["DEPLOY_TOKEN"]
 when.event = ["push"]
@@ -111,6 +138,40 @@ fails before it starts. Otherwise it runs on a worker with the reserved label `d
 only such steps. Until one is free, the step stays queued and the run says that it waits for a
 deploy worker. Asking for the label `deploy` in `ci.toml` doesn't get a job onto that worker.
 [Steps with secrets](docs/worker.md#steps-with-secrets) explains how to run one.
+
+A step with secrets that runs on a push to the default branch counts as a deploy, and it must need
+every other job of that run: the flake checks, the `extra_outputs` and the steps. Otherwise a check
+that somebody adds later wouldn't hold back the deploy. If a job must not hold it back, say why:
+
+```toml
+[nix.deploy_gate_exempt]
+"packages.{system}.fuzzImage" = "Only the fuzz runs use this image."
+
+[[steps]]
+name = "benchmark"
+command = "./scripts/benchmark.sh"
+deploy_gate_exempt = "The results are only advice."
+```
+
+The evaluation of each pull request and of each push to the default branch checks this, because only
+it knows the flake checks. If a job is missing, the evaluation fails with the names of the deploy and
+of the job, no other job of the run starts, and `garimpo / all` fails.
+
+- A deploy also waits for what its needs wait for, except behind a step with `allow_failure` or with
+  another `when.status` than `"on_success"`. One step can thus collect more than 64 jobs.
+- A step with `when.paths` counts even if no file matches. A deploy that needs it is skipped with it,
+  so exempt it or remove `when.paths`.
+- A step with `when.status = "on_failure"` is left out, also if it has secrets. A deploy that needs it
+  is skipped whenever everything passes.
+- A deploy with `when.status = "always"` waits for its needs but also runs after one of them fails, so
+  this rule can't protect it.
+- Two deploys must also be in order, or one needs a reason. A step that needs the deploy is left out.
+- The mutation run of `[mutation_diff]` is left out, because no step can need it.
+- A name under `nix.deploy_gate_exempt` matches like one under `nix.timeout_secs`. A reason has up to
+  256 bytes. The log of the evaluation lists the jobs that a deploy doesn't wait for.
+
+Upgrade every worker before using `deploy_gate_exempt`, because older workers reject the key.
+`garimpo-worker validate-config` and `run-local` don't check this rule.
 
 Set `junit_reports` on a step to show its test results on the run page and in the GitHub check, for
 example `junit_reports = ["target/nextest/default/junit.xml", "packages/**/junit.xml"]`. Paths are
@@ -323,6 +384,9 @@ An explicit SHA uses `refs/commits/<sha>` to avoid branch deployment rules.
 - [Product rename checklist](docs/rename-checklist.md)
 - [ADR-003: This repo becomes `garimpo` and takes over the standalone `garimpo` project](docs/adr-003-garimpo-takeover.md) — naming, mapping of old `garimpo` concepts to this repo's issues, crate-by-crate port plan, schema merge, and what happens to each open old `garimpo` issue.
 - [GitOps Runbook: Projects and Machine Enrollment](docs/gitops-runbook.md) — adding/removing repos in `projects.toml`, minting CLI pairing tokens, enrolling homelab/NixOS/darwin workers, re-pairing after state-dir loss, and revoking machines.
+- [Loops](docs/design/009-loops.md) — standing questions about a project: an agent suggests changes with evidence and options, and a person starts each one from the inbox.
+- [Loop templates](docs/design/011-loop-templates.md) — starting points for loops on UX, accessibility, speed, competitors, growth, copy and engineering, each with a recorded run.
+- [Design canvas](docs/design/010-design-canvas.md) — a loop redesigns a page: screenshots and variants side by side, comments, revisions, accessibility checks, and the picked one becomes an issue.
 - [Analyst runner](docs/analyst.md) — agents on your own subscription that propose probes and explain findings: opt-in, budgets, verification, and how to run `garimpo-analyst` on a machine or in a cluster.
 - [Observability](docs/observability.md) — OTel metrics, labels, histogram buckets, and local inspection with `dev lgtm`.
 - [`garimpo-worker` container image and Kubernetes deployment](docs/worker.md) — self-contained OCI image layout outside `/nix/store`, homelab-2 pod manifest over `github-runner-nix-daemon`, and local verification runbook.
@@ -338,3 +402,8 @@ See GitHub Issues for active tracking:
 4. **Scale & harden `homelab-2` self-hosted runners** — persistent warm `/nix/store`, right-sized resources, multi-repo runner strategy (free GitHub Org vs. JIT webhook spawner), and strict fork-PR security guardrails.
 5. **Unify Rust + Nix CI across all repos** — evaluate reusable workflows + shared Nix CI flake vs. `buildbot-nix` vs. custom Nix-native GitHub Checks daemon.
 6. **Optional desktop idle overflow & multi-arch (`lune`)** — keep workstation untouched during work hours; evaluate idle/off-hours `garimpo` capacity and MacBook remote builder for `aarch64-darwin`/`aarch64-linux`.
+
+## License
+
+garimpo is licensed under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE) lists the
+third-party work in this repository and its licenses.

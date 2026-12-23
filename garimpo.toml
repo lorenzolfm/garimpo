@@ -277,6 +277,8 @@ scope = [
   "--package",
   "blind_index",
   "--package",
+  "json_logging",
+  "--package",
   "keytext",
   "--package",
   "password",
@@ -301,9 +303,9 @@ scope = [
   "--package",
   "webauthn",
   "--jobs",
-  "1",
+  "4",
 ]
 default_duration_seconds = 7200
 default_overrun_policy = "allow_overrun"
-cpu_millicores = 2000
-memory_mib = 1536
+cpu_millicores = 8000
+memory_mib = 4096

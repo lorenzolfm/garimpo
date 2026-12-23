@@ -23,11 +23,13 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;
+pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod insights;
 pub mod job_resources;
 pub mod key_checks;
+pub mod loops;
 pub mod mcp_actions;
 pub mod mcp_read;
 pub mod mcp_tokens;
@@ -38,12 +40,30 @@ pub mod notifications;
 pub mod observability;
 pub mod outbox;
 pub mod performance;
+pub mod placement;
 pub mod projects;
 pub mod pull_requests;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod signal_queries;
+pub mod suggestions;
+pub mod tours;
+
+fn retried_on(error: crate::Error, constraints: &[&str]) -> crate::Error {
+    match error {
+        crate::Error::Query(diesel::result::Error::DatabaseError(
+            diesel::result::DatabaseErrorKind::UniqueViolation,
+            info,
+        )) if info.constraint_name().is_some_and(|name| constraints.contains(&name)) => {
+            crate::Error::Query(diesel::result::Error::DatabaseError(
+                diesel::result::DatabaseErrorKind::SerializationFailure,
+                info,
+            ))
+        },
+        other => other,
+    }
+}
 
 pub(crate) mod sql_functions {
     diesel::define_sql_function! {
@@ -71,6 +91,23 @@ pub(crate) mod sql_functions {
         fn worker_rooted_nix_runs(
             target_worker: diesel::sql_types::BigInt,
         ) -> diesel::sql_types::Integer;
+    }
+
+    diesel::define_sql_function! {
+        fn worker_accepts_commit(
+            rule: crate::schema::sql_types::WorkerCodeRule,
+            named: diesel::sql_types::Nullable<
+                diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Text>>,
+            >,
+            run_project_id: diesel::sql_types::BigInt,
+            run_head_sha: crate::schema::sql_types::GitCommit,
+        ) -> diesel::sql_types::Bool;
+    }
+
+    diesel::define_sql_function! {
+        fn slot_worker_name(
+            target_run_id: diesel::sql_types::BigInt,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Text>;
     }
 
     diesel::define_sql_function! {

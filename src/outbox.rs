@@ -15,6 +15,17 @@ pub struct Context {
 
 pub type Error = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Deferred(pub &'static str);
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Deferred {}
+
 pub trait InDatabase: features::outbox::Message {
     fn handle(
         connection: &mut database::WriteConnection<'_>,
@@ -81,8 +92,18 @@ impl Mode {
 enum Delivered {
     Handled,
     Lost,
+    Deferred(Deferred),
     Failed(String),
     Undecoded { type_name: &'static str, error: String },
+}
+
+impl Delivered {
+    fn refused(error: &Error) -> Self {
+        match error.downcast_ref::<Deferred>() {
+            Some(deferred) => Self::Deferred(*deferred),
+            None => Self::Failed(error.to_string()),
+        }
+    }
 }
 
 fn undecoded(type_name: &str, error: &str) -> (String, String) {
@@ -207,7 +228,7 @@ fn deliver_prepared<M: Prepared>(
         };
         match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => timed_out(),
-            Ok(Err(error)) => Delivered::Failed(error.to_string()),
+            Ok(Err(error)) => Delivered::refused(&error),
             Ok(Ok(delivered)) => delivered,
         }
     })
@@ -227,7 +248,7 @@ fn deliver_outside<M: Outside>(
         let handled = database::within(M::TRANSACTIONS, M::handle(context, claimed.id(), message));
         match tokio::time::timeout_at(deadline, handled).await {
             Err(_elapsed) => return timed_out(),
-            Ok(Err(error)) => return Delivered::Failed(error.to_string()),
+            Ok(Err(error)) => return Delivered::refused(&error),
             Ok(Ok(())) => {},
         }
         let hold = claimed.hold();
@@ -965,12 +986,17 @@ pub async fn run(
                                 );
                                 None
                             },
+                            Delivered::Deferred(deferred) => {
+                                put_back(&writes, hold, Cause::Deferred(deferred)).await
+                            },
                             Delivered::Failed(error) => {
-                                put_back(&writes, hold, &error, &error).await
+                                let cause = Cause::Failed { recorded: &error, logged: &error };
+                                put_back(&writes, hold, cause).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
-                                put_back(&writes, hold, &recorded, &logged).await
+                                let cause = Cause::Failed { recorded: &recorded, logged: &logged };
+                                put_back(&writes, hold, cause).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1194,19 +1220,35 @@ fn held(
     recorded.chain(unrecorded).collect()
 }
 
+#[derive(Debug, Clone, Copy)]
+enum Cause<'a> {
+    Deferred(Deferred),
+    Failed { recorded: &'a str, logged: &'a str },
+}
+
 async fn put_back(
     writes: &Writes,
     hold: database::queries::outbox::Hold,
-    recorded: &str,
-    error: &str,
+    cause: Cause<'_>,
 ) -> Option<time::OffsetDateTime> {
+    let (recorded, error) = match cause {
+        Cause::Deferred(Deferred(reason)) => (reason, reason),
+        Cause::Failed { recorded, logged } => (recorded, logged),
+    };
     let cut = database::queries::outbox::OutboxError::cut(recorded);
     let put = writes.write(async move |connection| {
         database::queries::outbox::fail(connection, hold, &cut).await
     });
     match put.await {
         Ok(database::queries::outbox::PutBack::Retry { at }) => {
-            tracing::warn!(error, "an outbox message failed, and goes back");
+            match cause {
+                Cause::Deferred(Deferred(reason)) => {
+                    tracing::debug!(reason, "an outbox message waits for its turn, and goes back");
+                },
+                Cause::Failed { .. } => {
+                    tracing::warn!(error, "an outbox message failed, and goes back");
+                },
+            }
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
