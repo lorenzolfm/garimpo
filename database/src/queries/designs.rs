@@ -414,12 +414,16 @@ pub async fn image(
     let owner = crate::schema::suggestions::table
         .filter(crate::schema::suggestions::public_id.eq(suggestion))
         .select(crate::schema::suggestions::id);
-    crate::schema::design_screens::table
+    let drawn: Option<crate::types::design::WebpImage> = crate::schema::design_screens::table
         .filter(crate::schema::design_screens::suggestion_id.eq_any(owner))
         .filter(crate::schema::design_screens::public_id.eq(screen))
         .select(crate::schema::design_screens::image)
         .load_at_most_one(connection)
-        .await
+        .await?;
+    match drawn {
+        Some(image) => Ok(Some(image)),
+        None => crate::queries::tours::image(connection, suggestion, screen).await,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

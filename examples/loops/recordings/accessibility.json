@@ -1,0 +1,1446 @@
+{
+  "answer": {
+    "suggestions": [
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\nMake the checkout form usable without color or placeholders (WCAG 1.4.1, 3.3.1, 3.3.2, 3.3.3, 3.3.7).\n\n## Where to start\n`https://shop.example/checkout.html`\n\n## Work\n- Add a visible `<label>` to every field.\n- Set `required` on required fields. Write \"(optional)\" on the others, or remove Fax and Company.\n- Add suitable `autocomplete` values (check what is there now).\n- Remove \"Mail again\", or offer a way to review the email instead.\n- Replace \"Fields in red are required\" and \"Error 412...\". Put each error next to its field, in text, linked with `aria-describedby`, and say how to fix it.\n\n## Constraints\nPlain, warm, short copy. No error codes.\n\n## Done when\n- Every field keeps a visible label while filled.\n- In grayscale you can still tell which fields are optional.\n- Submitting an empty or wrong form names each problem and its fix, and a screen reader announces it.",
+            "impact": "Checkout can be filled in without seeing color or remembering what each box was for.",
+            "risk": "The form gets taller because of the labels, and the hint and error text look different. Removing \"Mail again\" may let more typos into email addresses.",
+            "risk_level": "low",
+            "scope": "The Checkout page only. Small to medium, depending on how errors are produced today.",
+            "summary": "Give each field a visible label and write \"(optional)\" on Fax and Company, or remove them. Mark required fields in code. Remove \"Mail again\". Replace the Error 412 line with a message next to each wrong field that says how to fix it.",
+            "title": "Fix the Checkout fields"
+          },
+          {
+            "brief": "## Goal\nOne accessible form field, used on Checkout and Search (WCAG 1.4.1, 3.3.1, 3.3.2, 3.3.3).\n\n## Where to start\n`https://shop.example/checkout.html` and `https://shop.example/search.html`. Check first whether a shared field already exists.\n\n## Work\n- The component has a `<label>`, a required or \"(optional)\" marker in text, a hint, and an error linked with `aria-describedby`, with `aria-invalid` on the field.\n- Use it on both pages. Remove \"Mail again\" (WCAG 3.3.7) and the \"Error 412\" line.\n\n## Constraints\nPlain, warm, short copy. No meaning by color alone.\n\n## Done when\nBoth pages use the component, labels stay visible on Checkout, the Search field has a label, and errors are read out with how to fix them.",
+            "impact": "Fixes these fields and keeps later forms from repeating the problem.",
+            "risk": "Every form changes look and spacing. The Search field gains a label, visible or for screen readers only.",
+            "risk_level": "medium",
+            "scope": "A shared component and its styles, plus Checkout and Search. Medium.",
+            "summary": "Make one field component with a label, required or optional text, hint and error message, and use it on Checkout and Search.",
+            "title": "Build one shared form field"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f63",
+            "measure": null,
+            "note": "Required fields are explained by color only.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f64",
+            "measure": null,
+            "note": "Full name has placeholder text and a red border, with no visible label. The other fields look the same.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f50",
+            "measure": null,
+            "note": "The only error advice is a faint line naming Error 412.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f41",
+            "measure": null,
+            "note": "The Search field also shows only a placeholder.",
+            "page": 1,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Anyone buying through Checkout can get stuck, especially people who can't see red, use a screen reader or have low vision.\n\n- **Required fields are marked only by a red border**, and the hint says \"Fields in red are required\" (WCAG 1.4.1 Use of Color, A).\n- **Fields show only placeholder text**, which disappears on typing. I saw no visible labels (WCAG 3.3.2 Labels or Instructions, A).\n- **The only advice about errors is \"Error 412 may appear if the form is not valid\"**, which says neither what is wrong nor how to fix it. I did not submit the form, so the real error messages still need checking against WCAG 3.3.1 (A) and 3.3.3 (AA).\n- **\"Mail again\" asks people to type the same thing twice** (WCAG 3.3.7 Redundant Entry, A).\n\nThe Search field also has only a placeholder. Seen in today's visit; it can't tell since when.",
+        "recommended": 1,
+        "runs": [],
+        "signals": [],
+        "title": "Checkout form relies on color and placeholders"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\nName every image, link and control (WCAG 1.1.1, 2.4.4, 4.1.2, 2.1.1, 3.2.4).\n\n## Where to start\n`https://shop.example/`, `/search.html`, `/pt.html`\n\n## Work\n- Alt text for `pan-1.svg`, `pan-2.svg`, `pan-3.svg`. If the product name beside it says it all, use `alt=\"\"`.\n- Name the header search link \"Search\" and use a recognizable icon.\n- \"Click here\" becomes something like \"See the pans\", and \"Clique aqui\" becomes \"Ver as panelas\".\n- Rewrite \"Questions? here\" so the link text says where it goes. Check its destination first.\n- Make each \"+\" a `<button>` named like \"Add Folding pan 24 cm to basket\".\n- Use \"Basket\" everywhere.\n\n## Constraints\nPlain, warm, short. Portuguese uses \"você\" and sounds Brazilian.\n\n## Done when\nA screen reader's list of links and buttons makes sense on its own, and each \"+\" works with Tab and Enter or Space.",
+            "impact": "Each control and image says what it is.",
+            "risk": "Button and link words get longer, the header icon changes, and \"Shopping bag\" would read \"Basket\".",
+            "risk_level": "low",
+            "scope": "Home, Portuguese Home and Search. Small.",
+            "summary": "Write alt text for the three images, name the search link and use a magnifier icon, rewrite the three link texts, turn each \"+\" into a named button, and use one name for the basket.",
+            "title": "Fix each element"
+          },
+          {
+            "brief": "## Goal\nMake names come from shared parts (WCAG 1.1.1, 2.4.4, 4.1.2, 2.1.1, 3.2.4).\n\n## Where to start\nThe product cards on `https://shop.example/` and `/search.html`, and the header on all four pages. Check whether they are shared components.\n\n## Work\n- Card: image `alt` from product data (empty if it only repeats the name). The add control is a `<button>` named \"Add {product} to basket\".\n- Header: one version per language, with a named search link and one basket name.\n- Rewrite \"Click here\", \"here\" and \"Clique aqui\" to say where they go.\n\n## Constraints\nPlain, warm, short. Portuguese uses \"você\".\n\n## Done when\nEvery image, link and button has a meaningful name, the add buttons work by keyboard, and the basket has one name per language.",
+            "impact": "New products and pages get correct names without extra work.",
+            "risk": "The headers differ today, so one shared header would visibly change which links show on some pages.",
+            "risk_level": "medium",
+            "scope": "Product card, shared header and three link texts. Medium.",
+            "summary": "Have the product card build its image alt and \"Add ... to basket\" name from the product data, and use one shared header with a named search link and one basket name. Rewrite the three link texts.",
+            "title": "Fix the product card and header"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f4",
+            "measure": null,
+            "note": "Product image without alt text.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f5",
+            "measure": null,
+            "note": "Product image without alt text.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f6",
+            "measure": null,
+            "note": "Product image without alt text.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f7",
+            "measure": null,
+            "note": "Search icon link with no name, drawn as a dot.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f12",
+            "measure": null,
+            "note": "\"Click here\" doesn't say where it goes.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f13",
+            "measure": null,
+            "note": "\"here\" doesn't say where it goes.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f74",
+            "measure": null,
+            "note": "\"Clique aqui\" doesn't say where it goes.",
+            "page": 3,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f42",
+            "measure": null,
+            "note": "This product card, like the others, has a bare \"+\" next to the price.",
+            "page": 1,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Screen reader users can't tell what several things are or where they lead.\n\n- The three product images on Home have no alternative text (WCAG 1.1.1 Non-text Content, A).\n- The search icon link in the Home header has no name (WCAG 2.4.4 Link Purpose, A, and 4.1.2 Name, Role, Value, A). It also looks like a plain black dot.\n- \"Click here\", \"here\" and \"Clique aqui\" don't say where they go (WCAG 2.4.4, A).\n- On Search, each product has a \"+\" that says nothing about what it adds. It was not listed among the page's elements, so check that it is a real button that works by keyboard (WCAG 2.1.1, A, and 4.1.2, A).\n\nThe basket is also called \"Basket\" on Home and \"Shopping bag\" on Search (WCAG 3.2.4 Consistent Identification, AA). Seen in today's visit.",
+        "recommended": 1,
+        "runs": [],
+        "signals": [],
+        "title": "Images, links and add controls don't say what they are"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\nMeet WCAG 1.4.3 and 1.4.11 on the flagged elements.\n\n## Where to start\nThe `.hint`, `.hint.small` and `.button` elements on `/`, `/pt.html` and `/checkout.html`, the \"+\" on `/search.html` and \"Proceed\" on Checkout, all on `https://shop.example`.\n\n## Work\nReach at least 4.5:1 for this text, and 3:1 for the \"+\" if it is treated as an icon. Raise the small notes to a comfortable size.\n\n## Done when\nA contrast checker passes each element and the automated color-contrast findings are gone.",
+            "impact": "The listed text and controls become readable.",
+            "risk": "The grey text looks heavier and the orange button changes shade or gets dark text. Other uses of the same colors may be missed.",
+            "risk_level": "low",
+            "scope": "Home, Portuguese Home, Search and Checkout. Small.",
+            "summary": "Darken the grey text and the \"+\", change the orange button's colors, make Proceed readable and enlarge the small notes.",
+            "title": "Recolor the flagged elements"
+          },
+          {
+            "brief": "## Goal\nMake the shared colors meet WCAG 1.4.3 and 1.4.11.\n\n## Where to start\n`https://shop.example/shop.css`: the `.hint`, `.small` and `.button` styles, the faded Proceed button and the \"+\" on Search.\n\n## Work\n- Text at 4.5:1 or more, icons and control edges at 3:1 or more.\n- Darken the orange, or use dark text on it.\n- Make a disabled or waiting button readable.\n- Raise the small text size, in relative units.\n\n## Done when\nThe color-contrast findings are gone on all four pages and the other pages using these styles have been looked at.",
+            "impact": "Fixes all flagged uses at once and any others that share these styles.",
+            "risk": "Every hint and button on the site changes look, including the brand orange. Check pages that were not visited.",
+            "risk_level": "medium",
+            "scope": "The shared stylesheet (shop.css is loaded by these pages). Small.",
+            "summary": "Change the `.hint`, `.small` and `.button` styles, and the colors behind them, in the shared stylesheet, including the faded button look.",
+            "title": "Fix the shared styles and colors"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f1",
+            "measure": null,
+            "note": "Faint intro line.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f2",
+            "measure": null,
+            "note": "White text on the orange button.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f3",
+            "measure": null,
+            "note": "Faint, small shipping and returns note.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f72",
+            "measure": null,
+            "note": "Same orange button in Portuguese.",
+            "page": 3,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f49",
+            "measure": null,
+            "note": "Faint required-fields hint.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f50",
+            "measure": null,
+            "note": "Faint, small error note.",
+            "page": 2,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f42",
+            "measure": null,
+            "note": "The card's grey \"+\" is barely visible.",
+            "page": 1,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "People with low vision, or anyone on a phone in sunlight, can miss key text (WCAG 1.4.3 Contrast Minimum, AA). The automated checks flag:\n\n- on Home, the intro line, the white-on-orange button and the shipping and returns note;\n- on Portuguese Home, the same orange button;\n- on Checkout, the required-fields hint and the error note.\n\nThe shipping note and error note are also very small. By eye, the grey \"+\" on Search is hard to see too (WCAG 1.4.11 Non-text Contrast, AA), and white \"Proceed\" on pale blue is weak. If Proceed is disabled it is exempt, but it still looks hard to read. Seen in today's visit.",
+        "recommended": 1,
+        "runs": [],
+        "signals": [],
+        "title": "Text and buttons too faint to read"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\nAllow zoom on Home (WCAG 1.4.4).\n\n## Where to start\nThe `meta name=\"viewport\"` tag of `https://shop.example/`.\n\n## Work\nUse `width=device-width, initial-scale=1`.\n\n## Done when\nPinch zoom works on a phone, nothing is cut off at 200%, and the zoom finding is gone.",
+            "impact": "People can zoom Home.",
+            "risk": "Nothing changes at normal size. Zoomed in, some layout may need adjusting.",
+            "risk_level": "low",
+            "scope": "One tag on one page. Very small.",
+            "summary": "Remove `maximum-scale=1` from Home's viewport tag.",
+            "title": "Edit the Home tag"
+          },
+          {
+            "brief": "## Goal\nAllow zoom on every page (WCAG 1.4.4).\n\n## Where to start\nWherever the `<head>` of `https://shop.example/` comes from. Check whether pages share it.\n\n## Work\n- Use `width=device-width, initial-scale=1`, with no `maximum-scale` or `user-scalable=no`.\n- Add a check for those two settings.\n\n## Done when\nHome zooms on a phone, content is usable at 200%, and the check covers all pages.",
+            "impact": "No page can quietly block zoom again.",
+            "risk": "Nothing changes at normal size. Pages with their own head may differ and need a look.",
+            "risk_level": "low",
+            "scope": "Page templates, and a test if the project has a suitable place. Small.",
+            "summary": "Set the viewport tag once in the shared head or template, without zoom limits, and add a check that fails if a limit comes back.",
+            "title": "Fix the shared page head"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f8",
+            "measure": null,
+            "note": "The viewport tag has maximum-scale=1.",
+            "page": 0,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f9",
+            "measure": null,
+            "note": "The zoom check reports zoom is blocked.",
+            "page": 0,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "The Home viewport tag sets `maximum-scale=1`, which stops zooming in browsers that obey it (WCAG 1.4.4 Resize Text, AA). This hurts people with low vision, and most visitors come from a phone. The checks flagged it on Home only. Seen in today's visit.",
+        "recommended": 1,
+        "runs": [],
+        "signals": [],
+        "title": "Home blocks pinch zoom"
+      },
+      {
+        "comparison": [],
+        "impact": "high",
+        "options": [
+          {
+            "brief": "## Goal\nDeclare the right language (WCAG 3.1.1, 3.1.2).\n\n## Where to start\n`https://shop.example/pt.html` and `/checkout.html`.\n\n## Work\n- `<html lang=\"pt-BR\">` on the Portuguese page, `<html lang=\"en\">` on Checkout.\n- Ask the owner whether \"Free shipping on your first order!\" is true in Brazil, since another line says free above R$ 200. If so, use \"Frete grátis no seu primeiro pedido!\". If not, remove it.\n\n## Done when\nBoth pages declare their language and no unmarked English is left on the Portuguese page.",
+            "impact": "Both pages are read with the right voice.",
+            "risk": "Only the translated line looks different. The offer's terms should be confirmed for Brazil, since the same list says free shipping applies above R$ 200.",
+            "risk_level": "low",
+            "scope": "Two pages and one line of copy. Very small.",
+            "summary": "Set `lang=\"pt-BR\"` on Portuguese Home and `lang=\"en\"` on Checkout, and translate the English line.",
+            "title": "Fix the two pages"
+          },
+          {
+            "brief": "## Goal\nEvery page declares its language (WCAG 3.1.1, 3.1.2).\n\n## Where to start\nWherever the `<html>` element of the pages on `https://shop.example/` comes from. Check whether there is a shared layout.\n\n## Work\n- Set `lang` from the page's locale (`en` or `pt-BR`), with no silent default.\n- Translate the English line on `/pt.html`, after confirming the offer applies in Brazil (another line says free shipping above R$ 200).\n\n## Constraints\nPortuguese sounds Brazilian and uses \"você\".\n\n## Done when\nAll four pages declare the correct language.",
+            "impact": "Every current and future page declares its language.",
+            "risk": "Nothing looks different apart from the translated line. A wrong default locale would affect many pages.",
+            "risk_level": "low",
+            "scope": "Layout or template setup for all pages. Small to medium.",
+            "summary": "Have the shared page layout take `lang` from each page's locale and require it, then fix the English line.",
+            "title": "Set language from the shared layout"
+          }
+        ],
+        "pages": [
+          {
+            "item": "f84",
+            "measure": null,
+            "note": "Portuguese text on a page that declares English.",
+            "page": 3,
+            "viewport": "mobile"
+          },
+          {
+            "item": "f51",
+            "measure": null,
+            "note": "Checkout has no lang attribute.",
+            "page": 2,
+            "viewport": "mobile"
+          }
+        ],
+        "problem": "Screen readers can pronounce a page with the wrong voice.\n\n- Portuguese Home declares `en`, so Brazilian visitors may hear Portuguese read as English (WCAG 3.1.1 Language of Page, A).\n- Checkout declares no language (WCAG 3.1.1, A).\n- \"Free shipping on your first order!\" sits in English inside the Portuguese page, unmarked as far as the visit shows (WCAG 3.1.2 Language of Parts, AA).\n\nSeen in today's visit.",
+        "recommended": 1,
+        "runs": [],
+        "signals": [],
+        "title": "Page language is wrong or missing"
+      }
+    ],
+    "summary": "I found five accessibility jobs worth doing on the four pages. Start with the checkout: it is where a purchase happens, and its form depends on color and placeholder text. After that come unnamed controls and images, faint text, blocked zoom and wrong page language. Zoom and language look like the quickest fixes.\n\nThis was one signed-out visit, so it can't show since when these problems exist. It also did not test keyboard order, focus visibility, what happens when the form is submitted, or how the search results are announced. Those still need a manual pass.\n\nI left out the missing main landmark on all four pages (f10, f31, f53, f73) and the h1-to-h3 jump on Home (f11). They are smaller, and can be fixed while the page templates are open."
+  },
+  "calls": [],
+  "drawn": [],
+  "input_tokens": 20466,
+  "kept": {
+    "rejections": [],
+    "suggestions": [
+      "Page language is wrong or missing",
+      "Home blocks pinch zoom",
+      "Text and buttons too faint to read",
+      "Images, links and add controls don't say what they are",
+      "Checkout form relies on color and placeholders"
+    ]
+  },
+  "model": "claude-sonnet-5-6",
+  "output_tokens": 9069,
+  "pages": [
+    {
+      "about": "title: Home\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/: Document, 49 ms, 1 KB\n- https://shop.example/app.js: Script, 27 ms, 586 KB\n- https://shop.example/pan-3.svg: Image, 26 ms, 0 KB\n- https://shop.example/pan-2.svg: Image, 19 ms, 0 KB\n- https://shop.example/pan-1.svg: Image, 19 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 15 ms, 1 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".hint:nth-child(4) <p class=\"hint\">A new paradigm for the modern kitchen journey.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Click here</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Shipping and returns are explained after checkout.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-1.svg\"] <img src=\"/pan-1.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-2.svg\"] <img src=\"/pan-2.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "image-alt",
+          "img[src$=\"pan-3.svg\"] <img src=\"/pan-3.svg\">",
+          "Images must have alternative text (WCAG 1.1.1, critical, 3 on this page)"
+        ],
+        [
+          "accessibility",
+          "link-name",
+          ".bar > a[href$=\"search.html\"] <a href=\"/search.html\"><svg width=\"18\" height=\"18\"><circle cx=\"8\" cy=\"8\" r=\"6\"></circle></svg></a>",
+          "Links must have discernible text (WCAG 2.4.4, 4.1.2, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "meta-viewport",
+          "meta[name=\"viewport\"] <meta name=\"viewport\" content=\"width=device-width, initial-scale=1, maximum-scale=1\">",
+          "Zooming and scaling must not be disabled (WCAG 1.4.4, critical, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "zoom",
+          "<meta name=\"viewport\">",
+          "blocks zoom (WCAG 1.4.4 AA)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "headings",
+          "<h3> \"Loved by cooks\"",
+          "follows an h1 (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Click here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a> \"here\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "10% off your first cart with PAN10"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimagining the synergy of heat and home"
+        ],
+        [
+          "element",
+          "seen",
+          "<h3>",
+          "Loved by cooks"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.021
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          348.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          348.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          315.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          56.0
+        ],
+        [
+          "desktop",
+          "requests",
+          7.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.055
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          38.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          220.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          220.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          211.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          4.0
+        ],
+        [
+          "mobile",
+          "requests",
+          6.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          590.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/"
+    },
+    {
+      "about": "title: Search\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/api/search: Fetch, 1803 ms, 0 KB\n- https://shop.example/search.html: Document, 233 ms, 1 KB\n- https://shop.example/app.js: Script, 4 ms, 586 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 1 ms, 0 KB",
+      "items": [
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Products"
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Search"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Folding pan 24 cm"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          436.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          436.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          432.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          234.0
+        ],
+        [
+          "desktop",
+          "requests",
+          5.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          586.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          130.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          16.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          196.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          196.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          191.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          4.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          589.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          586.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/search.html"
+    },
+    {
+      "about": "title: Checkout\ndescription: none\nlanguage: none\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/checkout.html: Document, 200 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 4 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 2 ms, 1 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          "p:nth-child(3) <p class=\"hint\">Fields in red are required.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "color-contrast",
+          ".small <p class=\"hint small\">Error 412 may appear if the form is not valid.</p>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 2 on this page)"
+        ],
+        [
+          "accessibility",
+          "html-has-lang",
+          "html <html>",
+          "<html> element must have a lang attribute (WCAG 3.1.1, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "language",
+          "<html>",
+          "names no language (WCAG 3.1.1 A)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Create an account to continue"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Fields in red are required."
+        ],
+        [
+          "element",
+          "seen",
+          "<input>",
+          "Full name"
+        ],
+        [
+          "element",
+          "seen",
+          "<button>",
+          "Proceed"
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          240.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          240.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          219.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          201.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          24.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          20.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          20.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          11.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          2.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/checkout.html"
+    },
+    {
+      "about": "title: Início\ndescription: none\nlanguage: en\nother languages: none\ncanonical: none\nrobots: none\nog:title: none\nog:description: none\nog:image: none\ntwitter:card: none\nstructured data: none\n/robots.txt: 404\n/sitemap.xml: 404\nslowest requests:\n- https://shop.example/pt.html: Document, 780 ms, 1 KB\n- https://shop.example/favicon.ico: Other, 5 ms, 0 KB\n- https://shop.example/shop.css: Stylesheet, 3 ms, 1 KB",
+      "items": [
+        [
+          "accessibility",
+          "color-contrast",
+          ".button <a class=\"button\" href=\"/search.html\">Clique aqui</a>",
+          "Elements must meet minimum color contrast ratio thresholds (WCAG 1.4.3, serious, 1 on this page)"
+        ],
+        [
+          "accessibility",
+          "landmark",
+          "<body>",
+          "has no main landmark (WCAG 1.3.1 A)"
+        ],
+        [
+          "accessibility",
+          "link_text",
+          "<a.button> \"Clique aqui\"",
+          "doesn't say where it goes (WCAG 2.4.4 A)"
+        ],
+        [
+          "seo",
+          "description",
+          "<meta name=\"description\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "canonical",
+          "<link rel=\"canonical\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:title\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:description\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "card",
+          "<meta property=\"og:image\">",
+          "is missing, so shared links look bare"
+        ],
+        [
+          "seo",
+          "structured_data",
+          "<script type=\"application/ld+json\">",
+          "is missing"
+        ],
+        [
+          "seo",
+          "sitemap",
+          "/sitemap.xml",
+          "answers 404"
+        ],
+        [
+          "element",
+          "seen",
+          "<a>",
+          "panfold"
+        ],
+        [
+          "element",
+          "seen",
+          "<h1>",
+          "Reimaginando a sinergia do calor e lar"
+        ],
+        [
+          "element",
+          "seen",
+          "<p>",
+          "Nossas panelas foram desenhadas para dobrar elas mesmas em seu bolso."
+        ],
+        [
+          "element",
+          "seen",
+          "<h2>",
+          "Por que nós?"
+        ],
+        [
+          "element",
+          "seen",
+          "<li>",
+          "Você pode retornar o item em 30 dias."
+        ],
+        [
+          "broken",
+          "request",
+          "https://shop.example/favicon.ico",
+          "answered 404"
+        ],
+        [
+          "security",
+          "header",
+          "Content-Security-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Strict-Transport-Security",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "X-Content-Type-Options",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "Referrer-Policy",
+          "is missing from the answer of the page"
+        ],
+        [
+          "security",
+          "header",
+          "frame-ancestors or X-Frame-Options",
+          "is missing from the answer of the page"
+        ]
+      ],
+      "measures": [
+        [
+          "desktop",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "desktop",
+          "cls",
+          0.0
+        ],
+        [
+          "desktop",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "desktop",
+          "fcp_ms",
+          864.0
+        ],
+        [
+          "desktop",
+          "lcp_ms",
+          864.0
+        ],
+        [
+          "desktop",
+          "load_ms",
+          817.0
+        ],
+        [
+          "desktop",
+          "ttfb_ms",
+          784.0
+        ],
+        [
+          "desktop",
+          "requests",
+          3.0
+        ],
+        [
+          "desktop",
+          "transfer_kb",
+          3.0
+        ],
+        [
+          "desktop",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "style_kb",
+          1.0
+        ],
+        [
+          "desktop",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "desktop",
+          "font_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "blocking_ms",
+          0.0
+        ],
+        [
+          "mobile",
+          "cls",
+          0.0
+        ],
+        [
+          "mobile",
+          "dom_elements",
+          21.0
+        ],
+        [
+          "mobile",
+          "fcp_ms",
+          32.0
+        ],
+        [
+          "mobile",
+          "lcp_ms",
+          32.0
+        ],
+        [
+          "mobile",
+          "load_ms",
+          19.0
+        ],
+        [
+          "mobile",
+          "ttfb_ms",
+          4.0
+        ],
+        [
+          "mobile",
+          "requests",
+          2.0
+        ],
+        [
+          "mobile",
+          "transfer_kb",
+          2.0
+        ],
+        [
+          "mobile",
+          "script_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "style_kb",
+          1.0
+        ],
+        [
+          "mobile",
+          "image_kb",
+          -0.0
+        ],
+        [
+          "mobile",
+          "font_kb",
+          -0.0
+        ]
+      ],
+      "url": "https://shop.example/pt.html"
+    }
+  ],
+  "template": "accessibility",
+  "upstream": []
+}

@@ -91,6 +91,27 @@ pub struct Suggestion {
     pub recommended: usize,
     pub signals: Vec<CitedSignal>,
     pub runs: Vec<CitedRun>,
+    #[serde(default)]
+    pub pages: Vec<CitedPage>,
+    #[serde(default)]
+    pub comparison: Vec<crate::tours::Compared>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CitedPage {
+    pub page: usize,
+    pub viewport: crate::designs::Viewport,
+    pub note: String,
+    pub item: Option<String>,
+    pub measure: Option<PageValue>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageValue {
+    pub name: String,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
@@ -157,7 +178,7 @@ pub struct Revised {
 pub enum Answer {
     Observed(Observed),
     Investigated(Investigated),
-    Suggested(Suggested),
+    Suggested(Suggested, Vec<crate::tours::Visited>),
     Designed(Designed, crate::designs::Page, Vec<database::queries::designs::NewVersion>),
     Revised(Revised, database::queries::designs::NewVersion),
 }
@@ -168,7 +189,7 @@ impl Answer {
         match self {
             Self::Observed(observed) => &observed.summary,
             Self::Investigated(investigated) => &investigated.summary,
-            Self::Suggested(suggested) => &suggested.summary,
+            Self::Suggested(suggested, _) => &suggested.summary,
             Self::Designed(designed, ..) => &designed.summary,
             Self::Revised(revised, _) => &revised.summary,
         }
@@ -258,18 +279,20 @@ pub fn parse(
             }
             Ok(Answer::Investigated(investigated))
         },
-        database::queries::analyses::Ask::Suggest(_) => {
+        database::queries::analyses::Ask::Suggest { .. } => {
             let suggested: Suggested = serde_json::from_str(json).map_err(mismatch)?;
             if suggested.suggestions.len() > SUGGESTIONS_MAX {
                 return Err(InvalidAnswer("the result has more than 5 suggestions"));
             }
             let cites_too_much = |suggestion: &Suggestion| {
-                suggestion.signals.len() > CITED_MAX || suggestion.runs.len() > CITED_MAX
+                suggestion.signals.len() > CITED_MAX
+                    || suggestion.runs.len() > CITED_MAX
+                    || suggestion.pages.len() > CITED_MAX
             };
             if suggested.suggestions.iter().any(cites_too_much) {
-                return Err(InvalidAnswer("a suggestion cites more than 8 signals or runs"));
+                return Err(InvalidAnswer("a suggestion cites more than 8 signals, runs or pages"));
             }
-            Ok(Answer::Suggested(suggested))
+            Ok(Answer::Suggested(suggested, rendering.visited))
         },
         database::queries::analyses::Ask::Design { .. } => {
             let designed: Designed = serde_json::from_str(json).map_err(mismatch)?;
@@ -397,7 +420,76 @@ fn revised_schema() -> serde_json::Value {
     })
 }
 
-fn suggested_schema() -> serde_json::Value {
+fn cited_page_schema(pages: usize) -> serde_json::Value {
+    let sizes = labels(
+        database::types::design::DesignViewport::ALL,
+        database::types::design::DesignViewport::label,
+    );
+    let measures = labels(
+        database::types::loops::PageMeasure::ALL,
+        database::types::loops::PageMeasure::label,
+    );
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["page", "viewport", "note", "item", "measure"],
+        "properties": {
+            "page": { "type": "integer", "minimum": 0, "maximum": pages - 1 },
+            "viewport": { "type": "string", "enum": sizes },
+            "note": { "type": "string" },
+            "item": { "anyOf": [{ "type": "null" }, { "type": "string" }] },
+            "measure": { "anyOf": [
+                { "type": "null" },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["name", "value"],
+                    "properties": {
+                        "name": { "type": "string", "enum": measures },
+                        "value": { "type": "number" }
+                    }
+                }
+            ] }
+        }
+    })
+}
+
+fn comparison_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "maxItems": crate::tours::COMPARED_MAX,
+        "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["aspect", "ours", "theirs"],
+            "properties": {
+                "aspect": { "type": "string" },
+                "ours": { "type": "string" },
+                "theirs": { "type": "string" }
+            }
+        }
+    })
+}
+
+fn suggested_schema(tour: &database::types::loops::Tour) -> serde_json::Value {
+    let mut schema = data_schema();
+    if tour.is_empty() {
+        return schema;
+    }
+    let suggestion = &mut schema["properties"]["suggestions"]["items"];
+    suggestion["properties"]["pages"] = serde_json::json!({
+        "type": "array",
+        "maxItems": CITED_MAX,
+        "items": cited_page_schema(tour.pages().len())
+    });
+    suggestion["properties"]["comparison"] = comparison_schema();
+    if let Some(required) = suggestion["required"].as_array_mut() {
+        required.extend(["pages".into(), "comparison".into()]);
+    }
+    schema
+}
+
+fn data_schema() -> serde_json::Value {
     let signal = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
@@ -530,7 +622,7 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
                 }
             })
         },
-        database::queries::analyses::Ask::Suggest(_) => suggested_schema(),
+        database::queries::analyses::Ask::Suggest { tour, .. } => suggested_schema(tour),
         database::queries::analyses::Ask::Design { .. } => designed_schema(),
         database::queries::analyses::Ask::Revise { .. } => revised_schema(),
     }

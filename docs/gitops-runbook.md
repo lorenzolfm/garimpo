@@ -172,6 +172,18 @@ above, or push again.
    - `/projects` lists the repo with the **managed in git** badge (or fails loudly if the GitHub App cannot see that repository).
    - Pushing a commit or opening a PR triggers a build with no UI configuration step, and `/projects` displays whether the repo's root flake has `checks.x86_64-linux`.
 
+### Turn On Its Loops
+
+A project starts without [loops](design/009-loops.md). Add them in the app, or from
+[a file](design/011-loop-templates.md#set-up-projects-from-a-file):
+
+```sh
+kubectl exec -i deploy/garimpo -c garimpo -- /proc/1/exe admin loops apply < loops.toml
+```
+
+It prints what it added and what it kept, and changes nothing that the project already has. Loops with
+pages wait until [a runner with a browser](analyst.md#pages-need-a-browser) runs.
+
 ### Remove or Disable a Repo
 
 1. Either delete its `[[projects]]` block from `projects.toml` (or set `enabled = false`), open a PR in `lorenzolfm/homelab`, and let Argo CD sync.

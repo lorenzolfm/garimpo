@@ -79,6 +79,7 @@ export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejecti
   [AnalysisRejectionReason.NO_DATA]: "no_data",
   [AnalysisRejectionReason.ALWAYS_FIRING]: "always_firing",
   [AnalysisRejectionReason.TOO_MANY]: "too_many",
+  [AnalysisRejectionReason.LACKS_TEMPLATE_EVIDENCE]: "lacks_template_evidence",
 };
 
 const ITEMS: Partial<Record<AnalysisItem, "probe" | "insight">> = {

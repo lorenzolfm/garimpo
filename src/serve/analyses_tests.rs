@@ -6,7 +6,7 @@ type ProjectAnalyses = crate::proto::project_analysis_service_client::ProjectAna
 >;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
+pub(super) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 const FINGERPRINT: &str = "0123456789abcdef";
 
 #[derive(Clone, Default)]
@@ -279,7 +279,7 @@ impl Bench {
     }
 
     pub(super) async fn lease(&self) -> garimpo_analyst::proto::AnalysisAssignment {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         let leased = self.analyst.clone().lease(request).await.unwrap().into_inner();
         leased.assignment.unwrap()
     }
@@ -510,7 +510,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
     let bench = Bench::enabled().await;
     bench.review().await;
     let lease = || async {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         bench.analyst.clone().lease(request).await.unwrap().into_inner().assignment
     };
     for attempt in 1..=3 {
@@ -562,7 +562,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
 async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     let claim = assignment.claim.unwrap();
@@ -597,7 +597,7 @@ async fn a_disabled_project_is_never_analyzed() {
     let observe = crate::proto::AnalysisKind::Observe;
     let refused = bench.request(observe, None).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     assert!(leased.assignment.is_none());
     assert_eq!(bench.latest().await.state(), crate::proto::AnalysisState::Queued);
@@ -721,7 +721,7 @@ async fn a_log_line_cannot_cause_a_write() {
 async fn the_runner_allows_exactly_the_tools_an_analysis_may_call() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let token = leased.assignment.unwrap().mcp_token;
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
@@ -759,7 +759,7 @@ async fn analysis_is_off_until_a_person_turns_it_on_and_stops_when_they_turn_it_
 
     assert_eq!(bench.set_enabled(true).await.unwrap(), 0);
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     assert_eq!(assignment.project_slug, "elo");

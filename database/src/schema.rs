@@ -338,6 +338,10 @@ pub mod sql_types {
     pub struct LoopName;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "loop_template"))]
+    pub struct LoopTemplate;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "loop_text"))]
     pub struct LoopText;
 
@@ -448,6 +452,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "outbox_kind"))]
     pub struct OutboxKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "page_measure"))]
+    pub struct PageMeasure;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "positive_bigint"))]
@@ -904,6 +912,7 @@ diesel::table! {
         cost_microusd -> Nullable<NonNegativeBigint>,
         page_url -> Nullable<ContextUrl>,
         revises_version_id -> Nullable<Int8>,
+        tour_json -> Jsonb,
     }
 }
 
@@ -1535,6 +1544,7 @@ diesel::table! {
     use super::sql_types::PositiveSmallint;
     use super::sql_types::PositiveBigint;
     use super::sql_types::ContextUrl;
+    use super::sql_types::LoopTemplate;
 
     loops (id) {
         id -> Int8,
@@ -1554,6 +1564,8 @@ diesel::table! {
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
         page_url -> Nullable<ContextUrl>,
+        template -> Nullable<LoopTemplate>,
+        tour_json -> Jsonb,
     }
 }
 
@@ -2306,6 +2318,30 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::ContextUrl;
+    use super::sql_types::LoopName;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::PageMeasure;
+
+    suggestion_pages (id) {
+        id -> Int8,
+        suggestion_id -> Int8,
+        position -> NonNegativeSmallint,
+        screen_id -> Int8,
+        url -> ContextUrl,
+        label -> LoopName,
+        is_competitor -> Bool,
+        note -> AnalystProse,
+        finding_json -> Nullable<Jsonb>,
+        measure -> Nullable<PageMeasure>,
+        cited_value -> Nullable<Float8>,
+        observed_value -> Nullable<Float8>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
     use super::sql_types::AnalystProse;
 
     suggestion_runs (suggestion_id, position) {
@@ -2339,6 +2375,7 @@ diesel::table! {
         series -> Nullable<AnalystSeries>,
         cited_value -> Float8,
         observed_value -> Float8,
+        points_json -> Jsonb,
     }
 }
 
@@ -2376,6 +2413,7 @@ diesel::table! {
         created_at -> Timestamptz,
         state_changed_at -> Timestamptz,
         chosen_version_id -> Nullable<Int8>,
+        comparison_json -> Jsonb,
     }
 }
 
@@ -2400,6 +2438,27 @@ diesel::table! {
         enabled -> Bool,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::DesignViewport;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::WebpImage;
+
+    tour_screens (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        analysis_id -> Int8,
+        page -> NonNegativeSmallint,
+        viewport -> DesignViewport,
+        width -> PositiveSmallint,
+        height -> PositiveSmallint,
+        image -> WebpImage,
+        captured_at -> Timestamptz,
     }
 }
 
@@ -2557,7 +2616,10 @@ diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
 diesel::joinable!(slots -> projects (project_id));
 diesel::joinable!(slots -> runs (run_id));
 diesel::joinable!(suggestion_events -> suggestions (suggestion_id));
+diesel::joinable!(suggestion_pages -> suggestions (suggestion_id));
+diesel::joinable!(suggestion_pages -> tour_screens (screen_id));
 diesel::joinable!(suggestion_runs -> runs (run_id));
 diesel::joinable!(suggestion_runs -> suggestions (suggestion_id));
 diesel::joinable!(suggestion_signals -> suggestions (suggestion_id));
 diesel::joinable!(targets -> projects (project_id));
+diesel::joinable!(tour_screens -> analyses (analysis_id));
