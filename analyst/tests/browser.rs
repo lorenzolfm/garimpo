@@ -170,3 +170,46 @@ async fn a_variant_never_reaches_the_network() {
         }
     }
 }
+
+#[tokio::test]
+#[ignore = "needs a Chrome: set GARIMPO_TEST_BROWSER to its path"]
+async fn a_visit_measures_a_page_and_lists_what_is_wrong() {
+    let mut chrome = Chrome::new("visit");
+    #[expect(clippy::disallowed_methods, reason = "the test runs the host's axe-core")]
+    let axe = std::env::var_os("GARIMPO_TEST_AXE");
+    if let Some(script) = &axe {
+        chrome.chrome = chrome.chrome.clone().with_axe(std::path::Path::new(script)).unwrap();
+    }
+    let site = site().await;
+    let seen = chrome.chrome.visit(&format!("{site}/shop")).await.unwrap();
+    assert_eq!(sizes(&seen.screens), [(1_280, 3_000), (390, 3_000)]);
+    assert!(seen.about.contains("Shop"), "{}", seen.about);
+
+    let measure = |viewport: &str, name: &str| {
+        let found = seen.measures.iter().find(|it| it.viewport == viewport && it.name == name);
+        found.unwrap_or_else(|| panic!("{viewport} {name}: {:?}", seen.measures)).value
+    };
+    for viewport in ["desktop", "mobile"] {
+        assert!(measure(viewport, "lcp_ms") > 0.0);
+        assert!(measure(viewport, "load_ms") >= measure(viewport, "ttfb_ms"));
+        assert!(measure(viewport, "transfer_kb") >= 1.0);
+        assert!(measure(viewport, "requests") >= 2.0);
+        assert!(measure(viewport, "dom_elements") > 5.0);
+    }
+
+    let has = |area: &str, part: &str| {
+        let said = |item: &garimpo_analyst::browser::Item| {
+            format!("{} {} {}", item.rule, item.element, item.detail).contains(part)
+        };
+        seen.items.iter().any(|item| item.area == area && said(item))
+    };
+    assert!(has("element", "Buy now"), "{:#?}", seen.items);
+    assert!(has("accessibility", "contrast"), "{:#?}", seen.items);
+    assert!(has("broken", "/none.png"), "{:#?}", seen.items);
+    assert!(has("security", "Content-Security-Policy"), "{:#?}", seen.items);
+    assert!(has("seo", "description"), "{:#?}", seen.items);
+    assert_eq!(has("accessibility", "html-has-lang"), axe.is_some(), "{:#?}", seen.items);
+
+    let gone = chrome.chrome.visit(&format!("{site}/gone")).await.unwrap_err();
+    assert_eq!(gone.to_string(), "the page answered 404");
+}

@@ -120,6 +120,32 @@ message LoopSettings {
   uint32 runs_per_week_max = 5;
   uint64 tokens_per_week_max = 6;
   optional string page_url = 7;
+  optional string template = 8;
+  repeated TourPage tour = 9;
+}
+
+enum LoopTemplateArea {
+  LOOP_TEMPLATE_AREA_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_AREA_PRODUCT = 1;
+  LOOP_TEMPLATE_AREA_GROWTH = 2;
+  LOOP_TEMPLATE_AREA_ENGINEERING = 3;
+}
+
+enum LoopTemplatePages {
+  LOOP_TEMPLATE_PAGES_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_PAGES_UNUSED = 1;
+  LOOP_TEMPLATE_PAGES_OPTIONAL = 2;
+  LOOP_TEMPLATE_PAGES_NEEDED = 3;
+  LOOP_TEMPLATE_PAGES_NEEDED_WITH_COMPETITORS = 4;
+  LOOP_TEMPLATE_PAGES_REDESIGNED = 5;
+}
+
+message LoopTemplate {
+  LoopTemplateArea area = 1;
+  string purpose = 2;
+  string evidence = 3;
+  LoopTemplatePages pages = 4;
+  LoopSettings settings = 5;
 }
 
 message LoopUse {
@@ -200,6 +226,40 @@ message SuggestionSignal {
   optional string series = 7;
   double cited_value = 8;
   double observed_value = 9;
+  repeated ChartPoint points = 10;
+}
+
+message ChartPoint {
+  int64 unix_seconds = 1;
+  double value = 2;
+}
+
+message PageItem {
+  string area = 1;
+  string element = 2;
+  string detail = 3;
+}
+
+message PageMeasure {
+  string name = 1;
+  double value = 2;
+}
+
+message SuggestionPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+  string note = 4;
+  DesignScreen screen = 5;
+  google.protobuf.Timestamp captured_at = 6;
+  optional PageItem item = 7;
+  optional PageMeasure measure = 8;
+}
+
+message ComparedRow {
+  string aspect = 1;
+  string ours = 2;
+  string theirs = 3;
 }
 
 message SuggestionRun {
@@ -312,6 +372,7 @@ message GetProjectLoopsResponse {
   repeated ContextItem context = 1;
   repeated Loop loops = 2;
   string project_public_id = 3;
+  repeated LoopTemplate templates = 4;
 }
 
 message GetLoopRequest {
@@ -343,6 +404,8 @@ message GetSuggestionResponse {
   bool being_started = 11;
   bool start_was_interrupted = 12;
   optional Design design = 13;
+  repeated SuggestionPage pages = 14;
+  repeated ComparedRow comparison = 15;
 }
 
 message AddContextItemRequest {

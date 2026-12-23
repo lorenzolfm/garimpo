@@ -1,4 +1,5 @@
 use std::io::BufRead as _;
+use std::io::Read as _;
 
 pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -17,6 +18,8 @@ commands:
   admin analyst create    make a pairing token for an analyst runner (--name <machine>)
   admin analyst list      list analyst runners
   admin analyst revoke    revoke an analyst runner (--name <machine>)
+  admin loops apply       add the loops and context of a TOML file (reads it from stdin), and
+                          change nothing that a project already has
   admin pairing-token create --machine <name> [--ttl <duration>] [--label <label>...]
                           [--accept <any-run | person-pushed | nothing>
                             | --accept-project <slug>...]
@@ -187,6 +190,7 @@ pub(crate) enum AdminCommand {
     RemovePasskeys,
     McpToken(McpTokenCommand),
     Analyst(AnalystCommand),
+    LoopsApply,
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
@@ -207,6 +211,7 @@ pub(crate) enum UsageError {
     MissingAnalystSubcommand,
     UnknownAnalystSubcommand,
     InvalidAnalystArguments(&'static str),
+    InvalidLoopsArguments,
     MissingPairingTokenSubcommand,
     UnknownPairingTokenSubcommand,
     InvalidPairingTokenArgs(&'static str),
@@ -248,6 +253,9 @@ impl std::fmt::Display for UsageError {
             },
             Self::InvalidMcpTokenArguments(reason) | Self::InvalidAnalystArguments(reason) => {
                 write!(f, "{reason}\n\n{USAGE}")
+            },
+            Self::InvalidLoopsArguments => {
+                write!(f, "expected 'admin loops apply', with the file on stdin\n\n{USAGE}")
             },
             Self::MissingAnalystSubcommand => write!(f, "missing analyst subcommand\n\n{USAGE}"),
             Self::UnknownAnalystSubcommand => write!(f, "unknown analyst subcommand\n\n{USAGE}"),
@@ -1283,6 +1291,8 @@ impl Command {
             ["admin", "analyst", rest @ ..] => {
                 Ok(Self::Admin(AdminCommand::Analyst(parse_analyst(rest)?)))
             },
+            ["admin", "loops", "apply"] => Ok(Self::Admin(AdminCommand::LoopsApply)),
+            ["admin", "loops", ..] => Err(UsageError::InvalidLoopsArguments),
             ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
             ["admin", "pairing-token", "create", rest @ ..] => {
                 let args = parse_pairing_token_create(rest)?;
@@ -2236,6 +2246,67 @@ const PASSWORD_LABEL: &str = "password: ";
 const MCP_TOKEN_LABEL: &str = "token: ";
 const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
 
+pub(crate) async fn admin_loops_apply(
+    settings: crate::environment::Settings,
+) -> Result<(), String> {
+    let projects = read_loops(std::io::stdin().lock())
+        .map_err(|error| format!("admin loops apply: {error}"))?;
+    let crate::environment::Settings { database_url, .. } = settings;
+    with_command_database(database_url, async |database, sessions, out| {
+        apply_loops(database, sessions, &projects, out).await
+    })
+    .await
+}
+
+fn read_loops(input: impl std::io::Read) -> Result<Vec<features::loops::setup::Project>, String> {
+    let limit = u64::try_from(features::loops::setup::FILE_BYTES_MAX + 1)
+        .unwrap_or_else(|error| unreachable!("a file of loops is 256 KiB: {error}"));
+    let mut file = String::new();
+    input.take(limit).read_to_string(&mut file).map_err(|error| format!("stdin: {error}"))?;
+    features::loops::setup::parse(&file).map_err(|error| error.to_string())
+}
+
+async fn apply_loops(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    projects: &[features::loops::setup::Project],
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    ensure_no_pending_migrations(sessions).await?;
+    let pool = database.pool();
+    let mut skipped = Vec::new();
+    for project in projects {
+        let slug = project.slug.as_str();
+        let applying = features::loops::setup::apply(&pool, project);
+        let outcome = database::within(database::Budget::of(1), applying)
+            .await
+            .map_err(|error| format!("admin loops apply: {slug}: {error}"))?;
+        let applied = match outcome {
+            features::loops::setup::ApplyOutcome::Applied(applied) => applied,
+            features::loops::setup::ApplyOutcome::ProjectNotFound => {
+                skipped.push(format!("no project has the slug '{slug}'"));
+                continue;
+            },
+            features::loops::setup::ApplyOutcome::TooMany => {
+                skipped.push(format!("'{slug}' would have more than 20 loops or context items"));
+                continue;
+            },
+        };
+        let lines = applied
+            .added
+            .iter()
+            .map(|name| format!("{slug}: added {name}\n"))
+            .chain(applied.kept.iter().map(|name| format!("{slug}: kept {name}\n")));
+        out.write_all(lines.collect::<String>().as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|error| format!("admin loops apply: {error}"))?;
+    }
+    if skipped.is_empty() {
+        return Ok(());
+    }
+    Err(format!("admin loops apply: skipped a project: {}", skipped.join("; ")))
+}
+
 pub(crate) async fn admin_analyst(
     settings: crate::environment::Settings,
     command: AnalystCommand,
@@ -3130,6 +3201,73 @@ mod tests {
         assert!(shown.contains("desk state=unpaired (until "), "{shown}");
         assert!(shown.contains("revoked analyst 'desk'\n"), "{shown}");
         assert!(shown.contains("desk state=revoked ("), "{shown}");
+    }
+
+    #[test]
+    fn admin_loops_takes_only_apply() {
+        assert_eq!(
+            parse(&["admin", "loops", "apply"]),
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::LoopsApply))
+        );
+        for refused in [&["admin", "loops"][..], &["admin", "loops", "apply", "loops.toml"]] {
+            let error = parse(refused).unwrap_err();
+            assert_eq!(error, crate::commands::UsageError::InvalidLoopsArguments);
+        }
+    }
+
+    #[test]
+    fn the_loops_of_the_public_projects_fit_their_templates() {
+        let file = include_str!("../examples/loops/public.toml");
+        let projects = crate::commands::read_loops(file.as_bytes()).unwrap();
+        let slugs: Vec<&str> = projects.iter().map(|project| project.slug.as_str()).collect();
+        assert_eq!(slugs, ["garimpo", "lune", "elo", "serialmint"]);
+        assert!(projects.iter().all(|project| !project.loops.is_empty()));
+        let too_long = "#".repeat(features::loops::setup::FILE_BYTES_MAX + 1);
+        assert!(crate::commands::read_loops(too_long.as_bytes()).unwrap_err().contains("256 KiB"));
+    }
+
+    #[tokio::test]
+    async fn admin_loops_apply_adds_what_is_missing_and_changes_nothing_else() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let apply = async |file: &str| {
+            let projects = crate::commands::read_loops(file.as_bytes()).unwrap();
+            let mut out = Writes(Vec::new());
+            let applied =
+                crate::commands::apply_loops(&database, &sessions, &projects, &mut out).await;
+            (applied, String::from_utf8(out.0.concat()).unwrap())
+        };
+        client
+            .batch_execute(
+                "INSERT INTO projects (public_id, slug, github_owner, github_repo, github_repo_id,
+                     installation_id, default_branch, visibility, trusted_authors_only,
+                     trusted_authors, allow_forks, default_labels, enabled, created_at, updated_at)
+                 VALUES (uuidv7(), 'elo', 'acme', 'elo', 1, 1, 'main', 'private', false, '{}',
+                     false, '{}', true, now(), now())",
+            )
+            .await
+            .unwrap();
+        let file = "[[projects]]
+            slug = 'nothing'
+            [[projects]]
+            slug = 'elo'
+            [[projects.context]]
+            kind = 'note'
+            title = 'Tone'
+            body = 'Plain.'
+            [[projects.loops]]
+            template = 'ci-speed'";
+        let (skipped, shown) = apply(file).await;
+        let skipped = skipped.unwrap_err();
+        assert!(skipped.ends_with("no project has the slug 'nothing'"), "{skipped}");
+        assert_eq!(shown, "elo: added context 'Tone'\nelo: added loop 'CI speed'\n");
+
+        client.execute("UPDATE loops SET runs_per_week_max = 7", &[]).await.unwrap();
+        let more = format!("{file}\n[[projects.loops]]\ntemplate = 'code-health'");
+        let (_, shown) = apply(&more).await;
+        let kept = "elo: kept context 'Tone'\nelo: kept loop 'CI speed'\n";
+        assert_eq!(shown, format!("elo: added loop 'Code health'\n{kept}"));
+        let runs = "SELECT runs_per_week_max::int4 FROM loops WHERE name = 'CI speed'";
+        assert_eq!(client.query_one(runs, &[]).await.unwrap().get::<_, i32>(0), 7);
     }
 
     #[tokio::test]

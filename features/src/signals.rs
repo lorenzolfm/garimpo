@@ -956,6 +956,7 @@ pub async fn list_signals(
 pub const BACKTEST_SECONDS: u32 = WINDOW_SECONDS_MAX;
 const BACKTEST_STEP: std::num::NonZeroU32 = std::num::NonZeroU32::new(3_600).unwrap();
 const BACKTEST_TRACE_SAMPLES: u32 = 14;
+pub const CHART_POINTS_MAX: usize = 60;
 const BACKTEST_SERIES_MAX: u32 = 500;
 
 const _: () = assert!(BACKTEST_SECONDS / BACKTEST_STEP.get() < POINTS_PER_SERIES_MAX);
@@ -978,6 +979,22 @@ fn cited_series<'a>(
     });
     let only = matching.next()?;
     matching.next().is_none().then_some(only)
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Measurement {
+    pub value: Option<f64>,
+    pub points: Vec<(i64, f64)>,
+}
+
+fn thinned(series: &sentinel::sources::Series) -> Vec<(i64, f64)> {
+    let points: Vec<(i64, f64)> =
+        series.points.iter().copied().filter(|(_, value)| value.is_finite()).collect();
+    let every = points.len().div_ceil(CHART_POINTS_MAX).max(1);
+    let skipped = points.len().saturating_sub(1) % every;
+    let thinned: Vec<(i64, f64)> = points.into_iter().skip(skipped).step_by(every).collect();
+    assert!(thinned.len() <= CHART_POINTS_MAX);
+    thinned
 }
 
 fn count_of(items: usize) -> f64 {
@@ -1009,10 +1026,10 @@ pub async fn measure_again(
     garimpo: Garimpo<'_>,
     project_id: database::types::ProjectId,
     citation: Citation<'_>,
-) -> Result<Outcome<Option<f64>>, database::Error> {
+) -> Result<Outcome<Measurement>, database::Error> {
     let Citation { result, measure, series } = citation;
     if !measure.measures(result.kind) {
-        return Ok(Outcome::Read(None));
+        return Ok(Outcome::Read(Measurement::default()));
     }
     let window = Window {
         start: result.window_start.to_offset(time::UtcOffset::UTC),
@@ -1023,6 +1040,7 @@ pub async fn measure_again(
     let kind = SignalKind::of(result.kind);
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, feed).await?);
     let place = grounds.place(window);
+    let mut points = Vec::new();
     let value = match kind {
         SignalKind::Metrics => {
             let step = result
@@ -1034,7 +1052,9 @@ pub async fn measure_again(
             let scoped = or_refuse!(scope.scope(&result.query, window.seconds()));
             let limit = u32::from(SERIES_MAX) + 1;
             let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
-            cited_series(&found, series).and_then(|series| measured(series, measure))
+            let cited = cited_series(&found, series);
+            points = cited.map_or_default(thinned);
+            cited.and_then(|series| measured(series, measure))
         },
         SignalKind::Logs => {
             let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&result.query)));
@@ -1059,7 +1079,7 @@ pub async fn measure_again(
             }
         },
     };
-    Ok(Outcome::Read(value))
+    Ok(Outcome::Read(Measurement { value, points }))
 }
 
 impl SignalKind {

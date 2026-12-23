@@ -178,11 +178,11 @@ impl DataSources {
 #[tonic::async_trait]
 impl crate::grpc::whole::public::DataSourcesService for DataSources {
     const CONNECT_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CHECK_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const UPDATE_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const DISCONNECT_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const SUGGEST_MAPPING_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const SUGGEST_MAPPING_TRANSACTIONS: database::Budget = database::Budget::of(3);
 
     async fn connect(
         &self,

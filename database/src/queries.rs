@@ -48,6 +48,7 @@ pub mod schedules;
 pub mod sentinel;
 pub mod signal_queries;
 pub mod suggestions;
+pub mod tours;
 
 fn retried_on(error: crate::Error, constraints: &[&str]) -> crate::Error {
     match error {

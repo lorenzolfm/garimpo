@@ -1,13 +1,13 @@
 const PAGE: &str = "https://shop.example/pans";
 
-struct FakeBrowser {
-    is_offline: bool,
+pub(super) struct FakeBrowser {
+    pub(super) is_offline: bool,
     contrast_fails: bool,
     visited: std::sync::Mutex<Vec<String>>,
 }
 
 impl FakeBrowser {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             is_offline: false,
             contrast_fails: false,
@@ -16,11 +16,11 @@ impl FakeBrowser {
     }
 }
 
-fn webp(mark: u8) -> Vec<u8> {
+pub(super) fn webp(mark: u8) -> Vec<u8> {
     [b"RIFF\x05\0\0\0WEBP".as_slice(), &[mark]].concat()
 }
 
-fn screens(mark: u8) -> Vec<garimpo_analyst::proto::RenderedScreen> {
+pub(super) fn screens(mark: u8) -> Vec<garimpo_analyst::proto::RenderedScreen> {
     [
         (garimpo_analyst::proto::DesignViewport::Desktop, 1_280, 800),
         (garimpo_analyst::proto::DesignViewport::Mobile, 390, 844),
@@ -58,6 +58,42 @@ impl garimpo_analyst::browser::Browser for FakeBrowser {
                     screens: screens(1),
                 },
                 outline: "h1: Pans".to_owned(),
+            })
+        })
+    }
+
+    fn visit<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> garimpo_analyst::browser::Rendering<'a, garimpo_analyst::browser::Seen> {
+        Box::pin(async move {
+            self.visited.lock().unwrap().push(url.to_owned());
+            if self.is_offline {
+                return Err(garimpo_analyst::browser::Error::PageStatus(503));
+            }
+            let item = |area: &str, rule: &str, element: &str, detail: &str| {
+                garimpo_analyst::browser::Item {
+                    area: area.to_owned(),
+                    rule: rule.to_owned(),
+                    element: element.to_owned(),
+                    detail: detail.to_owned(),
+                }
+            };
+            let measure = |viewport, name: &str, value| {
+                let name = name.to_owned();
+                garimpo_analyst::browser::Measure { viewport, name, value }
+            };
+            Ok(garimpo_analyst::browser::Seen {
+                items: vec![
+                    item("element", "button", "<button.buy> \"Buy\"", "at 10,20"),
+                    item("accessibility", "color-contrast", "<p.hint>", "has 2:1, needs 4.5:1"),
+                ],
+                measures: vec![
+                    measure("desktop", "lcp_ms", 900.0),
+                    measure("mobile", "lcp_ms", 4_200.0),
+                ],
+                about: "title: Pans".to_owned(),
+                screens: screens(3),
             })
         })
     }
@@ -393,7 +429,7 @@ async fn a_version_that_fails_its_accessibility_checks_cannot_be_picked() {
 async fn a_design_waits_for_a_runner_that_draws_and_takes_only_static_pages() {
     let bench = Bench::start().await;
     bench.loops.run(&bench.loop_id).await.unwrap();
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.loops.analyses.analyst.clone().lease(request).await.unwrap();
     assert!(leased.into_inner().assignment.is_none());
     assert_eq!(bench.loops.pause(&bench.loop_id, true).await, 1);

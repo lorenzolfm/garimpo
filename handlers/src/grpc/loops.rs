@@ -155,6 +155,46 @@ fn proto_settings(found: &database::queries::loops::Loop) -> crate::proto::LoopS
         tokens_per_week_max: u64::try_from(*found.tokens_per_week_max)
             .unwrap_or_else(|_| unreachable!("a budget is positive")),
         page_url: found.page_url.as_ref().map(|url| url.as_str().to_owned()),
+        template: found.template.as_ref().map(|template| template.as_str().to_owned()),
+        tour: crate::grpc::analyses::proto_tour(&found.tour),
+    }
+}
+
+fn proto_template(template: &features::loops::templates::Template) -> crate::proto::LoopTemplate {
+    let area = match template.area {
+        features::loops::templates::Area::Product => crate::proto::LoopTemplateArea::Product,
+        features::loops::templates::Area::Growth => crate::proto::LoopTemplateArea::Growth,
+        features::loops::templates::Area::Engineering => {
+            crate::proto::LoopTemplateArea::Engineering
+        },
+    };
+    let pages = match template.pages {
+        features::loops::templates::Pages::Unused => crate::proto::LoopTemplatePages::Unused,
+        features::loops::templates::Pages::Optional => crate::proto::LoopTemplatePages::Optional,
+        features::loops::templates::Pages::Needed => crate::proto::LoopTemplatePages::Needed,
+        features::loops::templates::Pages::NeededWithCompetitors => {
+            crate::proto::LoopTemplatePages::NeededWithCompetitors
+        },
+        features::loops::templates::Pages::Redesigned => {
+            crate::proto::LoopTemplatePages::Redesigned
+        },
+    };
+    crate::proto::LoopTemplate {
+        area: area.into(),
+        purpose: template.purpose.to_owned(),
+        evidence: template.evidence.to_owned(),
+        pages: pages.into(),
+        settings: Some(crate::proto::LoopSettings {
+            name: template.name.to_owned(),
+            objective: template.objective.to_owned(),
+            cadence: proto_cadence(template.cadence).into(),
+            reads: template.reads.iter().map(|read| proto_read(*read).into()).collect(),
+            runs_per_week_max: crate::grpc::analyses::unsigned(template.runs_per_week_max.into()),
+            tokens_per_week_max: template.tokens_per_week_max.unsigned_abs(),
+            page_url: None,
+            template: Some(template.slug.to_owned()),
+            tour: Vec::new(),
+        }),
     }
 }
 
@@ -229,6 +269,46 @@ fn proto_signal(
         series: signal.series.as_ref().map(|series| series.as_str().to_owned()),
         cited_value: signal.cited_value,
         observed_value: signal.observed_value,
+        points: proto_points(&signal.points_json),
+    }
+}
+
+fn proto_points(points: &serde_json::Value) -> Vec<crate::proto::ChartPoint> {
+    let points = points.as_array().map_or(&[][..], Vec::as_slice);
+    points
+        .iter()
+        .filter_map(|point| {
+            Some(crate::proto::ChartPoint {
+                unix_seconds: point.get(0)?.as_i64()?,
+                value: point.get(1)?.as_f64()?,
+            })
+        })
+        .collect()
+}
+
+fn proto_page(page: &database::queries::tours::PageEvidence) -> crate::proto::SuggestionPage {
+    let item = page.finding_json.as_ref().map(features::tours::Item::stored);
+    crate::proto::SuggestionPage {
+        url: page.url.as_str().to_owned(),
+        label: page.label.as_str().to_owned(),
+        is_competitor: page.is_competitor,
+        note: page.note.as_str().to_owned(),
+        screen: Some(crate::proto::DesignScreen {
+            public_id: page.screen_public_id.to_string(),
+            viewport: proto_viewport(page.viewport).into(),
+            width: crate::grpc::analyses::unsigned((*page.width).into()),
+            height: crate::grpc::analyses::unsigned((*page.height).into()),
+        }),
+        captured_at: Some(crate::grpc::timestamp(page.captured_at)),
+        item: item.map(|item| crate::proto::PageItem {
+            area: item.area.label().to_owned(),
+            element: item.element,
+            detail: item.detail,
+        }),
+        measure: page.measured().map(|measured| crate::proto::PageMeasure {
+            name: measured.measure.label().to_owned(),
+            value: measured.observed,
+        }),
     }
 }
 
@@ -437,6 +517,15 @@ fn proto_detail(
         being_started: handoff.is_some_and(|until| until > at),
         start_was_interrupted: handoff.is_some_and(|until| until <= at),
         design: detail.design.as_ref().map(|design| proto_design(detail, design, base_url)),
+        pages: detail.pages.iter().map(proto_page).collect(),
+        comparison: features::tours::stored_comparison(&suggestion.comparison_json)
+            .into_iter()
+            .map(|row| crate::proto::ComparedRow {
+                aspect: row.aspect,
+                ours: row.ours,
+                theirs: row.theirs,
+            })
+            .collect(),
     }
 }
 
@@ -480,6 +569,31 @@ fn parse_reads(
     Ok(reads)
 }
 
+fn parse_template(
+    raw: Option<String>,
+) -> Result<Option<database::types::loops::LoopTemplate>, tonic::Status> {
+    let template: Option<database::types::loops::LoopTemplate> = parse_optional("template", raw)?;
+    let is_known = |slug: &str| features::loops::templates::find(slug).is_some();
+    if template.as_ref().is_some_and(|template| !is_known(template.as_str())) {
+        return Err(crate::grpc::analyses::invalid("template", "no template has this name"));
+    }
+    Ok(template)
+}
+
+fn parse_tour(
+    raw: Vec<crate::grpc::whole::public::TourPage>,
+) -> Result<database::types::loops::Tour, tonic::Status> {
+    let mut pages = Vec::with_capacity(raw.len());
+    for page in raw {
+        pages.push(database::types::loops::TourPage {
+            url: parse("tour.url", &page.url)?,
+            label: parse("tour.label", &page.label)?,
+            is_competitor: page.is_competitor,
+        });
+    }
+    pages.try_into().map_err(|error| crate::grpc::analyses::invalid("tour", error))
+}
+
 fn parse_settings(
     raw: crate::grpc::whole::public::LoopSettings,
 ) -> Result<database::queries::loops::LoopSettings, tonic::Status> {
@@ -517,7 +631,15 @@ fn parse_settings(
         runs_per_week_max: runs,
         tokens_per_week_max: tokens,
         page_url: parse_optional("page_url", raw.page_url)?,
+        template: parse_template(raw.template)?,
+        tour: parse_tour(raw.tour)?,
     };
+    if settings.page_url.is_some() && !settings.tour.is_empty() {
+        return Err(crate::grpc::analyses::invalid(
+            "tour",
+            "a loop either redesigns one page or visits pages",
+        ));
+    }
     if !settings.has_evidence() {
         return Err(crate::grpc::analyses::invalid(
             "reads",
@@ -708,15 +830,17 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
         "runs_per_week_max": raw.runs_per_week_max,
         "tokens_per_week_max": raw.tokens_per_week_max,
         "page_url": raw.page_url,
+        "template": raw.template,
+        "tour": raw.tour.iter().map(|page| page.url.as_str()).collect::<Vec<&str>>(),
     })
 }
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::LoopsService for Loops {
-    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const GET_PROJECT_LOOPS_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const GET_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(2);
-    const GET_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_PROJECT_LOOPS_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const ADD_CONTEXT_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REMOVE_CONTEXT_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const CREATE_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -726,7 +850,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     const START_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const DISMISS_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REFLECT_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
-    const GET_DESIGN_SCREEN_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const GET_DESIGN_SCREEN_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const COMMENT_ON_DESIGN_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REMOVE_DESIGN_COMMENT_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const REVISE_DESIGN_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -785,6 +909,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             loops: found.loops.iter().map(proto_loop).collect(),
             context: found.context.into_iter().map(proto_context).collect(),
             project_public_id: found.project.public_id.to_string(),
+            templates: features::loops::templates::ALL.iter().map(proto_template).collect(),
         }))
     }
 

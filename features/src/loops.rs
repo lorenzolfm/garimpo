@@ -1,4 +1,6 @@
 pub mod brief;
+pub mod setup;
+pub mod templates;
 
 pub const BUDGET_WINDOW: time::Duration = time::Duration::days(7);
 pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2;
@@ -286,9 +288,11 @@ pub fn spent(
 }
 
 fn look(found: &database::queries::loops::Loop) -> database::queries::analyses::Ask {
-    found.page_url.clone().map_or(database::queries::analyses::Ask::Suggest(found.id), |page| {
-        database::queries::analyses::Ask::Design { loop_id: found.id, page }
-    })
+    let loop_id = found.id;
+    match found.page_url.clone() {
+        Some(page) => database::queries::analyses::Ask::Design { loop_id, page },
+        None => database::queries::analyses::Ask::Suggest { loop_id, tour: found.tour.clone() },
+    }
 }
 
 async fn enqueue(
