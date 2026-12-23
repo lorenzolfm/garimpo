@@ -71,20 +71,21 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
       requestedJobId !== null && jobs.some((job) => job.id === requestedJobId.toString())
         ? requestedJobId.toString()
         : null;
-    const mutations = jobs.some((job) => job.kind === "mutation")
-      ? await mutationReports({ oneofKind: "runId", runId }, url, session.token).catch((caught) => {
-          console.error("ListMutationJobs failed", caught);
-          return [];
-        })
-      : [];
     const runPublicId = response.run.publicId ?? null;
-    const stepArtifacts: StepArtifactView[] =
+    const [mutations, stepArtifacts] = await Promise.all([
+      jobs.some((job) => job.kind === "mutation")
+        ? mutationReports({ oneofKind: "runId", runId }, url, session.token).catch((caught) => {
+            console.error("ListMutationJobs failed", caught);
+            return [];
+          })
+        : [],
       runPublicId !== null && runPublicId.length > 0
-        ? await listRunStepArtifacts(runPublicId, jobs, session.token).catch((caught) => {
+        ? listRunStepArtifacts(runPublicId, jobs, session.token).catch((caught) => {
             console.error("ListArtifacts(step_artifact) failed:", caught);
             return [] as StepArtifactView[];
           })
-        : [];
+        : ([] as StepArtifactView[]),
+    ]);
     return {
       initialJobId,
       mutations,

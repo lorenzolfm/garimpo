@@ -1390,7 +1390,11 @@ consecutive_failures = 1
     .unwrap();
     let tests = database::within(
         database::Budget::of(1),
-        features::sentinel::signals::load(&database.pool(), Some(&config), true),
+        features::sentinel::signals::load(
+            &database.pool(),
+            Some(&config),
+            features::sentinel::signals::Scope::All,
+        ),
     )
     .await
     .unwrap();

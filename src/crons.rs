@@ -120,7 +120,7 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
 
 pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
-    std::time::Duration::from_mins(15),
+    std::time::Duration::from_mins(5),
     std::time::Duration::from_mins(2),
     database::Budget::of(3),
     |context, _stop| {
@@ -128,10 +128,16 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
             let Some(runtime) = context.sentinel else {
                 return Ok(crate::cron::JobEnd::Finished);
             };
-            let summary = match runtime.run_sweep(&context.database.pool()).await {
+            let pool = context.database.pool();
+            let sweep = runtime.run_sweep(&pool, features::sentinel::Trigger::Schedule);
+            let summary = match sweep.await {
                 Ok(summary) => summary,
                 Err(features::sentinel::SweepError::AlreadyRunning) => {
                     tracing::info!("skipping scheduled sentinel sweep because one is running");
+                    return Ok(crate::cron::JobEnd::Finished);
+                },
+                Err(features::sentinel::SweepError::Paused) => {
+                    tracing::info!("skipping scheduled sentinel sweep because sentinel is paused");
                     return Ok(crate::cron::JobEnd::Finished);
                 },
                 Err(error) => return Err(error.into()),
@@ -139,12 +145,15 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
             tracing::info!(
                 findings_observed = summary.findings_observed,
                 probe_failures = summary.probe_failures,
+                slow = summary.slow,
+                refused_by_budget = summary.refusals.values().sum::<u32>(),
                 opened = summary.tally.opened,
                 commented = summary.tally.commented,
                 reopened = summary.tally.reopened,
                 quieted = summary.tally.quieted,
                 kept = summary.tally.kept,
                 held = summary.tally.held,
+                waiting = summary.tally.waiting,
                 "completed sentinel sweep"
             );
             Ok(crate::cron::JobEnd::Finished)

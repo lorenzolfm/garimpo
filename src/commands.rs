@@ -57,8 +57,14 @@ commands:
                           list the machines that can or could publish builds
   admin cache machine revoke <name>
                           refuse a machine's uploads and stop serving its builds
-  sentinel sweep [--act] [--bodies]
-                          run one Sentinel sweep against Grafana and GitHub
+  admin sentinel status   print whether Sentinel is paused, its last sweeps and what waits
+  admin sentinel pause [--reason <text>]
+                          stop Sentinel: no sweep, no suggestion and no write to GitHub
+  admin sentinel resume   let Sentinel sweep again
+  admin sentinel list     list the suggestions that wait for a person
+  admin sentinel file <fingerprint>
+                          file the finding's suggestion on GitHub
+  sentinel sweep          print what one Sentinel sweep would suggest, and change nothing
   --version               print garimpo version
   --help                  show this help message";
 
@@ -76,7 +82,16 @@ pub(crate) enum Command {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SentinelCommand {
-    Sweep(garimpo::sentinel::sweep::Options),
+    Sweep,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AdminSentinelCommand {
+    Status,
+    Pause { reason: database::types::NonEmptyText },
+    Resume,
+    List,
+    File { fingerprint: database::types::sentinel::SentinelFingerprint },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +206,7 @@ pub(crate) enum AdminCommand {
     McpToken(McpTokenCommand),
     Analyst(AnalystCommand),
     LoopsApply,
+    Sentinel(AdminSentinelCommand),
     PairingToken(PairingTokenCommand),
     Worker(WorkerCommand),
     Insight(InsightCommand),
@@ -212,6 +228,7 @@ pub(crate) enum UsageError {
     UnknownAnalystSubcommand,
     InvalidAnalystArguments(&'static str),
     InvalidLoopsArguments,
+    InvalidAdminSentinelArguments(&'static str),
     MissingPairingTokenSubcommand,
     UnknownPairingTokenSubcommand,
     InvalidPairingTokenArgs(&'static str),
@@ -226,7 +243,7 @@ pub(crate) enum UsageError {
     InvalidCacheArgs(&'static str),
     MissingSentinelSubcommand,
     UnknownSentinelSubcommand,
-    InvalidSentinelSweepArgs(&'static str),
+    InvalidSentinelSweepArgs,
 }
 
 impl std::fmt::Display for UsageError {
@@ -253,6 +270,9 @@ impl std::fmt::Display for UsageError {
             },
             Self::InvalidMcpTokenArguments(reason) | Self::InvalidAnalystArguments(reason) => {
                 write!(f, "{reason}\n\n{USAGE}")
+            },
+            Self::InvalidAdminSentinelArguments(reason) => {
+                write!(f, "invalid arguments for 'admin sentinel': {reason}\n\n{USAGE}")
             },
             Self::InvalidLoopsArguments => {
                 write!(f, "expected 'admin loops apply', with the file on stdin\n\n{USAGE}")
@@ -293,8 +313,8 @@ impl std::fmt::Display for UsageError {
             Self::UnknownSentinelSubcommand => {
                 write!(f, "unknown sentinel subcommand\n\n{USAGE}")
             },
-            Self::InvalidSentinelSweepArgs(reason) => {
-                write!(f, "invalid arguments for 'sentinel sweep': {reason}\n\n{USAGE}")
+            Self::InvalidSentinelSweepArgs => {
+                write!(f, "'sentinel sweep' takes no argument\n\n{USAGE}")
             },
         }
     }
@@ -1255,20 +1275,34 @@ fn parse_cache_machine(args: &[&str]) -> Result<CacheCommand, UsageError> {
     Ok(CacheCommand::Machine(command))
 }
 
-fn parse_sentinel_sweep(args: &[&str]) -> Result<garimpo::sentinel::sweep::Options, UsageError> {
-    let mut options = garimpo::sentinel::sweep::Options::default();
-    for &flag in args {
-        let slot = match flag {
-            "--act" => &mut options.act,
-            "--bodies" => &mut options.bodies,
-            _ => return Err(UsageError::InvalidSentinelSweepArgs("unknown flag")),
-        };
-        if *slot {
-            return Err(UsageError::InvalidSentinelSweepArgs("flag given twice"));
-        }
-        *slot = true;
+const PAUSE_REASON_DEFAULT: &str = "paused from the command line";
+
+fn parse_admin_sentinel(args: &[&str]) -> Result<AdminSentinelCommand, UsageError> {
+    let refused = UsageError::InvalidAdminSentinelArguments;
+    let pause = |reason: &str| {
+        let reason = reason.trim();
+        let fits = reason.chars().count()
+            <= features::sentinel::suggestions::PAUSE_REASON_CHARS_MAX
+            && !reason.chars().any(char::is_control);
+        database::types::NonEmptyText::try_from(reason.to_owned())
+            .ok()
+            .filter(|_| fits)
+            .map(|reason| AdminSentinelCommand::Pause { reason })
+            .ok_or(refused("the reason must be 1 to 256 characters on one line"))
+    };
+    match args {
+        ["status"] => Ok(AdminSentinelCommand::Status),
+        ["pause"] => pause(PAUSE_REASON_DEFAULT),
+        ["pause", "--reason", reason] => pause(reason),
+        ["resume"] => Ok(AdminSentinelCommand::Resume),
+        ["list"] => Ok(AdminSentinelCommand::List),
+        ["file", fingerprint] => {
+            database::types::sentinel::SentinelFingerprint::parse((*fingerprint).to_owned())
+                .map(|fingerprint| AdminSentinelCommand::File { fingerprint })
+                .map_err(|_| refused("a fingerprint is 16 lowercase hexadecimal digits"))
+        },
+        _ => Err(refused("expected status, pause, resume, list or file <fingerprint>")),
     }
-    Ok(options)
 }
 
 impl Command {
@@ -1292,6 +1326,9 @@ impl Command {
                 Ok(Self::Admin(AdminCommand::Analyst(parse_analyst(rest)?)))
             },
             ["admin", "loops", "apply"] => Ok(Self::Admin(AdminCommand::LoopsApply)),
+            ["admin", "sentinel", rest @ ..] => {
+                Ok(Self::Admin(AdminCommand::Sentinel(parse_admin_sentinel(rest)?)))
+            },
             ["admin", "loops", ..] => Err(UsageError::InvalidLoopsArguments),
             ["admin", "pairing-token"] => Err(UsageError::MissingPairingTokenSubcommand),
             ["admin", "pairing-token", "create", rest @ ..] => {
@@ -1347,9 +1384,8 @@ impl Command {
                 }
             },
             ["sentinel"] => Err(UsageError::MissingSentinelSubcommand),
-            ["sentinel", "sweep", rest @ ..] => {
-                Ok(Self::Sentinel(SentinelCommand::Sweep(parse_sentinel_sweep(rest)?)))
-            },
+            ["sentinel", "sweep"] => Ok(Self::Sentinel(SentinelCommand::Sweep)),
+            ["sentinel", "sweep", ..] => Err(UsageError::InvalidSentinelSweepArgs),
             ["sentinel", _, ..] => Err(UsageError::UnknownSentinelSubcommand),
             [command, rest @ ..] => {
                 let command = match *command {
@@ -1377,13 +1413,18 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
     out.flush()
 }
 
+fn read_sentinel_config(path: &std::path::Path) -> Result<sentinel::config::Config, String> {
+    let named =
+        |error: &dyn std::fmt::Display| format!("SENTINEL_CONFIG={}: {error}", path.display());
+    let text =
+        read_bounded(path, sentinel::config::CONFIG_BYTES_MAX).map_err(|error| named(&error))?;
+    sentinel::config::parse(&text).map_err(|error| named(&error))
+}
+
 pub(crate) fn build_configured_sentinel(
     settings: &crate::environment::SentinelSettings,
 ) -> Result<garimpo::sentinel::service::Configured, String> {
-    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
-    let config = sentinel::config::parse(&text)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = read_sentinel_config(&settings.config)?;
     let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
     let grafana = garimpo::sentinel::http::Client::new_with_tls(
         settings.grafana_url.clone(),
@@ -1448,12 +1489,8 @@ pub(crate) fn build_configured_sentinel(
 
 pub(crate) async fn sentinel_sweep(
     settings: crate::environment::SentinelSettings,
-    options: garimpo::sentinel::sweep::Options,
 ) -> Result<std::process::ExitCode, String> {
-    let text = read_bounded(&settings.config, sentinel::config::CONFIG_BYTES_MAX)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
-    let config = sentinel::config::parse(&text)
-        .map_err(|error| format!("SENTINEL_CONFIG={}: {error}", settings.config.display()))?;
+    let config = read_sentinel_config(&settings.config)?;
     let mut tls = garimpo::github::client::SharedTls::new(settings.ca_cert_file.as_deref());
     let grafana = garimpo::sentinel::http::Client::new_with_tls(
         settings.grafana_url,
@@ -1533,7 +1570,7 @@ pub(crate) async fn sentinel_sweep(
     let mut out = std::io::stdout();
     let sweep_result = Box::pin(database::within(
         database::Budget::of(1),
-        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, options, &mut out),
+        garimpo::sentinel::sweep::sweep(&config, &clients, &mut budget, now, &mut out),
     ))
     .await
     .map_err(|error| format!("sentinel sweep: {error}"));
@@ -2246,6 +2283,130 @@ const PASSWORD_LABEL: &str = "password: ";
 const MCP_TOKEN_LABEL: &str = "token: ";
 const MCP_TOKEN_NAME_TAKEN: &str = "admin mcp-token create: an active token has that name already";
 
+pub(crate) async fn admin_sentinel(
+    settings: crate::environment::Settings,
+    command: AdminSentinelCommand,
+) -> Result<(), String> {
+    let crate::environment::Settings { database_url, sentinel, .. } = settings;
+    let config = sentinel.map(|sentinel| sentinel.config);
+    with_command_database(database_url, async |database, sessions, out| {
+        run_admin_sentinel(database, sessions, config.as_deref(), command, out).await
+    })
+    .await
+}
+
+async fn run_admin_sentinel(
+    database: &database_runtime::Database,
+    sessions: &database_runtime::Sessions,
+    config: Option<&std::path::Path>,
+    command: AdminSentinelCommand,
+    out: &mut impl std::io::Write,
+) -> Result<(), String> {
+    ensure_no_pending_migrations(sessions).await?;
+    let pool = database.pool();
+    let failed = |error: &dyn std::fmt::Display| format!("admin sentinel: {error}");
+    let budget = database::Budget::of(1);
+    let text = match command {
+        AdminSentinelCommand::Status => {
+            let status = features::sentinel::suggestions::status(&pool);
+            let status = database::within(budget, status).await.map_err(|error| failed(&error))?;
+            sentinel_status_text(&status)
+        },
+        AdminSentinelCommand::Pause { reason } => {
+            let paused = features::sentinel::suggestions::pause(&pool, reason);
+            let control = database::within(budget, paused).await.map_err(|error| failed(&error))?;
+            sentinel_pause_text(&control)
+        },
+        AdminSentinelCommand::Resume => {
+            let resumed = features::sentinel::suggestions::resume(&pool);
+            let control =
+                database::within(budget, resumed).await.map_err(|error| failed(&error))?;
+            sentinel_pause_text(&control)
+        },
+        AdminSentinelCommand::List => {
+            let waiting = features::sentinel::suggestions::list_waiting(&pool);
+            let waiting =
+                database::within(budget, waiting).await.map_err(|error| failed(&error))?;
+            waiting.iter().map(sentinel_suggestion_line).collect()
+        },
+        AdminSentinelCommand::File { fingerprint } => {
+            let path = config.ok_or_else(|| failed(&"SENTINEL_CONFIG: not set"))?;
+            let config = read_sentinel_config(path)?;
+            let filing = features::sentinel::file_issue(
+                &pool,
+                std::sync::Arc::new(config),
+                fingerprint,
+                features::sentinel::suggestions::FilingRequest::WhateverWaits,
+            );
+            let outcome = database::within(budget, filing).await.map_err(|error| failed(&error))?;
+            sentinel_filed_text(&outcome).map_err(|reason| failed(&reason))?
+        },
+    };
+    out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|error| failed(&error))
+}
+
+fn sentinel_pause_text(control: &database::queries::sentinel::SentinelControl) -> String {
+    control.pause().map_or_else(
+        || "running\n".to_owned(),
+        |pause| format!("paused since {}: {}\n", pause.at, &**pause.reason),
+    )
+}
+
+fn sentinel_status_text(status: &features::sentinel::suggestions::Status) -> String {
+    let at = |at: Option<time::OffsetDateTime>| {
+        at.map_or_else(|| "never".to_owned(), |at| at.to_string())
+    };
+    format!(
+        "{}last sweep: {}\nlast sweep of the slow signals: {}\nwaiting suggestions: {}\n\
+         suggested in the last hour: {}\nsuggested in the last day: {}\n",
+        sentinel_pause_text(&status.control),
+        at(status.control.swept_at),
+        at(status.control.slow_swept_at),
+        status.waiting,
+        status.suggested_last_hour,
+        status.suggested_last_day,
+    )
+}
+
+fn sentinel_suggestion_line(suggestion: &features::sentinel::suggestions::Suggestion) -> String {
+    let (repo, number) = suggestion.write.target();
+    let issue = number.map_or_else(|| "new issue".to_owned(), |number| format!("#{number}"));
+    let action = &suggestion.action;
+    format!(
+        "{}\t{}\t{repo}\t{issue}\t{}\n",
+        action.fingerprint,
+        action.kind.label(),
+        action.created_at
+    )
+}
+
+fn sentinel_filed_text(
+    outcome: &features::sentinel::FileIssueOutcome,
+) -> Result<String, &'static str> {
+    match outcome {
+        features::sentinel::FileIssueOutcome::Queued { action, .. } => {
+            Ok(format!("queued action {} for GitHub\n", *action.id))
+        },
+        features::sentinel::FileIssueOutcome::AlreadyQueued { action, .. } => {
+            Ok(format!("action {} was already queued for GitHub\n", *action.id))
+        },
+        features::sentinel::FileIssueOutcome::AlreadyOpen(_) => {
+            Err("the finding has an open issue, and no suggestion waits")
+        },
+        features::sentinel::FileIssueOutcome::Muted(_) => Err("the finding is muted"),
+        features::sentinel::FileIssueOutcome::Paused => {
+            Err("Sentinel is paused: run 'admin sentinel resume' first")
+        },
+        features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
+            Err("the suggestion no longer fits the finding, so it was withdrawn")
+        },
+        features::sentinel::FileIssueOutcome::CorruptEvidence(_) => {
+            Err("the finding's stored evidence is invalid")
+        },
+        features::sentinel::FileIssueOutcome::NotFound => Err("no finding has that fingerprint"),
+    }
+}
+
 pub(crate) async fn admin_loops_apply(
     settings: crate::environment::Settings,
 ) -> Result<(), String> {
@@ -2818,6 +2979,72 @@ mod tests {
             "{out}"
         );
         assert_eq!(admins(&client).await, 1);
+    }
+
+    #[tokio::test]
+    async fn admin_sentinel_pauses_lists_and_files_only_what_a_person_names() {
+        let (_test_database, database, sessions, client) = setup().await;
+        let config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("sentinel-garimpo.toml");
+        let run = async |command, config: Option<&std::path::Path>| {
+            let mut out = Writes(Vec::new());
+            crate::commands::run_admin_sentinel(&database, &sessions, config, command, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+        let file = || crate::commands::AdminSentinelCommand::File {
+            fingerprint: "00000000000000ab".parse().unwrap(),
+        };
+        client
+            .batch_execute(
+                r#"INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity,
+                     title, state, hold_reason, evidence_json, first_seen, last_seen,
+                     absent_sweeps, updated_at)
+                   VALUES ('00000000000000ab', 'errors', 'metric', 'garimpo', 'warning',
+                     'Errors rise', 'held', 'suggested', '{}', now(), now(), 0, now());
+                   INSERT INTO sentinel_actions
+                     (fingerprint, kind, status, payload_json, created_at)
+                   VALUES ('00000000000000ab', 'open', 'suggested',
+                     '{"op": "open", "repo": "lorenzolfm/garimpo", "title": "Errors rise",
+                       "body": "Errors rise", "labels": ["sentinel"], "audience": "public"}',
+                     now());"#,
+            )
+            .await
+            .unwrap();
+
+        let listed = run(crate::commands::AdminSentinelCommand::List, None).await.unwrap();
+        assert!(
+            listed.starts_with("00000000000000ab\topen\tlorenzolfm/garimpo\tnew issue\t"),
+            "{listed}"
+        );
+        assert_eq!(listed.lines().count(), 1, "{listed}");
+        let reason = "noisy deploy".to_owned().try_into().unwrap();
+        let pause = crate::commands::AdminSentinelCommand::Pause { reason };
+        let paused = run(pause, None).await.unwrap();
+        assert!(paused.starts_with("paused since "), "{paused}");
+        assert!(paused.ends_with(": noisy deploy\n"), "{paused}");
+        let status = run(crate::commands::AdminSentinelCommand::Status, None).await.unwrap();
+        assert!(status.starts_with(&paused), "{status}");
+        assert!(status.contains("\nlast sweep: never\n"), "{status}");
+        assert!(status.contains("\nwaiting suggestions: 1\n"), "{status}");
+        let refused = run(file(), Some(&config)).await.unwrap_err();
+        assert!(refused.contains("Sentinel is paused"), "{refused}");
+        let queued = "SELECT count(*) FROM outbox";
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 0);
+
+        let resumed = run(crate::commands::AdminSentinelCommand::Resume, None).await.unwrap();
+        assert_eq!(resumed, "running\n");
+        let unset = run(file(), None).await.unwrap_err();
+        assert_eq!(unset, "admin sentinel: SENTINEL_CONFIG: not set");
+        let filed = run(file(), Some(&config)).await.unwrap();
+        assert!(filed.starts_with("queued action "), "{filed}");
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 1);
+        let again = run(file(), Some(&config)).await.unwrap();
+        assert!(again.ends_with(" was already queued for GitHub\n"), "{again}");
+        assert_eq!(client.query_one(queued, &[]).await.unwrap().get::<_, i64>(0), 1);
+        let listed = run(crate::commands::AdminSentinelCommand::List, None).await.unwrap();
+        assert_eq!(listed, "");
     }
 
     async fn deactivated(client: &tokio_postgres::Client) -> bool {
@@ -4095,34 +4322,68 @@ mod tests {
     }
 
     #[test]
-    fn parses_sentinel_sweep_command_and_refuses_bad_flags() {
+    fn parses_the_sentinel_commands_and_refuses_the_rest() {
         assert_eq!(
             parse(&["sentinel", "sweep"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: false, bodies: false }
-            )))
+            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep))
+        );
+        let admin = |args: &[&str]| match parse(args) {
+            Ok(crate::commands::Command::Admin(crate::commands::AdminCommand::Sentinel(
+                command,
+            ))) => command,
+            other => panic!("{args:?} parsed as {other:?}"),
+        };
+        assert_eq!(
+            admin(&["admin", "sentinel", "status"]),
+            crate::commands::AdminSentinelCommand::Status
         );
         assert_eq!(
-            parse(&["sentinel", "sweep", "--act"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: true, bodies: false }
-            )))
+            admin(&["admin", "sentinel", "pause", "--reason", " noisy deploy "]),
+            crate::commands::AdminSentinelCommand::Pause {
+                reason: "noisy deploy".to_owned().try_into().unwrap()
+            }
         );
         assert_eq!(
-            parse(&["sentinel", "sweep", "--bodies", "--act"]),
-            Ok(crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep(
-                garimpo::sentinel::sweep::Options { act: true, bodies: true }
-            )))
+            admin(&["admin", "sentinel", "pause"]),
+            crate::commands::AdminSentinelCommand::Pause {
+                reason: crate::commands::PAUSE_REASON_DEFAULT.to_owned().try_into().unwrap()
+            }
         );
-        for bad in [
+        assert_eq!(
+            admin(&["admin", "sentinel", "resume"]),
+            crate::commands::AdminSentinelCommand::Resume
+        );
+        assert_eq!(
+            admin(&["admin", "sentinel", "list"]),
+            crate::commands::AdminSentinelCommand::List
+        );
+        assert_eq!(
+            admin(&["admin", "sentinel", "file", "00000000000000ab"]),
+            crate::commands::AdminSentinelCommand::File {
+                fingerprint: database::types::sentinel::SentinelFingerprint::parse(
+                    "00000000000000ab".to_owned()
+                )
+                .unwrap()
+            }
+        );
+        let long = "x".repeat(features::sentinel::suggestions::PAUSE_REASON_CHARS_MAX + 1);
+        for args in [
             &["sentinel"][..],
             &["sentinel", "other"][..],
-            &["sentinel", "sweep", "--act", "--act"][..],
-            &["sentinel", "sweep", "--bodies", "--bodies"][..],
-            &["sentinel", "sweep", "--dry-run"][..],
+            &["sentinel", "sweep", "--act"][..],
+            &["sentinel", "sweep", "--bodies"][..],
+            &["admin", "sentinel"][..],
+            &["admin", "sentinel", "stop"][..],
+            &["admin", "sentinel", "status", "now"][..],
+            &["admin", "sentinel", "pause", "--reason"][..],
+            &["admin", "sentinel", "pause", "--reason", " "][..],
+            &["admin", "sentinel", "pause", "--reason", "two\nlines"][..],
+            &["admin", "sentinel", "pause", "--reason", &long][..],
+            &["admin", "sentinel", "file"][..],
+            &["admin", "sentinel", "file", "not-a-fingerprint"][..],
         ] {
-            let error = parse(bad).unwrap_err();
-            assert!(error.to_string().ends_with(crate::commands::USAGE), "{bad:?}: {error}");
+            let error = parse(args).unwrap_err();
+            assert!(error.to_string().ends_with(crate::commands::USAGE), "{args:?}: {error}");
         }
     }
 

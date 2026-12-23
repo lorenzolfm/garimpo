@@ -38,42 +38,47 @@ export async function mutationReports(
   const selected = url.searchParams.get("mutants");
   const index = jobs.findIndex((job) => job.jobId.toString() === selected);
   const start = Math.floor(Math.max(0, index) / REPORTS_PER_PAGE) * REPORTS_PER_PAGE;
-  const reports = [];
-  for (const [position, job] of jobs.entries()) {
+  const entries = jobs.map((job, position) => {
     const jobId = job.jobId.toString();
     const offset =
       selected === jobId && Number.isInteger(requested) && requested > 0 && requested <= 100_000
         ? requested
         : 0;
     const shard = validateJobShard(jobId, job.shardIndex, job.shardCount);
-    const summary = {
-      jobId,
-      runId: job.runId.toString(),
-      target: job.target,
-      incomplete: job.state === JobState.INCOMPLETE,
-      shardIndex: shard.shardIndex,
-      shardCount: shard.shardCount,
-      offset,
-    };
-    if (position < start || position >= start + REPORTS_PER_PAGE) {
-      reports.push({ ...summary, details: undefined });
-      continue;
-    }
-    const details = await unary(
-      client,
-      client.getMutationReport,
-      {
-        jobId: job.jobId,
+    return {
+      rawJobId: job.jobId,
+      visible: position >= start && position < start + REPORTS_PER_PAGE,
+      summary: {
+        jobId,
+        runId: job.runId.toString(),
+        target: job.target,
+        incomplete: job.state === JobState.INCOMPLETE,
+        shardIndex: shard.shardIndex,
+        shardCount: shard.shardCount,
         offset,
       },
-      { metadata },
-    ).catch((caught) => {
-      console.error("GetMutationReport failed", jobId, caught);
-      return null;
-    });
-    reports.push({ ...summary, details });
-  }
-  return reports;
+    };
+  });
+  return Promise.all(
+    entries.map(async ({ rawJobId, visible, summary }) => {
+      if (!visible) {
+        return { ...summary, details: undefined };
+      }
+      const details = await unary(
+        client,
+        client.getMutationReport,
+        {
+          jobId: rawJobId,
+          offset: summary.offset,
+        },
+        { metadata },
+      ).catch((caught) => {
+        console.error("GetMutationReport failed", summary.jobId, caught);
+        return null;
+      });
+      return { ...summary, details };
+    }),
+  );
 }
 
 export type MutationReportView = Awaited<ReturnType<typeof mutationReports>>[number];
