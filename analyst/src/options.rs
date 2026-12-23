@@ -16,6 +16,9 @@ options (run):
                           file is missing, garimpo-analyst waits for it
   --claude-binary <path>  path or name of the claude binary (default: claude)
   --claude-model <model>  the model claude runs (default: claude's own)
+  --browser-binary <path>  path or name of a Chrome or Chromium that captures pages and
+                          draws designs; without it, design loops wait for a runner
+                          that has one
 
 options (save-token):
   --token-file <file>     where to save the token, as for run (required)";
@@ -40,6 +43,7 @@ pub struct RunOptions {
     pub token_file: Option<std::path::PathBuf>,
     pub claude_binary: String,
     pub claude_model: Option<String>,
+    pub browser_binary: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -143,6 +147,7 @@ impl RunOptions {
         let mut token_file = None;
         let mut claude_binary = None;
         let mut claude_model = None;
+        let mut browser_binary = None;
         while let Some(flag) = words.next() {
             match flag.as_str() {
                 "--server" => set_once(&mut server, "--server", words.next())?,
@@ -153,6 +158,9 @@ impl RunOptions {
                     set_once(&mut claude_binary, "--claude-binary", words.next())?;
                 },
                 "--claude-model" => set_once(&mut claude_model, "--claude-model", words.next())?,
+                "--browser-binary" => {
+                    set_once(&mut browser_binary, "--browser-binary", words.next())?;
+                },
                 _ => return Err(UsageError::UnknownOption(flag)),
             }
         }
@@ -175,11 +183,16 @@ impl RunOptions {
             absolute("--state-dir", state_dir.ok_or(UsageError::Missing("--state-dir"))?)?;
         let token_file = token_file.map(|raw| absolute("--token-file", raw)).transpose()?;
         let claude_binary = claude_binary.unwrap_or_else(|| CLAUDE_BINARY_DEFAULT.to_owned());
-        if claude_binary.trim().is_empty() || claude_binary.contains('\0') {
-            return Err(UsageError::Invalid {
-                flag: "--claude-binary",
-                reason: "must not be empty or contain NUL",
-            });
+        for (flag, binary) in [
+            ("--claude-binary", Some(&claude_binary)),
+            ("--browser-binary", browser_binary.as_ref()),
+        ] {
+            if binary.is_some_and(|binary| binary.trim().is_empty() || binary.contains('\0')) {
+                return Err(UsageError::Invalid {
+                    flag,
+                    reason: "must not be empty or contain NUL",
+                });
+            }
         }
         let is_model = |model: &String| {
             model.len() <= MODEL_BYTES_MAX
@@ -194,7 +207,15 @@ impl RunOptions {
                 reason: "must be a model's name, as sonnet",
             });
         }
-        Ok(Self { server, mcp_url, state_dir, token_file, claude_binary, claude_model })
+        Ok(Self {
+            server,
+            mcp_url,
+            state_dir,
+            token_file,
+            claude_binary,
+            claude_model,
+            browser_binary,
+        })
     }
 }
 
@@ -234,6 +255,9 @@ mod tests {
             let error = parse(&words).unwrap_err();
             assert_eq!(error, crate::options::UsageError::Missing(REQUIRED[missing]));
         }
+        assert_eq!(options.browser_binary, None);
+        let browser = run(&["--browser-binary", "google-chrome"]).unwrap();
+        assert_eq!(browser.browser_binary.as_deref(), Some("google-chrome"));
         let model = run(&["--claude-model", "sonnet", "--token-file", "/run/pair"]).unwrap();
         assert_eq!(model.claude_model.as_deref(), Some("sonnet"));
         assert_eq!(model.token_file.as_deref(), Some(std::path::Path::new("/run/pair")));
@@ -263,6 +287,7 @@ mod tests {
             &["--token-file"],
             &["--token-file", "relative"],
             &["--claude-binary", " "],
+            &["--browser-binary", ""],
             &["--claude-model", "--bare"],
             &["--claude-model", "a b"],
         ] {

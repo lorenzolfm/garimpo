@@ -174,4 +174,110 @@ mod tests {
             assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
         }
     }
+
+    async fn designed(client: &tokio_postgres::Client) {
+        let mut asked = ask("elo", "suggest", "manual", "(SELECT id FROM loops)");
+        asked = asked.replace("requested_at)", "requested_at, page_url)");
+        asked = asked.replace("now()", "now(), 'https://a.example/'");
+        for sql in [new_loop("Page", true, 2, 100_000), asked, suggest(2, 0)] {
+            client.batch_execute(&sql).await.unwrap();
+        }
+        client
+            .batch_execute(
+                "INSERT INTO design_pages (suggestion_id, url, system_json, captured_at)
+                 SELECT id, 'https://a.example/', '{}', now() FROM suggestions",
+            )
+            .await
+            .unwrap();
+    }
+
+    fn version(position: u16, number: u16, revises: &str, html: &str, improves: bool) -> String {
+        format!(
+            "INSERT INTO design_versions (public_id, suggestion_id, position, number, analysis_id,
+                 revises_id, rationale, improves_clarity, improves_conversion,
+                 improves_accessibility, improves_consistency, html, css, findings_json, accessible,
+                 created_at)
+             SELECT uuidv7(), id, {position}, {number}, analysis_id, {revises}, 'Clearer.',
+                 {improves}, false, false, false, {html}, '', '[]', {number} > 1, now()
+               FROM suggestions"
+        )
+    }
+
+    fn comment(region: &str) -> String {
+        format!(
+            "INSERT INTO design_comments (public_id, suggestion_id, viewport, left_permille,
+                 top_permille, width_permille, height_permille, body, created_at)
+             SELECT uuidv7(), id, 'mobile', {region}, 'Bigger', now() FROM suggestions"
+        )
+    }
+
+    fn screen(version: &str, image: &str) -> String {
+        format!(
+            "INSERT INTO design_screens (public_id, suggestion_id, version_id, viewport, width,
+                 height, image)
+             SELECT uuidv7(), id, {version}, 'desktop', 1280, 800, {image} FROM suggestions"
+        )
+    }
+
+    #[tokio::test]
+    async fn a_design_has_whole_versions_screens_and_regions() {
+        let (_test_database, client) = setup().await;
+        designed(&client).await;
+        let first = "(SELECT min(id) FROM design_versions)";
+        let webp = "'RIFF0000WEBP0'::BYTEA";
+        for (sql, expected) in [
+            (version(0, 1, "NULL", "''", true), Some("design_versions_html_not_empty")),
+            (version(0, 1, "NULL", "repeat('a', 16385)", true), Some("design_code_bounds")),
+            (version(0, 1, "NULL", "'<p>'", false), Some("design_versions_improve_something")),
+            (version(2, 1, "NULL", "'<p>'", true), Some("design_versions_option_fkey")),
+            (version(0, 2, "NULL", "'<p>'", true), Some("design_versions_first_revises_nothing")),
+            (version(0, 1, "NULL", "'<p>'", true), None),
+            (version(0, 1, "NULL", "'<p>'", true), Some("design_versions_number_unique")),
+            (version(1, 2, first, "'<p>'", true), Some("design_versions_revises_fkey")),
+            (version(0, 9, first, "'<p>'", true), Some("design_versions_number_bounded")),
+            (version(0, 2, first, "'<p>'", true), None),
+            (screen("NULL", "'GIF89a0000000'::BYTEA"), Some("webp_image_bounds")),
+            (screen("NULL", webp), None),
+            (screen("NULL", webp), Some("design_screens_one_per_viewport")),
+            (screen(first, webp), None),
+            (comment("0, 0, 1000, NULL"), Some("design_comments_region_whole")),
+            (comment("1, 0, 1000, 10"), Some("design_comments_region_inside")),
+            (comment("0, 0, 1000, 1000"), None),
+            (comment("NULL, NULL, NULL, NULL"), None),
+            (
+                "UPDATE analyses SET page_url = 'https://b.example/'".to_owned(),
+                Some("analyses_design_immutable"),
+            ),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_issue_needs_a_picked_version_that_passed_its_checks() {
+        let (_test_database, client) = setup().await;
+        designed(&client).await;
+        let first = "(SELECT min(id) FROM design_versions)";
+        let last = "(SELECT max(id) FROM design_versions)";
+        for sql in [version(0, 1, "NULL", "'<p>'", true), version(0, 2, first, "'<p>'", true)] {
+            client.batch_execute(&sql).await.unwrap();
+        }
+        let start = |option: u16, version: &str| {
+            set(&format!(
+                "state = 'started', state_changed_at = now(), issue_number = 7,
+                 issue_url = 'https://github.com/acme/elo/issues/7', chosen_position = {option},
+                 chosen_version_id = {version}"
+            ))
+        };
+        let picks = Some("suggestions_pick_a_design");
+        for (sql, expected) in [
+            (start(0, "NULL"), picks),
+            (start(0, first), picks),
+            (start(1, last), Some("suggestions_chosen_version_fkey")),
+            (start(0, last), None),
+            (set(&format!("chosen_version_id = {first}")), picks),
+        ] {
+            assert_eq!(refusal(&client, &sql).await.as_deref(), expected, "{sql}");
+        }
+    }
 }
