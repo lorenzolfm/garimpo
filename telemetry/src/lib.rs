@@ -192,11 +192,13 @@ where
     let (stdout, filter) = match log_format {
         crate::settings::LogFormat::Text => (
             tracing_subscriber::fmt::layer().with_ansi(false).with_writer(writer).boxed(),
-            crate::json::StdoutFilter::Text(stdout.into_inner()),
+            json_logging::FormatFilter::Text(stdout.into_inner()),
         ),
         crate::settings::LogFormat::Json => (
             crate::json::layer(writer).boxed(),
-            crate::json::StdoutFilter::Json(crate::json::JsonEventFilter::new(stdout.into_inner())),
+            json_logging::FormatFilter::Json(json_logging::JsonEventFilter::new(
+                stdout.into_inner(),
+            )),
         ),
     };
     let stdout = stdout.with_filter(filter);
