@@ -3089,58 +3089,38 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
 }
 
 fn build_step_context_env(
+    run_context: &crate::config::RunContext,
     run: &crate::proto::Run,
     job: &crate::proto::Job,
     project: &crate::proto::Project,
 ) -> Vec<(&'static str, String)> {
-    let mut vars = Vec::with_capacity(13);
-    if !run.head_sha.is_empty() {
-        vars.push(("GARIMPO_SHA", run.head_sha.clone()));
-    }
-    if !run.ref_name.is_empty() {
-        vars.push(("GARIMPO_REF", run.ref_name.clone()));
-    }
-    if let Some(short_ref) = crate::config::short_ref_name(&run.ref_name) {
-        vars.push(("GARIMPO_REF_NAME", short_ref.to_owned()));
-    }
-    if let Ok(context) = run_context_from_proto(run) {
-        vars.push(("GARIMPO_EVENT", context.event.as_str().to_owned()));
-    }
+    let mut vars = crate::step::run_context_env(run_context);
+    vars.push(("GARIMPO_SHA", run.head_sha.clone()));
     if let Some(pr_number) = run.pr_number {
         vars.push(("GARIMPO_PR_NUMBER", pr_number.to_string()));
     }
-    let run_id = run
-        .public_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map_or_else(|| run.id.to_string(), str::to_owned);
-    vars.push(("GARIMPO_RUN_ID", run_id));
-    let job_id = job
-        .public_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-        .map_or_else(|| job.id.to_string(), str::to_owned);
-    vars.push(("GARIMPO_JOB_ID", job_id));
-    if !job.name.is_empty() {
-        vars.push(("GARIMPO_JOB_NAME", job.name.clone()));
-    }
+    vars.push(("GARIMPO_RUN_ID", public_or_numeric_id(run.public_id.as_deref(), run.id)));
+    vars.push(("GARIMPO_JOB_ID", public_or_numeric_id(job.public_id.as_deref(), job.id)));
+    vars.push(("GARIMPO_JOB_NAME", job.name.clone()));
     vars.push(("GARIMPO_JOB_ATTEMPT", job.attempt.to_string()));
-    if !run.actor.is_empty() {
-        vars.push(("GARIMPO_ACTOR", run.actor.clone()));
-    }
+    vars.push(("GARIMPO_ACTOR", run.actor.clone()));
     if !project.github_owner.is_empty() && !project.github_repo.is_empty() {
         vars.push((
             "GARIMPO_REPOSITORY",
             format!("{}/{}", project.github_owner, project.github_repo),
         ));
     }
-    if !project.slug.is_empty() {
-        vars.push(("GARIMPO_PROJECT_SLUG", project.slug.clone()));
-    }
-    if !project.default_branch.is_empty() {
-        vars.push(("GARIMPO_DEFAULT_BRANCH", project.default_branch.clone()));
+    vars.push(("GARIMPO_PROJECT_SLUG", project.slug.clone()));
+    vars.push(("GARIMPO_DEFAULT_BRANCH", project.default_branch.clone()));
+    vars.retain(|(_, value)| !value.is_empty());
+    for (key, _) in &vars {
+        assert!(crate::config::is_reserved_env_key(key), "{key} must be reserved");
     }
     vars
+}
+
+fn public_or_numeric_id(public_id: Option<&str>, numeric_id: i64) -> String {
+    public_id.filter(|id| !id.is_empty()).map_or_else(|| numeric_id.to_string(), str::to_owned)
 }
 
 fn step_forwarded_env_keys(
@@ -5169,6 +5149,10 @@ async fn execute_step(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
+    let run_context = match run_context_from_proto(run) {
+        Ok(run_context) => run_context,
+        Err(reason) => return (failed(None, reason), stats),
+    };
     let base_sha = match run.base_sha.as_deref() {
         Some(base) if is_commit(base) => Some(base),
         Some(base) => {
@@ -5252,7 +5236,7 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
-    let builtin_context_env = build_step_context_env(run, job, project);
+    let builtin_context_env = build_step_context_env(&run_context, run, job, project);
     let (argv, step_env, command_label, artifact_rules, junit_reports) = match target {
         StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
             let step_name = step_name.as_str();
@@ -5326,25 +5310,23 @@ async fn execute_step(
             }
             stopper.tighten_limit(step_cfg.timeout.as_duration());
 
-            let resolved_inputs = match run_context_from_proto(run) {
-                Ok(run_ctx) if run_ctx.event == crate::config::TriggerEvent::WorkflowDispatch => {
-                    match project_config::resolve_dispatch_inputs(&config.inputs, &run_ctx.inputs) {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            return (
-                                failed(
-                                    None,
-                                    format!("Invalid dispatch inputs for `{step_name}`: {error}."),
-                                ),
-                                stats,
-                            );
-                        },
-                    }
-                },
-                Ok(_) => std::collections::BTreeMap::new(),
-                Err(error) => {
-                    return (failed(None, error), stats);
-                },
+            let resolved_inputs = if run_context.event
+                == crate::config::TriggerEvent::WorkflowDispatch
+            {
+                match project_config::resolve_dispatch_inputs(&config.inputs, &run_context.inputs) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        return (
+                            failed(
+                                None,
+                                format!("Invalid dispatch inputs for `{step_name}`: {error}."),
+                            ),
+                            stats,
+                        );
+                    },
+                }
+            } else {
+                std::collections::BTreeMap::new()
             };
 
             let secret_keys: std::collections::BTreeSet<String> =
@@ -12549,8 +12531,11 @@ command = "echo publish"
             public_id: Some("job-public-99".to_owned()),
         };
 
+        let run_context = crate::job::run_context_from_proto(&run).unwrap();
         let pr_vars: std::collections::BTreeMap<&str, String> =
-            crate::job::build_step_context_env(&run, &job, &project).into_iter().collect();
+            crate::job::build_step_context_env(&run_context, &run, &job, &project)
+                .into_iter()
+                .collect();
         assert_eq!(pr_vars.get("GARIMPO_SHA").map(String::as_str), Some("a".repeat(40).as_str()));
         assert_eq!(pr_vars.get("GARIMPO_REF").map(String::as_str), Some("refs/pull/74/head"));
         assert_eq!(pr_vars.get("GARIMPO_REF_NAME").map(String::as_str), Some("refs/pull/74/head"));
@@ -12581,7 +12566,7 @@ image = "alpine:3.21"
 "#,
         )
         .unwrap();
-        let built = crate::job::build_step_context_env(&run, &job, &project);
+        let built = crate::job::build_step_context_env(&run_context, &run, &job, &project);
         let empty_inputs = std::collections::BTreeMap::new();
         let empty_secret_keys = std::collections::BTreeSet::new();
         let forwarded = crate::job::step_forwarded_env_keys(
@@ -12628,7 +12613,6 @@ image = "alpine:3.21"
             );
         }
 
-        run.trigger_event = i32::from(crate::proto::RunTriggerEvent::Unspecified);
         run.ref_name.clear();
         run.pr_number = None;
         run.actor.clear();
@@ -12639,9 +12623,12 @@ image = "alpine:3.21"
         minimal_project.slug.clear();
         minimal_project.default_branch.clear();
 
+        let minimal_context = crate::job::run_context_from_proto(&run).unwrap();
         let minimal_vars: std::collections::BTreeMap<&str, String> =
-            crate::job::build_step_context_env(&run, &job, &minimal_project).into_iter().collect();
-        assert!(!minimal_vars.contains_key("GARIMPO_EVENT"));
+            crate::job::build_step_context_env(&minimal_context, &run, &job, &minimal_project)
+                .into_iter()
+                .collect();
+        assert_eq!(minimal_vars.get("GARIMPO_EVENT").map(String::as_str), Some("pull_request"));
         assert!(!minimal_vars.contains_key("GARIMPO_REF"));
         assert!(!minimal_vars.contains_key("GARIMPO_REF_NAME"));
         assert!(!minimal_vars.contains_key("GARIMPO_PR_NUMBER"));
@@ -12651,6 +12638,65 @@ image = "alpine:3.21"
         assert!(!minimal_vars.contains_key("GARIMPO_DEFAULT_BRANCH"));
         assert_eq!(minimal_vars.get("GARIMPO_RUN_ID").map(String::as_str), Some("42"));
         assert_eq!(minimal_vars.get("GARIMPO_JOB_ID").map(String::as_str), Some("99"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn command_job_fails_when_the_run_has_no_trigger_event() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-no-event-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let context = test_context(
+            &scratch,
+            format!("file://{}", scratch.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let job = crate::proto::Job {
+            id: 20,
+            run_id: 10,
+            name: "no-event".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
+            ..Default::default()
+        };
+        let assignment = crate::proto::LeasedJobAssignment {
+            job: Some(job.clone()),
+            run: Some(crate::proto::Run {
+                id: 10,
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "a".repeat(40),
+                ..Default::default()
+            }),
+            project: Some(crate::proto::Project {
+                id: 1,
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                ..Default::default()
+            }),
+            lease_id: 1,
+            ..Default::default()
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (ending, _stats) = crate::job::execute(
+            &context,
+            &assignment,
+            None,
+            &job,
+            &context.jobs_dir.join("no-event"),
+            &mut context.local_work.share().await,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        let (outcome, _, reason) = summary(&ending);
+        assert_eq!(outcome, "failed", "{reason}");
+        assert!(reason.contains("unspecified or unknown trigger_event"), "{reason}");
+        std::fs::remove_dir_all(&scratch).unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]

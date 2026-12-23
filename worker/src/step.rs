@@ -270,9 +270,7 @@ fn expand_command_spec(
     }
 }
 
-pub(crate) fn local_run_context_env(
-    context: &crate::config::RunContext,
-) -> Vec<(&'static str, String)> {
+pub(crate) fn run_context_env(context: &crate::config::RunContext) -> Vec<(&'static str, String)> {
     let mut vars = Vec::with_capacity(3);
     vars.push(("GARIMPO_EVENT", context.event.as_str().to_owned()));
     if !context.ref_name.is_empty() {
@@ -373,7 +371,7 @@ pub(crate) async fn execute_step_with_masker(
     }
 
     let is_container = matches!(step.sandbox, crate::config::SandboxMode::Container(_));
-    let local_context_env = local_run_context_env(context);
+    let context_env = run_context_env(context);
     let secret_keys: std::collections::BTreeSet<String> =
         resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
     let dispatch_env_keys: Vec<String> = context
@@ -395,10 +393,7 @@ pub(crate) async fn execute_step_with_masker(
         .chain(resolved_secrets.iter().map(|(name, _)| name.as_str().to_owned()))
         .collect();
     extend_forwarded_env_keys(&mut forwarded_env_keys, ["CI", "GARIMPO"]);
-    extend_forwarded_env_keys(
-        &mut forwarded_env_keys,
-        local_context_env.iter().map(|(key, _)| *key),
-    );
+    extend_forwarded_env_keys(&mut forwarded_env_keys, context_env.iter().map(|(key, _)| *key));
     extend_forwarded_env_keys(
         &mut forwarded_env_keys,
         crate::step_summary::StepSummaryWorkspace::forwarded_env_keys(),
@@ -456,7 +451,7 @@ pub(crate) async fn execute_step_with_masker(
         if matches!(step.sandbox, crate::config::SandboxMode::ReadOnly) {
             scrubbed.set_worker_var("GARIMPO_SANDBOX", "read_only".to_owned());
         }
-        for (key, value) in &local_context_env {
+        for (key, value) in &context_env {
             scrubbed.set_worker_var(key, value.clone());
         }
         for (key, value) in summary_workspace.env_vars(is_container) {

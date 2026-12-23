@@ -690,17 +690,13 @@ impl RunContext {
 
     #[must_use]
     pub(crate) fn short_ref_name(&self) -> Option<&str> {
-        short_ref_name(&self.ref_name)
+        let stripped = self
+            .ref_name
+            .strip_prefix("refs/heads/")
+            .or_else(|| self.ref_name.strip_prefix("refs/tags/"))
+            .unwrap_or(&self.ref_name);
+        if stripped.is_empty() { None } else { Some(stripped) }
     }
-}
-
-#[must_use]
-pub(crate) fn short_ref_name(ref_name: &str) -> Option<&str> {
-    let stripped = ref_name
-        .strip_prefix("refs/heads/")
-        .or_else(|| ref_name.strip_prefix("refs/tags/"))
-        .unwrap_or(ref_name);
-    if stripped.is_empty() { None } else { Some(stripped) }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3970,13 +3966,18 @@ app = ["ios", "web"]
 
     #[test]
     fn strips_heads_and_tags_prefixes_for_short_ref_name() {
-        assert_eq!(crate::config::short_ref_name("refs/heads/main"), Some("main"));
-        assert_eq!(crate::config::short_ref_name("refs/heads/feat/ci-vars"), Some("feat/ci-vars"));
-        assert_eq!(crate::config::short_ref_name("refs/tags/v1.2.3"), Some("v1.2.3"));
-        assert_eq!(crate::config::short_ref_name("refs/pull/42/head"), Some("refs/pull/42/head"));
-        assert_eq!(crate::config::short_ref_name("main"), Some("main"));
-        assert_eq!(crate::config::short_ref_name("refs/heads/"), None);
-        assert_eq!(crate::config::short_ref_name("refs/tags/"), None);
-        assert_eq!(crate::config::short_ref_name(""), None);
+        for (ref_name, expected) in [
+            ("refs/heads/main", Some("main")),
+            ("refs/heads/feat/ci-vars", Some("feat/ci-vars")),
+            ("refs/tags/v1.2.3", Some("v1.2.3")),
+            ("refs/pull/42/head", Some("refs/pull/42/head")),
+            ("main", Some("main")),
+            ("refs/heads/", None),
+            ("refs/tags/", None),
+            ("", None),
+        ] {
+            let context = crate::config::RunContext::push(ref_name);
+            assert_eq!(context.short_ref_name(), expected, "{ref_name:?}");
+        }
     }
 }
