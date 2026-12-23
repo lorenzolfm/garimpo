@@ -1073,41 +1073,77 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    const KNOWN_WORKLOAD_CPU: std::time::Duration = std::time::Duration::from_millis(700);
+
+    #[cfg(target_os = "linux")]
+    const KNOWN_WORKLOAD_MARKER: &str = "known-workload-cpu-ms=";
+
+    #[cfg(target_os = "linux")]
+    fn process_cpu_time() -> std::time::Duration {
+        let spent = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
+        std::time::Duration::try_from(spent).unwrap()
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     #[ignore = "child workload spawned by process_tree_sampler test"]
     fn known_workload_child_helper() {
+        use std::io::Write as _;
+
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+
         let mut buf = vec![0x5a_u8; 48 * 1024 * 1024];
         for idx in (0..buf.len()).step_by(4096) {
             buf[idx] = u8::try_from(idx & 0xff).unwrap_or(0);
         }
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(700);
         let mut acc = 0_u64;
-        while std::time::Instant::now() < deadline {
+        while process_cpu_time() < KNOWN_WORKLOAD_CPU {
             for step in 0..10_000_u64 {
-                acc = acc.wrapping_add(step.wrapping_mul(31));
+                acc = acc.wrapping_add(std::hint::black_box(step).wrapping_mul(31));
             }
         }
         std::hint::black_box((&buf, acc));
+
+        let mut stdout = std::io::stdout();
+        let cpu_ms = process_cpu_time().as_millis();
+        write!(stdout, "\n{KNOWN_WORKLOAD_MARKER}{cpu_ms}\n").unwrap();
+        stdout.flush().unwrap();
+        std::io::stdin().read_line(&mut line).unwrap();
     }
 
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn process_tree_sampler_measures_known_workload_within_bounds() {
+        use tokio::io::AsyncBufReadExt as _;
+        use tokio::io::AsyncWriteExt as _;
+
         let exe = std::env::current_exe().unwrap();
         let mut child = tokio::process::Command::new(exe)
             .args(["--exact", "resources::tests::known_workload_child_helper", "--ignored"])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
             .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .unwrap();
         let pid = child.id().unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+
         let sampler = super::ResourceSampler::start(pid, super::MeasureTarget::ProcessTree);
-        let status = child.wait().await.unwrap();
-        assert!(status.success());
+        stdin.write_all(b"\n").await.unwrap();
+        let spent_ms = loop {
+            let line = lines.next_line().await.unwrap().expect("workload must report its CPU time");
+            if let Some(spent) = line.strip_prefix(KNOWN_WORKLOAD_MARKER) {
+                break spent.parse::<u64>().unwrap();
+            }
+        };
         let measured = sampler.finish().await;
+        drop(stdin);
+        while lines.next_line().await.unwrap().is_some() {}
+        assert!(child.wait().await.unwrap().success());
 
         let peak_mib = measured.peak_memory_mib.expect("known workload must measure memory");
         let cpu_ms = measured.cpu_time_ms.expect("known workload must measure CPU time");
@@ -1119,13 +1155,14 @@ mod tests {
             "expected ~48-96 MiB peak memory for 48 MiB allocation, got {peak_mib} MiB"
         );
         assert!(
-            cpu_ms * 10 >= wall_ms * 5 && cpu_ms <= wall_ms + 300,
-            "expected CPU time within [-50%, +300ms] of wall time for 1-thread busy loop: \
-             cpu={cpu_ms}ms wall={wall_ms}ms"
+            (spent_ms.saturating_sub(50)..=spent_ms + 100).contains(&cpu_ms),
+            "expected CPU time within [-50ms, +100ms] of what the workload spent: \
+             cpu={cpu_ms}ms spent={spent_ms}ms wall={wall_ms}ms"
         );
+        assert_eq!(u64::from(cores_mc), (cpu_ms * 1_000).div_ceil(wall_ms));
         assert!(
-            (500..=1_500).contains(&cores_mc),
-            "expected single-threaded busy loop near 1000 millicores, got {cores_mc}m \
+            cores_mc <= 1_500,
+            "expected a single-threaded busy loop to use about one core at most, got {cores_mc}m \
              (cpu={cpu_ms}ms wall={wall_ms}ms)"
         );
     }

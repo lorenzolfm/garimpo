@@ -3088,6 +3088,80 @@ fn run_context_from_proto(run: &crate::proto::Run) -> Result<crate::config::RunC
     Ok(crate::config::RunContext { ref_name: run.ref_name.clone(), event, inputs })
 }
 
+fn build_step_context_env(
+    run_context: &crate::config::RunContext,
+    run: &crate::proto::Run,
+    job: &crate::proto::Job,
+    project: &crate::proto::Project,
+) -> Vec<(&'static str, String)> {
+    let mut vars = crate::step::run_context_env(run_context);
+    vars.push(("GARIMPO_SHA", run.head_sha.clone()));
+    if let Some(pr_number) = run.pr_number {
+        vars.push(("GARIMPO_PR_NUMBER", pr_number.to_string()));
+    }
+    vars.push(("GARIMPO_RUN_ID", public_or_numeric_id(run.public_id.as_deref(), run.id)));
+    vars.push(("GARIMPO_JOB_ID", public_or_numeric_id(job.public_id.as_deref(), job.id)));
+    vars.push(("GARIMPO_JOB_NAME", job.name.clone()));
+    vars.push(("GARIMPO_JOB_ATTEMPT", job.attempt.to_string()));
+    vars.push(("GARIMPO_ACTOR", run.actor.clone()));
+    if !project.github_owner.is_empty() && !project.github_repo.is_empty() {
+        vars.push((
+            "GARIMPO_REPOSITORY",
+            format!("{}/{}", project.github_owner, project.github_repo),
+        ));
+    }
+    vars.push(("GARIMPO_PROJECT_SLUG", project.slug.clone()));
+    vars.push(("GARIMPO_DEFAULT_BRANCH", project.default_branch.clone()));
+    vars.retain(|(_, value)| !value.is_empty());
+    for (key, _) in &vars {
+        assert!(crate::config::is_reserved_env_key(key), "{key} must be reserved");
+    }
+    vars
+}
+
+fn public_or_numeric_id(public_id: Option<&str>, numeric_id: i64) -> String {
+    public_id.filter(|id| !id.is_empty()).map_or_else(|| numeric_id.to_string(), str::to_owned)
+}
+
+fn step_forwarded_env_keys(
+    step_cfg: &crate::config::StepConfig,
+    resolved_inputs: &std::collections::BTreeMap<String, String>,
+    secret_keys: &std::collections::BTreeSet<String>,
+    secrets: &[(crate::config::SecretName, crate::secrets::SecretValue)],
+    base_sha: Option<&str>,
+    builtin_context_env: &[(&'static str, String)],
+) -> Vec<String> {
+    let mut forwarded_env_keys: Vec<String> =
+        step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
+    for name in resolved_inputs.keys() {
+        if !project_config::is_valid_dispatch_input_name(name) {
+            continue;
+        }
+        let env_key = project_config::dispatch_input_env_key(name);
+        if crate::config::is_reserved_env_key(&env_key)
+            || secret_keys.contains(&env_key)
+            || step_cfg.env.keys().any(|key| key.as_str() == env_key)
+        {
+            continue;
+        }
+        forwarded_env_keys.push(env_key);
+    }
+    forwarded_env_keys.extend(secrets.iter().map(|(name, _)| name.as_str().to_owned()));
+    crate::step::extend_forwarded_env_keys(&mut forwarded_env_keys, ["CI", "GARIMPO"]);
+    if base_sha.is_some() {
+        crate::step::extend_forwarded_env_keys(&mut forwarded_env_keys, [BASE_SHA_ENV_KEY]);
+    }
+    crate::step::extend_forwarded_env_keys(
+        &mut forwarded_env_keys,
+        builtin_context_env.iter().map(|(key, _)| *key),
+    );
+    crate::step::extend_forwarded_env_keys(
+        &mut forwarded_env_keys,
+        crate::step_summary::StepSummaryWorkspace::forwarded_env_keys(),
+    );
+    forwarded_env_keys
+}
+
 fn is_valid_server_job_name(text: &str) -> bool {
     let bytes = text.as_bytes();
     if bytes.is_empty() || bytes.len() > crate::config::MAX_IDENTIFIER_LEN {
@@ -5075,6 +5149,10 @@ async fn execute_step(
     if !is_commit(&run.head_sha) {
         return (failed(None, format!("`{}` is not a full commit SHA.", run.head_sha)), stats);
     }
+    let run_context = match run_context_from_proto(run) {
+        Ok(run_context) => run_context,
+        Err(reason) => return (failed(None, reason), stats),
+    };
     let base_sha = match run.base_sha.as_deref() {
         Some(base) if is_commit(base) => Some(base),
         Some(base) => {
@@ -5158,6 +5236,7 @@ async fn execute_step(
             None => FlakeObservation::Unknown,
         }
     };
+    let builtin_context_env = build_step_context_env(&run_context, run, job, project);
     let (argv, step_env, command_label, artifact_rules, junit_reports, step_caches) = match target {
         StepJobTarget::CiTomlStep { name: step_name, secrets: planned_secrets } => {
             let step_name = step_name.as_str();
@@ -5231,50 +5310,34 @@ async fn execute_step(
             }
             stopper.tighten_limit(step_cfg.timeout.as_duration());
 
-            let resolved_inputs = match run_context_from_proto(run) {
-                Ok(run_ctx) if run_ctx.event == crate::config::TriggerEvent::WorkflowDispatch => {
-                    match project_config::resolve_dispatch_inputs(&config.inputs, &run_ctx.inputs) {
-                        Ok(resolved) => resolved,
-                        Err(error) => {
-                            return (
-                                failed(
-                                    None,
-                                    format!("Invalid dispatch inputs for `{step_name}`: {error}."),
-                                ),
-                                stats,
-                            );
-                        },
-                    }
-                },
-                Ok(_) => std::collections::BTreeMap::new(),
-                Err(error) => {
-                    return (failed(None, error), stats);
-                },
+            let resolved_inputs = if run_context.event
+                == crate::config::TriggerEvent::WorkflowDispatch
+            {
+                match project_config::resolve_dispatch_inputs(&config.inputs, &run_context.inputs) {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        return (
+                            failed(
+                                None,
+                                format!("Invalid dispatch inputs for `{step_name}`: {error}."),
+                            ),
+                            stats,
+                        );
+                    },
+                }
+            } else {
+                std::collections::BTreeMap::new()
             };
 
             let secret_keys: std::collections::BTreeSet<String> =
                 secrets.iter().map(|(name, _)| name.as_str().to_owned()).collect();
-            let mut forwarded_env_keys: Vec<String> =
-                step_cfg.env.keys().map(|key| key.as_str().to_owned()).collect();
-            for name in resolved_inputs.keys() {
-                if !project_config::is_valid_dispatch_input_name(name) {
-                    continue;
-                }
-                let env_key = project_config::dispatch_input_env_key(name);
-                if crate::config::is_reserved_env_key(&env_key)
-                    || secret_keys.contains(&env_key)
-                    || step_cfg.env.keys().any(|key| key.as_str() == env_key)
-                {
-                    continue;
-                }
-                forwarded_env_keys.push(env_key);
-            }
-            forwarded_env_keys.extend(secrets.iter().map(|(name, _)| name.as_str().to_owned()));
-            if base_sha.is_some() {
-                forwarded_env_keys.push(BASE_SHA_ENV_KEY.to_owned());
-            }
-            forwarded_env_keys.extend(
-                crate::step_summary::StepSummaryWorkspace::forwarded_env_keys().map(str::to_owned),
+            let forwarded_env_keys = step_forwarded_env_keys(
+                step_cfg,
+                &resolved_inputs,
+                &secret_keys,
+                &secrets,
+                base_sha,
+                &builtin_context_env,
             );
             let summary_mount = if is_container {
                 match summary_workspace.container_mount_arg() {
@@ -5360,6 +5423,9 @@ async fn execute_step(
             if let Some(base) = base_sha {
                 scrubbed.set_worker_var(BASE_SHA_ENV_KEY, base.to_owned());
             }
+            for (key, value) in builtin_context_env {
+                scrubbed.set_worker_var(key, value);
+            }
             for (key, value) in summary_workspace.env_vars(is_container) {
                 scrubbed.set_worker_var(key, value);
             }
@@ -5392,6 +5458,7 @@ async fn execute_step(
             if let Some(base) = base_sha {
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
+            env.extend(builtin_context_env.into_iter().map(|(key, value)| (key.to_owned(), value)));
             env.extend(
                 summary_workspace
                     .env_vars(false)
@@ -5407,6 +5474,7 @@ async fn execute_step(
             if let Some(base) = base_sha {
                 env.push((BASE_SHA_ENV_KEY.to_owned(), base.to_owned()));
             }
+            env.extend(builtin_context_env.into_iter().map(|(key, value)| (key.to_owned(), value)));
             env.extend(
                 summary_workspace
                     .env_vars(false)
@@ -12566,6 +12634,522 @@ command = "echo publish"
         std::fs::remove_dir_all(&scratch).unwrap();
     }
 
+    #[test]
+    fn builds_step_context_env_and_forwards_container_keys() {
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: Some(100),
+            installation_id: Some(200),
+            visibility: i32::from(crate::proto::ProjectVisibility::Private),
+            mode: i32::from(crate::proto::ProjectMode::Gate),
+            trust_policy: None,
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            created_at: None,
+            updated_at: None,
+            managed_in_git: true,
+            last_run_has_x86_64_linux_checks: None,
+            cache_name: None,
+            default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
+        };
+        let mut run = crate::proto::Run {
+            id: 42,
+            project_id: 1,
+            trigger_event: i32::from(crate::proto::RunTriggerEvent::PullRequest),
+            ref_name: "refs/pull/74/head".to_owned(),
+            head_sha: "a".repeat(40),
+            base_sha: Some("b".repeat(40)),
+            pr_number: Some(74),
+            actor: "lorenzolfm".to_owned(),
+            state: i32::from(crate::proto::RunState::Running),
+            cancel_reason: None,
+            superseded_by_run_id: None,
+            version: 1,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            pr_sender_is_bot: None,
+            pr_prior_human_push: None,
+            activity: None,
+            priority: i32::from(crate::proto::RunPriority::High),
+            root_flake_has_x86_64_linux_checks: None,
+            public_id: Some("run-public-42".to_owned()),
+            inputs: std::collections::HashMap::new(),
+        };
+        let mut job = crate::proto::Job {
+            id: 99,
+            run_id: 42,
+            name: "lint".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            depends_on: Vec::new(),
+            required_arch: i32::from(crate::proto::WorkerArch::X8664),
+            required_labels: Vec::new(),
+            spec_json: "{}".to_owned(),
+            state: i32::from(crate::proto::JobState::Running),
+            attempt: 2,
+            max_attempts: 3,
+            worker_id: Some(1),
+            lease_id: 1,
+            lease_expires_at: None,
+            github_check_run_id: None,
+            replaced_by_run_id: None,
+            wait_reason: None,
+            placement: None,
+            network_failure: false,
+            measured_size: None,
+            expected_size: None,
+            summary_markdown: None,
+            exit_code: None,
+            created_at: None,
+            started_at: None,
+            finished_at: None,
+            updated_at: None,
+            public_id: Some("job-public-99".to_owned()),
+        };
+
+        let run_context = crate::job::run_context_from_proto(&run).unwrap();
+        let pr_vars: std::collections::BTreeMap<&str, String> =
+            crate::job::build_step_context_env(&run_context, &run, &job, &project)
+                .into_iter()
+                .collect();
+        assert_eq!(pr_vars.get("GARIMPO_SHA").map(String::as_str), Some("a".repeat(40).as_str()));
+        assert_eq!(pr_vars.get("GARIMPO_REF").map(String::as_str), Some("refs/pull/74/head"));
+        assert_eq!(pr_vars.get("GARIMPO_REF_NAME").map(String::as_str), Some("refs/pull/74/head"));
+        assert_eq!(pr_vars.get("GARIMPO_EVENT").map(String::as_str), Some("pull_request"));
+        assert_eq!(pr_vars.get("GARIMPO_PR_NUMBER").map(String::as_str), Some("74"));
+        assert_eq!(pr_vars.get("GARIMPO_RUN_ID").map(String::as_str), Some("run-public-42"));
+        assert_eq!(pr_vars.get("GARIMPO_JOB_ID").map(String::as_str), Some("job-public-99"));
+        assert_eq!(pr_vars.get("GARIMPO_JOB_NAME").map(String::as_str), Some("lint"));
+        assert_eq!(pr_vars.get("GARIMPO_JOB_ATTEMPT").map(String::as_str), Some("2"));
+        assert_eq!(pr_vars.get("GARIMPO_ACTOR").map(String::as_str), Some("lorenzolfm"));
+        assert_eq!(
+            pr_vars.get("GARIMPO_REPOSITORY").map(String::as_str),
+            Some("lorenzolfm/garimpo")
+        );
+        assert_eq!(pr_vars.get("GARIMPO_PROJECT_SLUG").map(String::as_str), Some("garimpo"));
+        assert_eq!(pr_vars.get("GARIMPO_DEFAULT_BRANCH").map(String::as_str), Some("main"));
+
+        let container_cfg = crate::config::CiConfig::parse_toml(
+            r#"
+[[steps]]
+name = "lint"
+command = ["true"]
+[steps.env]
+CUSTOM_FLAG = "1"
+[steps.sandbox]
+mode = "container"
+image = "alpine:3.21"
+"#,
+        )
+        .unwrap();
+        let built = crate::job::build_step_context_env(&run_context, &run, &job, &project);
+        let empty_inputs = std::collections::BTreeMap::new();
+        let empty_secret_keys = std::collections::BTreeSet::new();
+        let forwarded = crate::job::step_forwarded_env_keys(
+            &container_cfg.steps[0],
+            &empty_inputs,
+            &empty_secret_keys,
+            &[],
+            run.base_sha.as_deref(),
+            &built,
+        );
+        let runtime_env = crate::secrets::WorkerRuntimeEnv::from_host_minimal();
+        let exec_cfg =
+            crate::step::StepExecutorConfig::new(crate::NixSystem::X86_64Linux, runtime_env);
+        let invocation = crate::step::build_step_invocation_with_summary(
+            &container_cfg.steps[0],
+            std::path::Path::new("/tmp/repo"),
+            &exec_cfg,
+            &forwarded,
+            None,
+        );
+        for key in [
+            "CUSTOM_FLAG",
+            "CI",
+            "GARIMPO",
+            "GARIMPO_BASE_SHA",
+            "GARIMPO_SHA",
+            "GARIMPO_REF",
+            "GARIMPO_REF_NAME",
+            "GARIMPO_EVENT",
+            "GARIMPO_PR_NUMBER",
+            "GARIMPO_RUN_ID",
+            "GARIMPO_JOB_ID",
+            "GARIMPO_JOB_NAME",
+            "GARIMPO_JOB_ATTEMPT",
+            "GARIMPO_ACTOR",
+            "GARIMPO_REPOSITORY",
+            "GARIMPO_PROJECT_SLUG",
+            "GARIMPO_DEFAULT_BRANCH",
+        ] {
+            assert!(
+                invocation.args.windows(2).any(|pair| pair[0] == "--env" && pair[1] == key),
+                "expected --env {key} in {:?}",
+                invocation.args
+            );
+        }
+
+        run.ref_name.clear();
+        run.pr_number = None;
+        run.actor.clear();
+        run.public_id = None;
+        job.public_id = None;
+        let mut minimal_project = project;
+        minimal_project.github_owner.clear();
+        minimal_project.slug.clear();
+        minimal_project.default_branch.clear();
+
+        let minimal_context = crate::job::run_context_from_proto(&run).unwrap();
+        let minimal_vars: std::collections::BTreeMap<&str, String> =
+            crate::job::build_step_context_env(&minimal_context, &run, &job, &minimal_project)
+                .into_iter()
+                .collect();
+        assert_eq!(minimal_vars.get("GARIMPO_EVENT").map(String::as_str), Some("pull_request"));
+        assert!(!minimal_vars.contains_key("GARIMPO_REF"));
+        assert!(!minimal_vars.contains_key("GARIMPO_REF_NAME"));
+        assert!(!minimal_vars.contains_key("GARIMPO_PR_NUMBER"));
+        assert!(!minimal_vars.contains_key("GARIMPO_ACTOR"));
+        assert!(!minimal_vars.contains_key("GARIMPO_REPOSITORY"));
+        assert!(!minimal_vars.contains_key("GARIMPO_PROJECT_SLUG"));
+        assert!(!minimal_vars.contains_key("GARIMPO_DEFAULT_BRANCH"));
+        assert_eq!(minimal_vars.get("GARIMPO_RUN_ID").map(String::as_str), Some("42"));
+        assert_eq!(minimal_vars.get("GARIMPO_JOB_ID").map(String::as_str), Some("99"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn command_job_fails_when_the_run_has_no_trigger_event() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-no-event-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&scratch).unwrap();
+        let context = test_context(
+            &scratch,
+            format!("file://{}", scratch.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        let job = crate::proto::Job {
+            id: 20,
+            run_id: 10,
+            name: "no-event".to_owned(),
+            kind: i32::from(crate::proto::JobKind::Step),
+            spec_json: serde_json::json!({ "command": ["true"] }).to_string(),
+            ..Default::default()
+        };
+        let assignment = crate::proto::LeasedJobAssignment {
+            job: Some(job.clone()),
+            run: Some(crate::proto::Run {
+                id: 10,
+                ref_name: "refs/heads/main".to_owned(),
+                head_sha: "a".repeat(40),
+                ..Default::default()
+            }),
+            project: Some(crate::proto::Project {
+                id: 1,
+                github_owner: "lorenzolfm".to_owned(),
+                github_repo: "garimpo".to_owned(),
+                ..Default::default()
+            }),
+            lease_id: 1,
+            ..Default::default()
+        };
+        let (logs, _receiver) = crate::upload::channel();
+        let mut stopper = crate::process::Stopper::new(
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_mins(1),
+            tokio::spawn(std::future::pending()),
+        );
+        let (ending, _stats) = crate::job::execute(
+            &context,
+            &assignment,
+            None,
+            &job,
+            &context.jobs_dir.join("no-event"),
+            &mut context.local_work.share().await,
+            &logs,
+            &mut stopper,
+        )
+        .await;
+        let (outcome, _, reason) = summary(&ending);
+        assert_eq!(outcome, "failed", "{reason}");
+        assert!(reason.contains("unspecified or unknown trigger_event"), "{reason}");
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn execute_step_exports_builtin_context_vars_across_events_and_targets() {
+        let scratch =
+            std::env::temp_dir().join(format!("garimpo-context-vars-{}", uuid::Uuid::new_v4()));
+        let author = scratch.join("author");
+        let root = scratch.join("repos");
+        std::fs::create_dir_all(&author).unwrap();
+        std::fs::create_dir_all(root.join("lorenzolfm")).unwrap();
+
+        let dump_cmd = concat!(
+            "printf 'CI=%s\\n' \"${CI:-<unset>}\"; ",
+            "printf 'GARIMPO=%s\\n' \"${GARIMPO:-<unset>}\"; ",
+            "printf 'SHA=%s\\n' \"${GARIMPO_SHA:-<unset>}\"; ",
+            "printf 'REF=%s\\n' \"${GARIMPO_REF:-<unset>}\"; ",
+            "printf 'REF_NAME=%s\\n' \"${GARIMPO_REF_NAME:-<unset>}\"; ",
+            "printf 'EVENT=%s\\n' \"${GARIMPO_EVENT:-<unset>}\"; ",
+            "printf 'PR=%s\\n' \"${GARIMPO_PR_NUMBER:-<unset>}\"; ",
+            "printf 'RUN_ID=%s\\n' \"${GARIMPO_RUN_ID:-<unset>}\"; ",
+            "printf 'JOB_ID=%s\\n' \"${GARIMPO_JOB_ID:-<unset>}\"; ",
+            "printf 'JOB_NAME=%s\\n' \"${GARIMPO_JOB_NAME:-<unset>}\"; ",
+            "printf 'ATTEMPT=%s\\n' \"${GARIMPO_JOB_ATTEMPT:-<unset>}\"; ",
+            "printf 'ACTOR=%s\\n' \"${GARIMPO_ACTOR:-<unset>}\"; ",
+            "printf 'REPO=%s\\n' \"${GARIMPO_REPOSITORY:-<unset>}\"; ",
+            "printf 'SLUG=%s\\n' \"${GARIMPO_PROJECT_SLUG:-<unset>}\"; ",
+            "printf 'DEFAULT_BRANCH=%s\\n' \"${GARIMPO_DEFAULT_BRANCH:-<unset>}\"; ",
+            "printf 'BASE=%s\\n' \"${GARIMPO_BASE_SHA:-<unset>}\"",
+        );
+
+        git(&author, &["init", "--quiet", "--initial-branch=main"]);
+        std::fs::write(
+            author.join("ci.toml"),
+            format!("[[steps]]\nname = \"dump\"\ncommand = {dump_cmd:?}\n"),
+        )
+        .unwrap();
+        git(&author, &["add", "ci.toml"]);
+        git(&author, &["commit", "--quiet", "-m", "initial"]);
+        let base_sha = git(&author, &["rev-parse", "HEAD"]);
+        std::fs::write(author.join("second.txt"), "two\n").unwrap();
+        git(&author, &["add", "second.txt"]);
+        git(&author, &["commit", "--quiet", "-m", "second"]);
+        let head_sha = git(&author, &["rev-parse", "HEAD"]);
+
+        let bare = root.join("lorenzolfm/garimpo.git");
+        git(
+            &scratch,
+            &["clone", "--quiet", "--bare", &author.to_string_lossy(), &bare.to_string_lossy()],
+        );
+        git(&bare, &["config", "uploadpack.allowAnySHA1InWant", "true"]);
+
+        let mut context = test_context(
+            &scratch,
+            format!("file://{}", root.display()),
+            "nix".to_owned(),
+            "nix-eval-jobs".to_owned(),
+        );
+        context.options.command = vec!["/bin/sh".to_owned(), "-c".to_owned(), dump_cmd.to_owned()];
+
+        let project = crate::proto::Project {
+            id: 1,
+            slug: "garimpo".to_owned(),
+            github_owner: "lorenzolfm".to_owned(),
+            github_repo: "garimpo".to_owned(),
+            github_repo_id: Some(100),
+            installation_id: Some(200),
+            visibility: i32::from(crate::proto::ProjectVisibility::Private),
+            mode: i32::from(crate::proto::ProjectMode::Gate),
+            trust_policy: None,
+            default_labels: Vec::new(),
+            config_override_toml: None,
+            enabled: true,
+            created_at: None,
+            updated_at: None,
+            managed_in_git: true,
+            last_run_has_x86_64_linux_checks: None,
+            cache_name: None,
+            default_branch: "main".to_owned(),
+            config_sync_error: None,
+            config_sync_error_at: None,
+        };
+
+        let cases = [
+            (
+                "push-step",
+                crate::proto::RunTriggerEvent::Push,
+                "refs/heads/main",
+                "main",
+                "push",
+                None,
+                None,
+                serde_json::json!({ "ci_toml_step": "dump" }).to_string(),
+            ),
+            (
+                "tag-step",
+                crate::proto::RunTriggerEvent::Push,
+                "refs/tags/v1.0.0",
+                "v1.0.0",
+                "tag",
+                None,
+                None,
+                serde_json::json!({ "ci_toml_step": "dump" }).to_string(),
+            ),
+            (
+                "pr-step",
+                crate::proto::RunTriggerEvent::PullRequest,
+                "refs/pull/74/head",
+                "refs/pull/74/head",
+                "pull_request",
+                Some(74_u32),
+                Some(base_sha.as_str()),
+                serde_json::json!({ "ci_toml_step": "dump" }).to_string(),
+            ),
+            (
+                "manual-cmd",
+                crate::proto::RunTriggerEvent::Manual,
+                "refs/heads/release",
+                "release",
+                "workflow_dispatch",
+                None,
+                None,
+                serde_json::json!({ "command": ["/bin/sh", "-c", dump_cmd] }).to_string(),
+            ),
+            (
+                "schedule-default",
+                crate::proto::RunTriggerEvent::Schedule,
+                "refs/heads/main",
+                "main",
+                "schedule",
+                None,
+                None,
+                "{}".to_owned(),
+            ),
+        ];
+
+        for (case_name, trigger, ref_name, expected_ref_name, expected_event, pr_num, base, spec) in
+            cases
+        {
+            let run = crate::proto::Run {
+                id: 10,
+                project_id: 1,
+                trigger_event: i32::from(trigger),
+                ref_name: ref_name.to_owned(),
+                head_sha: head_sha.clone(),
+                base_sha: base.map(str::to_owned),
+                pr_number: pr_num,
+                actor: "lorenzolfm".to_owned(),
+                state: i32::from(crate::proto::RunState::Running),
+                cancel_reason: None,
+                superseded_by_run_id: None,
+                version: 1,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                pr_sender_is_bot: None,
+                pr_prior_human_push: None,
+                activity: None,
+                priority: i32::from(crate::proto::RunPriority::High),
+                root_flake_has_x86_64_linux_checks: None,
+                public_id: None,
+                inputs: std::collections::HashMap::new(),
+            };
+            let job = crate::proto::Job {
+                id: 20,
+                run_id: 10,
+                name: case_name.to_owned(),
+                kind: i32::from(crate::proto::JobKind::Step),
+                depends_on: Vec::new(),
+                required_arch: i32::from(crate::proto::WorkerArch::X8664),
+                required_labels: Vec::new(),
+                spec_json: spec,
+                state: i32::from(crate::proto::JobState::Running),
+                attempt: 2,
+                max_attempts: 3,
+                worker_id: Some(1),
+                lease_id: 1,
+                lease_expires_at: None,
+                github_check_run_id: None,
+                replaced_by_run_id: None,
+                wait_reason: None,
+                placement: None,
+                network_failure: false,
+                measured_size: None,
+                expected_size: None,
+                summary_markdown: None,
+                exit_code: None,
+                created_at: None,
+                started_at: None,
+                finished_at: None,
+                updated_at: None,
+                public_id: None,
+            };
+            let assignment = crate::proto::LeasedJobAssignment {
+                expected_size: None,
+                job: Some(job.clone()),
+                run: Some(run),
+                project: Some(project.clone()),
+                lease_id: 1,
+                lease_expires_at: None,
+                secrets: Vec::new(),
+                clone_token: None,
+                cache_push_name: None,
+                cache_substituter: None,
+                cache_machines: Vec::new(),
+                assigned_cores: None,
+                cache_upstream_public_keys: Vec::new(),
+                cache_push_branches: Vec::new(),
+                log_positions: true,
+            };
+            let job_scratch = context.jobs_dir.join(case_name);
+            let (logs, mut receiver) = crate::upload::channel();
+            let mut stopper = crate::process::Stopper::new(
+                tokio_util::sync::CancellationToken::new(),
+                std::time::Duration::from_mins(1),
+                tokio::spawn(std::future::pending()),
+            );
+            let (ending, _stats) = crate::job::execute(
+                &context,
+                &assignment,
+                None,
+                &job,
+                &job_scratch,
+                &mut context.local_work.share().await,
+                &logs,
+                &mut stopper,
+            )
+            .await;
+            drop(logs);
+            let mut log_bytes = Vec::new();
+            while let Some((_, bytes, _)) = receiver.recv().await {
+                log_bytes.extend_from_slice(&bytes);
+            }
+            let log_text = String::from_utf8(log_bytes).unwrap();
+            assert_eq!(summary(&ending).0, "succeeded", "{case_name}: {log_text}");
+            assert!(log_text.contains("CI=true\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("GARIMPO=true\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains(&format!("SHA={head_sha}\n")), "{case_name}: {log_text}");
+            assert!(log_text.contains(&format!("REF={ref_name}\n")), "{case_name}: {log_text}");
+            assert!(
+                log_text.contains(&format!("REF_NAME={expected_ref_name}\n")),
+                "{case_name}: {log_text}"
+            );
+            assert!(
+                log_text.contains(&format!("EVENT={expected_event}\n")),
+                "{case_name}: {log_text}"
+            );
+            let expected_pr = pr_num.map_or_else(|| "<unset>".to_owned(), |n| n.to_string());
+            assert!(log_text.contains(&format!("PR={expected_pr}\n")), "{case_name}: {log_text}");
+            assert!(log_text.contains("RUN_ID=10\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("JOB_ID=20\n"), "{case_name}: {log_text}");
+            assert!(
+                log_text.contains(&format!("JOB_NAME={case_name}\n")),
+                "{case_name}: {log_text}"
+            );
+            assert!(log_text.contains("ATTEMPT=2\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("ACTOR=lorenzolfm\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("REPO=lorenzolfm/garimpo\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("SLUG=garimpo\n"), "{case_name}: {log_text}");
+            assert!(log_text.contains("DEFAULT_BRANCH=main\n"), "{case_name}: {log_text}");
+            let expected_base = base.unwrap_or("<unset>");
+            assert!(
+                log_text.contains(&format!("BASE={expected_base}\n")),
+                "{case_name}: {log_text}"
+            );
+        }
+
+        std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn nix_eval_releases_lease_with_refund_attempt_when_no_nix_root_is_free() {
         let scratch =
@@ -12670,7 +13254,7 @@ command = "echo publish"
                 head_sha: head_sha.clone(),
                 base_sha: None,
                 pr_number: Some(42),
-                actor: "google-labs-stitch[bot]".to_owned(),
+                actor: "example-bot[bot]".to_owned(),
                 state: i32::from(crate::proto::RunState::Running),
                 cancel_reason: None,
                 superseded_by_run_id: None,

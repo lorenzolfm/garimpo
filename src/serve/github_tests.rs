@@ -1421,7 +1421,10 @@ async fn fast_job_completion_waits_for_an_in_progress_patch_from_another_reporte
     let job = database::types::JobId::try_from(job_id).unwrap();
     let deliver = |message| deliver_from_another_reporter(&harness, message);
     let deferred = deliver(features::github::ReportCheckRun::completed(job)).await.unwrap_err();
-    assert_eq!(deferred.to_string(), "waiting for an earlier job check run update");
+    assert_eq!(
+        deferred.downcast_ref(),
+        Some(&garimpo::outbox::Deferred("waiting for an earlier job check run update"))
+    );
     drop(blocked);
 
     let completed = wait_for_check_event(&harness.mock_state, "PATCH", "completed", &path).await;
@@ -4107,8 +4110,8 @@ async fn domain_project_accepts_bot_authors_but_requires_a_login_for_the_owner()
 
 #[tokio::test]
 async fn trusted_bot_queues_push_and_same_repo_pr_but_cannot_trigger_fork_runs() {
-    let bot = "google-labs-stitch[bot]";
-    let senders = "google-labs-stitch[bot],github-actions,lorenzolfm".parse().unwrap();
+    let bot = "example-bot[bot]";
+    let senders = "example-bot[bot],github-actions,lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4144,7 +4147,7 @@ default_labels = ["homelab-2"]
     };
     let (status, _) = post_webhook(&harness, "pull_request", pr(999_999)).await;
     assert_eq!(status, http::StatusCode::FORBIDDEN);
-    for sender in ["google-labs-stitch", "github-actions", "github-actions[bot]"] {
+    for sender in ["example-bot", "github-actions", "github-actions[bot]"] {
         let push = push_payload(REPO_ID, sender, "main", &"1".repeat(40));
         let (status, _) = post_webhook(&harness, "push", push).await;
         assert_eq!(status, http::StatusCode::FORBIDDEN, "{sender}");
@@ -4208,9 +4211,9 @@ default_labels = ["homelab-2"]
 
 #[tokio::test]
 async fn the_first_push_of_a_commit_says_whether_a_person_or_a_bot_pushed_it() {
-    let bot = "google-labs-stitch[bot]";
+    let bot = "example-bot[bot]";
     let person = "lorenzolfm";
-    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let senders = "example-bot[bot],lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4285,9 +4288,9 @@ trusted_authors = ["{bot}", "{person}"]
 
 #[tokio::test]
 async fn bot_push_after_human_push_keeps_pr_normal_priority_until_closed_and_reopened() {
-    let bot = "google-labs-stitch[bot]";
+    let bot = "example-bot[bot]";
     let person = "lorenzolfm";
-    let senders = "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+    let senders = "example-bot[bot],lorenzolfm".parse().unwrap();
     let harness = WalkingHarness::start_with_senders(false, senders).await;
     let projects = format!(
         r#"
@@ -4512,7 +4515,7 @@ default_labels = ["homelab-2"]
     assert_eq!(bot_after_dedup.pr_prior_human_push, Some(true));
 
     let replay_senders: features::github::TrustedSenders =
-        "google-labs-stitch[bot],lorenzolfm".parse().unwrap();
+        "example-bot[bot],lorenzolfm".parse().unwrap();
     let shared_replay_sha = "c".repeat(40);
     let bot_reopen_delivery = deliver_webhook(
         &harness,
@@ -8472,7 +8475,7 @@ async fn completed_job_check_run_is_reported_without_annotations_github_rejects(
     .expect("the completed check run was reported without annotations");
 }
 
-const HELD_BOT: &str = "google-labs-stitch[bot]";
+const HELD_BOT: &str = "example-bot[bot]";
 const HELD_PERSON: &str = "lorenzolfm";
 
 async fn declare_held_project(harness: &WalkingHarness, mode: &str, hold: bool) {
@@ -8641,6 +8644,48 @@ async fn a_bot_push_is_held_until_a_person_comments_and_a_newer_push_supersedes_
             assert_ne!(request.body["conclusion"], "neutral", "{request:?}");
         }
     }
+}
+
+#[tokio::test]
+async fn a_run_comment_whose_transaction_conflicts_then_deadlocks_still_starts_the_run() {
+    let senders = format!("{HELD_BOT},{HELD_PERSON}").parse().unwrap();
+    let harness = WalkingHarness::start_with_senders(false, senders).await;
+    let mut control = ControlClient::connect(harness.grpc_url.clone()).await.unwrap();
+    declare_held_project(&harness, "gate", true).await;
+    let pushed = push_to_pull_request(&harness, 10, HELD_BOT, &"1".repeat(40)).await;
+    let run_id = accepted_run_id(&pushed);
+    assert_run_held(&mut control, run_id).await;
+    let (client, connection) =
+        tokio_postgres::connect(harness.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    client
+        .batch_execute(
+            "CREATE SEQUENCE deliveries_tried;
+             CREATE FUNCTION fail_twice() RETURNS trigger LANGUAGE plpgsql AS $body$
+             BEGIN
+               CASE nextval('deliveries_tried')
+                 WHEN 1 THEN
+                   RAISE EXCEPTION 'conflicted on purpose' USING ERRCODE = '40001';
+                 WHEN 2 THEN
+                   RAISE EXCEPTION 'deadlock detected' USING ERRCODE = '40P01';
+                 ELSE
+                   RETURN NEW;
+               END CASE;
+             END $body$;
+             CREATE TRIGGER fail_twice BEFORE INSERT ON github_webhook_deliveries
+               FOR EACH ROW EXECUTE FUNCTION fail_twice();",
+        )
+        .await
+        .unwrap();
+
+    let comment = run_comment(10, HELD_PERSON, "User", "/garimpo run");
+    assert_eq!(accepted_run_id(&deliver_comment(&harness, &comment).await), run_id);
+
+    let tried = client.query_one("SELECT last_value FROM deliveries_tried", &[]).await.unwrap();
+    let tried: i64 = tried.get(0);
+    assert!(tried >= 3, "{tried}");
+    let released = assert_run_queued(&mut control, run_id).await;
+    assert!(released.activity.unwrap().released_at.is_some());
 }
 
 #[tokio::test]

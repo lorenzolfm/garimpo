@@ -1205,7 +1205,7 @@ async fn handle_job_check_run(
             );
             return Ok(());
         },
-        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Deferred(reason) => return Err(crate::outbox::Deferred(reason).into()),
         CheckRunLoad::Ready(ready) => ready,
     };
     let span = tracing::Span::current();
@@ -1303,7 +1303,7 @@ async fn handle_run_check_run(
             );
             return Ok(());
         },
-        CheckRunLoad::Deferred(reason) => return Err(reason.into()),
+        CheckRunLoad::Deferred(reason) => return Err(crate::outbox::Deferred(reason).into()),
         CheckRunLoad::Ready(ready) => ready,
     };
 

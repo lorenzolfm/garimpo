@@ -68,11 +68,6 @@ impl ProjectProbeKind {
                 )
         )
     }
-
-    #[must_use]
-    pub const fn allows_threshold(self) -> bool {
-        matches!(self, Self::Metrics | Self::Traces)
-    }
 }
 
 impl std::str::FromStr for ProjectProbeKind {

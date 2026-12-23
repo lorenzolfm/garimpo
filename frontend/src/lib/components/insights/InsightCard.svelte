@@ -16,9 +16,9 @@
     safeEvidenceHref,
     signalKindLabel,
     signalKindTone,
-    stitchStage,
+    insightStage,
     type InsightsProjectOption,
-    type StitchInsightView,
+    type InsightCardView,
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
@@ -35,7 +35,7 @@
       };
 
   type Props = {
-    insight: StitchInsightView;
+    insight: InsightCardView;
     project?: InsightsProjectOption | null;
     actionQuery?: string;
     focused?: boolean;
@@ -62,7 +62,7 @@
   );
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
-  const stage = $derived(stitchStage(insight));
+  const stage = $derived(insightStage(insight));
   const status = $derived(insightStatus(insight));
 
   const baselinePeriod = $derived(formatBaselinePeriod(insight));

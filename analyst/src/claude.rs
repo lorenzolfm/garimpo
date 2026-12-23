@@ -25,6 +25,7 @@ const OUTPUT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const STATUS_BYTES_MAX: u64 = 64 * 1024;
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MODEL_BYTES_MAX: usize = 64;
+const COST_USD_MAX: f64 = 10_000.0;
 const PAUSE_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(8 * 24);
 const PROVIDER_DOWN_PAUSE: std::time::Duration = std::time::Duration::from_mins(5);
@@ -33,6 +34,7 @@ pub struct Claude {
     binary: String,
     model: Option<String>,
     environment: crate::harness::Environment,
+    work_root: crate::work_dir::WorkRoot,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -100,7 +102,18 @@ fn usage(result: &serde_json::Value) -> crate::harness::Usage {
             .saturating_add(count("cache_creation_input_tokens"))
             .saturating_add(count("cache_read_input_tokens")),
         output_tokens: count("output_tokens"),
+        cost_microusd: result["total_cost_usd"].as_f64().and_then(microusd),
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value was checked to be a small positive number"
+)]
+fn microusd(usd: f64) -> Option<u64> {
+    (0.0..=COST_USD_MAX).contains(&usd).then(|| (usd * 1_000_000.0).round() as u64)
 }
 
 fn outcome(stdout: &[u8], now: std::time::Duration) -> crate::harness::Outcome {
@@ -162,11 +175,12 @@ impl Claude {
         binary: String,
         model: Option<String>,
         environment: crate::harness::Environment,
+        work_root: crate::work_dir::WorkRoot,
     ) -> Self {
-        Self { binary, model, environment }
+        Self { binary, model, environment, work_root }
     }
 
-    fn command(&self, work_dir: &crate::process::WorkDir) -> tokio::process::Command {
+    fn command(&self, work_dir: &crate::work_dir::WorkDir) -> tokio::process::Command {
         let mut command = tokio::process::Command::new(&self.binary);
         self.environment.apply(&mut command);
         command
@@ -179,7 +193,7 @@ impl Claude {
     fn analysis(
         &self,
         ask: &crate::harness::Ask<'_>,
-        work_dir: &crate::process::WorkDir,
+        work_dir: &crate::work_dir::WorkDir,
     ) -> tokio::process::Command {
         let mcp_config = serde_json::json!({ "mcpServers": { MCP_SERVER: {
             "type": "http",
@@ -212,7 +226,7 @@ impl Claude {
 
     async fn refuses(
         &self,
-        work_dir: &crate::process::WorkDir,
+        work_dir: &crate::work_dir::WorkDir,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Option<crate::harness::Outcome> {
         let mut command = self.command(work_dir);
@@ -240,7 +254,7 @@ impl Claude {
         cancel: tokio_util::sync::CancellationToken,
     ) -> crate::harness::Outcome {
         let failed = crate::harness::Outcome::Failed { usage: None };
-        let work_dir = match crate::process::WorkDir::new() {
+        let work_dir = match crate::work_dir::WorkDir::new(&self.work_root) {
             Ok(work_dir) => work_dir,
             Err(error) => {
                 tracing::error!(%error, "failed to make an empty work folder");
@@ -338,11 +352,24 @@ mod tests {
             model: Some("claude-opus-5-5".to_owned()),
             input_tokens: 321,
             output_tokens: 4,
+            cost_microusd: None,
         }
     }
 
     fn limit(info: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": info })
+    }
+
+    #[test]
+    fn a_cost_is_whole_microdollars_or_missing() {
+        let cost = |usd: serde_json::Value| {
+            crate::claude::usage(&serde_json::json!({ "total_cost_usd": usd })).cost_microusd
+        };
+        assert_eq!(cost(serde_json::json!(0.123_456_7)), Some(123_457));
+        assert_eq!(cost(serde_json::json!(0)), Some(0));
+        assert_eq!(cost(serde_json::json!(-0.5)), None);
+        assert_eq!(cost(serde_json::json!(crate::claude::COST_USD_MAX * 2.0)), None);
+        assert_eq!(cost(serde_json::json!("1")), None);
     }
 
     #[test]

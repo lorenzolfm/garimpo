@@ -1033,6 +1033,7 @@ dependencies = [
 name = "garimpo-analyst"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "prost",
  "prost-types",
  "proto_build",
@@ -1943,6 +1944,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "time",
  "toml",
 ]
 
