@@ -17,6 +17,7 @@ import {
   TOKENS_PER_WEEK_MAX,
   TOKENS_PER_WEEK_MIN,
   WRITABLE_CONTEXT_KINDS,
+  readTour,
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
@@ -25,6 +26,9 @@ import {
   type LoopReadName,
   type LoopRunView,
   type LoopSettingsView,
+  type LoopTemplateAreaName,
+  type LoopTemplatePagesName,
+  type LoopTemplateView,
   type LoopView,
   type SuggestionDetailView,
   type SuggestionLevelName,
@@ -41,6 +45,8 @@ import {
   LoopCadence,
   LoopRead,
   LoopSpentBudget,
+  LoopTemplateArea,
+  LoopTemplatePages,
   SuggestionLevel,
   SuggestionOutcome,
   SuggestionState,
@@ -52,6 +58,7 @@ import {
   type Loop,
   type LoopRun,
   type LoopSettings,
+  type LoopTemplate,
   type Suggestion,
 } from "$lib/proto/garimpo/v1/loops";
 import { RunState } from "$lib/proto/garimpo/v1/types";
@@ -80,6 +87,20 @@ const READS: Partial<Record<LoopRead, LoopReadName>> = {
   [LoopRead.TESTS]: "tests",
   [LoopRead.SIGNALS]: "signals",
   [LoopRead.INSIGHTS]: "insights",
+};
+
+const TEMPLATE_AREAS: Partial<Record<LoopTemplateArea, LoopTemplateAreaName>> = {
+  [LoopTemplateArea.PRODUCT]: "product",
+  [LoopTemplateArea.GROWTH]: "growth",
+  [LoopTemplateArea.ENGINEERING]: "engineering",
+};
+
+const TEMPLATE_PAGES: Partial<Record<LoopTemplatePages, LoopTemplatePagesName>> = {
+  [LoopTemplatePages.UNUSED]: "unused",
+  [LoopTemplatePages.OPTIONAL]: "optional",
+  [LoopTemplatePages.NEEDED]: "needed",
+  [LoopTemplatePages.NEEDED_WITH_COMPETITORS]: "needed_with_competitors",
+  [LoopTemplatePages.REDESIGNED]: "redesigned",
 };
 
 const KINDS: Partial<Record<ContextKind, ContextKindName>> = {
@@ -173,6 +194,24 @@ function settingsView(raw: LoopSettings): LoopSettingsView {
     runsPerWeekMax: raw.runsPerWeekMax,
     tokensPerWeekMax: Number(raw.tokensPerWeekMax),
     pageUrl: webUrl(raw.pageUrl),
+    template: raw.template ?? null,
+    tour: raw.tour.map((page) => ({
+      url: knownUrl(page.url),
+      label: page.label,
+      isCompetitor: page.isCompetitor,
+    })),
+  };
+}
+
+function templateView(raw: LoopTemplate): LoopTemplateView {
+  const settings = settingsView(present(raw.settings, "settings of a loop template"));
+  return {
+    slug: present(settings.template ?? undefined, "name of a loop template"),
+    area: named(TEMPLATE_AREAS, raw.area, "LoopTemplateArea"),
+    purpose: raw.purpose,
+    evidence: raw.evidence,
+    pages: named(TEMPLATE_PAGES, raw.pages, "LoopTemplatePages"),
+    settings,
   };
 }
 
@@ -238,6 +277,10 @@ function webUrl(raw: string | undefined): string | null {
   return raw;
 }
 
+function knownUrl(raw: string): string {
+  return present(webUrl(raw) ?? undefined, "address of a page");
+}
+
 export function suggestionView(raw: Suggestion): SuggestionView {
   return {
     publicId: raw.publicId,
@@ -299,6 +342,7 @@ export async function getProjectLoops(token: string, projectSlug: string) {
   return {
     projectPublicId: response.projectPublicId,
     loops: response.loops.map(loopView),
+    templates: response.templates.map(templateView),
     context: response.context.map((item): ContextItemView => ({
       publicId: item.publicId,
       kind: named(KINDS, item.kind, "ContextKind"),
@@ -376,7 +420,7 @@ function versionView(raw: DesignVersion): DesignVersionView {
 function designView(raw: Design): DesignView {
   const system = present(raw.system, "design system");
   return {
-    pageUrl: present(webUrl(raw.pageUrl) ?? undefined, "address of the page"),
+    pageUrl: knownUrl(raw.pageUrl),
     capturedAt: iso(raw.capturedAt),
     system: {
       colors: system.colors,
@@ -434,7 +478,22 @@ export async function getSuggestion(
       observedValue: signal.observedValue,
       windowStart: iso(signal.windowStart),
       windowEnd: iso(signal.windowEnd),
+      points: signal.points.map((point) => ({
+        at: new Date(Number(point.unixSeconds) * 1_000).toISOString(),
+        value: point.value,
+      })),
     })),
+    pages: response.pages.map((page) => ({
+      url: knownUrl(page.url),
+      label: page.label,
+      isCompetitor: page.isCompetitor,
+      note: page.note,
+      screen: screenView(present(page.screen, "screenshot of a page")),
+      capturedAt: iso(page.capturedAt),
+      item: page.item ?? null,
+      measure: page.measure ?? null,
+    })),
+    comparison: response.comparison,
     runs: response.runs.map((run) => ({
       note: run.note,
       runId: String(run.runId),
@@ -465,6 +524,8 @@ function settingsMessage(settings: LoopSettingsView): LoopSettings {
     runsPerWeekMax: settings.runsPerWeekMax,
     tokensPerWeekMax: BigInt(settings.tokensPerWeekMax),
     pageUrl: settings.pageUrl ?? undefined,
+    template: settings.template ?? undefined,
+    tour: settings.tour,
   };
 }
 
@@ -668,6 +729,11 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   const runsPerWeekMax = Number(readFormString(form, "runs_per_week_max"));
   const tokensPerWeekMax = Number(readFormString(form, "tokens_per_week_max"));
   const pageUrl = readFormString(form, "page_url").trim();
+  const template = readFormString(form, "template").trim();
+  const tour = readTour(
+    readFormString(form, "own_pages"),
+    readFormString(form, "competitor_pages"),
+  );
   if (name === "" || objective === "") {
     return "Give the loop a name and an objective.";
   }
@@ -677,8 +743,18 @@ export function readSettings(form: FormData): LoopSettingsView | string {
   if (pageUrl !== "" && !pageUrl.startsWith("https://")) {
     return "The page needs an https:// address.";
   }
-  if (pageUrl === "" && !reads.some((read) => EVIDENCE_READS.includes(read))) {
-    return "Let the loop read runs, fuzzing and mutants, or signals. A suggestion cites them.";
+  if (typeof tour === "string") {
+    return tour;
+  }
+  if (pageUrl !== "" && tour.length > 0) {
+    return "A loop redesigns one page or visits a list of pages. Choose one of the two.";
+  }
+  const hasPages = pageUrl !== "" || tour.length > 0;
+  if (!hasPages && !reads.some((read) => EVIDENCE_READS.includes(read))) {
+    return (
+      "Let the loop read runs, fuzzing and mutants, or signals, or give it pages to visit. " +
+      "A suggestion cites them."
+    );
   }
   if (
     !Number.isInteger(runsPerWeekMax) ||
@@ -702,6 +778,8 @@ export function readSettings(form: FormData): LoopSettingsView | string {
     runsPerWeekMax,
     tokensPerWeekMax,
     pageUrl: pageUrl === "" ? null : pageUrl,
+    template: template === "" ? null : template,
+    tour,
   };
 }
 
