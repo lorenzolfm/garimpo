@@ -50,8 +50,8 @@
     isHttpsServerUrl,
     isPairingTokenExpired,
     nextRevokeFocusTargetId,
+    pairingWorkerMode,
     parseWorkerServerUrl,
-    rawLabelsHasDeploy,
     summarizeFleet,
     workerScheduleHref,
     workerStatusTone,
@@ -177,29 +177,21 @@
   let pairingToken = $state<PairingTokenView | null>(
     untrack(() => (form?.action === "pair" && form.ok ? form.pairing : null)),
   );
-  let pairingMode = $state<PairingWorkerMode>(
-    untrack(() => {
-      if (failure?.action === "pair") {
-        return rawLabelsHasDeploy(failure.values.labels) ? "deploy" : "standard";
-      }
-      if (form?.action === "pair" && form.ok && hasDeployLabel(form.pairing.labels ?? [])) {
-        return "deploy";
-      }
-      return data.controls?.preset === "deploy" ? "deploy" : "standard";
-    }),
-  );
   let pairMachineName = $state(
     untrack(() => (failure?.action === "pair" ? failure.values.machineName : "")),
   );
   let pairLabels = $state(
-    untrack(() =>
-      failure?.action === "pair"
-        ? failure.values.labels
-        : data.controls?.preset === "deploy"
-          ? DEPLOY_WORKER_LABEL
-          : "",
-    ),
+    untrack(() => {
+      if (failure?.action === "pair") {
+        return failure.values.labels;
+      }
+      if (form?.action === "pair" && form.ok) {
+        return nextPairLabels(form.pairing);
+      }
+      return data.controls?.preset === "deploy" ? DEPLOY_WORKER_LABEL : "";
+    }),
   );
+  const pairingMode = $derived(pairingWorkerMode(pairLabels));
   let pairCodeRule = $state<string>(
     untrack(() => (failure?.action === "pair" ? failure.values.codeRule : CODE_RULE_DEFAULT.kind)),
   );
@@ -261,8 +253,11 @@
     }
   }
 
+  function nextPairLabels(issued: PairingTokenView): string {
+    return hasDeployLabel(issued.labels) ? DEPLOY_WORKER_LABEL : "";
+  }
+
   function handlePairingModeChange(mode: PairingWorkerMode) {
-    pairingMode = mode;
     pairLabels = applyDeployLabel(pairLabels, mode === "deploy");
   }
 
@@ -289,8 +284,9 @@
     cancelActiveRow();
   }
 
-  function mintFreshToken(machineName: string) {
-    pairMachineName = machineName;
+  function mintFreshToken(issued: PairingTokenView) {
+    pairMachineName = issued.machineName;
+    pairLabels = issued.labels.join(", ");
     if (failure?.action === "pair") failure = null;
     void focusElementById("machine-name");
   }
@@ -368,11 +364,11 @@
           if (result.type === "success" && result.data) {
             if (result.data.action === "pair") {
               pairingToken = result.data.pairing;
-              if (hasDeployLabel(result.data.pairing.labels ?? []) && setupPlatform === "darwin") {
+              if (hasDeployLabel(result.data.pairing.labels) && setupPlatform === "darwin") {
                 setupPlatform = "cli";
               }
               pairMachineName = "";
-              pairLabels = pairingMode === "deploy" ? DEPLOY_WORKER_LABEL : "";
+              pairLabels = nextPairLabels(result.data.pairing);
               pairCodeRule = CODE_RULE_DEFAULT.kind;
               pairCodeProjects = "";
               pairTtl = PAIRING_TTL_DEFAULT;
@@ -656,8 +652,7 @@
 
         {#if pairingToken}
           {@const issued = pairingToken}
-          {@const issuedLabels = issued.labels ?? []}
-          {@const issuedHasDeploy = hasDeployLabel(issuedLabels)}
+          {@const issuedHasDeploy = hasDeployLabel(issued.labels)}
           {@const setupPlatformItems = issuedHasDeploy
             ? WORKER_SETUP_PLATFORMS.map((platform) =>
                 platform.id === "darwin" ? { ...platform, warning: true } : platform,
@@ -670,7 +665,7 @@
                 issued.machineName,
                 parsedServerUrl.value,
                 onboardingPreset,
-                issuedLabels,
+                issued.labels,
               )
             : null}
           <div
@@ -724,7 +719,7 @@
                     variant="primary"
                     size="sm"
                     disabled={pending !== null}
-                    onclick={() => mintFreshToken(issued.machineName)}
+                    onclick={() => mintFreshToken(issued)}
                     class="font-mono"
                   >
                     Mint fresh token

@@ -8,7 +8,7 @@ import {
   buildWorkerNixosSnippet,
   buildWorkerSetupSnippets,
   hasDeployLabel,
-  rawLabelsHasDeploy,
+  pairingWorkerMode,
   summarizeFleet,
   type WorkerView,
 } from "./machines.ts";
@@ -78,8 +78,9 @@ describe("deploy worker labels and fleet readiness", () => {
     assert.equal(applyDeployLabel("nix, deploy, homelab", false), "nix, homelab");
     assert.equal(hasDeployLabel(["nix", "deploy"]), true);
     assert.equal(hasDeployLabel(["nix"]), false);
-    assert.equal(rawLabelsHasDeploy("nix, deploy"), true);
-    assert.equal(rawLabelsHasDeploy("nix, deployment"), false);
+    assert.equal(pairingWorkerMode("nix, deploy"), "deploy");
+    assert.equal(pairingWorkerMode("nix, deployment"), "standard");
+    assert.equal(pairingWorkerMode(""), "standard");
   });
 });
 

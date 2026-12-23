@@ -67,7 +67,7 @@ export type PairingTokenView = {
   token: string;
   expiresAt: string;
   machineName: string;
-  labels?: string[];
+  labels: string[];
 };
 
 export const DEPLOY_WORKER_LABEL = "deploy";
@@ -677,11 +677,9 @@ export function hasDeployLabel(labels: readonly string[]): boolean {
   return labels.includes(DEPLOY_WORKER_LABEL);
 }
 
-export function rawLabelsHasDeploy(raw: string): boolean {
-  return raw
-    .split(",")
-    .map((part) => part.trim())
-    .includes(DEPLOY_WORKER_LABEL);
+export function pairingWorkerMode(rawLabels: string): PairingWorkerMode {
+  const labels = rawLabels.split(",").map((part) => part.trim());
+  return hasDeployLabel(labels) ? "deploy" : "standard";
 }
 
 export function applyDeployLabel(raw: string, enabled: boolean): string {

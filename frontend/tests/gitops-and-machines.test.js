@@ -1203,6 +1203,7 @@ describe("machines page", () => {
             token: "grp_pair_test_token_12345",
             expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
             machineName: "homelab-3",
+            labels: [],
           },
         },
       },
@@ -1936,6 +1937,7 @@ describe("machines page", () => {
             token: "grp_pair_prefilled_token",
             expiresAt: new Date(Date.now() + 14 * 60 * 1000).toISOString(),
             machineName: "homelab-3",
+            labels: [],
           },
         },
       },
@@ -2154,7 +2156,7 @@ describe("machines page", () => {
         data: {
           pageTitle: "Machines",
           problem: null,
-          controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
+          controls: { pair: true, preset: "standard", edit: null, drain: null, revoke: null },
           workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
           workers: [],
         },
@@ -2172,6 +2174,7 @@ describe("machines page", () => {
       },
     }).body;
     assert.match(issuedDeployHtml, /--label deploy --state-dir/);
+    assert.match(issuedDeployHtml, /name="labels"[^>]*value="deploy"/);
     assert.match(issuedDeployHtml, /labels = \[ "deploy" \];/);
     assert.match(issuedDeployHtml, /macOS workers fail secret-bearing steps/);
     assert.match(issuedDeployHtml, /role="tab"[^>]*id="setup-tab-cli"[^>]*aria-selected="true"/);
@@ -2251,6 +2254,7 @@ describe("machines page", () => {
             token: "grp_pair_active_token",
             expiresAt: activeAt,
             machineName: "homelab-3",
+            labels: [],
           },
         },
       },
@@ -2276,6 +2280,7 @@ describe("machines page", () => {
             token: "grp_pair_expired_token",
             expiresAt: expiredAt,
             machineName: "homelab-3",
+            labels: [],
           },
         },
       },
