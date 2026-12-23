@@ -218,6 +218,8 @@ describe("project layout scrollable tab rail and shared Button quick-jump links"
           ...makeProjectData(2),
           runsProblem: null,
           recentRuns: [],
+          ciSchedules: [],
+          ciSchedulesProblem: null,
         },
       },
     });

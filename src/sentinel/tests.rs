@@ -1842,3 +1842,44 @@ selector = '{level="error"}'
         .expect("cancelled baseline query must close its connection");
     server.abort();
 }
+
+#[tokio::test]
+async fn project_log_probe_caps_sampled_subjects_and_tags_project_findings() {
+    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
+        if target.starts_with("/api/datasources/proxy/uid/loki/loki/api/v1/query?")
+            && !target.contains("offset")
+        {
+            let names: Vec<String> = (0..25).map(|index| format!("service-{index:02}")).collect();
+            let series: Vec<(&str, &str, &str)> =
+                names.iter().map(|name| ("service_name", name.as_str(), "30")).collect();
+            return (200, vector(&series));
+        }
+        homelab(method, target, body)
+    }
+    let fake = Fake::start(route).await;
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
+    let data_source_id = database::types::DataSourceId::try_from(1).unwrap();
+    let mut sources = crate::sentinel::sweep::ConnectedGrafanas::new();
+    sources.insert(data_source_id, Ok(grafana));
+    let target = features::sentinel::observability::ProjectProbeTarget {
+        project_slug: "garimpo".to_owned(),
+        project_repo: sentinel::config::Repo::parse("lorenzolfm/garimpo").unwrap(),
+        probe_name: sentinel::config::ProbeName::parse("project-errors").unwrap(),
+        dispatch: features::sentinel::observability::ProjectProbeDispatch::Logs,
+        data_source_id,
+        datasource_uid: sentinel::config::DatasourceUid::parse("loki").unwrap(),
+        query: r#"{namespace="default"}"#.to_owned(),
+        window_seconds: database::types::observability::ObservabilityWindowSeconds::new(3600)
+            .unwrap(),
+        severity: sentinel::finding::Severity::Warning,
+        default_subject: "garimpo".to_owned(),
+    };
+    let observed =
+        crate::sentinel::sweep::observe_project_probes(vec![target], &sources, now()).await;
+    assert_eq!(observed.failures, []);
+    assert_eq!(observed.findings.len(), 25);
+    assert!(observed.findings.iter().all(|finding| finding.project_slug() == Some("garimpo")));
+    let sampled =
+        fake.seen().into_iter().filter(|seen| seen.target.contains("/query_range?")).count();
+    assert_eq!(sampled, crate::sentinel::sweep::SAMPLED_SUBJECTS_MAX);
+}
