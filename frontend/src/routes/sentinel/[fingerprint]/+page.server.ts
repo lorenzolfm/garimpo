@@ -28,11 +28,12 @@ export const load: PageServerLoad = async ({ params, url, locals, depends }) => 
     const { status, message } = sentinelProblem(statusResult.caught);
     error(status, message);
   }
-  const { finding, filing } = statusResult.value;
+  const { finding, filing, suggestion } = statusResult.value;
   return {
     pageTitle: finding.title,
     finding,
     filing,
+    suggestion,
     passkeyEnrollment,
     totpEnabled: session.totpEnabled,
   };
@@ -60,7 +61,12 @@ export const actions = {
     if (!parsed.ok) return fail(400, { problem: parsed.error });
     let id;
     try {
-      id = await fileIssue(session.token, parsed.proof, fingerprint);
+      id = await fileIssue(
+        session.token,
+        parsed.proof,
+        fingerprint,
+        readFormString(form, "suggestionDigest"),
+      );
     } catch (caught) {
       const { status, message } = sentinelProblem(caught);
       return fail(status, { problem: message });

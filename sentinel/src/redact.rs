@@ -1,4 +1,5 @@
 pub const REDACTED: &str = "[REDACTED]";
+const REDACTED_UNCLOSED: &[u8] = REDACTED.as_bytes().split_last().unwrap().1;
 
 const SEED_WORDS_MIN: usize = 12;
 const SEED_WORD_BYTES: std::ops::RangeInclusive<usize> = 3..=8;
@@ -247,7 +248,9 @@ fn named_value(text: &str, at: usize) -> Option<(usize, usize)> {
     let lower = name.to_ascii_lowercase();
     let takes_line = lower.ends_with("cookie") || lower.ends_with("authorization");
     let end = value_end(bytes, start, quote, takes_line);
-    (end - start >= VALUE_BYTES_MIN).then_some((start, end))
+    let value = &bytes[start..end];
+    let is_redacted = value.strip_suffix(b"]").unwrap_or(value) == REDACTED_UNCLOSED;
+    (value.len() >= VALUE_BYTES_MIN && !is_redacted).then_some((start, end))
 }
 
 fn value_end(bytes: &[u8], start: usize, quote: Option<Quote>, takes_line: bool) -> usize {
@@ -380,6 +383,122 @@ pub fn redact(text: &str) -> Redaction {
     }
     out.push_str(&text[copied..]);
     Redaction { text: out, count }
+}
+
+#[must_use]
+pub fn redact_lines(text: &str) -> String {
+    let whole = redact(text).text;
+    let lines: Vec<String> = whole.split('\n').map(|line| redact(line).text).collect();
+    lines.join("\n")
+}
+
+pub const EMAIL: &str = "<email>";
+pub const IP: &str = "<ip>";
+pub const PHONE: &str = "<phone>";
+pub const TAX_ID: &str = "<tax-id>";
+
+const PHONE_DIGITS: std::ops::RangeInclusive<usize> = 10..=15;
+const TAX_ID_LEN: usize = "000.000.000-00".len();
+
+#[must_use]
+pub fn mask_personal(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    let mut copied = 0;
+    while at < text.len() {
+        if !text.is_char_boundary(at) {
+            at += 1;
+            continue;
+        }
+        let Some((end, mask)) = personal_at(text, at) else {
+            at += 1;
+            continue;
+        };
+        assert!(copied <= at && at < end && end <= text.len());
+        out.push_str(&text[copied..at]);
+        out.push_str(mask);
+        copied = end;
+        at = end;
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
+fn personal_at(text: &str, at: usize) -> Option<(usize, &'static str)> {
+    let bytes = text.as_bytes();
+    if at > 0 && (bytes[at - 1].is_ascii_alphanumeric() || bytes[at - 1] == b'.') {
+        return None;
+    }
+    if let Some(end) = email(bytes, at) {
+        return Some((end, EMAIL));
+    }
+    if let Some(end) = tax_id(bytes, at) {
+        return Some((end, TAX_ID));
+    }
+    if let Some(end) = ip(text, at) {
+        return Some((end, IP));
+    }
+    phone(bytes, at).map(|end| (end, PHONE))
+}
+
+fn email(bytes: &[u8], at: usize) -> Option<usize> {
+    let local = at
+        + run(bytes, at, |byte| {
+            byte.is_ascii_alphanumeric() || b"._%+-".contains(&byte) || !byte.is_ascii()
+        });
+    if local == at || bytes.get(local) != Some(&b'@') {
+        return None;
+    }
+    let start = local + 1;
+    let domain =
+        start + run(bytes, start, |byte| byte.is_ascii_alphanumeric() || b".-".contains(&byte));
+    let end = domain - bytes[start..domain].iter().rev().take_while(|b| **b == b'.').count();
+    let host = &bytes[start..end];
+    let dot = host.iter().rposition(|byte| *byte == b'.')?;
+    (dot > 0 && host.len() - dot > 2).then_some(end)
+}
+
+fn tax_id(bytes: &[u8], at: usize) -> Option<usize> {
+    let found = bytes.get(at..at + TAX_ID_LEN)?;
+    let shaped = found.iter().enumerate().all(|(index, byte)| match index {
+        3 | 7 => *byte == b'.',
+        11 => *byte == b'-',
+        _ => byte.is_ascii_digit(),
+    });
+    let end = at + TAX_ID_LEN;
+    (shaped && !bytes.get(end).is_some_and(u8::is_ascii_alphanumeric)).then_some(end)
+}
+
+fn ip(text: &str, at: usize) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let v4 = at + run(bytes, at, |byte| byte.is_ascii_digit() || byte == b'.');
+    let v4_text = text[at..v4].trim_end_matches('.');
+    if v4_text.parse::<std::net::Ipv4Addr>().is_ok() {
+        return Some(at + v4_text.len());
+    }
+    let groups = run(bytes, at, |byte| byte.is_ascii_hexdigit() || byte == b':');
+    let dotted = run(bytes, at, |byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'));
+    let v6_text = [dotted, groups]
+        .into_iter()
+        .map(|length| text[at..at + length].trim_end_matches('.'))
+        .flat_map(|shown| [Some(shown), shown.strip_suffix(':')])
+        .flatten()
+        .filter(|shown| !bytes.get(at + shown.len()).is_some_and(|byte| is_word_byte(*byte)))
+        .find(|shown| shown.parse::<std::net::Ipv6Addr>().is_ok())?;
+    let digits = v6_text.bytes().filter(u8::is_ascii_hexdigit).count();
+    (digits > 2).then_some(at + v6_text.len())
+}
+
+fn phone(bytes: &[u8], at: usize) -> Option<usize> {
+    if bytes[at] != b'+' {
+        return None;
+    }
+    let shown =
+        at + 1 + run(bytes, at + 1, |byte| byte.is_ascii_digit() || b" -()".contains(&byte));
+    let last = bytes[at + 1..shown].iter().rposition(u8::is_ascii_digit)?;
+    let end = at + 1 + last + 1;
+    let digits = bytes[at + 1..end].iter().filter(|byte| byte.is_ascii_digit()).count();
+    PHONE_DIGITS.contains(&digits).then_some(end)
 }
 
 fn one_byte_per_invalid(bytes: &[u8]) -> String {
