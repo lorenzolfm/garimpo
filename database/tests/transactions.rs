@@ -628,7 +628,7 @@ async fn a_swallowed_serialization_failure_that_keeps_coming_is_what_the_write_f
 }
 
 #[tokio::test]
-async fn an_attempt_after_a_serialization_failure_waits_ten_milliseconds_for_each_attempt_before() {
+async fn an_attempt_after_a_serialization_failure_waits_twice_as_long_as_the_one_before() {
     let (test_database, _client) = setup().await.unwrap();
     let database = database_of(&test_database, ONE);
     let started = std::sync::Mutex::new(Vec::new());
@@ -643,11 +643,75 @@ async fn an_attempt_after_a_serialization_failure_waits_ten_milliseconds_for_eac
     assert!(read.as_ref().is_err_and(is_serialization_failure), "{read:?}");
     let started = started.into_inner().unwrap();
     assert_eq!(started.len(), usize::from(database::ATTEMPTS_MAX));
-    for (attempt, pair) in (1..).zip(started.windows(2)) {
+    let steps = [10, 20, 40, 80, 160, 320, 500, 500, 500].map(std::time::Duration::from_millis);
+    for ((attempt, step), pair) in (1..).zip(steps).zip(started.windows(2)) {
         let waited = pair[1] - pair[0];
-        let step = std::time::Duration::from_millis(10) * attempt;
         assert!(waited >= step, "after attempt {attempt}: {waited:?}");
     }
+}
+
+async fn go_off_call(
+    connection: &mut database::WriteConnection<'_>,
+    name: &str,
+) -> Result<(), database::Error> {
+    diesel::update(doctors::table.find(name))
+        .set(doctors::on_call.eq(false))
+        .execute_exact(connection, 1)
+        .await
+}
+
+#[tokio::test]
+async fn a_deadlock_is_retried_and_both_writes_commit() {
+    let (test_database, client) = setup().await.unwrap();
+    let database = database_of(&test_database, TWO);
+    let both_hold_one = tokio::sync::Barrier::new(2);
+    let deadlocks = std::sync::atomic::AtomicU8::new(0);
+
+    let write = async |first: &str, second: &str| {
+        let attempts = std::sync::atomic::AtomicU8::new(0);
+        database
+            .write(async |connection| {
+                go_off_call(connection, first).await?;
+                if next(&attempts) == 1 {
+                    both_hold_one.wait().await;
+                }
+                let updated = go_off_call(connection, second).await;
+                if let Err(error) = &updated
+                    && error.to_string() == "deadlock detected"
+                {
+                    assert!(error.is_serialization_failure(), "{error:?}");
+                    next(&deadlocks);
+                }
+                updated
+            })
+            .await
+    };
+    let (one, other) = tokio::join!(write("alice", "bob"), write("bob", "alice"));
+
+    one.unwrap();
+    other.unwrap();
+    assert_eq!(deadlocks.into_inner(), 1);
+    assert_eq!(on_call(&client).await.unwrap(), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_lock_timeout_is_not_retried_and_is_told_from_other_failures() {
+    let (test_database, client) = setup().await.unwrap();
+    let database = database_of(&test_database, ONE);
+    client.batch_execute("BEGIN; SELECT FROM doctors FOR UPDATE").await.unwrap();
+
+    let attempts = std::sync::atomic::AtomicU8::new(0);
+    let written = database
+        .write(async |connection| {
+            next(&attempts);
+            go_off_call(connection, "alice").await
+        })
+        .await;
+
+    assert!(written.as_ref().is_err_and(database::Error::is_lock_timeout), "{written:?}");
+    assert_eq!(attempts.into_inner(), 1);
+    let failed = database.read(async |connection| fail(connection, OTHER_FAILURE).await).await;
+    assert!(failed.as_ref().is_err_and(|error| !error.is_lock_timeout()), "{failed:?}");
 }
 
 fn stepping_clock(
@@ -2264,7 +2328,7 @@ async fn a_serialization_retry_releases_its_connection_while_sleeping() {
 #[tokio::test]
 async fn a_retrying_transaction_bounds_cumulative_checkout_wait_to_checkout_max() {
     let (test_database, _client) = setup().await.unwrap();
-    let wait = database::WaitTimeout::new(std::time::Duration::from_millis(300)).unwrap();
+    let wait = database::WaitTimeout::new(std::time::Duration::from_secs(1)).unwrap();
     let (database, _close) = database_runtime::Database::build_with_budgeting(
         test_database.database_url(),
         database_runtime::PoolOptions::new("test", ONE, wait),
@@ -2285,7 +2349,7 @@ async fn a_retrying_transaction_bounds_cumulative_checkout_wait_to_checkout_max(
             }
             let _ = blocker_db
                 .read(async |_connection| {
-                    tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(900)).await;
                     Ok(())
                 })
                 .await;
