@@ -103,7 +103,7 @@
         {/each}
       </ul>
     {:else if block.type === "table"}
-      <div class="overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
+      <div class="relative overflow-x-auto rounded-md border border-border-subtle bg-canvas/70">
         <table class="w-full border-collapse text-xs">
           <caption class="sr-only">{resolvedTableCaption}</caption>
           <thead>

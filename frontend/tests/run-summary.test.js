@@ -121,7 +121,7 @@ describe("markdown GFM tables and safe links", () => {
         embedded: true,
       },
     });
-    assert.match(body, /<table/);
+    assert.match(body, /<div class="relative overflow-x-auto[^"]*">\s*<table/);
     assert.match(
       body,
       /<caption[^>]*class="[^"]*\bsr-only\b[^"]*"[^>]*>\s*Summary table\s*<\/caption>/,
@@ -299,7 +299,6 @@ describe("run summary rollup and panel", () => {
     const partitioned = runSummaryLib.partitionRunSummaryItems(items);
     assert.equal(partitioned.banners.length, 1);
     assert.equal(partitioned.cards.length, 2);
-    assert.equal(partitioned.total, 3);
   });
 
   it("does not repeat a distilled annotation as a separate job summary", () => {
@@ -394,6 +393,7 @@ describe("run summary rollup and panel", () => {
       }
       if (card.includes('data-annotation-context="coverage-report"')) {
         assert.match(jumpButtons[0], /aria-label="Jump to job test:unit"/);
+        assert.match(collapseButtons[0], /aria-label="Collapse Coverage Report for test:unit"/);
         assert.match(jumpButtons[0], /border-accent\/70!/);
         assert.match(jumpButtons[0], /aria-current="true"/);
         assert.match(

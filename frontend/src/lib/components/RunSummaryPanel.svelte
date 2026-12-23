@@ -2,7 +2,7 @@
   import MarkdownSummary from "$lib/components/MarkdownSummary.svelte";
   import { Button, SectionHeading, SurfaceCard } from "$lib/components/ui";
   import { partitionRunSummaryItems, type RunSummaryItem } from "$lib/run-summary";
-  import type { AnnotationStyle, JobView } from "$lib/runs";
+  import { ANNOTATION_STYLES_BY_PRIORITY, type AnnotationStyle, type JobView } from "$lib/runs";
 
   type StyleFilter = "all" | AnnotationStyle;
 
@@ -13,9 +13,8 @@
     onSelectJob: (job: JobView) => void;
   }
 
-  const STYLE_FILTER_ORDER: readonly AnnotationStyle[] = ["error", "warning", "success", "info"];
-
-  const STYLE_LABELS: Record<AnnotationStyle, string> = {
+  const STYLE_FILTER_LABELS: Record<StyleFilter, string> = {
+    all: "All",
     error: "Error",
     warning: "Warning",
     success: "Success",
@@ -26,14 +25,16 @@
 
   let collapsed = $state(false);
   let activeStyleFilter = $state<StyleFilter>("all");
-  let cardCollapseOverrides = $state<Record<string, boolean>>({});
+  let collapsedCardIds = $state.raw<ReadonlySet<string>>(new Set());
+  let bodyElement = $state<HTMLDivElement | null>(null);
 
   $effect(() => {
     void runId;
     return () => {
       collapsed = false;
       activeStyleFilter = "all";
-      cardCollapseOverrides = {};
+      collapsedCardIds = new Set();
+      scrollBodyToTop();
     };
   });
 
@@ -50,10 +51,13 @@
     return counts;
   });
 
-  const availableStyles = $derived(STYLE_FILTER_ORDER.filter((style) => styleCounts[style] > 0));
+  const availableStyles = $derived(
+    ANNOTATION_STYLES_BY_PRIORITY.filter((style) => styleCounts[style] > 0),
+  );
   const showStyleFilters = $derived(availableStyles.length > 1);
+  const styleFilters = $derived<readonly StyleFilter[]>(["all", ...availableStyles]);
   const effectiveStyleFilter = $derived<StyleFilter>(
-    activeStyleFilter === "all" || styleCounts[activeStyleFilter] > 0 ? activeStyleFilter : "all",
+    showStyleFilters && styleFilters.includes(activeStyleFilter) ? activeStyleFilter : "all",
   );
   const filteredItems = $derived(
     effectiveStyleFilter === "all"
@@ -62,18 +66,24 @@
   );
   const partitioned = $derived(partitionRunSummaryItems(filteredItems));
 
-  function selectStyleFilter(filter: StyleFilter) {
-    activeStyleFilter = filter;
-    if (collapsed) {
-      collapsed = false;
+  function scrollBodyToTop() {
+    if (bodyElement !== null) {
+      bodyElement.scrollTop = 0;
     }
   }
 
+  function selectStyleFilter(filter: StyleFilter) {
+    activeStyleFilter = filter;
+    collapsed = false;
+    scrollBodyToTop();
+  }
+
   function toggleCardCollapsed(id: string) {
-    cardCollapseOverrides = {
-      ...cardCollapseOverrides,
-      [id]: !(cardCollapseOverrides[id] ?? false),
-    };
+    const next = new Set(collapsedCardIds);
+    if (!next.delete(id)) {
+      next.add(id);
+    }
+    collapsedCardIds = next;
   }
 
   function styleShellClasses(style: AnnotationStyle): string {
@@ -133,7 +143,8 @@
   {@const job = item.job}
   {@const isSelected = job !== null && job.id === selectedJobId}
   {@const canCollapse = item.layout === "card"}
-  {@const isCardCollapsed = canCollapse && (cardCollapseOverrides[item.id] ?? false)}
+  {@const isCardCollapsed = canCollapse && collapsedCardIds.has(item.id)}
+  {@const cardToggleLabel = isCardCollapsed ? "Expand" : "Collapse"}
   {@const cardBodyId = `run-summary-card-body-${item.id}`}
   <article
     class={`overflow-hidden rounded-lg border transition-colors ${styleShellClasses(item.style)}`}
@@ -194,11 +205,11 @@
               size="sm"
               aria-expanded={!isCardCollapsed}
               aria-controls={cardBodyId}
-              aria-label={`${isCardCollapsed ? "Expand" : "Collapse"} ${item.title}`}
+              aria-label={`${cardToggleLabel} ${item.title} for ${item.jobName}`}
               onclick={() => toggleCardCollapsed(item.id)}
               class="min-h-9 shrink-0 gap-1 font-mono text-[11px]"
             >
-              <span>{isCardCollapsed ? "Expand" : "Collapse"}</span>
+              <span>{cardToggleLabel}</span>
               <span aria-hidden="true">{isCardCollapsed ? "▾" : "▴"}</span>
             </Button>
           {/if}
@@ -247,38 +258,24 @@
             aria-label="Filter annotations by style"
             class="flex flex-wrap items-center gap-1"
           >
-            <Button
-              type="button"
-              variant="plain"
-              aria-pressed={effectiveStyleFilter === "all"}
-              onclick={() => selectStyleFilter("all")}
-              class={[
-                "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
-                  "text-[11px] font-medium tabular-nums",
-                effectiveStyleFilter === "all"
-                  ? "border-accent/60 bg-surface-elevated text-fg-primary"
-                  : "border-border-subtle bg-canvas/70 text-fg-secondary " +
-                    "hover:border-border-default hover:text-fg-primary",
-              ]}
-            >
-              All ({items.length})
-            </Button>
-            {#each availableStyles as style (style)}
+            {#each styleFilters as filter (filter)}
               <Button
                 type="button"
                 variant="plain"
-                aria-pressed={effectiveStyleFilter === style}
-                onclick={() => selectStyleFilter(style)}
+                aria-pressed={effectiveStyleFilter === filter}
+                onclick={() => selectStyleFilter(filter)}
                 class={[
                   "inline-flex min-h-9 items-center rounded-control border px-2.5 font-mono " +
                     "text-[11px] font-medium tabular-nums",
-                  effectiveStyleFilter === style
+                  effectiveStyleFilter === filter
                     ? "border-accent/60 bg-surface-elevated text-fg-primary"
                     : "border-border-subtle bg-canvas/70 text-fg-secondary " +
                       "hover:border-border-default hover:text-fg-primary",
                 ]}
               >
-                {STYLE_LABELS[style]} ({styleCounts[style]})
+                {STYLE_FILTER_LABELS[filter]} ({filter === "all"
+                  ? items.length
+                  : styleCounts[filter]})
               </Button>
             {/each}
           </div>
@@ -301,7 +298,11 @@
     </div>
 
     {#if !collapsed}
-      <div id="run-summary-body" class="max-h-[32rem] space-y-4 overflow-y-auto p-5">
+      <div
+        bind:this={bodyElement}
+        id="run-summary-body"
+        class="max-h-[32rem] space-y-4 overflow-y-auto p-5"
+      >
         {#if partitioned.banners.length > 0}
           <div class="space-y-3">
             {#each partitioned.banners as item (item.id)}
