@@ -5,14 +5,6 @@ import { InvalidResponseError } from "$lib/server/grpc";
 
 export type ProjectModeName = "gate" | "shadow";
 
-export type ProjectModeOptions = {
-  strict?: boolean;
-};
-
-export type RequireIsoOptions = {
-  createError?: (field: string) => Error;
-};
-
 export function iso(timestamp: Timestamp | undefined): string | null {
   return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
 }
@@ -35,13 +27,11 @@ export function timestampToIso(timestamp?: Timestamp): string | null {
 export function requireIso(
   timestamp: Timestamp | undefined,
   field: string,
-  options?: RequireIsoOptions,
+  createError: (field: string) => Error,
 ): string {
   const value = iso(timestamp);
   if (value === null) {
-    throw options?.createError
-      ? options.createError(field)
-      : new Error(`Response missing required timestamp '${field}'`);
+    throw createError(field);
   }
   return value;
 }
@@ -68,21 +58,25 @@ export function workerStatusName(status: WorkerStatus): WorkerStatusName {
   }
 }
 
-export function projectMode(mode: ProjectMode, options?: ProjectModeOptions): ProjectModeName {
+export function projectMode(mode: ProjectMode): ProjectModeName {
+  switch (mode) {
+    case ProjectMode.SHADOW:
+      return "shadow";
+    case ProjectMode.GATE:
+    case ProjectMode.UNSPECIFIED:
+      return "gate";
+    default:
+      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
+  }
+}
+
+export function requireProjectMode(mode: ProjectMode): ProjectModeName {
   switch (mode) {
     case ProjectMode.SHADOW:
       return "shadow";
     case ProjectMode.GATE:
       return "gate";
-    case ProjectMode.UNSPECIFIED:
-      if (options?.strict) {
-        throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
-      }
-      return "gate";
     default:
-      if (options?.strict) {
-        throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
-      }
-      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
+      throw new InvalidResponseError(`Unexpected ProjectMode value: ${String(mode)}`);
   }
 }

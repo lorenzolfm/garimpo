@@ -155,33 +155,20 @@ describe("shared server proto helpers and preserved module exports", () => {
     assert.equal(auth.timestampToIso({ seconds: 10n ** 400n, nanos: 0 }), null);
   });
 
-  it("supports default Error and custom InvalidResponseError factories in requireIso", () => {
+  it("requireIso returns present timestamps and throws the caller's error for missing ones", () => {
+    const missing = (/** @type {string} */ field) =>
+      new grpc.InvalidResponseError(`Schedule response missing '${field}'`);
     const ts = { seconds: 1_700_000_000n, nanos: 0 };
-    assert.equal(proto.requireIso(ts, "created_at"), "2023-11-14T22:13:20.000Z");
-
+    assert.equal(proto.requireIso(ts, "starts_at", missing), "2023-11-14T22:13:20.000Z");
     assert.throws(
-      () => proto.requireIso(undefined, "created_at"),
-      (err) =>
-        err instanceof Error &&
-        !(err instanceof grpc.InvalidResponseError) &&
-        err.message === "Response missing required timestamp 'created_at'",
-    );
-
-    assert.throws(
-      () =>
-        proto.requireIso(undefined, "starts_at", {
-          createError: (field) =>
-            new grpc.InvalidResponseError(
-              `Schedule response missing required timestamp '${field}'`,
-            ),
-        }),
+      () => proto.requireIso(undefined, "starts_at", missing),
       (err) =>
         err instanceof grpc.InvalidResponseError &&
-        err.message === "Schedule response missing required timestamp 'starts_at'",
+        err.message === "Schedule response missing 'starts_at'",
     );
   });
 
-  it("preserves lenient vs strict projectMode behavior and error types", () => {
+  it("projectMode defaults UNSPECIFIED to gate and requireProjectMode rejects it", () => {
     const { ProjectMode } = protoTypes;
 
     assert.equal(proto.projectMode(ProjectMode.GATE), "gate");
@@ -197,16 +184,16 @@ describe("shared server proto helpers and preserved module exports", () => {
         err.message === "unexpected ProjectMode enum value: 99",
     );
 
-    assert.equal(proto.projectMode(ProjectMode.GATE, { strict: true }), "gate");
-    assert.equal(proto.projectMode(ProjectMode.SHADOW, { strict: true }), "shadow");
+    assert.equal(proto.requireProjectMode(ProjectMode.GATE), "gate");
+    assert.equal(proto.requireProjectMode(ProjectMode.SHADOW), "shadow");
     assert.throws(
-      () => proto.projectMode(ProjectMode.UNSPECIFIED, { strict: true }),
+      () => proto.requireProjectMode(ProjectMode.UNSPECIFIED),
       (err) =>
         err instanceof grpc.InvalidResponseError &&
         err.message === "Unexpected ProjectMode value: 0",
     );
     assert.throws(
-      () => proto.projectMode(/** @type {any} */ (99), { strict: true }),
+      () => proto.requireProjectMode(/** @type {any} */ (99)),
       (err) =>
         err instanceof grpc.InvalidResponseError &&
         err.message === "Unexpected ProjectMode value: 99",

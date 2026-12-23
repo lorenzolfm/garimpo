@@ -35,7 +35,7 @@ import type {
 import { CrashKind } from "$lib/proto/garimpo/v1/runs";
 import { JobState, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
 import { InvalidResponseError, runs, unary } from "$lib/server/grpc";
-import { enumName, iso, projectMode } from "$lib/server/proto";
+import { enumName, iso, requireProjectMode } from "$lib/server/proto";
 
 const ARTIFACT_PAYLOAD_BYTES_MAX = 16_777_216;
 const ARTIFACT_CHUNKS_MAX = 4_096;
@@ -96,7 +96,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     repository: `${project.githubOwner}/${project.githubRepo}`,
     defaultBranch: project.defaultBranch,
     visibility: projectVisibility(project.visibility),
-    mode: projectMode(project.mode, { strict: true }),
+    mode: requireProjectMode(project.mode),
     enabled: project.enabled,
     managedInGit: project.managedInGit,
     configSyncError: project.configSyncError ?? null,

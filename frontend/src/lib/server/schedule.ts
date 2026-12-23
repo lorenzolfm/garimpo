@@ -84,10 +84,9 @@ invariant(WORKERS_LIMIT >= 1 && WORKERS_LIMIT <= 500, "WORKERS_LIMIT <= 500");
 invariant(SCHEDULES_LIMIT >= 1 && SCHEDULES_LIMIT <= 256, "SCHEDULES_LIMIT <= 256");
 invariant(SLOTS_LIMIT >= 1 && SLOTS_LIMIT <= 500, "SLOTS_LIMIT <= 500");
 
-const SCHEDULE_TIMESTAMP_OPTIONS = {
-  createError: (field: string) =>
-    new InvalidResponseError(`Schedule response missing required timestamp '${field}'`),
-};
+function missingScheduleTimestamp(field: string): InvalidResponseError {
+  return new InvalidResponseError(`Schedule response missing required timestamp '${field}'`);
+}
 
 function batchKindName(kind: BatchKind): BatchKindName {
   switch (kind) {
@@ -425,8 +424,8 @@ export function scheduleView(schedule: Schedule): ScheduleView {
 }
 
 export function slotView(slot: Slot): SlotView {
-  const startsAt = requireIso(slot.startsAt, "starts_at", SCHEDULE_TIMESTAMP_OPTIONS);
-  const endsAt = requireIso(slot.endsAt, "ends_at", SCHEDULE_TIMESTAMP_OPTIONS);
+  const startsAt = requireIso(slot.startsAt, "starts_at", missingScheduleTimestamp);
+  const endsAt = requireIso(slot.endsAt, "ends_at", missingScheduleTimestamp);
   if (Date.parse(endsAt) <= Date.parse(startsAt)) {
     throw new InvalidResponseError(`Slot ${slot.publicId} ends_at is not after starts_at`);
   }

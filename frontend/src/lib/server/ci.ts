@@ -140,10 +140,13 @@ const INT64_MAX = 9_223_372_036_854_775_807n;
 
 export { iso, projectMode, type ProjectModeName };
 
-const INSIGHT_TIMESTAMP_OPTIONS = {
-  createError: (field: string) =>
-    new Error(`insight response missing required timestamp '${field}'`),
-};
+function missingInsightTimestamp(field: string): Error {
+  return new Error(`insight response missing required timestamp '${field}'`);
+}
+
+function missingNotificationChannelTimestamp(field: string): Error {
+  return new Error(`notification channel response missing required timestamp '${field}'`);
+}
 
 function runPriority(priority: RunPriority): RunView["priority"] {
   switch (priority) {
@@ -953,7 +956,7 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
         trackingStartedAt: requireIso(
           lifecycle.tracking.trackingStartedAt,
           "tracking_started_at",
-          INSIGHT_TIMESTAMP_OPTIONS,
+          missingInsightTimestamp,
         ),
       };
     case "improved":
@@ -980,25 +983,25 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
         trackingStartedAt: requireIso(
           resolved.trackingStartedAt,
           "tracking_started_at",
-          INSIGHT_TIMESTAMP_OPTIONS,
+          missingInsightTimestamp,
         ),
         evaluation: {
           resultValue: resolved.evaluation.resultValue,
           windowStart: requireIso(
             resolved.evaluation.windowStart,
             "evaluation.window_start",
-            INSIGHT_TIMESTAMP_OPTIONS,
+            missingInsightTimestamp,
           ),
           windowEnd: requireIso(
             resolved.evaluation.windowEnd,
             "evaluation.window_end",
-            INSIGHT_TIMESTAMP_OPTIONS,
+            missingInsightTimestamp,
           ),
           sampleCount: resolved.evaluation.sampleCount,
           evaluatedAt: requireIso(
             resolved.evaluation.evaluatedAt,
             "evaluation.evaluated_at",
-            INSIGHT_TIMESTAMP_OPTIONS,
+            missingInsightTimestamp,
           ),
         },
       };
@@ -1643,16 +1646,8 @@ function notificationChannelView(
     lastDeliveryStatus: notificationDeliveryStatusView(channel.lastDeliveryStatus),
     lastDeliveryHttpStatus: channel.lastDeliveryHttpStatus ?? null,
     lastDeliveryError: channel.lastDeliveryError ?? null,
-    createdAt: requireIso(
-      channel.createdAt,
-      "ProjectNotificationChannelMeta.createdAt",
-      INSIGHT_TIMESTAMP_OPTIONS,
-    ),
-    updatedAt: requireIso(
-      channel.updatedAt,
-      "ProjectNotificationChannelMeta.updatedAt",
-      INSIGHT_TIMESTAMP_OPTIONS,
-    ),
+    createdAt: requireIso(channel.createdAt, "created_at", missingNotificationChannelTimestamp),
+    updatedAt: requireIso(channel.updatedAt, "updated_at", missingNotificationChannelTimestamp),
   };
 }
 
