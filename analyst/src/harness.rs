@@ -31,6 +31,7 @@ pub struct Usage {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub cost_microusd: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

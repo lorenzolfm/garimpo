@@ -25,6 +25,7 @@ const OUTPUT_BYTES_MAX: u64 = 64 * 1024 * 1024;
 const STATUS_BYTES_MAX: u64 = 64 * 1024;
 const STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 const MODEL_BYTES_MAX: usize = 64;
+const COST_USD_MAX: f64 = 10_000.0;
 const PAUSE_DEFAULT: std::time::Duration = std::time::Duration::from_mins(15);
 const PAUSE_MAX: std::time::Duration = std::time::Duration::from_hours(8 * 24);
 const PROVIDER_DOWN_PAUSE: std::time::Duration = std::time::Duration::from_mins(5);
@@ -101,7 +102,18 @@ fn usage(result: &serde_json::Value) -> crate::harness::Usage {
             .saturating_add(count("cache_creation_input_tokens"))
             .saturating_add(count("cache_read_input_tokens")),
         output_tokens: count("output_tokens"),
+        cost_microusd: result["total_cost_usd"].as_f64().and_then(microusd),
     }
+}
+
+#[expect(
+    clippy::as_conversions,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "the value was checked to be a small positive number"
+)]
+fn microusd(usd: f64) -> Option<u64> {
+    (0.0..=COST_USD_MAX).contains(&usd).then(|| (usd * 1_000_000.0).round() as u64)
 }
 
 fn outcome(stdout: &[u8], now: std::time::Duration) -> crate::harness::Outcome {
@@ -340,11 +352,24 @@ mod tests {
             model: Some("claude-opus-5-5".to_owned()),
             input_tokens: 321,
             output_tokens: 4,
+            cost_microusd: None,
         }
     }
 
     fn limit(info: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({ "type": "rate_limit_event", "rate_limit_info": info })
+    }
+
+    #[test]
+    fn a_cost_is_whole_microdollars_or_missing() {
+        let cost = |usd: serde_json::Value| {
+            crate::claude::usage(&serde_json::json!({ "total_cost_usd": usd })).cost_microusd
+        };
+        assert_eq!(cost(serde_json::json!(0.123_456_7)), Some(123_457));
+        assert_eq!(cost(serde_json::json!(0)), Some(0));
+        assert_eq!(cost(serde_json::json!(-0.5)), None);
+        assert_eq!(cost(serde_json::json!(crate::claude::COST_USD_MAX * 2.0)), None);
+        assert_eq!(cost(serde_json::json!("1")), None);
     }
 
     #[test]
