@@ -18,6 +18,7 @@ const fn proto_kind(kind: database::types::analyses::AnalysisKind) -> crate::pro
             crate::proto::AnalysisKind::Investigate
         },
         database::types::analyses::AnalysisKind::Suggest => crate::proto::AnalysisKind::Suggest,
+        database::types::analyses::AnalysisKind::Revise => crate::proto::AnalysisKind::Revise,
     }
 }
 
@@ -73,6 +74,9 @@ pub(super) const fn proto_failure(
         },
         database::types::analyses::AnalysisFailure::VerificationUnavailable => {
             crate::proto::AnalysisFailure::VerificationUnavailable
+        },
+        database::types::analyses::AnalysisFailure::PageUnreadable => {
+            crate::proto::AnalysisFailure::PageUnreadable
         },
     }
 }
@@ -277,6 +281,83 @@ fn parse_usage(
     })
 }
 
+fn proto_subject(subject: features::designs::Subject) -> crate::proto::DesignSubject {
+    let subject = match subject {
+        features::designs::Subject::Page(url) => {
+            crate::proto::design_subject::Subject::PageUrl(url.into_string())
+        },
+        features::designs::Subject::Draft { html, css } => {
+            crate::proto::design_subject::Subject::Draft(crate::proto::DesignDraft {
+                html: html.into_string(),
+                css: css.into_string(),
+            })
+        },
+    };
+    crate::proto::DesignSubject { subject: Some(subject) }
+}
+
+pub(super) fn parse_viewport(
+    raw: crate::proto::DesignViewport,
+) -> Result<database::types::design::DesignViewport, tonic::Status> {
+    match raw {
+        crate::proto::DesignViewport::Desktop => {
+            Ok(database::types::design::DesignViewport::Desktop)
+        },
+        crate::proto::DesignViewport::Mobile => Ok(database::types::design::DesignViewport::Mobile),
+        crate::proto::DesignViewport::Unspecified => Err(invalid("viewport", "must be given")),
+    }
+}
+
+fn parse_length(raw: u32) -> Result<database::types::PositiveSmallint, tonic::Status> {
+    i16::try_from(raw)
+        .ok()
+        .and_then(|raw| raw.try_into().ok())
+        .ok_or_else(|| invalid("rendering.screens", "a side must be from 1 to 32767 pixels"))
+}
+
+fn parse_screens(
+    raw: Vec<crate::grpc::whole::public::RenderedScreen>,
+) -> Result<Vec<database::queries::designs::NewScreen>, tonic::Status> {
+    let mut screens = Vec::with_capacity(raw.len());
+    for screen in raw {
+        screens.push(database::queries::designs::NewScreen {
+            viewport: parse_viewport(screen.viewport)?,
+            width: parse_length(screen.width)?,
+            height: parse_length(screen.height)?,
+            image: screen
+                .image_webp
+                .try_into()
+                .map_err(|error| invalid("rendering.screens", error))?,
+        });
+    }
+    if !features::designs::is_at_each_size(&screens) {
+        return Err(invalid("rendering.screens", "must have one screen of each viewport"));
+    }
+    Ok(screens)
+}
+
+fn parse_rendering(
+    raw: crate::grpc::whole::public::DesignRendering,
+) -> Result<features::designs::Rendering, tonic::Status> {
+    let page = match raw.page {
+        None => None,
+        Some(page) => Some(features::designs::Page {
+            system: features::designs::System::parse(&page.facts_json)
+                .map_err(|error| invalid("rendering.page", error))?,
+            screens: parse_screens(page.screens)?,
+        }),
+    };
+    let mut variants = Vec::with_capacity(raw.variants.len());
+    for variant in raw.variants {
+        variants.push(features::designs::Rendered {
+            findings: features::designs::parse_findings(&variant.findings_json)
+                .map_err(|error| invalid("rendering.variants", error))?,
+            screens: parse_screens(variant.screens)?,
+        });
+    }
+    Ok(features::designs::Rendering { page, variants })
+}
+
 fn token_status(error: &features::analyses::Error) -> tonic::Status {
     match error {
         features::analyses::Error::Database(error) => crate::grpc::database_status(error),
@@ -358,17 +439,21 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         request: tonic::Request<crate::grpc::whole::public::AnalystServiceLeaseRequest>,
     ) -> Result<tonic::Response<crate::proto::AnalystServiceLeaseResponse>, tonic::Status> {
         let analyst_id = self.authenticate(request.metadata()).await?;
-        let leased =
-            features::analyses::lease(&self.state.database, analyst_id).await.map_err(|error| {
-                match error {
-                    features::mcp_tokens::Error::Database(error) => {
-                        crate::grpc::database_status(&error)
-                    },
-                    features::mcp_tokens::Error::Random(error) => {
-                        tracing::error!(%error, "token randomness error");
-                        tonic::Status::internal("internal error")
-                    },
-                }
+        let renders = if request.into_inner().renders_pages {
+            database::queries::analyses::Renders::Pages
+        } else {
+            database::queries::analyses::Renders::Nothing
+        };
+        let leased = features::analyses::lease(&self.state.database, analyst_id, renders)
+            .await
+            .map_err(|error| match error {
+                features::mcp_tokens::Error::Database(error) => {
+                    crate::grpc::database_status(&error)
+                },
+                features::mcp_tokens::Error::Random(error) => {
+                    tracing::error!(%error, "token randomness error");
+                    tonic::Status::internal("internal error")
+                },
             })?;
         let assignment = match leased {
             features::analyses::LeaseOutcome::QueueEmpty => None,
@@ -394,6 +479,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
                     turns_max: features::analyses::TURNS_MAX,
                     renew_every_seconds: seconds(features::analyses::RENEW_EVERY),
                     run_seconds_max: seconds(features::analyses::RUN_MAX - REPORT_MARGIN),
+                    design: assignment.subject.map(proto_subject),
                 })
             },
         };
@@ -421,6 +507,7 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
         let (metadata, _, req) = request.into_parts();
         let claim = self.claim(&metadata, &req.claim).await?;
         let usage = parse_usage(req.usage)?;
+        let rendering = req.rendering.map(parse_rendering).transpose()?.unwrap_or_default();
         let Some(reader) = self.state.signal_reader.as_deref() else {
             return Err(tonic::Status::unavailable("this server reads no signals"));
         };
@@ -429,9 +516,10 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             cipher: &self.state.cipher,
             reader,
         };
-        let outcome = features::analyses::complete(garimpo, claim, usage, req.result_json)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
+        let outcome =
+            features::analyses::complete(garimpo, claim, usage, req.result_json, rendering)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
         let (held, state) = ended(outcome);
         Ok(tonic::Response::new(crate::proto::AnalystServiceCompleteResponse { held, state }))
     }
@@ -451,6 +539,9 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             },
             crate::proto::AnalysisFailure::Timeout => {
                 database::types::analyses::AnalysisFailure::Timeout
+            },
+            crate::proto::AnalysisFailure::PageUnreadable => {
+                database::types::analyses::AnalysisFailure::PageUnreadable
             },
             crate::proto::AnalysisFailure::Unspecified
             | crate::proto::AnalysisFailure::LeaseExpired
@@ -533,7 +624,9 @@ fn parse_ask(
         (crate::proto::AnalysisKind::Observe, Some(_)) => {
             Err(invalid("finding_fingerprint", "only an investigation explains a finding"))
         },
-        (crate::proto::AnalysisKind::Suggest, _) => Err(invalid("kind", "is run by a loop")),
+        (crate::proto::AnalysisKind::Suggest | crate::proto::AnalysisKind::Revise, _) => {
+            Err(invalid("kind", "is run by a loop"))
+        },
         (crate::proto::AnalysisKind::Unspecified, _) => Err(invalid("kind", "must be given")),
     }
 }

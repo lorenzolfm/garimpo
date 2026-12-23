@@ -111,7 +111,8 @@ outside what the loop may read, on the server, so the prompt is not what enforce
 | `insights` | `list_insights` |
 
 A loop reads at least one of `runs`, `tests` and `signals`, because only those give evidence that
-garimpo can check.
+garimpo can check. A loop with a page to redesign needs none of them: its evidence is the page, which
+the runner opens itself. See [the design canvas](010-design-canvas.md).
 
 **What a loop reads goes to Anthropic.** Creating a loop is the consent, and the form says so. It is
 separate from the opt-in on the Observability page, which covers analyses that garimpo queues by
@@ -124,7 +125,8 @@ Before each run, by hand or by cadence, garimpo checks:
 
 - the loop's runs in the last 7 days
 - the loop's tokens in the last 7 days, input and output, including cache reads
-- the analyst's daily budgets, which loops share: 20 for all projects and 5 for one
+- the analyst's daily budgets, which loops share: 20 for all projects and 5 for one. A revision of a
+  design counts in the first and in the loop's budgets, and not in the 5
 
 A run that has started isn't stopped by the token budget, so a loop can pass it once. The bound on one
 run is 40 turns and 20 minutes.
@@ -184,7 +186,7 @@ Start needs an admin session and is written to the audit log, like handing off a
 | `/inbox` | Suggestions of every project: **Needs you**, **In flight** and **Done** |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and a form for a new loop |
 | `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
-| `/suggestions/<id>` | Evidence, options side by side, the editable issue, and the history |
+| `/suggestions/<id>` | Evidence, options side by side, the editable issue, and the history. A design suggestion also has [a canvas](010-design-canvas.md) |
 
 - **Needs you** is what waits for a person: ready for review first, then new, then merged or closed
   without a reflection. New ones are ordered by the impact that the agent claims, then by age.
@@ -211,6 +213,6 @@ Later slices, each an issue of its own:
 
 Already planned: learning beyond the prompt
 ([#590](https://github.com/lorenzolfm/garimpo/issues/590)), more data to read
-([#595](https://github.com/lorenzolfm/garimpo/issues/595)), a design canvas
-([#596](https://github.com/lorenzolfm/garimpo/issues/596)) and templates beyond engineering
-([#597](https://github.com/lorenzolfm/garimpo/issues/597)).
+([#595](https://github.com/lorenzolfm/garimpo/issues/595)) and templates beyond engineering
+([#597](https://github.com/lorenzolfm/garimpo/issues/597)). [The design canvas](010-design-canvas.md)
+([#596](https://github.com/lorenzolfm/garimpo/issues/596)) builds on this model.

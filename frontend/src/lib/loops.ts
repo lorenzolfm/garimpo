@@ -4,6 +4,7 @@ import type {
   AnalysisStateName,
   AnalysisTriggerName,
 } from "$lib/analyses";
+import type { DesignView } from "$lib/design-canvas";
 
 export const LOOP_NAME_MAX_LENGTH = 80;
 export const PROSE_MAX_LENGTH = 2000;
@@ -35,8 +36,14 @@ export const CONTEXT_KINDS = [
   { id: "link", label: "Link" },
   { id: "note", label: "Note" },
   { id: "instruction", label: "Instruction" },
+  { id: "design_system", label: "Design system" },
 ] as const;
 export type ContextKindName = (typeof CONTEXT_KINDS)[number]["id"];
+export type WritableContextKindName = Exclude<ContextKindName, "design_system">;
+export const WRITABLE_CONTEXT_KINDS = CONTEXT_KINDS.filter(
+  (kind): kind is Extract<typeof kind, { id: WritableContextKindName }> =>
+    kind.id !== "design_system",
+);
 
 export const INBOX_TRAYS = [
   { id: "needs-you", label: "Needs you" },
@@ -78,6 +85,7 @@ export interface LoopSettingsView {
   reads: LoopReadName[];
   runsPerWeekMax: number;
   tokensPerWeekMax: number;
+  pageUrl: string | null;
 }
 
 export interface LoopRunView {
@@ -183,6 +191,7 @@ export interface SuggestionDetailView {
   canFile: boolean;
   beingStarted: boolean;
   startWasInterrupted: boolean;
+  design: DesignView | null;
 }
 
 export const NEW_LOOP: Readonly<LoopSettingsView> = {
@@ -192,6 +201,7 @@ export const NEW_LOOP: Readonly<LoopSettingsView> = {
   reads: ["runs", "job_logs", "insights"],
   runsPerWeekMax: 3,
   tokensPerWeekMax: 5_000_000,
+  pageUrl: null,
 };
 
 export const TRUSTWORTHY_TESTS: Readonly<LoopSettingsView> = {
@@ -202,6 +212,19 @@ export const TRUSTWORTHY_TESTS: Readonly<LoopSettingsView> = {
     "failures that nobody could act on, and slow tests that prove little. Suggest the change " +
     "that lets people believe a red run again.",
   reads: ["runs", "job_logs", "tests", "insights"],
+};
+
+export const BETTER_PAGE: Readonly<LoopSettingsView> = {
+  ...NEW_LOOP,
+  name: "A better page",
+  objective:
+    "Make this page clearer and easier to use for the people who open it. Keep the brand, reuse " +
+    "the components that the page already has, and fix what is hard to read or to reach with a " +
+    "keyboard.",
+  cadence: "manual",
+  reads: [],
+  runsPerWeekMax: 20,
+  tokensPerWeekMax: 10_000_000,
 };
 
 type Tone = "ok" | "error" | "warning" | "info" | "neutral";

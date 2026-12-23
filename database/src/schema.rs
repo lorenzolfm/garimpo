@@ -210,6 +210,14 @@ pub mod sql_types {
     pub struct DaysOfWeekMask;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "design_code"))]
+    pub struct DesignCode;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "design_viewport"))]
+    pub struct DesignViewport;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "ed25519_public_key"))]
     pub struct Ed25519PublicKey;
 
@@ -626,6 +634,10 @@ pub mod sql_types {
     pub struct WebhookRole;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "webp_image"))]
+    pub struct WebpImage;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_arch"))]
     pub struct WorkerArch;
 
@@ -866,6 +878,7 @@ diesel::table! {
     use super::sql_types::NonNegativeBigint;
     use super::sql_types::AnalysisFailure;
     use super::sql_types::AnalystProse;
+    use super::sql_types::ContextUrl;
 
     analyses (id) {
         id -> Int8,
@@ -889,6 +902,8 @@ diesel::table! {
         finished_at -> Nullable<Timestamptz>,
         loop_id -> Nullable<Int8>,
         cost_microusd -> Nullable<NonNegativeBigint>,
+        page_url -> Nullable<ContextUrl>,
+        revises_version_id -> Nullable<Int8>,
     }
 }
 
@@ -1083,6 +1098,89 @@ diesel::table! {
         last_check_outcome -> DataSourceCheckOutcome,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::DesignViewport;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::AnalystProse;
+
+    design_comments (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        suggestion_id -> Int8,
+        version_id -> Nullable<Int8>,
+        viewport -> DesignViewport,
+        left_permille -> Nullable<NonNegativeSmallint>,
+        top_permille -> Nullable<NonNegativeSmallint>,
+        width_permille -> Nullable<PositiveSmallint>,
+        height_permille -> Nullable<PositiveSmallint>,
+        body -> AnalystProse,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::ContextUrl;
+
+    design_pages (suggestion_id) {
+        suggestion_id -> Int8,
+        url -> ContextUrl,
+        system_json -> Jsonb,
+        captured_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::DesignViewport;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::WebpImage;
+
+    design_screens (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        suggestion_id -> Int8,
+        version_id -> Nullable<Int8>,
+        viewport -> DesignViewport,
+        width -> PositiveSmallint,
+        height -> PositiveSmallint,
+        image -> WebpImage,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::PositiveSmallint;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::DesignCode;
+
+    design_versions (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        suggestion_id -> Int8,
+        position -> NonNegativeSmallint,
+        number -> PositiveSmallint,
+        analysis_id -> Int8,
+        revises_id -> Nullable<Int8>,
+        rationale -> AnalystProse,
+        improves_clarity -> Bool,
+        improves_conversion -> Bool,
+        improves_accessibility -> Bool,
+        improves_consistency -> Bool,
+        html -> DesignCode,
+        css -> DesignCode,
+        findings_json -> Jsonb,
+        accessible -> Bool,
+        created_at -> Timestamptz,
     }
 }
 
@@ -1439,6 +1537,7 @@ diesel::table! {
     use super::sql_types::LoopCadence;
     use super::sql_types::PositiveSmallint;
     use super::sql_types::PositiveBigint;
+    use super::sql_types::ContextUrl;
 
     loops (id) {
         id -> Int8,
@@ -1457,6 +1556,7 @@ diesel::table! {
         paused_at -> Nullable<Timestamptz>,
         created_at -> Timestamptz,
         updated_at -> Timestamptz,
+        page_url -> Nullable<ContextUrl>,
     }
 }
 
@@ -2278,6 +2378,7 @@ diesel::table! {
         outcome_note -> Nullable<AnalystProse>,
         created_at -> Timestamptz,
         state_changed_at -> Timestamptz,
+        chosen_version_id -> Nullable<Int8>,
     }
 }
 
@@ -2400,6 +2501,10 @@ diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
 diesel::joinable!(crons -> admin_users (changed_by_admin_user_id));
 diesel::joinable!(data_source_feeds -> data_sources (data_source_id));
+diesel::joinable!(design_comments -> design_pages (suggestion_id));
+diesel::joinable!(design_pages -> suggestions (suggestion_id));
+diesel::joinable!(design_screens -> design_pages (suggestion_id));
+diesel::joinable!(design_versions -> design_pages (suggestion_id));
 diesel::joinable!(github_pr_human_pushes -> projects (project_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));

@@ -1580,6 +1580,7 @@ fn the_response_oneofs_match_the_service_descriptors() {
             ("/garimpo.v1.WorkerService/GetFlakeInput".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.RunsService/GetArtifactPayload".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
+            ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
         ]
     );
