@@ -1,6 +1,7 @@
 use crate::Run as _;
 use diesel::PgAnyJsonExpressionMethods as _;
 use diesel::PgExpressionMethods as _;
+use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
 use diesel::expression_methods::ExpressionMethods as _;
@@ -17,6 +18,7 @@ pair_not_equal!(
 pair_not_equal!(crate::schema::project_analysis_opt_ins::table, crate::schema::projects::table);
 pair_not_equal!(crate::schema::analyses::table, crate::schema::sentinel_findings::table);
 pair_not_equal!(crate::schema::analyses::table, crate::schema::loops::table);
+pair_not_equal!(crate::schema::analyses::table, crate::schema::design_versions::table);
 pair_not_equal!(crate::schema::probe_proposals::table, crate::schema::analyses::table);
 pair_not_equal!(crate::schema::analyst_insights::table, crate::schema::analyses::table);
 pair_not_equal!(
@@ -73,6 +75,8 @@ pub struct Analysis {
     pub finished_at: Option<time::OffsetDateTime>,
     pub loop_id: Option<crate::types::LoopId>,
     pub cost_microusd: Option<crate::types::NonNegativeBigint>,
+    pub page_url: Option<crate::types::loops::ContextUrl>,
+    pub revises_version_id: Option<crate::types::DesignVersionId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +92,8 @@ pub enum Ask {
     Review,
     Explain(crate::types::sentinel::SentinelFingerprint),
     Suggest(crate::types::LoopId),
+    Design { loop_id: crate::types::LoopId, page: crate::types::loops::ContextUrl },
+    Revise { loop_id: crate::types::LoopId, version_id: crate::types::DesignVersionId },
 }
 
 impl Ask {
@@ -96,15 +102,20 @@ impl Ask {
         match self {
             Self::Observe => crate::types::analyses::AnalysisKind::Observe,
             Self::Review | Self::Explain(_) => crate::types::analyses::AnalysisKind::Investigate,
-            Self::Suggest(_) => crate::types::analyses::AnalysisKind::Suggest,
+            Self::Suggest(_) | Self::Design { .. } => crate::types::analyses::AnalysisKind::Suggest,
+            Self::Revise { .. } => crate::types::analyses::AnalysisKind::Revise,
         }
     }
 
     #[must_use]
     pub const fn finding(&self) -> Option<&crate::types::sentinel::SentinelFingerprint> {
         match self {
-            Self::Observe | Self::Review | Self::Suggest(_) => None,
             Self::Explain(fingerprint) => Some(fingerprint),
+            Self::Observe
+            | Self::Review
+            | Self::Suggest(_)
+            | Self::Design { .. }
+            | Self::Revise { .. } => None,
         }
     }
 
@@ -112,7 +123,33 @@ impl Ask {
     pub const fn loop_id(&self) -> Option<crate::types::LoopId> {
         match self {
             Self::Observe | Self::Review | Self::Explain(_) => None,
-            Self::Suggest(id) => Some(*id),
+            Self::Suggest(loop_id)
+            | Self::Design { loop_id, .. }
+            | Self::Revise { loop_id, .. } => Some(*loop_id),
+        }
+    }
+
+    #[must_use]
+    pub const fn page(&self) -> Option<&crate::types::loops::ContextUrl> {
+        match self {
+            Self::Design { page, .. } => Some(page),
+            Self::Observe
+            | Self::Review
+            | Self::Explain(_)
+            | Self::Suggest(_)
+            | Self::Revise { .. } => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn revises(&self) -> Option<crate::types::DesignVersionId> {
+        match self {
+            Self::Revise { version_id, .. } => Some(*version_id),
+            Self::Observe
+            | Self::Review
+            | Self::Explain(_)
+            | Self::Suggest(_)
+            | Self::Design { .. } => None,
         }
     }
 }
@@ -120,9 +157,19 @@ impl Ask {
 impl Analysis {
     #[must_use]
     pub fn ask(&self) -> Ask {
-        if let Some(id) = self.loop_id {
-            assert_eq!(self.kind, crate::types::analyses::AnalysisKind::Suggest);
-            return Ask::Suggest(id);
+        if let Some(loop_id) = self.loop_id {
+            return match (self.kind, &self.page_url, self.revises_version_id) {
+                (crate::types::analyses::AnalysisKind::Suggest, None, None) => {
+                    Ask::Suggest(loop_id)
+                },
+                (crate::types::analyses::AnalysisKind::Suggest, Some(page), None) => {
+                    Ask::Design { loop_id, page: page.clone() }
+                },
+                (crate::types::analyses::AnalysisKind::Revise, None, Some(version_id)) => {
+                    Ask::Revise { loop_id, version_id }
+                },
+                _ => unreachable!("analyses_revision_by_kind and analyses_page_by_kind"),
+            };
         }
         match (self.kind, &self.finding_fingerprint) {
             (crate::types::analyses::AnalysisKind::Observe, None) => Ask::Observe,
@@ -133,9 +180,11 @@ impl Analysis {
             (crate::types::analyses::AnalysisKind::Observe, Some(_)) => {
                 unreachable!("analyses_kind_by_trigger keeps a finding to an investigation")
             },
-            (crate::types::analyses::AnalysisKind::Suggest, _) => {
-                unreachable!("analyses_loop_by_kind gives a suggesting analysis its loop")
-            },
+            (
+                crate::types::analyses::AnalysisKind::Suggest
+                | crate::types::analyses::AnalysisKind::Revise,
+                _,
+            ) => unreachable!("analyses_loop_by_kind gives a suggesting analysis its loop"),
         }
     }
 }
@@ -206,6 +255,39 @@ pub async fn cancel_for_loop(
         .await?;
     cancel(connection, &open).await?;
     Ok(open.len())
+}
+
+pub async fn cancel_revisions(
+    connection: &mut crate::WriteConnection<'_>,
+    suggestion_id: crate::types::SuggestionId,
+) -> Result<(), crate::Error> {
+    let versions = crate::schema::design_versions::table
+        .filter(crate::schema::design_versions::suggestion_id.eq(suggestion_id))
+        .select(crate::schema::design_versions::id.nullable());
+    let open: Vec<Analysis> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::revises_version_id.eq_any(versions))
+        .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
+        .order(crate::schema::analyses::id.asc())
+        .select(Analysis::as_select())
+        .for_update()
+        .load_up_to(connection, const { nonzero(u16::MAX) })
+        .await?;
+    cancel(connection, &open).await
+}
+
+pub async fn latest_revision_of(
+    connection: &mut crate::ReadConnection<'_>,
+    version_ids: &[crate::types::DesignVersionId],
+) -> Result<Option<Analysis>, crate::Error> {
+    let asked: Vec<Option<crate::types::DesignVersionId>> =
+        version_ids.iter().copied().map(Some).collect();
+    let found: Vec<Analysis> = crate::schema::analyses::table
+        .filter(crate::schema::analyses::revises_version_id.eq_any(asked))
+        .order(crate::schema::analyses::id.desc())
+        .select(Analysis::as_select())
+        .load_up_to(connection, const { nonzero(1) })
+        .await?;
+    Ok(found.into_iter().next())
 }
 
 async fn cancel(
@@ -280,6 +362,7 @@ pub async fn count_requested_for_project_since(
 ) -> Result<u32, crate::Error> {
     let count: i64 = crate::schema::analyses::table
         .filter(crate::schema::analyses::project_id.eq(project_id))
+        .filter(crate::schema::analyses::kind.ne(crate::types::analyses::AnalysisKind::Revise))
         .filter(crate::schema::analyses::requested_at.ge(since))
         .count()
         .load_one(connection)
@@ -378,6 +461,7 @@ pub async fn enqueue(
             crate::schema::analyses::finding_fingerprint.is_not_distinct_from(new.ask.finding()),
         )
         .filter(crate::schema::analyses::loop_id.is_not_distinct_from(new.ask.loop_id()))
+        .filter(crate::schema::analyses::revises_version_id.is_not_distinct_from(new.ask.revises()))
         .filter(crate::schema::analyses::state.eq_any(crate::types::analyses::AnalysisState::OPEN))
         .select(Analysis::as_select())
         .load_at_most_one(connection)
@@ -398,6 +482,8 @@ pub async fn enqueue(
             crate::schema::analyses::trigger.eq(new.trigger),
             crate::schema::analyses::finding_fingerprint.eq(new.ask.finding()),
             crate::schema::analyses::loop_id.eq(new.ask.loop_id()),
+            crate::schema::analyses::page_url.eq(new.ask.page()),
+            crate::schema::analyses::revises_version_id.eq(new.ask.revises()),
             crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued),
             crate::schema::analyses::attempts.eq(attempts),
             crate::schema::analyses::input_tokens.eq(unused),
@@ -411,8 +497,15 @@ pub async fn enqueue(
     Ok(EnqueueOutcome::Enqueued(Box::new(row)))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renders {
+    Nothing,
+    Pages,
+}
+
 pub async fn next_queued(
     connection: &mut crate::WriteConnection<'_>,
+    renders: Renders,
 ) -> Result<Option<Analysis>, crate::Error> {
     let allowed = crate::schema::project_analysis_opt_ins::table
         .inner_join(crate::schema::projects::table)
@@ -425,8 +518,15 @@ pub async fn next_queued(
         .filter(crate::schema::loops::paused_at.is_null())
         .filter(crate::schema::projects::enabled.eq(true))
         .select(crate::schema::loops::id.nullable());
+    let renders_pages = (renders == Renders::Pages).into_sql::<diesel::sql_types::Bool>();
     let found: Vec<Analysis> = crate::schema::analyses::table
         .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Queued))
+        .filter(
+            crate::schema::analyses::page_url
+                .is_null()
+                .and(crate::schema::analyses::revises_version_id.is_null())
+                .or(renders_pages),
+        )
         .filter(
             crate::schema::analyses::loop_id
                 .is_null()

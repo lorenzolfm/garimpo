@@ -1,9 +1,8 @@
 <script lang="ts">
   import type { enhance } from "$app/forms";
   import { Button, type StatusTone } from "$lib/components/ui";
-  import { jobStateLabel } from "$lib/labels";
   import { nextDagNodeId, type DagEdge, type RunDag } from "$lib/run-dag";
-  import { stateTone, type JobView } from "$lib/runs";
+  import { jobStatusBadge, type JobView } from "$lib/runs";
 
   export type RerunSubmit = NonNullable<Parameters<typeof enhance>[1]>;
 
@@ -250,7 +249,7 @@
       const upstreamCount = nextNode.upstreamIds.size;
       const downstreamCount = nextNode.downstreamIds.size;
       onAnnounce?.(
-        `${nextNode.job.name}, ${jobStateLabel(nextNode.job.state)}, ` +
+        `${nextNode.job.name}, ${jobStatusBadge(nextNode.job).label}, ` +
           `${upstreamCount} upstream, ${downstreamCount} downstream.`,
       );
     }
@@ -314,8 +313,7 @@
           {#each dag.columns as column (column.index)}
             <div class="flex flex-col justify-center gap-3 py-1" data-dag-column={column.index}>
               {#each column.nodes as node (node.job.id)}
-                {@const tone = stateTone(node.job.state)}
-                {@const label = jobStateLabel(node.job.state)}
+                {@const { tone, label } = jobStatusBadge(node.job)}
                 {@const isSelected = selectedJobId === node.job.id}
                 {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
                 {@const isCritical = criticalPathActive && node.onCriticalPath}

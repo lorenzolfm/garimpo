@@ -6,7 +6,6 @@
     SurfaceCard,
     type StatusTone,
   } from "$lib/components/ui";
-  import { jobStateLabel } from "$lib/labels";
   import {
     nextWaterfallIndex,
     type WaterfallEntry,
@@ -14,7 +13,7 @@
     type WaterfallSegment,
     type WaterfallTimeline,
   } from "$lib/run-waterfall";
-  import type { JobView } from "$lib/runs";
+  import { jobStatusBadge, type JobView } from "$lib/runs";
 
   interface Props {
     timeline: WaterfallTimeline;
@@ -174,7 +173,7 @@
       return;
     }
     onAnnounce?.(
-      `${item.row.job.name}, ${jobStateLabel(item.row.job.state)}, ` +
+      `${item.row.job.name}, ${jobStatusBadge(item.row.job).label}, ` +
         `wait ${item.row.wait?.label ?? "—"}, execution ${item.row.exec?.label ?? "—"}.`,
     );
   }
@@ -252,7 +251,7 @@
 {/snippet}
 
 {#snippet jobRowButton(row: WaterfallRow, rowIndex: number, displayName: string)}
-  {@const stateLabel = jobStateLabel(row.job.state)}
+  {@const stateLabel = jobStatusBadge(row.job).label}
   {@const selected = selectedJobId === row.job.id}
   {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
   {@const isCritical = criticalPathActive && (criticalPathJobIds?.has(row.job.id) ?? false)}

@@ -10,10 +10,9 @@
   } from "$lib/components/ui";
   import RunDag, { type RerunSubmit, type RerunTarget } from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
-  import { jobStateLabel } from "$lib/labels";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
-  import { isRerunnableJob, stateTone, type JobView, type RunView } from "$lib/runs";
+  import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
 
   interface Props {
     run: RunView;
@@ -157,8 +156,7 @@
   </div>
 
   {#if selectedNode !== null && canRerunSelected}
-    {@const selectedTone = stateTone(selectedNode.job.state)}
-    {@const selectedLabel = jobStateLabel(selectedNode.job.state)}
+    {@const { tone: selectedTone, label: selectedLabel } = jobStatusBadge(selectedNode.job)}
     <div
       data-docked-rerun-bar
       class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b
