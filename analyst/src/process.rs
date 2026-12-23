@@ -18,7 +18,7 @@ pub(crate) enum End {
     Cancelled,
 }
 
-struct Group(rustix::process::Pid);
+pub(crate) struct Group(rustix::process::Pid);
 
 impl Group {
     fn signal(&self, signal: rustix::process::Signal) {
@@ -61,6 +61,24 @@ async fn talk(
     Ok(Some(Finished { status: child.wait().await?, stdout }))
 }
 
+pub(crate) fn spawn(
+    command: &mut tokio::process::Command,
+) -> std::io::Result<(tokio::process::Child, Group)> {
+    let child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .kill_on_drop(true)
+        .spawn()?;
+    let pid = child
+        .id()
+        .and_then(|pid| i32::try_from(pid).ok())
+        .and_then(rustix::process::Pid::from_raw)
+        .unwrap_or_else(|| unreachable!("a child not yet waited for has a pid"));
+    Ok((child, Group(pid)))
+}
+
 pub(crate) async fn run(
     command: &mut tokio::process::Command,
     stdin: &[u8],
@@ -68,23 +86,10 @@ pub(crate) async fn run(
     cancel: &tokio_util::sync::CancellationToken,
 ) -> End {
     assert!(stdout_bytes_max > 0);
-    let spawned = command
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
+    let (mut child, group) = match spawn(command) {
+        Ok(spawned) => spawned,
         Err(error) => return End::NotStarted(error),
     };
-    let pid = child
-        .id()
-        .and_then(|pid| i32::try_from(pid).ok())
-        .and_then(rustix::process::Pid::from_raw)
-        .unwrap_or_else(|| unreachable!("a child not yet waited for has a pid"));
-    let group = Group(pid);
     let talked = tokio::select! {
         biased;
         () = cancel.cancelled() => None,

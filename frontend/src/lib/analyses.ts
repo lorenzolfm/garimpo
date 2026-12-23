@@ -15,7 +15,12 @@ export type AnalysisStateName =
   "queued" | "leased" | "verifying" | "completed" | "failed" | "cancelled";
 
 export type AnalysisFailureName =
-  "invalid_result" | "harness_error" | "timeout" | "lease_expired" | "verification_unavailable";
+  | "invalid_result"
+  | "harness_error"
+  | "timeout"
+  | "lease_expired"
+  | "verification_unavailable"
+  | "page_unreadable";
 
 export type AnalysisRejectionName =
   | "invalid"
@@ -109,6 +114,7 @@ const FAILURES: Record<AnalysisFailureName, string> = {
   timeout: "it ran out of time",
   lease_expired: "the runner went silent",
   verification_unavailable: "the data source didn't answer during verification",
+  page_unreadable: "the browser couldn't open or draw the page",
 };
 
 const REJECTIONS: Record<AnalysisRejectionName, string> = {
