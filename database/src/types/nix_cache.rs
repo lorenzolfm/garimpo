@@ -1,9 +1,7 @@
 use std::io::Write as _;
 
-pub use nix_cache_core::NIX_BASE32_SHA256_LEN;
 pub use nix_cache_core::NIX_CA_SIZE_MAX;
 pub use nix_cache_core::NIX_DERIVER_NAME_SIZE_MAX;
-pub use nix_cache_core::NIX_HEX_SHA256_LEN;
 pub use nix_cache_core::NIX_REFERENCES_COUNT_MAX;
 pub use nix_cache_core::NIX_SIGNATURE_SIZE_MAX;
 pub use nix_cache_core::NIX_SIGNATURES_COUNT_MAX;
@@ -12,10 +10,7 @@ pub use nix_cache_core::NIX_STORE_DIR;
 pub use nix_cache_core::NIX_STORE_HASH_LEN;
 pub use nix_cache_core::NIX_STORE_PATH_SIZE_MAX;
 pub use nix_cache_core::NIX_STORE_PREFIX;
-pub use nix_cache_core::NIX_UPSTREAM_KEYS_COUNT_MAX;
 pub use nix_cache_core::NixCacheValueError;
-pub use nix_cache_core::decode_nixbase32_digit;
-pub use nix_cache_core::is_nixbase32_byte;
 
 pub const NIX_CACHE_NAME_SIZE_MAX: usize = 64;
 pub const NIX_PUBLIC_KEY_NAME_SIZE_MAX: usize = 128;

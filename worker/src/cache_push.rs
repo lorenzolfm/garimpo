@@ -120,11 +120,6 @@ pub fn is_valid_store_path(text: &str) -> bool {
     nix_cache_core::is_store_path(text)
 }
 
-#[must_use]
-pub(crate) fn encode_nixbase32(bytes: &[u8]) -> String {
-    nix_cache_core::encode_nixbase32(bytes)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SigningKey {
     name: String,

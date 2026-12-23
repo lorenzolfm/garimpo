@@ -250,7 +250,11 @@ fn check_path_info_json(data: &[u8]) {
             assert!(entry.nar_size <= nix_cache_core::CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
             assert!(entry.references.len() <= nix_cache_core::NIX_REFERENCES_COUNT_MAX);
             assert!(entry.references.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(entry.references.iter().all(|name| nix_cache_core::is_store_basename(name)));
+            assert!(entry.deriver.as_deref().is_none_or(nix_cache_core::is_deriver_name));
             assert!(entry.signatures.len() <= nix_cache_core::NIX_SIGNATURES_COUNT_MAX);
+            assert!(entry.signatures.iter().all(|text| nix_cache_core::is_signature_text(text)));
+            assert!(entry.ca.as_deref().is_none_or(nix_cache_core::is_ca_text));
         }
     }
 }

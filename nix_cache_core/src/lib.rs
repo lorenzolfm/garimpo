@@ -5,8 +5,8 @@ pub const SHA256_BYTES: usize = 32;
 pub const NIX_STORE_DIR: &str = "/nix/store";
 pub const NIX_STORE_PREFIX: &str = "/nix/store/";
 pub const NIX_STORE_HASH_LEN: usize = 32;
-pub const NIX_BASE32_SHA256_LEN: usize = 52;
-pub const NIX_HEX_SHA256_LEN: usize = 64;
+const NIX_BASE32_SHA256_LEN: usize = 52;
+const NIX_HEX_SHA256_LEN: usize = 64;
 pub const NIX_STORE_PATH_SIZE_MAX: usize = 512;
 pub const NIX_STORE_BASENAME_SIZE_MAX: usize = NIX_STORE_PATH_SIZE_MAX - NIX_STORE_PREFIX.len();
 pub const NIX_DERIVER_NAME_SIZE_MAX: usize = NIX_STORE_BASENAME_SIZE_MAX;
@@ -29,8 +29,10 @@ const _: () = assert!(NIX_STORE_BASENAME_SIZE_MAX == 501);
 const _: () = assert!(NIX_DERIVER_NAME_SIZE_MAX == NIX_STORE_BASENAME_SIZE_MAX);
 const _: () = assert!(NIX_BASE32_SHA256_LEN == 52);
 const _: () = assert!(NIX_HEX_SHA256_LEN == 64);
-const _: () = assert!(PATH_INFO_JSON_BYTES_MAX > 0);
-const _: () = assert!(CLOSURE_PATHS_MAX > 0);
+const _: () = assert!(PATH_INFO_JSON_BYTES_MAX == 67_108_864);
+const _: () = assert!(CLOSURE_PATHS_MAX == 65_536);
+const _: () = assert!(CACHE_NAR_BYTES_MAX == 4_294_967_296);
+const _: () = assert!(CACHE_NAR_UNCOMPRESSED_BYTES_MAX == 17_179_869_184);
 const _: () = assert!(CACHE_NAR_BYTES_MAX <= CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,8 +53,7 @@ impl std::fmt::Display for NixCacheValueError {
 
 impl std::error::Error for NixCacheValueError {}
 
-#[must_use]
-pub const fn decode_nixbase32_digit(byte: u8) -> Option<u8> {
+const fn decode_nixbase32_digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'd' => Some(byte - b'a' + 10),
@@ -63,8 +64,7 @@ pub const fn decode_nixbase32_digit(byte: u8) -> Option<u8> {
     }
 }
 
-#[must_use]
-pub const fn is_nixbase32_byte(byte: u8) -> bool {
+const fn is_nixbase32_byte(byte: u8) -> bool {
     decode_nixbase32_digit(byte).is_some()
 }
 
@@ -446,18 +446,18 @@ impl<W: std::io::Write> HashingWriter<W> {
 
 impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        let next = self.written.saturating_add(count);
-        if next > self.max_bytes {
+        let offered = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if self.written.saturating_add(offered) > self.max_bytes {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "compressed NAR exceeds maximum allowed size",
             ));
         }
-        self.inner.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written = next;
-        Ok(buf.len())
+        let count = self.inner.write(buf)?;
+        self.hasher.update(&buf[..count]);
+        self.written = self.written.saturating_add(u64::try_from(count).unwrap_or(u64::MAX));
+        assert!(self.written <= self.max_bytes);
+        Ok(count)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -481,6 +481,7 @@ mod tests {
         let from_sri = crate::parse_nix_sha256(sri).unwrap();
         assert_eq!(from_hex, from_nix32);
         assert_eq!(from_hex, from_sri);
+        assert_eq!(crate::decode_hex_sha256(&hex.to_uppercase()), Ok(from_hex));
         assert_eq!(crate::encode_hex_sha256(&from_hex), hex);
         assert_eq!(crate::encode_nixbase32_sha256(&from_hex), nix32);
         assert_eq!(crate::encode_nixbase32(&from_hex), nix32);
@@ -498,17 +499,23 @@ mod tests {
         assert!(!crate::is_store_path("/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-."));
         assert!(!crate::is_store_path("/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-.."));
         assert!(!crate::is_store_path("/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-bad"));
+        assert!(!crate::is_store_path("/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-a/b"));
+        assert!(!crate::is_store_path("/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-a b"));
         assert!(crate::is_deriver_name("a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-cache-probe.drv"));
         assert!(!crate::is_deriver_name("a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-.drv"));
         assert!(!crate::is_deriver_name("a0vh50w9ip1s4z2ps7vdmpsh9jks6dpi-cache-probe"));
         assert!(crate::is_signature_text("cache.nixos.org-1:AAAA"));
         assert!(!crate::is_signature_text("no-colon"));
         assert!(!crate::is_signature_text("has space:AAAA"));
+        assert!(!crate::is_signature_text(":AAAA"));
+        assert!(!crate::is_signature_text("cache.nixos.org-1:"));
+        assert!(!crate::is_signature_text("cache.nixos.org-1:\u{7f}"));
         assert!(crate::is_ca_text(
             "fixed:sha256:0fji0xbsfjakywwcnjihgjhq665qbfr3i2rvsjn9cgvva50br23w"
         ));
         assert!(!crate::is_ca_text(""));
         assert!(!crate::is_ca_text("has space"));
+        assert!(!crate::is_ca_text("fixed\u{7f}"));
     }
 
     #[test]
@@ -563,6 +570,132 @@ mod tests {
         assert!(crate::parse_path_info_json(zero_size.as_bytes()).is_err());
     }
 
+    fn parse_entry(
+        change: impl FnOnce(&mut serde_json::Value),
+    ) -> Result<crate::ParsedPathInfo, String> {
+        let mut entry = serde_json::json!({
+            "path": "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key",
+            "narHash": "sha256-1LFFAsSrmQ2+xUpkvrBAUOhZdiXB1VC/9NTG64W4DoE=",
+            "narSize": 168
+        });
+        change(&mut entry);
+        let mut entries =
+            crate::parse_path_info_json(serde_json::json!([entry]).to_string().as_bytes())?;
+        assert_eq!(entries.len(), 1);
+        Ok(entries.remove(0))
+    }
+
+    #[test]
+    fn accepts_path_info_at_each_limit_and_refuses_it_past_one() {
+        let store_path = |size: usize| {
+            let prefix = "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-";
+            format!("{prefix}{}", "a".repeat(size - prefix.len()))
+        };
+        let references = |count: usize| -> Vec<String> {
+            (0..count)
+                .map(|index| format!("2al3w435kf5zd3b46yspkwg0vbkabcyb-dep-{index:04}"))
+                .collect()
+        };
+        let signatures = |count: usize| -> Vec<String> {
+            (0..count).map(|index| format!("k:{index}")).collect()
+        };
+        let signature = |size: usize| format!("k:{}", "a".repeat(size - 2));
+
+        let path_size = |size| parse_entry(|entry| entry["path"] = store_path(size).into());
+        assert!(path_size(crate::NIX_STORE_PATH_SIZE_MAX).is_ok());
+        assert!(path_size(crate::NIX_STORE_PATH_SIZE_MAX + 1).is_err());
+
+        let reference_size =
+            |size| parse_entry(|entry| entry["references"] = vec![store_path(size)].into());
+        assert!(reference_size(crate::NIX_STORE_PATH_SIZE_MAX).is_ok());
+        assert!(reference_size(crate::NIX_STORE_PATH_SIZE_MAX + 1).is_err());
+
+        let deriver_size = |size: usize| {
+            let deriver = format!("{}.drv", store_path(size - ".drv".len()));
+            parse_entry(|entry| entry["deriver"] = deriver.into())
+        };
+        assert!(deriver_size(crate::NIX_STORE_PATH_SIZE_MAX).is_ok());
+        assert!(deriver_size(crate::NIX_STORE_PATH_SIZE_MAX + 1).is_err());
+
+        let nar_size = |size: u64| parse_entry(|entry| entry["narSize"] = size.into());
+        assert!(nar_size(1).is_ok());
+        assert!(nar_size(crate::CACHE_NAR_UNCOMPRESSED_BYTES_MAX).is_ok());
+        assert!(nar_size(crate::CACHE_NAR_UNCOMPRESSED_BYTES_MAX + 1).is_err());
+
+        let with_references =
+            |count| parse_entry(|entry| entry["references"] = references(count).into());
+        let full = with_references(crate::NIX_REFERENCES_COUNT_MAX).unwrap();
+        assert_eq!(full.references.len(), crate::NIX_REFERENCES_COUNT_MAX);
+        assert!(with_references(crate::NIX_REFERENCES_COUNT_MAX + 1).is_err());
+
+        let with_signatures =
+            |count| parse_entry(|entry| entry["signatures"] = signatures(count).into());
+        let full = with_signatures(crate::NIX_SIGNATURES_COUNT_MAX).unwrap();
+        assert_eq!(full.signatures.len(), crate::NIX_SIGNATURES_COUNT_MAX);
+        assert!(with_signatures(crate::NIX_SIGNATURES_COUNT_MAX + 1).is_err());
+
+        let signature_size =
+            |size| parse_entry(|entry| entry["signatures"] = vec![signature(size)].into());
+        assert!(signature_size(crate::NIX_SIGNATURE_SIZE_MAX).is_ok());
+        assert!(signature_size(crate::NIX_SIGNATURE_SIZE_MAX + 1).is_err());
+
+        let ca_size = |size: usize| parse_entry(|entry| entry["ca"] = "a".repeat(size).into());
+        assert_eq!(ca_size(0).unwrap().ca, None);
+        assert!(ca_size(crate::NIX_CA_SIZE_MAX).is_ok());
+        assert!(ca_size(crate::NIX_CA_SIZE_MAX + 1).is_err());
+    }
+
+    #[test]
+    fn refuses_path_info_json_past_its_size_and_its_path_count() {
+        let mut json = vec![b' '; crate::PATH_INFO_JSON_BYTES_MAX];
+        json[..2].copy_from_slice(b"[]");
+        assert_eq!(crate::parse_path_info_json(&json), Ok(Vec::new()));
+        json.push(b' ');
+        assert!(crate::parse_path_info_json(&json).is_err());
+
+        let array = |count: usize| format!("[{}]", vec!["null"; count].join(","));
+        let object = |count: usize| {
+            let entries: Vec<String> =
+                (0..count).map(|index| format!("\"{index}\":null")).collect();
+            format!("{{{}}}", entries.join(","))
+        };
+        let shapes: [&dyn Fn(usize) -> String; 2] = [&array, &object];
+        for json_of in shapes {
+            let too_many = |count| {
+                crate::parse_path_info_json(json_of(count).as_bytes())
+                    .unwrap_err()
+                    .contains("exceeding maximum")
+            };
+            assert!(!too_many(crate::CLOSURE_PATHS_MAX));
+            assert!(too_many(crate::CLOSURE_PATHS_MAX + 1));
+        }
+    }
+
+    #[test]
+    fn refuses_path_info_that_is_malformed() {
+        let refused = |field: &str, value: serde_json::Value| {
+            assert!(parse_entry(|entry| entry[field] = value).is_err(), "{field}");
+        };
+        refused("path", serde_json::Value::Null);
+        refused("path", "/nix/store/short-name".into());
+        refused("narHash", "sha256:short".into());
+        refused("references", serde_json::json!(["short-name"]));
+        refused("deriver", "2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key".into());
+        refused("signatures", serde_json::json!(["no-colon"]));
+        refused("ca", "has space".into());
+
+        let other_path = r#"{
+          "/nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key": {
+            "path": "/nix/store/qyfvmac9czhy8iw3iwyx12525y1xyck3-other",
+            "narHash": "sha256-1LFFAsSrmQ2+xUpkvrBAUOhZdiXB1VC/9NTG64W4DoE=",
+            "narSize": 168
+          }
+        }"#;
+        assert!(crate::parse_path_info_json(other_path.as_bytes()).is_err());
+        assert!(crate::parse_path_info_json(b"168").is_err());
+        assert!(crate::parse_path_info_json(b"{").is_err());
+    }
+
     #[test]
     fn hashing_writer_hashes_and_enforces_max_bytes() {
         let mut writer = crate::HashingWriter::new(Vec::new(), 10);
@@ -576,5 +709,42 @@ mod tests {
         let expected: [u8; 32] = sha2::Sha256::digest(b"helloworld").into();
         assert_eq!(digest, expected);
         assert_eq!(written_bytes, b"helloworld");
+    }
+
+    struct FullAfter {
+        bytes: Vec<u8>,
+        capacity: usize,
+        flushes: u32,
+    }
+
+    impl std::io::Write for FullAfter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let count = buf.len().min(3).min(self.capacity - self.bytes.len());
+            if count == 0 {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.bytes.extend_from_slice(&buf[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn hashing_writer_hashes_the_bytes_that_the_inner_writer_took_before_it_failed() {
+        let inner = FullAfter { bytes: Vec::new(), capacity: 7, flushes: 0 };
+        let mut writer = crate::HashingWriter::new(inner, 10);
+        let error = writer.write_all(b"helloworld").unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+
+        let (inner, digest, written) = writer.finish().unwrap();
+        assert_eq!(inner.bytes, b"hellowo");
+        assert_eq!(inner.flushes, 1);
+        assert_eq!(written, 7);
+        let expected: [u8; 32] = sha2::Sha256::digest(b"hellowo").into();
+        assert_eq!(digest, expected);
     }
 }
