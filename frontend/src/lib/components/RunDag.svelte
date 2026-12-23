@@ -122,8 +122,15 @@
   );
 
   const layoutKey = $derived(
-    dag.columns.map((column) => column.nodes.map((node) => node.job.id).join(",")).join("|") +
-      `::${Array.from(collapsedGroupIds).sort().join(",")}::${selectedJobId ?? ""}`,
+    focusColumns
+      .map((column) =>
+        column
+          .map((item) =>
+            item.kind === "group" ? `${item.id}=${item.entry.rollup.shortLabel}` : item.id,
+          )
+          .join(","),
+      )
+      .join("|"),
   );
 
   function updateScrollFades() {
@@ -322,10 +329,11 @@
   }
 </script>
 
-{#snippet jobCard(node: DagNode, displayName: string, compact: boolean)}
+{#snippet jobCard(node: DagNode, matrixLabel: string | null, groupDimmed: boolean)}
+  {@const compact = matrixLabel !== null}
   {@const { tone, label } = jobStatusBadge(node.job)}
   {@const isSelected = selectedJobId === node.job.id}
-  {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
+  {@const isDimmed = !groupDimmed && relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
   {@const isCritical = criticalPathActive && node.onCriticalPath}
   <div
     class={[
@@ -384,7 +392,7 @@
                 isSelected ? "font-semibold" : "font-medium",
               ]}
             >
-              {displayName}
+              {matrixLabel ?? node.job.name}
             </span>
           </span>
           {#if node.job.state !== "skipped"}
@@ -419,7 +427,6 @@
       bind:this={scrollContainerEl}
       onscroll={updateScrollFades}
       data-dag-scroll-container
-      data-dag-viewport
       class="max-h-[50vh] scroll-px-8 scroll-py-6 overflow-auto pb-1"
     >
       <div
@@ -466,7 +473,7 @@
               </span>
               {#each column.entries as entry (entryKey(entry))}
                 {#if entry.kind === "single"}
-                  {@render jobCard(entry.node, entry.node.job.name, false)}
+                  {@render jobCard(entry.node, null, false)}
                 {:else}
                   {@const expanded = isGroupExpanded(entry)}
                   {@const groupPanelId = `${instanceId}-dag-${entry.id}`}
@@ -545,11 +552,12 @@
                     {#if expanded}
                       <div
                         id={groupPanelId}
+                        role="group"
                         class="space-y-1.5 p-1.5"
                         aria-label={`${entry.family} matrix jobs`}
                       >
                         {#each entry.nodes as child (child.node.job.id)}
-                          {@render jobCard(child.node, child.displayName, true)}
+                          {@render jobCard(child.node, child.displayName, groupDimmed)}
                         {/each}
                       </div>
                     {/if}

@@ -1,19 +1,19 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
   import {
     Button,
-    HiddenInput,
     SectionHeading,
     SegmentedToggle,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import { buildRunDag, lineageForJob } from "$lib/run-dag";
   import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import type { WaterfallTimeline } from "$lib/run-waterfall";
   import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
+  import { STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     run: RunView;
@@ -184,12 +184,6 @@
   {#if selectedNode !== null}
     {@const selectedJob = selectedNode.job}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
-    {@const canRerun = run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
-    {@const hasDownstream = selectedNode.downstreamIds.size > 0}
-    {@const rerunningJobOnly =
-      rerunning?.kind === "job" && rerunning.id === selectedJob.id && !rerunning.includeDownstream}
-    {@const rerunningWithDownstream =
-      rerunning?.kind === "job" && rerunning.id === selectedJob.id && rerunning.includeDownstream}
     <div
       data-split-view-action-bar
       class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
@@ -205,6 +199,16 @@
           size="sm"
           live={false}
         />
+        {#if selectedJob.exitCode !== null && selectedJob.state === "failed"}
+          <span class={["font-mono text-xs", STATUS_TEXT_CLASSES[selectedJobBadge.tone]]}>
+            exit {selectedJob.exitCode}
+          </span>
+        {/if}
+        {#if hasMultipleStages}
+          <span class="font-mono text-xs text-fg-muted">
+            {selectedNode.upstreamIds.size} upstream, {selectedNode.downstreamIds.size} downstream
+          </span>
+        {/if}
       </div>
 
       <div class="flex flex-wrap items-center gap-2">
@@ -218,56 +222,13 @@
           Jump to logs
         </Button>
 
-        {#if canRerun}
-          <form
-            method="POST"
-            action="?/rerun"
-            use:enhance={submitRerun(() => ({
-              kind: "job",
-              id: selectedJob.id,
-              name: selectedJob.name,
-              includeDownstream: false,
-            }))}
-          >
-            <HiddenInput name="jobId" value={selectedJob.id} />
-            <HiddenInput name="includeDownstream" value="false" />
-            <Button
-              type="submit"
-              variant="secondary"
-              size="sm"
-              disabled={rerunning !== null}
-              aria-label={`Rerun job ${selectedJob.name}`}
-              class="min-h-9 whitespace-nowrap"
-            >
-              {rerunningJobOnly ? "Rerunning…" : "Rerun job"}
-            </Button>
-          </form>
-
-          {#if hasDownstream}
-            <form
-              method="POST"
-              action="?/rerun"
-              use:enhance={submitRerun(() => ({
-                kind: "job",
-                id: selectedJob.id,
-                name: selectedJob.name,
-                includeDownstream: true,
-              }))}
-            >
-              <HiddenInput name="jobId" value={selectedJob.id} />
-              <HiddenInput name="includeDownstream" value="true" />
-              <Button
-                type="submit"
-                variant="warning"
-                size="sm"
-                disabled={rerunning !== null}
-                aria-label={`Rerun ${selectedJob.name} with downstream`}
-                class="min-h-9 whitespace-nowrap"
-              >
-                {rerunningWithDownstream ? "Rerunning…" : "Rerun with downstream"}
-              </Button>
-            </form>
-          {/if}
+        {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+          <JobRerunActions
+            job={selectedJob}
+            hasDownstream={selectedNode.downstreamIds.size > 0}
+            {rerunning}
+            {submitRerun}
+          />
         {/if}
       </div>
     </div>

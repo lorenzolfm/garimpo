@@ -427,7 +427,7 @@ describe("run detail master-detail SSR layout", () => {
     assert.equal(
       (waiting.match(/Waiting for a deploy worker(?=<\/span>)/g) ?? []).length,
       4,
-      "expected deploy-wait badge in split-view action bar, sidebar, mobile selector, and job header",
+      "expected deploy-wait badge in action bar, sidebar, mobile selector, and job header",
     );
 
     const replaced = page([build, { ...deploy, state: "skipped", replacedByRunId: "4824" }]);
@@ -437,7 +437,7 @@ describe("run detail master-detail SSR layout", () => {
     assert.equal(
       (replaced.match(/tracking-tight">Replaced<\/span>/g) ?? []).length,
       4,
-      "expected Replaced badge in split-view action bar, sidebar, mobile selector, and job header",
+      "expected Replaced badge in action bar, sidebar, mobile selector, and job header",
     );
     assert.doesNotMatch(replaced, /Skipped/);
     assert.match(replaced, /aria-label="deploy, Replaced, wait /);
