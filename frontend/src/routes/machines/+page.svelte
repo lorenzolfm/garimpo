@@ -293,18 +293,6 @@
     pairLabels = applyDeployLabel(pairLabels, mode === "deploy");
   }
 
-  function handlePairCodeRuleChange(event: Event & { currentTarget: HTMLSelectElement }) {
-    if (event.currentTarget.value !== "named-projects") {
-      pairCodeProjects = "";
-    }
-  }
-
-  function handleEditCodeRuleChange(event: Event & { currentTarget: HTMLSelectElement }) {
-    if (row?.kind === "edit" && event.currentTarget.value !== "named-projects") {
-      row.codeProjects = "";
-    }
-  }
-
   function cancelActiveRow() {
     const targetId = row ? `${row.kind}-btn-${row.id}` : null;
     row = null;
@@ -653,7 +641,6 @@
               size="sm"
               disabled={pending?.action === "pair"}
               bind:value={pairCodeRule}
-              onchange={handlePairCodeRuleChange}
               class="font-mono"
             >
               {@render codeRuleOptions()}
@@ -676,7 +663,7 @@
                 mono
                 placeholder="blank accepts nothing"
                 maxlength={CODE_PROJECTS_INPUT_MAX}
-                disabled={pending?.action === "pair" || pairCodeRule !== "named-projects"}
+                disabled={pending?.action === "pair"}
                 bind:value={pairCodeProjects}
               />
             </div>
@@ -1699,7 +1686,6 @@
                         size="sm"
                         disabled={busy}
                         bind:value={row.codeRule}
-                        onchange={handleEditCodeRuleChange}
                         class="font-mono"
                       >
                         {@render codeRuleOptions()}
@@ -1713,7 +1699,7 @@
                           mono
                           placeholder="blank accepts nothing"
                           aria-label={`Projects that ${worker.name} accepts`}
-                          disabled={busy || row.codeRule !== "named-projects"}
+                          disabled={busy}
                           maxlength={CODE_PROJECTS_INPUT_MAX}
                           bind:value={row.codeProjects}
                           aria-invalid={activeEditErrors?.fieldErrors.codeRule ? "true" : undefined}

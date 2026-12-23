@@ -173,10 +173,22 @@ export function parseLabelsInput(raw: FormDataEntryValue | null): ParseResult<st
   return { ok: true, value: items };
 }
 
-export function parseCodeRule(rawKind: string, rawProjects: string): ParseResult<CodeRuleView> {
+export function parseCodeRule(
+  rawKind: string,
+  rawProjects: FormDataEntryValue | null,
+): ParseResult<CodeRuleView> {
   const kind = CODE_RULE_KINDS.find((known) => known === rawKind);
   if (kind === undefined) {
     return { ok: false, problem: "Choose whose code the machine accepts." };
+  }
+  if (rawProjects === null && kind !== "named-projects") {
+    return { ok: true, value: { kind, projects: [] } };
+  }
+  if (typeof rawProjects !== "string") {
+    return {
+      ok: false,
+      problem: "Name the accepted projects, or leave them blank to accept nothing.",
+    };
   }
   if (rawProjects.length > CODE_PROJECTS_INPUT_MAX) {
     return { ok: false, problem: "Accepted projects input is too long." };
@@ -216,13 +228,8 @@ export function formatCodeRule(rule: CodeRuleView): string {
   }
 }
 
-export function isRefuseAllCodeRule(rule: CodeRuleView | null | undefined): boolean {
-  return (
-    rule !== null &&
-    rule !== undefined &&
-    rule.kind === "named-projects" &&
-    rule.projects.length === 0
-  );
+export function isRefuseAllCodeRule(rule: CodeRuleView | undefined): boolean {
+  return rule?.kind === "named-projects" && rule.projects.length === 0;
 }
 
 const SLOTS_RANGE_PROBLEM =

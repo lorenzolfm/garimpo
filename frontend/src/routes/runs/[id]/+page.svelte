@@ -1324,7 +1324,7 @@
     </AlertBanner>
   {/if}
   {#snippet manageMachinesAction()}
-    <Button href="/machines" variant="secondary" size="sm">Manage machines</Button>
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
   {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner

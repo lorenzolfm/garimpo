@@ -1288,6 +1288,52 @@ describe("machines page", () => {
     });
     assert.equal(contradictory.status, 400);
     assert.match(contradictory.data.fieldErrors.codeRule, /only with the “only projects” rule/);
+
+    fields.delete("codeProjects");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "personPushed", personPushed: {} },
+    });
+    fields.set("codeRule", "named-projects");
+    const callsBefore = rpc.mock.callCount();
+    const unnamed = await machinesActions.update({
+      request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+    });
+    assert.equal(unnamed.status, 400);
+    assert.match(unnamed.data.fieldErrors.codeRule, /Name the accepted projects/);
+    assert.equal(unnamed.data.values.codeRule, "named-projects");
+    assert.equal(rpc.mock.callCount(), callsBefore);
+  });
+
+  it("refuses to pair a named-projects machine when the projects field is absent", async (t) => {
+    const rpc = t.mock.method(control(), "createPairingToken", () => {
+      assert.fail("An incomplete code rule must not reach CreatePairingToken.");
+    });
+    const result = await machinesActions.pair({
+      request: new Request("http://localhost/machines", {
+        method: "POST",
+        body: new URLSearchParams({
+          machineName: "builder-1",
+          labels: "",
+          ttl: "15m",
+          codeRule: "named-projects",
+        }),
+      }),
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.data.problem, /Name the accepted projects/);
+    assert.equal(rpc.mock.callCount(), 0);
+    const html = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: true, edit: null, drain: null, revoke: null },
+          workers: [],
+          problem: null,
+        },
+        form: result.data,
+      },
+    }).body;
+    assert.match(html, /id="machine-code-projects"/);
   });
 
   it("shows whose code a machine accepts and pairs a new one with the strictest rule", () => {
@@ -1457,7 +1503,6 @@ describe("machines page", () => {
     );
     assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "person-pushed", projects: [] }), false);
     assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "any-run", projects: [] }), false);
-    assert.equal(machinesLib.isRefuseAllCodeRule(null), false);
     assert.equal(machinesLib.isRefuseAllCodeRule(undefined), false);
 
     const baseWorker = {
