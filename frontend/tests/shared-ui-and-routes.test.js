@@ -127,6 +127,7 @@ describe("accessible table headers and UTC timestamps", () => {
               headSha: "abcdef1234567890abcdef1234567890abcdef12",
               actor: "lorenzolfm",
               state: "succeeded",
+              priority: "normal",
               cancelReason: null,
               createdAt: "2026-12-13T18:40:00.000Z",
               startedAt: "2026-12-13T18:40:05.000Z",

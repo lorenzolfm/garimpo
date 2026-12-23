@@ -109,20 +109,22 @@ describe("runs helpers", () => {
     assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
   });
 
-  it("formats compact priority badge labels, tones, and ranks", () => {
-    assert.equal(runsLib.runPriorityBadgeLabel("high"), "High");
-    assert.equal(runsLib.runPriorityBadgeLabel("normal"), "Normal");
-    assert.equal(runsLib.runPriorityBadgeLabel("low"), "Low");
-
-    assert.equal(runsLib.runPriorityTone("high"), "warning");
-    assert.equal(runsLib.runPriorityTone("normal"), "neutral");
-    assert.equal(runsLib.runPriorityTone("low"), "neutral");
+  it("formats compact priority badges and ranks", () => {
+    const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
+      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+    assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
+    assert.deepEqual(badge("normal"), {
+      tone: "neutral",
+      label: "Normal",
+      title: "normal priority",
+    });
+    assert.deepEqual(badge("low"), { tone: "neutral", label: "Low", title: "low priority" });
+    assert.equal(badge(null), null);
 
     assert.equal(runsLib.runPriorityRank("high"), 3);
     assert.equal(runsLib.runPriorityRank("normal"), 2);
     assert.equal(runsLib.runPriorityRank("low"), 1);
     assert.equal(runsLib.runPriorityRank(null), 0);
-    assert.equal(runsLib.runPriorityRank(undefined), 0);
   });
 
   it("resolves unified job status badges for replaced, deploy-wait, and regular states", () => {
@@ -280,6 +282,7 @@ describe("runs list page", () => {
       headSha: "a1b2c3d4e5f60000000000000000000000000000",
       actor: "lorenzolfm",
       state: "failed",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -293,6 +296,7 @@ describe("runs list page", () => {
       headSha: "f0e1d2c3b4a50000000000000000000000000000",
       actor: "lorenzolfm",
       state: "succeeded",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -515,7 +519,7 @@ describe("runs list page", () => {
     assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
     assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
     assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
-    assert.match(body, /title="Pull request opened by a bot"[^>]*>\s*bot\s*<\/span>/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
   });
 });
 
@@ -586,7 +590,6 @@ describe("run detail page", () => {
     ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
@@ -600,7 +603,6 @@ describe("run detail page", () => {
     assert.equal(
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: "normal",
         prSenderIsBot: true,

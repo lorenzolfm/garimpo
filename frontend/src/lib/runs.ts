@@ -152,7 +152,7 @@ export type RunPriorityContext = Pick<
   "priority" | "trigger" | "prSenderIsBot" | "prPriorHumanPush"
 >;
 
-export function runPriorityLabel(run: RunView | RunPriorityContext): string {
+export function runPriorityLabel(run: RunPriorityContext): string {
   const label = `${run.priority} priority`;
   if (run.trigger === "push" && run.priority === "high") return `${label} (push)`;
   if (run.trigger !== "pull_request") return label;
@@ -164,28 +164,26 @@ export function runPriorityLabel(run: RunView | RunPriorityContext): string {
   return `${label} (sender type unavailable)`;
 }
 
-export function runPriorityBadgeLabel(priority: RunPriority): string {
-  switch (priority) {
+export type RunPriorityBadge = {
+  readonly tone: StatusTone;
+  readonly label: string;
+  readonly title: string;
+};
+
+export function runPriorityBadge(run: RunPriorityContext): RunPriorityBadge | null {
+  switch (run.priority) {
     case "high":
-      return "High";
+      return { tone: "warning", label: "High", title: runPriorityLabel(run) };
     case "normal":
-      return "Normal";
+      return { tone: "neutral", label: "Normal", title: runPriorityLabel(run) };
     case "low":
-      return "Low";
+      return { tone: "neutral", label: "Low", title: runPriorityLabel(run) };
+    case null:
+      return null;
   }
 }
 
-export function runPriorityTone(priority: RunPriority): StatusTone {
-  switch (priority) {
-    case "high":
-      return "warning";
-    case "normal":
-    case "low":
-      return "neutral";
-  }
-}
-
-export function runPriorityRank(priority: RunPriority | null | undefined): number {
+export function runPriorityRank(priority: RunPriority | null): number {
   switch (priority) {
     case "high":
       return 3;
@@ -193,7 +191,7 @@ export function runPriorityRank(priority: RunPriority | null | undefined): numbe
       return 2;
     case "low":
       return 1;
-    default:
+    case null:
       return 0;
   }
 }
@@ -206,7 +204,7 @@ export type JobStatusBadge = {
 export function jobStatusBadge(
   job: Pick<JobView, "state" | "replacedByRunId" | "waitsForDeployWorker">,
 ): JobStatusBadge {
-  if (job.replacedByRunId !== undefined && job.replacedByRunId.trim().length > 0) {
+  if (job.replacedByRunId !== undefined) {
     return { tone: "neutral", label: "Replaced" };
   }
   if (job.waitsForDeployWorker === true) {

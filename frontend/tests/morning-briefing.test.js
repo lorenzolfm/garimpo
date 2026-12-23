@@ -870,7 +870,7 @@ describe("MorningBriefingCards SSR", () => {
 
     assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
     assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
-    assert.match(body, /title="Pull request opened by a bot"[^>]*>\s*bot\s*<\/span>/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
     assert.ok(
       body.indexOf("/runs/702") < body.indexOf("/runs/701"),
       "expected high-priority pending run #702 to render before low-priority #701",

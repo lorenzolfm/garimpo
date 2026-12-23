@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { navigating } from "$app/state";
@@ -29,9 +30,6 @@
     normalizeShaFilter,
     parseRunStateFilter,
     parseRunTriggerFilter,
-    runPriorityBadgeLabel,
-    runPriorityLabel,
-    runPriorityTone,
     runTimes,
     shortSha,
     stateTone,
@@ -479,24 +477,9 @@
             />
           </td>
           <td class="px-4 py-3">
-            {#if run.priority != null}
+            {#if run.priority !== null}
               <span class="inline-flex items-center gap-1.5">
-                <StatusBadge
-                  tone={runPriorityTone(run.priority)}
-                  label={runPriorityBadgeLabel(run.priority)}
-                  title={runPriorityLabel(run)}
-                  size="sm"
-                  live={false}
-                />
-                {#if run.prSenderIsBot}
-                  <span
-                    title="Pull request opened by a bot"
-                    class="rounded-control border border-border-default bg-surface-subtle
-                           px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
-                  >
-                    bot
-                  </span>
-                {/if}
+                <RunPriorityBadge {run} />
               </span>
             {:else}
               <span class="font-mono text-xs text-fg-muted">—</span>

@@ -8,7 +8,7 @@ import {
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
-import { runPriorityRank, type RunView } from "$lib/runs";
+import { runPriorityRank, type RunPriorityContext, type RunView } from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
 export const BRIEFING_WORKERS_MAX = 200;
@@ -101,17 +101,13 @@ export interface CapacityBriefing {
   readonly onlineSlots: number;
 }
 
-export interface ActiveRunItem {
+export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly id: string;
   readonly projectSlug: string;
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
   readonly state: "running" | "waiting" | "pending";
-  readonly trigger: string;
-  readonly priority: RunView["priority"];
-  readonly prSenderIsBot?: boolean;
-  readonly prPriorHumanPush?: boolean;
   readonly createdAt: string | null;
   readonly startedAt: string | null;
   readonly href: string;
@@ -487,9 +483,9 @@ function deriveActiveRuns(
       headSha: run.headSha,
       state: run.state,
       trigger: run.trigger,
-      priority: run.priority ?? null,
-      ...(run.prSenderIsBot !== undefined ? { prSenderIsBot: run.prSenderIsBot } : {}),
-      ...(run.prPriorHumanPush !== undefined ? { prPriorHumanPush: run.prPriorHumanPush } : {}),
+      priority: run.priority,
+      prSenderIsBot: run.prSenderIsBot,
+      prPriorHumanPush: run.prPriorHumanPush,
       createdAt: run.createdAt,
       startedAt: run.startedAt,
       href: `/runs/${encodeURIComponent(run.id)}`,

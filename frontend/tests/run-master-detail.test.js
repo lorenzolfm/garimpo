@@ -439,7 +439,8 @@ describe("run detail master-detail SSR layout", () => {
       3,
       "expected Replaced badge in sidebar, mobile selector, and job header",
     );
-    assert.doesNotMatch(replaced, /tracking-tight">Skipped<\/span>/);
+    assert.doesNotMatch(replaced, /Skipped/);
+    assert.match(replaced, /aria-label="deploy, Replaced, wait /);
 
     const queued = page([build, { ...deploy, waitsForDeployWorker: false }]);
     assert.doesNotMatch(queued, /deploy worker/);

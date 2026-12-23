@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
@@ -8,13 +9,7 @@
     slotStatusTone,
     type BriefingViewState,
   } from "$lib/morning-briefing";
-  import {
-    runPriorityBadgeLabel,
-    runPriorityLabel,
-    runPriorityTone,
-    shortSha,
-    stateTone,
-  } from "$lib/runs";
+  import { shortSha, stateTone } from "$lib/runs";
 
   interface Props {
     state: BriefingViewState;
@@ -258,24 +253,7 @@
                       </p>
                     </div>
                     <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
-                      {#if run.priority != null}
-                        <StatusBadge
-                          size="sm"
-                          live={false}
-                          tone={runPriorityTone(run.priority)}
-                          label={runPriorityBadgeLabel(run.priority)}
-                          title={runPriorityLabel(run)}
-                        />
-                        {#if run.prSenderIsBot}
-                          <span
-                            title="Pull request opened by a bot"
-                            class="rounded-control border border-border-default bg-surface-elevated
-                                   px-1.5 py-0.5 font-mono text-[10px] text-fg-secondary"
-                          >
-                            bot
-                          </span>
-                        {/if}
-                      {/if}
+                      <RunPriorityBadge {run} />
                       <StatusBadge
                         size="sm"
                         live={false}
