@@ -61,6 +61,7 @@ crate::types::ci::sql_enum! {
         Hold => "hold",
         FileIssue => "file_issue",
         Mute => "mute",
+        Snooze => "snooze",
     }
 }
 
@@ -72,6 +73,8 @@ crate::types::ci::sql_enum! {
         Enqueued => "enqueued",
         Succeeded => "succeeded",
         Failed => "failed",
+        Suggested => "suggested",
+        Withdrawn => "withdrawn",
     }
 }
 

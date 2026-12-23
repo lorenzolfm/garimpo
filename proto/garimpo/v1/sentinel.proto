@@ -11,6 +11,8 @@ service SentinelService {
   rpc SweepNow(SweepNowRequest) returns (SweepNowResponse);
   rpc FileIssue(FileIssueRequest) returns (FileIssueResponse);
   rpc Mute(MuteRequest) returns (MuteResponse);
+  rpc Snooze(SnoozeRequest) returns (SnoozeResponse);
+  rpc GetSentinelStatus(GetSentinelStatusRequest) returns (GetSentinelStatusResponse);
 }
 
 enum SentinelProbeKind {
@@ -51,6 +53,7 @@ enum SentinelActionKind {
   SENTINEL_ACTION_KIND_HOLD = 6;
   SENTINEL_ACTION_KIND_FILE_ISSUE = 7;
   SENTINEL_ACTION_KIND_MUTE = 8;
+  SENTINEL_ACTION_KIND_SNOOZE = 9;
 }
 
 enum SentinelActionStatus {
@@ -59,6 +62,8 @@ enum SentinelActionStatus {
   SENTINEL_ACTION_STATUS_ENQUEUED = 2;
   SENTINEL_ACTION_STATUS_SUCCEEDED = 3;
   SENTINEL_ACTION_STATUS_FAILED = 4;
+  SENTINEL_ACTION_STATUS_SUGGESTED = 5;
+  SENTINEL_ACTION_STATUS_WITHDRAWN = 6;
 }
 
 message SentinelFindingStateChoice {
@@ -85,6 +90,7 @@ message ListFindingsRequest {
   optional SentinelSeverityChoice min_severity = 2;
   optional uint32 limit = 3;
   optional string page_token = 4;
+  bool suggested_only = 5;
 }
 
 message ListFindingsResponse {
@@ -100,6 +106,20 @@ message GetFindingResponse {
   SentinelFinding finding = 1;
   repeated SentinelSighting sightings = 2;
   repeated SentinelAction actions = 3;
+  optional SentinelSuggestion suggestion = 4;
+}
+
+message SentinelSuggestion {
+  int64 id = 1;
+  SentinelActionKind kind = 2;
+  google.protobuf.Timestamp created_at = 3;
+  string repo = 4;
+  optional uint64 issue_number = 5;
+  optional string title = 6;
+  string body = 7;
+  repeated string labels = 8;
+  bool closes_issue = 9;
+  string digest = 10;
 }
 
 message GetFilingStatusRequest {
@@ -115,6 +135,7 @@ message GetFilingStatusResponse {
     SentinelLink filed_issue = 4;
     google.protobuf.Empty failed = 5;
   }
+  optional SentinelSuggestion suggestion = 6;
 }
 
 message SweepNowRequest {}
@@ -126,6 +147,7 @@ message SentinelTally {
   uint32 quieted = 4;
   uint32 kept = 5;
   uint32 held = 6;
+  uint32 waiting = 7;
 }
 
 message SweepNowResponse {
@@ -137,6 +159,7 @@ message SweepNowResponse {
 
 message FileIssueRequest {
   string fingerprint = 1;
+  optional string suggestion_digest = 2;
 }
 
 message FileIssueResponse {
@@ -152,6 +175,37 @@ message MuteRequest {
 message MuteResponse {
   SentinelFinding finding = 1;
   SentinelAction action = 2;
+}
+
+message SnoozeRequest {
+  string fingerprint = 1;
+  uint32 hours = 2;
+}
+
+message SnoozeResponse {
+  SentinelFinding finding = 1;
+  SentinelAction action = 2;
+}
+
+message GetSentinelStatusRequest {}
+
+message SentinelPause {
+  google.protobuf.Timestamp paused_at = 1;
+  string reason = 2;
+}
+
+message SentinelBudget {
+  uint32 suggested_last_hour = 1;
+  uint32 max_per_hour = 2;
+  uint32 suggested_last_day = 3;
+  uint32 max_per_day = 4;
+}
+
+message GetSentinelStatusResponse {
+  optional SentinelPause pause = 1;
+  optional google.protobuf.Timestamp swept_at = 2;
+  uint32 waiting = 3;
+  optional SentinelBudget budget = 4;
 }
 
 message SentinelLink {
@@ -180,6 +234,8 @@ message SentinelFinding {
   uint32 absent_sweeps = 18;
   optional google.protobuf.Timestamp quiet_notified_at = 19;
   google.protobuf.Timestamp updated_at = 20;
+  optional google.protobuf.Timestamp snoozed_until = 21;
+  optional SentinelActionKind suggested = 22;
 }
 
 message SentinelSighting {

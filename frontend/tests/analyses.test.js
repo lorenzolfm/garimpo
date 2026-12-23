@@ -166,6 +166,22 @@ describe("analysis panel", () => {
                   observedValue: 0.104,
                 },
               ],
+              databaseEvidence: [
+                {
+                  resultId: "r2",
+                  savedQuery: "stuck-quotes",
+                  query: "SELECT count(*) AS stuck FROM quotes",
+                  column: "stuck",
+                  citedValue: 4,
+                  observedValue: 5,
+                },
+                {
+                  resultId: "r3",
+                  query: "SELECT id FROM quotes",
+                  citedValue: 7,
+                  observedValue: 7,
+                },
+              ],
             }),
           ],
           rejections: [
@@ -182,6 +198,8 @@ describe("analysis panel", () => {
     assert.match(body, /12,345 in, 678 out/);
     assert.match(body, /Checkout &lt;b>fails&lt;\/b>/);
     assert.match(body, /0\.104, cited as\s+0\.1/);
+    assert.match(body, /stuck = 5, cited as\s+4:\s+stuck-quotes: SELECT count/);
+    assert.match(body, /rows = 7, cited as\s+7:\s+SELECT id/);
     assert.match(body, /1 rejected by garimpo/);
     assert.match(body, /“Disk is full”: the cited value no longer holds/);
   });

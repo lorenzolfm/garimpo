@@ -5,6 +5,11 @@ import { createServer } from "vite";
 const TAG_SCAN_STEPS_MAX = 4096;
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -105,7 +110,8 @@ function assertCopyButtonMarkup(html, expectedLabel) {
   const escaped = expectedLabel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const wrapperPattern = new RegExp(
     `<span[^>]*class="inline-flex"[^>]*>[\\s\\S]*?` +
-      `<button type="button"[^>]*>\\s*${escaped}\\s*</button>[\\s\\S]*?` +
+      `<button type="button"[^>]*>(?:<!--.*?-->|\\s)*${escaped}(?:<!--.*?-->|\\s)*</button>` +
+      `[\\s\\S]*?` +
       `<span[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"` +
       `[^>]*class="sr-only"[^>]*>` +
       `[\\s\\S]*?</span>[\\s\\S]*?</span>`,
@@ -296,6 +302,61 @@ describe("CopyButton", () => {
         new RegExp(`CopyButton ${field} must be non-empty`),
       );
     }
+
+    const ariaLabels = { idle: "Copy key", copied: "Copied key", failed: "Copy failed for key" };
+    for (const state of ["idle", "copied", "failed"]) {
+      const props = { ...baseProps, ariaLabels: { ...ariaLabels, [state]: "   " } };
+      assert.throws(
+        () => render(CopyButton, { props }).body,
+        new RegExp(`CopyButton ariaLabels\\.${state} must be non-empty`),
+      );
+    }
+  });
+
+  it("renders Button styles, size, and aria-label when variant is set", () => {
+    const { body } = render(CopyButton, {
+      props: {
+        value: 'slug = "garimpo"',
+        label: "Copy TOML",
+        variant: "primary",
+        size: "sm",
+        ariaLabels: {
+          idle: "Copy TOML snippet for lorenzolfm/garimpo",
+          copied: "Copied TOML snippet for lorenzolfm/garimpo",
+          failed: "Copy failed for lorenzolfm/garimpo",
+        },
+      },
+    });
+    assertCopyButtonMarkup(body, "Copy TOML");
+    assert.match(body, /aria-label="Copy TOML snippet for lorenzolfm\/garimpo"/);
+    assert.match(body, /bg-accent/);
+    assert.match(body, /px-3\.5 py-1\.5 text-xs/);
+    assert.doesNotMatch(body, /bg-surface-subtle/);
+  });
+
+  it("passes aria-label to the plain button only when ariaLabels is provided", () => {
+    const withAria = render(CopyButton, {
+      props: {
+        value: "SECRET",
+        label: "Copy",
+        ariaLabels: {
+          idle: "Copy secret token",
+          copied: "Copied secret token",
+          failed: "Copy failed for secret token",
+        },
+      },
+    }).body;
+    assertCopyButtonMarkup(withAria, "Copy");
+    assert.match(withAria, /aria-label="Copy secret token"/);
+    assert.match(withAria, /bg-surface-subtle/);
+
+    const withoutAria = render(CopyButton, {
+      props: {
+        value: "SECRET",
+        label: "Copy",
+      },
+    }).body;
+    assert.doesNotMatch(withoutAria, /aria-label=/);
   });
 });
 
@@ -350,17 +411,59 @@ describe("CopyButton state machine and async controller", () => {
     assert.deepEqual(copyButton.resolveCopyButtonView("idle", sampleLabels), {
       buttonText: "Copy secret",
       statusText: "",
+      ariaLabel: undefined,
     });
     assert.deepEqual(copyButton.resolveCopyButtonView("copied", sampleLabels), {
       buttonText: "Copied",
       statusText: "Secret key copied",
+      ariaLabel: undefined,
     });
     assert.deepEqual(copyButton.resolveCopyButtonView("failed", sampleLabels), {
       buttonText: "Copy failed",
       statusText: "Could not copy secret key",
+      ariaLabel: undefined,
     });
     assert.throws(
       () => copyButton.resolveCopyButtonView(/** @type {any} */ ("pending"), sampleLabels),
+      /unexpected CopyButtonState/,
+    );
+  });
+
+  it("resolves the aria-label for each state", () => {
+    const withPerStateAria = {
+      ...sampleLabels,
+      ariaLabels: {
+        idle: "Copy TOML snippet for org/alpha",
+        copied: "Copied TOML snippet for org/alpha",
+        failed: "Copy failed for org/alpha",
+      },
+    };
+    assert.deepEqual(copyButton.resolveCopyButtonView("idle", withPerStateAria), {
+      buttonText: "Copy secret",
+      statusText: "",
+      ariaLabel: "Copy TOML snippet for org/alpha",
+    });
+    assert.deepEqual(copyButton.resolveCopyButtonView("copied", withPerStateAria), {
+      buttonText: "Copied",
+      statusText: "Secret key copied",
+      ariaLabel: "Copied TOML snippet for org/alpha",
+    });
+    assert.deepEqual(copyButton.resolveCopyButtonView("failed", withPerStateAria), {
+      buttonText: "Copy failed",
+      statusText: "Could not copy secret key",
+      ariaLabel: "Copy failed for org/alpha",
+    });
+  });
+
+  it("maps CopyButtonState and idle ButtonVariant to success and destructive feedback", () => {
+    assert.equal(copyButton.resolveCopyButtonVariant("idle", "primary"), "primary");
+    assert.equal(copyButton.resolveCopyButtonVariant("idle", "secondary"), "secondary");
+    assert.equal(copyButton.resolveCopyButtonVariant("copied", "primary"), "success");
+    assert.equal(copyButton.resolveCopyButtonVariant("copied", "secondary"), "success");
+    assert.equal(copyButton.resolveCopyButtonVariant("failed", "primary"), "destructive");
+    assert.equal(copyButton.resolveCopyButtonVariant("failed", "secondary"), "destructive");
+    assert.throws(
+      () => copyButton.resolveCopyButtonVariant(/** @type {any} */ ("pending"), "primary"),
       /unexpected CopyButtonState/,
     );
   });
@@ -417,15 +520,26 @@ describe("CopyButton state machine and async controller", () => {
     assert.equal(controller.getState(), "idle");
   });
 
-  it("handles unavailable clipboard, rejected writes, and sync throws", async () => {
+  it("handles unavailable clipboard, empty values, rejected writes, and sync throws", async () => {
     const failureCases = [
-      { name: "unavailable clipboard", writeText: undefined },
-      { name: "rejected promise", writeText: () => Promise.reject(new Error("denied")) },
+      { name: "unavailable clipboard", writeText: undefined, error: /API is unavailable/ },
+      {
+        name: "empty value",
+        value: "",
+        writeText: () => Promise.resolve(),
+        error: /Cannot copy an empty value/,
+      },
+      {
+        name: "rejected promise",
+        writeText: () => Promise.reject(new Error("denied")),
+        error: /denied/,
+      },
       {
         name: "synchronous throw",
         writeText: () => {
           throw new Error("sync failure");
         },
+        error: /sync failure/,
       },
     ];
 
@@ -445,9 +559,10 @@ describe("CopyButton state machine and async controller", () => {
         onError: (err) => errors.push(err),
       });
 
-      await controller.copy("SECRET-VALUE");
+      await controller.copy(testCase.value ?? "SECRET-VALUE");
       assert.deepEqual(states, ["failed"], testCase.name);
       assert.equal(errors.length, 1, testCase.name);
+      assert.match(String(errors[0]), testCase.error, testCase.name);
       assert.equal(timers.scheduled.size, 1, testCase.name);
 
       timers.fireAll();
@@ -570,7 +685,14 @@ describe("CopyButton state machine and async controller", () => {
 describe("route status message live regions", () => {
   it("announces polled errors on /machines and /runs with role=alert", () => {
     const machines = render(machinesPage, {
-      props: { data: { pageTitle: "Machines", problem: "gRPC unavailable", workers: [] } },
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: "gRPC unavailable",
+          workers: [],
+        },
+      },
     });
     assertAlertBannerContaining(machines.body, "Could not list machines: gRPC unavailable");
 

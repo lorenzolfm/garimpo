@@ -1,0 +1,39 @@
+project = "despesas"
+schema = """
+CREATE SCHEMA loops;
+CREATE TABLE loops.imports (
+  source text NOT NULL, started_at timestamptz NOT NULL, outcome text NOT NULL
+);"""
+
+[[case]]
+query = "import-failures"
+when = "one source failed today"
+rows = """
+INSERT INTO loops.imports VALUES
+  ('bank', now() - INTERVAL '2 hours', 'succeeded'),
+  ('card', now() - INTERVAL '2 hours', 'failed')"""
+fires = true
+
+[[case]]
+query = "import-failures"
+when = "the last failure is two days old"
+rows = """
+INSERT INTO loops.imports VALUES
+  ('bank', now() - INTERVAL '2 hours', 'succeeded'),
+  ('card', now() - INTERVAL '2 days', 'failed')"""
+fires = false
+
+[[case]]
+query = "import-silence"
+when = "nothing succeeded for three days"
+rows = """
+INSERT INTO loops.imports VALUES
+  ('bank', now() - INTERVAL '3 days', 'succeeded'),
+  ('bank', now() - INTERVAL '1 hour', 'failed')"""
+fires = true
+
+[[case]]
+query = "import-silence"
+when = "an import succeeded an hour ago"
+rows = "INSERT INTO loops.imports VALUES ('bank', now() - INTERVAL '1 hour', 'succeeded')"
+fires = false

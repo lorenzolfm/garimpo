@@ -1,6 +1,7 @@
 import type { StatusTone } from "$lib/components/ui";
 
 export const SENTINEL_STATES = [
+  ["suggested", "Waiting suggestion"],
   ["held", "Held"],
   ["open", "Open"],
   ["quiet", "Quiet"],
@@ -16,6 +17,12 @@ export const SENTINEL_SEVERITIES = [
 ] as const;
 
 export const MUTE_REASON_MAX_LENGTH = 256;
+
+export const SNOOZE_LENGTHS = [
+  [24, "1 day"],
+  [24 * 7, "1 week"],
+  [24 * 30, "30 days"],
+] as const;
 
 export interface SentinelBadge {
   readonly tone: StatusTone;
@@ -63,6 +70,28 @@ export function stateBadge(state: string): SentinelBadge {
       return { tone: "neutral", label: "Muted" };
     default:
       return { tone: "neutral", label: capitalize(state) };
+  }
+}
+
+export interface SuggestedWrite {
+  readonly kind: string;
+  readonly issueNumber?: string;
+  readonly closesIssue: boolean;
+}
+
+export function suggestionLabel({ kind, issueNumber, closesIssue }: SuggestedWrite): string {
+  const issue = issueNumber ? `#${issueNumber}` : "the issue";
+  switch (kind) {
+    case "open":
+      return "File issue";
+    case "comment":
+      return `Comment on ${issue}`;
+    case "reopen":
+      return `Reopen ${issue}`;
+    case "quiet":
+      return closesIssue ? `Close ${issue}` : `Report recovery on ${issue}`;
+    default:
+      return "File on GitHub";
   }
 }
 

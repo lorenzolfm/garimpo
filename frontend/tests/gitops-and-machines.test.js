@@ -3,6 +3,11 @@ import { after, before, describe, it } from "node:test";
 import { Server, ServerCredentials, status as grpcStatus } from "@grpc/grpc-js";
 import { createServer } from "vite";
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -13,22 +18,14 @@ let formatMib;
 let workerStatusTone;
 /** @type {typeof import("../src/lib/machines")} */
 let machinesLib;
+/** @type {typeof import("../src/lib/runs")} */
+let runsLib;
 /** @type {Record<string, (event: any) => Promise<any>>} */
 let machinesActions;
 /** @type {typeof import("../src/lib/server/grpc").control} */
 let control;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
-/** @type {typeof import("../src/lib/projects").createCopyController} */
-let createCopyController;
-/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
-let copyButtonLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
-let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
-let copyButtonVariant;
-/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
-let copyAnnouncement;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -52,19 +49,15 @@ before(async () => {
   machinesLib = /** @type {typeof import("../src/lib/machines")} */ (
     await vite.ssrLoadModule("/src/lib/machines.ts")
   );
+  runsLib = /** @type {typeof import("../src/lib/runs")} */ (
+    await vite.ssrLoadModule("/src/lib/runs.ts")
+  );
   ({ formatMib, workerStatusTone } = machinesLib);
   ({ control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
   ({ mapProjectSummaries } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
   ({ ProjectMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts"));
-  ({
-    projectStatus,
-    createCopyController,
-    copyButtonLabel,
-    copyButtonAriaLabel,
-    copyButtonVariant,
-    copyAnnouncement,
-  } = await vite.ssrLoadModule("/src/lib/projects.ts"));
+  ({ projectStatus } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
@@ -455,231 +448,7 @@ describe("project helpers", () => {
     );
   });
 
-  function createFakeTimers() {
-    /** @type {Array<{ id: number; callback: () => void; cleared: boolean }>} */
-    const timers = [];
-    let nextId = 1;
-    /** @type {(cb: () => void) => any} */
-    const setTimer = (callback) => {
-      const entry = { id: nextId++, callback, cleared: false };
-      timers.push(entry);
-      return entry;
-    };
-    /** @type {(handle: any) => void} */
-    const clearTimer = (handle) => {
-      handle.cleared = true;
-    };
-    return { timers, setTimer, clearTimer };
-  }
-
-  it("handles clipboard success, rejection, missing API, empty snippet, and throws", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-
-    /** @type {string[]} */
-    const written = [];
-    const okController = createCopyController({
-      getClipboard: () => ({
-        writeText: async (text) => {
-          written.push(text);
-        },
-      }),
-      setTimer,
-      clearTimer,
-      onError: () => assert.fail("unexpected error callback"),
-    });
-
-    const okResult = await okController.copy("org/alpha", "slug = 'alpha'");
-    assert.equal(okResult, "copied");
-    assert.deepEqual(written, ["slug = 'alpha'"]);
-    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copied");
-    assert.equal(
-      copyButtonAriaLabel(okController.getState(), "org/alpha"),
-      "Copied TOML snippet for org/alpha",
-    );
-    assert.equal(copyButtonVariant(okController.getState(), "org/alpha"), "success");
-    assert.equal(copyButtonVariant(okController.getState(), "org/beta"), "secondary");
-    assert.match(copyAnnouncement(okController.getState()), /Copied.*org\/alpha/);
-    assert.equal(timers.length, 1);
-
-    timers[0].callback();
-    assert.deepEqual(okController.getState(), { kind: "idle" });
-    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copy TOML");
-    assert.equal(
-      copyButtonAriaLabel(okController.getState(), "org/alpha"),
-      "Copy TOML snippet for org/alpha",
-    );
-    assert.equal(copyAnnouncement(okController.getState()), "");
-
-    const failureCases = [
-      {
-        name: "rejected writeText",
-        repo: "org/beta",
-        snippet: "slug = 'beta'",
-        getClipboard: () => ({
-          writeText: async () => {
-            throw new Error("denied");
-          },
-        }),
-      },
-      {
-        name: "missing clipboard API",
-        repo: "org/gamma",
-        snippet: "slug = 'gamma'",
-        getClipboard: () => undefined,
-      },
-      {
-        name: "empty snippet",
-        repo: "org/delta",
-        snippet: "",
-        getClipboard: () => ({ writeText: async () => {} }),
-      },
-      {
-        name: "sync throw from getClipboard",
-        repo: "org/epsilon",
-        snippet: "slug = 'epsilon'",
-        getClipboard: () => {
-          throw new Error("security error");
-        },
-      },
-      {
-        name: "sync throw from writeText",
-        repo: "org/zeta",
-        snippet: "slug = 'zeta'",
-        getClipboard: () => ({
-          writeText: () => {
-            throw new Error("sync failure");
-          },
-        }),
-      },
-    ];
-
-    for (const testCase of failureCases) {
-      /** @type {unknown[]} */
-      const errors = [];
-      const controller = createCopyController({
-        getClipboard: testCase.getClipboard,
-        setTimer,
-        clearTimer,
-        onError: (err) => errors.push(err),
-      });
-      const result = await controller.copy(testCase.repo, testCase.snippet);
-      assert.equal(result, "failed", testCase.name);
-      assert.equal(errors.length, 1, testCase.name);
-      assert.equal(copyButtonLabel(controller.getState(), testCase.repo), "Copy failed");
-      assert.equal(
-        copyButtonAriaLabel(controller.getState(), testCase.repo),
-        `Copy failed for ${testCase.repo}`,
-      );
-      assert.equal(copyButtonVariant(controller.getState(), testCase.repo), "destructive");
-      assert.match(
-        copyAnnouncement(controller.getState()),
-        new RegExp(`Unable to copy.*${testCase.repo.replace("/", "\\/")}`),
-      );
-    }
-  });
-
-  it("clears live region, writes before tick, and re-announces on repeat clicks", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-    /** @type {string[]} */
-    const events = [];
-    let attempt = 0;
-
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: () => {
-          attempt += 1;
-          events.push(`write:${attempt}`);
-          return Promise.resolve();
-        },
-      }),
-      flushTick: async () => {
-        events.push("tick");
-        await Promise.resolve();
-      },
-      setTimer,
-      clearTimer,
-      onChange: (next) => events.push(`state:${next.kind}`),
-    });
-
-    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
-    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
-
-    assert.deepEqual(events, [
-      "write:1",
-      "state:copied",
-      "state:idle",
-      "write:2",
-      "tick",
-      "state:copied",
-    ]);
-    assert.equal(timers[0].cleared, true);
-    assert.equal(timers[1].cleared, false);
-  });
-
-  it("cancels timers, ignores stale writes, and blocks post-dispose mutations", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-
-    /** @type {Array<{ resolve: () => void; reject: (err: Error) => void }>} */
-    const pendingWrites = [];
-    /** @type {Array<import("../src/lib/projects").CopyFeedback>} */
-    const changes = [];
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: () =>
-          new Promise((resolve, reject) => {
-            pendingWrites.push({ resolve, reject });
-          }),
-      }),
-      setTimer,
-      clearTimer,
-      onChange: (next) => changes.push(next),
-    });
-
-    const first = controller.copy("org/one", "a = 1");
-    pendingWrites[0].resolve();
-    assert.equal(await first, "copied");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/one" });
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].cleared, false);
-
-    const second = controller.copy("org/two", "b = 2");
-    assert.equal(timers[0].cleared, true);
-    assert.deepEqual(controller.getState(), { kind: "idle" });
-    const third = controller.copy("org/three", "c = 3");
-    pendingWrites[2].resolve();
-    assert.equal(await third, "copied");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    pendingWrites[1].reject(new Error("stale failure"));
-    assert.equal(await second, "superseded");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    timers[0].callback();
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    const inFlightBeforeDispose = controller.copy("org/four", "d = 4");
-    assert.equal(timers[1].cleared, true);
-    const changesBeforeDispose = changes.length;
-    const timersBeforeDispose = timers.length;
-    controller.dispose();
-    pendingWrites[3].resolve();
-    assert.equal(await inFlightBeforeDispose, "superseded");
-    assert.equal(changes.length, changesBeforeDispose);
-    assert.equal(timers.length, timersBeforeDispose);
-    assert.equal(await controller.copy("org/five", "e = 5"), "superseded");
-  });
-
-  it("rejects invalid resetDelayMs, blank repository, and corrupt states", async () => {
-    for (const badDelay of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
-      assert.throws(() => createCopyController({ resetDelayMs: badDelay }), /resetDelayMs/);
-    }
-
-    const controller = createCopyController();
-    await assert.rejects(
-      () => controller.copy("   ", "slug = 'x'"),
-      /repository must be non-empty/,
-    );
-
+  it("rejects invalid projectStatus inputs", () => {
     assert.throws(
       () =>
         projectStatus(
@@ -690,14 +459,6 @@ describe("project helpers", () => {
           }),
         ),
       /lastRunHasX8664LinuxChecks/,
-    );
-    assert.throws(
-      () => copyButtonLabel(/** @type {any} */ ({ kind: "pending" }), "org/a"),
-      /unexpected variant/,
-    );
-    assert.throws(
-      () => copyAnnouncement(/** @type {any} */ ({ kind: "copied", repository: "  " })),
-      /state\.repository must be non-empty/,
     );
   });
 });
@@ -898,6 +659,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -933,7 +695,12 @@ describe("machines page", () => {
   it("explains CLI enrollment when no machines are paired yet", () => {
     const { body } = render(machinesPage, {
       props: {
-        data: { pageTitle: "Machines", problem: null, workers: [] },
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workers: [],
+        },
       },
     });
     assert.match(body, /garimpo admin pairing-token create/);
@@ -958,6 +725,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -1059,6 +827,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: "1", revoke: null },
@@ -1114,6 +883,7 @@ describe("machines page", () => {
     const drainHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: "1", revoke: null },
@@ -1137,6 +907,7 @@ describe("machines page", () => {
     const revokeHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: null, revoke: "1" },
@@ -1161,6 +932,7 @@ describe("machines page", () => {
     const closedHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: false, edit: null, drain: null, revoke: null },
@@ -1177,6 +949,7 @@ describe("machines page", () => {
     const openHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: true, edit: null, drain: null, revoke: null },
@@ -1192,6 +965,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
@@ -1514,6 +1288,52 @@ describe("machines page", () => {
     });
     assert.equal(contradictory.status, 400);
     assert.match(contradictory.data.fieldErrors.codeRule, /only with the “only projects” rule/);
+
+    fields.delete("codeProjects");
+    assert.deepEqual((await save()).codeRule, {
+      rule: { oneofKind: "personPushed", personPushed: {} },
+    });
+    fields.set("codeRule", "named-projects");
+    const callsBefore = rpc.mock.callCount();
+    const unnamed = await machinesActions.update({
+      request: new Request("http://localhost/machines", { method: "POST", body: fields }),
+    });
+    assert.equal(unnamed.status, 400);
+    assert.match(unnamed.data.fieldErrors.codeRule, /Name the accepted projects/);
+    assert.equal(unnamed.data.values.codeRule, "named-projects");
+    assert.equal(rpc.mock.callCount(), callsBefore);
+  });
+
+  it("refuses to pair a named-projects machine when the projects field is absent", async (t) => {
+    const rpc = t.mock.method(control(), "createPairingToken", () => {
+      assert.fail("An incomplete code rule must not reach CreatePairingToken.");
+    });
+    const result = await machinesActions.pair({
+      request: new Request("http://localhost/machines", {
+        method: "POST",
+        body: new URLSearchParams({
+          machineName: "builder-1",
+          labels: "",
+          ttl: "15m",
+          codeRule: "named-projects",
+        }),
+      }),
+    });
+    assert.equal(result.status, 400);
+    assert.match(result.data.problem, /Name the accepted projects/);
+    assert.equal(rpc.mock.callCount(), 0);
+    const html = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: true, edit: null, drain: null, revoke: null },
+          workers: [],
+          problem: null,
+        },
+        form: result.data,
+      },
+    }).body;
+    assert.match(html, /id="machine-code-projects"/);
   });
 
   it("shows whose code a machine accepts and pairs a new one with the strictest rule", () => {
@@ -1548,6 +1368,7 @@ describe("machines page", () => {
       render(machinesPage, {
         props: {
           data: {
+            cacheMachinesState: NO_PUBLISHERS,
             controls: { pair: true, edit: null, drain: null, revoke: null },
             workers: [{ ...worker, codeRule }],
             problem: null,
@@ -1560,6 +1381,261 @@ describe("machines page", () => {
     const strict = view({ kind: "named-projects", projects: [] });
     assert.match(strict, /accepts nothing yet/);
     assert.match(strict, /<option value="named-projects" selected/);
+  });
+
+  it("orders pairing fields before Create token and conditionally hides codeProjects", () => {
+    const baseData = {
+      cacheMachinesState: NO_PUBLISHERS,
+      controls: { pair: true, edit: null, drain: null, revoke: null },
+      workers: [],
+      problem: null,
+    };
+    const defaultHtml = render(machinesPage, { props: { data: baseData } }).body;
+    const namePos = defaultHtml.indexOf('id="machine-name"');
+    const labelsPos = defaultHtml.indexOf('id="machine-labels"');
+    const ttlPos = defaultHtml.indexOf('id="token-ttl"');
+    const rulePos = defaultHtml.indexOf('id="machine-code-rule"');
+    const projectsPos = defaultHtml.indexOf('id="machine-code-projects"');
+    const submitPos = defaultHtml.indexOf("Create token");
+    assert.ok(namePos > 0 && namePos < labelsPos);
+    assert.ok(labelsPos < ttlPos);
+    assert.ok(ttlPos < rulePos);
+    assert.ok(rulePos < projectsPos);
+    assert.ok(projectsPos < submitPos);
+    assert.match(
+      defaultHtml,
+      /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+    );
+
+    const withProjectsHtml = render(machinesPage, {
+      props: {
+        data: baseData,
+        form: {
+          action: "pair",
+          ok: false,
+          problem: "Machine name is required.",
+          values: {
+            machineName: "",
+            labels: "",
+            ttl: "15m",
+            codeRule: "named-projects",
+            codeProjects: "garimpo",
+          },
+        },
+      },
+    }).body;
+    assert.match(withProjectsHtml, /id="machine-code-projects"/);
+    assert.doesNotMatch(
+      withProjectsHtml,
+      /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+    );
+
+    for (const rule of ["person-pushed", "any-run"]) {
+      const nonProjectHtml = render(machinesPage, {
+        props: {
+          data: baseData,
+          form: {
+            action: "pair",
+            ok: false,
+            problem: "Machine name is required.",
+            values: {
+              machineName: "",
+              labels: "",
+              ttl: "15m",
+              codeRule: rule,
+              codeProjects: "",
+            },
+          },
+        },
+      }).body;
+      assert.doesNotMatch(nonProjectHtml, /id="machine-code-projects"/);
+      assert.doesNotMatch(
+        nonProjectHtml,
+        /Leaving Accepted projects blank pairs a worker that accepts nothing yet/,
+      );
+    }
+
+    const editableWorker = {
+      id: "7",
+      name: "desktop",
+      status: "online",
+      maxConcurrency: 2,
+      labels: ["nix"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+    };
+    const editNamedHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: "7", drain: null, revoke: null },
+          workers: [{ ...editableWorker, codeRule: { kind: "named-projects", projects: ["elo"] } }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.match(editNamedHtml, /id="edit-code-projects-7"/);
+
+    for (const kind of ["person-pushed", "any-run"]) {
+      const editOtherHtml = render(machinesPage, {
+        props: {
+          data: {
+            cacheMachinesState: NO_PUBLISHERS,
+            controls: { pair: false, edit: "7", drain: null, revoke: null },
+            workers: [{ ...editableWorker, codeRule: { kind, projects: [] } }],
+            problem: null,
+          },
+        },
+      }).body;
+      assert.doesNotMatch(editOtherHtml, /id="edit-code-projects-7"/);
+    }
+  });
+
+  it("highlights non-revoked refuse-all workers with a warning badge and text", () => {
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "named-projects", projects: [] }), true);
+    assert.equal(
+      machinesLib.isRefuseAllCodeRule({ kind: "named-projects", projects: ["garimpo"] }),
+      false,
+    );
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "person-pushed", projects: [] }), false);
+    assert.equal(machinesLib.isRefuseAllCodeRule({ kind: "any-run", projects: [] }), false);
+    assert.equal(machinesLib.isRefuseAllCodeRule(undefined), false);
+
+    const baseWorker = {
+      id: "7",
+      name: "homelab-3",
+      maxConcurrency: 2,
+      labels: ["homelab"],
+      os: "linux",
+      arch: "x86_64",
+      capabilities: [],
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: null,
+      codeRule: { kind: "named-projects", projects: [] },
+    };
+    const activeHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: null, drain: null, revoke: null },
+          workers: [{ ...baseWorker, status: "online" }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.match(
+      activeHtml,
+      new RegExp(
+        "border-status-warning-border bg-status-warning-bg text-status-warning-text" +
+          "[^>]*>[\\s\\S]*?>accepts nothing yet</span>",
+      ),
+    );
+    assert.match(activeHtml, /text-status-warning-text[^>]*>\s*accepts nothing yet/);
+
+    const revokedHtml = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          controls: { pair: false, edit: null, drain: null, revoke: null },
+          workers: [{ ...baseWorker, status: "revoked" }],
+          problem: null,
+        },
+      },
+    }).body;
+    assert.doesNotMatch(
+      revokedHtml,
+      /border-status-warning-border[^>]*>[\s\S]*?>accepts nothing yet<\/span>/,
+    );
+    assert.match(revokedHtml, /text-fg-muted[^>]*>\s*accepts nothing yet/);
+  });
+
+  it("links the /runs/[id] waiting-jobs banner to /machines only for code-rule refusals", () => {
+    const baseJob = {
+      id: "301",
+      name: "check",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: "2026-12-15T00:00:02.000Z",
+      updatedAt: "2026-12-15T00:00:02.000Z",
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 does not accept this commit: it accepts nothing yet" },
+      ]),
+      true,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 does not accept this commit: a bot pushed it" },
+      ]),
+      true,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        {
+          ...baseJob,
+          state: "running",
+          waitReason: "homelab-3 does not accept this commit: it accepts nothing yet",
+        },
+      ]),
+      false,
+    );
+    assert.equal(
+      runsLib.hasCodeRuleWaitReason([
+        { ...baseJob, waitReason: "homelab-3 is offline since 2026-12-15 00:00 UTC" },
+      ]),
+      false,
+    );
+
+    /** @param {string} waitReason */
+    const renderWaitingRun = (waitReason) =>
+      render(runDetailPage, {
+        props: {
+          data: {
+            pageTitle: "Run #106",
+            run: {
+              id: "106",
+              projectId: "1",
+              trigger: "push",
+              refName: "refs/heads/main",
+              headSha: "1111111111111111111111111111111111111111",
+              actor: "lorenzolfm",
+              state: "waiting",
+              cancelReason: null,
+              createdAt: "2026-12-15T00:00:00.000Z",
+              startedAt: null,
+              finishedAt: null,
+            },
+            jobs: [{ ...baseJob, waitReason }],
+            workerNames: {},
+            project: { slug: "garimpo", repository: "lorenzolfm/garimpo", mode: "gate" },
+          },
+          form: null,
+        },
+      }).body;
+
+    const refusedHtml = renderWaitingRun(
+      "homelab-3 does not accept this commit: it accepts nothing yet",
+    );
+    assert.match(refusedHtml, /href="\/machines"/);
+    assert.match(refusedHtml, /Manage machines/);
+
+    const offlineHtml = renderWaitingRun("homelab-3 is offline since 2026-12-15 00:00 UTC");
+    assert.doesNotMatch(offlineHtml, /Manage machines/);
   });
 
   it("restores the submitted edit and its baseline on a server-rendered validation failure", () => {
@@ -1586,7 +1662,14 @@ describe("machines page", () => {
     };
     const view = (status = "online") =>
       render(machinesPage, {
-        props: { data: { workers: [{ ...worker, status }], problem: null }, form },
+        props: {
+          data: {
+            cacheMachinesState: NO_PUBLISHERS,
+            workers: [{ ...worker, status }],
+            problem: null,
+          },
+          form,
+        },
       }).body;
     assert.match(view(), /name="maxConcurrency"[^>]*value="257"/);
     assert.match(view(), /name="originalLabels"[^>]*value="old"/);
@@ -1600,6 +1683,7 @@ describe("machines page", () => {
     const failedDrainOverEdit = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           controls: { pair: false, edit: "7", drain: null, revoke: null },
           workers: [
             worker,
@@ -1926,6 +2010,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [],
@@ -2030,6 +2115,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           workers: [gatedWorker],
           problem: null,
@@ -2086,6 +2172,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [worker],
@@ -2124,7 +2211,17 @@ describe("machines page", () => {
       function listWorkers(_req, _metadata, _options, reply) {
         reply(null, { workers: [] });
       }
+      /**
+       * @param {Control.ListCacheMachinesRequest} _req
+       * @param {unknown} _metadata
+       * @param {unknown} _options
+       * @param {import("@grpc/grpc-js").requestCallback<Control.ListCacheMachinesResponse>} reply
+       */
+      function listCacheMachines(_req, _metadata, _options, reply) {
+        reply(null, { machines: [], machinesMax: 64, machineBytesUsed: 0n, machineBytesMax: 0n });
+      }
       t.mock.method(serverControl(), "listWorkers", listWorkers);
+      t.mock.method(serverControl(), "listCacheMachines", listCacheMachines);
       const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
       const loaded = await load({
         depends: () => {},
@@ -2139,6 +2236,7 @@ describe("machines page", () => {
     const presetHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: true, preset: "deploy", edit: null, drain: null, revoke: null },
@@ -2156,6 +2254,7 @@ describe("machines page", () => {
     const issuedDeployHtml = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           controls: { pair: true, preset: "standard", edit: null, drain: null, revoke: null },
@@ -2243,6 +2342,7 @@ describe("machines page", () => {
     const active = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [],
@@ -2269,6 +2369,7 @@ describe("machines page", () => {
     const expired = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [],
@@ -2345,6 +2446,382 @@ describe("machines page", () => {
     );
   });
 
+  it("formats cache machine bytes, key previews, summaries, and CLI commands", () => {
+    assert.equal(machinesLib.formatBytes(0), "0 B");
+    assert.equal(machinesLib.formatBytes(512), "512 B");
+    assert.equal(machinesLib.formatBytes(1024), "1 KiB");
+    assert.equal(machinesLib.formatBytes(1536), "1.5 KiB");
+    assert.equal(machinesLib.formatBytes(String(10 * 1024 * 1024 * 1024)), "10 GiB");
+    assert.equal(machinesLib.formatBytes(Math.round(2.4 * 1024 * 1024 * 1024)), "2.4 GiB");
+    assert.equal(machinesLib.formatBytes(""), "—");
+    assert.equal(machinesLib.formatBytes(-1), "—");
+
+    const pubKey = "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=";
+    assert.equal(machinesLib.parseMachineKey(pubKey).keyName, "desktop-1");
+    assert.equal(machinesLib.formatPublicKeyPreview(pubKey), "desktop-1:AbCdEf…9kA=");
+
+    const summary = machinesLib.summarizeCacheMachines([
+      {
+        id: "1",
+        name: "desktop-linux",
+        publicKey: pubKey,
+        keyName: "desktop-1",
+        registeredAt: "2026-12-18T12:00:00.000Z",
+        revokedAt: null,
+      },
+      {
+        id: "2",
+        name: "old-laptop",
+        publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEFGHIJKLMN4sQ=",
+        keyName: "old-1",
+        registeredAt: "2026-12-06T12:00:00.000Z",
+        revokedAt: "2026-12-19T12:00:00.000Z",
+      },
+    ]);
+    assert.deepEqual(summary, { active: 1, revoked: 1 });
+
+    const serverUrl = "http://garimpo.tail174781.ts.net:50051";
+    assert.equal(
+      machinesLib.buildPublisherPublishCommand("desktop-linux", serverUrl),
+      `garimpo-worker publish --server ${serverUrl} --machine desktop-linux`,
+    );
+    assert.equal(
+      machinesLib.buildPublisherRevokeCommand("desktop-linux"),
+      "garimpo admin cache machine revoke desktop-linux",
+    );
+    assert.equal(
+      machinesLib.buildPublisherKeygenCommands("desktop-1"),
+      "install -m 600 /dev/null /etc/nix/desktop-1.secret\n" +
+        "nix key generate-secret --key-name desktop-1 > /etc/nix/desktop-1.secret\n" +
+        "nix key convert-secret-to-public < /etc/nix/desktop-1.secret",
+    );
+    assert.equal(
+      machinesLib.buildPublisherDaemonConfig("desktop-1"),
+      "secret-key-files = /etc/nix/desktop-1.secret\ntrusted-users = root\nsandbox = true",
+    );
+    assert.equal(
+      machinesLib.buildPublisherRegisterCommand("desktop-linux", "desktop-1"),
+      'garimpo admin cache machine add desktop-linux "desktop-1:<public-key>"',
+    );
+    assert.equal(
+      machinesLib.buildRevokedPublisherCleanupCommand("old-1"),
+      "nix path-info --all --json | " +
+        "jq -r 'to_entries[] | select(any(.value.signatures[]?; " +
+        'startswith("old-1:"))) | .key\' | ' +
+        "xargs -r nix-store --query --referrers-closure | sort -u | xargs -r nix-store --delete",
+    );
+  });
+
+  it("refuses a key that the server can't have registered", () => {
+    const material = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=";
+    const longest = "k".repeat(128);
+    assert.deepEqual(machinesLib.parseMachineKey(`${longest}:${material}`), {
+      keyName: longest,
+      material,
+    });
+    for (const keyName of ["", "it's", 'a"b', "a b", "a\nb", "a$b", "k".repeat(129)]) {
+      assert.throws(() => machinesLib.buildRevokedPublisherCleanupCommand(keyName), /keyName/);
+      assert.throws(() => machinesLib.buildPublisherKeygenCommands(keyName), /keyName/);
+      assert.throws(() => machinesLib.parseMachineKey(`${keyName}:${material}`), /Invariant/);
+    }
+    for (const key of [material, "desktop-1:", "desktop-1:short=", `desktop-1:${material}=`]) {
+      assert.throws(() => machinesLib.parseMachineKey(key), /Invariant/);
+    }
+  });
+
+  it("loads cache machines independently so publisher errors preserve CI workers", async (t) => {
+    const server = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    t.after(() => server.close());
+
+    const { control: serverControl } = await server.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { load } = await server.ssrLoadModule("/src/routes/machines/+page.server.ts");
+
+    const sampleWorker = {
+      id: 1n,
+      name: "homelab-2",
+      status: 1,
+      os: 1,
+      arch: 1,
+      hardware: { cpuCores: 16, memoryMib: 65536, diskFreeMib: 419840n },
+      capabilities: { nix: true, nixEvalJobs: true, fuzz: false, mutation: false },
+      labels: ["homelab-2"],
+      maxConcurrency: 6,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: { seconds: 1766000000n, nanos: 0 },
+      revokedAt: undefined,
+      blockedCiSlots: 0,
+      blockedCiSlotsBy: undefined,
+    };
+
+    const listWorkersMock = t.mock.method(
+      serverControl(),
+      "listWorkers",
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        reply(null, { workers: [sampleWorker] });
+      },
+    );
+    const listCacheMachinesMock = t.mock.method(
+      serverControl(),
+      "listCacheMachines",
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        reply(null, {
+          machines: [
+            {
+              id: 1n,
+              name: "desktop-linux",
+              publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=",
+              registeredAt: { seconds: 1766000000n, nanos: 0 },
+              revokedAt: undefined,
+            },
+            {
+              id: 2n,
+              name: "old-laptop",
+              publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEFGHIJKLMN4sQ=",
+              registeredAt: { seconds: 1765000000n, nanos: 0 },
+              revokedAt: { seconds: 1765900000n, nanos: 0 },
+            },
+          ],
+          machinesMax: 64,
+          machineBytesUsed: 2_576_980_378n,
+          machineBytesMax: 10_737_418_240n,
+        });
+      },
+    );
+
+    const okResult = await load({
+      depends: () => {},
+      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+    });
+    assert.equal(okResult.problem, null);
+    assert.equal(okResult.workers.length, 1);
+    assert.deepEqual(okResult.cacheMachinesState, {
+      kind: "loaded",
+      inventory: {
+        machines: [
+          {
+            id: "1",
+            name: "desktop-linux",
+            publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=",
+            keyName: "desktop-1",
+            registeredAt: "2025-12-17T19:33:20.000Z",
+            revokedAt: null,
+          },
+          {
+            id: "2",
+            name: "old-laptop",
+            publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEFGHIJKLMN4sQ=",
+            keyName: "old-1",
+            registeredAt: "2025-12-06T05:46:40.000Z",
+            revokedAt: "2025-12-16T15:46:40.000Z",
+          },
+        ],
+        machinesMax: 64,
+        usedBytes: "2576980378",
+        maxBytes: "10737418240",
+      },
+    });
+
+    listCacheMachinesMock.mock.mockImplementation(
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        const error = Object.assign(new Error("cache publisher service unavailable"), {
+          code: grpcStatus.UNAVAILABLE,
+          details: "cache publisher service unavailable",
+        });
+        reply(error);
+      },
+    );
+
+    const degraded = await load({
+      depends: () => {},
+      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+    });
+    assert.equal(degraded.problem, null);
+    assert.equal(degraded.workers.length, 1);
+    assert.equal(degraded.cacheMachinesState.kind, "error");
+    assert.match(degraded.cacheMachinesState.problem, /unavailable/i);
+
+    const machine = {
+      id: 1n,
+      name: "desktop-linux",
+      publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=",
+      registeredAt: { seconds: 1766000000n, nanos: 0 },
+      revokedAt: undefined,
+    };
+    for (const response of [
+      { machines: [{ ...machine, publicKey: "desktop-1" }], machinesMax: 64 },
+      { machines: [{ ...machine, registeredAt: undefined }], machinesMax: 64 },
+      { machines: [machine], machinesMax: 0 },
+    ]) {
+      listCacheMachinesMock.mock.mockImplementation(
+        (
+          /** @type {unknown} */ _req,
+          /** @type {unknown} */ _md,
+          /** @type {unknown} */ _opts,
+          /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+        ) => {
+          reply(null, { ...response, machineBytesUsed: 0n, machineBytesMax: 1n });
+        },
+      );
+      const malformed = await load({
+        depends: () => {},
+        url: new URL("https://garimpo.tail174781.ts.net/machines"),
+      });
+      assert.equal(malformed.problem, null);
+      assert.equal(malformed.workers.length, 1);
+      assert.equal(malformed.cacheMachinesState.kind, "error");
+    }
+
+    listWorkersMock.mock.mockImplementation(
+      (
+        /** @type {unknown} */ _req,
+        /** @type {unknown} */ _md,
+        /** @type {unknown} */ _opts,
+        /** @type {(err: Error | null, res?: unknown) => void} */ reply,
+      ) => {
+        reply(null, {
+          workers: [{ ...sampleWorker, lastHeartbeatAt: { seconds: 10n ** 15n, nanos: 0 } }],
+        });
+      },
+    );
+    const unreadableWorker = await load({
+      depends: () => {},
+      url: new URL("https://garimpo.tail174781.ts.net/machines"),
+    });
+    assert.deepEqual(unreadableWorker.workers, []);
+    assert.ok(unreadableWorker.problem);
+  });
+
+  it("renders Trusted Nix build publishers summary, rows, empty state, and degraded error", () => {
+    const worker = {
+      id: "1",
+      name: "homelab-2",
+      status: /** @type {const} */ ("online"),
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 16,
+      memoryMib: 65536,
+      diskFreeMib: "419840",
+      capabilities: ["nix"],
+      labels: ["homelab-2"],
+      maxConcurrency: 6,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-20T12:00:00.000Z",
+      revokedAt: null,
+    };
+
+    const populated = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesState: {
+            kind: "loaded",
+            inventory: {
+              machinesMax: 64,
+              usedBytes: String(Math.round(2.4 * 1024 * 1024 * 1024)),
+              maxBytes: String(10 * 1024 * 1024 * 1024),
+              machines: [
+                {
+                  id: "1",
+                  name: "desktop-linux",
+                  publicKey: "desktop-1:AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/AB9kA=",
+                  keyName: "desktop-1",
+                  registeredAt: "2026-12-18T12:00:00.000Z",
+                  revokedAt: null,
+                },
+                {
+                  id: "2",
+                  name: "old-laptop",
+                  publicKey: "old-1:MnOpQrStUvWxYz0123456789+/ABCDEFGHIJKLMN4sQ=",
+                  keyName: "old-1",
+                  registeredAt: "2026-12-06T12:00:00.000Z",
+                  revokedAt: "2026-12-19T12:00:00.000Z",
+                },
+              ],
+            },
+          },
+        },
+        form: null,
+      },
+    });
+    assert.match(populated.body, /Trusted Nix build publishers/);
+    assert.match(populated.body, /2 \/ 64/);
+    assert.match(populated.body, /2\.4 GiB \/ 10 GiB/);
+    assert.match(populated.body, /desktop-linux/);
+    assert.match(populated.body, /old-laptop/);
+    assert.match(populated.body, /Copy key/);
+    assert.match(populated.body, /Copy publish cmd/);
+    assert.match(populated.body, /Copy revoke cmd/);
+    assert.match(populated.body, /Copy cleanup cmd/);
+    assert.match(populated.body, /Register a build publisher \(CLI\)/);
+    assert.match(populated.body, /secret-key-files = \/etc\/nix\/desktop-1\.secret/);
+    assert.match(
+      populated.body,
+      /publish --server http:\/\/garimpo\.tail174781\.ts\.net:50051 --machine desktop-linux/,
+    );
+
+    const empty = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesState: {
+            kind: "loaded",
+            inventory: {
+              machinesMax: 64,
+              usedBytes: "0",
+              maxBytes: String(10 * 1024 * 1024 * 1024),
+              machines: [],
+            },
+          },
+        },
+        form: null,
+      },
+    });
+    assert.match(empty.body, /No trusted Nix build publishers registered yet/);
+    assert.match(empty.body, /0 \/ 64/);
+
+    const degraded = render(machinesPage, {
+      props: {
+        data: {
+          pageTitle: "Machines",
+          problem: null,
+          workers: [worker],
+          workerServerUrl: "http://garimpo.tail174781.ts.net:50051",
+          cacheMachinesState: { kind: "error", problem: "control service unavailable" },
+        },
+        form: null,
+      },
+    });
+    assert.match(degraded.body, /Could not list Nix build publishers: control service unavailable/);
+    assert.match(degraded.body, /homelab-2/);
+  });
+
   it("renders fresh, stale, and unknown worker headroom cleanly", () => {
     const now = new Date("2026-12-21T16:00:00.000Z");
     const fresh = machinesLib.formatWorkerHeadroom(
@@ -2388,6 +2865,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [
@@ -2429,6 +2907,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [

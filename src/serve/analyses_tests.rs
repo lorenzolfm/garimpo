@@ -6,7 +6,7 @@ type ProjectAnalyses = crate::proto::project_analysis_service_client::ProjectAna
 >;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
+pub(super) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 const FINGERPRINT: &str = "0123456789abcdef";
 
 #[derive(Clone, Default)]
@@ -136,7 +136,10 @@ pub(super) struct Bench {
 
 impl Bench {
     pub(super) async fn start() -> Self {
-        let served = crate::testing::Served::start().await.unwrap();
+        Box::pin(Self::on(crate::testing::Served::start().await.unwrap())).await
+    }
+
+    async fn on(served: crate::testing::Served) -> Self {
         let signals = crate::serve::signals_tests::Harness::over(&served.test_database).await;
         let (_, session) = crate::serve::schedules_tests::create_admin_session(&served).await;
         let enrolling = features::analyses::enrol(&signals.pool, "desk".parse().unwrap());
@@ -279,7 +282,7 @@ impl Bench {
     }
 
     pub(super) async fn lease(&self) -> garimpo_analyst::proto::AnalysisAssignment {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         let leased = self.analyst.clone().lease(request).await.unwrap().into_inner();
         leased.assignment.unwrap()
     }
@@ -372,6 +375,162 @@ async fn an_investigation_keeps_only_what_reproduces() {
         assert!(!rows.contains(&token) && !rows.contains(&bench.analyst_bearer), "{table}");
     }
     bench.signals.closer.close();
+}
+
+struct Counter(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl features::integrations::Reader for Counter {
+    fn database<'a>(
+        &'a self,
+        _: &'a integrations::config::Postgres,
+        ask: features::integrations::DatabaseAsk<'a>,
+    ) -> features::integrations::Reading<'a, features::integrations::DatabaseAnswer> {
+        let count = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            if ask.sql.contains("gone") {
+                let reason = "no such table".to_owned();
+                return Err(features::integrations::Unread::Refused(reason));
+            }
+            let row = |value: u32| vec![Some(value.to_string())];
+            let columns = vec![("stuck".to_owned(), integrations::answer::Showing::Shown)];
+            let rows = integrations::answer::shape(columns, vec![row(count), row(1)], 10);
+            Ok(features::integrations::DatabaseAnswer { rows, cost: 1.5 })
+        })
+    }
+
+    fn github<'a>(
+        &'a self,
+        _: &'a features::integrations::Repository,
+        _: &'a features::integrations::GithubAsk,
+    ) -> features::integrations::Reading<'a, features::integrations::GithubAnswer> {
+        let listed = integrations::github::Listed { items: Vec::new(), truncated: false };
+        Box::pin(async { Ok(features::integrations::GithubAnswer::List(listed)) })
+    }
+
+    fn page<'a>(
+        &'a self,
+        _: &'a integrations::config::Site,
+        _: &'a str,
+    ) -> features::integrations::Reading<'a, features::integrations::PageAnswer> {
+        unreachable!("no test reads a page here")
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _: &'a integrations::config::Site,
+        _: &'a integrations::config::Audit,
+        _: &'a str,
+        _: features::integrations::Device,
+    ) -> features::integrations::Reading<'a, integrations::audit::Report> {
+        unreachable!("no test audits a page here")
+    }
+}
+
+const ELO_READS: &str = r#"
+project = "elo"
+reads = "Counts of quotes."
+
+[postgres]
+host = "127.0.0.1"
+database = "elo"
+user = "elo_loop"
+password_file = "/nowhere/password"
+
+[[postgres.table]]
+name = "quotes"
+columns = ["state"]
+
+[github]
+reads = ["issues"]
+
+[[query]]
+name = "stuck-quotes"
+owner = "lorenzolfm"
+asks = "Are quotes stuck?"
+sql = "SELECT count(*) AS stuck FROM quotes"
+value = "stuck"
+op = ">"
+threshold = 0
+"#;
+
+fn cites_database(title: &str, id: &str, column: Option<&str>, value: f64) -> serde_json::Value {
+    let mut insight = insight(title, &serde_json::json!([]));
+    insight["database_evidence"] =
+        serde_json::json!([{ "result_id": id, "column": column, "value": value }]);
+    insight
+}
+
+#[tokio::test]
+async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(40));
+    let config = integrations::config::parse(ELO_READS).unwrap();
+    let source = features::integrations::Source {
+        configs: std::sync::Arc::new(features::integrations::Configs::new([config]).unwrap()),
+        reader: std::sync::Arc::new(Counter(std::sync::Arc::clone(&count))),
+    };
+    let served = crate::testing::Served::start_reading(source.clone()).await.unwrap();
+    let bench = Box::pin(Bench::on(served)).await;
+    bench.set_enabled(true).await.unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let state = handlers::mcp::McpState::new(bench.signals.pool.clone(), cipher);
+    let router = handlers::mcp::router(state.with_integrations(source));
+    let (_, harness) = fake("first", move |_, token| {
+        let (router, count) = (router.clone(), std::sync::Arc::clone(&count));
+        async move {
+            let call = async |tool: &str, arguments: serde_json::Value| {
+                let called =
+                    crate::serve::mcp_tests::call_tool(&router, &token, tool, arguments).await;
+                let found = crate::serve::mcp_tests::tool_json(&called);
+                found["result_id"].as_str().unwrap().to_owned()
+            };
+            let saved = call("run_saved_query", serde_json::json!({"name": "stuck-quotes"})).await;
+            let sql = serde_json::json!({"sql": "SELECT stuck FROM two_rows"});
+            let own = call("query_database", sql).await;
+            let issues = call("read_github", serde_json::json!({"what": "issues"})).await;
+            count.store(41, std::sync::atomic::Ordering::Relaxed);
+            let insights = serde_json::json!([
+                cites_database("Quotes are stuck", &saved, Some("stuck"), 40.0),
+                cites_database("Two rows", &own, None, 2.0),
+                cites_database("Many quotes", &own, Some("stuck"), 90.0),
+                cites_database("No such column", &own, Some("other"), 40.0),
+                cites_database("An issue says so", &issues, None, 0.0),
+                cites_database("From nowhere", "019", None, 2.0),
+            ]);
+            answered(&serde_json::json!({ "summary": "Quotes.", "insights": insights }))
+        }
+    });
+    bench.review().await;
+    let ended = bench.work_until_ended(&[harness]).await;
+
+    assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+    let kept: Vec<_> = ended
+        .insights
+        .iter()
+        .map(|insight| {
+            let cited = &insight.database_evidence[0];
+            let values = format!("{} {}", cited.cited_value, cited.observed_value);
+            (insight.title.as_str(), cited.saved_query.as_deref(), cited.column.as_deref(), values)
+        })
+        .collect();
+    let saved = ("Quotes are stuck", Some("stuck-quotes"), Some("stuck"), "40 41".to_owned());
+    assert_eq!(kept, [saved, ("Two rows", None, None, "2 2".to_owned())]);
+    assert_eq!(ended.insights[1].database_evidence[0].query, "SELECT stuck FROM two_rows");
+    let rejected: Vec<_> = ended
+        .rejections
+        .iter()
+        .map(|rejection| (rejection.title.as_str(), rejection.reason()))
+        .collect();
+    assert_eq!(
+        rejected,
+        [
+            ("Many quotes", Reason::ValueNotReproduced),
+            ("No such column", Reason::ValueNotReproduced),
+            ("An issue says so", Reason::ValueNotReproduced),
+            ("From nowhere", Reason::UnknownResult),
+        ]
+    );
+    let asked = "SELECT count(*) FROM integration_reads WHERE kind = 'postgres'";
+    assert_eq!(bench.signals.count(asked).await, 6);
 }
 
 #[tokio::test]
@@ -510,7 +669,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
     let bench = Bench::enabled().await;
     bench.review().await;
     let lease = || async {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         bench.analyst.clone().lease(request).await.unwrap().into_inner().assignment
     };
     for attempt in 1..=3 {
@@ -562,7 +721,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
 async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     let claim = assignment.claim.unwrap();
@@ -597,7 +756,7 @@ async fn a_disabled_project_is_never_analyzed() {
     let observe = crate::proto::AnalysisKind::Observe;
     let refused = bench.request(observe, None).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     assert!(leased.assignment.is_none());
     assert_eq!(bench.latest().await.state(), crate::proto::AnalysisState::Queued);
@@ -721,7 +880,7 @@ async fn a_log_line_cannot_cause_a_write() {
 async fn the_runner_allows_exactly_the_tools_an_analysis_may_call() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let token = leased.assignment.unwrap().mcp_token;
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
@@ -759,7 +918,7 @@ async fn analysis_is_off_until_a_person_turns_it_on_and_stops_when_they_turn_it_
 
     assert_eq!(bench.set_enabled(true).await.unwrap(), 0);
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest { renders_pages: false };
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     assert_eq!(assignment.project_slug, "elo");

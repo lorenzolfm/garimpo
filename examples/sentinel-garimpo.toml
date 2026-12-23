@@ -4,11 +4,17 @@ default_evidence = "templates"
 grafana_url = "https://grafana.lorenzo.sh"
 garimpo_url = "https://garimpo.lorenzo.sh"
 min_severity = "warning"
-max_opened_per_sweep = 3
-max_opened_per_day = 10
-max_comments_per_sweep = 5
+max_suggestions_per_hour = 5
+max_suggestions_per_day = 20
+max_suggestions_per_repo_per_hour = 3
+max_suggestions_per_repo_per_day = 10
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+
+[[route]]
+subjects = ["garimpo", "garimpo-*"]
+repo = "lorenzolfm/garimpo"
+visibility = "public"
 
 [[alert_probe]]
 name = "garimpo-alerts"

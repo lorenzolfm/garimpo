@@ -69,6 +69,7 @@ crate::types::ci::sql_enum! {
         NoData => "no_data",
         AlwaysFiring => "always_firing",
         TooMany => "too_many",
+        LacksTemplateEvidence => "lacks_template_evidence",
     }
 }
 

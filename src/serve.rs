@@ -254,6 +254,8 @@ mod fuzz_tests;
 #[cfg(test)]
 mod github_tests;
 #[cfg(test)]
+mod integrations_tests;
+#[cfg(test)]
 mod log_upload_tests;
 #[cfg(test)]
 mod loops_tests;
@@ -267,3 +269,7 @@ mod schedules_tests;
 mod sentinel_tests;
 #[cfg(test)]
 mod signals_tests;
+#[cfg(test)]
+mod templates_tests;
+#[cfg(test)]
+mod tours_tests;

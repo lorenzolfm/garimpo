@@ -66,7 +66,13 @@ fn crash_identity_ignores_the_reproducer_and_preserves_the_project_route() {
     let issue = sentinel::render::issue(
         &findings[0],
         route,
-        sentinel::render::Context { grafana_url: None, evidence: route.evidence, now },
+        sentinel::render::Context {
+            grafana_url: None,
+            garimpo_url: None,
+            evidence: route.evidence,
+            audience: sentinel::render::Audience::Private,
+            now,
+        },
     );
     assert!(issue.body.contains("cargo fuzz run reader input-one"));
     assert!(issue.body.contains("#[test]\nfn regression()"));
@@ -101,6 +107,8 @@ fn changing_survivors_updates_one_function_and_lists_the_reproduction_command() 
         route,
         sentinel::render::Context {
             grafana_url: None,
+            garimpo_url: None,
+            audience: sentinel::render::Audience::Private,
             evidence: route.evidence,
             now: time::OffsetDateTime::UNIX_EPOCH,
         },
@@ -157,7 +165,7 @@ fn project_identity_ignores_case_and_a_foreign_marker_cannot_redirect_evidence()
             plan.items()[0].decision,
             sentinel::triage::Decision::Held(sentinel::triage::Hold::WrongRepository)
         );
-        assert!(!plan.items()[0].decision.writes());
+        assert_eq!(plan.items()[0].decision.suggestion(), None);
         let project_issue = sentinel::ledger::IssueSnapshot {
             repo: &sentinel::config::Repo::parse("dev/project").unwrap(),
             url: "https://github.com/dev/project/issues/1",

@@ -13,10 +13,13 @@
     type CargoTiming,
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
-  import type { RerunSubmit, RerunTarget } from "$lib/components/RunDag.svelte";
+  import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
@@ -43,6 +46,7 @@
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
+    branchFromRefName,
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
@@ -53,6 +57,7 @@
     isTerminalRun,
     groupWaitReasons,
     jobStatusBadge,
+    hasCodeRuleWaitReason,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
@@ -190,6 +195,20 @@
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
+  let dispatchModalOpen = $state(false);
+  let dispatchSubmitting = $state(false);
+
+  const dispatchProject = $derived<DispatchRunProject | null>(
+    data.project
+      ? {
+          id: data.project.id,
+          slug: data.project.slug,
+          repository: data.project.repository,
+          defaultBranch: data.project.defaultBranch,
+        }
+      : null,
+  );
+  const dispatchBranch = $derived(branchFromRefName(run.refName));
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const createdInsightHref = $derived.by(() => {
@@ -223,6 +242,7 @@
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const waitingJobs = $derived(queuedWaitJobs(jobs));
+  const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -380,6 +400,8 @@
       sidebarGroupOverrides = {};
       mobileJobsOpen = false;
       insightDraft = null;
+      dispatchModalOpen = false;
+      dispatchSubmitting = false;
     };
   });
 
@@ -953,7 +975,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || insightDraft !== null) {
+    if (event.defaultPrevented || insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {
@@ -1287,6 +1309,18 @@
             </form>
           </div>
         {/if}
+        {#if dispatchProject && dispatchBranch !== null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+            disabled={data.project?.enabled === false || dispatchSubmitting}
+            onclick={() => (dispatchModalOpen = true)}
+          >
+            Edit and re-dispatch
+          </Button>
+        {/if}
       </div>
     {/snippet}
   </PageHeader>
@@ -1327,12 +1361,16 @@
       {/snippet}
     </AlertBanner>
   {/if}
+  {#snippet manageMachinesAction()}
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
+  {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
       title={waitingJobs.length === 1
         ? `Job ${waitingJobs[0].name} is waiting for a worker`
         : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
       <ul class="space-y-1 font-mono text-xs">
@@ -1399,6 +1437,7 @@
 
   {#if runSummaryItems.length > 0}
     <RunSummaryPanel
+      {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
@@ -2076,6 +2115,28 @@
       initialAction={insightDraft.action}
       formAction="?/createInsight"
       onclose={() => (insightDraft = null)}
+    />
+  {/if}
+
+  {#if dispatchProject && dispatchBranch !== null}
+    <DispatchRunModal
+      open={dispatchModalOpen}
+      project={dispatchProject}
+      initialBranch={dispatchBranch}
+      initialSha={run.headSha}
+      initialInputs={run.inputs ?? null}
+      submitting={dispatchSubmitting}
+      onSubmitStart={() => {
+        if (dispatchSubmitting) {
+          return false;
+        }
+        dispatchSubmitting = true;
+        return true;
+      }}
+      onSubmitEnd={() => {
+        dispatchSubmitting = false;
+      }}
+      onClose={() => (dispatchModalOpen = false)}
     />
   {/if}
 </div>

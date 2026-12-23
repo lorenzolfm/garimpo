@@ -1,4 +1,3 @@
-import { isValidProjectSlug } from "$lib/fuzz";
 import {
   SECRETS_PER_PROJECT_MAX,
   parseSecretFormMode,
@@ -10,37 +9,16 @@ import {
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import {
   deleteProjectSecret,
-  getProjectIdBySlug,
   grpcCode,
   grpcProblem,
   listProjectSecrets,
   parseId,
   saveProjectSecret,
 } from "$lib/server/ci";
+import { resolveProjectIdBySlug } from "$lib/server/project-routes";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
-
-async function resolveProjectIdBySlug(
-  slug: string,
-  expectedId: string,
-): Promise<{ ok: true; projectId: bigint } | { ok: false; status: number; problem: string }> {
-  if (!isValidProjectSlug(slug)) {
-    return { ok: false, status: 404, problem: "Project not found." };
-  }
-  try {
-    const projectId = await getProjectIdBySlug(slug);
-    if (projectId.toString() !== expectedId) {
-      return { ok: false, status: 409, problem: "Project changed. Reload before continuing." };
-    }
-    return { ok: true, projectId };
-  } catch (caught) {
-    if (grpcCode(caught) === GrpcStatus.NOT_FOUND) {
-      return { ok: false, status: 404, problem: "Project not found." };
-    }
-    return { ok: false, status: 502, problem: grpcProblem(caught) };
-  }
-}
 
 export const load: PageServerLoad = async ({ parent, locals, params }) => {
   const session = requireAuthenticatedSession(locals);

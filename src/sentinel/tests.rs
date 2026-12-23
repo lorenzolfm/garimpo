@@ -102,7 +102,9 @@ const CONFIG: &str = r#"
 [sentinel]
 default_repo = "lorenzolfm/homelab"
 grafana_url = "https://grafana.lorenzo.sh"
-max_opened_per_sweep = 2
+max_suggestions_per_hour = 2
+max_suggestions_per_repo_per_hour = 2
+default_visibility = "private"
 
 [[route]]
 subjects = ["garimpo*"]
@@ -236,6 +238,20 @@ fn with_homelab_ledger(
     homelab(method, target, body)
 }
 
+fn bodies(out: &str) -> Vec<String> {
+    let mut bodies: Vec<String> = Vec::new();
+    for line in out.lines() {
+        if let Some(text) = line.strip_prefix("    | ") {
+            let body = bodies.last_mut().unwrap();
+            body.push_str(text);
+            body.push('\n');
+        } else if ["  open ", "  comment ", "  reopen "].iter().any(|kind| line.starts_with(kind)) {
+            bodies.push(String::new());
+        }
+    }
+    bodies
+}
+
 fn writes(fake: &Fake) -> Vec<(String, String)> {
     fake.seen()
         .into_iter()
@@ -258,7 +274,7 @@ fn now() -> time::OffsetDateTime {
     time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(1_797_122_400)
 }
 
-async fn run(fake: &Fake, act: bool) -> (Result<crate::sentinel::sweep::Outcome, String>, String) {
+async fn run(fake: &Fake) -> (Result<crate::sentinel::sweep::Outcome, String>, String) {
     let config = sentinel::config::parse(CONFIG).unwrap();
     let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
     let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
@@ -272,11 +288,9 @@ async fn run(fake: &Fake, act: bool) -> (Result<crate::sentinel::sweep::Outcome,
     };
     let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
-    let options = crate::sentinel::sweep::Options { act, bodies: false };
-    let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
-            .await
-            .map_err(|error| error.to_string());
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .map_err(|error| error.to_string());
     (outcome, String::from_utf8(out).unwrap())
 }
 
@@ -376,45 +390,26 @@ async fn the_ledger_pages_until_a_short_page_and_keeps_only_its_own_issues() {
 }
 
 #[tokio::test]
-async fn a_dry_run_plans_without_writing() {
+async fn the_command_previews_suggestions_and_writes_nothing() {
     let fake = Fake::start(homelab).await;
-    let (outcome, out) = run(&fake, false).await;
+    let (outcome, out) = run(&fake).await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.findings, 3);
     assert!(outcome.clean());
     assert_eq!(outcome.tally.opened, 2);
     assert_eq!(outcome.tally.held, 1);
-    assert!(out.contains("dry run: pass --act to carry it out"), "{out}");
+    assert!(out.contains("a preview that stores and files nothing"), "{out}");
     assert!(
         out.contains("open     lorenzolfm/garimpo [warning] [sentinel] garimpo-web: stuck in"),
         "{out}"
     );
-    assert!(out.contains("max_opened_per_sweep reached"), "{out}");
+    assert!(out.contains("max_suggestions_per_hour reached"), "{out}");
+    assert_eq!(bodies(&out).len(), 2, "{out}");
     assert!(fake.seen().iter().all(|seen| seen.method == "GET"));
 }
 
 #[tokio::test]
-async fn acting_files_the_planned_issues_and_prints_their_links() {
-    let fake = Fake::start(homelab).await;
-    let (outcome, out) = run(&fake, true).await;
-    let outcome = outcome.unwrap();
-    assert!(outcome.clean(), "{out}");
-    let posts: Vec<Recorded> =
-        fake.seen().into_iter().filter(|seen| seen.method == "POST").collect();
-    assert_eq!(posts.len(), 2);
-    let titles: Vec<String> = posts
-        .iter()
-        .map(|post| {
-            let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-            sent["title"].as_str().unwrap().to_owned()
-        })
-        .collect();
-    assert!(titles.iter().any(|title| title.starts_with("[sentinel] garimpo-web: stuck in")));
-    assert!(out.contains("-> https://github.com/lorenzolfm/garimpo/issues/7"), "{out}");
-}
-
-#[tokio::test]
-async fn an_unreadable_ledger_stops_the_sweep_before_any_write() {
+async fn an_unreadable_ledger_stops_the_sweep() {
     fn route(method: &str, target: &str, body: &str) -> (u16, String) {
         if target.starts_with("/repos/lorenzolfm/garimpo/issues") {
             return (502, "bad gateway".to_owned());
@@ -422,7 +417,7 @@ async fn an_unreadable_ledger_stops_the_sweep_before_any_write() {
         homelab(method, target, body)
     }
     let fake = Fake::start(route).await;
-    let (outcome, _) = run(&fake, true).await;
+    let (outcome, _) = run(&fake).await;
     assert!(outcome.unwrap_err().contains("the ledger could not be read"));
     assert!(fake.seen().iter().all(|seen| seen.method == "GET"));
 }
@@ -439,7 +434,7 @@ async fn a_failing_probe_is_reported_and_the_rest_still_run() {
         homelab(method, target, body)
     }
     let fake = Fake::start(route).await;
-    let (outcome, out) = run(&fake, false).await;
+    let (outcome, out) = run(&fake).await;
     let outcome = outcome.unwrap();
     assert_eq!(outcome.probe_failures, 1);
     assert!(!outcome.clean());
@@ -448,26 +443,19 @@ async fn a_failing_probe_is_reported_and_the_rest_still_run() {
 }
 
 #[tokio::test]
-async fn a_fixed_issue_that_comes_back_is_reopened_with_a_regression_comment() {
+async fn a_fixed_issue_that_comes_back_is_suggested_for_reopening() {
     fn route(method: &str, target: &str, body: &str) -> (u16, String) {
         with_homelab_ledger(method, target, body, || {
             atlas_issue("closed", Some("completed"), "2026-12-12T00:00:00Z")
         })
     }
     let fake = Fake::start(route).await;
-    let (outcome, out) = run(&fake, true).await;
+    let (outcome, out) = run(&fake).await;
     let outcome = outcome.unwrap();
     assert!(outcome.clean(), "{out}");
     assert_eq!(outcome.tally.reopened, 1, "{out}");
-    assert_eq!(
-        writes(&fake),
-        [
-            ("PATCH".to_owned(), "/repos/lorenzolfm/homelab/issues/9".to_owned()),
-            ("POST".to_owned(), "/repos/lorenzolfm/homelab/issues/9/comments".to_owned()),
-        ]
-    );
+    assert_eq!(writes(&fake), []);
     assert!(out.contains("reopen   lorenzolfm/homelab#9"), "{out}");
-    assert!(out.contains("-> https://github.com/lorenzolfm/homelab/issues/9#issuecomment-1"));
 }
 
 #[tokio::test]
@@ -483,37 +471,15 @@ async fn an_open_issue_quiet_for_a_day_gets_a_recurrence_comment_and_a_fresh_one
         })
     }
     let fake = Fake::start(stale).await;
-    let (outcome, out) = run(&fake, true).await;
+    let (outcome, out) = run(&fake).await;
     assert_eq!(outcome.unwrap().tally.commented, 1, "{out}");
-    assert_eq!(
-        writes(&fake),
-        [("POST".to_owned(), "/repos/lorenzolfm/homelab/issues/9/comments".to_owned())]
-    );
+    assert_eq!(writes(&fake), []);
+    assert!(out.contains("comment  lorenzolfm/homelab#9"), "{out}");
     let fake = Fake::start(fresh).await;
-    let (outcome, out) = run(&fake, true).await;
+    let (outcome, out) = run(&fake).await;
     assert_eq!(outcome.unwrap().tally.kept, 1, "{out}");
     assert!(out.contains("keep     lorenzolfm/homelab#9"), "{out}");
     assert_eq!(writes(&fake), []);
-}
-
-#[tokio::test]
-async fn a_failed_write_is_reported_counted_and_leaves_the_sweep_unclean() {
-    fn route(method: &str, target: &str, body: &str) -> (u16, String) {
-        if method == "POST" {
-            return (500, r#"{"message":"down"}"#.to_owned());
-        }
-        homelab(method, target, body)
-    }
-    let fake = Fake::start(route).await;
-    let (outcome, out) = run(&fake, true).await;
-    let outcome = outcome.unwrap();
-    assert_eq!(outcome.action_failures, 2);
-    assert!(!outcome.clean());
-    assert!(
-        out.contains("    ! github: /repos/lorenzolfm/garimpo/issues: 500 Internal Server Error"),
-        "{out}"
-    );
-    assert!(out.contains(", 2 failed"), "{out}");
 }
 
 #[tokio::test]
@@ -538,11 +504,9 @@ async fn unreadable_alerts_fail_the_alert_probe_and_a_given_login_skips_the_user
     };
     let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
-    let options = crate::sentinel::sweep::Options::default();
-    let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
-            .await
-            .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert_eq!(outcome.probe_failures, 1);
     assert!(out.contains("! probe alerts: grafana: /api/alertmanager/grafana/api/v2/alerts: 503"));
@@ -563,7 +527,7 @@ async fn only_the_first_subjects_of_a_log_probe_have_their_lines_sampled() {
         homelab(method, target, body)
     }
     let fake = Fake::start(route).await;
-    let (outcome, out) = run(&fake, false).await;
+    let (outcome, out) = run(&fake).await;
     assert_eq!(outcome.unwrap().findings, 27, "{out}");
     let windows: Vec<String> = fake
         .seen()
@@ -671,6 +635,7 @@ async fn commenting_on_a_templates_repo_never_leaks_raw_lines_after_route_change
 [sentinel]
 default_repo = "lorenzolfm/homelab"
 default_evidence = "raw"
+default_visibility = "private"
 
 [[route]]
 subjects = ["other-*"]
@@ -723,13 +688,6 @@ selector = '{namespace="default"}'
                     .to_string(),
                 )
             },
-            ("POST", "/repos/lorenzolfm/garimpo/issues/9/comments") => {
-                let sent: serde_json::Value = serde_json::from_str(body).unwrap();
-                let text = sent["body"].as_str().unwrap();
-                assert!(!text.contains("hunter2secret99"), "{text}");
-                let url = "https://github.com/lorenzolfm/garimpo/issues/9#issuecomment-1";
-                (201, serde_json::json!({"html_url": url}).to_string())
-            },
             _ => homelab(method, target, body),
         }
     }
@@ -747,13 +705,15 @@ selector = '{namespace="default"}'
     };
     let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
-    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
-    let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
-            .await
-            .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
     assert!(outcome.clean());
     assert_eq!(outcome.tally.commented, 1);
+    let out = String::from_utf8(out).unwrap();
+    let suggested = bodies(&out);
+    assert_eq!(suggested.len(), 1, "{out}");
+    assert!(!out.contains("hunter2secret99"), "{out}");
 }
 
 fn anthropic_response(json_text: &str) -> String {
@@ -890,7 +850,9 @@ const TRIAGE_CONFIG: &str = r#"
 default_repo = "lorenzolfm/homelab"
 grafana_url = "https://grafana.lorenzo.sh"
 garimpo_url = "https://garimpo.lorenzo.sh"
-max_opened_per_sweep = 2
+max_suggestions_per_hour = 2
+max_suggestions_per_repo_per_hour = 2
+default_visibility = "private"
 max_model_calls_per_day = 5
 
 [[route]]
@@ -943,7 +905,7 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
     }
 
     let config = sentinel::config::parse(
-        &TRIAGE_CONFIG.replace("max_opened_per_sweep = 2", "max_opened_per_sweep = 1"),
+        &TRIAGE_CONFIG.replace("max_suggestions_per_hour = 2", "max_suggestions_per_hour = 1"),
     )
     .unwrap();
     let backend = Fake::start(homelab).await;
@@ -964,11 +926,9 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
     };
     let mut budget = sentinel::explain::CallBudget::new(config.policy().max_model_calls_per_day());
     let mut out = Vec::new();
-    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
-    let outcome =
-        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out)
-            .await
-            .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
 
     assert!(outcome.clean());
     assert_eq!(outcome.tally.opened, 1);
@@ -986,15 +946,13 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
     assert!(model_req.body.contains("homelab-2"), "{}", model_req.body);
     assert!(model_req.body.contains("fuzz-seal"), "{}", model_req.body);
 
-    let posts: Vec<Recorded> =
-        backend.seen().into_iter().filter(|seen| seen.method != "GET").collect();
-    assert_eq!(posts.len(), 1);
-    assert_eq!(posts[0].method, "POST");
-    let sent: serde_json::Value = serde_json::from_str(&posts[0].body).unwrap();
-    let labels = sent["labels"].as_array().unwrap();
-    assert!(labels.iter().any(|label| label == "sentinel"));
-    assert!(!labels.iter().any(|label| label == "forged-label"));
-    let body = sent["body"].as_str().unwrap();
+    assert_eq!(writes(&backend), []);
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains("forged"), "{out}");
+    let suggested = bodies(&out);
+    let [body] = &suggested[..] else {
+        panic!("one suggestion: {out}");
+    };
     assert!(body.contains("#### AI triage"), "{body}");
     assert!(body.contains("https://garimpo.lorenzo.sh/runs/1"), "{body}");
     assert!(body.contains("https://grafana.lorenzo.sh/explore"), "{body}");
@@ -1006,22 +964,18 @@ async fn model_step_cannot_add_actions_sends_no_tools_and_sanitizes_output() {
 }
 
 #[tokio::test]
-async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call() {
+async fn a_filed_suggestion_makes_no_second_suggestion_or_model_call() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let issues: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
         std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writes_log: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let issues_srv = std::sync::Arc::clone(&issues);
-    let writes_srv = std::sync::Arc::clone(&writes_log);
     let server = tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
             let issues = std::sync::Arc::clone(&issues_srv);
-            let writes = std::sync::Arc::clone(&writes_srv);
             tokio::spawn(async move {
                 let req = read_request(&mut stream).await;
                 let path = req.target.split('?').next().unwrap_or_default();
@@ -1040,31 +994,6 @@ async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call(
                     ("GET", "/repos/lorenzolfm/garimpo/issues") => {
                         let stored = issues.lock().unwrap().clone();
                         (200, serde_json::Value::Array(stored).to_string())
-                    },
-                    ("POST", "/repos/lorenzolfm/garimpo/issues") => {
-                        writes.lock().unwrap().push((req.method.clone(), path.to_owned()));
-                        let sent: serde_json::Value = serde_json::from_str(&req.body).unwrap();
-                        let mut guard = issues.lock().unwrap();
-                        let number = u64::try_from(guard.len() + 1).unwrap();
-                        let url = format!("https://github.com/lorenzolfm/garimpo/issues/{number}");
-                        let label_objs: Vec<serde_json::Value> = sent["labels"]
-                            .as_array()
-                            .unwrap()
-                            .iter()
-                            .map(|name| serde_json::json!({ "name": name }))
-                            .collect();
-                        guard.push(serde_json::json!({
-                            "number": number,
-                            "html_url": url,
-                            "body": sent["body"],
-                            "user": { "login": LOGIN },
-                            "labels": label_objs,
-                            "state": "open",
-                            "state_reason": null,
-                            "created_at": "2026-12-13T00:40:00Z",
-                            "updated_at": "2026-12-13T00:40:00Z",
-                        }));
-                        (201, serde_json::json!({ "number": number, "html_url": url }).to_string())
                     },
                     _ => (404, "{}".to_owned()),
                 };
@@ -1104,18 +1033,28 @@ async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call(
         model: Some(&model),
     };
     let mut budget = sentinel::explain::CallBudget::new(5);
-    let options = crate::sentinel::sweep::Options { act: true, bodies: false };
 
     let mut out1 = Vec::new();
-    let first =
-        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), options, &mut out1)
-            .await
-            .unwrap();
+    let first = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out1)
+        .await
+        .unwrap();
     assert!(first.clean());
     assert_eq!(first.tally.opened, 1);
     assert_eq!(first.model_calls, 1);
-    assert_eq!(writes_log.lock().unwrap().len(), 1);
     assert_eq!(model_server.seen().len(), 1);
+
+    let suggested = bodies(&String::from_utf8(out1).unwrap());
+    issues.lock().unwrap().push(serde_json::json!({
+        "number": 1,
+        "html_url": "https://github.com/lorenzolfm/garimpo/issues/1",
+        "body": suggested[0],
+        "user": { "login": LOGIN },
+        "labels": [{ "name": "sentinel" }],
+        "state": "open",
+        "state_reason": null,
+        "created_at": "2026-12-13T00:40:00Z",
+        "updated_at": "2026-12-13T00:40:00Z",
+    }));
 
     let mut out2 = Vec::new();
     let second = crate::sentinel::sweep::sweep(
@@ -1123,7 +1062,6 @@ async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call(
         &clients,
         &mut budget,
         now() + time::Duration::minutes(5),
-        options,
         &mut out2,
     )
     .await
@@ -1132,7 +1070,6 @@ async fn a_finding_seen_twice_across_sweeps_makes_no_second_issue_or_model_call(
     assert_eq!(second.tally.opened, 0);
     assert_eq!(second.tally.kept, 1);
     assert_eq!(second.model_calls, 0);
-    assert_eq!(writes_log.lock().unwrap().len(), 1);
     assert_eq!(model_server.seen().len(), 1);
 
     server.abort();
@@ -1173,16 +1110,9 @@ async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
         now(),
     );
     let mut out = Vec::new();
-    let outcome = crate::sentinel::sweep::sweep(
-        &config,
-        &clients,
-        &mut exhausted,
-        now(),
-        crate::sentinel::sweep::Options { act: true, bodies: false },
-        &mut out,
-    )
-    .await
-    .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut exhausted, now(), &mut out)
+        .await
+        .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(outcome.clean(), "{out}");
     assert_eq!(outcome.tally.opened, 2);
@@ -1191,13 +1121,9 @@ async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
     assert_eq!(model_server.seen().len(), 0);
     assert_eq!(mcp_server.seen().len(), 0);
     assert!(out.contains("model daily cap reached; using plain body"), "{out}");
-    let posts: Vec<Recorded> =
-        backend.seen().into_iter().filter(|seen| seen.method == "POST").collect();
-    assert_eq!(posts.len(), 2);
-    for post in &posts {
-        let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-        assert!(!sent["body"].as_str().unwrap().contains("#### AI triage"));
-    }
+    let suggested = bodies(&out);
+    assert_eq!(suggested.len(), 2, "{out}");
+    assert!(suggested.iter().all(|body| !body.contains("#### AI triage")), "{out}");
 
     let backend2 = Fake::start(homelab).await;
     let grafana2 =
@@ -1213,36 +1139,23 @@ async fn with_cap_reached_no_model_call_is_made_and_plain_body_is_used() {
     };
     let mut one_call = sentinel::explain::CallBudget::new(1);
     let mut out2 = Vec::new();
-    let outcome2 = crate::sentinel::sweep::sweep(
-        &config,
-        &clients2,
-        &mut one_call,
-        now(),
-        crate::sentinel::sweep::Options { act: true, bodies: false },
-        &mut out2,
-    )
-    .await
-    .unwrap();
+    let outcome2 =
+        crate::sentinel::sweep::sweep(&config, &clients2, &mut one_call, now(), &mut out2)
+            .await
+            .unwrap();
     assert!(outcome2.clean());
     assert_eq!(outcome2.model_calls, 1);
     assert_eq!(outcome2.model_cap_skips, 1);
     assert_eq!(model_server.seen().len(), 1);
     assert_eq!(model_server.seen()[0].authorization.as_deref(), Some("Bearer sk-openai-test-key"));
-    let posts2: Vec<Recorded> =
-        backend2.seen().into_iter().filter(|seen| seen.method == "POST").collect();
-    assert_eq!(posts2.len(), 2);
-    let explained_count = posts2
-        .iter()
-        .filter(|post| {
-            let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-            sent["body"].as_str().unwrap().contains("#### AI triage")
-        })
-        .count();
-    assert_eq!(explained_count, 1);
+    let suggested = bodies(&String::from_utf8(out2).unwrap());
+    assert_eq!(suggested.len(), 2);
+    let explained = suggested.iter().filter(|body| body.contains("#### AI triage")).count();
+    assert_eq!(explained, 1);
 }
 
 #[tokio::test]
-async fn dry_run_prints_rendered_ai_triage_bodies_and_makes_no_github_write() {
+async fn the_preview_prints_rendered_ai_triage_bodies_and_makes_no_github_write() {
     let backend = Fake::start(homelab).await;
     let mcp_server = Fake::start(fake_mcp_route).await;
     let model_server = Fake::start(|_, _, _| {
@@ -1271,22 +1184,15 @@ async fn dry_run_prints_rendered_ai_triage_bodies_and_makes_no_github_write() {
     };
     let mut budget = sentinel::explain::CallBudget::new(5);
     let mut out = Vec::new();
-    let outcome = crate::sentinel::sweep::sweep(
-        &config,
-        &clients,
-        &mut budget,
-        now(),
-        crate::sentinel::sweep::Options::default(),
-        &mut out,
-    )
-    .await
-    .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
     let out = String::from_utf8(out).unwrap();
 
     assert!(outcome.clean(), "{out}");
     assert_eq!(outcome.tally.opened, 2);
     assert_eq!(outcome.model_calls, 2);
-    assert!(out.contains("dry run: pass --act to carry it out"), "{out}");
+    assert!(out.contains("a preview that stores and files nothing"), "{out}");
     assert!(out.contains("#### AI triage"), "{out}");
     assert!(out.contains("Dry run explanation of the failure."), "{out}");
     assert!(out.contains("<!-- garimpo-sentinel:v1 "), "{out}");
@@ -1312,16 +1218,9 @@ async fn a_failing_model_falls_back_to_sentinels_plain_body_and_keeps_sweep_clea
     };
     let mut budget = sentinel::explain::CallBudget::new(5);
     let mut out = Vec::new();
-    let outcome = crate::sentinel::sweep::sweep(
-        &config,
-        &clients,
-        &mut budget,
-        now(),
-        crate::sentinel::sweep::Options { act: true, bodies: false },
-        &mut out,
-    )
-    .await
-    .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
     let out = String::from_utf8(out).unwrap();
 
     assert!(outcome.clean(), "{out}");
@@ -1330,12 +1229,9 @@ async fn a_failing_model_falls_back_to_sentinels_plain_body_and_keeps_sweep_clea
     assert_eq!(outcome.model_failures, 2);
     assert!(out.contains("AI triage unavailable"), "{out}");
     assert!(out.contains("using plain body"), "{out}");
-    let posts: Vec<Recorded> =
-        backend.seen().into_iter().filter(|seen| seen.method == "POST").collect();
-    assert_eq!(posts.len(), 2);
-    for post in &posts {
-        let sent: serde_json::Value = serde_json::from_str(&post.body).unwrap();
-        let body = sent["body"].as_str().unwrap();
+    let suggested = bodies(&out);
+    assert_eq!(suggested.len(), 2, "{out}");
+    for body in &suggested {
         assert!(!body.contains("#### AI triage"), "{body}");
         assert!(sentinel::ledger::parse_marker(body).is_some(), "{body}");
     }
@@ -1382,16 +1278,10 @@ async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
         };
         let mut budget = sentinel::explain::CallBudget::new(5);
         let mut out = Vec::new();
-        let outcome = crate::sentinel::sweep::sweep(
-            &config,
-            &clients,
-            &mut budget,
-            now(),
-            crate::sentinel::sweep::Options { act: true, bodies: false },
-            &mut out,
-        )
-        .await
-        .unwrap();
+        let outcome =
+            crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+                .await
+                .unwrap();
         assert!(outcome.clean());
         assert_eq!(outcome.model_calls, 1);
         if expect_reopen {
@@ -1399,13 +1289,12 @@ async fn comment_and_reopen_actions_receive_ai_triage_without_markers() {
         } else {
             assert_eq!(outcome.tally.commented, 1);
         }
-        let comment_post = backend
-            .seen()
-            .into_iter()
-            .find(|seen| seen.method == "POST" && seen.target.ends_with("/comments"))
-            .unwrap();
-        let sent: serde_json::Value = serde_json::from_str(&comment_post.body).unwrap();
-        let body = sent["body"].as_str().unwrap();
+        assert_eq!(writes(&backend), []);
+        let out = String::from_utf8(out).unwrap();
+        let suggested = bodies(&out);
+        let [body] = &suggested[..] else {
+            panic!("one suggestion: {out}");
+        };
         assert!(body.contains("#### AI triage"), "{body}");
         assert!(body.contains("Connection pool timeouts keep recurring."), "{body}");
         assert!(sentinel::ledger::parse_marker(body).is_none());
@@ -1567,15 +1456,13 @@ async fn mcp_gather_context_fetches_tools_and_run_details_concurrently() {
 }
 
 #[tokio::test]
-async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
+async fn sweep_parallelizes_observe_ledger_loki_lines_and_model() {
     let backend_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let backend_addr = backend_listener.local_addr().unwrap();
     let observe_and_ledger_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(6));
     let loki_lines_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(4));
-    let write_barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
     let observe_srv = std::sync::Arc::clone(&observe_and_ledger_barrier);
     let lines_srv = std::sync::Arc::clone(&loki_lines_barrier);
-    let write_srv = std::sync::Arc::clone(&write_barrier);
 
     let backend_server = tokio::spawn(async move {
         loop {
@@ -1584,7 +1471,6 @@ async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
             };
             let observe_b = std::sync::Arc::clone(&observe_srv);
             let lines_b = std::sync::Arc::clone(&lines_srv);
-            let write_b = std::sync::Arc::clone(&write_srv);
             tokio::spawn(async move {
                 let req = read_request(&mut stream).await;
                 let path = req.target.split('?').next().unwrap_or_default();
@@ -1645,21 +1531,6 @@ async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
                                 }
                             })
                             .to_string(),
-                        )
-                    },
-                    (
-                        "POST",
-                        "/repos/lorenzolfm/homelab/issues" | "/repos/lorenzolfm/garimpo/issues",
-                    ) => {
-                        tokio::time::timeout(std::time::Duration::from_secs(5), write_b.wait())
-                            .await
-                            .expect("GitHub issue writes must run concurrently");
-                        let repo = path.trim_start_matches("/repos/").trim_end_matches("/issues");
-                        (
-                            201,
-                            format!(
-                                r#"{{"number":7,"html_url":"https://github.com/{repo}/issues/7"}}"#
-                            ),
                         )
                     },
                     _ => (404, "{}".to_owned()),
@@ -1724,16 +1595,9 @@ async fn sweep_parallelizes_observe_ledger_loki_lines_model_and_writes() {
     };
     let mut budget = sentinel::explain::CallBudget::new(5);
     let mut out = Vec::new();
-    let outcome = crate::sentinel::sweep::sweep(
-        &config,
-        &clients,
-        &mut budget,
-        now(),
-        crate::sentinel::sweep::Options { act: true, bodies: false },
-        &mut out,
-    )
-    .await
-    .unwrap();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
     let out = String::from_utf8(out).unwrap();
     assert!(outcome.clean(), "{out}");
     assert_eq!(outcome.findings, 5);
@@ -1823,14 +1687,7 @@ selector = '{level="error"}'
     let mut out = Vec::new();
     let outcome = tokio::time::timeout(
         std::time::Duration::from_secs(3),
-        crate::sentinel::sweep::sweep(
-            &config,
-            &clients,
-            &mut budget,
-            now(),
-            crate::sentinel::sweep::Options::default(),
-            &mut out,
-        ),
+        crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out),
     )
     .await
     .expect("failing current Loki query must cancel stalled baseline query promptly")

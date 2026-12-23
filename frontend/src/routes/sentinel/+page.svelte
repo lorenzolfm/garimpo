@@ -17,6 +17,7 @@
     MUTE_REASON_MAX_LENGTH,
     SENTINEL_SEVERITIES,
     SENTINEL_STATES,
+    SNOOZE_LENGTHS,
     buildSentinelQuery,
     buildSentinelUrl,
     countCodePoints,
@@ -32,6 +33,8 @@
   let muting = $state<Record<string, boolean>>({});
   let muteReasons = $state<Record<string, string>>({});
 
+  const status = $derived(data.status);
+  const paused = $derived(status.pause !== null);
   let stateInput = $derived(data.state);
   let severityInput = $derived(data.severity);
 
@@ -91,17 +94,38 @@
           };
         }}
       >
-        <Button type="submit" variant="primary" disabled={sweeping}>
+        <Button type="submit" variant="primary" disabled={sweeping || paused}>
           {sweeping ? "Sweeping…" : "Sweep now"}
         </Button>
       </form>
     {/snippet}
   </PageHeader>
 
+  {#if status.pause}
+    <AlertBanner tone="warning">
+      Sentinel is paused since <Timestamp iso={status.pause.at} />: {status.pause.reason}. It
+      sweeps, suggests and files nothing until <code>garimpo admin sentinel resume</code>.
+    </AlertBanner>
+  {/if}
+  <p class="text-sm text-fg-secondary">
+    {#if status.sweptAt}
+      Last sweep <Timestamp iso={status.sweptAt} />
+    {:else}
+      No sweep yet
+    {/if}
+    · <a class={link} href="/sentinel?state=suggested">{status.waiting} waiting for you</a>
+    {#if status.budget}
+      · {status.budget.lastHour} of {status.budget.perHour} suggestions this hour ·
+      {status.budget.lastDay} of {status.budget.perDay} today
+    {/if}
+  </p>
+
   {#if form?.problem}
     <AlertBanner>{form.problem}</AlertBanner>
   {:else if form?.muted}
     <AlertBanner tone="ok">Muted finding <code>{form.muted}</code>.</AlertBanner>
+  {:else if form?.snoozed}
+    <AlertBanner tone="ok">Snoozed finding <code>{form.snoozed}</code>.</AlertBanner>
   {:else if form?.plan}
     {@const plan = form.plan}
     <SurfaceCard as="section" ariaLabelledby="sweep-plan" class="space-y-3">
@@ -227,6 +251,9 @@
             </td>
             <td class="px-4 py-3">
               <StatusBadge tone={state.tone} label={state.label} size="sm" live={false} />
+              {#if finding.suggested}
+                <StatusBadge tone="info" label="Suggestion" size="sm" live={false} />
+              {/if}
               {#if finding.muteReason || finding.holdReason}
                 <p class="mt-1 text-xs text-fg-secondary">
                   {finding.muteReason || finding.holdReason}
@@ -242,15 +269,37 @@
               {/if}
             </td>
             <td class="space-y-2 px-4 py-3">
-              {#if finding.state === "held"}
+              {#if finding.suggested || finding.state === "held"}
+                {@const verb = finding.suggested ? "Review suggestion" : "File issue"}
                 <a
                   class={[link, "whitespace-nowrap"]}
                   href={`/sentinel/${finding.fingerprint}#file-issue`}
-                  aria-label={`File issue for ${finding.title}`}
-                  ><span aria-hidden="true">▶</span> File issue</a
+                  aria-label={`${verb} for ${finding.title}`}
+                  ><span aria-hidden="true">▶</span> {verb}</a
                 >
               {/if}
               {#if finding.state !== "muted"}
+                <details>
+                  <summary
+                    class="cursor-pointer text-sm text-fg-secondary hover:text-fg-primary"
+                    aria-label={`Snooze ${finding.title}`}
+                  >
+                    Snooze
+                  </summary>
+                  <form
+                    method="POST"
+                    action={`?/snooze&${filterQuery}`}
+                    use:enhance
+                    class="mt-2 flex flex-wrap gap-2"
+                  >
+                    <HiddenInput name="fingerprint" value={finding.fingerprint} />
+                    {#each SNOOZE_LENGTHS as [hours, name] (hours)}
+                      <Button type="submit" variant="secondary" size="sm" name="hours" value={hours}
+                        >{name}</Button
+                      >
+                    {/each}
+                  </form>
+                </details>
                 <details>
                   <summary
                     class="cursor-pointer text-sm text-fg-secondary hover:text-fg-primary"

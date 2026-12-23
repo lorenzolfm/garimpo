@@ -58,6 +58,9 @@ impl Configured {
         pool: &database::Pool,
         notification: features::sentinel::webhook::TriageNotification,
     ) -> Result<Option<features::sentinel::CommitSweepInput>, crate::outbox::Error> {
+        if features::sentinel::suggestions::load_control(pool).await?.paused() {
+            return Ok(None);
+        }
         let refresh = notification.findings_to_refresh();
         let observed_at = pool.now().get();
         let current = if refresh.is_empty() {
@@ -66,12 +69,21 @@ impl Configured {
             let alerts = self.grafana.alerts().await?;
             sentinel::detect::active_alerts_for(&self.config, &alerts, &refresh, observed_at)
         };
-        let features::sentinel::webhook::NotificationFindings { active, tracked, confirmed } =
-            features::sentinel::webhook::load(pool, notification, current, observed_at).await?;
+        let features::sentinel::webhook::NotificationFindings {
+            active,
+            tracked,
+            suggested,
+            confirmed,
+        } = features::sentinel::webhook::load(pool, notification, current, observed_at).await?;
         if tracked.is_empty() {
             return Ok(None);
         }
-        let tests = features::sentinel::signals::load(pool, Some(&self.config), false).await?;
+        let tests = features::sentinel::signals::load(
+            pool,
+            Some(&self.config),
+            features::sentinel::signals::Scope::Repositories,
+        )
+        .await?;
         let ledger_started_at = pool.now().get();
         let (_, ledger) = crate::sentinel::sweep::fetch_ledger(
             &self.config,
@@ -84,7 +96,12 @@ impl Configured {
             self.prepare_plan(
                 ledger_started_at,
                 &active,
-                &tracked,
+                sentinel::triage::History {
+                    tracked: &tracked,
+                    suggested: &suggested,
+                    unswept_probes: &[],
+                },
+                &tests.visibilities,
                 ledger,
                 features::sentinel::Coverage::Notification(confirmed),
             )
@@ -96,42 +113,38 @@ impl Configured {
         &self,
         now: time::OffsetDateTime,
         findings: &[sentinel::finding::Finding],
-        tracked: &[sentinel::triage::TrackedFinding],
+        history: sentinel::triage::History<'_>,
+        visibilities: &features::sentinel::suggestions::Visibilities,
         repo_ledgers: Vec<crate::sentinel::sweep::RepoLedger>,
         coverage: features::sentinel::Coverage,
     ) -> features::sentinel::CommitSweepInput {
         let ledger: Vec<_> = repo_ledgers.into_iter().flat_map(|repo| repo.entries).collect();
-        let failed_probes: &[_] = match &coverage {
-            features::sentinel::Coverage::Sweep { failed_probes, .. } => failed_probes,
-            features::sentinel::Coverage::Notification(_) => &[],
-        };
-        let plan = sentinel::triage::plan_with_history(
-            findings,
-            tracked,
-            failed_probes,
-            &ledger,
-            &self.config,
-            now,
-        );
+        let plan =
+            sentinel::triage::plan_with_history(findings, history, &ledger, &self.config, now);
         let best_ledger = sentinel::ledger::index_best(&ledger);
 
         let explanations = match &coverage {
-            features::sentinel::Coverage::Sweep { .. } => self.explain_writes(&plan, now).await,
-            features::sentinel::Coverage::Notification(_) => Vec::new(),
+            features::sentinel::Coverage::Sweep { .. } => {
+                self.explain_new_suggestions(&plan, visibilities, now).await
+            },
+            features::sentinel::Coverage::Notification(_) => vec![None; plan.items().len()],
+        };
+        assert_eq!(explanations.len(), plan.items().len());
+        let context = |finding: &sentinel::finding::Finding, repo: &sentinel::config::Repo| {
+            features::sentinel::suggestions::render_context(
+                &self.config,
+                finding,
+                repo,
+                visibilities,
+                now,
+            )
         };
 
         let mut active_items = Vec::with_capacity(plan.items().len());
-        let mut explanation_iter = explanations.into_iter();
-        for item in plan.items() {
+        for (item, explanation) in plan.items().iter().zip(explanations) {
             let decision = match &item.decision {
                 sentinel::triage::Decision::Open { route } => {
-                    let explanation = explanation_iter.next().flatten();
-                    let evidence = self.config.evidence_for_repo(route.repo);
-                    let context = sentinel::render::Context {
-                        grafana_url: self.config.policy().grafana_url(),
-                        evidence,
-                        now,
-                    };
+                    let context = context(item.finding, route.repo);
                     let draft = sentinel::render::issue_with_explanation(
                         item.finding,
                         *route,
@@ -139,22 +152,19 @@ impl Configured {
                         explanation.as_ref(),
                     );
                     features::sentinel::PlannedActiveDecision::Open {
-                        payload: features::sentinel::SentinelWritePayload::Open {
-                            repo: route.repo.to_string(),
-                            title: draft.title,
-                            body: draft.body,
-                            labels: draft.labels,
+                        write: features::sentinel::suggestions::SentinelWrite {
+                            audience: context.audience,
+                            write: features::sentinel::SentinelWritePayload::Open {
+                                repo: route.repo.to_string(),
+                                title: draft.title,
+                                body: draft.body,
+                                labels: draft.labels,
+                            },
                         },
                     }
                 },
                 sentinel::triage::Decision::Comment { entry, .. } => {
-                    let explanation = explanation_iter.next().flatten();
-                    let evidence = self.config.evidence_for_repo(entry.repo());
-                    let context = sentinel::render::Context {
-                        grafana_url: self.config.policy().grafana_url(),
-                        evidence,
-                        now,
-                    };
+                    let context = context(item.finding, entry.repo());
                     let body = sentinel::render::recurrence_comment_with_explanation(
                         item.finding,
                         context,
@@ -162,21 +172,18 @@ impl Configured {
                     );
                     features::sentinel::PlannedActiveDecision::Comment {
                         entry: (*entry).clone(),
-                        payload: features::sentinel::SentinelWritePayload::Comment {
-                            repo: entry.repo().to_string(),
-                            number: entry.number(),
-                            body,
+                        write: features::sentinel::suggestions::SentinelWrite {
+                            audience: context.audience,
+                            write: features::sentinel::SentinelWritePayload::Comment {
+                                repo: entry.repo().to_string(),
+                                number: entry.number(),
+                                body,
+                            },
                         },
                     }
                 },
                 sentinel::triage::Decision::Reopen { entry, .. } => {
-                    let explanation = explanation_iter.next().flatten();
-                    let evidence = self.config.evidence_for_repo(entry.repo());
-                    let context = sentinel::render::Context {
-                        grafana_url: self.config.policy().grafana_url(),
-                        evidence,
-                        now,
-                    };
+                    let context = context(item.finding, entry.repo());
                     let body = sentinel::render::regression_comment_with_explanation(
                         item.finding,
                         context,
@@ -184,10 +191,13 @@ impl Configured {
                     );
                     features::sentinel::PlannedActiveDecision::Reopen {
                         entry: (*entry).clone(),
-                        payload: features::sentinel::SentinelWritePayload::Reopen {
-                            repo: entry.repo().to_string(),
-                            number: entry.number(),
-                            body,
+                        write: features::sentinel::suggestions::SentinelWrite {
+                            audience: context.audience,
+                            write: features::sentinel::SentinelWritePayload::Reopen {
+                                repo: entry.repo().to_string(),
+                                number: entry.number(),
+                                body,
+                            },
                         },
                     }
                 },
@@ -202,9 +212,9 @@ impl Configured {
             active_items.push(features::sentinel::PlannedActiveItem {
                 finding: item.finding.clone(),
                 decision,
+                explained: explanation.is_some(),
             });
         }
-        assert!(explanation_iter.next().is_none());
 
         let mut quiet_items = Vec::with_capacity(plan.quiet_items().len());
         for quiet in plan.quiet_items() {
@@ -218,11 +228,14 @@ impl Configured {
                     );
                     features::sentinel::PlannedQuietDecision::Quiet {
                         entry: Box::new((*entry).clone()),
-                        payload: Box::new(features::sentinel::SentinelWritePayload::Quiet {
-                            repo: entry.repo().to_string(),
-                            number: entry.number(),
-                            body,
-                            close: *close,
+                        write: Box::new(features::sentinel::suggestions::SentinelWrite {
+                            audience: sentinel::render::Audience::Public,
+                            write: features::sentinel::SentinelWritePayload::Quiet {
+                                repo: entry.repo().to_string(),
+                                number: entry.number(),
+                                body,
+                                close: *close,
+                            },
                         }),
                     }
                 },
@@ -243,78 +256,95 @@ impl Configured {
             quiet_items,
             coverage,
             ledger_started_at: now,
-            max_opened_per_day: self.config.policy().max_opened_per_day(),
+            limits: self.config.policy().limits(),
+            stale_after: self.config.policy().quiet_after(),
         }
     }
 
-    async fn explain_writes(
+    async fn explain_new_suggestions(
         &self,
         plan: &sentinel::triage::Plan<'_>,
+        visibilities: &features::sentinel::suggestions::Visibilities,
         now: time::OffsetDateTime,
     ) -> Vec<Option<sentinel::explain::Explanation>> {
-        let write_items: Vec<(&sentinel::finding::Finding, sentinel::explain::PlannedAction)> =
+        let nothing = vec![None; plan.items().len()];
+        let wanted: Vec<Option<(sentinel::explain::PlannedAction, sentinel::render::Audience)>> =
             plan.items()
                 .iter()
-                .filter_map(|item| {
-                    let action = match item.decision {
-                        sentinel::triage::Decision::Open { .. } => {
-                            sentinel::explain::PlannedAction::Open
+                .map(|item| {
+                    if item.waiting {
+                        return None;
+                    }
+                    let (action, repo) = match &item.decision {
+                        sentinel::triage::Decision::Open { route } => {
+                            (sentinel::explain::PlannedAction::Open, route.repo)
                         },
-                        sentinel::triage::Decision::Comment { .. } => {
-                            sentinel::explain::PlannedAction::Comment
+                        sentinel::triage::Decision::Comment { entry, .. } => {
+                            (sentinel::explain::PlannedAction::Comment, entry.repo())
                         },
-                        sentinel::triage::Decision::Reopen { .. } => {
-                            sentinel::explain::PlannedAction::Reopen
+                        sentinel::triage::Decision::Reopen { entry, .. } => {
+                            (sentinel::explain::PlannedAction::Reopen, entry.repo())
                         },
                         sentinel::triage::Decision::Keep { .. }
                         | sentinel::triage::Decision::Held(_) => return None,
                     };
-                    Some((item.finding, action))
+                    let audience = self.config.audience(item.finding, repo, visibilities.of(repo));
+                    audience.explained().then_some((action, audience))
                 })
                 .collect();
         let Some(model) = self.model.as_ref() else {
-            return vec![None; write_items.len()];
+            return nothing;
         };
-        if write_items.is_empty() {
-            return Vec::new();
+        if wanted.iter().all(Option::is_none) {
+            return nothing;
         }
         let can_call = {
             let mut budget = self.model_budget.lock().await;
             budget.clamp_limit(self.config.policy().max_model_calls_per_day());
             budget.can_call(now)
         };
-        let mcp_context = if can_call {
-            if let Some(mcp) = self.mcp.as_ref() {
+        if !can_call {
+            return nothing;
+        }
+        let private = wanted
+            .iter()
+            .flatten()
+            .any(|(_, audience)| *audience == sentinel::render::Audience::Private);
+        let everything = match self.mcp.as_ref().filter(|_| private) {
+            Some(mcp) => {
                 let (gathered, warnings) = mcp.gather_context().await;
                 for warning in warnings {
                     tracing::warn!(%warning, "sentinel MCP context warning");
                 }
                 gathered
-            } else {
-                sentinel::explain::McpContext::default()
-            }
-        } else {
-            return vec![None; write_items.len()];
+            },
+            None => sentinel::explain::McpContext::default(),
         };
+        let nothing_else = sentinel::explain::McpContext::default();
 
         let mut packets = Vec::new();
-        let mut slots = Vec::with_capacity(write_items.len());
+        let mut slots = Vec::with_capacity(wanted.len());
         {
             let mut budget = self.model_budget.lock().await;
-            for (finding, action) in write_items {
-                if budget.try_reserve(now) {
-                    packets.push(sentinel::explain::EvidencePacket::build(
-                        finding,
-                        action,
-                        self.config.policy().grafana_url(),
-                        self.config.policy().garimpo_url(),
-                        now,
-                        &mcp_context,
-                    ));
-                    slots.push(true);
-                } else {
+            for (item, wanted) in plan.items().iter().zip(wanted) {
+                let Some((action, audience)) = wanted.filter(|_| budget.try_reserve(now)) else {
                     slots.push(false);
-                }
+                    continue;
+                };
+                let mcp_context = if audience == sentinel::render::Audience::Private {
+                    &everything
+                } else {
+                    &nothing_else
+                };
+                packets.push(sentinel::explain::EvidencePacket::build(
+                    item.finding,
+                    action,
+                    self.config.policy().grafana_url(),
+                    self.config.policy().garimpo_url(),
+                    now,
+                    mcp_context,
+                ));
+                slots.push(true);
             }
         }
         let allowed_hosts =
@@ -364,50 +394,71 @@ impl SentinelRuntime {
     pub async fn run_sweep(
         &self,
         pool: &database::Pool,
+        trigger: features::sentinel::Trigger,
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let Ok(sweep_guard) = self.sweep_lock.try_lock() else {
-            return Err(features::sentinel::SweepError::AlreadyRunning);
+        let outcome = match self.sweep_lock.try_lock() {
+            Ok(sweep_guard) => {
+                let sweep = self.run_sweep_locked(pool, trigger);
+                let result = tokio::time::timeout(SWEEP_TIMEOUT, sweep).await;
+                drop(sweep_guard);
+                result.unwrap_or(Err(features::sentinel::SweepError::TimedOut))
+            },
+            Err(_) => Err(features::sentinel::SweepError::AlreadyRunning),
         };
-        let result = match tokio::time::timeout(SWEEP_TIMEOUT, self.run_sweep_locked(pool)).await {
-            Ok(outcome) => outcome,
-            Err(_) => Err(features::sentinel::SweepError::TimedOut),
-        };
-        drop(sweep_guard);
-        result
+        features::metrics::record_sentinel_sweep(trigger, &outcome);
+        outcome
     }
 
     async fn run_sweep_locked(
         &self,
         pool: &database::Pool,
+        trigger: features::sentinel::Trigger,
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
-        let (now, tracked) = features::sentinel::load_tracked_findings(pool)
-            .await
-            .map_err(features::sentinel::SweepError::Database)?;
+        let features::sentinel::SweepHistory { now, control, tracked, suggested, explained_at } =
+            features::sentinel::load_history(pool)
+                .await
+                .map_err(features::sentinel::SweepError::Database)?;
+        if control.paused() {
+            return Err(features::sentinel::SweepError::Paused);
+        }
+        let slow_due = control
+            .slow_swept_at
+            .is_none_or(|at| now - at >= features::sentinel::suggestions::SLOW_SWEEP_EVERY);
+        let slow = slow_due || trigger == features::sentinel::Trigger::Person;
+        if let Some(configured) = &self.configured {
+            configured.model_budget.lock().await.learn(explained_at, now);
+        }
         let config = self.configured.as_ref().map(|configured| &*configured.config);
-        let loaded = features::sentinel::signals::load(pool, config, true)
+        let scope = if slow {
+            features::sentinel::signals::Scope::All
+        } else {
+            features::sentinel::signals::Scope::Fast
+        };
+        let loaded = features::sentinel::signals::load(pool, config, scope)
             .await
             .map_err(features::sentinel::SweepError::Ledger)?;
         let sources = self.connected_grafanas(&loaded.connections);
         let project_probes =
             crate::sentinel::sweep::observe_project_probes(loaded.project_probes, &sources, now);
-        let (mut observed, project_observed, ledger_result) =
-            if let Some(configured) = &self.configured {
-                let (observed, project_observed, ledger) = tokio::join!(
-                    crate::sentinel::sweep::observe(&configured.config, &configured.grafana, now),
-                    project_probes,
-                    crate::sentinel::sweep::fetch_ledger(
-                        &configured.config,
-                        &configured.github,
-                        configured.login.as_deref(),
-                        loaded.repos,
-                    ),
-                );
-                (observed, project_observed, Some(ledger))
-            } else {
-                let none =
-                    crate::sentinel::sweep::Observed { findings: Vec::new(), failures: Vec::new() };
-                (none, project_probes.await, None)
-            };
+        let (mut observed, project_observed, ledger_result) = if let Some(configured) =
+            &self.configured
+        {
+            let configured_probes =
+                crate::sentinel::sweep::observe(&configured.config, &configured.grafana, now, slow);
+            let (observed, project_observed, ledger) = tokio::join!(
+                configured_probes,
+                project_probes,
+                crate::sentinel::sweep::fetch_ledger(
+                    &configured.config,
+                    &configured.github,
+                    configured.login.as_deref(),
+                    loaded.repos,
+                ),
+            );
+            (observed, project_observed, Some(ledger))
+        } else {
+            (crate::sentinel::sweep::Observed::default(), project_probes.await, None)
+        };
         for (probe, error) in &project_observed.failures {
             tracing::warn!(probe = probe.as_str(), %error, "a project probe failed");
         }
@@ -418,25 +469,57 @@ impl SentinelRuntime {
 
         let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
         let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
-        let failed_probes = observed.failures.into_iter().map(|(probe, _)| probe).collect();
-        let coverage = features::sentinel::Coverage::Sweep { failed_probes, started_at: now };
+        let mut unswept_probes = observed.skipped;
+        unswept_probes.extend(loaded.skipped);
+        unswept_probes.extend(observed.failures.into_iter().map(|(probe, _)| probe));
+        let coverage = features::sentinel::Coverage::Sweep {
+            unswept_probes: unswept_probes.clone(),
+            started_at: now,
+            slow,
+        };
         let input = match self.configured.as_ref().zip(ledger_result) {
             Some((configured, ledger)) => {
                 let (_, repo_ledgers) = ledger
                     .map_err(|error| features::sentinel::SweepError::Ledger(error.to_string()))?;
+                let history = sentinel::triage::History {
+                    tracked: &tracked,
+                    suggested: &suggested,
+                    unswept_probes: &unswept_probes,
+                };
+                let visibilities = &loaded.visibilities;
                 configured
-                    .prepare_plan(now, &observed.findings, &tracked, repo_ledgers, coverage)
+                    .prepare_plan(
+                        now,
+                        &observed.findings,
+                        history,
+                        visibilities,
+                        repo_ledgers,
+                        coverage,
+                    )
                     .await
             },
             None => plan_without_github(now, observed.findings, coverage),
         };
-        let features::sentinel::CommittedPlan { actions, tally } = pool
+        let committed = pool
             .write(async move |connection| {
                 features::sentinel::commit_plan(connection, &input).await
             })
             .await
             .map_err(features::sentinel::SweepError::Database)?;
-        Ok(features::sentinel::SweepSummary { findings_observed, probe_failures, tally, actions })
+        let features::sentinel::CommittedPlan { actions, tally, refusals } = match committed {
+            features::sentinel::CommitPlanOutcome::Committed(plan) => plan,
+            features::sentinel::CommitPlanOutcome::Paused => {
+                return Err(features::sentinel::SweepError::Paused);
+            },
+        };
+        Ok(features::sentinel::SweepSummary {
+            findings_observed,
+            probe_failures,
+            tally,
+            refusals,
+            slow,
+            actions,
+        })
     }
 
     fn connected_grafanas(
@@ -482,12 +565,19 @@ fn plan_without_github(
                     hold: sentinel::triage::Hold::NoGithub,
                     entry: None,
                 },
+                explained: false,
             })
             .collect(),
         quiet_items: Vec::new(),
         coverage,
         ledger_started_at: now,
-        max_opened_per_day: 0,
+        limits: sentinel::budget::Limits {
+            per_hour: 0,
+            per_day: 0,
+            per_repo_per_hour: 0,
+            per_repo_per_day: 0,
+        },
+        stale_after: time::Duration::DAY,
     }
 }
 
@@ -506,6 +596,6 @@ impl features::sentinel::SweepRunner for SentinelRuntime {
                 + 'a,
         >,
     > {
-        Box::pin(self.run_sweep(pool))
+        Box::pin(self.run_sweep(pool, features::sentinel::Trigger::Person))
     }
 }
