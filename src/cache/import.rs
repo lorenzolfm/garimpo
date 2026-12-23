@@ -3,8 +3,7 @@ use std::io::Read as _;
 use std::io::Write as _;
 
 pub const IMPORT_INPUT_PATHS_MAX: usize = 256;
-pub const IMPORT_CLOSURE_PATHS_MAX: usize = 65_536;
-const PATH_INFO_JSON_BYTES_MAX: usize = 64 * 1024 * 1024;
+pub const IMPORT_CLOSURE_PATHS_MAX: usize = nix_cache_core::CLOSURE_PATHS_MAX;
 const STDERR_BYTES_MAX: usize = 64 * 1024;
 const ZSTD_COMPRESSION_LEVEL: i32 = 3;
 const DUMP_BUFFER_BYTES: usize = 64 * 1024;
@@ -29,52 +28,29 @@ pub struct ImportSummary {
     pub skipped: usize,
 }
 
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawPathInfo {
-    path: Option<String>,
-    nar_hash: String,
-    nar_size: u64,
-    #[serde(default)]
-    references: Vec<String>,
-    deriver: Option<String>,
-    #[serde(default)]
-    signatures: Vec<String>,
-    ca: Option<String>,
-}
-
-fn convert_raw_path_info(
-    store_path_raw: String,
-    raw: RawPathInfo,
+fn convert_parsed_path_info(
+    parsed: nix_cache_core::ParsedPathInfo,
 ) -> Result<LocalPathInfo, String> {
-    let store_path = database::types::nix_cache::NixStorePath::parse(store_path_raw)
+    let store_path = database::types::nix_cache::NixStorePath::parse(parsed.store_path)
         .map_err(|error| format!("invalid store path: {error}"))?;
-    let nar_sha256 = features::nix_cache::parse_nix_sha256(&raw.nar_hash)
-        .map_err(|error| format!("{store_path}: invalid narHash: {error}"))?;
-    if raw.nar_size > features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX {
-        return Err(format!(
-            "{store_path}: narSize {} exceeds maximum {}",
-            raw.nar_size,
-            features::nix_cache::CACHE_NAR_UNCOMPRESSED_BYTES_MAX
-        ));
-    }
-    let nar_size_i64 =
-        i64::try_from(raw.nar_size).map_err(|_| format!("{store_path}: narSize overflows i64"))?;
+    let nar_sha256 = database::types::Sha256Digest::from(parsed.nar_sha256);
+    let nar_size_i64 = i64::try_from(parsed.nar_size)
+        .map_err(|_| format!("{store_path}: narSize overflows i64"))?;
     let nar_size = database::types::PositiveBigint::try_from(nar_size_i64)
         .map_err(|_| format!("{store_path}: narSize must be positive"))?;
-    let references = database::types::nix_cache::NixReferences::parse_and_sort(raw.references)
+    let references = database::types::nix_cache::NixReferences::parse_and_sort(parsed.references)
         .map_err(|error| format!("{store_path}: invalid references: {error}"))?;
-    let deriver = match raw.deriver.as_deref() {
-        None | Some("" | "unknown-deriver") => None,
+    let deriver = match parsed.deriver {
+        None => None,
         Some(value) => Some(
-            database::types::nix_cache::NixDeriverName::from_store_path_or_basename(value)
+            database::types::nix_cache::NixDeriverName::parse(&value)
                 .map_err(|error| format!("{store_path}: invalid deriver {value:?}: {error}"))?,
         ),
     };
-    let signatures = database::types::nix_cache::NixSignatures::parse(raw.signatures)
+    let signatures = database::types::nix_cache::NixSignatures::parse(parsed.signatures)
         .map_err(|error| format!("{store_path}: invalid signatures: {error}"))?;
-    let ca = match raw.ca.as_deref() {
-        None | Some("") => None,
+    let ca = match parsed.ca {
+        None => None,
         Some(value) => Some(
             database::types::nix_cache::NixCa::parse(value)
                 .map_err(|error| format!("{store_path}: invalid ca: {error}"))?,
@@ -84,60 +60,7 @@ fn convert_raw_path_info(
 }
 
 pub fn parse_path_info_json(bytes: &[u8]) -> Result<Vec<LocalPathInfo>, String> {
-    if bytes.len() > PATH_INFO_JSON_BYTES_MAX {
-        return Err(format!("nix path-info output exceeded {PATH_INFO_JSON_BYTES_MAX} bytes"));
-    }
-    let value: serde_json::Value =
-        serde_json::from_slice(bytes).map_err(|error| format!("nix path-info JSON: {error}"))?;
-    let mut entries = Vec::new();
-    match value {
-        serde_json::Value::Object(map) => {
-            if map.len() > IMPORT_CLOSURE_PATHS_MAX {
-                return Err(format!(
-                    "closure has {} paths, exceeding maximum {IMPORT_CLOSURE_PATHS_MAX}",
-                    map.len()
-                ));
-            }
-            for (path_key, item) in map {
-                if item.is_null() {
-                    return Err(format!(
-                        "store path {path_key} is not valid in the local Nix store"
-                    ));
-                }
-                let raw: RawPathInfo = serde_json::from_value(item)
-                    .map_err(|error| format!("nix path-info entry for {path_key}: {error}"))?;
-                if let Some(embedded_path) = &raw.path
-                    && embedded_path != &path_key
-                {
-                    return Err(format!(
-                        "nix path-info entry key {path_key} disagrees with path field \
-                         {embedded_path}"
-                    ));
-                }
-                entries.push(convert_raw_path_info(path_key, raw)?);
-            }
-        },
-        serde_json::Value::Array(array) => {
-            if array.len() > IMPORT_CLOSURE_PATHS_MAX {
-                return Err(format!(
-                    "closure has {} paths, exceeding maximum {IMPORT_CLOSURE_PATHS_MAX}",
-                    array.len()
-                ));
-            }
-            for item in array {
-                let raw: RawPathInfo = serde_json::from_value(item)
-                    .map_err(|error| format!("nix path-info array entry: {error}"))?;
-                let path = raw
-                    .path
-                    .clone()
-                    .ok_or_else(|| "nix path-info array entry missing 'path'".to_owned())?;
-                entries.push(convert_raw_path_info(path, raw)?);
-            }
-        },
-        _ => return Err("nix path-info JSON must be an object or array".to_owned()),
-    }
-    entries.sort_by(|left, right| left.store_path.cmp(&right.store_path));
-    Ok(entries)
+    nix_cache_core::parse_path_info_json(bytes)?.into_iter().map(convert_parsed_path_info).collect()
 }
 
 fn read_bounded_bytes(
@@ -226,10 +149,13 @@ fn query_local_closure(paths: &[String]) -> Result<Vec<LocalPathInfo>, String> {
         std::thread::spawn(move || read_bounded_bytes(stderr_pipe, STDERR_BYTES_MAX));
     let guard = SubprocessGuard::new(child, stderr_thread);
     let (stdout_bytes, stdout_truncated) =
-        read_bounded_bytes(stdout_pipe, PATH_INFO_JSON_BYTES_MAX)
+        read_bounded_bytes(stdout_pipe, nix_cache_core::PATH_INFO_JSON_BYTES_MAX)
             .map_err(|error| format!("reading nix path-info stdout: {error}"))?;
     if stdout_truncated {
-        return Err(format!("nix path-info output exceeded {PATH_INFO_JSON_BYTES_MAX} bytes"));
+        return Err(format!(
+            "nix path-info output exceeded {} bytes",
+            nix_cache_core::PATH_INFO_JSON_BYTES_MAX
+        ));
     }
     let (status, stderr_text) =
         guard.wait_and_collect().map_err(|error| format!("waiting for nix path-info: {error}"))?;
@@ -237,46 +163,6 @@ fn query_local_closure(paths: &[String]) -> Result<Vec<LocalPathInfo>, String> {
         return Err(format!("nix path-info exited with {status}: {stderr_text}"));
     }
     parse_path_info_json(&stdout_bytes)
-}
-
-struct HashingFileWriter {
-    file: std::fs::File,
-    hasher: sha2::Sha256,
-    written: u64,
-    max_bytes: u64,
-}
-
-impl HashingFileWriter {
-    fn new(file: std::fs::File, max_bytes: u64) -> Self {
-        Self { file, hasher: sha2::Sha256::new(), written: 0, max_bytes }
-    }
-
-    fn finish(self) -> Result<(database::types::Sha256Digest, u64), std::io::Error> {
-        self.file.sync_all()?;
-        let digest: [u8; database::types::SHA256_BYTES] = self.hasher.finalize().into();
-        Ok((database::types::Sha256Digest::from(digest), self.written))
-    }
-}
-
-impl std::io::Write for HashingFileWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let count = u64::try_from(buf.len()).unwrap_or(u64::MAX);
-        let next = self.written.saturating_add(count);
-        if next > self.max_bytes {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "compressed NAR exceeds maximum allowed size",
-            ));
-        }
-        self.file.write_all(buf)?;
-        self.hasher.update(buf);
-        self.written = next;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.file.flush()
-    }
 }
 
 fn dump_and_compress_nar(
@@ -328,7 +214,8 @@ fn dump_and_compress_into_file(
         std::thread::spawn(move || read_bounded_bytes(stderr_pipe, STDERR_BYTES_MAX));
     let guard = SubprocessGuard::new(child, stderr_thread);
 
-    let writer = HashingFileWriter::new(temp_file, features::nix_cache::CACHE_NAR_BYTES_MAX);
+    let writer =
+        nix_cache_core::HashingWriter::new(temp_file, features::nix_cache::CACHE_NAR_BYTES_MAX);
     let mut encoder = zstd::stream::write::Encoder::new(writer, ZSTD_COMPRESSION_LEVEL)
         .map_err(|error| format!("{}: initializing zstd encoder: {error}", info.store_path))?;
 
@@ -376,9 +263,12 @@ fn dump_and_compress_into_file(
     let hashing_writer = encoder
         .finish()
         .map_err(|error| format!("{}: finalizing zstd stream: {error}", info.store_path))?;
-    let (file_sha256, compressed_bytes) = hashing_writer
+    let (file, file_digest, compressed_bytes) = hashing_writer
         .finish()
+        .map_err(|error| format!("{}: flushing compressed NAR: {error}", info.store_path))?;
+    file.sync_all()
         .map_err(|error| format!("{}: syncing compressed NAR: {error}", info.store_path))?;
+    let file_sha256 = database::types::Sha256Digest::from(file_digest);
 
     let (status, stderr_text) = guard.wait_and_collect().map_err(|error| {
         format!("{}: waiting for nix store dump-path: {error}", info.store_path)

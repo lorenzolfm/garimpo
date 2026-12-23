@@ -489,6 +489,7 @@ dependencies = [
  "diesel",
  "diesel-async",
  "doctest_macros",
+ "nix_cache_core",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -783,6 +784,7 @@ dependencies = [
  "getrandom 0.4.3",
  "indexmap",
  "integrations",
+ "nix_cache_core",
  "opentelemetry",
  "opentelemetry_sdk",
  "password",
@@ -946,6 +948,7 @@ dependencies = [
  "http",
  "http-body",
  "libfuzzer-sys",
+ "nix_cache_core",
  "opentelemetry",
  "opentelemetry_sdk",
  "p256",
@@ -993,6 +996,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "integrations",
+ "nix_cache_core",
  "opentelemetry",
  "opentelemetry-proto",
  "opentelemetry_sdk",
@@ -1080,6 +1084,7 @@ dependencies = [
  "base64",
  "ed25519-dalek",
  "json_logging",
+ "nix_cache_core",
  "project_config",
  "prost",
  "prost-types",
@@ -1594,6 +1599,16 @@ name = "multimap"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1d87ecb2933e8aeadb3e3a02b828fed80a7528047e68b4f424523a0981a3a084"
+
+[[package]]
+name = "nix_cache_core"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "sha2",
+]
 
 [[package]]
 name = "num-conv"

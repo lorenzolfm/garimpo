@@ -1,12 +1,12 @@
 <script lang="ts">
-  import { enhance } from "$app/forms";
   import {
     Button,
-    HiddenInput,
     SectionHeading,
     SegmentedToggle,
+    StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
+  import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunDag from "$lib/components/RunDag.svelte";
   import RunWaterfall from "$lib/components/RunWaterfall.svelte";
   import { buildDagLiveOverlay, buildDagTopology, lineageForJob } from "$lib/run-dag";
@@ -21,7 +21,7 @@
     type WaterfallTimeline,
   } from "$lib/run-waterfall";
   import { isRerunnableJob, jobStatusBadge, type JobView, type RunView } from "$lib/runs";
-  import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
+  import { STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
     run: RunView;
@@ -73,20 +73,13 @@
         : undefined),
   );
   const dagOverlay = $derived(buildDagLiveOverlay(dagTopology, resolvedLiveTimings));
-  const rerunnableNode = $derived.by(() => {
-    if (selectedJobId === null || run.state === "succeeded") {
-      return null;
-    }
-    const node = dagTopology.nodeById.get(selectedJobId);
-    return node !== undefined && isRerunnableJob(node.job.state) ? node : null;
-  });
-  const rerunningNode = $derived(
-    rerunning?.kind === "job" && rerunning.id === rerunnableNode?.job.id ? rerunning : null,
-  );
   const activeFocusJobId = $derived(hoveredJobId ?? selectedJobId);
   const lineage = $derived(lineageForJob(dagTopology, activeFocusJobId));
   const focusedNode = $derived(
     activeFocusJobId !== null ? (dagTopology.nodeById.get(activeFocusJobId) ?? null) : null,
+  );
+  const selectedNode = $derived(
+    selectedJobId !== null ? (dagTopology.nodeById.get(selectedJobId) ?? null) : null,
   );
   const hasMultipleStages = $derived(
     dagTopology.columns.length > 1 || dagTopology.edges.length > 0,
@@ -166,89 +159,6 @@
     </div>
   </div>
 
-  {#if rerunnableNode !== null}
-    {@const job = rerunnableNode.job}
-    {@const { tone: selectedTone, label: selectedLabel } = jobStatusBadge(job)}
-    <div
-      data-docked-rerun-bar
-      class="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b
-             border-border-subtle bg-surface-header/40 px-4 py-2.5"
-    >
-      <div class="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 font-mono text-xs">
-        <span
-          aria-hidden="true"
-          class={["h-2 w-2 shrink-0 rounded-full", STATUS_DOT_CLASSES[selectedTone]]}
-        ></span>
-        <span class="text-fg-muted">Selected:</span>
-        <span title={job.name} class="truncate font-semibold text-fg-primary">{job.name}</span>
-        <span aria-hidden="true" class="text-fg-muted">·</span>
-        <span class={STATUS_TEXT_CLASSES[selectedTone]}>{selectedLabel}</span>
-        {#if job.exitCode !== null && job.state === "failed"}
-          <span aria-hidden="true" class="text-fg-muted">·</span>
-          <span class={STATUS_TEXT_CLASSES[selectedTone]}>exit {job.exitCode}</span>
-        {/if}
-        {#if hasMultipleStages}
-          <span aria-hidden="true" class="text-fg-muted">·</span>
-          <span class="text-fg-muted">
-            {rerunnableNode.upstreamIds.size} upstream,
-            {rerunnableNode.downstreamIds.size} downstream
-          </span>
-        {/if}
-      </div>
-
-      <div class="flex shrink-0 flex-wrap items-center gap-2">
-        <form
-          method="POST"
-          action="?/rerun"
-          use:enhance={submitRerun(() => ({
-            kind: "job",
-            id: job.id,
-            name: job.name,
-            includeDownstream: false,
-          }))}
-        >
-          <HiddenInput name="jobId" value={job.id} />
-          <HiddenInput name="includeDownstream" value="false" />
-          <Button
-            type="submit"
-            variant="secondary"
-            size="sm"
-            disabled={rerunning !== null}
-            aria-label={`Rerun ${job.name}`}
-            class="min-h-8 font-mono text-xs whitespace-nowrap"
-          >
-            {rerunningNode?.includeDownstream === false ? "Rerunning…" : "Rerun"}
-          </Button>
-        </form>
-        {#if rerunnableNode.downstreamIds.size > 0}
-          <form
-            method="POST"
-            action="?/rerun"
-            use:enhance={submitRerun(() => ({
-              kind: "job",
-              id: job.id,
-              name: job.name,
-              includeDownstream: true,
-            }))}
-          >
-            <HiddenInput name="jobId" value={job.id} />
-            <HiddenInput name="includeDownstream" value="true" />
-            <Button
-              type="submit"
-              variant="warning"
-              size="sm"
-              disabled={rerunning !== null}
-              aria-label={`Rerun ${job.name} with downstream`}
-              class="min-h-8 font-mono text-xs whitespace-nowrap"
-            >
-              {rerunningNode?.includeDownstream === true ? "Rerunning…" : "Rerun with downstream"}
-            </Button>
-          </form>
-        {/if}
-      </div>
-    </div>
-  {/if}
-
   <div class="border-b border-border-subtle bg-surface-header/40 px-4 py-2 lg:hidden">
     <SegmentedToggle
       label="Pipeline view"
@@ -268,16 +178,18 @@
 
   <div class="grid grid-cols-1 lg:grid-cols-2 lg:divide-x lg:divide-border-subtle">
     <div class={mobileTab === "dag" ? "block" : "hidden lg:block"}>
-      <RunDag
-        topology={dagTopology}
-        overlay={dagOverlay}
-        {selectedJobId}
-        {relatedJobIds}
-        {criticalPathActive}
-        {onSelectJob}
-        onHoverJob={handleHoverJob}
-        {onAnnounce}
-      />
+      {#key run.id}
+        <RunDag
+          topology={dagTopology}
+          overlay={dagOverlay}
+          {selectedJobId}
+          {relatedJobIds}
+          {criticalPathActive}
+          {onSelectJob}
+          onHoverJob={handleHoverJob}
+          {onAnnounce}
+        />
+      {/key}
     </div>
     <div class={mobileTab === "timeline" ? "block" : "hidden lg:block"}>
       {#key run.id}
@@ -298,4 +210,57 @@
       {/key}
     </div>
   </div>
+
+  {#if selectedNode !== null}
+    {@const selectedJob = selectedNode.job}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
+    <div
+      data-split-view-action-bar
+      class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle
+             bg-surface-header/60 px-4 py-2.5"
+    >
+      <div class="flex min-w-0 flex-wrap items-center gap-2.5">
+        <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
+          {selectedJob.name}
+        </span>
+        <StatusBadge
+          tone={selectedJobBadge.tone}
+          label={selectedJobBadge.label}
+          size="sm"
+          live={false}
+        />
+        {#if selectedJob.exitCode !== null && selectedJob.state === "failed"}
+          <span class={["font-mono text-xs", STATUS_TEXT_CLASSES[selectedJobBadge.tone]]}>
+            exit {selectedJob.exitCode}
+          </span>
+        {/if}
+        {#if hasMultipleStages}
+          <span class="font-mono text-xs text-fg-muted">
+            {selectedNode.upstreamIds.size} upstream, {selectedNode.downstreamIds.size} downstream
+          </span>
+        {/if}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2">
+        <Button
+          type="button"
+          variant="secondary"
+          size="sm"
+          class="min-h-9 whitespace-nowrap"
+          onclick={() => onJumpToJob(selectedJob, "waterfall")}
+        >
+          Jump to logs
+        </Button>
+
+        {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
+          <JobRerunActions
+            job={selectedJob}
+            hasDownstream={selectedNode.downstreamIds.size > 0}
+            {rerunning}
+            {submitRerun}
+          />
+        {/if}
+      </div>
+    </div>
+  {/if}
 </SurfaceCard>

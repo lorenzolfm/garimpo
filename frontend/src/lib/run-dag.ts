@@ -1,4 +1,10 @@
 import { formatDuration } from "$lib/format";
+import { assertInvariant } from "$lib/invariant";
+import {
+  groupJobsByMatrixPrefix,
+  type MatrixGroupRollup,
+  type MatrixJobItem,
+} from "$lib/run-matrix-groups";
 import { computeJobTimings, type JobTiming, type RunJobTimings } from "$lib/run-waterfall";
 import type { JobView, RunView } from "$lib/runs";
 
@@ -11,9 +17,26 @@ export type StaticDagNode = {
   readonly downstreamIds: ReadonlySet<string>;
 };
 
+export type StaticDagGroupChild = {
+  readonly node: StaticDagNode;
+  readonly displayName: string;
+};
+
+export type StaticDagGroupEntry = {
+  readonly kind: "group";
+  readonly id: string;
+  readonly family: string;
+  readonly nodes: readonly [StaticDagGroupChild, ...StaticDagGroupChild[]];
+  readonly rollup: MatrixGroupRollup;
+};
+
+export type StaticDagColumnEntry =
+  { readonly kind: "single"; readonly node: StaticDagNode } | StaticDagGroupEntry;
+
 export type StaticDagColumn = {
   readonly index: number;
   readonly nodes: readonly StaticDagNode[];
+  readonly entries: readonly StaticDagColumnEntry[];
 };
 
 export type StaticDagEdge = {
@@ -26,6 +49,22 @@ export type StaticDagEdge = {
   readonly toRow: number;
   readonly isFailurePropagation: boolean;
 };
+
+export type StaticResolvedDagEdge = {
+  readonly id: string;
+  readonly fromAnchorId: string;
+  readonly toAnchorId: string;
+  readonly fromColumn: number;
+  readonly fromRow: number;
+  readonly toColumn: number;
+  readonly toRow: number;
+  readonly isFailurePropagation: boolean;
+  readonly edges: readonly StaticDagEdge[];
+};
+
+export type StaticDagFocusItem =
+  | { readonly kind: "group"; readonly id: string; readonly entry: StaticDagGroupEntry }
+  | { readonly kind: "node"; readonly id: string; readonly node: StaticDagNode };
 
 export type DagTopology = {
   readonly columns: readonly StaticDagColumn[];
@@ -63,9 +102,26 @@ export type DagNode = {
   downstreamIds: ReadonlySet<string>;
 };
 
+export type DagGroupChild = {
+  readonly node: DagNode;
+  readonly displayName: string;
+};
+
+export type DagGroupEntry = {
+  readonly kind: "group";
+  readonly id: string;
+  readonly family: string;
+  readonly nodes: readonly [DagGroupChild, ...DagGroupChild[]];
+  readonly rollup: MatrixGroupRollup;
+  readonly onCriticalPath: boolean;
+};
+
+export type DagColumnEntry = { readonly kind: "single"; readonly node: DagNode } | DagGroupEntry;
+
 export type DagColumn = {
   index: number;
   nodes: DagNode[];
+  entries: DagColumnEntry[];
 };
 
 export type DagEdge = {
@@ -79,6 +135,23 @@ export type DagEdge = {
   onCriticalPath: boolean;
   isFailurePropagation: boolean;
 };
+
+export type ResolvedDagEdge = {
+  readonly id: string;
+  readonly fromAnchorId: string;
+  readonly toAnchorId: string;
+  readonly fromColumn: number;
+  readonly fromRow: number;
+  readonly toColumn: number;
+  readonly toRow: number;
+  readonly onCriticalPath: boolean;
+  readonly isFailurePropagation: boolean;
+  readonly edges: readonly DagEdge[];
+};
+
+export type DagFocusItem =
+  | { readonly kind: "group"; readonly id: string; readonly entry: DagGroupEntry }
+  | { readonly kind: "node"; readonly id: string; readonly node: DagNode };
 
 export type JobLineage = {
   focusedId: string;
@@ -107,14 +180,6 @@ type LineageGraph = {
       readonly downstreamIds: ReadonlySet<string>;
     }
   >;
-};
-
-type NavigableDag = {
-  readonly columns: readonly {
-    readonly nodes: readonly { readonly job: JobView }[];
-  }[];
-  readonly nodes: readonly { readonly job: JobView }[];
-  readonly nodeById: ReadonlyMap<string, { readonly column: number; readonly row: number }>;
 };
 
 const ZERO_TIMING: JobTiming = { waitMs: null, execMs: null, totalMs: 0 };
@@ -279,6 +344,12 @@ function contributesToCriticalPath(job: JobView, timing: JobTiming): boolean {
   return true;
 }
 
+function requireNode<T>(nodeById: ReadonlyMap<string, T>, jobId: string): T {
+  const node = nodeById.get(jobId);
+  assertInvariant(node !== undefined, `DAG has no node for job ${jobId}`);
+  return node;
+}
+
 export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
   if (jobs.length === 0) {
     return {
@@ -333,7 +404,28 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
       nodeById.set(job.id, node);
       return node;
     });
-    return { index: colIndex, nodes: colNodes };
+    const entries = groupJobsByMatrixPrefix(colJobs).map((grouped): StaticDagColumnEntry => {
+      if (grouped.kind === "single") {
+        return { kind: "single", node: requireNode(nodeById, grouped.job.id) };
+      }
+      const [firstItem, ...restItems] = grouped.items;
+      const toChild = (item: MatrixJobItem): StaticDagGroupChild => ({
+        node: requireNode(nodeById, item.job.id),
+        displayName: item.displayName,
+      });
+      const children: StaticDagGroupEntry["nodes"] = [
+        toChild(firstItem),
+        ...restItems.map(toChild),
+      ];
+      return {
+        kind: "group",
+        id: `group:${colIndex}:${grouped.family}`,
+        family: grouped.family,
+        nodes: children,
+        rollup: grouped.rollup,
+      };
+    });
+    return { index: colIndex, nodes: colNodes, entries };
   });
 
   const edges: StaticDagEdge[] = [];
@@ -515,7 +607,26 @@ export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): 
       nodeById.set(staticNode.job.id, node);
       return node;
     });
-    return { index: column.index, nodes: colNodes };
+    const entries: DagColumnEntry[] = column.entries.map((entry): DagColumnEntry => {
+      if (entry.kind === "single") {
+        return { kind: "single", node: requireNode(nodeById, entry.node.job.id) };
+      }
+      const [firstChild, ...restChildren] = entry.nodes;
+      const toChild = (child: StaticDagGroupChild): DagGroupChild => ({
+        node: requireNode(nodeById, child.node.job.id),
+        displayName: child.displayName,
+      });
+      const children: DagGroupEntry["nodes"] = [toChild(firstChild), ...restChildren.map(toChild)];
+      return {
+        kind: "group",
+        id: entry.id,
+        family: entry.family,
+        nodes: children,
+        rollup: entry.rollup,
+        onCriticalPath: children.some((child) => child.node.onCriticalPath),
+      };
+    });
+    return { index: column.index, nodes: colNodes, entries };
   });
 
   const edges: DagEdge[] = topology.edges.map((edge) => ({
@@ -559,46 +670,154 @@ export function lineageForJob(dag: LineageGraph, jobId: string | null): JobLinea
   };
 }
 
-export function nextDagNodeId(dag: NavigableDag, currentJobId: string, key: string): string | null {
-  const current = dag.nodeById.get(currentJobId);
-  if (current === undefined || dag.nodes.length === 0) {
+type EdgeBundlingGraph<TEdge extends StaticDagEdge> = {
+  readonly columns: readonly {
+    readonly entries: readonly (
+      | { readonly kind: "single" }
+      | {
+          readonly kind: "group";
+          readonly id: string;
+          readonly nodes: readonly { readonly node: { readonly job: JobView } }[];
+        }
+    )[];
+  }[];
+  readonly edges: readonly TEdge[];
+};
+
+function bundleDagEdges<TEdge extends StaticDagEdge>(
+  graph: EdgeBundlingGraph<TEdge>,
+  collapsedGroupIds: ReadonlySet<string>,
+): Map<string, { fromAnchorId: string; toAnchorId: string; edges: [TEdge, ...TEdge[]] }> {
+  const anchorByJobId = new Map<string, string>();
+  for (const column of graph.columns) {
+    for (const entry of column.entries) {
+      if (entry.kind === "group" && collapsedGroupIds.has(entry.id)) {
+        for (const child of entry.nodes) {
+          anchorByJobId.set(child.node.job.id, entry.id);
+        }
+      }
+    }
+  }
+
+  const bundles = new Map<
+    string,
+    { fromAnchorId: string; toAnchorId: string; edges: [TEdge, ...TEdge[]] }
+  >();
+  for (const edge of graph.edges) {
+    const fromAnchorId = anchorByJobId.get(edge.fromJobId) ?? edge.fromJobId;
+    const toAnchorId = anchorByJobId.get(edge.toJobId) ?? edge.toJobId;
+    assertInvariant(fromAnchorId !== toAnchorId, `edge ${edge.id} stays inside one anchor`);
+    const id = `${fromAnchorId}->${toAnchorId}`;
+    const bundle = bundles.get(id);
+    if (bundle === undefined) {
+      bundles.set(id, { fromAnchorId, toAnchorId, edges: [edge] });
+    } else {
+      bundle.edges.push(edge);
+    }
+  }
+  return bundles;
+}
+
+export function resolveStaticDagEdges(
+  topology: DagTopology,
+  collapsedGroupIds: ReadonlySet<string>,
+): StaticResolvedDagEdge[] {
+  const bundles = bundleDagEdges(topology, collapsedGroupIds);
+  return Array.from(bundles, ([id, { fromAnchorId, toAnchorId, edges }]) => ({
+    id,
+    fromAnchorId,
+    toAnchorId,
+    fromColumn: edges[0].fromColumn,
+    fromRow: edges[0].fromRow,
+    toColumn: edges[0].toColumn,
+    toRow: edges[0].toRow,
+    isFailurePropagation: edges.some((edge) => edge.isFailurePropagation),
+    edges,
+  }));
+}
+
+export function resolveDagEdges(
+  dag: RunDag,
+  collapsedGroupIds: ReadonlySet<string>,
+): ResolvedDagEdge[] {
+  const bundles = bundleDagEdges(dag, collapsedGroupIds);
+  return Array.from(bundles, ([id, { fromAnchorId, toAnchorId, edges }]) => ({
+    id,
+    fromAnchorId,
+    toAnchorId,
+    fromColumn: edges[0].fromColumn,
+    fromRow: edges[0].fromRow,
+    toColumn: edges[0].toColumn,
+    toRow: edges[0].toRow,
+    onCriticalPath: edges.some((edge) => edge.onCriticalPath),
+    isFailurePropagation: edges.some((edge) => edge.isFailurePropagation),
+    edges,
+  }));
+}
+
+export function buildVisibleDagFocusColumns(
+  dag: RunDag,
+  collapsedGroupIds: ReadonlySet<string>,
+): DagFocusItem[][];
+export function buildVisibleDagFocusColumns(
+  dag: DagTopology,
+  collapsedGroupIds: ReadonlySet<string>,
+): StaticDagFocusItem[][];
+export function buildVisibleDagFocusColumns(
+  dag: RunDag | DagTopology,
+  collapsedGroupIds: ReadonlySet<string>,
+): (DagFocusItem | StaticDagFocusItem)[][] {
+  return dag.columns.map((column) =>
+    column.entries.flatMap((entry): (DagFocusItem | StaticDagFocusItem)[] => {
+      if (entry.kind === "single") {
+        return [
+          { kind: "node", id: entry.node.job.id, node: entry.node } as
+            DagFocusItem | StaticDagFocusItem,
+        ];
+      }
+      const group = { kind: "group", id: entry.id, entry } as DagFocusItem | StaticDagFocusItem;
+      if (collapsedGroupIds.has(entry.id)) {
+        return [group];
+      }
+      return [
+        group,
+        ...entry.nodes.map(
+          ({ node }) =>
+            ({ kind: "node", id: node.job.id, node }) as DagFocusItem | StaticDagFocusItem,
+        ),
+      ];
+    }),
+  );
+}
+
+export function nextDagFocusId(
+  columns: readonly (readonly { readonly id: string }[])[],
+  currentFocusId: string,
+  key: string,
+): string | null {
+  const columnIndex = columns.findIndex((items) =>
+    items.some((item) => item.id === currentFocusId),
+  );
+  if (columnIndex === -1) {
     return null;
   }
-  const currentCol = dag.columns[current.column];
-  if (currentCol === undefined) {
-    return null;
-  }
+  const column = columns[columnIndex];
+  const rowIndex = column.findIndex((item) => item.id === currentFocusId);
+  const idInColumn = (target: readonly { readonly id: string }[] | undefined): string =>
+    target?.[Math.min(rowIndex, target.length - 1)]?.id ?? currentFocusId;
   switch (key) {
-    case "ArrowDown": {
-      const nextRow = Math.min(currentCol.nodes.length - 1, current.row + 1);
-      return currentCol.nodes[nextRow]?.job.id ?? null;
-    }
-    case "ArrowUp": {
-      const prevRow = Math.max(0, current.row - 1);
-      return currentCol.nodes[prevRow]?.job.id ?? null;
-    }
-    case "ArrowRight": {
-      const nextCol = dag.columns[current.column + 1];
-      if (nextCol === undefined || nextCol.nodes.length === 0) {
-        return currentJobId;
-      }
-      const targetRow = Math.min(current.row, nextCol.nodes.length - 1);
-      return nextCol.nodes[targetRow]?.job.id ?? null;
-    }
-    case "ArrowLeft": {
-      const prevCol = dag.columns[current.column - 1];
-      if (prevCol === undefined || prevCol.nodes.length === 0) {
-        return currentJobId;
-      }
-      const targetRow = Math.min(current.row, prevCol.nodes.length - 1);
-      return prevCol.nodes[targetRow]?.job.id ?? null;
-    }
+    case "ArrowDown":
+      return column[rowIndex + 1]?.id ?? currentFocusId;
+    case "ArrowUp":
+      return column[rowIndex - 1]?.id ?? currentFocusId;
+    case "ArrowRight":
+      return idInColumn(columns[columnIndex + 1]);
+    case "ArrowLeft":
+      return idInColumn(columns[columnIndex - 1]);
     case "Home":
-      return dag.columns[0]?.nodes[0]?.job.id ?? null;
-    case "End": {
-      const lastCol = dag.columns[dag.columns.length - 1];
-      return lastCol?.nodes[lastCol.nodes.length - 1]?.job.id ?? null;
-    }
+      return columns[0]?.[0]?.id ?? null;
+    case "End":
+      return columns.at(-1)?.at(-1)?.id ?? null;
     default:
       return null;
   }

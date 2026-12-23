@@ -16,6 +16,7 @@
   import DispatchRunModal, {
     type DispatchRunProject,
   } from "$lib/components/DispatchRunModal.svelte";
+  import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
@@ -1974,31 +1975,12 @@
                 <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
               </Button>
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
-                <form
-                  method="POST"
-                  action="?/rerun"
-                  use:enhance={submitRerun(() => ({
-                    kind: "job",
-                    id: selectedJob.id,
-                    name: selectedJob.name,
-                    includeDownstream: true,
-                  }))}
-                >
-                  <HiddenInput name="jobId" value={selectedJob.id} />
-                  <HiddenInput name="includeDownstream" value="true" />
-                  <Button
-                    type="submit"
-                    variant="warning"
-                    size="sm"
-                    disabled={rerunning !== null}
-                    aria-label={`Rerun job ${selectedJob.name}`}
-                    class="min-h-9"
-                  >
-                    {rerunning?.kind === "job" && rerunning.id === selectedJob.id
-                      ? "Rerunning…"
-                      : "Rerun job"}
-                  </Button>
-                </form>
+                <JobRerunActions
+                  job={selectedJob}
+                  hasDownstream={jobs.some((job) => job.dependsOn?.includes(selectedJob.name))}
+                  {rerunning}
+                  {submitRerun}
+                />
               {/if}
             </div>
           </header>

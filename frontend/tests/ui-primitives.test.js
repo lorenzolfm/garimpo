@@ -102,7 +102,10 @@ describe("native control semantics", () => {
       props: { label: "Custom expiry", type: "datetime-local", value: "2026-12-20T12:00" },
     });
     assert.match(input.body, /<label for="([^"]+)"[^>]*>.*Name.*<\/label>.*<input\b[^>]*id="\1"/s);
-    assert.match(select.body, /<label for="([^"]+)"[^>]*>State<\/label>.*<select\b[^>]*id="\1"/s);
+    assert.match(
+      select.body,
+      /<label for="([^"]+)"[^>]*>.*State.*<\/label>.*<select\b[^>]*id="\1"/s,
+    );
     assert.match(
       textarea.body,
       /<label for="([^"]+)"[^>]*>.*Secret value.*<\/label>.*<textarea\b[^>]*id="\1"/s,
