@@ -7,11 +7,15 @@ import {
   parseMaxConcurrency,
   parsePairingTtlSeconds,
   resolveWorkerServerUrlWithStatus,
+  type CacheMachinesLoadState,
+  type WorkerView,
 } from "$lib/machines";
 import {
+  cacheMachineInventoryView,
   createPairingToken,
   grpcCode,
   grpcProblem,
+  listCacheMachines,
   listWorkers,
   parseId,
   revokeWorker,
@@ -21,6 +25,25 @@ import {
 import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+async function loadWorkers(): Promise<{ workers: WorkerView[]; problem: string | null }> {
+  try {
+    const workers = await listWorkers();
+    return { workers: workers.map(workerView), problem: null };
+  } catch (caught) {
+    console.error("ListWorkers failed:", caught);
+    return { workers: [], problem: grpcProblem(caught) };
+  }
+}
+
+async function loadCacheMachines(): Promise<CacheMachinesLoadState> {
+  try {
+    return { kind: "loaded", inventory: cacheMachineInventoryView(await listCacheMachines()) };
+  } catch (caught) {
+    console.error("ListCacheMachines failed:", caught);
+    return { kind: "error", problem: grpcProblem(caught) };
+  }
+}
 
 export const load: PageServerLoad = async ({ depends, url }) => {
   depends("garimpo:machines");
@@ -47,18 +70,11 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     );
   }
   const workerServerUrl = workerServerResolution.url;
-  try {
-    const workers = await listWorkers();
-    return {
-      controls,
-      workerServerUrl,
-      workers: workers.map(workerView),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListWorkers failed:", caught);
-    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
-  }
+  const [workersState, cacheMachinesState] = await Promise.all([
+    loadWorkers(),
+    loadCacheMachines(),
+  ]);
+  return { controls, workerServerUrl, ...workersState, cacheMachinesState };
 };
 
 function text(form: FormData, name: string): string {

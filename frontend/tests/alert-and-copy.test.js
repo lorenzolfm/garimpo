@@ -5,6 +5,11 @@ import { createServer } from "vite";
 const TAG_SCAN_STEPS_MAX = 4096;
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -680,7 +685,14 @@ describe("CopyButton state machine and async controller", () => {
 describe("route status message live regions", () => {
   it("announces polled errors on /machines and /runs with role=alert", () => {
     const machines = render(machinesPage, {
-      props: { data: { pageTitle: "Machines", problem: "gRPC unavailable", workers: [] } },
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: "gRPC unavailable",
+          workers: [],
+        },
+      },
     });
     assertAlertBannerContaining(machines.body, "Could not list machines: gRPC unavailable");
 

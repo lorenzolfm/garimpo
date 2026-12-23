@@ -4,6 +4,11 @@ import { createServer } from "vite";
 
 const EXTRACTED_ELEMENTS_MAX = 64;
 
+const NO_PUBLISHERS = {
+  kind: /** @type {const} */ ("loaded"),
+  inventory: { machines: [], machinesMax: 64, usedBytes: "0", maxBytes: "10737418240" },
+};
+
 /** @type {import("vite").ViteDevServer | undefined} */
 let vite;
 /** @type {typeof import("svelte/server").render} */
@@ -283,6 +288,7 @@ describe("operational contrast and target sizes", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [

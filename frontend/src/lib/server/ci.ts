@@ -8,7 +8,15 @@ import type {
   InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type { CodeRuleView, OwnerBudgetName, PairingTokenView, WorkerView } from "$lib/machines";
+import type {
+  CacheMachineInventoryView,
+  CacheMachineView,
+  CodeRuleView,
+  OwnerBudgetName,
+  PairingTokenView,
+  WorkerView,
+} from "$lib/machines";
+import { parseMachineKey } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -57,8 +65,10 @@ import {
   type DispatchInputSpec,
   type GetProjectPerformanceResponse,
   type GetRunResponse,
+  type ListCacheMachinesResponse,
   type ListRunsResponse,
   type ListUndeclaredReposResponse,
+  type RegisteredCacheMachine,
 } from "$lib/proto/garimpo/v1/control";
 import type {
   Insight,
@@ -623,6 +633,11 @@ export async function listWorkers(): Promise<Worker[]> {
   return response.workers;
 }
 
+export async function listCacheMachines(): Promise<ListCacheMachinesResponse> {
+  const client = control();
+  return unary(client, client.listCacheMachines, {});
+}
+
 function codeRuleInput(rule: CodeRuleView) {
   switch (rule.kind) {
     case "any-run":
@@ -874,6 +889,34 @@ export function workerView(worker: Worker): WorkerView {
     acceptingWork: worker.acceptingWork,
     lastHeartbeatAt: iso(worker.lastHeartbeatAt),
     revokedAt: iso(worker.revokedAt),
+  };
+}
+
+export function cacheMachineView(machine: RegisteredCacheMachine): CacheMachineView {
+  const registeredAt = iso(machine.registeredAt);
+  invariant(registeredAt !== null, `Cache machine ${machine.id} has no registration time`);
+  return {
+    id: machine.id.toString(),
+    name: machine.name,
+    publicKey: machine.publicKey,
+    keyName: parseMachineKey(machine.publicKey).keyName,
+    registeredAt,
+    revokedAt: iso(machine.revokedAt),
+  };
+}
+
+export function cacheMachineInventoryView(
+  response: ListCacheMachinesResponse,
+): CacheMachineInventoryView {
+  invariant(
+    response.machines.length <= response.machinesMax,
+    "ListCacheMachines returned more machines than its maximum",
+  );
+  return {
+    machines: response.machines.map(cacheMachineView),
+    machinesMax: response.machinesMax,
+    usedBytes: response.machineBytesUsed.toString(),
+    maxBytes: response.machineBytesMax.toString(),
   };
 }
 
