@@ -7,7 +7,6 @@ import {
   type ProjectObservability,
   type ProjectProbe,
 } from "$lib/proto/garimpo/v1/observability";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   OBSERVABILITY_SERVICE_NAMES_MAX,
   OBSERVABILITY_WINDOW_SECONDS_MAX,
@@ -39,10 +38,7 @@ import {
   unary,
 } from "$lib/server/grpc";
 import { feedTypeFromProto } from "$lib/server/data-sources";
-
-function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
-}
+import { iso } from "$lib/server/proto";
 
 export function probeKindFromProto(kind: ProjectProbeKind): ProjectProbeKindName {
   switch (kind) {

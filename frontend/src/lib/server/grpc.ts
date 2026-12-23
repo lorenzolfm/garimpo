@@ -7,6 +7,7 @@ import {
   makeBackendConnectedStatus,
   makeBackendErrorStatus,
 } from "$lib/backend-status";
+import { assertInvariant as invariant } from "$lib/invariant";
 import { AdminServiceClient } from "$lib/proto/garimpo/admin/v1/admin.grpc-client";
 import { ControlServiceClient } from "$lib/proto/garimpo/v1/control.grpc-client";
 import { DataSourcesServiceClient } from "$lib/proto/garimpo/v1/data_sources.grpc-client";
@@ -111,11 +112,7 @@ let projectAnalysesClient: ProjectAnalysisServiceClient | undefined;
 let loopsClient: LoopsServiceClient | undefined;
 let adminClient: AdminServiceClient | undefined;
 
-export function invariant(condition: unknown, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
+export { invariant };
 
 invariant(
   Number.isInteger(STATUS_CHECK_TIMEOUT_MS) &&

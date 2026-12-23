@@ -1,4 +1,5 @@
 import type { StatusTone } from "$lib/components/ui";
+import { assertInvariant, assertNever } from "./invariant.ts";
 
 export type WorkerStatusName = "online" | "gated" | "offline" | "draining" | "revoked" | "unknown";
 
@@ -498,16 +499,6 @@ export type WorkerServerUrlResolution =
       readonly source: "fallback";
       readonly rejectedReason: string | null;
     };
-
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
-function assertNever(value: never, context: string): never {
-  throw new Error(`Invariant violation: unexpected ${context}: ${String(value)}`);
-}
 
 function assertValidOnboardingPreset(preset: OnboardingPreset): OnboardingPreset {
   switch (preset) {
