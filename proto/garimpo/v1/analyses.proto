@@ -258,6 +258,16 @@ message AnalystEvidence {
   double observed_value = 9;
 }
 
+message AnalystDatabaseEvidence {
+  string result_id = 1;
+  optional string saved_query = 2;
+  string query = 3;
+  google.protobuf.Timestamp asked_at = 4;
+  optional string column = 5;
+  double cited_value = 6;
+  double observed_value = 7;
+}
+
 message AnalystInsight {
   string public_id = 1;
   ProjectProbeSeverity severity = 2;
@@ -266,6 +276,7 @@ message AnalystInsight {
   string action = 5;
   repeated AnalystEvidence evidence = 6;
   google.protobuf.Timestamp created_at = 7;
+  repeated AnalystDatabaseEvidence database_evidence = 8;
 }
 
 message AnalysisRejection {

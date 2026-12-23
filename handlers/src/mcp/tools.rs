@@ -15,6 +15,7 @@ pub(crate) enum ToolKind {
     ListInsights,
     GetProjectObservability,
     Signal(crate::mcp::signals::SignalTool),
+    Integration(crate::mcp::integrations::IntegrationTool),
     Write(features::mcp::WriteTool),
 }
 
@@ -31,11 +32,14 @@ impl ToolKind {
                 Some(database::types::loops::LoopRead::Signals)
             },
             Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects | Self::ListWorkers | Self::Write(_) => None,
+            Self::ListProjects | Self::ListWorkers | Self::Integration(_) | Self::Write(_) => None,
         }
     }
 
     pub(crate) fn refusal(self, caller: Caller) -> Option<&'static str> {
+        if caller.loop_reads.is_some() && matches!(self, Self::Integration(_)) {
+            return Some("a loop may not read integrations");
+        }
         if let (Some(reads), Some(read)) = (caller.loop_reads, self.read())
             && !reads.allows(read)
         {
@@ -51,7 +55,7 @@ impl ToolKind {
         let analyst = matches!(scope, database::types::mcp::McpTokenScope::Analyst);
         match self {
             Self::Write(_) if !scope.writes() => Some("active write scope required"),
-            Self::Signal(_) if !analyst => Some("analyst scope required"),
+            Self::Signal(_) | Self::Integration(_) if !analyst => Some("analyst scope required"),
             Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
             _ => None,
         }
@@ -83,6 +87,14 @@ const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> To
 
 const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Signal(tool), name, summary: crate::mcp::signals::summary(tool) }
+}
+
+const fn integration_tool(
+    tool: crate::mcp::integrations::IntegrationTool,
+    name: &'static str,
+) -> ToolSpec {
+    let summary = crate::mcp::integrations::summary(tool);
+    ToolSpec { kind: ToolKind::Integration(tool), name, summary }
 }
 
 pub(crate) const TOOLS: &[ToolSpec] = &[
@@ -163,6 +175,12 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
     signal_tool(crate::mcp::signals::SignalTool::QueryMetrics, "query_metrics"),
     signal_tool(crate::mcp::signals::SignalTool::QueryLogs, "query_logs"),
     signal_tool(crate::mcp::signals::SignalTool::QueryTraces, "query_traces"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::List, "list_integrations"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::RunSavedQuery, "run_saved_query"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::QueryDatabase, "query_database"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::ReadGithub, "read_github"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::ReadPage, "read_page"),
+    integration_tool(crate::mcp::integrations::IntegrationTool::AuditPage, "audit_page"),
     write_tool(
         features::mcp::WriteTool::TriggerRun,
         "Start CI for a trusted GitHub push using a project slug or UUIDv7 and branch or full SHA.",
@@ -230,6 +248,7 @@ fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
+        ToolKind::Integration(tool) => crate::mcp::integrations::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
             features::mcp::WriteTool::TriggerRun => serde_json::json!({
                 "type": "object",
@@ -1961,6 +1980,30 @@ pub(crate) async fn execute(
     token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
     kind: ToolKind,
     raw_arguments: serde_json::Value,
+) -> Result<crate::mcp::integrations::Output, ToolCallError> {
+    if let ToolKind::Integration(tool) = kind {
+        if kind.refusal(Caller::of(token)).is_some() {
+            return Err(ToolCallError::Forbidden);
+        }
+        let arguments = object_arguments(raw_arguments)?;
+        return crate::mcp::integrations::execute(state, token, tool, arguments).await;
+    }
+    execute_json(state, token, kind, raw_arguments).await.map(Into::into)
+}
+
+fn object_arguments(raw: serde_json::Value) -> Result<serde_json::Value, ToolCallError> {
+    match raw {
+        serde_json::Value::Null => Ok(serde_json::json!({})),
+        other @ serde_json::Value::Object(_) => Ok(other),
+        _ => Err(ToolCallError::InvalidArguments("arguments must be a JSON object".to_owned())),
+    }
+}
+
+async fn execute_json(
+    state: &crate::mcp::McpState,
+    token: &database::queries::mcp_tokens::AuthenticatedMcpToken,
+    kind: ToolKind,
+    raw_arguments: serde_json::Value,
 ) -> Result<serde_json::Value, ToolCallError> {
     let pool = &state.database;
     if let ToolKind::Write(tool) = kind {
@@ -1969,17 +2012,10 @@ pub(crate) async fn execute(
     if kind.refusal(Caller::of(token)).is_some() {
         return Err(ToolCallError::Forbidden);
     }
-    let arguments = match raw_arguments {
-        serde_json::Value::Null => serde_json::json!({}),
-        other @ serde_json::Value::Object(_) => other,
-        _ => {
-            return Err(ToolCallError::InvalidArguments(
-                "arguments must be a JSON object".to_owned(),
-            ));
-        },
-    };
+    let arguments = object_arguments(raw_arguments)?;
     match kind {
         ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
+        ToolKind::Integration(_) => unreachable!("integrations dispatched before reads"),
         ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {

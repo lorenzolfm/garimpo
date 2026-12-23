@@ -301,6 +301,14 @@
                       (<Timestamp iso={cited.windowStart} /> to <Timestamp iso={cited.windowEnd} />)
                     </li>
                   {/each}
+                  {#each insight.databaseEvidence as cited, index (index)}
+                    <li class="font-mono break-all">
+                      {cited.column ?? "rows"} = {measured.format(cited.observedValue)}, cited as
+                      {measured.format(cited.citedValue)}:
+                      {cited.savedQuery ? `${cited.savedQuery}: ` : ""}{cited.query}
+                      (<Timestamp iso={cited.askedAt} />)
+                    </li>
+                  {/each}
                 </ul>
                 <div class="flex flex-wrap items-center gap-3 pt-0.5">
                   {#if onTrackInsight}

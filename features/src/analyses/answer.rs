@@ -56,6 +56,23 @@ pub struct Insight {
     pub summary: String,
     pub action: String,
     pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub database_evidence: Vec<DatabaseEvidence>,
+}
+
+impl Insight {
+    #[must_use]
+    pub const fn cited(&self) -> usize {
+        self.evidence.len() + self.database_evidence.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseEvidence {
+    pub result_id: String,
+    pub column: Option<String>,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -274,7 +291,7 @@ pub fn parse(
             if investigated.insights.len() > INSIGHTS_MAX {
                 return Err(InvalidAnswer("the result has more than 8 insights"));
             }
-            if investigated.insights.iter().any(|insight| insight.evidence.len() > EVIDENCE_MAX) {
+            if investigated.insights.iter().any(|insight| insight.cited() > EVIDENCE_MAX) {
                 return Err(InvalidAnswer("an insight has more than 8 pieces of evidence"));
             }
             Ok(Answer::Investigated(investigated))
@@ -606,7 +623,10 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
                     "insights": { "type": "array", "maxItems": INSIGHTS_MAX, "items": {
                         "type": "object",
                         "additionalProperties": false,
-                        "required": ["severity", "title", "summary", "action", "evidence"],
+                        "required": [
+                            "severity", "title", "summary", "action", "evidence",
+                            "database_evidence"
+                        ],
                         "properties": {
                             "severity": { "type": "string", "enum": severities },
                             "title": { "type": "string" },
@@ -616,6 +636,22 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
                                 "type": "array",
                                 "maxItems": EVIDENCE_MAX,
                                 "items": evidence_schema()
+                            },
+                            "database_evidence": {
+                                "type": "array",
+                                "maxItems": EVIDENCE_MAX,
+                                "items": {
+                                    "type": "object",
+                                    "additionalProperties": false,
+                                    "required": ["result_id", "column", "value"],
+                                    "properties": {
+                                        "result_id": { "type": "string" },
+                                        "column": {
+                                            "anyOf": [{ "type": "null" }, { "type": "string" }]
+                                        },
+                                        "value": { "type": "number" }
+                                    }
+                                }
                             }
                         }
                     } }

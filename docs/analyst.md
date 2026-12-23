@@ -37,8 +37,9 @@ tokens. A disabled project is never analyzed.
 Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
 reads signals, and pausing it cancels its open run and revokes the token.
 
-**What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
-attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:
+**What the agent reads goes to the harness's provider.** That includes job logs, log lines, span
+attributes, and what the project's [integrations](integrations.md) allow. garimpo masks secrets of
+known shapes first. This catches accidents and isn't a boundary:
 a secret of an unknown shape passes.
 
 ### Budgets
@@ -63,6 +64,9 @@ Each attempt gets its own `analyst` [MCP token](mcp.md#analyst-tokens), bound to
 expires one minute after the run's deadline. For a loop, garimpo also refuses the tools outside what
 the loop may read. garimpo revokes it as soon as the attempt ends, so an old
 attempt can't keep reading.
+
+One tool call can take up to 3 minutes. The runner sets that limit because Claude Code drops a call
+to a remote server after one minute, and [a website audit](integrations.md) can take two.
 
 ## Verification
 
@@ -249,7 +253,7 @@ The environment is cleared too. Only `HOME`,
 | --- | --- |
 | `--tools ""` | No shell, file or web tool |
 | `--strict-mcp-config`, `--mcp-config` | garimpo is the only MCP server |
-| `--allowedTools` | Only garimpo's read and signal tools |
+| `--allowedTools` | Only garimpo's read, signal and integration tools |
 | `--permission-mode dontAsk`, `--permission-prompts none` | Anything else is refused |
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |

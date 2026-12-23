@@ -371,6 +371,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
                   summary: "Three 5m windows exceeded 6%.",
                   action: "Increase DB_POOL_MAX_CONNS to 32.",
                   evidence: [],
+                  databaseEvidence: [],
                 },
               ],
               rejections: [],

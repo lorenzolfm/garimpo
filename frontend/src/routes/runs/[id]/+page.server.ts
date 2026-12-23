@@ -20,6 +20,8 @@ import {
   runJobViews,
   runView,
 } from "$lib/server/ci";
+import { normalizeDefaultBranch } from "$lib/projects";
+import { handleManualRunAction } from "$lib/server/dispatch";
 import { handleCreateInsightAction } from "$lib/server/insights";
 import { mutationReports } from "$lib/server/mutants";
 import { getRunFuzzSummary } from "$lib/server/fuzz";
@@ -105,8 +107,11 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
         project === undefined
           ? null
           : {
+              id: project.id.toString(),
               slug: project.slug,
               repository: `${project.githubOwner}/${project.githubRepo}`,
+              defaultBranch: normalizeDefaultBranch(project.defaultBranch),
+              enabled: project.enabled,
               mode: projectMode(project.mode),
             },
     };
@@ -123,6 +128,10 @@ export const load: PageServerLoad = async ({ locals, params, url }) => {
 };
 
 export const actions: Actions = {
+  run: async ({ locals, request }) => {
+    const session = requireAuthenticatedSession(locals);
+    return handleManualRunAction(session.token, request);
+  },
   cancel: async ({ locals, params }) => {
     const session = requireAuthenticatedSession(locals);
     const runId = parseId(params.id);

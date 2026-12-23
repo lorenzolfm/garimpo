@@ -40,40 +40,6 @@ export function scrollToProjectTab(
   rail.scrollTo({ left, behavior });
 }
 
-export interface HorizontalScrollMetrics {
-  scrollLeft: number;
-  clientWidth: number;
-  scrollWidth: number;
-}
-
-export interface HorizontalScrollFades {
-  showStartFade: boolean;
-  showEndFade: boolean;
-}
-
-const SCROLL_FADE_EPSILON_PX = 1;
-
-export function computeHorizontalScrollFades(
-  metrics: HorizontalScrollMetrics,
-  epsilon: number = SCROLL_FADE_EPSILON_PX,
-): HorizontalScrollFades {
-  const { scrollLeft, clientWidth, scrollWidth } = metrics;
-  if (
-    !Number.isFinite(scrollLeft) ||
-    !Number.isFinite(clientWidth) ||
-    !Number.isFinite(scrollWidth) ||
-    clientWidth <= 0 ||
-    scrollWidth <= clientWidth + epsilon
-  ) {
-    return { showStartFade: false, showEndFade: false };
-  }
-
-  return {
-    showStartFade: scrollLeft > epsilon,
-    showEndFade: scrollLeft + clientWidth < scrollWidth - epsilon,
-  };
-}
-
 export function resolveTabScrollBehavior(
   prefersReducedMotion: boolean,
   isInitialLoad: boolean,

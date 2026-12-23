@@ -147,6 +147,32 @@ export function pruneUnsetDispatchInputFormData(
   }
 }
 
+export function shouldOpenDispatchModal(
+  dispatchInputs: readonly DispatchInputSpecView[] | null | undefined,
+  defaultBranch: string,
+  enteredBranch: string,
+): boolean {
+  if ((dispatchInputs?.length ?? 0) > 0) {
+    return true;
+  }
+  const normalizedDefault = defaultBranch.trim();
+  const normalizedEntered = enteredBranch.trim();
+  return normalizedEntered.length > 0 && normalizedEntered !== normalizedDefault;
+}
+
+export function isDispatchBranchSynced(branch: string, loadedBranch: string | null): boolean {
+  const trimmed = branch.trim();
+  return trimmed.length > 0 && loadedBranch !== null && trimmed === loadedBranch;
+}
+
+export function branchFromRefName(refName: string): string | null {
+  const prefix = "refs/heads/";
+  if (!refName.startsWith(prefix) || refName.length === prefix.length) {
+    return null;
+  }
+  return refName.slice(prefix.length);
+}
+
 export type RunPriorityContext = Pick<
   RunView,
   "priority" | "trigger" | "prSenderIsBot" | "prPriorHumanPush"
@@ -278,6 +304,14 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
 }
 
 export type WaitGroup = { reason: string; names: string[] };
+
+const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
+
+export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
+  return queuedWaitJobs(jobs).some(
+    (job) => job.waitReason?.includes(CODE_RULE_WAIT_MARKER) === true,
+  );
+}
 
 export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
   const groups = new Map<string, string[]>();
@@ -468,6 +502,20 @@ export type RunsFilters = {
   actor: string | null;
   sha: string | null;
 };
+
+export type RunsTextFilters = Pick<RunsFilters, "branch" | "actor" | "sha">;
+export type RunsTextDrafts = Record<keyof RunsTextFilters, string>;
+export type PendingTextFilterFields = Record<keyof RunsTextFilters | "any", boolean>;
+
+export function pendingTextFilterFields(
+  drafts: RunsTextDrafts,
+  applied: RunsTextFilters,
+): PendingTextFilterFields {
+  const branch = normalizeBranchFilter(drafts.branch) !== applied.branch;
+  const actor = normalizeActorFilter(drafts.actor) !== applied.actor;
+  const sha = normalizeShaFilter(drafts.sha) !== applied.sha;
+  return { branch, actor, sha, any: branch || actor || sha };
+}
 
 const GIT_REF_REST_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const GITHUB_LOGIN_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;

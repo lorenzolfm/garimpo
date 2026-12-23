@@ -110,6 +110,8 @@ outside what the loop may read, on the server, so the prompt is not what enforce
 | `signals` | `list_signals`, `query_metrics`, `query_logs`, `query_traces`, `get_project_observability` |
 | `insights` | `list_insights` |
 
+No read covers a project's [integrations](../integrations.md), so a loop can't use their tools.
+
 A loop reads at least one of `runs`, `tests` and `signals`, because only those give evidence that
 garimpo can check. A loop with pages needs none of them: its evidence is the pages, which the runner
 opens itself. See [the design canvas](010-design-canvas.md) and

@@ -125,7 +125,11 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Insight(command)) => {
-            crate::commands::admin_insight(crate::environment::Settings::read()?, command).await?;
+            Box::pin(crate::commands::admin_insight(
+                crate::environment::Settings::read()?,
+                command,
+            ))
+            .await?;
             Ok(std::process::ExitCode::SUCCESS)
         },
         crate::commands::Command::Admin(crate::commands::AdminCommand::Cache(command)) => {
@@ -136,6 +140,9 @@ async fn main() -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
         crate::commands::Command::Sentinel(crate::commands::SentinelCommand::Sweep) => {
             let settings = crate::environment::SentinelSettings::read()?;
             Ok(crate::commands::sentinel_sweep(settings).await?)
+        },
+        crate::commands::Command::Integrations(command) => {
+            crate::commands::integrations(command, &mut std::io::stdout()).await
         },
     }
 }
@@ -154,6 +161,7 @@ async fn serve(
         grafana_webhook_secret,
         github_app,
         projects_file,
+        integrations_dir,
         sentinel,
         admin_hasher_slots,
         admin_error_floor,
@@ -214,6 +222,17 @@ async fn serve(
         std::sync::Arc::clone(&grafana_connector),
         std::sync::Arc::clone(&cipher),
     ));
+    let integration_configs = match &integrations_dir {
+        Some(directory) => crate::commands::load_integrations(directory)?,
+        None => features::integrations::Configs::default(),
+    };
+    let integration_source = features::integrations::Source {
+        configs: std::sync::Arc::new(integration_configs),
+        reader: std::sync::Arc::new(garimpo::integrations::Connector::new(
+            garimpo::github::client::SharedTls::new(ca_cert_file.as_deref()),
+            github_client.clone(),
+        )),
+    };
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -278,7 +297,8 @@ async fn serve(
             }),
             commit,
         })
-        .with_signals(grafana_connector.clone());
+        .with_signals(grafana_connector.clone())
+        .with_integrations(integration_source.clone());
     let cache_cipher = std::sync::Arc::clone(&cipher);
     let cache_store = match cache.as_ref() {
         Some(crate::environment::CacheSettings { dir, .. }) => {
@@ -360,6 +380,7 @@ async fn serve(
         sentinel_config,
         sentinel_sweeper: Some(sentinel_sweeper),
         signal_reader: Some(grafana_connector.clone()),
+        integrations: Some(integration_source),
         data_source_connector: grafana_connector,
         notification_sender,
         webhook_trusted_senders,

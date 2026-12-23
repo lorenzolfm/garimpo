@@ -136,7 +136,7 @@ export const actions = {
         values,
       });
     }
-    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
     if (!parsedRule.ok) {
       return fail(400, {
         action: "pair" as const,
@@ -305,7 +305,7 @@ export const actions = {
 
     const parsedSlots = parseMaxConcurrency(rawMaxConcurrency);
     const parsedLabels = parseLabelsInput(rawLabels);
-    const parsedRule = parseCodeRule(values.codeRule, values.codeProjects);
+    const parsedRule = parseCodeRule(values.codeRule, form.get("codeProjects"));
     if (!parsedSlots.ok || !parsedLabels.ok || !parsedRule.ok) {
       const fieldErrors = {
         maxConcurrency: parsedSlots.ok ? undefined : parsedSlots.problem,
