@@ -1,4 +1,7 @@
 import { FEED_TYPE_LABELS, type DataSourceView, type FeedTypeName } from "$lib/data-sources";
+import { isTrimmedUuid as isValidUuid } from "$lib/uuid";
+
+export { isValidUuid };
 
 export const KUBERNETES_NAMESPACE_MAX_BYTES = 63;
 export const OBSERVABILITY_SERVICE_NAME_MAX_BYTES = 128;
@@ -103,17 +106,12 @@ export interface ProbeValidationResult {
 const NAMESPACE_PATTERN = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 const SERVICE_NAME_PATTERN = /^[a-z0-9]([a-z0-9._-]{0,126}[a-z0-9])?$/;
 const PROBE_NAME_PATTERN = /^[a-z][a-z0-9-]{0,63}$/;
-const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/;
 const QUERY_CONTROL_CHAR_PATTERN = /[\x00-\x08\x0b-\x1f\x7f]/;
 const LOGQL_REGEX_SPECIAL = /[\\.+*?()|[\]{}^$]/g;
 
 export function utf8ByteLength(text: string): number {
   return new TextEncoder().encode(text).length;
-}
-
-export function isValidUuid(value: string): boolean {
-  return UUID_PATTERN.test(value.trim());
 }
 
 export function isValidKubernetesNamespace(value: string): boolean {

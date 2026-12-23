@@ -8,13 +8,7 @@ import type {
   InsightCardView,
   SweepInsightsResult,
 } from "$lib/insights";
-import type {
-  CodeRuleView,
-  OwnerBudgetName,
-  PairingTokenView,
-  WorkerStatusName,
-  WorkerView,
-} from "$lib/machines";
+import type { CodeRuleView, OwnerBudgetName, PairingTokenView, WorkerView } from "$lib/machines";
 import {
   NOTIFICATION_CHANNELS_PER_PROJECT_MAX,
   type NotificationChannelKindView,
@@ -93,7 +87,6 @@ import {
   JobState,
   NotificationChannelKind,
   NotificationDeliveryStatus,
-  ProjectMode,
   RunCancelReason,
   RunPriority,
   RunSender,
@@ -104,10 +97,8 @@ import {
   WorkerGateKind,
   WorkerOwnerBudget,
   WorkerOs,
-  WorkerStatus,
 } from "$lib/proto/garimpo/v1/types";
 import type { Duration } from "$lib/proto/google/protobuf/duration";
-import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import {
   InvalidResponseError,
   ServerConfigError,
@@ -120,6 +111,14 @@ import {
   runs,
   unary,
 } from "$lib/server/grpc";
+import {
+  enumName,
+  iso,
+  projectMode,
+  requireIso,
+  workerStatusName,
+  type ProjectModeName,
+} from "$lib/server/proto";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 
 const MANUAL_JOB_NAME = "nix-eval";
@@ -139,13 +138,14 @@ const BRANCH_PATTERN = /^[A-Za-z0-9._/-]{1,244}$/;
 const ACTOR_PATTERN = /^[A-Za-z0-9]([A-Za-z0-9-]{0,37}[A-Za-z0-9])?$/;
 const INT64_MAX = 9_223_372_036_854_775_807n;
 
-export function iso(timestamp: Timestamp | undefined): string | null {
-  return timestamp === undefined ? null : Timestamp.toDate(timestamp).toISOString();
+export { iso, projectMode, type ProjectModeName };
+
+function missingInsightTimestamp(field: string): Error {
+  return new Error(`insight response missing required timestamp '${field}'`);
 }
 
-function enumName(names: object, value: number): string {
-  const name: unknown = (names as Record<number, unknown>)[value];
-  return typeof name === "string" ? name.toLowerCase() : `unknown(${value})`;
+function missingNotificationChannelTimestamp(field: string): Error {
+  return new Error(`notification channel response missing required timestamp '${field}'`);
 }
 
 function runPriority(priority: RunPriority): RunView["priority"] {
@@ -803,23 +803,6 @@ function workerCapabilities(worker: Worker): string[] {
   return caps;
 }
 
-function workerStatusName(status: WorkerStatus): WorkerStatusName {
-  switch (status) {
-    case WorkerStatus.ONLINE:
-      return "online";
-    case WorkerStatus.GATED:
-      return "gated";
-    case WorkerStatus.OFFLINE:
-      return "offline";
-    case WorkerStatus.DRAINING:
-      return "draining";
-    case WorkerStatus.REVOKED:
-      return "revoked";
-    default:
-      return "unknown";
-  }
-}
-
 function ownerBudgetName(applies: WorkerOwnerBudget | undefined): OwnerBudgetName | null {
   switch (applies) {
     case WorkerOwnerBudget.AWAY:
@@ -894,24 +877,10 @@ export function workerView(worker: Worker): WorkerView {
   };
 }
 
-export type ProjectModeName = "gate" | "shadow";
-
 export type ProjectSummary = {
   slug: string;
   mode: ProjectModeName;
 };
-
-export function projectMode(mode: ProjectMode): ProjectModeName {
-  switch (mode) {
-    case ProjectMode.SHADOW:
-      return "shadow";
-    case ProjectMode.GATE:
-    case ProjectMode.UNSPECIFIED:
-      return "gate";
-    default:
-      throw new Error(`unexpected ProjectMode enum value: ${String(mode)}`);
-  }
-}
 
 export function mapProjectSummaries(
   projects: readonly Pick<Project, "id" | "slug" | "mode">[],
@@ -927,14 +896,6 @@ export function mapProjectSummaries(
     };
   }
   return summaries;
-}
-
-function requireIso(timestamp: Timestamp | undefined, field: string): string {
-  const value = iso(timestamp);
-  if (value === null) {
-    throw new Error(`insight response missing required timestamp '${field}'`);
-  }
-  return value;
 }
 
 function insightMetricName(metric: InsightMetric): InsightMetricName {
@@ -992,7 +953,11 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
       return {
         state: "tracking",
         githubIssueNumber: lifecycle.tracking.githubIssueNumber,
-        trackingStartedAt: requireIso(lifecycle.tracking.trackingStartedAt, "tracking_started_at"),
+        trackingStartedAt: requireIso(
+          lifecycle.tracking.trackingStartedAt,
+          "tracking_started_at",
+          missingInsightTimestamp,
+        ),
       };
     case "improved":
     case "noChange":
@@ -1015,13 +980,29 @@ function insightLifecycleView(lifecycle: Insight["lifecycle"]): InsightLifecycle
       return {
         state,
         githubIssueNumber: resolved.githubIssueNumber,
-        trackingStartedAt: requireIso(resolved.trackingStartedAt, "tracking_started_at"),
+        trackingStartedAt: requireIso(
+          resolved.trackingStartedAt,
+          "tracking_started_at",
+          missingInsightTimestamp,
+        ),
         evaluation: {
           resultValue: resolved.evaluation.resultValue,
-          windowStart: requireIso(resolved.evaluation.windowStart, "evaluation.window_start"),
-          windowEnd: requireIso(resolved.evaluation.windowEnd, "evaluation.window_end"),
+          windowStart: requireIso(
+            resolved.evaluation.windowStart,
+            "evaluation.window_start",
+            missingInsightTimestamp,
+          ),
+          windowEnd: requireIso(
+            resolved.evaluation.windowEnd,
+            "evaluation.window_end",
+            missingInsightTimestamp,
+          ),
           sampleCount: resolved.evaluation.sampleCount,
-          evaluatedAt: requireIso(resolved.evaluation.evaluatedAt, "evaluation.evaluated_at"),
+          evaluatedAt: requireIso(
+            resolved.evaluation.evaluatedAt,
+            "evaluation.evaluated_at",
+            missingInsightTimestamp,
+          ),
         },
       };
     }
@@ -1665,8 +1646,8 @@ function notificationChannelView(
     lastDeliveryStatus: notificationDeliveryStatusView(channel.lastDeliveryStatus),
     lastDeliveryHttpStatus: channel.lastDeliveryHttpStatus ?? null,
     lastDeliveryError: channel.lastDeliveryError ?? null,
-    createdAt: requireIso(channel.createdAt, "ProjectNotificationChannelMeta.createdAt"),
-    updatedAt: requireIso(channel.updatedAt, "ProjectNotificationChannelMeta.updatedAt"),
+    createdAt: requireIso(channel.createdAt, "created_at", missingNotificationChannelTimestamp),
+    updatedAt: requireIso(channel.updatedAt, "updated_at", missingNotificationChannelTimestamp),
   };
 }
 
