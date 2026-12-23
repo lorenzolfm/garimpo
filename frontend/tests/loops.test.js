@@ -116,6 +116,8 @@ before(async () => {
         return detail;
       case "CreateLoop":
         return { loopPublicId: loopId };
+      case "GetDesignScreen":
+        return { imageWebp: new Uint8Array([82, 73, 70, 70]) };
       default:
         return {};
     }
@@ -371,6 +373,165 @@ describe("suggestion", () => {
   });
 });
 
+const versionIds = ["01900000-0000-7000-8000-000000000011", "01900000-0000-7000-8000-000000000012"];
+const screenId = "01900000-0000-7000-8000-000000000021";
+const commentId = "01900000-0000-7000-8000-000000000031";
+
+function designed() {
+  const screens = [
+    { publicId: screenId, viewport: analyses.DesignViewport.DESKTOP, width: 1280, height: 900 },
+  ];
+  detail.runs = [];
+  detail.design = proto.Design.create({
+    pageUrl: "https://shop.example/pans",
+    capturedAt: at,
+    system: {
+      colors: [{ value: "#0050c8", uses: 9 }],
+      inconsistencies: ["The page draws a button in 4 ways."],
+    },
+    screens,
+    versions: versionIds.map((publicId, option) => ({
+      publicId,
+      option,
+      number: 1,
+      rationale: "The price comes first.",
+      improves: [proto.DesignGoal.CONVERSION],
+      html: '<h1 title="x">R$ 90</h1>',
+      css: "h1 { color: #0050c8 }",
+      accessible: option === 0,
+      findings:
+        option === 0
+          ? []
+          : [
+              {
+                check: proto.DesignCheck.CONTRAST,
+                blocks: true,
+                viewport: analyses.DesignViewport.MOBILE,
+                element: "<p.price>",
+                detail: "has a contrast of 2:1",
+              },
+            ],
+      screens,
+      comments: [
+        {
+          publicId: commentId,
+          viewport: analyses.DesignViewport.DESKTOP,
+          region: { left: 100, top: 0, width: 200, height: 50 },
+          body: "Bigger",
+        },
+      ],
+      issueTitle: `Design ${option}`,
+      issueBody: `Body of design ${option}`,
+      createdAt: at,
+    })),
+    versionsPerOptionMax: 8,
+  });
+  return detail.design;
+}
+
+describe("design canvas", () => {
+  it("shows the page and each version in a frame that can't run or reach anything", async () => {
+    designed();
+    detail.recommendedOption = 0;
+    const { status: code, body } = await page(suggestionPath);
+    assert.equal(code, 200);
+    assert.ok(body.includes(`src="${suggestionPath}/screens/${screenId}"`));
+    const frames = body.match(/<iframe.*?><\/iframe>/gs) ?? [];
+    assert.equal(frames.length, 2);
+    for (const frame of frames) {
+      assert.match(frame, /sandbox=""/);
+      assert.match(frame, /\sinert/);
+      assert.match(frame, /default-src 'none'/);
+      assert.doesNotMatch(frame, /allow-/);
+    }
+    assert.match(body, /4 ways/);
+    assert.match(body, /<textarea[^>]*name="body"[^>]*>\s*Body of design 0<\/textarea>/);
+    assert.match(body, new RegExp(`name="version"[^>]*value="${versionIds[0]}"`));
+  });
+
+  it("offers no start for an option whose versions all fail the checks", async () => {
+    designed();
+    detail.recommendedOption = 1;
+    const { body } = await page(suggestionPath);
+    assert.match(body, /No version of option 2 passes/);
+    assert.match(body, /<button[^>]*\sdisabled[^>]*>(?:\s|<!--[^>]*-->)*Start option 2/);
+  });
+
+  it("files the picked version", async () => {
+    designed();
+    const fields = /** @type {[string, string][]} */ ([
+      ["option", "0"],
+      ["version", versionIds[0]],
+      ["title", "Mine"],
+      ["body", "Edited"],
+    ]);
+    assert.equal((await submit(`${suggestionPath}?/start`, fields)).status, 200);
+    assert.equal(requestOf("StartSuggestion").designVersionPublicId, versionIds[0]);
+    fields[1][1] = "nope";
+    assert.equal((await submit(`${suggestionPath}?/start`, fields)).status, 400);
+  });
+
+  it("comments on a region, on the page, and refuses what isn't a region", async () => {
+    designed();
+    const comment = (/** @type {string} */ version, /** @type {string} */ region) =>
+      submit(`${suggestionPath}?/comment`, [
+        ["version", version],
+        ["viewport", "mobile"],
+        ["region", region],
+        ["comment", " Bigger "],
+      ]);
+    assert.equal((await comment(versionIds[0], "100,0,200,50")).status, 200);
+    const marked = requestOf("CommentOnDesign");
+    assert.deepEqual(
+      [marked.versionPublicId, marked.viewport, marked.body],
+      [versionIds[0], analyses.DesignViewport.MOBILE, "Bigger"],
+    );
+    assert.deepEqual(marked.region, {
+      left: 100,
+      top: 0,
+      width: 200,
+      height: 50,
+    });
+    calls = [];
+    await comment("", "");
+    const whole = requestOf("CommentOnDesign");
+    assert.deepEqual([whole.versionPublicId, whole.region], [undefined, undefined]);
+    calls = [];
+    for (const [version, region] of [
+      [versionIds[0], "1,2,3"],
+      [versionIds[0], "-1,0,10,10"],
+      ["x", ""],
+    ]) {
+      assert.equal((await comment(version, region)).status, 400);
+    }
+    assert.equal(requestOf("CommentOnDesign"), undefined);
+  });
+
+  it("asks for a revision and removes a comment", async () => {
+    const design = designed();
+    await submit(`${suggestionPath}?/revise`, [["version", versionIds[1]]]);
+    assert.equal(requestOf("ReviseDesign").versionPublicId, versionIds[1]);
+    await submit(`${suggestionPath}?/uncomment`, [["comment", commentId]]);
+    assert.equal(requestOf("RemoveDesignComment").commentPublicId, commentId);
+    design.revision = proto.LoopRun.create({
+      publicId: loopId,
+      trigger: analyses.AnalysisTrigger.MANUAL,
+      state: analyses.AnalysisState.QUEUED,
+    });
+    design.revisedVersionPublicId = versionIds[1];
+    assert.match((await page(suggestionPath)).body, /waits for an analyst runner with a browser/);
+  });
+
+  it("serves a screen as an image and nothing else", async () => {
+    const path = `${origin}${suggestionPath}/screens/${screenId}`;
+    const response = await fetch(path, { headers: { cookie: `garimpo_session=${token}` } });
+    assert.equal(response.headers.get("content-type"), "image/webp");
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+    assert.equal((await response.arrayBuffer()).byteLength, 4);
+    assert.equal((await fetch(path, { redirect: "manual" })).status, 303);
+  });
+});
+
 describe("loops of a project", () => {
   it("creates a loop and opens it", async () => {
     const fields = /** @type {[string, string][]} */ ([
@@ -391,6 +552,23 @@ describe("loops of a project", () => {
     assert.equal(settings.cadence, proto.LoopCadence.DAILY);
     assert.deepEqual(settings.reads, [proto.LoopRead.RUNS, proto.LoopRead.JOB_LOGS]);
     assert.equal(settings.tokensPerWeekMax, 5_000_000n);
+  });
+
+  it("needs nothing else to read when it has a page", async () => {
+    const fields = /** @type {[string, string][]} */ ([
+      ["name", "A better page"],
+      ["objective", "Make it clearer."],
+      ["cadence", "manual"],
+      ["runs_per_week_max", "20"],
+      ["tokens_per_week_max", "5000000"],
+      ["page_url", "http://shop.example/"],
+    ]);
+    const { result } = await fetchProjectAction("create", fields);
+    assert.match(JSON.stringify(result), /needs an https/);
+    fields[5][1] = "https://shop.example/";
+    await fetchProjectAction("create", fields);
+    const { settings } = requestOf("CreateLoop");
+    assert.deepEqual([settings.pageUrl, settings.reads], ["https://shop.example/", []]);
   });
 
   it("says what the week has used and why a loop can't run", async () => {

@@ -66,6 +66,7 @@ export const FAILURES: Partial<Record<AnalysisFailure, AnalysisFailureName>> = {
   [AnalysisFailure.TIMEOUT]: "timeout",
   [AnalysisFailure.LEASE_EXPIRED]: "lease_expired",
   [AnalysisFailure.VERIFICATION_UNAVAILABLE]: "verification_unavailable",
+  [AnalysisFailure.PAGE_UNREADABLE]: "page_unreadable",
 };
 
 export const REJECTIONS: Partial<Record<AnalysisRejectionReason, AnalysisRejectionName>> = {

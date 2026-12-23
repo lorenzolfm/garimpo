@@ -154,6 +154,51 @@ describe("runs helpers", () => {
     assert.equal(runsLib.formatWorkerLabel(null, names), null);
     assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
   });
+
+  it("formats compact priority badges and ranks", () => {
+    const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
+      runsLib.runPriorityBadge({ priority, trigger: "manual" });
+    assert.deepEqual(badge("high"), { tone: "warning", label: "High", title: "high priority" });
+    assert.deepEqual(badge("normal"), {
+      tone: "neutral",
+      label: "Normal",
+      title: "normal priority",
+    });
+    assert.deepEqual(badge("low"), { tone: "neutral", label: "Low", title: "low priority" });
+    assert.equal(badge(null), null);
+
+    assert.equal(runsLib.runPriorityRank("high"), 3);
+    assert.equal(runsLib.runPriorityRank("normal"), 2);
+    assert.equal(runsLib.runPriorityRank("low"), 1);
+    assert.equal(runsLib.runPriorityRank(null), 0);
+  });
+
+  it("resolves unified job status badges for replaced, deploy-wait, and regular states", () => {
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped", replacedByRunId: "4824" }), {
+      tone: "neutral",
+      label: "Replaced",
+    });
+    assert.deepEqual(
+      runsLib.jobStatusBadge({
+        state: "queued",
+        replacedByRunId: "4824",
+        waitsForDeployWorker: true,
+      }),
+      { tone: "neutral", label: "Replaced" },
+    );
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "queued", waitsForDeployWorker: true }), {
+      tone: "warning",
+      label: "Waiting for a deploy worker",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "skipped" }), {
+      tone: "neutral",
+      label: "Skipped",
+    });
+    assert.deepEqual(runsLib.jobStatusBadge({ state: "running" }), {
+      tone: "info",
+      label: "Running",
+    });
+  });
 });
 
 describe("markdown parser", () => {
@@ -283,6 +328,7 @@ describe("runs list page", () => {
       headSha: "a1b2c3d4e5f60000000000000000000000000000",
       actor: "lorenzolfm",
       state: "failed",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: "2026-12-13T10:00:02.000Z",
@@ -296,6 +342,7 @@ describe("runs list page", () => {
       headSha: "f0e1d2c3b4a50000000000000000000000000000",
       actor: "lorenzolfm",
       state: "succeeded",
+      priority: "normal",
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:00:01.000Z",
@@ -469,6 +516,8 @@ describe("runs list page", () => {
       headSha: "9f3a2c10e4b10000000000000000000000000000",
       actor: "dependabot[bot]",
       state: "held",
+      priority: "low",
+      prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T10:00:00.000Z",
       startedAt: null,
@@ -489,6 +538,8 @@ describe("runs list page", () => {
       headSha: "4c8d1f2a7e900000000000000000000000000000",
       actor: "dependabot[bot]",
       state: "succeeded",
+      priority: "normal",
+      prSenderIsBot: true,
       cancelReason: null,
       createdAt: "2026-12-13T09:00:00.000Z",
       startedAt: "2026-12-13T09:05:00.000Z",
@@ -531,26 +582,92 @@ describe("runs list page", () => {
     assert.ok(releasedRow, "expected previously held row #1841");
 
     const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(heldCells.length, 9);
-    assert.match(heldCells[7], /held 14m/);
+    assert.equal(heldCells.length, 10);
+    assert.match(heldCells[8], /held 14m/);
     assert.match(
-      heldCells[7],
+      heldCells[8],
       new RegExp(
         '<a[^>]*href="/runs/1842"[^>]*' +
           'title="A bot pushed this commit, so the run waits for a person to ask for it\\."[^>]*>' +
           "[\\s\\S]*?Needs release →[\\s\\S]*?</a>",
       ),
     );
-    assert.doesNotMatch(heldCells[7], /\b0s\b/);
-    assert.match(heldCells[8], /—/);
     assert.doesNotMatch(heldCells[8], /\b0s\b/);
+    assert.match(heldCells[9], /—/);
+    assert.doesNotMatch(heldCells[9], /\b0s\b/);
 
     const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(releasedCells.length, 9);
-    assert.match(releasedCells[7], /12s/);
-    assert.match(releasedCells[7], /held 5m/);
-    assert.doesNotMatch(releasedCells[7], /Needs release/);
-    assert.match(releasedCells[8], /2m 51s/);
+    assert.equal(releasedCells.length, 10);
+    assert.match(releasedCells[8], /12s/);
+    assert.match(releasedCells[8], /held 5m/);
+    assert.doesNotMatch(releasedCells[8], /Needs release/);
+    assert.match(releasedCells[9], /2m 51s/);
+  });
+
+  it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [
+            {
+              ...sampleRuns[0],
+              id: "418",
+              trigger: "push",
+              priority: "high",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "416",
+              trigger: "pull_request",
+              priority: "normal",
+              prSenderIsBot: false,
+              state: "pending",
+            },
+            {
+              ...sampleRuns[0],
+              id: "415",
+              trigger: "pull_request",
+              priority: "low",
+              prSenderIsBot: true,
+              actor: "dependabot[bot]",
+              state: "pending",
+            },
+            {
+              ...sampleRuns[1],
+              id: "414",
+              priority: null,
+            },
+          ],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate" },
+            2: { slug: "lune", mode: "gate" },
+          },
+          projects: [
+            { id: "1", slug: "garimpo" },
+            { id: "2", slug: "lune" },
+          ],
+          filters: {
+            projectId: null,
+            state: null,
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "complete" },
+          problem: null,
+        },
+      },
+    });
+
+    assert.match(body, /<th[^>]*>[\s\S]*?priority[\s\S]*?<\/th>/);
+    assert.match(body, /title="high priority \(push\)"[^>]*>[\s\S]*?High/);
+    assert.match(body, /title="normal priority \(human sender\)"[^>]*>[\s\S]*?Normal/);
+    assert.match(body, /title="low priority \(bot sender\)"[^>]*>[\s\S]*?Low/);
+    assert.match(body, /title="Pull request event sent by a bot"[^>]*>\s*bot\s*<\/span>/);
   });
 });
 
@@ -621,7 +738,6 @@ describe("run detail page", () => {
     ) =>
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: prSenderIsBot === false || prPriorHumanPush === true ? "normal" : "low",
         prSenderIsBot,
@@ -635,7 +751,6 @@ describe("run detail page", () => {
     assert.equal(
       runsLib.runPriorityLabel({
         ...baseRun,
-        supersededByRunId: null,
         trigger: "pull_request",
         priority: "normal",
         prSenderIsBot: true,
