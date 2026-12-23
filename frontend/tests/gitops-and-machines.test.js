@@ -19,16 +19,6 @@ let machinesActions;
 let control;
 /** @type {typeof import("../src/lib/projects").projectStatus} */
 let projectStatus;
-/** @type {typeof import("../src/lib/projects").createCopyController} */
-let createCopyController;
-/** @type {typeof import("../src/lib/projects").copyButtonLabel} */
-let copyButtonLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonAriaLabel} */
-let copyButtonAriaLabel;
-/** @type {typeof import("../src/lib/projects").copyButtonVariant} */
-let copyButtonVariant;
-/** @type {typeof import("../src/lib/projects").copyAnnouncement} */
-let copyAnnouncement;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
@@ -57,14 +47,7 @@ before(async () => {
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
   ({ mapProjectSummaries } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
   ({ ProjectMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts"));
-  ({
-    projectStatus,
-    createCopyController,
-    copyButtonLabel,
-    copyButtonAriaLabel,
-    copyButtonVariant,
-    copyAnnouncement,
-  } = await vite.ssrLoadModule("/src/lib/projects.ts"));
+  ({ projectStatus } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
   runsPage = (await vite.ssrLoadModule("/src/routes/runs/+page.svelte")).default;
   runDetailPage = (await vite.ssrLoadModule("/src/routes/runs/[id]/+page.svelte")).default;
@@ -330,6 +313,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               id: "101",
               projectId: "1",
               trigger: "push",
+              priority: "high",
               refName: "refs/heads/main",
               headSha: "1111111111111111111111111111111111111111",
               actor: "lorenzolfm",
@@ -343,6 +327,7 @@ describe("shadow mode on runs and projectSummaries", () => {
               id: "102",
               projectId: "2",
               trigger: "pull_request",
+              priority: "normal",
               refName: "refs/heads/trunk",
               headSha: "2222222222222222222222222222222222222222",
               actor: "lorenzolfm",
@@ -453,231 +438,7 @@ describe("project helpers", () => {
     );
   });
 
-  function createFakeTimers() {
-    /** @type {Array<{ id: number; callback: () => void; cleared: boolean }>} */
-    const timers = [];
-    let nextId = 1;
-    /** @type {(cb: () => void) => any} */
-    const setTimer = (callback) => {
-      const entry = { id: nextId++, callback, cleared: false };
-      timers.push(entry);
-      return entry;
-    };
-    /** @type {(handle: any) => void} */
-    const clearTimer = (handle) => {
-      handle.cleared = true;
-    };
-    return { timers, setTimer, clearTimer };
-  }
-
-  it("handles clipboard success, rejection, missing API, empty snippet, and throws", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-
-    /** @type {string[]} */
-    const written = [];
-    const okController = createCopyController({
-      getClipboard: () => ({
-        writeText: async (text) => {
-          written.push(text);
-        },
-      }),
-      setTimer,
-      clearTimer,
-      onError: () => assert.fail("unexpected error callback"),
-    });
-
-    const okResult = await okController.copy("org/alpha", "slug = 'alpha'");
-    assert.equal(okResult, "copied");
-    assert.deepEqual(written, ["slug = 'alpha'"]);
-    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copied");
-    assert.equal(
-      copyButtonAriaLabel(okController.getState(), "org/alpha"),
-      "Copied TOML snippet for org/alpha",
-    );
-    assert.equal(copyButtonVariant(okController.getState(), "org/alpha"), "success");
-    assert.equal(copyButtonVariant(okController.getState(), "org/beta"), "secondary");
-    assert.match(copyAnnouncement(okController.getState()), /Copied.*org\/alpha/);
-    assert.equal(timers.length, 1);
-
-    timers[0].callback();
-    assert.deepEqual(okController.getState(), { kind: "idle" });
-    assert.equal(copyButtonLabel(okController.getState(), "org/alpha"), "Copy TOML");
-    assert.equal(
-      copyButtonAriaLabel(okController.getState(), "org/alpha"),
-      "Copy TOML snippet for org/alpha",
-    );
-    assert.equal(copyAnnouncement(okController.getState()), "");
-
-    const failureCases = [
-      {
-        name: "rejected writeText",
-        repo: "org/beta",
-        snippet: "slug = 'beta'",
-        getClipboard: () => ({
-          writeText: async () => {
-            throw new Error("denied");
-          },
-        }),
-      },
-      {
-        name: "missing clipboard API",
-        repo: "org/gamma",
-        snippet: "slug = 'gamma'",
-        getClipboard: () => undefined,
-      },
-      {
-        name: "empty snippet",
-        repo: "org/delta",
-        snippet: "",
-        getClipboard: () => ({ writeText: async () => {} }),
-      },
-      {
-        name: "sync throw from getClipboard",
-        repo: "org/epsilon",
-        snippet: "slug = 'epsilon'",
-        getClipboard: () => {
-          throw new Error("security error");
-        },
-      },
-      {
-        name: "sync throw from writeText",
-        repo: "org/zeta",
-        snippet: "slug = 'zeta'",
-        getClipboard: () => ({
-          writeText: () => {
-            throw new Error("sync failure");
-          },
-        }),
-      },
-    ];
-
-    for (const testCase of failureCases) {
-      /** @type {unknown[]} */
-      const errors = [];
-      const controller = createCopyController({
-        getClipboard: testCase.getClipboard,
-        setTimer,
-        clearTimer,
-        onError: (err) => errors.push(err),
-      });
-      const result = await controller.copy(testCase.repo, testCase.snippet);
-      assert.equal(result, "failed", testCase.name);
-      assert.equal(errors.length, 1, testCase.name);
-      assert.equal(copyButtonLabel(controller.getState(), testCase.repo), "Copy failed");
-      assert.equal(
-        copyButtonAriaLabel(controller.getState(), testCase.repo),
-        `Copy failed for ${testCase.repo}`,
-      );
-      assert.equal(copyButtonVariant(controller.getState(), testCase.repo), "destructive");
-      assert.match(
-        copyAnnouncement(controller.getState()),
-        new RegExp(`Unable to copy.*${testCase.repo.replace("/", "\\/")}`),
-      );
-    }
-  });
-
-  it("clears live region, writes before tick, and re-announces on repeat clicks", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-    /** @type {string[]} */
-    const events = [];
-    let attempt = 0;
-
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: () => {
-          attempt += 1;
-          events.push(`write:${attempt}`);
-          return Promise.resolve();
-        },
-      }),
-      flushTick: async () => {
-        events.push("tick");
-        await Promise.resolve();
-      },
-      setTimer,
-      clearTimer,
-      onChange: (next) => events.push(`state:${next.kind}`),
-    });
-
-    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
-    assert.equal(await controller.copy("org/alpha", "a = 1"), "copied");
-
-    assert.deepEqual(events, [
-      "write:1",
-      "state:copied",
-      "state:idle",
-      "write:2",
-      "tick",
-      "state:copied",
-    ]);
-    assert.equal(timers[0].cleared, true);
-    assert.equal(timers[1].cleared, false);
-  });
-
-  it("cancels timers, ignores stale writes, and blocks post-dispose mutations", async () => {
-    const { timers, setTimer, clearTimer } = createFakeTimers();
-
-    /** @type {Array<{ resolve: () => void; reject: (err: Error) => void }>} */
-    const pendingWrites = [];
-    /** @type {Array<import("../src/lib/projects").CopyFeedback>} */
-    const changes = [];
-    const controller = createCopyController({
-      getClipboard: () => ({
-        writeText: () =>
-          new Promise((resolve, reject) => {
-            pendingWrites.push({ resolve, reject });
-          }),
-      }),
-      setTimer,
-      clearTimer,
-      onChange: (next) => changes.push(next),
-    });
-
-    const first = controller.copy("org/one", "a = 1");
-    pendingWrites[0].resolve();
-    assert.equal(await first, "copied");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/one" });
-    assert.equal(timers.length, 1);
-    assert.equal(timers[0].cleared, false);
-
-    const second = controller.copy("org/two", "b = 2");
-    assert.equal(timers[0].cleared, true);
-    assert.deepEqual(controller.getState(), { kind: "idle" });
-    const third = controller.copy("org/three", "c = 3");
-    pendingWrites[2].resolve();
-    assert.equal(await third, "copied");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    pendingWrites[1].reject(new Error("stale failure"));
-    assert.equal(await second, "superseded");
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    timers[0].callback();
-    assert.deepEqual(controller.getState(), { kind: "copied", repository: "org/three" });
-
-    const inFlightBeforeDispose = controller.copy("org/four", "d = 4");
-    assert.equal(timers[1].cleared, true);
-    const changesBeforeDispose = changes.length;
-    const timersBeforeDispose = timers.length;
-    controller.dispose();
-    pendingWrites[3].resolve();
-    assert.equal(await inFlightBeforeDispose, "superseded");
-    assert.equal(changes.length, changesBeforeDispose);
-    assert.equal(timers.length, timersBeforeDispose);
-    assert.equal(await controller.copy("org/five", "e = 5"), "superseded");
-  });
-
-  it("rejects invalid resetDelayMs, blank repository, and corrupt states", async () => {
-    for (const badDelay of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
-      assert.throws(() => createCopyController({ resetDelayMs: badDelay }), /resetDelayMs/);
-    }
-
-    const controller = createCopyController();
-    await assert.rejects(
-      () => controller.copy("   ", "slug = 'x'"),
-      /repository must be non-empty/,
-    );
-
+  it("rejects invalid projectStatus inputs", () => {
     assert.throws(
       () =>
         projectStatus(
@@ -688,14 +449,6 @@ describe("project helpers", () => {
           }),
         ),
       /lastRunHasX8664LinuxChecks/,
-    );
-    assert.throws(
-      () => copyButtonLabel(/** @type {any} */ ({ kind: "pending" }), "org/a"),
-      /unexpected variant/,
-    );
-    assert.throws(
-      () => copyAnnouncement(/** @type {any} */ ({ kind: "copied", repository: "  " })),
-      /state\.repository must be non-empty/,
     );
   });
 });
