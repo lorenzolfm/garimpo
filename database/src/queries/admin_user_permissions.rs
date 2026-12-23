@@ -40,6 +40,7 @@ pub enum PermissionMethod {
     ListCrons,
     ControlCreatePairingToken,
     ControlListWorkers,
+    ControlListCacheMachines,
     ControlUpdateWorker,
     ControlRevokeWorker,
     ControlListProjects,
@@ -95,7 +96,7 @@ pub enum PermissionMethod {
 }
 
 impl PermissionMethod {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 60] = [
         Self::GrantPermission,
         Self::RevokePermission,
         Self::ListPermissions,
@@ -103,6 +104,7 @@ impl PermissionMethod {
         Self::ListCrons,
         Self::ControlCreatePairingToken,
         Self::ControlListWorkers,
+        Self::ControlListCacheMachines,
         Self::ControlUpdateWorker,
         Self::ControlRevokeWorker,
         Self::ControlListProjects,
@@ -167,6 +169,7 @@ impl PermissionMethod {
             Self::ListCrons => "ListCrons",
             Self::ControlCreatePairingToken => "ControlService/CreatePairingToken",
             Self::ControlListWorkers => "ControlService/ListWorkers",
+            Self::ControlListCacheMachines => "ControlService/ListCacheMachines",
             Self::ControlUpdateWorker => "ControlService/UpdateWorker",
             Self::ControlRevokeWorker => "ControlService/RevokeWorker",
             Self::ControlListProjects => "ControlService/ListProjects",
@@ -232,6 +235,7 @@ impl PermissionMethod {
             Self::ListCrons => "/garimpo.admin.v1.AdminService/ListCrons",
             Self::ControlCreatePairingToken => "/garimpo.v1.ControlService/CreatePairingToken",
             Self::ControlListWorkers => "/garimpo.v1.ControlService/ListWorkers",
+            Self::ControlListCacheMachines => "/garimpo.v1.ControlService/ListCacheMachines",
             Self::ControlUpdateWorker => "/garimpo.v1.ControlService/UpdateWorker",
             Self::ControlRevokeWorker => "/garimpo.v1.ControlService/RevokeWorker",
             Self::ControlListProjects => "/garimpo.v1.ControlService/ListProjects",

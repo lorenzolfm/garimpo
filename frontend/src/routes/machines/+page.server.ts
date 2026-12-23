@@ -7,12 +7,16 @@ import {
   parseMaxConcurrency,
   parsePairingTtlSeconds,
   resolveWorkerServerUrlWithStatus,
+  type CacheMachinesLoadState,
+  type WorkerView,
 } from "$lib/machines";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import {
+  cacheMachineInventoryView,
   createPairingToken,
   grpcCode,
   grpcProblem,
+  listCacheMachines,
   listWorkers,
   parseId,
   revokeWorker,
@@ -22,6 +26,30 @@ import {
 import { grpcStatusToHttp } from "$lib/server/grpc";
 import { fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+async function loadWorkers(
+  sessionToken: string,
+): Promise<{ workers: WorkerView[]; problem: string | null }> {
+  try {
+    const workers = await listWorkers(sessionToken);
+    return { workers: workers.map(workerView), problem: null };
+  } catch (caught) {
+    console.error("ListWorkers failed:", caught);
+    return { workers: [], problem: grpcProblem(caught) };
+  }
+}
+
+async function loadCacheMachines(sessionToken: string): Promise<CacheMachinesLoadState> {
+  try {
+    return {
+      kind: "loaded",
+      inventory: cacheMachineInventoryView(await listCacheMachines(sessionToken)),
+    };
+  } catch (caught) {
+    console.error("ListCacheMachines failed:", caught);
+    return { kind: "error", problem: grpcProblem(caught) };
+  }
+}
 
 export const load: PageServerLoad = async ({ depends, locals, url }) => {
   const session = requireAuthenticatedSession(locals);
@@ -49,18 +77,11 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
     );
   }
   const workerServerUrl = workerServerResolution.url;
-  try {
-    const workers = await listWorkers(session.token);
-    return {
-      controls,
-      workerServerUrl,
-      workers: workers.map(workerView),
-      problem: null,
-    };
-  } catch (caught) {
-    console.error("ListWorkers failed:", caught);
-    return { controls, workerServerUrl, workers: [], problem: grpcProblem(caught) };
-  }
+  const [workersState, cacheMachinesState] = await Promise.all([
+    loadWorkers(session.token),
+    loadCacheMachines(session.token),
+  ]);
+  return { controls, workerServerUrl, ...workersState, cacheMachinesState };
 };
 
 function text(form: FormData, name: string): string {

@@ -6,6 +6,7 @@
     id?: string;
     padding?: "none" | "sm" | "md" | "lg";
     ariaLabelledby?: string;
+    tabindex?: number;
     class?: string;
     children: Snippet;
   }
@@ -15,6 +16,7 @@
     id,
     padding = "md",
     ariaLabelledby,
+    tabindex,
     class: className = "",
     children,
   }: Props = $props();
@@ -30,6 +32,7 @@
 <svelte:element
   this={as}
   {id}
+  {tabindex}
   aria-labelledby={ariaLabelledby}
   class={[
     "surface-card rounded-card border border-border-subtle",

@@ -57,6 +57,21 @@ pub async fn list(
         .await
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Inventory {
+    pub machines: Vec<database::queries::nix_cache_machines::Machine>,
+    pub used_bytes: i64,
+}
+
+pub async fn list_with_usage(pool: &database::Pool) -> Result<Inventory, database::Error> {
+    pool.read(async |connection| {
+        let machines = database::queries::nix_cache_machines::list(connection).await?;
+        let used_bytes = database::queries::nix_cache::machine_bytes(connection).await?;
+        Ok(Inventory { machines, used_bytes })
+    })
+    .await
+}
+
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RevokeOutcome {

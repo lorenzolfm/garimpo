@@ -24,6 +24,7 @@ ALTER DOMAIN admin_permission_method
       '/garimpo.admin.v1.AdminService/ListCrons',
       '/garimpo.v1.ControlService/CreatePairingToken',
       '/garimpo.v1.ControlService/ListWorkers',
+      '/garimpo.v1.ControlService/ListCacheMachines',
       '/garimpo.v1.ControlService/UpdateWorker',
       '/garimpo.v1.ControlService/RevokeWorker',
       '/garimpo.v1.ControlService/ListProjects',

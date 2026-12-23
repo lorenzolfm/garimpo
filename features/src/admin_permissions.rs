@@ -151,6 +151,9 @@ impl Permission {
     pub const CONTROL_LIST_WORKERS: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlListWorkers);
 
+    pub const CONTROL_LIST_CACHE_MACHINES: Self =
+        Self(database::queries::admin_user_permissions::PermissionMethod::ControlListCacheMachines);
+
     pub const CONTROL_UPDATE_WORKER: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::ControlUpdateWorker);
 
@@ -324,9 +327,10 @@ impl Permission {
     pub const RUNS_GET_MUTATION_REPORT: Self =
         Self(database::queries::admin_user_permissions::PermissionMethod::RunsGetMutationReport);
 
-    pub const CONTROL_PLANE: [Self; 54] = [
+    pub const CONTROL_PLANE: [Self; 55] = [
         Self::CONTROL_CREATE_PAIRING_TOKEN,
         Self::CONTROL_LIST_WORKERS,
+        Self::CONTROL_LIST_CACHE_MACHINES,
         Self::CONTROL_UPDATE_WORKER,
         Self::CONTROL_REVOKE_WORKER,
         Self::CONTROL_LIST_PROJECTS,
