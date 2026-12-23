@@ -22,6 +22,18 @@
   } from "$lib/insights";
   import { formatMetricValue, formatScope, metricLabel } from "$lib/performance";
 
+  type HandoffControlProps =
+    | {
+        handoffArmed?: undefined;
+        onArmHandoff?: undefined;
+        onCancelHandoff?: undefined;
+      }
+    | {
+        handoffArmed: boolean;
+        onArmHandoff: () => void;
+        onCancelHandoff: (restoreFocus?: boolean) => void;
+      };
+
   type DismissControlProps =
     | {
         dismissArmed?: undefined;
@@ -31,7 +43,7 @@
     | {
         dismissArmed: boolean;
         onArmDismiss: () => void;
-        onCancelDismiss: () => void;
+        onCancelDismiss: (restoreFocus?: boolean) => void;
       };
 
   type Props = {
@@ -39,13 +51,19 @@
     project?: InsightsProjectOption | null;
     actionQuery?: string;
     focused?: boolean;
-  } & DismissControlProps;
+    onSelectOption?: (optionIndex: number) => void;
+  } & HandoffControlProps &
+    DismissControlProps;
 
   let {
     insight,
     project = null,
     actionQuery = "",
     focused = false,
+    onSelectOption,
+    handoffArmed,
+    onArmHandoff,
+    onCancelHandoff,
     dismissArmed,
     onArmDismiss,
     onCancelDismiss,
@@ -53,6 +71,7 @@
 
   let selectedOptionIndex = $state<number | null>(null);
   let submitting = $state<"handoff" | "dismiss" | null>(null);
+  let localHandoffArmed = $state(false);
   let localDismissArmed = $state(false);
 
   const chosenIndex = $derived(
@@ -60,6 +79,7 @@
       ? selectedOptionIndex
       : defaultOptionIndex(insight.options),
   );
+  const chosenOption = $derived(insight.options[chosenIndex] ?? null);
   const affected = $derived(insight.evidence.affectedProjects ?? []);
   const fleet = $derived(affected.length > 0);
   const stage = $derived(insightStage(insight));
@@ -76,6 +96,7 @@
   const evidenceExternal = $derived(evidenceHref !== null && isExternalHref(evidenceHref));
   const canHandoff = $derived(canHandoffStage(stage));
   const canDismiss = $derived(canDismissStage(stage));
+  const isHandoffArmed = $derived(canHandoff && (handoffArmed ?? localHandoffArmed));
   const isDismissArmed = $derived(canDismiss && (dismissArmed ?? localDismissArmed));
   const githubIssueUrl = $derived(
     insight.githubIssueNumber !== null && project !== null
@@ -84,27 +105,61 @@
   );
   const querySuffix = $derived(actionQuery.length > 0 ? `&${actionQuery}` : "");
 
+  function armHandoff() {
+    if (!canHandoff) return;
+    if (onArmHandoff) {
+      onArmHandoff();
+    } else {
+      localDismissArmed = false;
+      localHandoffArmed = true;
+    }
+  }
+
+  function cancelHandoff(restoreFocus = false) {
+    if (onCancelHandoff) {
+      onCancelHandoff(restoreFocus);
+    } else {
+      localHandoffArmed = false;
+    }
+  }
+
   function armDismiss() {
     if (!canDismiss) return;
     if (onArmDismiss) {
       onArmDismiss();
     } else {
+      localHandoffArmed = false;
       localDismissArmed = true;
     }
   }
 
-  function cancelDismiss() {
+  function cancelDismiss(restoreFocus = false) {
     if (onCancelDismiss) {
-      onCancelDismiss();
+      onCancelDismiss(restoreFocus);
     } else {
       localDismissArmed = false;
     }
   }
 
-  function handleConfirmKeydown(event: KeyboardEvent) {
+  function selectOption(index: number) {
+    selectedOptionIndex = index;
+    onSelectOption?.(index);
+    if (isHandoffArmed) {
+      cancelHandoff(false);
+    }
+  }
+
+  function handleHandoffConfirmKeydown(event: KeyboardEvent) {
     if (event.key === "Escape") {
       event.preventDefault();
-      cancelDismiss();
+      cancelHandoff(true);
+    }
+  }
+
+  function handleDismissConfirmKeydown(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      event.preventDefault();
+      cancelDismiss(true);
     }
   }
 </script>
@@ -112,6 +167,7 @@
 <SurfaceCard
   as="article"
   id={`insight-card-${insight.id}`}
+  tabindex={focused ? 0 : -1}
   padding="md"
   class={["space-y-4 transition-colors", focused && "border-accent outline-2 outline-accent/80"]
     .filter(Boolean)
@@ -128,7 +184,7 @@
         />
         <StatusBadge tone={status.tone} label={status.label} size="sm" live={false} />
         {#if insight.recheckNote}
-          <StatusBadge tone="neutral" label="Not rechecked" size="sm" live={false} />
+          <StatusBadge tone="neutral" label="Recheck pending" size="sm" live={false} />
         {/if}
         {#if fleet}
           <StatusBadge tone="neutral" label="Fleet" size="sm" live={false} />
@@ -231,7 +287,7 @@
     >
       <div class="flex flex-wrap items-center gap-2">
         <span class="font-mono font-semibold uppercase tracking-wide text-fg-secondary">
-          Reflect
+          Impact tracking
         </span>
         <span class="font-mono text-fg-primary">{reflectSummary}</span>
       </div>
@@ -303,6 +359,7 @@
             class={[
               "flex cursor-pointer flex-col justify-between gap-2 rounded-control border p-3.5",
               "transition-colors",
+              "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
               selected && canHandoff
                 ? "border-accent bg-accent/10"
                 : option.recommended
@@ -319,7 +376,7 @@
                   value={index}
                   checked={selected}
                   disabled={!canHandoff}
-                  onchange={() => (selectedOptionIndex = index)}
+                  onchange={() => selectOption(index)}
                   class="mt-1 accent-accent"
                 />
                 <div class="min-w-0 flex-1 space-y-1">
@@ -349,7 +406,19 @@
                   </div>
                 </div>
               </div>
-              <p class="pl-6 text-xs leading-relaxed text-fg-secondary">{option.tradeoffs}</p>
+              {#if option.tradeoffs}
+                <p class="hidden pl-6 text-xs leading-relaxed text-fg-secondary md:block">
+                  {option.tradeoffs}
+                </p>
+                <details class="pl-6 text-xs text-fg-secondary md:hidden">
+                  <summary
+                    class="cursor-pointer font-medium text-fg-secondary hover:text-fg-primary"
+                  >
+                    Tradeoffs
+                  </summary>
+                  <p class="mt-1 leading-relaxed text-fg-secondary">{option.tradeoffs}</p>
+                </details>
+              {/if}
             </div>
           </label>
         {/each}
@@ -358,34 +427,51 @@
   {/if}
 
   <footer
-    class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
+    class={[
+      "flex flex-wrap items-center justify-between gap-3",
+      isHandoffArmed
+        ? "rounded-control border border-accent/35 bg-accent/10 px-4 py-3"
+        : "border-t border-border-subtle pt-3",
+    ]}
   >
-    <p class="text-xs text-fg-secondary">
-      {#if fleet && project}
-        Hand-off opens a tracked GitHub issue in {project.repository}.
-      {:else}
-        Hand-off opens a tracked GitHub issue with your chosen option. garimpo never edits code or
-        opens PRs.
-      {/if}
-    </p>
+    {#if isHandoffArmed}
+      <p class="text-xs text-fg-primary" data-handoff-confirm>
+        File GitHub issue{#if project}
+          {" "}in <span class="font-mono text-accent-hover">{project.repository}</span>
+        {/if}{#if chosenOption}
+          {" "}using <span class="font-semibold">'{chosenOption.title}'</span>
+        {/if}?
+      </p>
+    {:else}
+      <p class="text-xs text-fg-secondary">
+        {#if fleet && project}
+          Creates a tracked GitHub issue in {project.repository}.
+        {:else}
+          Creates a tracked GitHub issue with your chosen option.
+          <span>garimpo never edits code or opens PRs.</span>
+        {/if}
+      </p>
+    {/if}
     <div class="flex flex-wrap items-center gap-2">
       {#if canHandoff}
         <form
           method="POST"
           action={`?/handoff${querySuffix}`}
           data-action="handoff"
+          class="flex flex-wrap items-center gap-2"
           use:enhance={({ cancel }) => {
-            if (submitting !== null || !canHandoff) {
+            if (submitting !== null || !canHandoff || !isHandoffArmed) {
               cancel();
               return;
             }
             submitting = "handoff";
-            cancelDismiss();
+            cancelDismiss(false);
             return async ({ update }) => {
               try {
                 await update();
               } finally {
                 submitting = null;
+                cancelHandoff(false);
               }
             };
           }}
@@ -394,9 +480,37 @@
           {#if insight.options.length > 0}
             <input type="hidden" name="optionIndex" value={chosenIndex} />
           {/if}
-          <Button type="submit" variant="primary" size="sm" disabled={submitting !== null}>
-            {submitting === "handoff" ? "Filing issue…" : "File Issue"}
-          </Button>
+          {#if isHandoffArmed}
+            <Button
+              type="submit"
+              variant="primary"
+              size="sm"
+              disabled={submitting !== null}
+              onkeydown={handleHandoffConfirmKeydown}
+            >
+              {submitting === "handoff" ? "Filing issue…" : "Confirm file issue"}
+            </Button>
+            <Button
+              type="button"
+              variant="secondary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={() => cancelHandoff(true)}
+              onkeydown={handleHandoffConfirmKeydown}
+            >
+              Cancel
+            </Button>
+          {:else}
+            <Button
+              type="button"
+              variant="primary"
+              size="sm"
+              disabled={submitting !== null}
+              onclick={armHandoff}
+            >
+              File Issue
+            </Button>
+          {/if}
         </form>
       {/if}
       {#if canDismiss}
@@ -416,7 +530,7 @@
                 await update();
               } finally {
                 submitting = null;
-                cancelDismiss();
+                cancelDismiss(false);
               }
             };
           }}
@@ -428,7 +542,7 @@
               variant="danger"
               size="sm"
               disabled={submitting !== null}
-              onkeydown={handleConfirmKeydown}
+              onkeydown={handleDismissConfirmKeydown}
             >
               {submitting === "dismiss" ? "Dismissing…" : "Confirm dismiss"}
             </Button>
@@ -437,8 +551,8 @@
               variant="secondary"
               size="sm"
               disabled={submitting !== null}
-              onclick={cancelDismiss}
-              onkeydown={handleConfirmKeydown}
+              onclick={() => cancelDismiss(true)}
+              onkeydown={handleDismissConfirmKeydown}
             >
               Cancel
             </Button>

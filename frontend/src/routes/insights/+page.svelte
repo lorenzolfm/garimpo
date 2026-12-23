@@ -1,14 +1,18 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { tick, untrack } from "svelte";
   import { enhance } from "$app/forms";
   import { goto } from "$app/navigation";
   import InsightCard from "$lib/components/insights/InsightCard.svelte";
   import { AlertBanner, Button, PageHeader, SelectField, SurfaceCard } from "$lib/components/ui";
   import {
     armCardDismiss,
+    armCardHandoff,
+    cancelCardConfirmation,
     cancelCardDismiss,
+    cancelCardHandoff,
     canDismissStage,
     canHandoffStage,
+    formatSelectionAnnouncement,
     initialCardSelection,
     reconcileCardSelection,
     recurrenceHref,
@@ -28,6 +32,7 @@
   let sweeping = $state(false);
   const requestedSelection = $derived(initialCardSelection(data.focusId, data.insights));
   let selection = $state<CardSelection>(untrack(() => requestedSelection));
+  let selectedOptionsByInsight = $state<Record<string, number>>({});
   const effectiveSelection = $derived(reconcileCardSelection(selection, data.insights));
 
   const projectById = $derived(
@@ -37,6 +42,16 @@
     data.selectedProjectSlug !== null
       ? (data.projects.find((project) => project.slug === data.selectedProjectSlug) ?? null)
       : null,
+  );
+  const liveAnnouncement = $derived(
+    formatSelectionAnnouncement(
+      effectiveSelection,
+      data.insights,
+      projectById,
+      effectiveSelection.kind !== "none"
+        ? selectedOptionsByInsight[effectiveSelection.insightId]
+        : null,
+    ),
   );
 
   function buildQuery(overrides: {
@@ -97,7 +112,7 @@
       if (filterKey !== lastFilterKey || focusAvailable) {
         selection = requested;
         if (requested.kind === "focused") {
-          scrollCardIntoView(requested.insightId);
+          void tick().then(() => focusCardElement(requested.insightId));
         }
       } else {
         const reconciled = reconcileCardSelection(selection, insights);
@@ -111,6 +126,12 @@
 
   function isEditableTarget(target: EventTarget | null): boolean {
     if (!(target instanceof Element)) return false;
+    if (
+      target instanceof HTMLInputElement &&
+      (target.type === "radio" || target.type === "checkbox")
+    ) {
+      return false;
+    }
     const tag = target.tagName;
     if (tag === "INPUT" || tag === "SELECT" || tag === "TEXTAREA") return true;
     if (target instanceof HTMLElement && target.isContentEditable) return true;
@@ -121,10 +142,11 @@
     );
   }
 
-  function scrollCardIntoView(insightId: string) {
-    document.getElementById(`insight-card-${insightId}`)?.scrollIntoView({
-      block: "nearest",
-    });
+  function focusCardElement(insightId: string) {
+    const card = document.getElementById(`insight-card-${insightId}`);
+    if (!(card instanceof HTMLElement)) return;
+    card.scrollIntoView({ block: "nearest" });
+    card.focus({ preventScroll: true });
   }
 
   function submitCardAction(insightId: string, action: "handoff" | "dismiss") {
@@ -141,9 +163,14 @@
     if (event.defaultPrevented || event.isComposing) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
 
-    if (event.key === "Escape" && effectiveSelection.kind === "dismiss_armed") {
+    if (
+      event.key === "Escape" &&
+      (effectiveSelection.kind === "handoff_armed" || effectiveSelection.kind === "dismiss_armed")
+    ) {
       event.preventDefault();
-      selection = cancelCardDismiss(effectiveSelection);
+      const insightId = effectiveSelection.insightId;
+      selection = cancelCardConfirmation(effectiveSelection);
+      void tick().then(() => focusCardElement(insightId));
       return;
     }
 
@@ -161,7 +188,7 @@
         selection = next;
       }
       if (next.kind !== "none") {
-        scrollCardIntoView(next.insightId);
+        void tick().then(() => focusCardElement(next.insightId));
       }
       return;
     }
@@ -175,8 +202,11 @@
     if (event.key === "f") {
       if (canHandoffStage(stage)) {
         event.preventDefault();
-        selection = cancelCardDismiss(effectiveSelection);
-        submitCardAction(focusedInsight.id, "handoff");
+        if (effectiveSelection.kind === "handoff_armed") {
+          submitCardAction(focusedInsight.id, "handoff");
+        } else {
+          selection = armCardHandoff(focusedInsight);
+        }
       }
       return;
     }
@@ -197,10 +227,14 @@
 <svelte:window onkeydown={handleKeydown} />
 
 <div class="space-y-6">
+  <div class="sr-only" role="status" aria-live="polite" aria-atomic="true">
+    {liveAnnouncement}
+  </div>
+
   <PageHeader title="Insights">
     {#snippet eyebrow()}
       <span class="font-mono text-xs font-medium uppercase tracking-widest text-accent">
-        Suggest → Options → Hand-off → Reflect
+        CI Triage · Review, choose a fix, and track impact
       </span>
     {/snippet}
     CI suggestions are ranked by estimated minutes lost per week.
@@ -245,7 +279,7 @@
     <AlertBanner>{form.problem}</AlertBanner>
   {:else if form && form.action === "sweep" && "summary" in form && form.summary}
     <AlertBanner tone="ok">
-      Swept {form.summary.projectsScanned}
+      Checked {form.summary.projectsScanned}
       {form.summary.projectsScanned === 1 ? "project" : "projects"}:
       {form.summary.created} new, {form.summary.updated} updated, {form.summary.skipped} skipped.
     </AlertBanner>
@@ -264,7 +298,7 @@
       {:else}
         <span class="font-mono">#{handoffBanner.number}</span>
       {/if}
-      and linked it for automatic Reflect tracking.
+      and linked it for automatic impact tracking.
     </AlertBanner>
   {:else if form && form.action === "dismiss" && "insightId" in form && form.insightId}
     <AlertBanner tone="ok">
@@ -272,9 +306,13 @@
     </AlertBanner>
   {/if}
 
-  <SurfaceCard as="section" padding="sm" class="space-y-4">
-    <div class="flex flex-wrap items-center justify-between gap-4">
-      <nav aria-label="Signal sources" class="flex flex-wrap items-center gap-1.5">
+  <SurfaceCard as="section" padding="sm" class="space-y-3">
+    <div class="flex flex-wrap items-center justify-between gap-3">
+      <nav
+        aria-label="Signal sources"
+        class="inline-flex flex-wrap items-center gap-0.5 rounded-control border
+               border-border-default bg-canvas p-1"
+      >
         {#each SIGNAL_FILTER_TABS as tab (tab.id)}
           {@const active = data.selectedSignal === tab.id}
           {@const count = data.tabCounts[tab.id]}
@@ -282,32 +320,51 @@
             href={hrefWith({ signal: tab.id })}
             aria-current={active ? "page" : undefined}
             class={[
-              "inline-flex items-center gap-2 rounded-control border px-3 py-1.5 text-sm",
+              "inline-flex items-center gap-1.5 rounded-sm border px-2.5 py-1 text-xs",
               "font-medium transition-colors",
               active
-                ? "border-accent bg-accent/15 text-fg-primary"
+                ? "border-accent/40 bg-accent/15 text-accent-hover"
                 : [
-                    "border-border-subtle bg-surface-subtle text-fg-secondary",
-                    "hover:border-border-strong hover:text-fg-primary",
+                    "border-transparent text-fg-secondary",
+                    "hover:bg-surface-elevated hover:text-fg-primary",
                   ],
             ]}
           >
             <span>{tab.label}</span>
-            <span
-              class={[
-                "rounded-full px-1.5 py-0.5 font-mono text-xs",
-                active ? "bg-accent/20 text-accent-hover" : "bg-surface-elevated text-fg-secondary",
-              ]}
-            >
+            <span class={["font-mono text-[11px]", active ? "text-accent-hover" : "text-fg-muted"]}>
               {count}
             </span>
           </a>
         {/each}
       </nav>
 
-      <div class="flex flex-wrap items-center gap-3">
+      <div class="flex flex-wrap items-center gap-2.5">
+        <div class="flex items-center gap-2">
+          <label for="insights-stage" class="text-xs font-medium text-fg-secondary">Stage</label>
+          <div class="min-w-36">
+            <SelectField
+              id="insights-stage"
+              name="stage"
+              aria-label="Insight stages"
+              size="sm"
+              value={data.selectedStage}
+              class="bg-surface-elevated font-medium"
+              onchange={(event) => {
+                const value = event.currentTarget.value as StageFilterId;
+                void goto(hrefWith({ stage: value })).catch((caught) => {
+                  console.error("Insights navigation failed:", caught);
+                });
+              }}
+            >
+              {#each STAGE_FILTER_PILLS as pill (pill.id)}
+                <option value={pill.id}>{pill.label} ({data.stageCounts[pill.id]})</option>
+              {/each}
+            </SelectField>
+          </div>
+        </div>
+
         {#if data.projects.length > 0}
-          <div class="flex flex-wrap items-center gap-2">
+          <div class="flex items-center gap-2">
             <label for="insights-project" class="text-xs font-medium text-fg-secondary">
               Project
             </label>
@@ -334,51 +391,36 @@
           </div>
         {/if}
 
-        <a
-          href={hrefWith({ dismissed: !data.showDismissed })}
-          class="text-xs font-medium text-fg-secondary underline underline-offset-2
-                 hover:text-fg-primary"
+        <Button
+          type="button"
+          variant={data.showDismissed ? "warning" : "secondary"}
+          size="sm"
+          aria-pressed={data.showDismissed}
+          class="gap-2 rounded-full"
+          onclick={() => {
+            void goto(hrefWith({ dismissed: !data.showDismissed })).catch((caught) => {
+              console.error("Insights navigation failed:", caught);
+            });
+          }}
         >
-          {data.showDismissed ? "Hide past insights" : "Show resolved, expired and dismissed"}
-        </a>
+          <span
+            aria-hidden="true"
+            class={[
+              "h-2 w-2 rounded-full border",
+              data.showDismissed
+                ? "border-accent bg-accent"
+                : "border-border-strong bg-surface-elevated",
+            ]}
+          ></span>
+          <span>Include past insights</span>
+        </Button>
       </div>
     </div>
 
     <div
       class="flex flex-wrap items-center justify-between gap-3 border-t border-border-subtle pt-3"
     >
-      <nav aria-label="Insight stages" class="flex flex-wrap items-center gap-1.5">
-        {#each STAGE_FILTER_PILLS as pill (pill.id)}
-          {@const active = data.selectedStage === pill.id}
-          {@const count = data.stageCounts[pill.id]}
-          <a
-            href={hrefWith({ stage: pill.id })}
-            aria-current={active ? "page" : undefined}
-            class={[
-              "inline-flex items-center gap-1.5 rounded-control border px-2.5 py-1 text-xs",
-              "font-medium transition-colors",
-              active
-                ? "border-accent bg-accent/15 text-fg-primary"
-                : [
-                    "border-border-subtle bg-surface-subtle text-fg-secondary",
-                    "hover:border-border-strong hover:text-fg-primary",
-                  ],
-            ]}
-          >
-            <span>{pill.label}</span>
-            <span
-              class={[
-                "rounded-full px-1.5 py-0.5 font-mono text-[11px]",
-                active ? "bg-accent/20 text-accent-hover" : "bg-surface-elevated text-fg-secondary",
-              ]}
-            >
-              {count}
-            </span>
-          </a>
-        {/each}
-      </nav>
-
-      <p class="hidden font-mono text-[11px] text-fg-muted sm:block">
+      <p class="font-mono text-[11px] text-fg-muted">
         <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
           j
         </kbd>/<kbd
@@ -390,10 +432,15 @@
         <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
           f
         </kbd>
-        file ·
+        confirm file ·
         <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
           d
-        </kbd> dismiss
+        </kbd>
+        confirm dismiss ·
+        <kbd class="rounded border border-border-subtle bg-surface-subtle px-1 text-fg-secondary">
+          Esc
+        </kbd>
+        cancel
       </p>
     </div>
   </SurfaceCard>
@@ -407,13 +454,30 @@
           actionQuery={currentQuery}
           focused={effectiveSelection.kind !== "none" &&
             effectiveSelection.insightId === insight.id}
+          handoffArmed={effectiveSelection.kind === "handoff_armed" &&
+            effectiveSelection.insightId === insight.id}
           dismissArmed={effectiveSelection.kind === "dismiss_armed" &&
             effectiveSelection.insightId === insight.id}
+          onSelectOption={(optionIndex) => {
+            selectedOptionsByInsight[insight.id] = optionIndex;
+          }}
+          onArmHandoff={() => {
+            selection = armCardHandoff(insight);
+          }}
+          onCancelHandoff={(restoreFocus = false) => {
+            selection = cancelCardHandoff(effectiveSelection, insight.id);
+            if (restoreFocus) {
+              void tick().then(() => focusCardElement(insight.id));
+            }
+          }}
           onArmDismiss={() => {
             selection = armCardDismiss(insight);
           }}
-          onCancelDismiss={() => {
+          onCancelDismiss={(restoreFocus = false) => {
             selection = cancelCardDismiss(effectiveSelection, insight.id);
+            if (restoreFocus) {
+              void tick().then(() => focusCardElement(insight.id));
+            }
           }}
         />
       {/each}

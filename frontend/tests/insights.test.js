@@ -479,6 +479,55 @@ describe("insights domain helpers", () => {
       insightId: "101",
     });
 
+    const armedHandoff = insightsLib.armCardHandoff(openCard);
+    assert.deepEqual(armedHandoff, { kind: "handoff_armed", insightId: "101" });
+    assert.deepEqual(insightsLib.armCardHandoff(issueFiledCard), {
+      kind: "focused",
+      insightId: "106",
+    });
+    assert.deepEqual(insightsLib.armCardHandoff(trackingCard), {
+      kind: "focused",
+      insightId: "102",
+    });
+    assert.deepEqual(insightsLib.stepCardSelection(armedHandoff, list, "next"), {
+      kind: "focused",
+      insightId: "106",
+    });
+    assert.deepEqual(insightsLib.cancelCardHandoff(armedHandoff, "999"), armedHandoff);
+    assert.deepEqual(insightsLib.cancelCardHandoff(armedHandoff, "101"), {
+      kind: "focused",
+      insightId: "101",
+    });
+    assert.deepEqual(insightsLib.cancelCardConfirmation(armedHandoff), {
+      kind: "focused",
+      insightId: "101",
+    });
+    assert.deepEqual(
+      insightsLib.reconcileCardSelection(armedHandoff, [{ ...openCard, githubIssueNumber: 88 }]),
+      { kind: "focused", insightId: "101" },
+    );
+
+    const projectMap = new Map([
+      ["1", { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+    ]);
+    assert.equal(insightsLib.formatSelectionAnnouncement({ kind: "none" }, list, projectMap), "");
+    assert.equal(
+      insightsLib.formatSelectionAnnouncement(
+        { kind: "focused", insightId: "101" },
+        list,
+        projectMap,
+      ),
+      "Insight 1 of 4: Fix crash in fuzz target cbor_reader",
+    );
+    assert.match(
+      insightsLib.formatSelectionAnnouncement(armedHandoff, list, projectMap, 1),
+      /Confirm filing GitHub issue in lorenzolfm\/garimpo using 'Add strict input boundary guard'/,
+    );
+    assert.match(
+      insightsLib.formatSelectionAnnouncement(armed, list, projectMap),
+      /Confirm dismissing Insight 1 of 4: Fix crash in fuzz target cbor_reader/,
+    );
+
     assert.deepEqual(insightsLib.initialCardSelection("102", list), {
       kind: "focused",
       insightId: "102",
@@ -607,7 +656,7 @@ describe("/insights page rendering", () => {
     assert.match(body, /#789/);
   });
 
-  it("renders SelectField without Apply button, stage pills with counts, and project links", () => {
+  it("renders unified filter controls with SelectFields and past-insights toggle", () => {
     const items = sampleInsights();
     const { body } = render(insightsPage, {
       props: {
@@ -629,6 +678,7 @@ describe("/insights page rendering", () => {
       },
     });
 
+    assert.match(body, /<select[^>]*id="insights-stage"/);
     assert.match(body, /<select[^>]*id="insights-project"/);
     assert.doesNotMatch(body, />Apply</);
     assert.match(body, /aria-label="Insight stages"/);
@@ -643,9 +693,137 @@ describe("/insights page rendering", () => {
     ]) {
       assert.match(body, new RegExp(stageLabel));
     }
-    assert.match(body, /href="\/insights\?project=garimpo&amp;stage=tracking"/);
+    assert.match(body, /aria-pressed="false"[^>]*>.*Include past insights/s);
+    assert.doesNotMatch(body, /Show resolved, expired and dismissed/);
+    assert.match(body, /confirm file/);
+    assert.match(body, /confirm dismiss/);
+    assert.match(body, /Esc/);
     assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*garimpo\s*<\/a>/);
     assert.match(body, /action="\?\/dismiss&amp;project=garimpo&amp;stage=open"/);
+  });
+
+  it("renders handoff confirmation, focus-within option rings, and mobile disclosure", () => {
+    const [openCard, trackingCard] = sampleInsights();
+    const project = { id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" };
+    const noop = () => {};
+
+    const disarmed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: false,
+        handoffArmed: false,
+        onArmHandoff: noop,
+        onCancelHandoff: noop,
+      },
+    });
+    assert.match(
+      disarmed.body,
+      /type="button"[^>]*>(?:<!---->|\s)*File Issue(?:<!---->|\s)*<\/button>/,
+    );
+    assert.doesNotMatch(disarmed.body, /Confirm file issue/);
+    assert.match(
+      disarmed.body,
+      /focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent/,
+    );
+    assert.match(disarmed.body, /<details[^>]*class="[^"]*md:hidden/);
+    assert.match(disarmed.body, /<summary[^>]*>\s*Tradeoffs\s*<\/summary>/);
+
+    const armed = render(insightCard, {
+      props: {
+        insight: openCard,
+        project,
+        focused: true,
+        handoffArmed: true,
+        onArmHandoff: noop,
+        onCancelHandoff: noop,
+      },
+    });
+    assert.match(armed.body, /data-handoff-confirm/);
+    assert.match(armed.body, /lorenzolfm\/garimpo/);
+    assert.match(armed.body, /Fix root cause and lock reproducer as a regression test/);
+    assert.match(
+      armed.body,
+      /type="submit"[^>]*>(?:<!---->|\s)*Confirm file issue(?:<!---->|\s)*<\/button>/,
+    );
+    assert.match(armed.body, /type="button"[^>]*>(?:<!---->|\s)*Cancel(?:<!---->|\s)*<\/button>/);
+
+    const nonHandoffable = render(insightCard, {
+      props: {
+        insight: trackingCard,
+        project,
+        focused: true,
+        handoffArmed: true,
+        onArmHandoff: noop,
+        onCancelHandoff: noop,
+      },
+    });
+    assert.doesNotMatch(nonHandoffable.body, /Confirm file issue/);
+    assert.doesNotMatch(nonHandoffable.body, /data-action="handoff"/);
+  });
+
+  it("uses plain language copy without internal workflow jargon", () => {
+    const items = sampleInsights();
+    items[0] = { ...items[0], recheckNote: "No recent runs." };
+    const commonData = {
+      projects: [{ id: "1", slug: "garimpo", repository: "lorenzolfm/garimpo" }],
+      selectedProjectSlug: "garimpo",
+      selectedSignal: "all",
+      selectedStage: "all",
+      showDismissed: true,
+      tabCounts: insightsLib.countBySignalTab(items),
+      stageCounts: insightsLib.countByStage(items),
+      insights: items,
+      problem: null,
+    };
+
+    const swept = render(insightsPage, {
+      props: {
+        data: commonData,
+        form: {
+          action: "sweep",
+          summary: {
+            projectsScanned: 2,
+            suggestionsGenerated: 3,
+            created: 1,
+            updated: 1,
+            skipped: 1,
+          },
+        },
+      },
+    });
+    const sweptText = swept.body.replace(/<[^>]*>/g, " ");
+    assert.match(sweptText, /CI Triage · Review, choose a fix, and track impact/);
+    assert.match(sweptText, /Checked 2\s+projects/);
+    assert.match(sweptText, /Impact tracking/);
+    assert.match(sweptText, /Recheck pending/);
+    assert.match(sweptText, /Creates a tracked GitHub issue/);
+
+    const handedOff = render(insightsPage, {
+      props: {
+        data: commonData,
+        form: {
+          action: "handoff",
+          insightId: "101",
+          githubIssueNumber: 456,
+          issueUrl: "https://github.com/lorenzolfm/garimpo/issues/456",
+        },
+      },
+    });
+    const handedOffText = handedOff.body.replace(/<[^>]*>/g, " ");
+    assert.match(handedOffText, /automatic impact tracking/);
+
+    for (const visible of [sweptText, handedOffText]) {
+      for (const banned of [
+        /Stitch Loop/i,
+        /Hand-off/i,
+        /\bReflect\b/,
+        /Not rechecked/i,
+        /\bSwept\b/,
+      ]) {
+        assert.doesNotMatch(visible, banned);
+      }
+    }
   });
 
   it("renders two-step inline dismiss confirmation on InsightCard", () => {
@@ -738,9 +916,20 @@ describe("/insights page rendering", () => {
     assert.match(body, /Estimates\s+can overlap across cards\./);
     assert.match(
       body,
-      /<article[^>]*id="insight-card-102"[^>]*class="[^"]*border-accent[^"]*outline-2/,
+      new RegExp(
+        '<article[^>]*id="insight-card-102"[^>]*tabindex="0"[^>]*' +
+          'class="[^"]*border-accent[^"]*outline-2',
+      ),
     );
+    assert.match(body, /<article[^>]*id="insight-card-101"[^>]*tabindex="-1"/);
     assert.doesNotMatch(body, /<article[^>]*id="insight-card-101"[^>]*class="[^"]*border-accent/);
+    assert.match(
+      body,
+      new RegExp(
+        'aria-live="polite"[^>]*>[^<]*Insight 2 of 5: ' +
+          "Kill 6 surviving mutants in database/src/queries/insights\\.rs",
+      ),
+    );
   });
 });
 
@@ -842,12 +1031,12 @@ it("marks a card without recent runs and dates the number it was raised on", () 
   };
   const note = "No recent runs. The last 7 days have nothing to check this card against.";
   const quiet = render(insightCard, { props: { insight: { ...insight, recheckNote: note } } });
-  assert.match(quiet.body, /Not rechecked/);
+  assert.match(quiet.body, /Recheck pending/);
   assert.match(quiet.body, /No recent runs\. The last 7 days have nothing/);
   assert.match(quiet.body, /12 Dec 2026 to 19 Dec 2026 UTC/);
 
   const confirmed = render(insightCard, { props: { insight } });
-  assert.doesNotMatch(confirmed.body, /Not rechecked/);
+  assert.doesNotMatch(confirmed.body, /Recheck pending/);
 
   const crash = { ...insight, fingerprint: "fuzz:crash:abc" };
   assert.doesNotMatch(render(insightCard, { props: { insight: crash } }).body, /12 Dec 2026/);
