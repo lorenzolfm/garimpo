@@ -189,10 +189,11 @@ pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<
             crate::finding::TestSignal::Failures { runs, .. } => {
                 format!("At {at}, the last {} runs of {subject} had all failed.", runs.len())
             },
-            crate::finding::TestSignal::Flaky { failures, attempts, .. } => format!(
+            crate::finding::TestSignal::Flaky { failures, attempts, streak, .. } => format!(
                 "At {at}, a test or check of {subject} had failed {failures} of {attempts} times \
-                 in {} days without a reason in the code.",
+                 in {} days without a reason in the code.{}",
                 crate::flaky::WINDOW.whole_days(),
+                since_last_failure(*streak),
             ),
         },
         crate::finding::Evidence::Digest(digest) => {
@@ -200,6 +201,18 @@ pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<
         },
     };
     format!("{text}\n")
+}
+
+pub(crate) fn since_last_failure(streak: Option<crate::flaky::Streak>) -> String {
+    let Some(crate::flaky::Streak { last_failed_at, passes }) = streak else {
+        return String::new();
+    };
+    let since = match passes {
+        0 => "hasn't passed since".to_owned(),
+        1 => "has passed once since".to_owned(),
+        _ => format!("has passed {passes} times since"),
+    };
+    format!(" It last failed at {}, and {since}.", when(last_failed_at))
 }
 
 fn details(

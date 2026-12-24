@@ -76,6 +76,12 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
                 fixed_at.entry(row.fingerprint).or_insert(row.happened_at);
             }
         }
+        let left_at: std::collections::BTreeMap<_, _> =
+            database::queries::sentinel_learning::flakes_left_since(connection, since)
+                .await?
+                .into_iter()
+                .map(|left| (left.fingerprint, left.last_seen))
+                .collect();
         let limit = std::num::NonZeroU16::new(database::queries::projects::LIST_LIMIT_MAX)
             .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
         let projects =
@@ -93,8 +99,13 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
                 project_attempts(connection, project.id, (since, now), &mut reader).await?;
             let slug = project.slug.as_str();
             let flakes = sentinel::flaky::detect(&attempts, |name| {
-                let fingerprint = sentinel::detect::flaky_fingerprint(slug, &repo, name);
-                fixed_at.get(&crate::sentinel::db_fingerprint(fingerprint)).copied()
+                let fingerprint = crate::sentinel::db_fingerprint(
+                    sentinel::detect::flaky_fingerprint(slug, &repo, name),
+                );
+                sentinel::flaky::Past {
+                    fixed_at: fixed_at.get(&fingerprint).copied(),
+                    left_at: left_at.get(&fingerprint).copied(),
+                }
             });
             findings.extend(
                 flakes.into_iter().map(|flake| sentinel::detect::flaky(slug, &repo, flake)),

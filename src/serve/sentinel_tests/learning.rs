@@ -256,6 +256,64 @@ async fn a_test_that_fails_and_then_passes_on_the_same_commit_is_suggested_as_fl
     harness.stop().await;
 }
 
+#[tokio::test]
+async fn a_flaky_test_leaves_after_enough_passes_and_only_a_new_failure_brings_it_back() {
+    let mut harness =
+        crate::serve::sentinel_tests::SentinelHarness::start(RESTARTS_CONFIG, "[]".to_owned())
+            .await;
+    let db = harness.sql().await;
+    db.batch_execute(BUILDER).await.unwrap();
+    let run = async |state: &str, hours_ago: i32| -> i64 {
+        db.query_one(CHECK_RUN, &[&state, &hours_ago]).await.unwrap().get(0)
+    };
+    let fail = async |hours_ago: i32| {
+        let job = run("failed", hours_ago).await;
+        let named = "INSERT INTO job_failed_tests (job_id, attempt, tests_json)
+             VALUES ($1, 1, '[\"lib drains\"]')";
+        db.execute(named, &[&job]).await.unwrap();
+    };
+    let flaky = crate::proto::SentinelProbeKind::Flaky;
+    fail(9).await;
+    run("succeeded", 8).await;
+    assert_eq!(harness.sweep().await.findings_observed, 1);
+    let fingerprint = harness.finding_of(flaky).await.unwrap();
+    let suggestion = harness.suggestion(&fingerprint, crate::proto::SentinelActionKind::Open).await;
+    assert!(suggestion.body.contains("and has passed once since."), "{}", suggestion.body);
+
+    for hours_ago in [7, 6, 5, 4] {
+        run("succeeded", hours_ago).await;
+    }
+    assert_eq!(harness.sweep().await.findings_observed, 0, "five passes in a row");
+    db.batch_execute("ALTER TABLE runs DISABLE TRIGGER runs_state_transition").await.unwrap();
+    let forgotten = db
+        .execute(
+            "UPDATE runs SET created_at = created_at - INTERVAL '15 days'
+              WHERE state = 'succeeded' AND created_at > now() - INTERVAL '7 hours 30 minutes'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(forgotten, 4);
+    db.batch_execute("ALTER TABLE runs ENABLE TRIGGER runs_state_transition").await.unwrap();
+    assert_eq!(harness.sweep().await.findings_observed, 0, "it hasn't failed again");
+
+    db.execute(
+        "UPDATE sentinel_findings SET first_seen = first_seen - INTERVAL '2 hours',
+            last_seen = last_seen - INTERVAL '2 hours' WHERE fingerprint = $1::text",
+        &[&fingerprint],
+    )
+    .await
+    .unwrap();
+    fail(1).await;
+    assert_eq!(harness.sweep().await.findings_observed, 1);
+    assert_eq!(harness.finding_of(flaky).await.as_deref(), Some(fingerprint.as_str()));
+    let back = harness.detail(&fingerprint).await.finding.unwrap();
+    let evidence: serde_json::Value = serde_json::from_str(&back.evidence_json).unwrap();
+    assert_eq!(evidence["signal"]["failures"], 2, "{evidence}");
+    assert_eq!(evidence["signal"]["streak"]["passes"], 0, "{evidence}");
+    harness.stop().await;
+}
+
 const ALERTS_CONFIG: &str = r#"
 [sentinel]
 default_repo = "acme/ops"
