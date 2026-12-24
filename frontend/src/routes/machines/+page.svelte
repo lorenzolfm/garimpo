@@ -57,6 +57,7 @@
     formatRelativeTime,
     formatWorkerBatchLane,
     formatWorkerBudget,
+    formatWorkerGateLabel,
     formatWorkerHeadroom,
     hasDeployLabel,
     isHttpsServerUrl,
@@ -80,14 +81,12 @@
   const REFRESH_MS = 5_000;
 
   const machineColumns: DataTableColumns = [
-    { label: "Machine", class: "whitespace-nowrap" },
-    { label: "Status", class: "whitespace-nowrap" },
-    { label: "Headroom", class: "whitespace-nowrap" },
-    { label: "Hardware", class: "whitespace-nowrap" },
-    { label: "Slots", class: "whitespace-nowrap" },
-    { label: "Labels", class: "whitespace-nowrap" },
-    { label: "Heartbeat", class: "whitespace-nowrap" },
-    { label: "Actions", align: "right", class: "whitespace-nowrap" },
+    { label: "Machine" },
+    { label: "Status" },
+    { label: "Capacity" },
+    { label: "Labels" },
+    { label: "Heartbeat", align: "right" },
+    { label: "Actions", align: "right" },
   ];
 
   const publisherColumns: DataTableColumns = [
@@ -240,6 +239,11 @@
       };
   let pending = $state<Pending | null>(null);
   let now = $state<Date | null>(null);
+  let expandedDetails = $state<Record<string, boolean>>({});
+
+  function toggleDetails(workerId: string) {
+    expandedDetails[workerId] = !expandedDetails[workerId];
+  }
 
   const fleet = $derived(summarizeFleet(data.workers));
   const publisherKeygenCommand = buildPublisherKeygenCommands(PUBLISHER_EXAMPLE_KEY_NAME);
@@ -1165,23 +1169,31 @@
   {:else}
     <section aria-label="Fleet capacity summary">
       <SurfaceCard as="div" padding="sm">
-        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-8">
+        <dl class="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Online</dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.online > 0 ? "text-status-ok-text" : "text-fg-primary",
               ]}
             >
               {fleet.online}
+              <span
+                class={[
+                  "ml-1.5 text-[11px] font-normal",
+                  fleet.deployWorkers > 0 ? "text-fg-secondary" : "text-status-warning-text",
+                ]}
+              >
+                ({fleet.deployWorkers} deploy)
+              </span>
             </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Gated</dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.gated > 0 ? "text-status-warning-text" : "text-fg-primary",
               ]}
             >
@@ -1194,7 +1206,7 @@
             </dt>
             <dd
               class={[
-                "font-mono text-sm font-semibold",
+                "font-mono text-sm font-semibold tabular-nums",
                 fleet.draining > 0 ? "text-status-warning-text" : "text-fg-primary",
               ]}
             >
@@ -1203,50 +1215,29 @@
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">Paused</dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.paused}</dd>
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              {fleet.paused}
+            </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
               Offline
             </dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.offline}</dd>
-          </div>
-          <div class="space-y-0.5">
-            <dt
-              class={[
-                "font-mono text-[11px] uppercase tracking-wider",
-                fleet.deployWorkers === 0 ? "text-status-warning-text" : "text-fg-secondary",
-              ]}
-            >
-              Deploy workers
-            </dt>
-            <dd
-              class={[
-                "font-mono text-sm font-semibold",
-                fleet.deployWorkers > 0 ? "text-status-ok-text" : "text-status-warning-text",
-              ]}
-            >
-              {fleet.deployWorkers}
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              {fleet.offline}
             </dd>
           </div>
           <div class="space-y-0.5">
             <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-              Ready slots
+              Ready / total slots
             </dt>
-            <dd
-              class={[
-                "font-mono text-sm font-semibold",
-                fleet.readySlots > 0 ? "text-status-ok-text" : "text-fg-primary",
-              ]}
-            >
-              {fleet.readySlots}
+            <dd class="font-mono text-sm font-semibold tabular-nums text-fg-primary">
+              <span class={fleet.readySlots > 0 ? "text-status-ok-text" : "text-fg-primary"}>
+                {fleet.readySlots}
+              </span>
+              <span class="text-fg-muted"> / </span>
+              <span>{fleet.totalSlots}</span>
             </dd>
-          </div>
-          <div class="space-y-0.5">
-            <dt class="font-mono text-[11px] uppercase tracking-wider text-fg-secondary">
-              Total slots
-            </dt>
-            <dd class="font-mono text-sm font-semibold text-fg-primary">{fleet.totalSlots}</dd>
           </div>
         </dl>
       </SurfaceCard>
@@ -1257,6 +1248,7 @@
         {@const isEditing = activeRow?.kind === "edit" && activeRow.id === worker.id}
         {@const isConfirmingDrain = activeRow?.kind === "drain" && activeRow.id === worker.id}
         {@const isConfirmingRevoke = activeRow?.kind === "revoke" && activeRow.id === worker.id}
+        {@const isDetailsOpen = Boolean(expandedDetails[worker.id])}
         {@const busy = pending !== null}
         {@const isRevoked = worker.status === "revoked"}
         {@const isRefuseAll = !isRevoked && isRefuseAllCodeRule(worker.codeRule)}
@@ -1268,10 +1260,10 @@
           data-active-worker-row={isEditing || isConfirmingDrain || isConfirmingRevoke || undefined}
           class={[
             "transition-colors hover:bg-surface-subtle",
-            isEditing && "bg-surface-elevated/40",
+            (isEditing || isDetailsOpen) && "bg-surface-elevated/40",
           ]}
         >
-          <td class="whitespace-nowrap px-3 py-3">
+          <td class="whitespace-nowrap px-3 py-3 align-top">
             <div
               class={[
                 "font-mono text-xs font-medium",
@@ -1285,7 +1277,7 @@
             </div>
           </td>
 
-          <td class="px-3 py-3">
+          <td class="px-3 py-3 align-top">
             <div class="inline-flex flex-wrap items-center gap-1.5">
               <StatusBadge
                 tone={workerStatusTone(worker.status)}
@@ -1309,19 +1301,16 @@
               {/if}
             </div>
             {#if worker.gate}
-              <div class="mt-1 font-mono text-[11px] text-status-warning-text">
-                {worker.gate.reason}
-                {#if worker.gate.since}
-                  <span class="text-fg-muted">
-                    · since <Timestamp iso={worker.gate.since} />
-                  </span>
-                {/if}
+              <div class="mt-1 text-xs text-status-warning-text">
+                {formatWorkerGateLabel(worker.gate)}
               </div>
             {/if}
           </td>
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs">
+
+          <td class="px-3 py-3 align-top">
             <div
               class={[
+                "font-mono text-xs tabular-nums",
                 headroomSummary.stale
                   ? "text-status-warning-text"
                   : headroomSummary.known
@@ -1331,39 +1320,9 @@
             >
               {headroomSummary.primary}
             </div>
-            {#if headroomSummary.secondary}
-              <div class="text-[11px] text-fg-muted">
-                {headroomSummary.secondary}
-              </div>
-            {/if}
-          </td>
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
-            <div>
-              {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·
-              {formatMib(worker.diskFreeMib)} free
+            <div class="mt-0.5 font-mono text-[11px] tabular-nums text-fg-secondary">
+              {`${worker.maxConcurrency} ${worker.maxConcurrency === 1 ? "slot" : "slots"}`}
             </div>
-            {#if batchLaneSummary}
-              <div class="text-[11px] text-fg-muted">
-                {batchLaneSummary}
-              </div>
-            {/if}
-            {#if worker.capabilities.length > 0}
-              <div class="text-[11px] text-fg-muted">
-                {worker.capabilities.join(", ")}
-              </div>
-            {/if}
-          </td>
-
-          <td
-            class={[
-              "px-3 py-3 font-mono text-xs",
-              isRevoked ? "text-fg-secondary" : "text-fg-primary",
-            ]}
-          >
-            <div class="whitespace-nowrap">{worker.maxConcurrency}</div>
-            {#if budgetSummary}
-              <div class="mt-0.5 text-[11px] text-fg-muted">{budgetSummary}</div>
-            {/if}
             {#if heldSlots}
               <div class="mt-0.5 text-[11px]">
                 <a
@@ -1379,7 +1338,7 @@
             {/if}
           </td>
 
-          <td class="px-3 py-3 font-mono text-xs text-fg-secondary">
+          <td class="px-3 py-3 align-top font-mono text-xs text-fg-secondary">
             {worker.labels.length > 0 ? worker.labels.join(", ") : "—"}
             {#if worker.codeRule}
               <div
@@ -1393,20 +1352,38 @@
             {/if}
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3 font-mono text-xs text-fg-secondary">
+          <td
+            class="whitespace-nowrap px-3 py-3 align-top text-right font-mono text-xs
+                   tabular-nums text-fg-secondary"
+          >
             {formatRelativeTime(worker.lastHeartbeatAt)}
             {#if worker.lastHeartbeatAt}
-              <div><Timestamp iso={worker.lastHeartbeatAt} /></div>
+              <div class="text-[11px] text-fg-muted">
+                <Timestamp iso={worker.lastHeartbeatAt} />
+              </div>
             {/if}
           </td>
 
-          <td class="whitespace-nowrap px-3 py-3 text-right">
-            {#if !canManage(worker)}
-              <span class="font-mono text-[11px] text-fg-muted"
-                >{isRevoked ? "Revoked" : "Unavailable"}</span
+          <td class="px-3 py-3 align-top text-right">
+            <div class="inline-flex flex-wrap items-center justify-end gap-1.5">
+              <Button
+                id={`details-btn-${worker.id}`}
+                type="button"
+                variant="secondary"
+                size="sm"
+                aria-expanded={isDetailsOpen}
+                aria-controls={`details-row-${worker.id}`}
+                aria-label={`${isDetailsOpen ? "Hide details" : "Show details"} for ${worker.name}`}
+                onclick={() => toggleDetails(worker.id)}
+                class="font-mono"
               >
-            {:else}
-              <div class="inline-flex items-center justify-end gap-2">
+                {isDetailsOpen ? "Hide details" : "Details"}
+              </Button>
+              {#if !canManage(worker)}
+                <span class="font-mono text-[11px] text-fg-muted"
+                  >{isRevoked ? "Revoked" : "Unavailable"}</span
+                >
+              {:else}
                 <form
                   method="POST"
                   action="?/togglePause"
@@ -1532,8 +1509,88 @@
                 >
                   {isConfirmingRevoke ? "Cancel" : "Revoke"}
                 </Button>
+              {/if}
+            </div>
+          </td>
+        </tr>
+
+        <tr id={`details-row-${worker.id}`} hidden={!isDetailsOpen} class="bg-surface-subtle/60">
+          <td colspan={machineColumns.length} class="px-4 py-3.5">
+            <div class="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Gate details
+                </div>
+                {#if worker.gate}
+                  <div class="text-xs text-fg-primary">
+                    {formatWorkerGateLabel(worker.gate)}
+                    {#if worker.gate.since}
+                      <span class="text-fg-secondary">
+                        {" "}since <Timestamp iso={worker.gate.since} />
+                      </span>
+                    {/if}
+                  </div>
+                  <div class="font-mono text-[11px] wrap-anywhere text-fg-secondary">
+                    {worker.gate.reason}
+                  </div>
+                {:else}
+                  <div class="text-xs text-fg-secondary">No active gate</div>
+                {/if}
               </div>
-            {/if}
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Disk and owner headroom
+                </div>
+                <div class="font-mono text-xs tabular-nums text-fg-primary">
+                  {headroomSummary.diskSummary ??
+                    (headroomSummary.stale ? "Headroom stale" : "No disk headroom reported")}
+                </div>
+                {#if headroomSummary.ownerSummary || headroomSummary.reportedSummary}
+                  <div class="text-xs text-fg-secondary">
+                    {[headroomSummary.ownerSummary, headroomSummary.reportedSummary]
+                      .filter(Boolean)
+                      .join(", ")}
+                  </div>
+                {/if}
+              </div>
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Hardware and budget
+                </div>
+                <div class="font-mono text-xs tabular-nums text-fg-primary">
+                  {`${worker.cpuCores} ${worker.cpuCores === 1 ? "core" : "cores"}`},
+                  {formatMib(worker.memoryMib)} RAM, {formatMib(worker.diskFreeMib)} disk free
+                </div>
+                {#if budgetSummary}
+                  <div class="text-xs text-fg-secondary">{budgetSummary}</div>
+                {/if}
+                {#if batchLaneSummary}
+                  <div class="text-xs text-fg-secondary">{batchLaneSummary}</div>
+                {/if}
+              </div>
+
+              <div class="space-y-1">
+                <div class="font-mono text-[11px] uppercase tracking-wider text-fg-muted">
+                  Capabilities
+                </div>
+                {#if worker.capabilities.length > 0}
+                  <div class="flex flex-wrap items-center gap-1.5 pt-0.5">
+                    {#each worker.capabilities as capability (capability)}
+                      <span
+                        class="rounded-control border border-border-default bg-surface px-2 py-0.5
+                               font-mono text-[11px] text-fg-primary"
+                      >
+                        {capability}
+                      </span>
+                    {/each}
+                  </div>
+                {:else}
+                  <div class="text-xs text-fg-secondary">None</div>
+                {/if}
+              </div>
+            </div>
           </td>
         </tr>
 

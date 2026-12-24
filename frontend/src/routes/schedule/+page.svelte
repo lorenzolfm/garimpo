@@ -79,11 +79,8 @@
 
   const scheduleColumns: DataTableColumns = [
     { label: "Project" },
-    { label: "Kind" },
     { label: "Shards" },
-    { label: "Cadence" },
-    { label: "Start" },
-    { label: "Duration" },
+    { label: "Schedule" },
     { label: "Machine" },
     { label: "Last run" },
     { label: "Status" },
@@ -109,8 +106,13 @@
   let paused = $state(false);
   let refreshing = false;
   let togglingScheduleId = $state<string | null>(null);
+  let expandedFailures = $state<Record<string, boolean>>({});
   let dismissedFeedback = $state(false);
   let bookingNotice = $state<string | null>(null);
+
+  function toggleFailureReason(schedulePublicId: string) {
+    expandedFailures[schedulePublicId] = !expandedFailures[schedulePublicId];
+  }
 
   type NewBookingPrefill =
     | { kind: "none" }
@@ -1157,40 +1159,46 @@
         {#each filteredSchedules as schedule (schedule.publicId)}
           {@const browserWindow = formatScheduleStartInBrowser(schedule)}
           {@const busy = togglingScheduleId === schedule.publicId}
+          {@const isFailureExpanded = Boolean(expandedFailures[schedule.publicId])}
           <tr>
-            <td class="px-4 py-3 font-medium text-fg-primary">
-              <a
-                href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
-                class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
-              >
-                {schedule.projectSlug}
-              </a>
+            <td class="px-4 py-3 align-top font-medium text-fg-primary">
+              <div>
+                <a
+                  href={`/projects/${encodeURIComponent(schedule.projectSlug)}`}
+                  class="font-mono text-accent underline underline-offset-4 hover:text-accent-hover"
+                >
+                  {schedule.projectSlug}
+                </a>
+              </div>
+              <div class="mt-0.5 font-mono text-[11px] uppercase text-fg-secondary">
+                {schedule.kind}
+              </div>
             </td>
-            <td class="px-4 py-3 font-mono text-xs uppercase text-fg-secondary">
-              {schedule.kind}
-            </td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-3 align-top">
               {#if schedule.shardCoverage}
                 <ShardCoverageBar coverage={schedule.shardCoverage} compact />
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>
               {/if}
             </td>
-            <td class="px-4 py-3 text-xs text-fg-primary">
-              {formatDaysOfWeekSummary(schedule.daysOfWeek)}
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-primary">
-              <div>{formatMinuteOfDay(schedule.startMinuteOfDay)} {schedule.timeZone}</div>
+            <td class="px-4 py-3 align-top">
+              <div class="text-xs text-fg-primary">
+                {formatDaysOfWeekSummary(schedule.daysOfWeek)} ·
+                <span class="font-mono text-fg-secondary">
+                  {formatSliceDuration(schedule.durationSeconds)}
+                </span>
+              </div>
+              <div class="mt-0.5 font-mono text-xs text-fg-primary">
+                {formatMinuteOfDay(schedule.startMinuteOfDay)}
+                {schedule.timeZone}
+              </div>
               {#if browserWindow}
                 <div class="text-[11px] text-fg-secondary">
                   {browserWindow} ({browserTimeZone})
                 </div>
               {/if}
             </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
-              {formatSliceDuration(schedule.durationSeconds)}
-            </td>
-            <td class="px-4 py-3 font-mono text-xs text-fg-secondary">
+            <td class="px-4 py-3 align-top font-mono text-xs text-fg-secondary">
               <a
                 href="/machines"
                 class="text-accent underline underline-offset-4 hover:text-accent-hover"
@@ -1198,7 +1206,7 @@
                 {schedule.capacityUnit}
               </a>
             </td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-3 align-top">
               {#if schedule.lastRun}
                 {@const lastRun = schedule.lastRun}
                 <div class="space-y-1">
@@ -1218,16 +1226,38 @@
                     </a>
                   </div>
                   {#if lastRun.failureReason}
-                    <p class="max-w-md text-xs leading-snug wrap-anywhere text-status-error-text">
-                      {lastRun.failureReason}
-                    </p>
+                    <div class="space-y-1">
+                      <p
+                        id={`schedule-failure-${schedule.publicId}`}
+                        class={[
+                          "max-w-md text-xs leading-snug wrap-anywhere text-status-error-text",
+                          !isFailureExpanded && "line-clamp-2",
+                        ]}
+                      >
+                        {lastRun.failureReason}
+                      </p>
+                      <Button
+                        type="button"
+                        variant="plain"
+                        aria-expanded={isFailureExpanded}
+                        aria-controls={`schedule-failure-${schedule.publicId}`}
+                        aria-label={isFailureExpanded
+                          ? `Show less for ${schedule.projectSlug} ${schedule.kind} failure`
+                          : `Show full reason for ${schedule.projectSlug} ${schedule.kind} failure`}
+                        onclick={() => toggleFailureReason(schedule.publicId)}
+                        class="rounded-sm font-mono text-[11px] text-accent underline
+                               underline-offset-2 hover:text-accent-hover"
+                      >
+                        {isFailureExpanded ? "Show less" : "Show full reason"}
+                      </Button>
+                    </div>
                   {/if}
                 </div>
               {:else}
                 <span class="font-mono text-xs text-fg-muted">—</span>
               {/if}
             </td>
-            <td class="px-4 py-3">
+            <td class="px-4 py-3 align-top">
               <StatusBadge
                 tone={schedule.enabled ? "ok" : "neutral"}
                 label={schedule.enabled ? "Active" : "Paused"}
@@ -1235,7 +1265,7 @@
                 size="sm"
               />
             </td>
-            <td class="px-4 py-3 text-right">
+            <td class="px-4 py-3 align-top text-right">
               <div class="inline-flex flex-wrap items-center justify-end gap-2">
                 <Button
                   variant="secondary"

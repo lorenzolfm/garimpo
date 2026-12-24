@@ -52,20 +52,23 @@
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
+    formatJobExpectedSummary,
     formatRunSeconds,
     formatJobMeasuredSize,
+    formatJobMeasuredSummary,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
-    groupWaitReasons,
-    jobStatusBadge,
     hasCodeRuleWaitReason,
+    jobStatusBadge,
+    jobWaitLabel,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
     shortSha,
     stateTone,
     deployWaitText,
+    waitBannerTitle,
     type JobView,
     type LogChunkView,
     type RunAnnotationView,
@@ -98,7 +101,11 @@
     createStepJobTerminalTracker,
     createTrailingThrottle,
   } from "$lib/run-artifacts";
-  import { buildWaterfallTimeline } from "$lib/run-waterfall";
+  import {
+    buildWaterfallLiveOverlay,
+    buildWaterfallStaticModel,
+    evaluateRunTimings,
+  } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -183,6 +190,7 @@
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
+  let resourceDetailsOpen = $state(false);
   let dispatchModalOpen = $state(false);
   let dispatchSubmitting = $state(false);
 
@@ -251,7 +259,9 @@
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
   const failedJob = $derived(failingJobs[0] ?? null);
-  const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const waterfallStatic = $derived(buildWaterfallStaticModel(run, jobs, matrixFamilies));
+  const liveTimings = $derived(evaluateRunTimings(waterfallStatic, now));
+  const waterfallOverlay = $derived(buildWaterfallLiveOverlay(waterfallStatic, liveTimings));
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -1294,20 +1304,25 @@
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
-      title={waitingJobs.length === 1
-        ? `Job ${waitingJobs[0].name} is waiting for a worker`
-        : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      title={waitBannerTitle(waitingJobs)}
       action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
-      <ul class="space-y-1 font-mono text-xs">
-        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
-          <li>
-            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
-            {" "}{group.reason}
-          </li>
-        {/each}
-      </ul>
+      <p class="text-xs text-fg-secondary">
+        {#if waitingJobs.length === 1}
+          Queued job <span class="font-mono text-fg-primary">{waitingJobs[0].name}</span>.
+          {#if selectedJobEntry?.job.id === waitingJobs[0].id}
+            See the job header below for wait details.
+          {:else}
+            Select it below to view wait details.
+          {/if}
+        {:else}
+          Queued jobs:
+          <span class="font-mono text-fg-primary"
+            >{waitingJobs.map((job) => job.name).join(", ")}</span
+          >. Select a queued job below to view its wait details.
+        {/if}
+      </p>
     </AlertBanner>
   {/if}
   {#if cargoCacheSummary}
@@ -1346,8 +1361,9 @@
     <RunPipelineSplitView
       {run}
       {jobs}
-      {now}
-      {timeline}
+      {waterfallStatic}
+      {liveTimings}
+      {waterfallOverlay}
       {failedJob}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       {rerunning}
@@ -1632,8 +1648,8 @@
         {/if}
       </div>
       {#if job.state === "queued" && job.waitReason}
-        <p class="truncate font-mono text-[11px] text-status-warning-text" title={job.waitReason}>
-          {job.waitReason}
+        <p class="truncate text-[11px] text-status-warning-text">
+          {jobWaitLabel(job.waitReason)}
         </p>
       {/if}
     </Button>
@@ -1748,7 +1764,7 @@
       data.stepArtifacts ?? [],
       selectedJob.id,
     )}
-    {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
@@ -1854,7 +1870,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
+                · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               {#if selectedJobArtifactCount > 0}
@@ -1910,36 +1926,90 @@
               This job failed only on a network fetch.
             </p>
           {/if}
-          {#if selectedJob.placement}
-            <p
-              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
-                     text-[11px] text-fg-secondary"
-            >
-              <span class="text-fg-muted">placement:</span>
-              {selectedJob.placement}
-            </p>
-          {/if}
-          {#if selectedJob.measuredSize || selectedJob.expectedSize}
-            <div
-              class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle
-                     bg-surface-subtle/60 px-5 py-2 font-mono text-[11px] text-fg-secondary"
-            >
-              <span>
-                <span class="text-fg-muted">measured:</span>
-                {formatJobMeasuredSize(selectedJob.measuredSize)}
-              </span>
-              <span>
-                <span class="text-fg-muted">expected:</span>
-                {formatJobExpectedSize(selectedJob.expectedSize)}
-              </span>
+          {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}
+          {@const expectedSummary = formatJobExpectedSummary(selectedJob.expectedSize)}
+          {@const measuredDetails = formatJobMeasuredSize(selectedJob.measuredSize)}
+          {@const expectedDetails = formatJobExpectedSize(selectedJob.expectedSize)}
+          {@const hasResourceInfo =
+            measuredSummary !== null || expectedSummary !== null || Boolean(selectedJob.placement)}
+          {@const placementOnly =
+            measuredSummary === null && expectedSummary === null && Boolean(selectedJob.placement)}
+          {#if hasResourceInfo}
+            <div class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2">
+              <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+                <div class="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-fg-secondary">
+                  {#if measuredSummary !== null}
+                    <span>
+                      <span class="text-fg-muted">Measured:</span>
+                      {" "}<span class="font-mono text-fg-primary tabular-nums"
+                        >{measuredSummary}</span
+                      >
+                    </span>
+                  {/if}
+                  {#if expectedSummary !== null}
+                    <span>
+                      <span class="text-fg-muted">Expected:</span>
+                      {" "}<span class="font-mono text-fg-primary tabular-nums"
+                        >{expectedSummary}</span
+                      >
+                    </span>
+                  {/if}
+                  {#if placementOnly}
+                    <span class="text-fg-secondary">Placement recorded</span>
+                  {/if}
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-expanded={resourceDetailsOpen}
+                  aria-controls="selected-job-resource-details"
+                  onclick={() => {
+                    resourceDetailsOpen = !resourceDetailsOpen;
+                  }}
+                  class="font-mono text-[11px]"
+                >
+                  {resourceDetailsOpen ? "Hide resource details" : "Resource details"}
+                </Button>
+              </div>
+              <div
+                id="selected-job-resource-details"
+                hidden={!resourceDetailsOpen}
+                class="mt-2.5 space-y-1.5 border-t border-border-subtle pt-2.5 text-xs
+                       text-fg-secondary"
+              >
+                {#if measuredDetails !== null}
+                  <div>
+                    <span class="text-fg-muted">Measured usage:</span>
+                    {" "}<span class="font-mono text-fg-primary tabular-nums"
+                      >{measuredDetails}</span
+                    >
+                  </div>
+                {/if}
+                {#if expectedDetails !== null}
+                  <div>
+                    <span class="text-fg-muted">Expected sizing:</span>
+                    {" "}<span class="font-mono text-fg-primary tabular-nums"
+                      >{expectedDetails}</span
+                    >
+                  </div>
+                {/if}
+                {#if selectedJob.placement}
+                  <div>
+                    <span class="text-fg-muted">Placement:</span>
+                    {" "}<span class="font-mono text-fg-primary">{selectedJob.placement}</span>
+                  </div>
+                {/if}
+              </div>
             </div>
           {/if}
           {#if selectedJob.state === "queued" && selectedJob.waitReason}
             <div
               class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5
-                     font-mono text-xs text-status-warning-text"
+                     text-xs text-status-warning-text"
             >
-              {selectedJob.waitReason}
+              <span class="font-semibold">{jobWaitLabel(selectedJob.waitReason)}:</span>
+              {" "}{selectedJob.waitReason}
             </div>
           {/if}
           {#if selectedJob.replacedByRunId}
