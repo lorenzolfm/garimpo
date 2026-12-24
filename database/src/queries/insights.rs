@@ -891,13 +891,14 @@ impl RecheckScope {
     }
 }
 
-async fn load_recheck_page(
+#[track_caller]
+fn load_recheck_page(
     connection: &mut crate::WriteConnection<'_>,
     query: ScopedInsights<'_>,
     scope: RecheckScope,
     observed_at: time::OffsetDateTime,
     after: Option<crate::types::InsightId>,
-) -> Result<Vec<OpenSuggestion>, crate::Error> {
+) -> impl Future<Output = Result<Vec<OpenSuggestion>, crate::Error>> + Send {
     let mut query = scope.narrow(
         query
             .filter(crate::schema::insights::fingerprint.is_not_null())
@@ -910,7 +911,6 @@ async fn load_recheck_page(
         .order(crate::schema::insights::id.asc())
         .select(OpenSuggestion::as_select())
         .load_up_to(connection, LIST_LIMIT_MAX_NZ)
-        .await
 }
 
 pub async fn recheck_open_suggestions(
