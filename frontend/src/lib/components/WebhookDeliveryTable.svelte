@@ -274,7 +274,7 @@
                       value={delivery.deliveryId}
                       label="Copy ID"
                       ariaLabels={{
-                        idle: `Copy delivery ID ${delivery.deliveryId}`,
+                        idle: `Copy ID for delivery ${delivery.deliveryId}`,
                         copied: `Copied delivery ID ${delivery.deliveryId}`,
                         failed: `Copy failed for delivery ID ${delivery.deliveryId}`,
                       }}

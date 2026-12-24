@@ -25,7 +25,7 @@
     ariaLabels?: CopyButtonAriaLabels;
     disabled?: boolean;
     canCopy?: () => boolean;
-    resetKey?: unknown;
+    resetKey?: string;
     class?: ClassValue;
   }
 

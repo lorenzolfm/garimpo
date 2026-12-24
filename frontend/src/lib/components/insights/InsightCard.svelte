@@ -341,7 +341,7 @@
               "justify-between gap-2",
               !(selected && canHandoff) &&
                 (option.recommended
-                  ? "border-border-strong bg-surface-elevated/80"
+                  ? "!border-border-strong bg-surface-elevated/80"
                   : "bg-surface-subtle/50"),
             ]}
           >

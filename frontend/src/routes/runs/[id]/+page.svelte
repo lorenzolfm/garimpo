@@ -1880,7 +1880,6 @@
                     showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
                   )}
                 resetKey={`${runId}:${selectedJob.id}`}
-                canCopy={() => joinJobLogText(logs[selectedJob.id]).length > 0}
                 disabled={!hasOutput}
                 label="Copy logs"
                 ariaLabels={{

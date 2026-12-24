@@ -572,6 +572,12 @@ describe("CopyButton state machine and async controller", () => {
         error: /Cannot copy an empty value/,
       },
       {
+        name: "empty lazy value",
+        value: () => "",
+        writeText: () => Promise.resolve(),
+        error: /Cannot copy an empty value/,
+      },
+      {
         name: "rejected promise",
         writeText: () => Promise.reject(new Error("denied")),
         error: /denied/,

@@ -2,19 +2,18 @@
   import type { Snippet } from "svelte";
   import type { ClassValue, HTMLInputAttributes } from "svelte/elements";
 
-  export type ChoiceInputLayout = "pill" | "card";
   export type ChoiceInputTone = "accent" | "info";
 
-  interface Props extends Omit<HTMLInputAttributes, "type" | "class"> {
+  type LayoutProps = { layout?: "pill"; tone?: never } | { layout: "card"; tone?: ChoiceInputTone };
+
+  type Props = Omit<HTMLInputAttributes, "type" | "class"> & {
     type?: "radio" | "checkbox";
     name: string;
     value?: string;
     checked?: boolean;
-    layout?: ChoiceInputLayout;
-    tone?: ChoiceInputTone;
     class?: ClassValue;
     children: Snippet;
-  }
+  } & LayoutProps;
 
   let {
     type = "radio",

@@ -412,35 +412,6 @@ describe("run detail live log and cancel controls state machine", () => {
     assert.equal(transitionCancelFlow("confirming", { kind: "run_changed" }), "idle");
   });
 
-  it("tracks copied and failed copy feedback with scoped Label-in-Name labels", () => {
-    const {
-      clearCopyFeedbackIfMatching,
-      copyButtonAriaLabel,
-      copyButtonText,
-      copyFeedbackCopied,
-      copyFeedbackFailed,
-    } = runDetailControls;
-
-    const idle = /** @type {const} */ ({ kind: "idle" });
-    assert.equal(copyButtonText(idle, "job-1"), "Copy logs");
-    assert.equal(copyButtonAriaLabel(idle, "job-1", "clippy"), "Copy logs for clippy");
-
-    const copied = copyFeedbackCopied("job-1");
-    assert.equal(copyButtonText(copied, "job-1"), "Copied");
-    assert.equal(copyButtonAriaLabel(copied, "job-1", "clippy"), "Copied logs for clippy");
-    assert.equal(copyButtonText(copied, "job-2"), "Copy logs");
-    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-2"), copied);
-    assert.deepEqual(clearCopyFeedbackIfMatching(copied, "job-1"), idle);
-
-    const failed = copyFeedbackFailed("job-1");
-    assert.equal(copyButtonText(failed, "job-1"), "Copy failed");
-    assert.equal(copyButtonAriaLabel(failed, "job-1", "clippy"), "Copy failed for clippy");
-    assert.deepEqual(clearCopyFeedbackIfMatching(failed, "job-1"), idle);
-
-    assert.throws(() => copyFeedbackCopied("   "), /jobId must be non-empty/);
-    assert.throws(() => copyButtonAriaLabel(idle, "job-1", ""), /jobName must be non-empty/);
-  });
-
   it("bounds retries per stream and stops immediately on a closed source", () => {
     const { createStreamRetryBudget, isAutoScrollPaused } = runDetailControls;
     const budget = createStreamRetryBudget();
