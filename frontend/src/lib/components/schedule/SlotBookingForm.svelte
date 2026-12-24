@@ -7,7 +7,7 @@
     ChoiceInput,
     DataTable,
     HiddenInput,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -457,7 +457,7 @@
       <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Project</span>
-          <SelectField
+          <SelectInput
             name="projectPublicId"
             bind:value={projectPublicId}
             disabled={mode.kind !== "new"}
@@ -466,7 +466,7 @@
             {#each projectOptions as project (project.publicId)}
               <option value={project.publicId}>{project.slug}</option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
 
         <fieldset class="space-y-1.5">
@@ -516,7 +516,7 @@
               class={controlClass}
             />
           {:else}
-            <SelectField
+            <SelectInput
               id="schedule-machine"
               name="capacityUnit"
               bind:value={capacityUnit}
@@ -525,7 +525,7 @@
               {#each machineChoices as choice (choice.name)}
                 <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           {/if}
           {#if capacityUnit.trim().length > 0}
             <div class="flex flex-wrap items-center gap-1.5 pt-0.5" aria-label="Machine metadata">
@@ -694,7 +694,7 @@
 
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Time zone</span>
-          <SelectField
+          <SelectInput
             name="timeZone"
             bind:value={timeZone}
             onchange={() => (userEditedTimeZone = true)}
@@ -705,7 +705,7 @@
                 {tz === browserTimeZone ? `${tz} (browser)` : tz}
               </option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
       </div>
 

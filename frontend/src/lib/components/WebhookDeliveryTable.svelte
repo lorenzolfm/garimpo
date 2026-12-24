@@ -7,7 +7,7 @@
     Button,
     CopyButton,
     HiddenInput,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
   } from "$lib/components/ui";
@@ -176,24 +176,24 @@
         <label for="webhook-status-filter" class="block text-xs font-medium text-fg-secondary">
           Outcome
         </label>
-        <SelectField id="webhook-status-filter" name="status" size="sm" value={statusFilter}>
+        <SelectInput id="webhook-status-filter" name="status" size="sm" value={statusFilter}>
           <option value="">All outcomes</option>
           {#each WEBHOOK_STATUS_OPTIONS as option (option.value)}
             <option value={option.value}>{option.label}</option>
           {/each}
-        </SelectField>
+        </SelectInput>
       </div>
 
       <div class="min-w-44 flex-1 space-y-1">
         <label for="webhook-event-filter" class="block text-xs font-medium text-fg-secondary">
           Event
         </label>
-        <SelectField id="webhook-event-filter" name="event" size="sm" value={eventFilter}>
+        <SelectInput id="webhook-event-filter" name="event" size="sm" value={eventFilter}>
           <option value="">All events</option>
           {#each WEBHOOK_EVENT_OPTIONS as eventName (eventName)}
             <option value={eventName}>{eventName}</option>
           {/each}
-        </SelectField>
+        </SelectInput>
       </div>
 
       <div class="flex items-center gap-2">
@@ -270,7 +270,15 @@
                 <div class="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-fg-secondary">
                   <span class="inline-flex items-center gap-1.5 font-mono text-fg-primary">
                     <span>{delivery.deliveryId}</span>
-                    <CopyButton value={delivery.deliveryId} label="Copy ID" />
+                    <CopyButton
+                      value={delivery.deliveryId}
+                      label="Copy ID"
+                      ariaLabels={{
+                        idle: `Copy ID for delivery ${delivery.deliveryId}`,
+                        copied: `Copied delivery ID ${delivery.deliveryId}`,
+                        failed: `Copy failed for delivery ID ${delivery.deliveryId}`,
+                      }}
+                    />
                   </span>
                   <span><Timestamp iso={delivery.receivedAt} /></span>
                   {#if mode === "unmatched" && delivery.githubRepoId}

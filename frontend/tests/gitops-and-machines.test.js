@@ -2366,7 +2366,10 @@ describe("machines page", () => {
     }).body;
     assert.match(active, /border-status-ok-border bg-status-ok-bg/);
     assert.match(active, /bg-status-ok-dot/);
-    assert.match(active, /id="copy-pairing-token-btn"[^>]*>Copy token</);
+    assert.match(
+      active,
+      /id="copy-pairing-token-btn"[^>]*>(?:<!--.*?-->)*Copy token(?:<!--.*?-->)*</,
+    );
     assert.doesNotMatch(active, /id="mint-fresh-token-btn"/);
 
     const expired = render(machinesPage, {

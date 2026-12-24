@@ -266,9 +266,8 @@
                     label="Copy query"
                     statusMessage={`Copied query for ${probe.name}`}
                     errorMessage="Could not copy query to clipboard"
-                    class="inline-flex items-center rounded-control border border-border-default
-                           bg-surface-subtle px-3.5 py-1.5 text-xs font-medium text-fg-primary
-                           transition-colors hover:border-border-strong hover:bg-surface-elevated"
+                    variant="secondary"
+                    size="sm"
                   />
                 </div>
               </div>

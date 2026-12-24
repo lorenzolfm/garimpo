@@ -1,5 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
+  import type { ClassValue } from "svelte/elements";
+  import Button from "./Button.svelte";
   import {
     COPY_FEEDBACK_DURATION_MS,
     createCopyButtonController,
@@ -9,29 +11,23 @@
     type CopyButtonIdleVariant,
     type CopyButtonState,
   } from "$lib/copy-button";
-  import Button from "./Button.svelte";
 
-  type Appearance =
-    { variant: CopyButtonIdleVariant; size?: "sm" | "md" } | { variant?: undefined; size?: never };
-
-  type Props = Appearance & {
+  interface Props {
     id?: string;
-    value: string;
+    value: string | (() => string);
     label: string;
     copiedLabel?: string;
     failedLabel?: string;
     statusMessage?: string;
     errorMessage?: string;
+    variant?: CopyButtonIdleVariant;
+    size?: "sm" | "md";
     ariaLabels?: CopyButtonAriaLabels;
     disabled?: boolean;
     canCopy?: () => boolean;
-    class?: string;
-  };
-
-  const DEFAULT_BUTTON_CLASS =
-    "inline-flex min-h-7 items-center justify-center rounded-control border " +
-    "border-border-default bg-surface-subtle px-2.5 py-1 font-sans text-xs font-medium " +
-    "text-fg-primary transition-colors hover:border-border-strong hover:bg-surface-elevated";
+    resetKey?: string;
+    class?: ClassValue;
+  }
 
   let {
     id,
@@ -41,12 +37,13 @@
     failedLabel = "Copy failed",
     statusMessage = "Copied to clipboard",
     errorMessage = "Could not copy to clipboard",
-    variant,
-    size,
+    variant = "secondary",
+    size = "sm",
     ariaLabels,
     disabled = false,
     canCopy,
-    class: className,
+    resetKey,
+    class: className = "",
   }: Props = $props();
 
   let copyState = $state<CopyButtonState>("idle");
@@ -61,6 +58,8 @@
       ariaLabels,
     }),
   );
+
+  const activeVariant = $derived(resolveCopyButtonVariant(copyState, variant));
 
   const controller = createCopyButtonController({
     writeText: (text) => {
@@ -91,9 +90,11 @@
   });
 
   const valueSnapshot = $derived(value);
+  const resetKeySnapshot = $derived(resetKey);
 
   $effect(() => {
     void valueSnapshot;
+    void resetKeySnapshot;
     return () => {
       controller.reset();
     };
@@ -107,34 +108,18 @@
 </script>
 
 <span class="inline-flex">
-  {#if variant !== undefined}
-    <Button
-      {id}
-      type="button"
-      {disabled}
-      variant={resolveCopyButtonVariant(copyState, variant)}
-      {size}
-      class={className}
-      aria-label={view.ariaLabel}
-      onclick={handleClick}
-    >
-      {view.buttonText}
-    </Button>
-  {:else}
-    <button
-      {id}
-      type="button"
-      {disabled}
-      aria-label={view.ariaLabel}
-      onclick={handleClick}
-      class={[
-        className ?? DEFAULT_BUTTON_CLASS,
-        disabled && "disabled:cursor-not-allowed disabled:opacity-50",
-      ]}
-    >
-      {view.buttonText}
-    </button>
-  {/if}
+  <Button
+    {id}
+    type="button"
+    variant={activeVariant}
+    {size}
+    {disabled}
+    aria-label={view.ariaLabel}
+    onclick={handleClick}
+    class={className}
+  >
+    {view.buttonText}
+  </Button>
   <span role="status" aria-live="polite" aria-atomic="true" class="sr-only">
     {view.statusText}
   </span>

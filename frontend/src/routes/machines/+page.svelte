@@ -14,7 +14,7 @@
     PageHeader,
     SectionHeading,
     SegmentedToggle,
-    Select,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TabList,
@@ -482,22 +482,6 @@
     return () => clearInterval(timer);
   });
 
-  const copyButtonClass =
-    "inline-flex items-center justify-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-3 py-1.5 font-mono text-xs font-medium text-fg-primary " +
-    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
-
-  const compactCopyButtonClass =
-    "inline-flex items-center justify-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-2 py-1 font-mono text-[11px] font-medium text-fg-primary " +
-    "transition-colors hover:border-border-strong hover:bg-surface-elevated";
-
-  const warningCopyButtonClass =
-    "inline-flex items-center justify-center rounded-control border " +
-    "border-status-warning-border bg-status-warning-bg px-2.5 py-1 font-mono text-[11px] " +
-    "font-medium text-status-warning-text transition-colors " +
-    "hover:border-status-warning-dot/60 hover:bg-status-warning-bg";
-
   const editLabelClass = "font-mono text-[11px] uppercase tracking-wider text-fg-secondary";
   const inlineCodeClass = "font-mono text-fg-primary";
 </script>
@@ -615,7 +599,7 @@
             >
               TTL
             </label>
-            <Select
+            <SelectInput
               id="token-ttl"
               name="ttl"
               size="sm"
@@ -626,7 +610,7 @@
               <option value="15m">15m</option>
               <option value="1h">1h</option>
               <option value="24h">24h</option>
-            </Select>
+            </SelectInput>
           </div>
 
           <div class="space-y-1.5 md:col-span-4">
@@ -636,7 +620,7 @@
             >
               Accepts
             </label>
-            <Select
+            <SelectInput
               id="machine-code-rule"
               name="codeRule"
               size="sm"
@@ -645,7 +629,7 @@
               class="font-mono"
             >
               {@render codeRuleOptions()}
-            </Select>
+            </SelectInput>
           </div>
 
           {#if pairCodeRule === "named-projects"}
@@ -789,7 +773,9 @@
                     now = new Date();
                     return !isPairingTokenExpired(issued.expiresAt, now);
                   }}
-                  class={copyButtonClass}
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
                 />
                 <Button
                   type="submit"
@@ -832,7 +818,7 @@
                   >
                     Role preset
                   </label>
-                  <Select
+                  <SelectInput
                     id="onboarding-preset"
                     name="onboardingPreset"
                     size="sm"
@@ -841,7 +827,7 @@
                   >
                     <option value="dedicated">dedicated</option>
                     <option value="workstation">workstation</option>
-                  </Select>
+                  </SelectInput>
                 </div>
               </div>
 
@@ -896,7 +882,9 @@
                         label="Copy command"
                         statusMessage="CLI command copied"
                         errorMessage="Could not copy CLI command"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -938,7 +926,9 @@
                       label="Copy sops command"
                       statusMessage="sops command copied"
                       errorMessage="Could not copy sops command"
-                      class={copyButtonClass}
+                      variant="secondary"
+                      size="sm"
+                      class="font-mono"
                     />
                   </div>
                   <pre
@@ -957,7 +947,9 @@
                         label="Copy NixOS config"
                         statusMessage="NixOS config copied"
                         errorMessage="Could not copy NixOS config"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -1018,7 +1010,9 @@
                         label="Copy macOS config"
                         statusMessage="macOS config copied"
                         errorMessage="Could not copy macOS config"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                   </div>
@@ -1065,7 +1059,9 @@
                         label="Copy checklist commands"
                         statusMessage="Always-on MacBook commands copied"
                         errorMessage="Could not copy checklist commands"
-                        class={copyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     </div>
                     <div class="space-y-1">
@@ -1687,7 +1683,7 @@
                       <label for={`edit-code-rule-${worker.id}`} class={editLabelClass}>
                         Accepts
                       </label>
-                      <Select
+                      <SelectInput
                         id={`edit-code-rule-${worker.id}`}
                         name="codeRule"
                         size="sm"
@@ -1696,7 +1692,7 @@
                         class="font-mono"
                       >
                         {@render codeRuleOptions()}
-                      </Select>
+                      </SelectInput>
                       {#if row.codeRule === "named-projects"}
                         <TextInput
                           id={`edit-code-projects-${worker.id}`}
@@ -1892,7 +1888,9 @@
                     }}
                     statusMessage={`Public key for ${machine.name} copied`}
                     errorMessage={`Could not copy public key for ${machine.name}`}
-                    class={compactCopyButtonClass}
+                    variant="secondary"
+                    size="sm"
+                    class="font-mono"
                   />
                 </div>
               </td>
@@ -1928,7 +1926,9 @@
                         }}
                         statusMessage={`Publish command for ${machine.name} copied`}
                         errorMessage={`Could not copy publish command for ${machine.name}`}
-                        class={compactCopyButtonClass}
+                        variant="secondary"
+                        size="sm"
+                        class="font-mono"
                       />
                     {/if}
                     <CopyButton
@@ -1941,7 +1941,9 @@
                       }}
                       statusMessage={`Revoke command for ${machine.name} copied`}
                       errorMessage={`Could not copy revoke command for ${machine.name}`}
-                      class={compactCopyButtonClass}
+                      variant="secondary"
+                      size="sm"
+                      class="font-mono"
                     />
                   {:else}
                     <CopyButton
@@ -1954,7 +1956,9 @@
                       }}
                       statusMessage={`Cleanup command for ${machine.name} copied`}
                       errorMessage={`Could not copy cleanup command for ${machine.name}`}
-                      class={warningCopyButtonClass}
+                      variant="warning"
+                      size="sm"
+                      class="font-mono"
                     />
                   {/if}
                 </div>
@@ -2010,7 +2014,9 @@
                 }}
                 statusMessage="Key generation commands copied"
                 errorMessage="Could not copy key generation commands"
-                class={copyButtonClass}
+                variant="secondary"
+                size="sm"
+                class="font-mono"
               />
             </div>
             <pre
@@ -2034,7 +2040,9 @@
                 }}
                 statusMessage="Nix daemon signing settings copied"
                 errorMessage="Could not copy Nix daemon signing settings"
-                class={copyButtonClass}
+                variant="secondary"
+                size="sm"
+                class="font-mono"
               />
             </div>
             <pre
@@ -2063,7 +2071,9 @@
                 }}
                 statusMessage="Registration command copied"
                 errorMessage="Could not copy registration command"
-                class={copyButtonClass}
+                variant="secondary"
+                size="sm"
+                class="font-mono"
               />
             </div>
             <pre
@@ -2088,7 +2098,9 @@
                   }}
                   statusMessage="Publish command copied"
                   errorMessage="Could not copy publish command"
-                  class={copyButtonClass}
+                  variant="secondary"
+                  size="sm"
+                  class="font-mono"
                 />
               {/if}
             </div>
