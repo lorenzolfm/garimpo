@@ -738,7 +738,9 @@
             >
               ?
             </Button>
-            {@render signOut("desktop")}
+            {#if !data.admin.withoutLogin}
+              {@render signOut("desktop")}
+            {/if}
           </div>
         </div>
 
@@ -922,8 +924,10 @@
               </kbd>
             </Button>
           </div>
-          <div class="my-2.5 border-t border-border-subtle"></div>
-          {@render signOut("mobile-drawer")}
+          {#if !data.admin.withoutLogin}
+            <div class="my-2.5 border-t border-border-subtle"></div>
+            {@render signOut("mobile-drawer")}
+          {/if}
         </nav>
       {/if}
     {:else if data.admin?.status === "must_change_password"}

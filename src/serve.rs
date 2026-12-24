@@ -77,7 +77,7 @@ async fn grpc(
         .await
 }
 
-async fn admin_grpc(
+pub(crate) async fn admin_grpc(
     listener: tokio::net::TcpListener,
     state: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
     draining: stop::Draining,

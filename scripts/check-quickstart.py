@@ -106,13 +106,17 @@ def main():
 
     files = {title: (language, text) for language, title, text in blocks(guide) if title}
     server = options.garimpo.read_bytes()
-    settings = set(re.findall(r"^([A-Z_]+)=", files["settings.env"][1], re.M))
+    settings = {
+        setting
+        for title in ("settings.env", "settings.env, new entries")
+        for setting in re.findall(r"^([A-Z_]+)=", files[title][1], re.M)
+    }
     for setting in sorted(settings):
         if setting.encode() not in server:
             problems.append(f"settings.env: garimpo doesn't read {setting}")
     web = "".join(path.read_text() for path in (options.web / "build").rglob("*.js"))
-    module = files["garimpo-server.nix"][1]
-    web_settings = set(re.findall(r"^ +(GARIMPO_(?!COMMIT)[A-Z_]+) =", module, re.M))
+    module = files["garimpo-server.nix"][1] + files["garimpo-server.nix, new entry"][1]
+    web_settings = set(re.findall(r"^ *(GARIMPO_(?!COMMIT)[A-Z_]+) =", module, re.M))
     for setting in sorted(web_settings):
         if setting not in web:
             problems.append(f"garimpo-server.nix: the web app doesn't read {setting}")
