@@ -111,6 +111,7 @@ pub use self::ids::NixCacheNarId;
 pub use self::ids::NixCacheNarinfoId;
 pub use self::ids::NotificationChannelId;
 pub use self::ids::PairingTokenId;
+pub use self::ids::ProbeProposalId;
 pub use self::ids::ProjectId;
 pub use self::ids::ProjectProbeId;
 pub use self::ids::ProjectSecretId;

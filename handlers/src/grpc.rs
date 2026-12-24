@@ -9,6 +9,7 @@ mod loops;
 mod machine_cache;
 mod nar_upload;
 mod observability;
+mod reviews;
 mod schedules;
 mod sentinel;
 mod whole;

@@ -3,7 +3,6 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
-  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import {
     AlertBanner,
@@ -20,12 +19,6 @@
     TextareaInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import {
-    buildAnalysisInsightDraft,
-    type AnalysisInsightDraft,
-    type AnalystInsightView,
-    type ProposedProbeView,
-  } from "$lib/analyses";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_WINDOW_SECONDS_DEFAULT,
@@ -82,7 +75,6 @@
 
   let localCheckSelection = $state<string | null>(null);
   let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
-  let analysisInsightDraft = $state<AnalysisInsightDraft | null>(null);
   let confirmDeleteProbeId = $state<string | null>(null);
 
   type PendingPageMutation =
@@ -93,7 +85,6 @@
   afterNavigate(() => {
     localCheckSelection = null;
     retryFailure = null;
-    analysisInsightDraft = null;
     confirmDeleteProbeId = null;
     activeMutationToken += 1;
     pendingMutation = null;
@@ -213,12 +204,7 @@
   const analysisMessage = $derived(form && "analysisMessage" in form ? form.analysisMessage : null);
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const projectInsightsHref = $derived(`/insights?project=${encodeURIComponent(slug)}`);
-  const insightCheckNames = $derived(
-    readyPerformance ? readyPerformance.checkDurationSeries.map((c) => c.checkName) : [],
-  );
-  const insightMachineNames = $derived(
-    readyPerformance ? readyPerformance.workerUtilisation.map((w) => w.workerName) : [],
-  );
+  const probeReview = $derived(form && "review" in form ? (form.review ?? null) : null);
   const probeError = $derived(form && "probeError" in form ? form.probeError : null);
   const probeSavedMessage = $derived(
     form && "probeSaved" in form && form.probeSaved && "probeMessage" in form
@@ -456,29 +442,6 @@
     probeSeverity = probe.severity;
     probeEnabled = probe.enabled;
     await focusProbeEditor();
-  }
-
-  async function loadProposedProbe(probe: ProposedProbeView) {
-    if (pendingMutation !== null) {
-      return;
-    }
-    const threshold = probe.kind === "logs" ? null : probe.threshold;
-    confirmDeleteProbeId = null;
-    editingProbeId = "";
-    chosenFeedId = "";
-    probeName = probe.name;
-    probeKind = probe.kind;
-    probeQuery = probe.query;
-    probeComparator = threshold ? threshold.comparator : "";
-    probeThresholdValue = threshold ? String(threshold.value) : "";
-    probeWindowSeconds = String(probe.windowSeconds);
-    probeSeverity = probe.severity;
-    probeEnabled = true;
-    await focusProbeEditor();
-  }
-
-  function trackAnalysisInsight(insight: AnalystInsightView) {
-    analysisInsightDraft = buildAnalysisInsightDraft(insight);
   }
 
   function resetProbeForm() {
@@ -767,9 +730,7 @@
         error={analysisError ?? null}
         message={analysisMessage ?? null}
         mapped={data.observability?.enabled ?? false}
-        loadProbeDisabled={pendingMutation !== null}
-        onLoadProbe={(probe) => void loadProposedProbe(probe)}
-        onTrackInsight={trackAnalysisInsight}
+        review={probeReview}
       />
     {/if}
 
@@ -1224,18 +1185,4 @@
       </form>
     </SurfaceCard>
   </div>
-
-  {#if analysisInsightDraft}
-    <CreateInsightDrawer
-      projectSlug={slug}
-      checkNames={insightCheckNames}
-      machineNames={insightMachineNames}
-      initialMetric={analysisInsightDraft.metric}
-      initialScope={analysisInsightDraft.scope}
-      initialTitle={analysisInsightDraft.title}
-      initialAction={analysisInsightDraft.action}
-      formAction="?/createInsight"
-      onclose={() => (analysisInsightDraft = null)}
-    />
-  {/if}
 </div>

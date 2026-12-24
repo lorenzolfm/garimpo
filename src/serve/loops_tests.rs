@@ -214,8 +214,9 @@ const EMPTY: serde_json::Value = serde_json::Value::Array(Vec::new());
 
 #[derive(Default)]
 pub(super) struct FakeOpener {
-    fails: Option<features::insights::IssueOpenError>,
-    is_slow: bool,
+    pub(super) fails: Option<features::insights::IssueOpenError>,
+    pub(super) is_slow: bool,
+    pub(super) label: Option<&'static str>,
     pub(super) opened: std::sync::Mutex<Vec<(String, String)>>,
 }
 
@@ -244,7 +245,7 @@ impl features::insights::IssueOpener for FakeOpener {
         >,
     > {
         Box::pin(async move {
-            assert_eq!(labels, ["garimpo-loop"]);
+            assert_eq!(labels, [self.label.unwrap_or("garimpo-loop")]);
             if self.is_slow {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }

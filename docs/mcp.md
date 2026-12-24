@@ -33,6 +33,7 @@ An `analyst` token is for an agent that studies one project. It is bound to that
 - `list_insights` leaves out the fleet's queue insight, as it names the jobs of other projects.
 - `get_project_observability` also names every connected feed, so that `feed_public_id` can be given where several fit.
 - `job_log` masks secrets of known shapes without changing the log's length, so byte offsets stay true. A secret of an unknown shape passes.
+- An analysis that writes insights can read at most 64 pages of `job_log`. garimpo keeps which bytes it read for a day, to [leave copied log lines out](analyst.md#insights). Loops have no such limit.
 - The [analyst runner](analyst.md) gets such a token for each analysis, and garimpo revokes it when the analysis ends. The token of a [loop](design/009-loops.md#what-a-run-reads) lists and calls only the tools for what the loop may read. `mcp-token list` and `revoke` leave these tokens out: revoke the runner, or turn analysis off for the project.
 
 ### CLI Commands

@@ -306,6 +306,9 @@ garimpo calls **feeds**.
    `elo-testnet4`). Nothing is saved until a person saves the scope.
 4. **Add a probe** and choose its feed. Metrics need a Prometheus feed, logs a Loki feed, and
    traces a Tempo or Prometheus feed. The next sweep runs it.
+5. **Or ask for probes.** With [analysis turned on](analyst.md#opt-in) and a runner paired,
+   **Propose probes** asks an agent for some, and you
+   [accept, edit or reject](analyst.md#proposed-probes) each one.
 
 Rules garimpo keeps:
 

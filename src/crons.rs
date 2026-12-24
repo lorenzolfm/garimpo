@@ -79,44 +79,79 @@ pub const ARTIFACT_RETENTION: crate::cron::Cron = crate::cron::Cron::new(
 pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     "reflect-insights",
     std::time::Duration::from_mins(5),
-    std::time::Duration::from_secs(60),
-    database::Budget::of(3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
+    std::time::Duration::from_mins(4),
+    database::Budget::of(
+        3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
+            + features::analyses::reflect::TRANSACTIONS_MAX,
+    ),
     |context, _stop| {
         Box::pin(async move {
-            let fetcher: Option<&dyn features::insights::IssueStatusFetcher> =
-                match context.github.as_deref() {
-                    Some(client) => Some(client),
-                    None => None,
-                };
-            let summary =
-                features::insights::reflect_once(&context.database.pool(), fetcher).await?;
-            let swept = features::insights::suggest::sweep_all_projects(
-                &context.database.pool(),
-                features::insights::BaselineDays::DEFAULT,
-            )
-            .await?;
-            if summary.started_tracking > 0
-                || summary.evaluated > 0
-                || summary.rechecked > 0
-                || summary.fetch_errors > 0
-                || swept.created > 0
-                || swept.updated > 0
-            {
-                tracing::info!(
-                    started_tracking = summary.started_tracking,
-                    evaluated = summary.evaluated,
-                    rechecked = summary.rechecked,
-                    regressed = summary.regressed,
-                    fetch_errors = summary.fetch_errors,
-                    suggestions_created = swept.created,
-                    suggestions_updated = swept.updated,
-                    "reflected and swept insights"
-                );
-            }
+            let on_ci = reflect_on_ci(&context).await;
+            let on_analyst = reflect_on_analyst(&context).await;
+            on_ci?;
+            on_analyst?;
             Ok(crate::cron::JobEnd::Finished)
         })
     },
 );
+
+fn issue_fetcher(
+    context: &crate::cron::Context,
+) -> Option<&dyn features::insights::IssueStatusFetcher> {
+    match context.github.as_deref() {
+        Some(client) => Some(client),
+        None => None,
+    }
+}
+
+async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
+    let pool = context.database.pool();
+    let summary = features::insights::reflect_once(&pool, issue_fetcher(context)).await?;
+    let swept = features::insights::suggest::sweep_all_projects(
+        &pool,
+        features::insights::BaselineDays::DEFAULT,
+    )
+    .await?;
+    if summary.started_tracking > 0
+        || summary.evaluated > 0
+        || summary.rechecked > 0
+        || summary.fetch_errors > 0
+        || swept.created > 0
+        || swept.updated > 0
+    {
+        tracing::info!(
+            started_tracking = summary.started_tracking,
+            evaluated = summary.evaluated,
+            rechecked = summary.rechecked,
+            regressed = summary.regressed,
+            fetch_errors = summary.fetch_errors,
+            suggestions_created = swept.created,
+            suggestions_updated = swept.updated,
+            "reflected and swept insights"
+        );
+    }
+    Ok(())
+}
+
+async fn reflect_on_analyst(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
+    let Some(crate::cron::Signals { cipher, reader }) = &context.signals else {
+        return Ok(());
+    };
+    let pool = context.database.pool();
+    let garimpo = features::signals::Garimpo { pool: &pool, cipher, reader: reader.as_ref() };
+    let reflected =
+        features::analyses::reflect::reflect_once(garimpo, issue_fetcher(context)).await?;
+    if reflected != features::analyses::reflect::Reflected::default() {
+        tracing::info!(
+            closed = reflected.closed,
+            measured = reflected.measured,
+            postponed = reflected.postponed,
+            errors = reflected.errors,
+            "reflected on the insights of the analyst"
+        );
+    }
+    Ok(())
+}
 
 const SENTINEL_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 
