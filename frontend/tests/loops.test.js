@@ -15,6 +15,8 @@ const at = { seconds: 1_790_000_000n, nanos: 0 };
 let app;
 /** @type {typeof import("../src/lib/loops")} */
 let lib;
+/** @type {typeof import("../src/lib/components/loops/loop-ui")} */
+let loopUi;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
 let proto;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
@@ -27,6 +29,8 @@ let detail;
 let loops;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").LoopTemplate[]} */
 let templates;
+/** @type {import("../src/lib/proto/garimpo/v1/loops").ContextItem[]} */
+let contextItems;
 /** @type {{ code: number; message: string } | null} */
 let refusal;
 
@@ -41,6 +45,9 @@ before(async () => {
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
   );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/loops.ts"));
+  loopUi = /** @type {typeof loopUi} */ (
+    await vite.ssrLoadModule("/src/lib/components/loops/loop-ui.ts")
+  );
   register(AdminService, () => ({ publicId: "admin", totpEnabled: true }));
   const { RunsService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
   const project = {
@@ -74,7 +81,7 @@ before(async () => {
           suggestions: detail.item?.suggestion ? [detail.item.suggestion] : [],
         };
       case "GetProjectLoops":
-        return { projectPublicId: projectId, loops, templates, context: [] };
+        return { projectPublicId: projectId, loops, templates, context: contextItems };
       case "GetSuggestion":
         return detail;
       case "GetInboxItem":
@@ -160,6 +167,7 @@ function inboxItem() {
 beforeEach(() => {
   calls = [];
   refusal = null;
+  contextItems = [];
   const suggestion = proto.Suggestion.create({
     publicId: suggestionId,
     title: "The clock test is flaky",
@@ -587,8 +595,18 @@ describe("loop templates", () => {
     assert.doesNotMatch(gallery, /name="objective"/);
     const parity = (await page("/projects/elo/loops?template=competitor-parity")).body;
     assert.match(parity, /type="hidden"[^>]*name="template"[^>]*value="competitor-parity"/);
-    assert.match(parity, /<textarea[^>]*name="own_pages"[^>]*required/);
-    assert.match(parity, /<textarea[^>]*name="competitor_pages"[^>]*required/);
+    assert.match(parity, /type="hidden"[^>]*name="own_pages"/);
+    assert.match(parity, /type="hidden"[^>]*name="competitor_pages"/);
+    assert.match(
+      parity,
+      /<input[^>]*required[^>]*placeholder="https:\/\/shop\.example\/"[^>]*type="url"/,
+    );
+    assert.match(
+      parity,
+      /<input[^>]*required[^>]*placeholder="https:\/\/rival\.example\/"[^>]*type="url"/,
+    );
+    assert.match(parity, /0 \/ 8/);
+    assert.match(parity, /5M tokens\/week/);
     assert.doesNotMatch(parity, /name="page_url"/);
     const speed = (await page("/projects/elo/loops?template=ci-speed")).body;
     assert.doesNotMatch(speed, /name="(?:own_pages|competitor_pages|page_url)"/);
@@ -655,8 +673,9 @@ describe("loop templates", () => {
     const { body } = await page(`/projects/elo/loops/${loopId}`);
     assert.match(body, /Template: Parity/);
     assert.match(body, /href="https:\/\/rival\.example\/"/);
-    assert.match(body, /<textarea[^>]*name="own_pages"[^>]*>\s*https:\/\/shop\.example\/ \| Home</);
-    assert.match(body, /https:\/\/rival\.example\/ \| Rival<\/textarea>/);
+    assert.match(body, /name="own_pages"[^>]*value="https:\/\/shop\.example\/ \| Home"/);
+    assert.match(body, /name="competitor_pages"[^>]*value="https:\/\/rival\.example\/ \| Rival"/);
+    assert.match(body, /2 \/ 8/);
   });
 
   it("keeps showing pages that a template doesn't ask for", () => {
@@ -724,6 +743,122 @@ describe("loops of a project", () => {
     const states = lib.BOARD_COLUMNS.flatMap((column) => column.states);
     assert.equal(new Set(states).size, states.length);
     assert.equal(states.length, 8);
+  });
+
+  it("filters suggestions by status tabs and shows Paused badge", async () => {
+    const sample = (/** @type {string} */ id, /** @type {any} */ state) => ({
+      publicId: id,
+      title: `Suggestion ${id}`,
+      problem: "Detail",
+      impact: /** @type {const} */ ("high"),
+      state,
+      issueNumber: null,
+      issueUrl: null,
+      pullRequestNumber: null,
+      pullRequestUrl: null,
+      dismissReason: null,
+      outcome: null,
+      outcomeNote: null,
+      createdAt: null,
+      stateChangedAt: null,
+    });
+    const board = lib.boardOf([sample("s1", "in_progress"), sample("s2", "ready_for_review")]);
+    assert.equal(loopUi.defaultSuggestionTab(board), "progress");
+    assert.equal(loopUi.defaultSuggestionTab(lib.boardOf([])), "all");
+
+    const tabs = loopUi.buildSuggestionTabs(board, 2);
+    assert.deepEqual(
+      tabs.map((tab) => [tab.id, tab.label]),
+      [
+        ["all", "All 2"],
+        ["new", "New 0"],
+        ["progress", "In progress 1"],
+        ["review", "Ready for review 1"],
+        ["reflect", "Reflect 0"],
+        ["done", "Done 0"],
+      ],
+    );
+    assert.equal(loopUi.visibleSuggestionsForTab(board, "all").suggestions.length, 2);
+    assert.equal(loopUi.visibleSuggestionsForTab(board, "progress").suggestions[0].publicId, "s1");
+    const empty = loopUi.visibleSuggestionsForTab(board, "reflect");
+    assert.deepEqual(empty, { suggestions: [], emptyMessage: "Nothing shipped yet" });
+
+    const activeBody = (await page(`/projects/elo/loops/${loopId}`)).body;
+    assert.match(activeBody, /role="tablist"/);
+    assert.match(activeBody, /All 1/);
+    assert.match(activeBody, /New 1/);
+    assert.match(activeBody, /role="tabpanel"/);
+    assert.match(activeBody, new RegExp(`href="/inbox/suggestion/${suggestionId}"`));
+    assert.doesNotMatch(activeBody, /xl:grid-cols-5/);
+    assert.doesNotMatch(activeBody, />Paused</);
+
+    loops[0].paused = true;
+    const pausedBody = (await page(`/projects/elo/loops/${loopId}`)).body;
+    assert.match(pausedBody, />Paused</);
+    assert.match(pausedBody, />Resume</);
+  });
+
+  it("collapses New loop gallery and requires two-step context removal", async () => {
+    const contextId = "01900000-0000-7000-8000-000000000099";
+    contextItems = [
+      proto.ContextItem.create({
+        publicId: contextId,
+        kind: proto.ContextKind.NOTE,
+        title: "Design notes",
+        body: "Keep it scannable.",
+      }),
+    ];
+
+    const withLoops = (await page("/projects/elo/loops")).body;
+    assert.match(withLoops, /<details class="rounded-card border border-border-subtle p-5">/);
+    assert.match(withLoops, new RegExp(`id="remove-context-trigger-${contextId}"`));
+    assert.match(withLoops, /aria-expanded="false"/);
+    assert.doesNotMatch(withLoops, /action="\?\/remove"/);
+
+    const chosenBody = (await page("/projects/elo/loops?template=ci-speed")).body;
+    assert.match(chosenBody, /<details open[^>]*>\s*<summary id="new-loop-heading"/);
+
+    loops = [];
+    const emptyLoops = (await page("/projects/elo/loops")).body;
+    assert.match(emptyLoops, /<details open[^>]*>\s*<summary id="new-loop-heading"/);
+  });
+
+  it("serializes structured tour rows, checks https URLs, and formats token budgets", () => {
+    const rows = loopUi.tourRowsFrom(
+      [{ url: "https://shop.example/", label: "Home", isCompetitor: false }],
+      false,
+      true,
+    );
+    assert.deepEqual(rows, [{ id: 1, url: "https://shop.example/", label: "Home" }]);
+    assert.deepEqual(loopUi.tourRowsFrom([], false, true), [{ id: 1, url: "", label: "" }]);
+    assert.deepEqual(loopUi.tourRowsFrom([], false, false), []);
+
+    assert.equal(
+      loopUi.serializeTourRows([
+        { url: " https://shop.example/ ", label: " Home " },
+        { url: "https://shop.example/pricing", label: "" },
+        { url: "", label: "" },
+      ]),
+      "https://shop.example/ | Home\nhttps://shop.example/pricing",
+    );
+    assert.equal(loopUi.tourRowUrlError(""), null);
+    assert.equal(loopUi.tourRowUrlError("https://shop.example/"), null);
+    assert.match(loopUi.tourRowUrlError("http://shop.example/") ?? "", /https:\/\//);
+    assert.match(loopUi.tourRowUrlError("https://bad url") ?? "", /valid https:\/\//);
+
+    const eight = Array.from({ length: 8 }, (_, i) => ({
+      id: i + 1,
+      url: `https://a.example/${i}`,
+      label: "",
+    }));
+    assert.equal(loopUi.countConfiguredTourRows(eight, []), 8);
+    assert.equal(loopUi.canAddTourRow(eight, []), false);
+    assert.equal(loopUi.canAddTourRow(eight.slice(0, 7), []), true);
+
+    assert.equal(loopUi.tokenBudgetHelper(5_000_000), "5M tokens/week");
+    assert.equal(loopUi.tokenBudgetHelper(1_500_000), "1.5M tokens/week");
+    assert.equal(loopUi.tokenBudgetHelper(500_000), "500K tokens/week");
+    assert.equal(loopUi.tokenBudgetHelper(""), "100K–100M tokens/week");
   });
 });
 
