@@ -6,21 +6,18 @@ import {
   SentinelFindingState,
   SentinelProbeKind,
   SentinelSeverity,
-  type GetFilingStatusResponse,
   type SentinelAction,
   type SentinelChange,
   type SentinelFinding,
   type SentinelFindingStateChoice,
-  type SentinelInvestigation,
+  type SentinelOpinions,
   type SentinelRegrades,
   type SentinelScorecard,
-  type SentinelSuggestion,
   type SentinelSeverityChoice,
   type SentinelTallies,
 } from "$lib/proto/garimpo/v1/sentinel";
-import type { StepUpProof } from "$lib/proto/garimpo/admin/v1/admin";
 import { parseId } from "$lib/server/ci";
-import { timestampToIso, verifyStepUp } from "$lib/server/auth";
+import { timestampToIso } from "$lib/server/auth";
 import {
   describeGrpcError,
   grpcStatusToHttp,
@@ -106,34 +103,6 @@ function findingView(finding: SentinelFinding) {
   };
 }
 
-function suggestionView(suggestion: SentinelSuggestion) {
-  return {
-    digest: suggestion.digest,
-    kind: label(SentinelActionKind[suggestion.kind]),
-    createdAt: timestampToIso(suggestion.createdAt),
-    repo: suggestion.repo,
-    issueNumber: suggestion.issueNumber === undefined ? undefined : String(suggestion.issueNumber),
-    title: suggestion.title ?? null,
-    body: suggestion.body,
-    labels: suggestion.labels,
-    closesIssue: suggestion.closesIssue,
-  };
-}
-
-function investigationView(found: SentinelInvestigation) {
-  return {
-    finishedAt: timestampToIso(found.finishedAt),
-    summary: found.summary,
-    causes: found.causes.map(({ title, summary, action, evidence }) => ({
-      title,
-      summary,
-      action,
-      evidence,
-    })),
-    fix: found.fix ? { title: found.fix.title, brief: found.fix.brief } : null,
-  };
-}
-
 function actionView(action: SentinelAction) {
   return {
     id: String(action.id),
@@ -183,61 +152,16 @@ export async function getSentinelStatus() {
   };
 }
 
-function filingView(filing: GetFilingStatusResponse["filing"]) {
-  switch (filing.oneofKind) {
-    case "idle":
-      return null;
-    case "queuedActionId":
-      return { status: "enqueued", id: String(filing.queuedActionId) } as const;
-    case "filedIssue": {
-      const href = httpUrl(filing.filedIssue.url);
-      const issue = href ? { href, label: filing.filedIssue.label } : null;
-      return { status: "succeeded", issue } as const;
-    }
-    case "failed":
-      return { status: "failed" } as const;
-    default:
-      throw new InvalidResponseError("Missing GitHub filing status");
-  }
-}
-
-export async function getFilingStatus(fingerprint: string, actionId: string | null) {
+export async function hasFilingFailed(fingerprint: string, actionId: string) {
   const client = sentinel();
-  const { finding, filing, suggestion, investigation } = await unary(
-    client,
-    client.getFilingStatus,
-    {
-      fingerprint,
-      actionId: parseId(actionId) ?? undefined,
-    },
-  );
-  if (!finding || finding.fingerprint !== fingerprint) {
+  const { finding, filing } = await unary(client, client.getFilingStatus, {
+    fingerprint,
+    actionId: parseId(actionId) ?? undefined,
+  });
+  if (finding?.fingerprint !== fingerprint) {
     throw new InvalidResponseError("GetFilingStatus returned the wrong finding");
   }
-  return {
-    finding: findingView(finding),
-    filing: filingView(filing),
-    suggestion: suggestion ? suggestionView(suggestion) : null,
-    investigation: investigation ? investigationView(investigation) : null,
-  };
-}
-
-export async function fileIssue(
-  token: string,
-  proof: StepUpProof,
-  fingerprint: string,
-  suggestionDigest: string,
-) {
-  await verifyStepUp(token, proof);
-  const client = sentinel();
-  const { action } = await unary(client, client.fileIssue, {
-    fingerprint,
-    suggestionDigest: suggestionDigest || undefined,
-  });
-  if (!action || action.id <= 0n || action.fingerprint !== fingerprint) {
-    throw new InvalidResponseError("FileIssue returned no matching action");
-  }
-  return String(action.id);
+  return filing.oneofKind === "failed";
 }
 
 export async function muteFinding(fingerprint: string, reason: string) {
@@ -268,7 +192,17 @@ function regradesView(regrades?: SentinelRegrades) {
   return { up: regrades?.up ?? 0, down: regrades?.down ?? 0 };
 }
 
-function scorecardView({ since, until, total, fixes, probes, regrades }: SentinelScorecard) {
+function opinionsView(opinions?: SentinelOpinions) {
+  return {
+    useful: opinions?.useful ?? 0,
+    notWorthIt: opinions?.notWorthIt ?? 0,
+    expected: opinions?.expected ?? 0,
+    wrong: opinions?.wrong ?? 0,
+  };
+}
+
+function scorecardView(scorecard: SentinelScorecard) {
+  const { since, until, total, fixes, probes, regrades, opinions } = scorecard;
   return {
     since: timestampToIso(since),
     until: timestampToIso(until),
@@ -281,12 +215,14 @@ function scorecardView({ since, until, total, fixes, probes, regrades }: Sentine
       unknown: fixes?.unknown ?? 0,
     },
     regrades: regradesView(regrades),
-    probes: probes.map(({ probe, project, kind, tallies, regrades }) => ({
+    opinions: opinionsView(opinions),
+    probes: probes.map(({ probe, project, kind, tallies, regrades, opinions }) => ({
       probe,
       project: project ?? null,
       kind: label(SentinelProbeKind[kind]),
       ...talliesView(tallies),
       regrades: regradesView(regrades),
+      opinions: opinionsView(opinions),
     })),
   };
 }

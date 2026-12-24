@@ -2451,8 +2451,10 @@ async fn run_admin_sentinel(
                 std::sync::Arc::new(config),
                 fingerprint,
                 features::sentinel::suggestions::FilingRequest::WhateverWaits,
+                None,
             );
-            let outcome = database::within(budget, filing).await.map_err(|error| failed(&error))?;
+            let outcome =
+                Box::pin(database::within(budget, filing)).await.map_err(|error| failed(&error))?;
             sentinel_filed_text(&outcome).map_err(|reason| failed(&reason))?
         },
     };

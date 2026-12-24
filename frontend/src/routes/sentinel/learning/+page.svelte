@@ -9,7 +9,7 @@
     PageHeader,
     SurfaceCard,
   } from "$lib/components/ui";
-  import { percent, timeToAction } from "$lib/sentinel";
+  import { opinionsText, percent, timeToAction } from "$lib/sentinel";
   import type { PageData, PageProps } from "./$types";
 
   type Change = PageData["suggested"][number];
@@ -39,7 +39,7 @@
   {#if change.fingerprints.length}
     <p class="flex flex-wrap gap-x-3 gap-y-1 text-sm">
       {#each change.fingerprints as fingerprint (fingerprint)}
-        <a class={[link, "font-mono"]} href={`/sentinel/${fingerprint}`}>{fingerprint}</a>
+        <a class={[link, "font-mono"]} href={`/inbox/finding/${fingerprint}`}>{fingerprint}</a>
       {/each}
     </p>
   {/if}
@@ -119,6 +119,13 @@
           {@render number("Grade raised by a person", scorecard.regrades.up)}
           {@render number("Grade lowered by a person", scorecard.regrades.down)}
         </dl>
+        <h3 class="font-medium">What people called the findings</h3>
+        <dl class="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          {@render number("Useful", scorecard.opinions.useful)}
+          {@render number("Not worth it", scorecard.opinions.notWorthIt)}
+          {@render number("Expected", scorecard.opinions.expected)}
+          {@render number("Wrong", scorecard.opinions.wrong)}
+        </dl>
         <h3 class="font-medium">After a fix, the signal</h3>
         <dl class="grid grid-cols-2 gap-4 sm:grid-cols-5">
           {@render number("Went away", scorecard.fixes.gone)}
@@ -140,6 +147,7 @@
             { label: "Precision", align: "right" },
             { label: "Time to action", align: "right" },
             { label: "Grade changed", align: "right" },
+            { label: "People said", align: "right" },
           ]}
         >
           {#each scorecard.probes as probe (`${probe.project ?? ""}/${probe.probe}`)}
@@ -159,6 +167,7 @@
               <td class="px-4 py-3 text-right font-mono whitespace-nowrap">
                 {probe.regrades.up} up, {probe.regrades.down} down
               </td>
+              <td class="px-4 py-3 text-right font-mono">{opinionsText(probe.opinions)}</td>
             </tr>
           {/each}
         </DataTable>

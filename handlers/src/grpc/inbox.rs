@@ -1,3 +1,5 @@
+pub(super) mod detail;
+
 const SEARCH_CHARS_MAX: usize = 200;
 const GROUP_CHARS_MAX: usize = 200;
 
@@ -144,18 +146,23 @@ pub(super) fn parse_query(
     })
 }
 
-fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember {
-    let kind = proto_kind(item.id.kind());
-    let id = match item.id {
+fn proto_ref(id: features::inbox::item::ItemId) -> crate::proto::InboxRef {
+    let kind = proto_kind(id.kind()).into();
+    let id = match id {
         features::inbox::item::ItemId::Finding(fingerprint) => fingerprint.into_string(),
         features::inbox::item::ItemId::Insight(id) => (*id).to_string(),
         features::inbox::item::ItemId::Suggestion(public_id) => public_id.to_string(),
     };
+    crate::proto::InboxRef { kind, id }
+}
+
+fn proto_member(item: features::inbox::item::Item) -> crate::proto::InboxMember {
+    let id = proto_ref(item.id);
     let chosen = item
         .choice
         .map_or(crate::proto::InboxGrade::Unspecified, |choice| proto_grade(choice.grade));
     crate::proto::InboxMember {
-        item: Some(crate::proto::InboxRef { kind: kind.into(), id }),
+        item: Some(id),
         title: item.title,
         subject: item.subject.unwrap_or_default(),
         probe: item.probe.unwrap_or_default(),

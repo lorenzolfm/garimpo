@@ -180,15 +180,21 @@ const EXPLAIN: &str = "\
 Task: explain the finding below. Look for what changed around the time it was first seen, and \
 report the most likely cause as an insight.
 
-fix is a draft of an issue that an agent could build on its own, and null unless the cause is \
-clear, your evidence shows it, and the change is small and easy to undo. title names the change in \
-a few words. brief is Markdown for someone who has seen nothing of this: the goal, what you saw, \
-where to start, and how to tell that it is done. Don't invent file names. A person reads the draft \
-and decides whether to file it. garimpo drops it if no insight survives.
+solutions has 1 to 3 ways to solve it, and the first is the one you recommend. Give one, and a \
+second or third only when it is a real alternative: another approach, not a smaller or larger \
+version of the first. Answer with an empty list when your evidence doesn't show a cause. An agent \
+that has seen nothing of this gets one of them as its task, after a person read it.
+- title names the change in a few words. summary says in two sentences what changes and why.
+- impact is how much it helps, scope how much work and code it touches, and risk what it can \
+break: each is low, medium or high.
+- where_to_look, what_to_change, how_to_know_it_worked and what_not_to_touch are each a few \
+sentences. Don't invent file names.
+- evidence lists the result_ids that show the cause, and only ones that your insights cite.
+garimpo drops all solutions if one breaks these rules, or if no insight survives.
 
-The summary, the insight and fix can end up in a public issue. Describe what you saw there, and \
-don't copy log lines, database numbers or anything that names a customer. garimpo adds the \
-evidence itself.
+The summary, the insight and the solutions can end up in a public issue. Describe what \
+you saw there, and don't copy log lines, database numbers or anything that names a customer. \
+garimpo adds the evidence itself.
 ";
 
 const SUGGEST: &str = "\
@@ -214,7 +220,8 @@ Each suggestion:
 - options has 2 or 3 real ways to solve it, which differ in approach and not only in size. \
 recommended is the index of the best one, from 0.
 - In each option, summary says what would be done, impact what it changes, scope which parts it \
-touches and how much work it is, and risk what could go wrong. risk_level is low, medium or high.
+touches and how much work it is, and risk what could go wrong. impact_level, scope_level and \
+risk_level are each low, medium or high.
 - brief is Markdown for the person or agent who does the work and has seen nothing of this: the \
 goal, where to start, constraints, and how to tell that it is done. Don't invent file names.
 
@@ -278,9 +285,10 @@ design system as a problem when people would notice it.
 - variants has 2 or 3 designs that differ in approach and not only in colors. recommended is the \
 index of the best one, from 0.
 - In option, summary says what the variant does, impact what it changes, scope which parts of the \
-app it touches and how much work it is, and risk what could go wrong. brief is Markdown for the \
-person or agent who builds it and has seen nothing of this: the goal, what to keep, constraints, \
-and how to tell that it is done. Don't invent file names.
+app it touches and how much work it is, and risk what could go wrong. impact_level, scope_level \
+and risk_level are each low, medium or high. brief is Markdown for the person or agent who builds \
+it and has seen nothing of this: the goal, what to keep, constraints, and how to tell that it is \
+done. Don't invent file names.
 ";
 
 const REVISE: &str = "\

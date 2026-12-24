@@ -386,6 +386,57 @@ pub async fn list_sightings_for_finding(
         .await
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_explanations)]
+pub struct StoredExplanation {
+    pub explanation_json: serde_json::Value,
+    pub explained_at: time::OffsetDateTime,
+}
+
+pub async fn explanation_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+) -> Result<Option<StoredExplanation>, crate::Error> {
+    crate::schema::sentinel_explanations::table
+        .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint))
+        .select(StoredExplanation::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn replace_explanation(
+    connection: &mut crate::WriteConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+    explanation: Option<&serde_json::Value>,
+) -> Result<(), crate::Error> {
+    let Some(explanation) = explanation else {
+        diesel::delete(
+            crate::schema::sentinel_explanations::table
+                .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint)),
+        )
+        .execute_at_most_one(connection)
+        .await?;
+        return Ok(());
+    };
+    let now = connection.now().get();
+    diesel::insert_into(crate::schema::sentinel_explanations::table)
+        .values((
+            crate::schema::sentinel_explanations::fingerprint.eq(fingerprint),
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .on_conflict(crate::schema::sentinel_explanations::fingerprint)
+        .do_update()
+        .set((
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await
+}
+
 pub async fn list_actions_for_finding(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -517,6 +568,7 @@ pub async fn latest_action(
 pub async fn queue_suggestion(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SentinelActionId,
+    payload: &serde_json::Value,
 ) -> Result<Option<SentinelAction>, crate::Error> {
     diesel::update(
         crate::schema::sentinel_actions::table.filter(
@@ -526,10 +578,11 @@ pub async fn queue_suggestion(
             ),
         ),
     )
-    .set(
+    .set((
         crate::schema::sentinel_actions::status
             .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-    )
+        crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
+    ))
     .returning(SentinelAction::as_returning())
     .get_at_most_one(connection)
     .await

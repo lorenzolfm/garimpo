@@ -430,3 +430,169 @@ pub async fn count_pull_requests_by_author(
     assert!(counts.len() <= COUNTED_PULL_REQUEST_ROWS_MAX);
     Ok(counts)
 }
+
+pub const FOLLOWED_ISSUES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(40).unwrap();
+pub const CLOSING_PULL_REQUESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20).unwrap();
+const FOLLOWED_FOR: time::Duration = time::Duration::days(7);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    diesel::deserialize::Queryable,
+    diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::issue_pull_requests)]
+pub struct IssuePullRequest {
+    pub number: crate::types::PositiveInteger,
+    pub state: crate::types::PullRequestState,
+    pub first_seen_at: time::OffsetDateTime,
+    pub changed_at: time::OffsetDateTime,
+}
+
+pub async fn list_of_issue(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    issue_number: crate::types::PositiveInteger,
+) -> Result<Vec<IssuePullRequest>, crate::Error> {
+    crate::schema::issue_pull_requests::table
+        .filter(crate::schema::issue_pull_requests::project_id.eq(project_id))
+        .filter(crate::schema::issue_pull_requests::issue_number.eq(issue_number))
+        .order(crate::schema::issue_pull_requests::number.desc())
+        .select(IssuePullRequest::as_select())
+        .load_up_to(connection, CLOSING_PULL_REQUESTS_MAX)
+        .await
+}
+
+pub async fn record_of_issue(
+    connection: &mut crate::WriteConnection<'_>,
+    project_id: crate::types::ProjectId,
+    issue_number: crate::types::PositiveInteger,
+    number: crate::types::PositiveInteger,
+    state: crate::types::PullRequestState,
+) -> Result<bool, crate::Error> {
+    let now = connection.now().get();
+    let upsert = diesel::insert_into(crate::schema::issue_pull_requests::table)
+        .values((
+            crate::schema::issue_pull_requests::project_id.eq(project_id),
+            crate::schema::issue_pull_requests::issue_number.eq(issue_number),
+            crate::schema::issue_pull_requests::number.eq(number),
+            crate::schema::issue_pull_requests::state.eq(state),
+            crate::schema::issue_pull_requests::first_seen_at.eq(now),
+            crate::schema::issue_pull_requests::changed_at.eq(now),
+        ))
+        .on_conflict((
+            crate::schema::issue_pull_requests::project_id,
+            crate::schema::issue_pull_requests::issue_number,
+            crate::schema::issue_pull_requests::number,
+        ))
+        .do_update()
+        .set((
+            crate::schema::issue_pull_requests::state.eq(state),
+            crate::schema::issue_pull_requests::changed_at.eq(now),
+        ));
+    diesel::query_dsl::methods::FilterDsl::filter(
+        upsert,
+        crate::schema::issue_pull_requests::state.ne(state),
+    )
+    .execute_at_most_one(connection)
+    .await
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::projects)]
+struct FollowedProject {
+    id: crate::types::ProjectId,
+    github_owner: crate::types::GithubLogin,
+    github_repo: crate::types::GithubRepoName,
+    installation_id: Option<crate::types::PositiveBigint>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::insights)]
+struct InsightIssue {
+    project_id: crate::types::ProjectId,
+    github_issue_number: Option<crate::types::PositiveInteger>,
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::sentinel_findings)]
+struct FindingIssue {
+    issue_repo: Option<crate::types::sentinel::SentinelRepo>,
+    issue_number: Option<crate::types::PositiveBigint>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FollowedIssue {
+    pub project_id: crate::types::ProjectId,
+    pub github_owner: crate::types::GithubLogin,
+    pub github_repo: crate::types::GithubRepoName,
+    pub installation_id: Option<crate::types::PositiveBigint>,
+    pub number: crate::types::PositiveInteger,
+}
+
+pub async fn issues_to_follow(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Vec<FollowedIssue>, crate::Error> {
+    let recent = connection.now().get() - FOLLOWED_FOR;
+    let of_insights: Vec<InsightIssue> = crate::schema::insights::table
+        .filter(crate::schema::insights::github_issue_number.is_not_null())
+        .filter(crate::schema::insights::state.eq_any([
+            crate::types::insights::InsightState::Open,
+            crate::types::insights::InsightState::Tracking,
+        ]))
+        .order(crate::schema::insights::updated_at.desc())
+        .select(InsightIssue::as_select())
+        .load_up_to(connection, FOLLOWED_ISSUES_MAX)
+        .await?;
+    let of_findings: Vec<FindingIssue> = crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::issue_number.is_not_null())
+        .filter(crate::schema::sentinel_findings::issue_updated_at.ge(recent))
+        .order(crate::schema::sentinel_findings::issue_updated_at.desc())
+        .select(FindingIssue::as_select())
+        .load_up_to(connection, FOLLOWED_ISSUES_MAX)
+        .await?;
+    if of_insights.is_empty() && of_findings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let projects: Vec<FollowedProject> = crate::schema::projects::table
+        .order(crate::schema::projects::id.asc())
+        .select(FollowedProject::as_select())
+        .load_up_to(connection, crate::queries::inbox::PROJECTS_MAX)
+        .await?;
+    let mut wanted = std::collections::BTreeSet::new();
+    for InsightIssue { project_id, github_issue_number } in of_insights {
+        wanted.extend(github_issue_number.map(|number| (project_id, number)));
+    }
+    for FindingIssue { issue_repo, issue_number } in of_findings {
+        let number = issue_number
+            .and_then(|number| i32::try_from(*number).ok())
+            .and_then(|number| crate::types::PositiveInteger::try_from(number).ok());
+        let project = issue_repo.as_ref().and_then(|repo| repo.as_str().split_once('/')).and_then(
+            |(owner, name)| {
+                projects.iter().find(|project| {
+                    project.github_owner.as_str().eq_ignore_ascii_case(owner)
+                        && project.github_repo.as_str().eq_ignore_ascii_case(name)
+                })
+            },
+        );
+        wanted.extend(project.zip(number).map(|(project, number)| (project.id, number)));
+    }
+    Ok(wanted
+        .into_iter()
+        .filter_map(|(project_id, number)| {
+            let project = projects.iter().find(|project| project.id == project_id)?;
+            Some(FollowedIssue {
+                project_id,
+                github_owner: project.github_owner.clone(),
+                github_repo: project.github_repo.clone(),
+                installation_id: project.installation_id,
+                number,
+            })
+        })
+        .collect())
+}

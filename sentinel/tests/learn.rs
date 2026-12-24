@@ -421,6 +421,46 @@ fn the_scorecard_counts_only_decided_findings_in_its_precision() {
 }
 
 #[test]
+fn what_people_say_counts_for_its_probe_and_backs_a_suggested_change() {
+    let said = |name: &str, view, ago| sentinel::learn::Opinion {
+        probe: key(name),
+        kind: sentinel::finding::ProbeKind::Metric,
+        view,
+        at: now() - ago,
+    };
+    let opinions = vec![
+        said("restarts", sentinel::learn::View::Expected, DAY * 2),
+        said("restarts", sentinel::learn::View::Wrong, DAY * 2),
+        said("restarts", sentinel::learn::View::Wrong, DAY),
+        said("errors", sentinel::learn::View::Useful, DAY),
+    ];
+    let card = sentinel::learn::Scorecard::measure(&[record(1, FILED, None)], &[], now())
+        .with_opinions(&opinions);
+    let of = |name| card.probes.iter().find(|score| score.probe == key(name)).unwrap().opinions;
+    let none = sentinel::learn::Opinions::default();
+    assert_eq!(
+        card.opinions,
+        sentinel::learn::Opinions { useful: 1, expected: 1, wrong: 2, ..none }
+    );
+    assert_eq!(of("restarts"), sentinel::learn::Opinions { expected: 1, wrong: 2, ..none });
+    assert_eq!(of("errors"), sentinel::learn::Opinions { useful: 1, ..none });
+
+    let refused = |number| record(number, REFUSED, Some(3.0 + f64::from(number)));
+    let mut lessons = lessons((1..=8).map(refused).collect());
+    lessons.opinions = opinions;
+    let evidence = |lessons: &sentinel::learn::Lessons| {
+        let proposals = sentinel::learn::propose(lessons, now());
+        proposals.into_iter().flat_map(|proposal| proposal.evidence).collect::<Vec<_>>().join("\n")
+    };
+    let backed = evidence(&lessons);
+    assert!(backed.contains("People called them: 1 expected, 2 wrong."), "{backed}");
+    lessons.changed_at.insert(key("restarts"), now() - DAY * 9);
+    assert!(evidence(&lessons).contains("2 wrong"));
+    lessons.changed_at.insert(key("restarts"), now() - DAY * 3 / 2);
+    assert!(!evidence(&lessons).contains("People called"), "that was before the last change");
+}
+
+#[test]
 fn a_fix_is_judged_by_the_signal_before_and_after_it() {
     let fix = |days, before, after| {
         sentinel::learn::Past {

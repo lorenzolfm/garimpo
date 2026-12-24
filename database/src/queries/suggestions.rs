@@ -86,6 +86,8 @@ pub struct SuggestedOption {
     pub risk: crate::types::analyses::AnalystProse,
     pub risk_level: crate::types::loops::SuggestionLevel,
     pub brief: crate::types::loops::LoopText,
+    pub impact_level: Option<crate::types::loops::SuggestionLevel>,
+    pub scope_level: Option<crate::types::loops::SuggestionLevel>,
 }
 
 #[derive(
@@ -245,6 +247,8 @@ pub async fn insert(
                 crate::schema::suggestion_options::risk.eq(&option.risk),
                 crate::schema::suggestion_options::risk_level.eq(option.risk_level),
                 crate::schema::suggestion_options::brief.eq(&option.brief),
+                crate::schema::suggestion_options::impact_level.eq(option.impact_level),
+                crate::schema::suggestion_options::scope_level.eq(option.scope_level),
             )
         })
         .collect();

@@ -159,7 +159,7 @@
                   {@const badge = suggestionBadge(suggestion.state)}
                   <li>
                     <a
-                      href={`/suggestions/${suggestion.publicId}`}
+                      href={`/inbox/suggestion/${suggestion.publicId}`}
                       class="surface-card block space-y-2 rounded-control border
                              border-border-subtle p-4 transition-colors hover:border-border-strong"
                     >

@@ -81,10 +81,11 @@ again, through the same scope, and rejects the insight when:
 - an open insight has the same title
 - the project already has 100 open insights
 
-An explanation of a finding can hold a draft of an issue with the fix, when the change is small and
-the cause is clear. garimpo drops the draft when no insight survives. The explanation and the draft
-show on the finding's page and go into the text of its waiting suggestion. Nothing is filed until a
-person presses the button. See [Sentinel](design/007-sentinel.md#investigations).
+An explanation of a finding also has one to three [solutions](design/007-sentinel.md#solutions) when its
+evidence shows a cause. garimpo drops them all when no insight survives, or when one of them cites a
+result that no surviving insight cites. The explanation and the solutions show on the finding's page,
+and the explanation and the recommended solution go into the text of its waiting suggestion. Nothing is
+filed until a person presses **Start**. See [Sentinel](design/007-sentinel.md#investigations).
 
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
