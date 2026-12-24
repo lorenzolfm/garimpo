@@ -51,6 +51,7 @@ in
       pkgs.gh
       pkgs.git
       pkgs.gnugrep
+      pkgs.openssh
       pkgs.python3
       pkgs.skopeo
       migrationsOnlyGrow

@@ -92,7 +92,7 @@ needs = [
   "packages.x86_64-linux.runnerEntrypoint",
   "packages.x86_64-linux.serviceClosures",
 ]
-secrets = ["CACHIX_AUTH_TOKEN", "GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN"]
+secrets = ["CACHIX_AUTH_TOKEN", "GHCR_USERNAME", "GHCR_TOKEN", "HOMELAB_REPO_TOKEN", "HOMELAB_DEPLOY_KEY"]
 command = ["nix", "run", "--no-update-lock-file", ".#deploy"]
 
 [[steps]]
