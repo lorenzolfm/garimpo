@@ -34,6 +34,11 @@ function ago(minutes) {
   return { seconds: BigInt(Math.floor(Date.now() / 1000) - minutes * 60), nanos: 0 };
 }
 
+/** @param {string} iso */
+function at(iso) {
+  return { seconds: BigInt(Date.parse(iso) / 1000), nanos: 0 };
+}
+
 /**
  * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
  * @param {(name: string, request: any) => object} answer
@@ -348,6 +353,59 @@ describe("inbox page", () => {
     assert.match(body, /<option[^>]*value="muted"[^>]*selected/);
   });
 
+  it("keeps what stopped on its own in a closed group after the list", async () => {
+    assert.doesNotMatch((await visit("/inbox")).body, /Stopped on its own/);
+    inbox.stopped = [
+      row([
+        member({
+          title: "Pool was empty",
+          state: proto.InboxState.STOPPED,
+          startedAt: at("2026-12-20T03:10:00Z"),
+          stoppedAt: at("2026-12-20T04:25:00Z"),
+          comebacks: 1,
+        }),
+      ]),
+    ];
+    inbox.stoppedTotal = 1;
+    const { body } = await visit("/inbox");
+    const [group = ""] = body.match(/<details[^>]*data-group="stopped"[^]*?<\/details>/) ?? [];
+    assert.doesNotMatch(group, /^<details[^>]*\sopen/, "it is closed");
+    assert.match(group, /<h2[^>]*>Stopped on its own<\/h2>\s*<span[^>]*>1</);
+    assert.match(group, new RegExp(`href="/inbox/finding/${fingerprint}"[^>]*>\\s*Pool was empty`));
+    assert.match(group, /started\s*<time datetime="2026-12-20T03:10:00[^"]*">Dec 20, 03:10</);
+    assert.match(group, /stopped\s*<time datetime="2026-12-20T04:25:00[^"]*">Dec 20, 04:25</);
+    assert.match(group, /came back once/);
+    assert.doesNotMatch(group, /Start:|See everything/);
+    assert.ok(body.indexOf("The lint check is slow") < body.indexOf(group));
+    assert.match(body, /Needs you\s*<[^>]*>\s*3\s*</, "the count is the server's");
+  });
+
+  it("says when not all that stopped is here and leads to the rest", async () => {
+    inbox.groups = [];
+    inbox.stopped = [row([member({ state: proto.InboxState.STOPPED, stoppedAt: ago(60) })])];
+    inbox.stoppedTotal = 51;
+    const { body } = await visit("/inbox?q=disk");
+    assert.match(body, /Only the newest 1 are here/);
+    const [, href = ""] = body.match(/href="([^"]*)"[^>]*>\s*See everything that stopped/) ?? [];
+    const { pathname, searchParams } = new URL(href.replaceAll("&amp;", "&"), origin);
+    assert.equal(pathname, "/inbox");
+    assert.deepEqual(Object.fromEntries(searchParams), {
+      tray: "done",
+      state: "stopped",
+      q: "disk",
+    });
+  });
+
+  it("says how often a finding came back", async () => {
+    assert.doesNotMatch((await visit("/inbox")).body, /came back/);
+    const note = "it stopped for now, but it keeps coming back";
+    const held = { state: proto.InboxState.HELD, note, stoppedAt: ago(60), comebacks: 4 };
+    inbox.groups = [group("reliability", "Reliability", [row([member(held)])])];
+    const { body } = await visit("/inbox");
+    assert.match(body, /title="in the last 7 days"[^>]*>\s*came back 4 times\s*</);
+    assert.match(body, /Held: it stopped for now, but it keeps coming back/);
+  });
+
   it("sends the search, the filters and the page to the server and keeps them", async () => {
     inbox.groups = [group("project:elo", "elo", [row([insight()])], 230)];
     const { body } = await visit(
@@ -534,6 +592,12 @@ describe("inbox helpers", () => {
     const now = Date.parse("2026-12-24T01:00:00Z");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "America/Sao_Paulo"), "since 20:05");
     assert.equal(lib.sinceText("2026-12-23T23:05:00Z", now, "UTC"), "since Dec 23, 23:05");
+    assert.equal(lib.momentText("2026-12-24T00:05:00Z", now, "UTC"), "00:05");
+  });
+
+  it("counts the times that a finding came back in words", () => {
+    assert.equal(lib.comebacksText(1), "came back once");
+    assert.equal(lib.comebacksText(2), "came back 2 times");
   });
 
   it("compares this week with the one before", () => {

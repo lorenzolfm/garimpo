@@ -7,6 +7,7 @@
   import InboxCard from "$lib/components/inbox/InboxCard.svelte";
   import InboxIcon from "$lib/components/inbox/InboxIcon.svelte";
   import InboxRow from "$lib/components/inbox/InboxRow.svelte";
+  import StoppedGroup from "$lib/components/inbox/StoppedGroup.svelte";
   import {
     AlertBanner,
     Button,
@@ -406,6 +407,14 @@
           {/if}
         </p>
       </SurfaceCard>
+    {/if}
+    {#if data.stopped.length > 0}
+      <StoppedGroup
+        rows={data.stopped}
+        total={data.stoppedTotal}
+        {now}
+        allHref={inboxHref(query, { tray: "done", state: "stopped" })}
+      />
     {/if}
   </div>
 </div>
