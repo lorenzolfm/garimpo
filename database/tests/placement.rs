@@ -273,6 +273,7 @@ impl Fleet {
                     None,
                     headroom.as_ref(),
                     report,
+                    None,
                 )
                 .await
             })

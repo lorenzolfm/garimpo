@@ -514,6 +514,54 @@ async fn unreadable_alerts_fail_the_alert_probe_and_a_given_login_skips_the_user
 }
 
 #[tokio::test]
+async fn a_metric_probe_in_logql_asks_loki() {
+    let fake = Fake::start(homelab).await;
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "lorenzolfm/homelab"
+
+[[metric_probe]]
+name = "conflicts"
+datasource_uid = "loki"
+logql = 'sum by (service_name) (count_over_time({app="x"} [15m]))'
+op = ">"
+threshold = 0
+identity_labels = ["service_name"]
+subject_label = "service_name"
+title = "{value} conflicts"
+"#,
+    )
+    .unwrap();
+    let grafana = crate::sentinel::grafana::Grafana::new(client(&fake.url, "application/json"));
+    let github = crate::sentinel::github::GitHub::new(client(&fake.url, "application/json"));
+    let clients = crate::sentinel::sweep::Clients {
+        pool: None,
+        grafana: &grafana,
+        github: &github,
+        login: Some(LOGIN),
+        mcp: None,
+        model: None,
+    };
+    let mut budget = sentinel::explain::CallBudget::new(0);
+    let mut out = Vec::new();
+    let outcome = crate::sentinel::sweep::sweep(&config, &clients, &mut budget, now(), &mut out)
+        .await
+        .unwrap();
+    let out = String::from_utf8(out).unwrap();
+    assert!(outcome.clean(), "{out}");
+    assert!(out.contains("[sentinel] atlas: 26 conflicts"), "{out}");
+    let queries: Vec<String> = fake
+        .seen()
+        .into_iter()
+        .map(|seen| seen.target)
+        .filter(|target| target.contains("/datasources/proxy/"))
+        .collect();
+    assert_eq!(queries.len(), 1, "{queries:?}");
+    assert!(queries[0].starts_with("/api/datasources/proxy/uid/loki/loki/api/v1/query?"));
+}
+
+#[tokio::test]
 async fn only_the_first_subjects_of_a_log_probe_have_their_lines_sampled() {
     fn route(method: &str, target: &str, body: &str) -> (u16, String) {
         if target.starts_with("/api/datasources/proxy/uid/loki/loki/api/v1/query?")

@@ -611,7 +611,7 @@ fn metric_evidence(metric: &crate::finding::MetricEvidence) -> String {
         metric.comparison.as_str(),
         code(&crate::config::format_value(metric.threshold)),
     );
-    out.push_str(&fenced(&metric.query, "promql"));
+    out.push_str(&fenced(&metric.query, metric.language.as_str()));
     out.push_str(&label_list(&metric.labels));
     out
 }

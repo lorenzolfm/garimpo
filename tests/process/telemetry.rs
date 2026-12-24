@@ -9,6 +9,8 @@ const OUTBOX_CLAIM: &str = "outbox claim";
 
 const CI_LEASE_REAP: &str = "ci lease reap";
 
+const DELIVERY_GAUGES: &str = "delivery gauges";
+
 fn traces_of(
     spans: &[(
         opentelemetry_proto::tonic::resource::v1::Resource,
@@ -29,6 +31,7 @@ fn background_traces(
     let mut traces = traces_of(spans, CRON_SLOT);
     traces.extend(traces_of(spans, OUTBOX_CLAIM));
     traces.extend(traces_of(spans, CI_LEASE_REAP));
+    traces.extend(traces_of(spans, DELIVERY_GAUGES));
     traces
 }
 
@@ -554,6 +557,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let spans = collector.spans();
     assert_eq!(names(&without_background(&spans)), ["read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
+    assert_eq!(traces_of(&spans, DELIVERY_GAUGES).len(), 1);
     assert_eq!(claimed_cron_keys(&spans), all_keys);
     let runs: std::collections::BTreeSet<_> = spans
         .iter()

@@ -39,6 +39,11 @@ pub(crate) async fn lead(
     tracing::info!("leading");
 
     let mut tasks = stop::Tasks::new();
+    let delivery_database = reaper_database.clone();
+    tasks.spawn("delivery gauges", |stop| async move {
+        garimpo::metrics::delivery_gauges(delivery_database, stop).await;
+        Ok(())
+    });
     tasks.spawn("leader gauges", |stop| async move {
         garimpo::metrics::gauges(outbox_database, outbox_addresses, stop).await;
         Ok(())

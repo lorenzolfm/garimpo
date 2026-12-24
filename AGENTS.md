@@ -88,6 +88,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   the secrets `ci.toml` gives it)
 - `selectExpressionsAreOneValue`: `nix build .#checks.<sys>.selectExpressionsAreOneValue`
   (forbids tuple `select_expression = (...)` in `.rs`)
+- `sentinelProbes`: `nix build .#checks.<sys>.sentinelProbes` (each metric probe of
+  `examples/sentinel-homelab.toml` gives the answers that `sentinel/tests/probes.toml` expects, in
+  `promtool` and `logcli`)
 - `testOnlyQueries`: `nix build .#checks.<sys>.testOnlyQueries` (no test-only queries
   compiled without the `testing` feature)
 - `vulnixWhitelist`: `nix build .#checks.<sys>.vulnixWhitelist` (`vulnix.toml` schema and
