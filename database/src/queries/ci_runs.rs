@@ -3510,7 +3510,7 @@ pub enum LeaseJobOutcome {
     AtCapacity,
 }
 
-type JobStepPolicy = crate::queries::sql_functions::job_step_policy<
+pub(crate) type JobStepPolicy = crate::queries::sql_functions::job_step_policy<
     crate::schema::jobs::kind,
     crate::schema::jobs::spec_json,
 >;
@@ -3522,7 +3522,7 @@ fn job_step_policy() -> JobStepPolicy {
     )
 }
 
-type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
+pub(crate) type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
     crate::schema::jobs::run_id,
     crate::schema::jobs::depends_on,
     JobStepPolicy,
@@ -3535,7 +3535,7 @@ type JobQueuedAt = crate::queries::sql_functions::job_queued_at<
     >,
 >;
 
-fn job_queued_at() -> JobQueuedAt {
+pub(crate) fn job_queued_at() -> JobQueuedAt {
     crate::queries::sql_functions::job_queued_at(
         crate::schema::jobs::run_id,
         crate::schema::jobs::depends_on,
@@ -3550,7 +3550,7 @@ fn job_queued_at() -> JobQueuedAt {
     )
 }
 
-type JobReady = diesel::dsl::And<
+pub(crate) type JobReady = diesel::dsl::And<
     diesel::dsl::IsNotNull<JobQueuedAt>,
     diesel::dsl::Or<
         diesel::dsl::IsNull<crate::schema::jobs::retry_at>,
@@ -3558,13 +3558,13 @@ type JobReady = diesel::dsl::And<
     >,
 >;
 
-fn job_ready(now: time::OffsetDateTime) -> JobReady {
+pub(crate) fn job_ready(now: time::OffsetDateTime) -> JobReady {
     job_queued_at()
         .is_not_null()
         .and(crate::schema::jobs::retry_at.is_null().or(crate::schema::jobs::retry_at.le(now)))
 }
 
-type JobSecretNames = crate::queries::sql_functions::job_secret_names<
+pub(crate) type JobSecretNames = crate::queries::sql_functions::job_secret_names<
     crate::schema::jobs::kind,
     crate::schema::jobs::spec_json,
 >;
@@ -3576,14 +3576,14 @@ fn job_secret_names() -> JobSecretNames {
     )
 }
 
-type RunMayReceiveSecrets = crate::queries::sql_functions::run_may_receive_secrets<
+pub(crate) type RunMayReceiveSecrets = crate::queries::sql_functions::run_may_receive_secrets<
     crate::schema::runs::project_id,
     crate::schema::runs::trigger_event,
     crate::schema::runs::ref_name,
     JobSecretNames,
 >;
 
-fn run_may_receive_secrets() -> RunMayReceiveSecrets {
+pub(crate) fn run_may_receive_secrets() -> RunMayReceiveSecrets {
     crate::queries::sql_functions::run_may_receive_secrets(
         crate::schema::runs::project_id,
         crate::schema::runs::trigger_event,
@@ -3592,11 +3592,11 @@ fn run_may_receive_secrets() -> RunMayReceiveSecrets {
     )
 }
 
-fn declares_secrets() -> diesel::dsl::NotEq<JobSecretNames, Vec<String>> {
+pub(crate) fn declares_secrets() -> diesel::dsl::NotEq<JobSecretNames, Vec<String>> {
     job_secret_names().ne(Vec::new())
 }
 
-fn declares_no_secrets() -> diesel::dsl::Eq<JobSecretNames, Vec<String>> {
+pub(crate) fn declares_no_secrets() -> diesel::dsl::Eq<JobSecretNames, Vec<String>> {
     job_secret_names().eq(Vec::new())
 }
 

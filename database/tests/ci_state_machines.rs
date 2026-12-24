@@ -12454,6 +12454,7 @@ async fn send_budget_heartbeat(
                 } else {
                     database::queries::ci_workers::WorkerBudgetReport::Unsupported
                 },
+                None,
             )
             .await
         })

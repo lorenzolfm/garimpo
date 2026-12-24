@@ -2658,6 +2658,18 @@ describe("schedule end-to-end HTTP flow", () => {
     assert.match(html, /href="\/runs\/404"/);
     assert.match(html, /#404/);
     assert.match(html, /memory limit 8Gi exceeds batch-jobs limit 4Gi/);
+    assert.match(
+      html,
+      /id="schedule-failure-01950000-0000-7000-8000-000000000101"[^>]*line-clamp-2/,
+    );
+    assert.match(
+      html,
+      new RegExp('aria-expanded="false"[^>]*aria-controls="schedule-failure-' + `${SCHEDULE_ID}"`),
+    );
+    assert.match(
+      html,
+      /aria-label="Show full reason for [^"]+ failure"[^>]*>[^]*?Show full reason/,
+    );
 
     assert.throws(
       () =>

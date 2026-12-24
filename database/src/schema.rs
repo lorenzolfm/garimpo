@@ -674,6 +674,10 @@ pub mod sql_types {
     pub struct WorkerArch;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "worker_build"))]
+    pub struct WorkerBuild;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "worker_code_rule"))]
     pub struct WorkerCodeRule;
 
@@ -2633,6 +2637,7 @@ diesel::table! {
     use super::sql_types::NonNegativeInteger;
     use super::sql_types::WorkerCodeRule;
     use super::sql_types::WorkerOwnerBudget;
+    use super::sql_types::WorkerBuild;
 
     workers (id) {
         id -> Int8,
@@ -2688,6 +2693,8 @@ diesel::table! {
         code_rule -> WorkerCodeRule,
         code_projects -> Nullable<Array<Nullable<Text>>>,
         owner_budget -> Nullable<WorkerOwnerBudget>,
+        build -> Nullable<WorkerBuild>,
+        build_since -> Nullable<Timestamptz>,
     }
 }
 

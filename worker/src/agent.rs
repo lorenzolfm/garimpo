@@ -784,6 +784,7 @@ async fn heartbeat_once(context: &Context, probe: Probe) -> Result<bool, tonic::
             .workstation
             .as_ref()
             .map(crate::workstation::Workstation::budget_report),
+        build: crate::BUILD.map(str::to_owned),
     });
     request.set_timeout(RPC_TIMEOUT);
     let response = context.client.clone().heartbeat(request).await?.into_inner();

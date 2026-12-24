@@ -67,6 +67,7 @@
               cargoFiles
               ./examples
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -80,6 +81,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -93,6 +95,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -298,11 +301,17 @@
             }
           );
 
+          workerBuild = import ./nix/worker-build.nix {
+            inherit (pkgs) lib;
+            root = ./.;
+          };
+
           ciWorker = craneLib.buildPackage (
             common
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
+              GARIMPO_WORKER_BUILD = workerBuild;
               cargoExtraArgs = "--locked ${ciWorkerArgs}";
               doCheck = false;
 
@@ -493,6 +502,11 @@
             root = ./.;
           };
 
+          sentinelProbes = import ./nix/sentinel-probes.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
           workerImageBundle = import ./nix/worker-image.nix {
             inherit
               pkgs
@@ -501,6 +515,7 @@
               version
               src
               revision
+              workerBuild
               ;
             inherit (ciWorker.meta) homepage;
             inherit (ciWorker) meta;
@@ -1707,7 +1722,12 @@
               workerDeploy
               ;
             lineWidth = lineWidthCheck;
-            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+            inherit
+              selectExpressionsAreOneValue
+              sentinelProbes
+              testOnlyQueries
+              vulnixWhitelist
+              ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
             testPostgres = testPostgresCheck;

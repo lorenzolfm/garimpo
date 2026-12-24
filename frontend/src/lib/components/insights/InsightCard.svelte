@@ -2,7 +2,7 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { enhance, type SubmitFunction } from "$app/forms";
   import { tick } from "svelte";
-  import { Button, StatusBadge, SurfaceCard } from "$lib/components/ui";
+  import { Button, ChoiceInput, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import {
     canDismissStage,
     insightStatus,
@@ -330,30 +330,35 @@
         {#each insight.options as option, index (`${insight.id}-${index}`)}
           {@const selected = chosenIndex === index}
           {@const isChosen = insight.chosenOption === option.title}
-          <label
+          <ChoiceInput
+            layout="card"
+            name={`option-${insight.id}`}
+            value={String(index)}
+            checked={selected}
+            disabled={!canHandoff}
+            onchange={() => selectOption(index)}
             class={[
-              "flex cursor-pointer flex-col justify-between gap-2 rounded-control border p-3.5",
-              "transition-colors",
-              "focus-within:outline-2 focus-within:outline-offset-2 focus-within:outline-accent",
-              selected && canHandoff
-                ? "border-accent bg-accent/10"
-                : option.recommended
-                  ? "border-border-strong bg-surface-elevated/80"
-                  : "border-border-subtle bg-surface-subtle/50",
-              !canHandoff && "cursor-default",
+              "justify-between gap-2",
+              !(selected && canHandoff) &&
+                (option.recommended
+                  ? "!border-border-strong bg-surface-elevated/80"
+                  : "bg-surface-subtle/50"),
             ]}
           >
             <div class="space-y-1.5">
               <div class="flex items-start gap-2">
-                <input
-                  type="radio"
-                  name={`option-${insight.id}`}
-                  value={index}
-                  checked={selected}
-                  disabled={!canHandoff}
-                  onchange={() => selectOption(index)}
-                  class="mt-1 accent-accent"
-                />
+                <span
+                  aria-hidden="true"
+                  class={[
+                    "mt-1 inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center",
+                    "rounded-full border transition-colors",
+                    selected ? "border-accent bg-accent/20" : "border-border-strong bg-canvas",
+                  ]}
+                >
+                  {#if selected}
+                    <span class="h-1.5 w-1.5 rounded-full bg-accent"></span>
+                  {/if}
+                </span>
                 <div class="min-w-0 flex-1 space-y-1">
                   <div class="flex flex-wrap items-center gap-1.5">
                     <span class="text-sm font-semibold text-fg-primary">{option.title}</span>
@@ -382,10 +387,10 @@
                 </div>
               </div>
               {#if option.tradeoffs}
-                <p class="hidden pl-6 text-xs leading-relaxed text-fg-secondary md:block">
+                <p class="hidden pl-5.5 text-xs leading-relaxed text-fg-secondary md:block">
                   {option.tradeoffs}
                 </p>
-                <details class="pl-6 text-xs text-fg-secondary md:hidden">
+                <details class="pl-5.5 text-xs text-fg-secondary md:hidden">
                   <summary
                     class="cursor-pointer font-medium text-fg-secondary hover:text-fg-primary"
                   >
@@ -395,7 +400,7 @@
                 </details>
               {/if}
             </div>
-          </label>
+          </ChoiceInput>
         {/each}
       </div>
     </fieldset>

@@ -141,9 +141,8 @@
         label="Copy evidence"
         statusMessage="Evidence copied to clipboard"
         errorMessage="Could not copy evidence to clipboard"
-        class="inline-flex min-h-9 items-center rounded-control border border-border-default
-               bg-surface-subtle px-3 py-1.5 text-xs font-medium text-fg-primary transition-colors
-               hover:border-border-strong hover:bg-surface-elevated"
+        variant="secondary"
+        size="sm"
       />
     </div>
     <p class="text-sm text-fg-secondary">Last seen <Timestamp iso={finding.lastSeen} /></p>

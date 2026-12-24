@@ -327,7 +327,12 @@ project probes, but holds each finding, because it has no GitHub to file on. The
 server's Deployment in `lorenzolfm/homelab`. No CronJob is needed. Start with
 `examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
-`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+`lune`, `hohoyou`, `despesas`, `palheiro`, and fallback `homelab`).
+[The design note](design/007-sentinel.md#the-homelab-probes) says what each probe means and what to
+do.
+
+A server refuses to start on a key that it doesn't know. When a new version of the example uses a
+new key, such as `logql` or `exclude`, deploy the server first and copy the file to homelab after.
 
 ### Required Environment and Credentials (SealedSecret)
 

@@ -200,6 +200,18 @@ describe("shared server proto helpers and preserved module exports", () => {
     );
   });
 
+  it("names every worker gate kind that the server can send", () => {
+    const { WorkerGateKind } = protoTypes;
+    const kinds = Object.values(WorkerGateKind).filter((kind) => typeof kind === "number");
+    assert.ok(kinds.length > 1);
+    for (const kind of kinds) {
+      const expected =
+        kind === WorkerGateKind.UNSPECIFIED ? "unknown" : proto.enumName(WorkerGateKind, kind);
+      assert.equal(proto.workerGateKindName(kind), expected);
+    }
+    assert.equal(proto.workerGateKindName(/** @type {any} */ (999)), "unknown");
+  });
+
   it("maps enumName and workerStatusName consistently", () => {
     const { WorkerStatus, WorkerOs } = protoTypes;
     assert.equal(proto.enumName(WorkerOs, WorkerOs.LINUX), "linux");

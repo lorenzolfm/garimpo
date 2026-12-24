@@ -1,6 +1,7 @@
 import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
+import { assertInvariant } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
 
 export type RunPriority = "high" | "normal" | "low";
@@ -307,8 +308,6 @@ export function queuedWaitJobs(jobs: readonly JobView[]): JobView[] {
   );
 }
 
-export type WaitGroup = { reason: string; names: string[] };
-
 const CODE_RULE_WAIT_MARKER = "does not accept this commit:";
 
 export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
@@ -317,41 +316,91 @@ export function hasCodeRuleWaitReason(jobs: readonly JobView[]): boolean {
   );
 }
 
-export function groupWaitReasons(jobs: readonly JobView[]): WaitGroup[] {
-  const groups = new Map<string, string[]>();
-  for (const job of queuedWaitJobs(jobs)) {
-    const reason = job.waitReason ?? "";
-    const names = groups.get(reason);
-    if (names === undefined) {
-      groups.set(reason, [job.name]);
-    } else {
-      names.push(job.name);
-    }
+export type WaitReasonKind = "held" | "released" | "gated" | "waiting";
+
+export function classifyWaitReason(reason: string | null | undefined): WaitReasonKind {
+  const normalized = (reason ?? "").trim().toLowerCase();
+  if (normalized.startsWith("held from ")) {
+    return "held";
   }
-  return [...groups].map(([reason, names]) => ({ reason, names }));
+  if (normalized.startsWith("released by ")) {
+    return "released";
+  }
+  if (normalized.startsWith("waiting for ")) {
+    return "gated";
+  }
+  return "waiting";
 }
 
-function formatSizeMib(mib: number): string {
-  if (!Number.isFinite(mib) || mib <= 0) {
-    return "unknown";
+export function waitBannerTitle(jobs: readonly JobView[]): string {
+  assertInvariant(jobs.length > 0, "a wait banner needs at least one waiting job");
+  const kinds = new Set(jobs.map((job) => classifyWaitReason(job.waitReason)));
+  const singleKind = kinds.size === 1 ? [...kinds][0] : "waiting";
+  if (jobs.length === 1) {
+    const name = jobs[0].name;
+    switch (singleKind) {
+      case "held":
+        return `Job ${name} is held from a worker`;
+      case "released":
+        return `Job ${name} was released back to the queue`;
+      case "gated":
+        return `Job ${name} is waiting for a gated worker`;
+      case "waiting":
+        return `Job ${name} is waiting for a worker`;
+    }
+  }
+  switch (singleKind) {
+    case "held":
+      return `${jobs.length} queued jobs are held from workers`;
+    case "released":
+      return `${jobs.length} queued jobs were released back to the queue`;
+    case "gated":
+      return `${jobs.length} queued jobs are waiting for gated workers`;
+    case "waiting":
+      return `${jobs.length} queued jobs are waiting for a worker`;
+  }
+}
+
+export function jobWaitLabel(reason: string | null | undefined): string {
+  switch (classifyWaitReason(reason)) {
+    case "held":
+      return "Held from worker";
+    case "released":
+      return "Released back to queue";
+    case "gated":
+      return "Waiting for gated worker";
+    case "waiting":
+      return "Waiting for worker";
+  }
+}
+
+function formatSizeMib(mib: number | null | undefined): string | null {
+  if (mib === null || mib === undefined || !Number.isFinite(mib) || mib <= 0) {
+    return null;
   }
   return mib >= 1024 ? `${(mib / 1024).toFixed(1)} GiB` : `${mib} MiB`;
 }
 
-function formatSizeCores(millicores: number): string {
-  if (!Number.isFinite(millicores) || millicores <= 0) {
-    return "unknown";
+function formatSizeCores(millicores: number | null | undefined): string | null {
+  if (
+    millicores === null ||
+    millicores === undefined ||
+    !Number.isFinite(millicores) ||
+    millicores <= 0
+  ) {
+    return null;
   }
-  return `${(millicores / 1000).toFixed(1)}c`;
+  const value = (millicores / 1000).toFixed(1);
+  return `${value} ${value === "1.0" ? "core" : "cores"}`;
 }
 
-function formatSizeMillis(rawMs: string | null): string {
-  if (rawMs === null) {
-    return "unknown";
+function formatSizeMillis(rawMs: string | null | undefined): string | null {
+  if (rawMs === null || rawMs === undefined) {
+    return null;
   }
   const ms = Number(rawMs);
   if (!Number.isFinite(ms) || ms <= 0) {
-    return "unknown";
+    return null;
   }
   if (ms < 1000) {
     return `${Math.round(ms)}ms`;
@@ -365,42 +414,105 @@ function formatSizeMillis(rawMs: string | null): string {
   return `${minutes}m ${remSeconds}s`;
 }
 
-export function formatJobMeasuredSize(usage: JobResourceUsageView | null | undefined): string {
-  if (usage === null || usage === undefined) {
-    return "unknown";
+function formatExpectedSource(
+  source: JobExpectedSizeSourceName,
+  sampleCount: number,
+): string | null {
+  if (source === "measured") {
+    return sampleCount === 1
+      ? "90th percentile from 1 run"
+      : `90th percentile from ${sampleCount} runs`;
   }
-  const mem =
-    usage.peakMemoryMib === null ? "mem unknown" : `${formatSizeMib(usage.peakMemoryMib)} peak`;
-  const cpu = usage.cpuTimeMs === null ? "cpu unknown" : `cpu ${formatSizeMillis(usage.cpuTimeMs)}`;
-  const cores =
-    usage.cpuCoresMillicores === null ? "cores unknown" : formatSizeCores(usage.cpuCoresMillicores);
-  const wall =
-    usage.wallTimeMs === null ? "wall unknown" : `wall ${formatSizeMillis(usage.wallTimeMs)}`;
-  return `${mem} · ${cpu} · ${cores} · ${wall}`;
+  if (source === "default") {
+    return "default estimate";
+  }
+  return null;
 }
 
-export function formatJobExpectedSize(expected: JobExpectedSizeView | null | undefined): string {
+function measuredPeakParts(usage: JobResourceUsageView): string[] {
+  const parts: string[] = [];
+  const mem = formatSizeMib(usage.peakMemoryMib);
+  if (mem !== null) {
+    parts.push(`${mem} peak memory`);
+  }
+  const cores = formatSizeCores(usage.cpuCoresMillicores);
+  if (cores !== null) {
+    parts.push(cores);
+  }
+  return parts;
+}
+
+export function formatJobMeasuredSize(
+  usage: JobResourceUsageView | null | undefined,
+): string | null {
+  if (usage === null || usage === undefined) {
+    return null;
+  }
+  const parts = measuredPeakParts(usage);
+  const cpu = formatSizeMillis(usage.cpuTimeMs);
+  if (cpu !== null) {
+    parts.push(`${cpu} CPU time`);
+  }
+  const wall = formatSizeMillis(usage.wallTimeMs);
+  if (wall !== null) {
+    parts.push(`${wall} wall time`);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+export function formatJobMeasuredSummary(
+  usage: JobResourceUsageView | null | undefined,
+): string | null {
+  if (usage === null || usage === undefined) {
+    return null;
+  }
+  const parts = measuredPeakParts(usage);
+  return parts.length > 0 ? parts.join(", ") : formatJobMeasuredSize(usage);
+}
+
+function withOrigin(size: string, origin: string | null): string {
+  return origin === null ? size : `${size} (${origin})`;
+}
+
+export function formatJobExpectedSize(
+  expected: JobExpectedSizeView | null | undefined,
+): string | null {
   if (expected === null || expected === undefined) {
-    return "unknown";
+    return null;
   }
-  const memOrigin =
-    expected.memorySource === "measured"
-      ? `p90 of ${expected.memorySampleCount}`
-      : expected.memorySource;
-  const coresOrigin =
-    expected.coresSource === "measured"
-      ? `p90 of ${expected.coresSampleCount}`
-      : expected.coresSource;
-  if (memOrigin === coresOrigin) {
-    return (
-      `${formatSizeMib(expected.memoryMib)} · ` +
-      `${formatSizeCores(expected.coresMillicores)} (${memOrigin})`
-    );
+  const mem = formatSizeMib(expected.memoryMib);
+  const cores = formatSizeCores(expected.coresMillicores);
+  const memOrigin = formatExpectedSource(expected.memorySource, expected.memorySampleCount);
+  const coresOrigin = formatExpectedSource(expected.coresSource, expected.coresSampleCount);
+  if (mem !== null && cores !== null && memOrigin === coresOrigin) {
+    return withOrigin(`${mem} memory, ${cores}`, memOrigin);
   }
-  return (
-    `${formatSizeMib(expected.memoryMib)} (${memOrigin}) · ` +
-    `${formatSizeCores(expected.coresMillicores)} (${coresOrigin})`
-  );
+  const parts: string[] = [];
+  if (mem !== null) {
+    parts.push(withOrigin(`${mem} memory`, memOrigin));
+  }
+  if (cores !== null) {
+    parts.push(withOrigin(cores, coresOrigin));
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+export function formatJobExpectedSummary(
+  expected: JobExpectedSizeView | null | undefined,
+): string | null {
+  if (expected === null || expected === undefined) {
+    return null;
+  }
+  const parts: string[] = [];
+  const mem = formatSizeMib(expected.memoryMib);
+  if (mem !== null) {
+    parts.push(`${mem} memory`);
+  }
+  const cores = formatSizeCores(expected.coresMillicores);
+  if (cores !== null) {
+    parts.push(cores);
+  }
+  return parts.length > 0 ? parts.join(", ") : null;
 }
 
 export type LogStreamName = "stdout" | "stderr" | "system";
