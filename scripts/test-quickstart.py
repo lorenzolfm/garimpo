@@ -333,6 +333,14 @@ with subtest("3. without a login"):
     assert web_status("/runs", host="example.com") == "403"
     own = "-X POST -H 'Origin: https://garimpo-host.your-tailnet.ts.net' -H 'Accept: text/html'"
     assert web_status("/login", own) == "303"
+    drop_in = "/run/systemd/system/garimpo-web.service.d"
+    server.succeed(
+        f"mkdir -p {drop_in}",
+        f"printf '[Service]\\nUnsetEnvironment=NODE_ENV ORIGIN\\n' > {drop_in}/no-origin.conf",
+        "systemctl daemon-reload",
+        "systemctl restart --no-block garimpo-web",
+    )
+    server.wait_until_succeeds("journalctl -u garimpo-web | grep 'ORIGIN is required'")
     server.succeed("sed -i 's/^GARIMPO_LOGIN=none$/GARIMPO_LOGIN=off/' /etc/garimpo/settings.env")
     server.succeed("systemctl restart --no-block garimpo")
     server.wait_until_succeeds("journalctl -u garimpo | grep 'expected required or none'")

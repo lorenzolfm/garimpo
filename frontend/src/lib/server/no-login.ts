@@ -1,3 +1,4 @@
+import { dev } from "$app/env";
 import * as env from "$app/env/private";
 import { openNoLoginSession, whoAmI } from "$lib/server/auth";
 
@@ -8,9 +9,13 @@ export function isLoginOff(): boolean {
   return env.GARIMPO_LOGIN === "none";
 }
 
-/** Without a fixed origin, the app takes it from the Host header, which any website can choose. */
+/**
+ * Without a fixed origin, the app takes it from the Host header, which any website can choose.
+ *
+ * Every build needs it, also one that starts without NODE_ENV=production.
+ */
 export function requireFixedOrigin(): void {
-  if (isLoginOff() && env.NODE_ENV === "production" && !env.ORIGIN) {
+  if (isLoginOff() && !dev && !env.ORIGIN) {
     throw new Error("ORIGIN is required when GARIMPO_LOGIN=none");
   }
 }
