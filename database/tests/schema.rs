@@ -1086,7 +1086,6 @@ const NOT_NULL_COLUMNS: &[(&str, &str)] = &[
     ("admin_sessions", "admin_user_id"),
     ("admin_sessions", "created_at"),
     ("admin_sessions", "last_seen_at"),
-    ("admin_sessions", "sign_in_attempt_id"),
     ("admin_user_auth_attempts", "kind"),
     ("admin_user_auth_attempts", "method"),
     ("admin_user_auth_attempts", "outcome"),

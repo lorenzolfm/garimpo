@@ -22,13 +22,21 @@ pub(crate) enum IntegrationTool {
 }
 
 pub(crate) struct Output {
-    pub(crate) payload: serde_json::Value,
+    pub(crate) text: String,
     pub(crate) jpeg_base64: Option<String>,
 }
 
 impl From<serde_json::Value> for Output {
     fn from(payload: serde_json::Value) -> Self {
-        Self { payload, jpeg_base64: None }
+        Self { text: payload.to_string(), jpeg_base64: None }
+    }
+}
+
+impl Output {
+    pub(crate) fn of(output: &impl serde::Serialize) -> Self {
+        let text = serde_json::to_string(output)
+            .unwrap_or_else(|error| unreachable!("a tool output serializes: {error}"));
+        Self { text, jpeg_base64: None }
     }
 }
 
@@ -559,7 +567,7 @@ async fn audit_page(
     let features::integrations::Answered { result_id, answer: mut report } = read(audited)?;
     let jpeg_base64 = report.screenshot.take();
     let output = AuditOutput { device: device.as_str(), screenshot: jpeg_base64.is_some(), report };
-    Ok(Output { payload: read_output(result_id, output), jpeg_base64 })
+    Ok(Output { text: read_output(result_id, output).to_string(), jpeg_base64 })
 }
 
 pub(crate) async fn execute(

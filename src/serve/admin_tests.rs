@@ -924,7 +924,7 @@ async fn each_method_of_the_service_writes_one_log_answered_with_its_code() {
         answered.push((None, format!("/{method}"), Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 20, "{methods:?}");
+    assert_eq!(methods.len(), 21, "{methods:?}");
     assert_eq!(logs(&served).await, answered);
     assert!(answered.iter().any(|(_, _, code)| *code != Some(0)), "{answered:?}");
 }
@@ -953,14 +953,15 @@ async fn each_method_that_takes_a_session_logs_the_session_of_its_token() {
         grpc.ready().await.unwrap();
         let codec = tonic_prost::ProstCodec::<(), ()>::default();
         let result = grpc.unary(with_token((), &token), called, codec).await;
-        let without_session = ["SignIn", "BeginPasskeySignIn", "FinishPasskeySignIn"];
+        let without_session =
+            ["SignIn", "BeginPasskeySignIn", "FinishPasskeySignIn", "OpenNoLoginSession"];
         let without_session = without_session
             .map(|name| format!("/{}/{name}", database::queries::admin_logs::SERVICE));
         let named = (!without_session.contains(&path)).then_some(session);
         logged.push((named, path, Some(code_of(&result))));
     }
 
-    assert_eq!(methods.len(), 20, "{methods:?}");
+    assert_eq!(methods.len(), 21, "{methods:?}");
     assert_eq!(logs(&served).await, logged);
 }
 
@@ -1953,4 +1954,88 @@ async fn a_connection_holds_no_more_errors_at_once_than_its_streams_allow() {
         assert!(*took < 2 * floor.get(), "{took:?}");
     }
     assert!(queued >= 2 * floor.get(), "{queued:?}");
+}
+
+async fn open_without_login(client: &mut Client) -> Result<String, tonic::Status> {
+    let request = crate::proto::admin::OpenNoLoginSessionRequest {};
+    let response = client.open_no_login_session(request).await?;
+    Ok(response.into_inner().session_token)
+}
+
+async fn public_id(served: &crate::testing::Served) -> database::types::Uuidv7 {
+    let look = served.look().await.unwrap();
+    let id = look.query_one("SELECT public_id::text FROM admin_users", &[]).await.unwrap();
+    id.get::<_, String>(0).parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_server_that_asks_for_a_login_opens_no_session_without_one() {
+    let served = crate::testing::Served::start().await.unwrap();
+    admin_of(&served, EMAIL).await;
+    let mut client = client(&served.admin_url).await;
+
+    let refused = open_without_login(&mut client).await;
+
+    let required = handlers::grpc::admin::LOGIN_REQUIRED;
+    assert_status(refused, tonic::Code::FailedPrecondition, required, &[]);
+    let look = served.look().await.unwrap();
+    let sessions = look.query_one("SELECT count(*) FROM admin_sessions", &[]).await.unwrap();
+    assert_eq!(sessions.get::<_, i64>(0), 0);
+}
+
+#[tokio::test]
+async fn without_a_login_a_session_acts_as_the_named_admin_on_both_listeners_and_in_the_log() {
+    type Sources = crate::proto::data_sources_service_client::DataSourcesServiceClient<
+        tonic::transport::Channel,
+    >;
+
+    let served = crate::testing::Served::start().await.unwrap();
+    let password = admin_of(&served, EMAIL).await;
+    let named = public_id(&served).await;
+    let mut admin = client(&served.without_login(named).await.unwrap()).await;
+
+    let token = open_without_login(&mut admin).await.unwrap();
+
+    assert_eq!(who_am_i(&mut admin, &token).await.unwrap(), named.to_string());
+    let channel = tonic::transport::Channel::from_shared(served.grpc_url.clone()).unwrap();
+    let mut sources = Sources::new(channel.connect().await.unwrap());
+    let list = || crate::proto::DataSourcesServiceListRequest {};
+    sources.list(with_token(list(), &token)).await.unwrap();
+    let refused = sources.list(list()).await;
+    let no_session = handlers::grpc::admin::NO_SESSION;
+    assert_status(refused, tonic::Code::Unauthenticated, no_session, &[]);
+
+    let proof = crate::proto::admin::PasswordProof {
+        password: password.clone(),
+        second_factor: NO_FACTOR_TO_STEP_UP,
+    };
+    let proof = crate::proto::admin::step_up_proof::By::Password(proof);
+    let step_up = crate::proto::admin::VerifyStepUpRequest {
+        proof: Some(crate::proto::admin::StepUpProof { by: Some(proof) }),
+    };
+    let refused = admin.verify_step_up(with_token(step_up, &token)).await;
+    let must_change = handlers::grpc::admin::MUST_CHANGE;
+    assert_status(refused, tonic::Code::PermissionDenied, must_change, &[&password]);
+
+    let session = open_session_id(&served).await;
+    let who_am_i = format!("/{}/WhoAmI", database::queries::admin_logs::SERVICE);
+    assert!(logs(&served).await.contains(&(Some(session), who_am_i, Some(0))));
+    let look = served.look().await.unwrap();
+    let attempts = look.query_one("SELECT count(*) FROM admin_user_auth_attempts", &[]);
+    assert_eq!(attempts.await.unwrap().get::<_, i64>(0), 0, "nobody signed in");
+}
+
+#[tokio::test]
+async fn without_a_login_an_admin_that_isn_t_active_opens_no_session() {
+    let served = crate::testing::Served::start().await.unwrap();
+    admin_of(&served, EMAIL).await;
+    let named = public_id(&served).await;
+    let mut client = client(&served.without_login(named).await.unwrap()).await;
+    let look = served.look().await.unwrap();
+    look.batch_execute("UPDATE admin_users SET deactivated_at = created_at").await.unwrap();
+
+    let refused = open_without_login(&mut client).await;
+
+    let no_admin = handlers::grpc::admin::NO_LOGIN_ADMIN;
+    assert_status(refused, tonic::Code::FailedPrecondition, no_admin, &[]);
 }

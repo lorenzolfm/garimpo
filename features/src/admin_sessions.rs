@@ -401,13 +401,14 @@ pub enum AuthenticateOutcome {
 }
 
 impl AuthenticateOutcome {
-    pub(crate) async fn from_admin(
+    pub(crate) async fn from_open(
         connection: &mut database::ReadConnection<'_>,
-        admin: &database::queries::admin_users::ActiveAdmin,
+        open: &OpenSession,
     ) -> Result<Self, database::Error> {
-        if password_must_change(admin.password()) {
+        if open.password_must_change() {
             return Ok(Self::MustChangePassword);
         }
+        let admin = open.admin();
         let totp_enabled =
             database::queries::admin_user_totps::is_enabled(connection, admin.id()).await?;
         Ok(Self::Full(FullSession { public_id: admin.public_id(), totp_enabled }))
@@ -416,6 +417,7 @@ impl AuthenticateOutcome {
 
 pub(crate) struct OpenSession {
     id: database::types::AdminSessionId,
+    opened_by: database::queries::admin_sessions::OpenedBy,
     admin: database::queries::admin_users::ActiveAdmin,
     last_seen_due: bool,
 }
@@ -427,6 +429,15 @@ impl OpenSession {
 
     pub(crate) const fn admin(&self) -> &database::queries::admin_users::ActiveAdmin {
         &self.admin
+    }
+
+    pub(crate) fn password_must_change(&self) -> bool {
+        match self.opened_by {
+            database::queries::admin_sessions::OpenedBy::SignIn => {
+                password_must_change(self.admin.password())
+            },
+            database::queries::admin_sessions::OpenedBy::NoLogin => false,
+        }
     }
 
     pub(crate) const fn last_seen_due(&self) -> bool {
@@ -459,6 +470,7 @@ pub(crate) async fn look_up(
     }
     Ok(Lookup::Open(OpenSession {
         id: session.id(),
+        opened_by: session.opened_by(),
         admin,
         last_seen_due: session.last_seen_due(now),
     }))
@@ -494,10 +506,10 @@ pub(crate) async fn seen(
 pub(crate) async fn authenticated(
     connection: &mut database::WriteConnection<'_>,
     digest: &database::queries::admin_sessions::TokenDigest,
-) -> Result<Option<database::queries::admin_users::ActiveAdmin>, database::Error> {
+) -> Result<Option<OpenSession>, database::Error> {
     match seen(connection, digest).await? {
         Seen::NoSession | Seen::Ended(_) => Ok(None),
-        Seen::Open(open) => Ok(Some(open.into_admin())),
+        Seen::Open(open) => Ok(Some(open)),
     }
 }
 
@@ -514,9 +526,10 @@ pub(crate) async fn fresh_session(
     std::ops::ControlFlow<FreshRefused, database::queries::admin_users::ActiveAdmin>,
     database::Error,
 > {
-    let Some(admin) = authenticated(connection, digest).await? else {
+    let Some(open) = authenticated(connection, digest).await? else {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::NoSession));
     };
+    let admin = open.into_admin();
     if password_must_change(admin.password()) {
         return Ok(std::ops::ControlFlow::Break(FreshRefused::MustChangePassword));
     }
@@ -574,7 +587,7 @@ pub async fn authenticate(
                 if open.last_seen_due() {
                     Answer::Write
                 } else {
-                    Answer::Read(AuthenticateOutcome::from_admin(connection, open.admin()).await?)
+                    Answer::Read(AuthenticateOutcome::from_open(connection, &open).await?)
                 }
             },
         };
@@ -585,10 +598,10 @@ pub async fn authenticate(
         Answer::Write => {
             let digest = token.digest();
             let written = database.write(async move |connection| {
-                let Some(admin) = authenticated(connection, &digest).await? else {
+                let Some(open) = authenticated(connection, &digest).await? else {
                     return Ok(AuthenticateOutcome::NoSession);
                 };
-                AuthenticateOutcome::from_admin(connection, &admin).await
+                AuthenticateOutcome::from_open(connection, &open).await
             });
             Ok(written.await?)
         },
@@ -665,9 +678,10 @@ pub async fn change_password(
     let factor = crate::admin_totp::Factor::blind_indexed(offered, indexes);
     let digest = token.digest();
     let found = database.write(async move |connection| {
-        let Some(admin) = authenticated(connection, &digest).await? else {
+        let Some(open) = authenticated(connection, &digest).await? else {
             return Ok(std::ops::ControlFlow::Break(()));
         };
+        let admin = open.into_admin();
         let may_sign_in = may_sign_in(connection, &admin).await?;
         let totp =
             database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
@@ -726,9 +740,10 @@ async fn record_change(
     client_address: database::queries::admin_user_auth_attempts::ClientAddress,
 ) -> Result<ChangePasswordOutcome, database::Error> {
     let Changing { hash_read, change } = changing;
-    let Some(admin) = authenticated(connection, digest).await? else {
+    let Some(open) = authenticated(connection, digest).await? else {
         return Ok(ChangePasswordOutcome::NoSession);
     };
+    let admin = open.into_admin();
     if admin.password().hash != *hash_read {
         return Ok(ChangePasswordOutcome::ChangedMeanwhile);
     }

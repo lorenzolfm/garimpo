@@ -29,11 +29,11 @@ pub async fn set<S: ?Sized>(
     let key = cron.key();
     let digest = token.digest();
     let written = database.write(async move |connection| {
-        let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await? else {
+        let Some(open) = crate::admin_sessions::authenticated(connection, &digest).await? else {
             return Ok(SetOutcome::NoSession);
         };
         let permission = crate::admin_permissions::Permission::SET_CRON_ENABLED;
-        match crate::admin_permissions::checked(connection, &admin, permission).await? {
+        match crate::admin_permissions::checked(connection, &open, permission).await? {
             crate::admin_permissions::Checked::Permitted => {},
             crate::admin_permissions::Checked::Forbidden => {
                 return Ok(SetOutcome::Forbidden);
@@ -42,7 +42,7 @@ pub async fn set<S: ?Sized>(
                 return Ok(SetOutcome::MustChangePassword);
             },
         }
-        database::queries::crons::set(connection, key, enabled, admin.id()).await?;
+        database::queries::crons::set(connection, key, enabled, open.admin().id()).await?;
         Ok(SetOutcome::Set)
     });
     written.await
@@ -74,11 +74,11 @@ pub async fn list<S: crate::cron::Schedule + ?Sized>(
     let keys = schedule.keys().clone();
     let digest = token.digest();
     let read = database.write(async move |connection| {
-        let Some(admin) = crate::admin_sessions::authenticated(connection, &digest).await? else {
+        let Some(open) = crate::admin_sessions::authenticated(connection, &digest).await? else {
             return Ok(ListOutcome::NoSession);
         };
         let permission = crate::admin_permissions::Permission::LIST_CRONS;
-        match crate::admin_permissions::checked(connection, &admin, permission).await? {
+        match crate::admin_permissions::checked(connection, &open, permission).await? {
             crate::admin_permissions::Checked::Permitted => {},
             crate::admin_permissions::Checked::Forbidden => {
                 return Ok(ListOutcome::Forbidden);

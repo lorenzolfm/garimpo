@@ -19,13 +19,27 @@ impl Checked {
         Ok(Self { watches, archives })
     }
 
+    fn watch_of(
+        &self,
+        id: &database::queries::inbox::Item,
+    ) -> Option<&database::queries::fixes::Watch> {
+        self.watches.iter().find(|watch| watch.item == *id)
+    }
+
+    pub(crate) fn pull_request(
+        &self,
+        id: &database::queries::inbox::Item,
+    ) -> Option<database::types::PositiveInteger> {
+        self.watch_of(id)?.merge.as_ref().map(|merge| merge.pull_request)
+    }
+
     pub(crate) fn apply(
         &self,
         item: &mut crate::inbox::item::Item,
         id: &database::queries::inbox::Item,
         changed_at: time::OffsetDateTime,
     ) {
-        let Some(watch) = self.watches.iter().find(|watch| watch.item == *id) else { return };
+        let Some(watch) = self.watch_of(id) else { return };
         let archived_at =
             self.archives.iter().find(|done| done.item == *id).map(|archived| archived.at);
         overlay(item, watch, archived_at, changed_at);
@@ -35,7 +49,7 @@ impl Checked {
         &self,
         id: &database::queries::inbox::Item,
     ) -> Option<sentinel::grade::FailedFix> {
-        let watch = self.watches.iter().find(|watch| watch.item == *id)?;
+        let watch = self.watch_of(id)?;
         let database::queries::fixes::Phase::Judged { judged, .. } = &watch.phase else {
             return None;
         };
@@ -486,12 +500,7 @@ fn shown(
 }
 
 pub(crate) fn link(base_url: Option<&str>, item: &crate::inbox::item::ItemId) -> Option<String> {
-    let base = base_url?.trim_end_matches('/');
-    Some(match item {
-        crate::inbox::item::ItemId::Finding(id) => format!("{base}/inbox/finding/{}", id.as_str()),
-        crate::inbox::item::ItemId::Insight(id) => format!("{base}/inbox/insight/{}", **id),
-        crate::inbox::item::ItemId::Suggestion(id) => format!("{base}/inbox/suggestion/{}", **id),
-    })
+    Some(format!("{}{}", base_url?.trim_end_matches('/'), item.path()))
 }
 
 pub(crate) async fn history(

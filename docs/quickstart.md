@@ -421,6 +421,63 @@ passkey. Give them the password in private and don't store it.
 
 **Check:** the person sees the list of runs. It is empty.
 
+### Turn off the login
+
+Skip this section unless the person asks for it. garimpo asks for a login by default.
+
+**Ask the person** whether everybody and everything on their private network may do what they can do
+in the web app. Without the login, each page opens directly, on each device, as one admin that you
+name. The log of admin actions then says that this admin did everything.
+
+Only turn it off when all of this is true:
+
+- Nobody can reach the web app from the internet. Never do it with a public address, with
+  `tailscale funnel` on the web app, or behind a proxy that is public.
+- The person trusts every user and device that can reach the web app. If other people use the
+  tailnet, limit port `443` to the person's devices in the tailnet's access rules.
+- The person trusts every repository whose steps run on the server machine. Such a step can reach the
+  web app too.
+
+Add these lines to `/etc/garimpo/settings.env`. The second is the `public id` that
+`garimpo admin create` printed. The web app also shows it on the page `/admin`.
+
+```ini title="settings.env, new entries"
+GARIMPO_LOGIN=none
+GARIMPO_LOGIN_ADMIN=01234567-89ab-7cde-8f01-23456789abcd
+```
+
+The web app needs the setting too. In `garimpo-server.nix`, add this line to the `environment` of
+`garimpo-web`:
+
+```nix title="garimpo-server.nix, new entry"
+GARIMPO_LOGIN = "none";
+```
+
+Then rebuild the machine as before, and restart the server:
+
+```sh
+sudo systemctl restart garimpo garimpo-web
+```
+
+- The value is `required` or `none`. With any other value, the server and the web app don't start.
+- `ORIGIN` must be the address that the person opens. The web app refuses each request for another
+  host name, and each change that another website sends. Another proxy than Tailscale must pass on the
+  `Host` header.
+- Actions that ask for the password or a passkey again still do, such as a change of permissions.
+  So the person still needs the account from "First login".
+
+To turn the login on again, remove the three lines, rebuild and restart both services. The server
+then ends the sessions that it opened without a login.
+
+**Check:** the list of runs opens without a cookie, and a change from another website is refused. The
+commands print `200` and `403`.
+
+```sh
+curl -sS -o /dev/null -w '%{http_code}\n' https://garimpo-host.your-tailnet.ts.net/runs
+curl -sS -o /dev/null -w '%{http_code}\n' -X POST -H 'Origin: https://example.com' \
+  https://garimpo-host.your-tailnet.ts.net/runs
+```
+
 ## 4. Pair the first worker
 
 A worker needs a pairing token. It works once, for one machine name, and lasts 15 minutes unless you

@@ -77,7 +77,7 @@ async fn grpc(
     serve_routes(listener, &descriptors, routes, None, draining, shutdown).await
 }
 
-async fn admin_grpc(
+pub(crate) async fn admin_grpc(
     listener: tokio::net::TcpListener,
     state: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
     app_state: handlers::state::AppState,
@@ -291,6 +291,8 @@ mod fuzz_tests;
 mod github_tests;
 #[cfg(test)]
 mod inbox_item_tests;
+#[cfg(test)]
+mod inbox_mcp_tests;
 #[cfg(test)]
 mod inbox_tests;
 #[cfg(test)]

@@ -197,6 +197,9 @@ and nothing is filed from the list.
 What isn't a list of problems is on [the checks page](#check-now): the last sweeps, what Sentinel
 decided and why, its budgets, and Learning.
 
+An agent reads the same rows and items over MCP with [`list_inbox` and
+`get_inbox_item`](../mcp.md#list_inbox). It can't start, archive, snooze or grade anything.
+
 ### Trays
 
 | Tray | Sentinel findings | CI insights | Suggestions |

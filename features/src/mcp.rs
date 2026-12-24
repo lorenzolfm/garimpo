@@ -452,7 +452,7 @@ fn format_paging_hint(
     parts.join(" ")
 }
 
-async fn resolve_project_filter(
+pub(crate) async fn resolve_project_filter(
     connection: &mut database::ReadConnection<'_>,
     filter: &ProjectFilter,
 ) -> Result<Option<database::queries::projects::ProjectRow>, database::Error> {

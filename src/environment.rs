@@ -49,6 +49,7 @@ pub(crate) struct Settings {
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
     pub(crate) trusted_proxies: features::forwarded::TrustedProxies,
     pub(crate) relying_party: webauthn::RelyingParty,
+    pub(crate) login: features::admin_login::Login,
     pub(crate) database_url: Secret<database_runtime::Url>,
     pub(crate) cipher: seal::Cipher,
     pub(crate) indexes: blind_index::Indexes,
@@ -81,6 +82,7 @@ impl Settings {
         let admin_error_floor = sources.parse("ADMIN_ERROR_FLOOR_MILLIS")?;
         let trusted_proxies = sources.parse("TRUSTED_PROXIES")?;
         let relying_party = sources.relying_party()?;
+        let login = sources.login()?;
         let webhook = sources.webhook()?;
         let cache = sources.cache()?;
         let ca_cert_file = sources.ca_cert_file()?;
@@ -113,6 +115,7 @@ impl Settings {
             admin_error_floor,
             trusted_proxies,
             relying_party,
+            login,
             database_url: sources.secret("DATABASE_URL")?,
             cipher: seal::Cipher::new(seal::Keys {
                 sensitive: sources.key(key_setting(seal::KeyId::Sensitive))?.into_exposed(),
@@ -376,8 +379,28 @@ impl Public for crate::shutdown::DrainWindow {}
 impl Public for crate::migrate::MigrateWait {}
 impl Public for handlers::grpc::admin::floor::ErrorFloor {}
 impl Public for features::github::TrustedSenders {}
+impl Public for database::types::Uuidv7 {}
+impl Public for LoginMode {}
 impl Public for garimpo::github::ApiBaseUrl {}
 impl Public for garimpo::github::DetailsBaseUrl {}
+
+#[derive(Clone, Copy)]
+enum LoginMode {
+    Required,
+    None,
+}
+
+impl std::str::FromStr for LoginMode {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        match text {
+            "required" => Ok(Self::Required),
+            "none" => Ok(Self::None),
+            _ => Err("expected required or none"),
+        }
+    }
+}
 
 pub(crate) struct Secret<T>(T);
 
@@ -402,6 +425,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             admin_error_floor: _,
             trusted_proxies: _,
             relying_party: _,
+            login: _,
             database_url,
             cipher,
             indexes,
@@ -795,6 +819,21 @@ impl<P: Process> Sources<P> {
                 origin.as_str()
             )
         })
+    }
+
+    fn login(&mut self) -> Result<features::admin_login::Login, String> {
+        let mode = self.maybe_parse("GARIMPO_LOGIN")?.unwrap_or(LoginMode::Required);
+        let admin = self.maybe_parse::<database::types::Uuidv7>("GARIMPO_LOGIN_ADMIN")?;
+        match (mode, admin) {
+            (LoginMode::Required, None) => Ok(features::admin_login::Login::Required),
+            (LoginMode::None, Some(admin)) => Ok(features::admin_login::Login::None { admin }),
+            (LoginMode::Required, Some(_)) => {
+                Err("GARIMPO_LOGIN_ADMIN: set, and GARIMPO_LOGIN is not none".to_owned())
+            },
+            (LoginMode::None, None) => {
+                Err("GARIMPO_LOGIN_ADMIN: required when GARIMPO_LOGIN is none".to_owned())
+            },
+        }
     }
 
     fn take(&mut self, key: &str) -> Result<zeroize::Zeroizing<String>, String> {
@@ -1354,6 +1393,42 @@ D=postgres://host/db?options=-c%20x=y
         );
         let error = sources.parse::<std::net::SocketAddr>("BAD").unwrap_err();
         assert_eq!(error, "BAD=eighty: invalid socket address syntax");
+    }
+
+    #[test]
+    fn the_login_is_required_unless_it_is_none_for_a_named_admin() {
+        const ADMIN: &str = "01a1bb07-9a00-7e5f-8a6b-000000000002";
+        let login = |pairs: &[(&str, &str)]| {
+            let files = std::collections::BTreeMap::new();
+            crate::environment::Sources { files, process: process(pairs) }.login()
+        };
+        let required = features::admin_login::Login::Required;
+        let none = features::admin_login::Login::None { admin: ADMIN.parse().unwrap() };
+
+        assert_eq!(login(&[]), Ok(required));
+        assert_eq!(login(&[("GARIMPO_LOGIN", "required")]), Ok(required));
+        assert_eq!(login(&[("GARIMPO_LOGIN", "none"), ("GARIMPO_LOGIN_ADMIN", ADMIN)]), Ok(none));
+
+        let refused: [(&[(&str, &str)], &str); 6] = [
+            (&[("GARIMPO_LOGIN", "off")], "GARIMPO_LOGIN=off: expected required or none"),
+            (&[("GARIMPO_LOGIN", "None")], "GARIMPO_LOGIN=None: expected required or none"),
+            (&[("GARIMPO_LOGIN", "")], "GARIMPO_LOGIN: empty"),
+            (
+                &[("GARIMPO_LOGIN", "none")],
+                "GARIMPO_LOGIN_ADMIN: required when GARIMPO_LOGIN is none",
+            ),
+            (
+                &[("GARIMPO_LOGIN_ADMIN", ADMIN)],
+                "GARIMPO_LOGIN_ADMIN: set, and GARIMPO_LOGIN is not none",
+            ),
+            (
+                &[("GARIMPO_LOGIN", "none"), ("GARIMPO_LOGIN_ADMIN", "you@example.com")],
+                "GARIMPO_LOGIN_ADMIN=you@example.com: is not a uuid",
+            ),
+        ];
+        for (pairs, error) in refused {
+            assert_eq!(login(pairs), Err(error.to_owned()));
+        }
     }
 
     #[test]

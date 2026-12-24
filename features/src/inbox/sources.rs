@@ -56,6 +56,43 @@ impl Projects {
     }
 }
 
+type Issue = (database::types::ProjectId, database::types::PositiveInteger);
+
+struct Closing(std::collections::BTreeMap<Issue, database::types::PositiveInteger>);
+
+impl Closing {
+    async fn load(
+        connection: &mut database::ReadConnection<'_>,
+        issues: impl Iterator<Item = database::types::PositiveInteger>,
+    ) -> Result<Self, database::Error> {
+        let numbers: Vec<_> = issues.collect();
+        if numbers.is_empty() {
+            return Ok(Self(std::collections::BTreeMap::new()));
+        }
+        let found = database::queries::inbox::last_pull_requests(connection, &numbers).await?;
+        let found =
+            found.into_iter().map(|pull| ((pull.project_id, pull.issue_number), pull.number));
+        Ok(Self(found.collect()))
+    }
+
+    fn of(&self, issue: Option<Issue>) -> Option<database::types::PositiveInteger> {
+        self.0.get(&issue?).copied()
+    }
+}
+
+fn pull_request_url(
+    repository: Option<String>,
+    number: Option<database::types::PositiveInteger>,
+) -> Option<String> {
+    Some(format!("https://github.com/{}/pull/{}", repository?, *number?))
+}
+
+fn issue_number(
+    row: &database::queries::sentinel::SentinelFinding,
+) -> Option<database::types::PositiveInteger> {
+    i32::try_from(*row.issue_number?).ok()?.try_into().ok()
+}
+
 fn goal_of_finding(finding: &sentinel::finding::Finding) -> crate::inbox::item::Goal {
     let delivery =
         ["ci", "runner", "runners", "worker", "workers", "build", "builds", "deploy", "deploys"];
@@ -179,6 +216,7 @@ struct Around {
     projects: Projects,
     waiting: std::collections::BTreeMap<Fingerprint, Option<String>>,
     pasts: crate::inbox::past::Pasts,
+    closing: Closing,
     now: time::OffsetDateTime,
 }
 
@@ -201,9 +239,15 @@ fn item_of_finding(
         .project_slug()
         .map(str::to_owned)
         .or_else(|| around.projects.of_repo(&test_repo?))
-        .or_else(|| around.projects.of_repo(&issue_repo?))
+        .or_else(|| around.projects.of_repo(issue_repo.as_deref()?))
         .or_else(|| around.projects.of_repo(waiting?.as_ref()?))
         .or_else(|| around.projects.of_subject(row.subject.as_str()));
+    let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
+    let issue = issue_repo
+        .as_deref()
+        .and_then(|repo| around.projects.id_of_repo(repo))
+        .zip(issue_number(row));
+    let pull_request = around.pasts.checked.pull_request(&id).or_else(|| around.closing.of(issue));
     let mut item = crate::inbox::item::Item {
         id: crate::inbox::item::ItemId::Finding(row.fingerprint.clone()),
         title: row.title.as_str().to_owned(),
@@ -222,10 +266,12 @@ fn item_of_finding(
         raised_at: row.first_seen,
         changed_at: row.issue_updated_at.unwrap_or(row.last_seen),
         issue_url: row.issue_url.as_deref().map(str::to_owned),
+        pull_request_url: pull_request_url(issue_repo, pull_request),
         signal: is_now.then_some(crate::inbox::item::Signal { finding, started_at }),
         repeats: None,
     };
     item.grade_by(ruled);
+    around.pasts.checked.apply(&mut item, &id, row.last_seen);
     item
 }
 
@@ -247,17 +293,13 @@ pub(super) async fn finding_items(
             })
             .collect(),
         pasts: crate::inbox::past::Pasts::load(connection, &fingerprints).await?,
+        closing: Closing::load(connection, rows.iter().filter_map(issue_number)).await?,
         now: connection.now().get(),
     };
     Ok(rows
         .into_iter()
         .filter_map(|row| match crate::sentinel::reconstruct_finding(&row) {
-            Ok(finding) => {
-                let mut item = item_of_finding(&row, finding, &around);
-                let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
-                around.pasts.checked.apply(&mut item, &id, row.last_seen);
-                Some(item)
-            },
+            Ok(finding) => Some(item_of_finding(&row, finding, &around)),
             Err(error) => {
                 let fingerprint = row.fingerprint.as_str();
                 tracing::error!(fingerprint, %error, "the inbox can't show a stored finding");
@@ -387,6 +429,8 @@ pub(super) async fn insight_items(
     let kind = database::queries::inbox::Kind::Insight;
     let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
     let checked = crate::fixes::view::Checked::load(connection, kind).await?;
+    let issues = insights.iter().filter_map(|insight| insight.lifecycle.github_issue_number());
+    let closing = Closing::load(connection, issues).await?;
     Ok(insights
         .into_iter()
         .map(|insight| {
@@ -396,11 +440,17 @@ pub(super) async fn insight_items(
             let id = database::queries::inbox::Item::Insight(insight.id);
             let choice = crate::inbox::item::choice_in(&regrades, &id);
             let project = projects.of_id(insight.project_id);
-            let issue_url = insight.lifecycle.github_issue_number().and_then(|number| {
-                let found = projects.0.iter().find(|found| found.id == insight.project_id)?;
-                let (owner, repo) = (found.github_owner.as_str(), found.github_repo.as_str());
-                Some(format!("https://github.com/{owner}/{repo}/issues/{}", *number))
-            });
+            let issue_number = insight.lifecycle.github_issue_number();
+            let repository =
+                projects.0.iter().find(|found| found.id == insight.project_id).map(|found| {
+                    format!("{}/{}", found.github_owner.as_str(), found.github_repo.as_str())
+                });
+            let issue_url = repository
+                .as_ref()
+                .zip(issue_number)
+                .map(|(repo, number)| format!("https://github.com/{repo}/issues/{}", *number));
+            let issue = issue_number.map(|number| (insight.project_id, number));
+            let pull_request = checked.pull_request(&id).or_else(|| closing.of(issue));
             let mut item = crate::inbox::item::Item {
                 id: crate::inbox::item::ItemId::Insight(insight.id),
                 title: insight.title.as_str().to_owned(),
@@ -419,6 +469,7 @@ pub(super) async fn insight_items(
                 raised_at: insight.created_at,
                 changed_at: insight.updated_at,
                 issue_url,
+                pull_request_url: pull_request_url(repository, pull_request),
                 signal: None,
                 repeats: insight
                     .fingerprint
@@ -557,6 +608,14 @@ pub(super) async fn suggestion_items(
                     .issue_url
                     .clone()
                     .map(database::types::loops::GithubIssueUrl::into_string),
+                pull_request_url: pull_request_url(
+                    Some(format!(
+                        "{}/{}",
+                        listed.github_owner.as_str(),
+                        listed.github_repo.as_str()
+                    )),
+                    checked.pull_request(&id).or(suggestion.pull_request_number),
+                ),
                 signal: None,
                 repeats: None,
             };

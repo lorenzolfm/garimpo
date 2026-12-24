@@ -40,30 +40,39 @@ let
   '';
 
   spin = pkgs.writeText "garimpo-workstation-spin.py" ''
-    import json, multiprocessing, os, time
+    import json, multiprocessing, time
 
     SECONDS = 10
 
-    def ci_cpu():
-        with open("/sys/fs/cgroup/garimpo.slice/cpu.stat") as stat:
+    fork = multiprocessing.get_context("fork")
+    loops = fork.RawArray("Q", ${toString cores})
+
+    def spin(core):
+        while True:
+            for _ in range(1000):
+                pass
+            loops[core] += 1000
+
+    def cpu(group):
+        with open(f"/sys/fs/cgroup/{group}/cpu.stat") as stat:
             return int(stat.readline().split()[1]) / 1e6
 
-    def spin(_):
-        loops = 0
-        end = time.monotonic() + SECONDS
-        while time.monotonic() < end:
-            for _ in range(1000):
-                loops += 1
-        return loops, time.process_time()
+    def sample():
+        return {
+            "seconds": time.monotonic(),
+            "loops": sum(loops),
+            "owner_cpu": cpu("user.slice"),
+            "ci_cpu": cpu("garimpo.slice"),
+        }
 
-    before = ci_cpu()
-    with multiprocessing.get_context("fork").Pool(${toString cores}) as pool:
-        done = pool.map(spin, range(${toString cores}), chunksize=1)
-    print(json.dumps({
-        "loops": sum(loops for loops, _ in done),
-        "owner_cpu": sum(cpu for _, cpu in done),
-        "ci_cpu": ci_cpu() - before,
-    }))
+    for core in range(${toString cores}):
+        fork.Process(target=spin, args=(core,), daemon=True).start()
+    while not all(loops):
+        time.sleep(0.01)
+    before = sample()
+    time.sleep(SECONDS)
+    after = sample()
+    print(json.dumps({key: after[key] - before[key] for key in before}))
   '';
 
   fillMemory = pkgs.writeText "garimpo-workstation-fill-memory.py" ''
@@ -359,6 +368,10 @@ let
         return done
 
 
+    def pace(done):
+        return done["loops"] / done["seconds"]
+
+
     def spin_without_builds():
         machine.succeed("systemctl freeze garimpo-nix-daemon.service")
         done = spin()
@@ -436,7 +449,7 @@ in
             after = spin_without_builds()
             assert running() == [first, second, third], running()
             cpu_share = beside["owner_cpu"] / (beside["owner_cpu"] + beside["ci_cpu"])
-            speed = beside["loops"] / min(before["loops"], after["loops"])
+            speed = pace(beside) / min(pace(before), pace(after))
             print(f"the owner got {cpu_share:.1%} of the CPU and ran at {speed:.1%} of its speed")
             assert beside["ci_cpu"] > 0, "the builds must want the CPU too"
             assert cpu_share >= 0.9, cpu_share

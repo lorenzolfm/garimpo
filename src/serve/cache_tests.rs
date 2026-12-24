@@ -451,6 +451,7 @@ impl CacheGrpcHarness {
             error_floor: "1".parse().unwrap(),
             trusted_proxies: std::sync::Arc::new(features::forwarded::TrustedProxies::none()),
             relying_party: std::sync::Arc::new(crate::testing::relying_party()),
+            login: features::admin_login::Login::Required,
             schedule,
             commit: features::admin_logs::RunningCommit::NONE,
         };

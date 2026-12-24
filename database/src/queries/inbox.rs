@@ -181,6 +181,40 @@ pub async fn projects(
         .await
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::issue_pull_requests)]
+pub struct ClosingPullRequest {
+    pub project_id: crate::types::ProjectId,
+    pub issue_number: crate::types::PositiveInteger,
+    pub number: crate::types::PositiveInteger,
+}
+
+pub async fn last_pull_requests(
+    connection: &mut crate::ReadConnection<'_>,
+    issue_numbers: &[crate::types::PositiveInteger],
+) -> Result<Vec<ClosingPullRequest>, crate::Error> {
+    assert!(issue_numbers.len() <= usize::from(ITEMS_MAX.get()));
+    crate::schema::issue_pull_requests::table
+        .filter(crate::schema::issue_pull_requests::issue_number.eq_any(issue_numbers))
+        .filter(
+            crate::schema::issue_pull_requests::state.ne(crate::types::PullRequestState::Closed),
+        )
+        .distinct_on((
+            crate::schema::issue_pull_requests::project_id,
+            crate::schema::issue_pull_requests::issue_number,
+        ))
+        .order((
+            crate::schema::issue_pull_requests::project_id.asc(),
+            crate::schema::issue_pull_requests::issue_number.asc(),
+            crate::schema::issue_pull_requests::number.desc(),
+        ))
+        .select(ClosingPullRequest::as_select())
+        .load_up_to(connection, TRACKED_MAX)
+        .await
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
     Finding(crate::types::sentinel::SentinelFingerprint),

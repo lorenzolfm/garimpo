@@ -65,6 +65,10 @@ pub const STEP_UP_EXPIRED: &str = "passkey: the challenge to step up expired: be
 
 pub const NOT_A_CRON_KEY: &str = "key: a cron's key is lowercase words joined by '-'";
 
+pub const LOGIN_REQUIRED: &str = "the server asks for a login: GARIMPO_LOGIN isn't none";
+
+pub const NO_LOGIN_ADMIN: &str = "GARIMPO_LOGIN_ADMIN: no active admin has this public ID";
+
 pub const NO_CRON: &str = "key: the scheduler runs no cron of that key";
 
 #[expect(
@@ -115,6 +119,7 @@ pub struct AdminState<S: features::cron::Schedule> {
     pub error_floor: crate::grpc::admin::floor::ErrorFloor,
     pub trusted_proxies: std::sync::Arc<features::forwarded::TrustedProxies>,
     pub relying_party: std::sync::Arc<webauthn::RelyingParty>,
+    pub login: features::admin_login::Login,
     pub schedule: std::sync::Arc<S>,
     pub commit: features::admin_logs::RunningCommit,
 }
@@ -129,6 +134,7 @@ impl<S: features::cron::Schedule> Clone for AdminState<S> {
             error_floor: self.error_floor,
             trusted_proxies: std::sync::Arc::clone(&self.trusted_proxies),
             relying_party: std::sync::Arc::clone(&self.relying_party),
+            login: self.login,
             schedule: std::sync::Arc::clone(&self.schedule),
             commit: self.commit,
         }
@@ -847,6 +853,34 @@ impl<S: features::cron::Schedule + 'static> AdminHandlers<S> for Handlers {
             },
             features::admin_sessions::SignInOutcome::Refused => {
                 Err(tonic::Status::unauthenticated(REFUSED))
+            },
+        }
+    }
+
+    type OpenNoLoginSessionMode = Anonymous<{ logged_transactions(1) }>;
+
+    async fn open_no_login_session(
+        admin: std::sync::Arc<Admin<S>>,
+        (): (),
+        request: tonic::Request<crate::grpc::whole::admin::OpenNoLoginSessionRequest>,
+    ) -> Result<tonic::Response<crate::proto::admin::OpenNoLoginSessionResponse>, tonic::Status>
+    {
+        let AdminState { database, login, .. } = &admin.0;
+        let crate::grpc::whole::admin::OpenNoLoginSessionRequest {} = request.into_inner();
+        let outcome = features::admin_login::open_session(database, *login)
+            .await
+            .map_err(|error| session_status(&error))?;
+        match outcome {
+            features::admin_login::OpenOutcome::Opened(token) => {
+                Ok(tonic::Response::new(crate::proto::admin::OpenNoLoginSessionResponse {
+                    session_token: token.to_text().as_str().to_owned(),
+                }))
+            },
+            features::admin_login::OpenOutcome::LoginRequired => {
+                Err(tonic::Status::failed_precondition(LOGIN_REQUIRED))
+            },
+            features::admin_login::OpenOutcome::NoActiveAdmin => {
+                Err(tonic::Status::failed_precondition(NO_LOGIN_ADMIN))
             },
         }
     }

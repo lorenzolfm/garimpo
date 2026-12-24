@@ -31,6 +31,7 @@ impl Rpc {
             | Self::RemovePasskey
             | Self::BeginPasskeySignIn
             | Self::FinishPasskeySignIn
+            | Self::OpenNoLoginSession
             | Self::VerifyStepUp
             | Self::BeginPasskeyStepUp => None,
             Self::GrantPermission => {
@@ -62,7 +63,10 @@ impl Rpc {
     #[must_use]
     pub const fn session(self) -> Session {
         match self {
-            Self::SignIn | Self::BeginPasskeySignIn | Self::FinishPasskeySignIn => Session::None,
+            Self::SignIn
+            | Self::BeginPasskeySignIn
+            | Self::FinishPasskeySignIn
+            | Self::OpenNoLoginSession => Session::None,
             Self::SignOut
             | Self::ChangePassword
             | Self::WhoAmI
@@ -492,7 +496,7 @@ pub(crate) async fn gate(
         crate::admin_sessions::Seen::NoSession => Ok(Gated::NoSession),
         crate::admin_sessions::Seen::Ended(session_id) => Ok(Gated::Ended(session_id)),
         crate::admin_sessions::Seen::Open(open) => {
-            let checked = checked(connection, open.admin(), permission).await?;
+            let checked = checked(connection, &open, permission).await?;
             Ok(Gated::Checked { session_id: open.id(), checked })
         },
     }
@@ -500,15 +504,15 @@ pub(crate) async fn gate(
 
 pub(crate) async fn checked(
     connection: &mut database::ReadConnection<'_>,
-    admin: &database::queries::admin_users::ActiveAdmin,
+    open: &crate::admin_sessions::OpenSession,
     permission: Permission,
 ) -> Result<Checked, database::Error> {
-    if crate::admin_sessions::password_must_change(admin.password()) {
+    if open.password_must_change() {
         return Ok(Checked::MustChangePassword);
     }
     let live = database::queries::admin_user_permissions::live(
         connection,
-        admin.id(),
+        open.admin().id(),
         permission.method(),
     );
     Ok(if live.await?.is_some() { Checked::Permitted } else { Checked::Forbidden })
@@ -1051,6 +1055,7 @@ pub(crate) mod tests {
             "RemovePasskey",
             "BeginPasskeySignIn",
             "FinishPasskeySignIn",
+            "OpenNoLoginSession",
             "BeginPasskeyStepUp",
             "VerifyStepUp",
         ];

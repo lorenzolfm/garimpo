@@ -549,7 +549,8 @@ pub(crate) mod tests {
     ) -> crate::admin_step_up::Fresh {
         let digest = token.digest();
         let read = database.write(async move |connection| {
-            let admin = crate::admin_sessions::authenticated(connection, &digest).await?.unwrap();
+            let open = crate::admin_sessions::authenticated(connection, &digest).await?.unwrap();
+            let admin = open.into_admin();
             let totp =
                 database::queries::admin_user_totps::find_on(connection, Some(admin.id())).await?;
             Ok((admin, totp))
