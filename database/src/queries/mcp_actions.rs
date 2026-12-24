@@ -110,7 +110,7 @@ pub async fn record(
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::mcp_run_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::mcp_run_actions)]
 pub struct RunAction {
     pub tool: String,
     #[diesel(select_expression = crate::schema::mcp_tokens::name)]

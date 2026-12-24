@@ -467,7 +467,7 @@ pub async fn record_job_attempt_resources(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_resources)]
 struct AttemptResourceRow {
     job_id: crate::types::JobId,
     attempt: crate::types::PositiveSmallint,
@@ -525,7 +525,7 @@ pub async fn load_measured_sizes_for_jobs(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_resources)]
 struct ExpectedSampleRow {
     peak_memory_mib: Option<crate::types::PositiveInteger>,
     cpu_cores_millicores: Option<crate::types::PositiveInteger>,
@@ -657,7 +657,7 @@ pub async fn load_expected_sizes_multi_project(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_resources)]
 struct PriorAttemptPeakRow {
     job_id: crate::types::JobId,
     peak_memory_mib: Option<crate::types::PositiveInteger>,

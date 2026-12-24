@@ -27,7 +27,8 @@ the card was raised on, with its own dates, and follow-up compares against it.
   the time that the check alone held runs open. The card shows how often the check finished last,
   its uncached median and its cached share. It compares the first and last daily p95 with
   samples, and names the longest timed Cargo step found in sampled logs or identifies missing
-  timing data.
+  timing data. Fuzz and mutation runs never count as slow checks, because they use all the time that
+  their slot gives them.
 - **Shared derivations** replace the cards of slow checks that spend most of their time on one
   derivation that another job in the run also needs. See
   [Shared derivations](#shared-derivations).

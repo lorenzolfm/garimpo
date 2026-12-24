@@ -591,13 +591,18 @@
             rm -f "$clippy_log"
           '';
 
-          eachClippyRun = command: ''
-            ${command clippyRun}
-            ${command clippyFuzzRun}
-            for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
-              ${command ''-p "$crate" --lib''}
-            done
-          '';
+          clippyRuns = {
+            clippy = command: command clippyRun;
+            clippyFuzz = command: command clippyFuzzRun;
+            clippyIsolated = command: ''
+              for crate in ${pkgs.lib.escapeShellArgs isolatedCrates}; do
+                ${command ''-p "$crate" --lib''}
+              done
+            '';
+          };
+
+          eachClippyRun =
+            command: pkgs.lib.concatLines (map (run: run command) (pkgs.lib.attrValues clippyRuns));
 
           cargoCheck = run: "cargoWithProfile check --locked ${run}";
 
@@ -617,20 +622,27 @@
             }
           );
 
-          clippy = craneLib.cargoClippy (
-            common
-            // {
-              src = lintSrc;
-              cargoArtifacts = checkedDeps;
-              buildPhase = ''
-                runHook preBuild
-                ${eachClippyRun gatedClippy}
-                runHook postBuild
-              '';
-              doCheck = false;
-              doInstallCargoArtifacts = false;
-            }
-          );
+          clippyChecks = pkgs.lib.mapAttrs (
+            name: run:
+            let
+              part = pkgs.lib.toLower (pkgs.lib.removePrefix "clippy" name);
+            in
+            craneLib.cargoClippy (
+              common
+              // {
+                pname = common.pname + pkgs.lib.optionalString (part != "") "-${part}";
+                src = lintSrc;
+                cargoArtifacts = checkedDeps;
+                buildPhase = ''
+                  runHook preBuild
+                  ${run gatedClippy}
+                  runHook postBuild
+                '';
+                doCheck = false;
+                doInstallCargoArtifacts = false;
+              }
+            )
+          ) clippyRuns;
 
           testOnlyQueries = craneLib.mkCargoDerivation (
             common
@@ -1633,12 +1645,12 @@
           };
 
           rustBuilds = {
-            inherit clippy;
             inherit (lintChecks) lint;
             garimpo = ciServer;
             garimpo-analyst = ciAnalyst;
             garimpo-worker = ciWorker;
           }
+          // clippyChecks
           // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
             garimpo-fuzz = fuzzImageBundle.fuzzBuilt;
             garimpo-mutants-workspace = mutantsImageBundle.workspace;
@@ -1712,7 +1724,6 @@
           checks = {
             inherit
               actionlint
-              clippy
               fmtRust
               fmtNix
               fmtProto
@@ -1734,6 +1745,7 @@
             devShell = shell.inputDerivation;
             inherit formatter installGitHooks preCommitHook;
           }
+          // clippyChecks
           // lintChecks
           // moduleChecks
           // sharedCiChecks

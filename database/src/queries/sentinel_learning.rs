@@ -21,7 +21,7 @@ pub const PRUNED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct Step {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub kind: crate::types::sentinel::SentinelActionKind,
@@ -60,7 +60,7 @@ pub async fn steps_since_or_waiting(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_outcomes)]
 pub struct Outcome {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub outcome: crate::types::sentinel::SentinelOutcome,
@@ -85,7 +85,7 @@ pub async fn outcomes_since(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_daily_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_daily_sightings)]
 pub struct DailySightings {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub day: time::Date,
@@ -141,7 +141,7 @@ pub async fn prune_daily_sightings(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_changes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_changes)]
 pub struct Change {
     pub id: crate::types::SentinelChangeId,
     pub key: crate::types::NonEmptyText,
@@ -284,7 +284,7 @@ pub async fn flaky_issue_repos(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_control, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_control)]
 struct ScorecardRow {
     scorecard_json: Option<serde_json::Value>,
 }
@@ -312,7 +312,7 @@ pub async fn set_scorecard(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunBranch {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,
@@ -336,7 +336,7 @@ pub async fn run_branches(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_failed_tests, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_failed_tests)]
 pub struct FailedTests {
     pub job_id: crate::types::JobId,
     pub attempt: crate::types::NonNegativeSmallint,

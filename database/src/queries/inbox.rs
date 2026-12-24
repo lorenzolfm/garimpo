@@ -68,7 +68,7 @@ pub async fn findings(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct Waiting {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub target_repo: Option<crate::types::sentinel::SentinelRepo>,
@@ -92,7 +92,7 @@ pub async fn waiting(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_outcomes)]
 pub struct Completed {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub happened_at: time::OffsetDateTime,
@@ -160,7 +160,7 @@ pub async fn improved_insights(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectName {
     pub id: crate::types::ProjectId,
     pub slug: crate::types::ProjectSlug,
@@ -204,7 +204,7 @@ pub enum Kind {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::inbox_regrades, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::inbox_regrades)]
 struct RegradeRow {
     finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
     insight_id: Option<crate::types::InsightId>,

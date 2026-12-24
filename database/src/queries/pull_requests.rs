@@ -106,7 +106,7 @@ pub struct PullRequestAuthorCount {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct EnabledProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -122,7 +122,6 @@ struct EnabledProjectRow {
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(
     table_name = crate::schema::project_pull_request_syncs,
-    check_for_backend(diesel::pg::Pg)
 )]
 struct SyncStateRow {
     backfilled_at: time::OffsetDateTime,
@@ -131,7 +130,7 @@ struct SyncStateRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct EnabledProjectWithSyncRow {
     #[diesel(embed)]
     project: EnabledProjectRow,
@@ -140,20 +139,20 @@ struct EnabledProjectWithSyncRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct SyncedProjectRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_pull_requests)]
 struct TopAuthorRow {
     author: crate::types::PullRequestAuthor,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_pull_requests)]
 struct AuthorStateCountRow {
     author: crate::types::PullRequestAuthor,
     state: crate::types::PullRequestState,
@@ -163,7 +162,7 @@ struct AuthorStateCountRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_pull_requests, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_pull_requests)]
 struct StateCountRow {
     state: crate::types::PullRequestState,
     #[diesel(select_expression = diesel::dsl::count_star())]

@@ -36,7 +36,7 @@ const DELETE_SCHEDULE_SLOTS_MAX_NZ: std::num::NonZeroU16 = nonzero_u16(DELETE_SC
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::schedules)]
 pub struct ScheduleRow {
     pub id: crate::types::ScheduleId,
     pub public_id: crate::types::Uuidv7,
@@ -83,7 +83,7 @@ impl ScheduleRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 pub struct SlotRow {
     pub id: crate::types::SlotId,
     pub public_id: crate::types::Uuidv7,
@@ -580,14 +580,14 @@ fn extract_schedule_failure_reason(summary: &crate::types::SummaryMarkdown) -> O
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 struct ScheduleLatestSlotRunRow {
     schedule_id: Option<crate::types::ScheduleId>,
     run_id: Option<crate::types::RunId>,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct RunFailureJobRow {
     run_id: crate::types::RunId,
     name: crate::types::JobName,
@@ -746,7 +746,7 @@ pub async fn list_schedules_by_ids(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::schedules)]
 struct ScheduleRecentShardsRow {
     id: crate::types::ScheduleId,
     #[diesel(
@@ -1318,7 +1318,7 @@ pub struct TargetLastRun {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct TargetLastRunRow {
     target_id: Option<crate::types::TargetId>,
     run_id: crate::types::RunId,
