@@ -28,7 +28,11 @@ let starterCiTemplate;
 /** @type {import("svelte").Component<any>} */
 let projectsPage;
 /** @type {import("svelte").Component<any>} */
+let projectLayout;
+/** @type {import("svelte").Component<any>} */
 let projectOverviewPage;
+/** @type {typeof import("svelte").createRawSnippet} */
+let createRawSnippet;
 
 before(async () => {
   vite = await createServer({
@@ -37,6 +41,7 @@ before(async () => {
     appType: "custom",
   });
   ({ render } = await vite.ssrLoadModule("svelte/server"));
+  ({ createRawSnippet } = await vite.ssrLoadModule("svelte"));
   ({
     GITHUB_APP_SETTINGS_URL,
     DEFAULT_BRANCH_PROJECTS_MAX,
@@ -49,6 +54,7 @@ before(async () => {
     starterCiTemplate,
   } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
+  projectLayout = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+layout.svelte")).default;
   projectOverviewPage = (await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.svelte"))
     .default;
 });
@@ -914,5 +920,271 @@ describe("projects page default-branch health and GitOps sync UI", () => {
 
     assert.match(body, /Could not load CI schedules/);
     assert.doesNotMatch(body, /No declarative CI schedules synced/);
+  });
+
+  it("renders streamlined /projects rows with a single Run… button", () => {
+    const { body } = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          problem: null,
+          runsProblem: null,
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "1001",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "shadow",
+              labels: ["nix", "homelab-2"],
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+            {
+              id: "2",
+              slug: "elo",
+              repository: "lorenzolfm/elo",
+              githubRepoId: "1002",
+              defaultBranch: "main",
+              visibility: "private",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: false,
+              managedInGit: false,
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: null,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+          ],
+          undeclaredState: { kind: "listed", repos: [] },
+        },
+        form: null,
+      },
+    });
+
+    assert.doesNotMatch(body, /id="run-branch-1"/);
+    assert.doesNotMatch(body, /id="run-sha-1"/);
+    assert.doesNotMatch(body, /href="\/projects\/garimpo\/fuzzing"/);
+    assert.doesNotMatch(body, /trusted:/);
+    assert.doesNotMatch(body, /labels:/);
+    assert.doesNotMatch(body, /<p[^>]*>[^<]*Shadow mode:/);
+    assert.match(body, /title="Shadow mode: posts neutral GitHub checks immediately/);
+    assert.match(body, />Shadow</);
+    assert.match(body, /aria-label="Run garimpo"/);
+    assert.match(body, /<button[^>]*disabled[^>]*aria-label="Run elo"/);
+  });
+
+  it("renders /projects/[slug] header Run now button with readiness states", () => {
+    const child = createRawSnippet(() => ({ render: () => "<div>child</div>" }));
+    const context = new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]);
+
+    const ready = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "prj_01",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            mode: "gate",
+            enabled: true,
+            appVisible: true,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      ready.body,
+      /<button[^>]*aria-label="Run now for garimpo"[^>]*>(?:<!--.*?-->|\s)*Run now/,
+    );
+    assert.doesNotMatch(ready.body, /<button[^>]*disabled[^>]*aria-label="Run now for garimpo"/);
+
+    const disabledProject = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "2",
+            publicId: "prj_02",
+            slug: "paused",
+            repository: "lorenzolfm/paused",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: false,
+            appVisible: true,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(disabledProject.body, /<button[^>]*disabled[^>]*aria-label="Run now for paused"/);
+
+    const invisibleProject = render(projectLayout, {
+      context,
+      props: {
+        data: {
+          project: {
+            id: "3",
+            publicId: "prj_03",
+            slug: "invisible",
+            repository: "lorenzolfm/invisible",
+            defaultBranch: "main",
+            visibility: "private",
+            mode: "gate",
+            enabled: true,
+            appVisible: false,
+            managedInGit: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: child,
+      },
+    });
+    assert.match(
+      invisibleProject.body,
+      /<button[^>]*disabled[^>]*aria-label="Run now for invisible"/,
+    );
+  });
+});
+
+describe("project detail layout server loader", () => {
+  it("reports appVisible without waiting for the dispatch inputs in ci.toml", async () => {
+    const controlProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
+    const runsProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/runs.ts");
+    const typesProto = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const { GetDispatchInputsResponse } = controlProto;
+    const { GetProjectFuzzSummaryResponse } = runsProto;
+    const { ProjectMode, ProjectVisibility } = typesProto;
+
+    let dispatchInputsCalls = 0;
+    let projectVisible = true;
+    const grpcServer = new Server();
+    grpcServer.addService(
+      {
+        getProjectFuzzSummary: {
+          path: "/garimpo.v1.RunsService/GetProjectFuzzSummary",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+        getDispatchInputs: {
+          path: "/garimpo.v1.ControlService/GetDispatchInputs",
+          requestStream: false,
+          responseStream: false,
+          requestSerialize: (/** @type {Buffer} */ value) => value,
+          requestDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+          responseSerialize: (/** @type {Buffer} */ value) => value,
+          responseDeserialize: (/** @type {Buffer} */ bytes) => bytes,
+        },
+      },
+      {
+        getProjectFuzzSummary: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          const payload = GetProjectFuzzSummaryResponse.toBinary({
+            project: {
+              id: 7n,
+              publicId: "prj_07",
+              slug: "garimpo",
+              githubOwner: "lorenzolfm",
+              githubRepo: "garimpo",
+              githubRepoId: projectVisible ? 1007n : undefined,
+              installationId: projectVisible ? 42n : undefined,
+              defaultBranch: "main",
+              visibility: ProjectVisibility.PUBLIC,
+              trustedAuthorsOnly: true,
+              trustedAuthors: ["lorenzolfm"],
+              allowForks: false,
+              defaultLabels: [],
+              enabled: true,
+              managedInGit: true,
+              mode: ProjectMode.GATE,
+            },
+            fuzzTargetCount: 1,
+            unacknowledgedCrashGroupCount: 0,
+          });
+          callback(null, Buffer.from(payload));
+        },
+        getDispatchInputs: (
+          /** @type {import("@grpc/grpc-js").ServerUnaryCall<Buffer, Buffer>} */ _call,
+          /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
+        ) => {
+          dispatchInputsCalls += 1;
+          const payload = GetDispatchInputsResponse.toBinary({ inputs: [] });
+          callback(null, Buffer.from(payload));
+        },
+      },
+    );
+
+    const port = await new Promise((resolve, reject) =>
+      grpcServer.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, bound) =>
+        error ? reject(error) : resolve(bound),
+      ),
+    );
+    const previousGrpcUrl = process.env.GARIMPO_GRPC_URL;
+    process.env.GARIMPO_GRPC_URL = `127.0.0.1:${port}`;
+    const layoutVite = await createServer({
+      logLevel: "error",
+      server: { middlewareMode: true, hmr: false, ws: false },
+      appType: "custom",
+    });
+    try {
+      const { load } = await layoutVite.ssrLoadModule(
+        "/src/routes/projects/[slug]/+layout.server.ts",
+      );
+      const loaded = await load({ params: { slug: "garimpo" } });
+      assert.equal(loaded.project.appVisible, true);
+
+      projectVisible = false;
+      const invisible = await load({ params: { slug: "garimpo" } });
+      assert.equal(invisible.project.appVisible, false);
+      assert.equal(dispatchInputsCalls, 0);
+    } finally {
+      if (previousGrpcUrl === undefined) {
+        delete process.env.GARIMPO_GRPC_URL;
+      } else {
+        process.env.GARIMPO_GRPC_URL = previousGrpcUrl;
+      }
+      await layoutVite.close();
+      grpcServer.forceShutdown();
+    }
   });
 });
