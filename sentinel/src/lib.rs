@@ -1,10 +1,12 @@
 pub mod budget;
+pub mod cause;
 pub mod config;
 pub mod detect;
 pub mod explain;
 pub mod finding;
 pub mod fingerprint;
 pub mod flaky;
+pub mod grade;
 pub mod learn;
 pub mod ledger;
 pub mod redact;

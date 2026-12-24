@@ -61,6 +61,7 @@ pub struct SentinelFinding {
     pub quiet_notified_at: Option<time::OffsetDateTime>,
     pub updated_at: time::OffsetDateTime,
     pub snoozed_until: Option<time::OffsetDateTime>,
+    pub active_since: time::OffsetDateTime,
 }
 
 impl SentinelFinding {

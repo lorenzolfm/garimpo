@@ -251,6 +251,12 @@ message SentinelProbeScore {
   optional string project = 2;
   SentinelProbeKind kind = 3;
   SentinelTallies tallies = 4;
+  SentinelRegrades regrades = 5;
+}
+
+message SentinelRegrades {
+  uint32 up = 1;
+  uint32 down = 2;
 }
 
 message SentinelFixes {
@@ -267,6 +273,7 @@ message SentinelScorecard {
   SentinelTallies total = 3;
   SentinelFixes fixes = 4;
   repeated SentinelProbeScore probes = 5;
+  SentinelRegrades regrades = 6;
 }
 
 enum SentinelChangeStatus {

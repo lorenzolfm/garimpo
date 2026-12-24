@@ -105,7 +105,7 @@
 </script>
 
 <div class="space-y-6">
-  <a href="/sentinel" class={link}>← Sentinel inbox</a>
+  <a href="/sentinel" class={link}>← Sentinel</a>
   <PageHeader title={finding.title}>
     {finding.subject} · {finding.probe}
     {#snippet status()}

@@ -4,6 +4,7 @@ mod audited;
 mod ci;
 mod data_sources;
 mod domain;
+mod inbox;
 mod loops;
 mod machine_cache;
 mod nar_upload;

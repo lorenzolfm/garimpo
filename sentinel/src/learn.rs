@@ -379,6 +379,29 @@ pub struct Fixes {
     pub unknown: u32,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Regrades {
+    pub up: u32,
+    pub down: u32,
+}
+
+impl Regrades {
+    const fn count(&mut self, is_up: bool) {
+        if is_up {
+            self.up += 1;
+        } else {
+            self.down += 1;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Regrade {
+    pub probe: ProbeKey,
+    pub kind: crate::finding::ProbeKind,
+    pub is_up: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeScore {
     #[serde(flatten)]
@@ -387,6 +410,8 @@ pub struct ProbeScore {
     #[serde(flatten)]
     pub tallies: Tallies,
     pub minutes_to_action: Option<u32>,
+    #[serde(default)]
+    pub regrades: Regrades,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -401,6 +426,8 @@ pub struct Scorecard {
     pub minutes_to_action: Option<u32>,
     pub fixes: Fixes,
     pub probes: Vec<ProbeScore>,
+    #[serde(default)]
+    pub regrades: Regrades,
 }
 
 fn median(records: &[&Record]) -> Option<u32> {
@@ -445,6 +472,7 @@ impl Scorecard {
                 kind: group[0].kind,
                 tallies: Tallies::of(group.iter().copied(), now),
                 minutes_to_action: median(&group),
+                regrades: Regrades::default(),
             })
             .collect();
         probes.sort_by(|left, right| {
@@ -459,7 +487,28 @@ impl Scorecard {
             minutes_to_action: median(&records),
             fixes,
             probes,
+            regrades: Regrades::default(),
         }
+    }
+
+    #[must_use]
+    pub fn with_regrades(mut self, regrades: &[Regrade]) -> Self {
+        for regrade in regrades {
+            self.regrades.count(regrade.is_up);
+            let known = self.probes.iter().position(|score| score.probe == regrade.probe);
+            let index = known.unwrap_or_else(|| {
+                self.probes.push(ProbeScore {
+                    probe: regrade.probe.clone(),
+                    kind: regrade.kind,
+                    tallies: Tallies::default(),
+                    minutes_to_action: None,
+                    regrades: Regrades::default(),
+                });
+                self.probes.len() - 1
+            });
+            self.probes[index].regrades.count(regrade.is_up);
+        }
+        self
     }
 }
 

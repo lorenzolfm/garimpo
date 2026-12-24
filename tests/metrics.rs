@@ -238,6 +238,7 @@ async fn store_scorecard(pool: &database::Pool) {
         minutes_to_action: Some(90),
         fixes: sentinel::learn::Fixes { gone: 2, unchanged: 1, ..Default::default() },
         probes: Vec::new(),
+        regrades: sentinel::learn::Regrades::default(),
     };
     let stored = serde_json::to_value(&scorecard).unwrap();
     pool.write(async move |connection| {

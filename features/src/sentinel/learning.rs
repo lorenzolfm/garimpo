@@ -172,7 +172,9 @@ pub async fn study(
         let decided = decided(connection, now, &past).await?;
         let settings = load_settings(connection, &config, &changes).await?;
         let uncovered = load_uncovered(connection, &config).await?;
-        let scorecard = sentinel::learn::Scorecard::measure(&records, &past, now);
+        let regrades = load_regrades(connection, now - sentinel::learn::WINDOW).await?;
+        let scorecard =
+            sentinel::learn::Scorecard::measure(&records, &past, now).with_regrades(&regrades);
         let lessons = sentinel::learn::Lessons {
             records,
             past,
@@ -219,6 +221,39 @@ async fn load_findings(
                 tracing::warn!(fingerprint, %error, "Sentinel can't learn from a stored finding");
                 None
             },
+        })
+        .collect())
+}
+
+async fn load_regrades(
+    connection: &mut database::ReadConnection<'_>,
+    since: time::OffsetDateTime,
+) -> Result<Vec<sentinel::learn::Regrade>, database::Error> {
+    let kind = database::queries::inbox::Kind::Finding;
+    let mut changed = std::collections::BTreeMap::new();
+    for regrade in database::queries::inbox::last_regrades(connection, kind).await? {
+        if let database::queries::inbox::Item::Finding(fingerprint) = regrade.item
+            && let Some(chosen) = regrade.chosen
+            && chosen != regrade.ruled
+            && regrade.chosen_at >= since
+        {
+            changed.insert(fingerprint, chosen > regrade.ruled);
+        }
+    }
+    let fingerprints: Vec<_> = changed.keys().cloned().collect();
+    let limit = database::queries::inbox::REGRADES_MAX;
+    let rows =
+        database::queries::sentinel::findings_by_fingerprint(connection, &fingerprints, limit)
+            .await?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|row| {
+            let finding = crate::sentinel::reconstruct_finding(&row).ok()?;
+            Some(sentinel::learn::Regrade {
+                probe: probe_key(&finding),
+                kind: finding.kind(),
+                is_up: *changed.get(&row.fingerprint)?,
+            })
         })
         .collect())
 }

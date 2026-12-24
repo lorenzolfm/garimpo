@@ -403,7 +403,7 @@ async fn the_command_previews_suggestions_and_writes_nothing() {
         out.contains("open     lorenzolfm/garimpo [warning] [sentinel] garimpo-web: stuck in"),
         "{out}"
     );
-    assert!(out.contains("max_suggestions_per_hour reached"), "{out}");
+    assert!(out.contains("this hour's suggestions are used up"), "{out}");
     assert_eq!(bodies(&out).len(), 2, "{out}");
     assert!(fake.seen().iter().all(|seen| seen.method == "GET"));
 }
