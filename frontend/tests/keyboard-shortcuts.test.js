@@ -81,7 +81,7 @@ function createFakeTimers() {
 }
 
 describe("keyboard shortcut router", () => {
-  it("routes all 10 g-chords to their matching section paths", () => {
+  it("routes each g-chord to its section, and none to a page that is gone", () => {
     const expectedChords = [
       ["o", "/"],
       ["b", "/inbox"],
@@ -90,8 +90,6 @@ describe("keyboard shortcut router", () => {
       ["r", "/runs"],
       ["s", "/schedule"],
       ["f", "/performance"],
-      ["i", "/insights"],
-      ["n", "/sentinel"],
       ["d", "/data-sources"],
       ["a", "/admin"],
     ];
@@ -122,7 +120,12 @@ describe("keyboard shortcut router", () => {
       assert.equal(navigated[navigated.length - 1], expectedHref);
     }
 
+    for (const goneKey of ["i", "n"]) {
+      router.handleKeydown(createKeyEvent("g"));
+      router.handleKeydown(createKeyEvent(goneKey));
+    }
     assert.equal(navigated.length, expectedChords.length);
+    assert.equal(expectedChords.length, shortcuts.NAV_SECTIONS.length);
     assert.equal(timers.scheduled.size, 0);
   });
 
@@ -240,13 +243,20 @@ describe("keyboard shortcut router", () => {
       ["/runs"],
     );
     assert.deepEqual(
-      shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "g n").map((s) => s.href),
-      ["/sentinel"],
+      shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "g b").map((s) => s.href),
+      ["/inbox"],
     );
     assert.deepEqual(
       shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "workers").map((s) => s.href),
       ["/machines"],
     );
+    for (const word of ["sentinel", "insights"]) {
+      assert.deepEqual(
+        shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, word).map((s) => s.href),
+        ["/inbox"],
+        word,
+      );
+    }
     assert.deepEqual(shortcuts.filterQuickJumpSections(shortcuts.NAV_SECTIONS, "nonexistent"), []);
   });
 
@@ -422,14 +432,14 @@ describe("keyboard shortcut router", () => {
     assert.deepEqual(selectorsQueried, ["input, textarea, select"]);
   });
 
-  it("partitions NAV_SECTIONS into seven primary and four secondary links", () => {
+  it("partitions NAV_SECTIONS into six primary and three secondary links", () => {
     assert.deepEqual(
       shortcuts.PRIMARY_NAV_SECTIONS.map((s) => s.href),
-      ["/", "/inbox", "/projects", "/machines", "/runs", "/schedule", "/insights"],
+      ["/", "/inbox", "/projects", "/machines", "/runs", "/schedule"],
     );
     assert.deepEqual(
       shortcuts.SECONDARY_NAV_SECTIONS.map((s) => s.href),
-      ["/performance", "/sentinel", "/data-sources", "/admin"],
+      ["/performance", "/data-sources", "/admin"],
     );
     assert.equal(
       shortcuts.PRIMARY_NAV_SECTIONS.length + shortcuts.SECONDARY_NAV_SECTIONS.length,

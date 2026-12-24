@@ -46,6 +46,7 @@
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
+  import { itemHref } from "$lib/inbox";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
     branchFromRefName,
@@ -207,20 +208,6 @@
   const dispatchBranch = $derived(branchFromRefName(run.refName));
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
-  const createdInsightHref = $derived.by(() => {
-    if (!data.project) {
-      return null;
-    }
-    const encoded = encodeURIComponent(data.project.slug);
-    return createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? `/insights?project=${encoded}`
-      : `/insights?project=${encoded}&signal=mutation`;
-  });
-  const createdInsightLinkLabel = $derived(
-    createdInsight && createdInsight.metric !== "mutation_cluster_survivors"
-      ? "Open project insights →"
-      : "Open mutation insights →",
-  );
 
   function openInsightDrawer(cluster: MutantClusterView, target: string): void {
     if (!data.project) {
@@ -1265,19 +1252,17 @@
   {#if form?.problem}
     <AlertBanner tone="error">{form.problem}</AlertBanner>
   {/if}
-  {#snippet createdInsightAction()}
-    {#if createdInsightHref}
-      <Button href={createdInsightHref} variant="secondary" size="sm">
-        {createdInsightLinkLabel}
-      </Button>
-    {/if}
-  {/snippet}
   {#if createdInsight}
-    <AlertBanner
-      tone="ok"
-      title="Insight added"
-      action={createdInsightHref ? createdInsightAction : undefined}
-    >
+    <AlertBanner tone="ok" title="Insight added">
+      {#snippet action()}
+        <Button
+          href={itemHref({ kind: "insight", id: createdInsight.id })}
+          variant="secondary"
+          size="sm"
+        >
+          Open the insight →
+        </Button>
+      {/snippet}
       <p class="text-xs text-fg-secondary">
         Created <span class="font-mono text-fg-primary">{createdInsight.title}</span
         >{#if data.project}

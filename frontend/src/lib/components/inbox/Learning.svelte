@@ -1,23 +1,16 @@
 <script lang="ts">
   import { enhance } from "$app/forms";
   import Timestamp from "$lib/components/Timestamp.svelte";
-  import {
-    AlertBanner,
-    Button,
-    DataTable,
-    HiddenInput,
-    PageHeader,
-    SurfaceCard,
-  } from "$lib/components/ui";
+  import { Button, DataTable, HiddenInput, SurfaceCard } from "$lib/components/ui";
   import { opinionsText, percent, timeToAction } from "$lib/sentinel";
-  import type { PageData, PageProps } from "./$types";
+  import type { LearningView } from "$lib/server/sentinel";
 
-  type Change = PageData["suggested"][number];
+  type Change = LearningView["suggested"][number];
 
-  let { data, form }: PageProps = $props();
+  let { learning }: { learning: LearningView } = $props();
   let deciding = $state(false);
 
-  const scorecard = $derived(data.scorecard);
+  const scorecard = $derived(learning.scorecard);
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
   const fileText = "mt-2 rounded-control bg-canvas p-4 whitespace-pre-wrap wrap-anywhere";
 </script>
@@ -30,7 +23,7 @@
 {/snippet}
 
 {#snippet details(change: Change)}
-  <h3 class="font-medium wrap-anywhere">{change.title}</h3>
+  <h4 class="font-medium wrap-anywhere">{change.title}</h4>
   <ul class="list-disc space-y-1 pl-5 text-sm text-fg-secondary">
     {#each change.evidence as line}
       <li class="wrap-anywhere">{line}</li>
@@ -75,6 +68,7 @@
     <Button
       type="submit"
       size="sm"
+      class="min-h-11 sm:min-h-9"
       variant={action === "accept" ? "primary" : "secondary"}
       disabled={deciding}
       aria-label={`${text}: ${change.title}`}
@@ -85,22 +79,8 @@
 {/snippet}
 
 <div class="space-y-6">
-  <a href="/sentinel" class={link}>← Sentinel</a>
-  <PageHeader title="What Sentinel learned">
-    Sentinel suggests changes to itself. Nothing changes until you accept it, and you can revert it.
-  </PageHeader>
-
-  {#if form?.problem}
-    <AlertBanner>{form.problem}</AlertBanner>
-  {:else if form?.decided}
-    <AlertBanner tone="ok">
-      <span class="capitalize">{form.decided.status}</span>: {form.decided.title}.
-      {form.decided.status === "rejected" ? "" : "It counts from the next sweep."}
-    </AlertBanner>
-  {/if}
-
   <section aria-labelledby="scorecard" class="space-y-4">
-    <h2 id="scorecard" class="text-lg font-semibold">Is Sentinel worth your attention?</h2>
+    <h3 id="scorecard" class="text-base font-semibold">Is Sentinel worth your attention?</h3>
     {#if scorecard}
       {@const total = scorecard.total}
       <SurfaceCard as="div" padding="sm" class="space-y-4">
@@ -119,14 +99,14 @@
           {@render number("Grade raised by a person", scorecard.regrades.up)}
           {@render number("Grade lowered by a person", scorecard.regrades.down)}
         </dl>
-        <h3 class="font-medium">What people called the findings</h3>
+        <h4 class="font-medium">What people called the findings</h4>
         <dl class="grid grid-cols-2 gap-4 sm:grid-cols-4">
           {@render number("Useful", scorecard.opinions.useful)}
           {@render number("Not worth it", scorecard.opinions.notWorthIt)}
           {@render number("Expected", scorecard.opinions.expected)}
           {@render number("Wrong", scorecard.opinions.wrong)}
         </dl>
-        <h3 class="font-medium">After a fix, the signal</h3>
+        <h4 class="font-medium">After a fix, the signal</h4>
         <dl class="grid grid-cols-2 gap-4 sm:grid-cols-5">
           {@render number("Went away", scorecard.fixes.gone)}
           {@render number("Halved or better", scorecard.fixes.reduced)}
@@ -180,8 +160,8 @@
   </section>
 
   <section aria-labelledby="suggested" class="space-y-4">
-    <h2 id="suggested" class="text-lg font-semibold">Suggested changes</h2>
-    {#each data.suggested as change (change.id)}
+    <h3 id="suggested" class="text-base font-semibold">Suggested changes</h3>
+    {#each learning.suggested as change (change.id)}
       <SurfaceCard padding="sm" class="space-y-3">
         {@render details(change)}
         <div class="flex flex-wrap gap-2">
@@ -196,10 +176,10 @@
     {/each}
   </section>
 
-  {#if data.accepted.length}
+  {#if learning.accepted.length}
     <section aria-labelledby="accepted" class="space-y-4">
-      <h2 id="accepted" class="text-lg font-semibold">Accepted changes</h2>
-      {#each data.accepted as change (change.id)}
+      <h3 id="accepted" class="text-base font-semibold">Accepted changes</h3>
+      {#each learning.accepted as change (change.id)}
         <SurfaceCard padding="sm" class="space-y-3">
           {@render details(change)}
           <div class="flex flex-wrap items-center gap-3 text-sm text-fg-secondary">
@@ -211,11 +191,11 @@
     </section>
   {/if}
 
-  {#if data.past.length}
+  {#if learning.past.length}
     <section aria-labelledby="past" class="space-y-4">
-      <h2 id="past" class="text-lg font-semibold">Rejected and reverted</h2>
+      <h3 id="past" class="text-base font-semibold">Rejected and reverted</h3>
       <ul class="divide-y divide-border-subtle text-sm">
-        {#each data.past as change (change.id)}
+        {#each learning.past as change (change.id)}
           {@const at = change.revertedAt ?? change.decidedAt}
           <li class="flex flex-wrap items-baseline gap-x-3 py-2">
             <span class="wrap-anywhere">{change.title}</span>

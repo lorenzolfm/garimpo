@@ -141,7 +141,7 @@
              sm:order-none sm:basis-auto sm:pb-0 sm:pl-0"
     >
       <span class="whitespace-nowrap sm:w-18">
-        {row.sharesCause ? `${row.members.length} together` : labelIn(INBOX_KINDS, head.kind)}
+        {row.problems > 1 ? `${row.problems} together` : labelIn(INBOX_KINDS, head.kind)}
       </span>
       <span class="max-w-32 truncate font-mono empty:hidden sm:w-28 sm:empty:block" title={place}
         >{place}</span

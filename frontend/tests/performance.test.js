@@ -987,7 +987,7 @@ describe("performance page", () => {
     assert.equal(perfLib.insightStateTone("open"), "warning");
   });
 
-  it("links tracked insights to /insights?project and /insights?project&focus", () => {
+  it("links tracked insights to the inbox and to the page of each one", () => {
     const { body } = render(performancePage, {
       props: {
         data: {
@@ -1083,10 +1083,10 @@ describe("performance page", () => {
     assert.match(body, /<caption[^>]*>\s*Worker utilisation summary\s*<\/caption>/);
     assert.match(body, /data-check-row="workerImage"/);
     assert.match(body, /data-selected="true"/);
-    assert.match(body, /href="\/insights\?project=garimpo"/);
-    assert.match(body, /View all in Insights/);
-    assert.match(body, /href="\/insights\?project=garimpo&amp;focus=42#insight-card-42"/);
-    assert.match(body, /Open in Insights/);
+    assert.match(body, /href="\/inbox\?project=garimpo&amp;kind=insight"/);
+    assert.match(body, /View all in the inbox/);
+    assert.match(body, /href="\/inbox\/insight\/42"/);
+    assert.match(body, /Open in the inbox/);
     assert.match(body, /border-status-ok-border bg-status-ok-bg text-status-ok-text/);
   });
 
@@ -1161,7 +1161,7 @@ describe("project observability route and layout", () => {
     );
     assert.match(
       body,
-      /href="\/insights\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Insights(?:<!--.*?-->|\s)*<\/a>/,
+      /href="\/inbox\?project=garimpo"[^>]*>(?:<!--.*?-->|\s)*Inbox(?:<!--.*?-->|\s)*<\/a>/,
     );
     assert.match(body, /href="\/projects\/garimpo"[^>]*>\s*Overview\s*<\/a>/);
     assert.match(body, /href="\/projects\/garimpo\/fuzzing"[^>]*>[\s\S]*?Fuzzing/);

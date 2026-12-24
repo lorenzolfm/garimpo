@@ -13,7 +13,7 @@ import {
   type BriefingSource,
   type MorningBriefing,
 } from "$lib/morning-briefing";
-import type { InsightCardView } from "$lib/insights";
+import type { ListedInsightView } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import type { RunView } from "$lib/runs";
 import type { SlotView } from "$lib/schedule";
@@ -38,7 +38,7 @@ import {
   unary,
 } from "$lib/server/grpc";
 import { listUpcomingSlots, scheduleProblem } from "$lib/server/schedule";
-import { listFindings, sentinelProblem } from "$lib/server/sentinel";
+import { listOpenFindings, sentinelProblem } from "$lib/server/sentinel";
 import type { PageServerLoad } from "./$types";
 
 export interface MorningBriefingLoaderDeps {
@@ -47,7 +47,7 @@ export interface MorningBriefingLoaderDeps {
   readonly listProjects: () => Promise<BriefingProject[]>;
   readonly listRecentRuns: () => Promise<RunView[]>;
   readonly listHeldRuns: () => Promise<BriefingHeldRuns>;
-  readonly listInsights: () => Promise<InsightCardView[]>;
+  readonly listInsights: () => Promise<ListedInsightView[]>;
   readonly listSlots: (now: Date) => Promise<SlotView[]>;
   readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
 }
@@ -101,10 +101,7 @@ function defaultBriefingDeps(sessionToken: string): MorningBriefingLoaderDeps {
       return { runs: runs.map(runView), hasMore };
     },
     listInsights: async () => {
-      const insights = await listInsights(sessionToken, {
-        includeDismissed: false,
-        limit: BRIEFING_INSIGHTS_LIMIT,
-      });
+      const insights = await listInsights(sessionToken, BRIEFING_INSIGHTS_LIMIT);
       if (insights.length > BRIEFING_INSIGHTS_LIMIT) {
         throw new InvalidResponseError(
           `ListInsights returned ${insights.length} insights for limit ${BRIEFING_INSIGHTS_LIMIT}`,
@@ -114,7 +111,7 @@ function defaultBriefingDeps(sessionToken: string): MorningBriefingLoaderDeps {
     },
     listSlots: (now) => listUpcomingSlots(now),
     listOpenFindings: async () => {
-      const result = await listFindings(new URLSearchParams({ state: "open" }));
+      const result = await listOpenFindings();
       if (result.findings.length > BRIEFING_FINDINGS_MAX_INPUT) {
         throw new InvalidResponseError(
           `ListFindings returned ${result.findings.length} findings for limit ` +
@@ -123,14 +120,11 @@ function defaultBriefingDeps(sessionToken: string): MorningBriefingLoaderDeps {
       }
       return {
         findings: result.findings.map((finding) => ({
-          fingerprint: finding.fingerprint,
-          title: finding.title,
-          subject: finding.subject,
+          ...finding,
           severity: parseFindingSeverity(finding.severity),
           state: parseFindingState(finding.state),
-          lastSeen: finding.lastSeen,
         })),
-        hasMore: Boolean(result.next),
+        hasMore: result.hasMore,
       };
     },
   };

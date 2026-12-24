@@ -374,9 +374,11 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
 
 - **Stop it:** `garimpo admin sentinel pause --reason <text>` stops sweeps, suggestions, filing and
   queued writes. `garimpo admin sentinel resume` starts them again. The inbox shows the pause.
-- **See what waits:** the inbox at `/sentinel`, or `garimpo admin sentinel status` and `list`.
+- **See what waits:** the inbox at `/inbox`, or `garimpo admin sentinel status` and `list`. The last
+  sweep, its plan and the budgets are at `/inbox/checks`.
 - **Limit it:** the `max_suggestions_*` budgets in `sentinel.toml` cap suggestions per hour and per
-  day, over all repositories and for each one.
+  day, over all repositories and for each one. Critical findings are counted apart, so less urgent
+  ones can't use up their share.
 - **Watch it:** import [the dashboard](dashboards/sentinel.json). The
   [metrics](observability.md#domain-ci-queue-worker-and-github-metrics) start with
   `garimpo_sentinel_`.

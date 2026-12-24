@@ -37,6 +37,7 @@ struct MockState {
     github_requests: Vec<RecordedRequest>,
     reject_open_status: Option<u16>,
     ops_is_public: bool,
+    github_refuses: bool,
 }
 
 pub(super) struct MockServers {
@@ -66,6 +67,7 @@ impl MockServers {
             github_requests: Vec::new(),
             reject_open_status: None,
             ops_is_public: false,
+            github_refuses: false,
         }));
 
         let grafana_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -127,7 +129,7 @@ impl MockServers {
         }
     }
 
-    fn set_alerts(&self, alerts_json: String) {
+    pub(super) fn set_alerts(&self, alerts_json: String) {
         self.state.lock().unwrap().alerts_json = alerts_json;
     }
 
@@ -158,6 +160,10 @@ impl MockServers {
             .collect()
     }
 
+    pub(super) fn set_github_refuses(&self, refuses: bool) {
+        self.state.lock().unwrap().github_refuses = refuses;
+    }
+
     fn set_reject_open_status(&self, status: Option<u16>) {
         self.state.lock().unwrap().reject_open_status = status;
     }
@@ -166,6 +172,9 @@ impl MockServers {
 fn handle_github(state: &std::sync::Mutex<MockState>, req: &RecordedRequest) -> (u16, String) {
     let mut guard = state.lock().unwrap();
     guard.github_requests.push(req.clone());
+    if guard.github_refuses {
+        return (403, r#"{"message":"no"}"#.to_owned());
+    }
     if req.method == "GET" && req.target == "/user" {
         return (200, r#"{"login":"sentinel-bot"}"#.to_owned());
     }
@@ -284,7 +293,8 @@ async fn write_http(stream: &mut tokio::net::TcpStream, status: u16, body: &str)
 
 pub(super) struct SentinelHarness {
     router: axum::Router,
-    client: crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
+    pub(super) client:
+        crate::proto::sentinel_service_client::SentinelServiceClient<tonic::transport::Channel>,
     observability_client: crate::proto::observability_service_client::ObservabilityServiceClient<
         tonic::transport::Channel,
     >,
@@ -512,7 +522,7 @@ impl SentinelHarness {
         queued.id
     }
 
-    async fn file(
+    pub(super) async fn file(
         &mut self,
         fingerprint: &str,
         suggestion_digest: Option<String>,
@@ -524,7 +534,7 @@ impl SentinelHarness {
             .map(tonic::Response::into_inner)
     }
 
-    async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
+    pub(super) async fn detail(&mut self, fingerprint: &str) -> crate::proto::GetFindingResponse {
         self.client
             .get_finding(crate::proto::GetFindingRequest { fingerprint: fingerprint.to_owned() })
             .await
@@ -536,7 +546,7 @@ impl SentinelHarness {
         self.client.sweep_now(crate::proto::SweepNowRequest {}).await.unwrap().into_inner()
     }
 
-    async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
+    pub(super) async fn status(&mut self) -> crate::proto::GetSentinelStatusResponse {
         self.client
             .get_sentinel_status(crate::proto::GetSentinelStatusRequest {})
             .await
@@ -549,7 +559,7 @@ impl SentinelHarness {
     ) -> Result<features::sentinel::SweepSummary, features::sentinel::SweepError> {
         let trigger = features::sentinel::Trigger::Schedule;
         let sweep = self.runtime.run_sweep(&self.pool, trigger);
-        Box::pin(database::within(database::Budget::of(6), sweep)).await
+        Box::pin(database::within(database::Budget::of(7), sweep)).await
     }
 
     pub(super) async fn sql(&self) -> tokio_postgres::Client {

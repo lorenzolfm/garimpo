@@ -9,6 +9,7 @@ import {
   parseKind,
 } from "$lib/inbox";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
+import { checkSources } from "$lib/server/checks";
 import { listInbox, setInboxGrade } from "$lib/server/inbox";
 import { loopsProblem } from "$lib/server/loops";
 import { error, fail, redirect } from "@sveltejs/kit";
@@ -29,6 +30,10 @@ export const load: PageServerLoad = async ({ locals, url, cookies }) => {
 };
 
 export const actions: Actions = {
+  check: async ({ locals }) => {
+    const { token } = requireAuthenticatedSession(locals);
+    return { checked: await checkSources(token) };
+  },
   group: async ({ locals, request, url, cookies }) => {
     requireAuthenticatedSession(locals);
     const grouping = parseGrouping(readFormString(await request.formData(), "by"));

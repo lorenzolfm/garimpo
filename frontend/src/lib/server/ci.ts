@@ -1,13 +1,5 @@
 import * as env from "$app/env/private";
-import type {
-  InsightEvidenceView,
-  InsightOptionView,
-  InsightSignalKindName,
-  OptionEffortName,
-  InsightCardLifecycleView,
-  InsightCardView,
-  SweepInsightsResult,
-} from "$lib/insights";
+import type { InsightSignalKindName, ListedInsightView } from "$lib/insights";
 import type {
   CacheMachineInventoryView,
   CacheMachineView,
@@ -89,7 +81,6 @@ import type {
 import {
   AnnotationStyle,
   InsightMetric,
-  InsightOptionEffort,
   InsightSignalKind,
   JobExpectedSizeSource,
   JobKind,
@@ -110,6 +101,7 @@ import {
 import type { Duration } from "$lib/proto/google/protobuf/duration";
 import {
   InvalidResponseError,
+  SWEEP_TIMEOUT_MS,
   ServerConfigError,
   authMetadata,
   control,
@@ -1189,78 +1181,15 @@ function insightSignalKindName(kind: InsightSignalKind): InsightSignalKindName {
   }
 }
 
-function insightOptionEffortName(effort: InsightOptionEffort): OptionEffortName {
-  switch (effort) {
-    case InsightOptionEffort.LOW:
-      return "low";
-    case InsightOptionEffort.MEDIUM:
-      return "medium";
-    case InsightOptionEffort.HIGH:
-      return "high";
-    default:
-      throw new Error(`unexpected InsightOptionEffort enum value: ${String(effort)}`);
-  }
-}
-
-function insightCardLifecycleView(lifecycle: Insight["lifecycle"]): InsightCardLifecycleView {
-  if (lifecycle.oneofKind === "dismissed") {
-    return {
-      state: "dismissed",
-      githubIssueNumber: lifecycle.dismissed.githubIssueNumber ?? null,
-    };
-  }
-  return insightLifecycleView(lifecycle);
-}
-
-export function insightCardView(insight: Insight): InsightCardView {
-  const lifecycle = insightCardLifecycleView(insight.lifecycle);
-  const evidence: InsightEvidenceView = {
-    summary: insight.evidence?.summary ?? "",
-    metricName: insight.evidence?.metricName ?? null,
-    query: insight.evidence?.query ?? null,
-    link: insight.evidence?.link ?? null,
-    linkLabel: insight.evidence?.linkLabel ?? null,
-    sampleCount: insight.evidence?.sampleCount ?? 0,
-    details: insight.evidence?.details ?? [],
-    affectedProjects: insight.evidence?.affectedProjects ?? [],
-  };
-  const options: InsightOptionView[] = insight.options.map((option) => ({
-    title: option.title,
-    tradeoffs: option.tradeoffs,
-    effort: insightOptionEffortName(option.effort),
-    recommended: option.recommended,
-  }));
+function listedInsightView(insight: Insight): ListedInsightView {
   return {
     id: insight.id.toString(),
     projectId: insight.projectId.toString(),
     signalKind: insightSignalKindName(insight.signalKind),
-    fingerprint: insight.fingerprint ?? null,
-    metric: insightMetricName(insight.metric),
-    scope: insightScopeView(insight.scope),
     title: insight.title,
-    summary: insight.summary ?? null,
-    action: insight.action,
-    evidence,
-    options,
-    expectedImpact: insight.expectedImpact ?? null,
     confidence: insight.confidence,
     rankScore: insight.rankScore,
-    expiryReason: insight.expiryReason,
-    previousInsightId: insight.previousInsightId?.toString(),
-    recheckNote: insight.recheckNote,
-    resolvedAt: iso(insight.resolvedAt) ?? undefined,
-    resolvedReason: insight.resolvedReason,
-    chosenOption: insight.chosenOption ?? null,
-    baselineValue: insight.baselineValue,
-    baselineWindowStart: iso(insight.baselineWindowStart),
-    baselineWindowEnd: iso(insight.baselineWindowEnd),
-    baselineSampleCount: insight.baselineSampleCount,
-    thresholdRatio: insight.thresholdRatio,
-    reflectWindowDays: insight.reflectWindowDays,
-    reflectMinRuns: insight.reflectMinRuns,
-    createdAt: iso(insight.createdAt),
-    updatedAt: iso(insight.updatedAt),
-    ...lifecycle,
+    state: insightLifecycleView(insight.lifecycle).state,
   };
 }
 
@@ -1489,100 +1418,31 @@ export async function createInsight(
   return insightView(response.insight);
 }
 
-export type ListInsightsParams = {
-  focusId?: bigint;
-  projectId?: bigint;
-  includeDismissed?: boolean;
-  limit?: number;
-};
-
 export async function listInsights(
   sessionToken: string,
-  params: ListInsightsParams = {},
-): Promise<InsightCardView[]> {
+  limit: number,
+): Promise<ListedInsightView[]> {
   const client = control();
   const response = await unary(
     client,
     client.listInsights,
-    {
-      projectId: params.projectId,
-      includeDismissed: params.includeDismissed,
-      focusId: params.focusId,
-      limit: params.limit ?? 200,
-    },
+    { limit },
     { metadata: authMetadata(sessionToken) },
   );
-  return response.insights.map(insightCardView);
+  return response.insights.map(listedInsightView);
 }
 
 export async function sweepInsights(
   sessionToken: string,
-  params: {
-    projectId?: bigint;
-    windowDays?: number;
-  } = {},
-): Promise<SweepInsightsResult> {
+): Promise<{ created: number; updated: number }> {
   const client = control();
-  const response = await unary(
+  const { created, updated } = await unary(
     client,
     client.sweepInsights,
-    {
-      projectId: params.projectId,
-      windowDays: params.windowDays,
-    },
-    { metadata: authMetadata(sessionToken) },
+    {},
+    { metadata: authMetadata(sessionToken), timeoutMs: SWEEP_TIMEOUT_MS },
   );
-  return {
-    projectsScanned: response.projectsScanned,
-    suggestionsGenerated: response.suggestionsGenerated,
-    created: response.created,
-    updated: response.updated,
-    skipped: response.skipped,
-  };
-}
-
-export async function handoffInsight(
-  sessionToken: string,
-  params: {
-    insightId: bigint;
-    optionIndex?: number;
-  },
-): Promise<{ insight: InsightCardView; githubIssueNumber: number; issueUrl: string }> {
-  const client = control();
-  const response = await unary(
-    client,
-    client.handoffInsight,
-    {
-      insightId: params.insightId,
-      optionIndex: params.optionIndex,
-    },
-    { metadata: authMetadata(sessionToken) },
-  );
-  if (!response.insight) {
-    throw new Error("HandoffInsight response missing insight payload");
-  }
-  return {
-    insight: insightCardView(response.insight),
-    githubIssueNumber: response.githubIssueNumber,
-    issueUrl: response.issueUrl,
-  };
-}
-
-export async function dismissInsight(
-  sessionToken: string,
-  insightId: bigint,
-): Promise<InsightCardView> {
-  const client = control();
-  const response = await unary(
-    client,
-    client.dismissInsight,
-    { insightId },
-    { metadata: authMetadata(sessionToken) },
-  );
-  if (!response.insight) {
-    throw new Error("DismissInsight response missing insight payload");
-  }
-  return insightCardView(response.insight);
+  return { created, updated };
 }
 
 function projectSecretMetaView(secret: ProjectSecretMeta): ProjectSecretMetaView {
