@@ -173,6 +173,28 @@ fn what_is_done_shows_the_latest_first() {
 }
 
 #[test]
+fn what_is_done_comes_last_when_its_grades_and_times_disagree() {
+    let items: Vec<_> = (1..=60_u8)
+        .map(|number| {
+            let (grade, state) = match number % 3 {
+                0 => (sentinel::grade::Grade::Critical, crate::inbox::item::State::Closed),
+                1 => (sentinel::grade::Grade::Medium, crate::inbox::item::State::Suggested),
+                _ => (sentinel::grade::Grade::Low, crate::inbox::item::State::Dismissed),
+            };
+            crate::inbox::item::Item {
+                changed_at: ago(i64::from(number) * 37 % 61),
+                ..finding(number, grade, state)
+            }
+        })
+        .collect();
+    let (open, mut done): (Vec<_>, Vec<_>) =
+        items.iter().partition(|item| item.state == crate::inbox::item::State::Suggested);
+    done.sort_by_key(|item| std::cmp::Reverse(item.changed_at));
+    let wanted: Vec<_> = open.into_iter().chain(done).map(|item| item.id.clone()).collect();
+    assert_eq!(ids(&crate::inbox::view::rows(items.clone())), wanted);
+}
+
+#[test]
 fn critical_rows_are_pinned_oldest_first_and_no_filter_hides_them() {
     let critical = sentinel::grade::Grade::Critical;
     let high = sentinel::grade::Grade::High;
