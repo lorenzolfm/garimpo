@@ -28,7 +28,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestions)]
 pub struct Suggestion {
     pub id: crate::types::SuggestionId,
     pub public_id: crate::types::Uuidv7,
@@ -57,7 +57,6 @@ pub struct Suggestion {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct Listed {
     #[diesel(embed)]
     pub suggestion: Suggestion,
@@ -78,7 +77,7 @@ pub struct Listed {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_options, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_options)]
 pub struct SuggestedOption {
     pub title: crate::types::insights::InsightTitle,
     pub summary: crate::types::analyses::AnalystProse,
@@ -92,7 +91,7 @@ pub struct SuggestedOption {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_signals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_signals)]
 pub struct SignalEvidence {
     pub note: crate::types::analyses::AnalystProse,
     pub result_id: crate::types::Uuidv7,
@@ -110,7 +109,6 @@ pub struct SignalEvidence {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct RunEvidence {
     #[diesel(select_expression = crate::schema::suggestion_runs::note)]
     pub note: crate::types::analyses::AnalystProse,
@@ -137,7 +135,7 @@ pub struct RunEvidence {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::suggestion_events, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::suggestion_events)]
 pub struct Event {
     pub state: crate::types::loops::SuggestionState,
     pub at: time::OffsetDateTime,
@@ -748,7 +746,7 @@ pub async fn track(
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct RunRef {
     pub id: crate::types::RunId,
     pub public_id: crate::types::Uuidv7,

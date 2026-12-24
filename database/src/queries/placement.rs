@@ -21,7 +21,7 @@ const _: () = assert!(OFFER_MAX.as_secs() < crate::queries::ci_runs::LEASE_AGING
 type ProjectJobKey = (crate::types::ProjectId, crate::types::JobName, crate::types::WorkerArch);
 
 #[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub(super) struct PlacementJob {
     pub(super) id: crate::types::JobId,
     pub(super) run_id: crate::types::RunId,
@@ -434,7 +434,7 @@ impl Seat {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunOriginRow {
     id: crate::types::RunId,
     #[diesel(select_expression = crate::schema::projects::slug)]
@@ -444,7 +444,7 @@ struct RunOriginRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct RunEvaluatorRow {
     run_id: crate::types::RunId,
     #[diesel(select_expression = crate::schema::jobs::worker_id.assume_not_null())]
@@ -452,7 +452,7 @@ struct RunEvaluatorRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_resources)]
 struct RecentSuccessRow {
     project_id: crate::types::ProjectId,
     job_name: crate::types::JobName,
@@ -461,7 +461,7 @@ struct RecentSuccessRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_worker_gate_releases, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_worker_gate_releases)]
 struct HeldRow {
     job_id: crate::types::JobId,
     worker_id: crate::types::WorkerId,
@@ -590,7 +590,7 @@ impl JobFacts {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct RootedRunsRow {
     id: crate::types::WorkerId,
     #[diesel(

@@ -16,7 +16,7 @@ const _: () = assert!(CI_SCHEDULES_SCAN_MAX >= CI_SCHEDULES_PER_PROJECT_MAX);
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::ci_schedules)]
 pub struct CiScheduleRow {
     pub id: crate::types::CiScheduleId,
     pub public_id: crate::types::Uuidv7,
@@ -114,7 +114,7 @@ pub async fn list_for_project(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct CiScheduleProjectRow {
     pub public_id: crate::types::Uuidv7,
     pub slug: crate::types::ProjectSlug,
@@ -126,7 +126,7 @@ pub struct CiScheduleProjectRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::ci_schedules)]
 pub struct CiScheduleWithProjectRow {
     #[diesel(embed)]
     pub schedule: CiScheduleRow,

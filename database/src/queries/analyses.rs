@@ -57,7 +57,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyses, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyses)]
 pub struct Analysis {
     pub id: crate::types::AnalysisId,
     pub public_id: crate::types::Uuidv7,
@@ -344,7 +344,6 @@ async fn cancel(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct OptedIn {
     #[diesel(select_expression = crate::schema::projects::id)]
     pub project_id: crate::types::ProjectId,
@@ -431,7 +430,7 @@ pub async fn count_daily_since(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct RecentFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub first_seen: time::OffsetDateTime,
@@ -1066,21 +1065,21 @@ pub struct Known {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::project_probes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_probes)]
 struct KnownProbe {
     name: crate::types::sentinel::SentinelProbeName,
     query: crate::types::observability::ObservabilityProbeQuery,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::probe_proposals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::probe_proposals)]
 struct KnownProposal {
     name: crate::types::sentinel::SentinelProbeName,
     query: crate::types::observability::ObservabilityProbeQuery,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::analyst_insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insights)]
 struct KnownInsight {
     title: crate::types::insights::InsightTitle,
     fingerprint_sha256: crate::types::Sha256Digest,
@@ -1157,7 +1156,7 @@ pub async fn list_for_project(
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::probe_proposals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::probe_proposals)]
 pub struct Proposal {
     pub public_id: crate::types::Uuidv7,
     pub analysis_id: crate::types::AnalysisId,
@@ -1177,7 +1176,7 @@ pub struct Proposal {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insights)]
 pub struct Insight {
     pub id: crate::types::AnalystInsightId,
     pub public_id: crate::types::Uuidv7,
@@ -1192,7 +1191,7 @@ pub struct Insight {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insight_evidence, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insight_evidence)]
 pub struct Evidence {
     pub insight_id: crate::types::AnalystInsightId,
     pub result_id: crate::types::Uuidv7,
@@ -1211,7 +1210,6 @@ pub struct Evidence {
 )]
 #[diesel(
     table_name = crate::schema::analyst_insight_database_evidence,
-    check_for_backend(diesel::pg::Pg)
 )]
 pub struct DatabaseEvidence {
     pub insight_id: crate::types::AnalystInsightId,
@@ -1234,7 +1232,7 @@ pub struct CitedInsight {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analysis_rejections, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analysis_rejections)]
 pub struct Rejection {
     pub analysis_id: crate::types::AnalysisId,
     pub item: crate::types::analyses::AnalysisItem,

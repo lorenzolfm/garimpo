@@ -116,7 +116,7 @@ pub struct SignalOutcomeCounts {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 pub struct JobLogChunkForScan {
     pub stream: crate::types::JobLogStream,
     pub data: crate::types::ci::JobLogChunkData,
@@ -124,7 +124,7 @@ pub struct JobLogChunkForScan {
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogScanWindowRow {
     job_id: crate::types::JobId,
     #[diesel(select_expression = crate::queries::sql_functions::min_non_negative_bigint(
@@ -144,7 +144,7 @@ struct JobLogScanWindowRow {
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogChunkForScanBatchRow {
     job_id: crate::types::JobId,
     stream: crate::types::JobLogStream,
@@ -276,7 +276,7 @@ pub enum RecordEvaluationOutcome {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 struct InsightRow {
     id: crate::types::InsightId,
     project_id: crate::types::ProjectId,
@@ -319,7 +319,7 @@ struct InsightRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectRepoRow {
     id: crate::types::ProjectId,
     slug: crate::types::ProjectSlug,
@@ -329,7 +329,7 @@ struct ProjectRepoRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 struct SignalOutcomeRow {
     signal_kind: crate::types::insights::InsightSignalKind,
     state: crate::types::insights::InsightState,
@@ -665,7 +665,7 @@ pub async fn create_insight(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 struct PreviousSuggestion {
     id: crate::types::InsightId,
     updated_at: time::OffsetDateTime,
@@ -842,7 +842,7 @@ pub async fn upsert_suggested_insight(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::insights)]
 pub struct OpenSuggestion {
     pub id: crate::types::InsightId,
     #[diesel(

@@ -19,7 +19,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::data_sources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::data_sources)]
 pub struct DataSourceRow {
     pub id: crate::types::DataSourceId,
     pub public_id: crate::types::Uuidv7,
@@ -35,7 +35,7 @@ pub struct DataSourceRow {
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::data_sources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::data_sources)]
 pub struct SealedConnection {
     pub id: crate::types::DataSourceId,
     pub public_id: crate::types::Uuidv7,
@@ -47,7 +47,7 @@ pub struct SealedConnection {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::data_source_feeds, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::data_source_feeds)]
 pub struct DataSourceFeedRow {
     pub id: crate::types::DataSourceFeedId,
     pub public_id: crate::types::Uuidv7,
@@ -61,7 +61,7 @@ pub struct DataSourceFeedRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::data_sources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::data_sources)]
 pub struct FeedSource {
     pub id: crate::types::DataSourceId,
     pub public_id: crate::types::Uuidv7,
@@ -72,7 +72,6 @@ pub struct FeedSource {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct FeedRef {
     #[diesel(embed)]
     pub feed: DataSourceFeedRow,
@@ -105,7 +104,6 @@ pub struct InsertDataSource {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct FeedUser {
     #[diesel(select_expression = crate::schema::projects::slug)]
     pub project_slug: crate::types::ProjectSlug,

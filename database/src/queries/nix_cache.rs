@@ -48,7 +48,7 @@ pair_not_equal!(
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_caches, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_caches)]
 pub struct NixCacheRow {
     pub id: crate::types::NixCacheId,
     pub public_id: crate::types::Uuidv7,
@@ -74,7 +74,7 @@ impl NixCacheRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_cache_nars, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_nars)]
 pub struct NixCacheNarRow {
     pub id: crate::types::NixCacheNarId,
     pub nar_sha256: crate::types::Sha256Digest,
@@ -88,7 +88,7 @@ pub struct NixCacheNarRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_cache_narinfos, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_narinfos)]
 pub struct NixCacheNarinfoRow {
     pub id: crate::types::NixCacheNarinfoId,
     pub cache_id: crate::types::NixCacheId,
@@ -105,7 +105,7 @@ pub struct NixCacheNarinfoRow {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_cache_narinfos, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_narinfos)]
 pub struct NarinfoRecord {
     #[diesel(embed)]
     pub cache: NixCacheRow,
@@ -274,7 +274,7 @@ pub async fn unmarked_signed_narinfos(
 }
 
 #[derive(Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::nix_cache_narinfos, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_narinfos)]
 struct NarinfoUpstreamKeys {
     id: crate::types::NixCacheNarinfoId,
     #[diesel(select_expression = crate::schema::nix_caches::upstream_public_keys)]
