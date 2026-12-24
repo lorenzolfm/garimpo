@@ -34,6 +34,7 @@ fn offers(
             scope: crate::inbox::detail::Rating::of(solution.scope),
             risk: crate::inbox::detail::Rating::of(solution.risk),
             draft: crate::loops::brief::Draft { title: title.to_owned(), body: prompt(solution) },
+            checks: crate::fixes::plan::valid_proposals(&solution.checks),
         })
         .collect()
 }
@@ -152,6 +153,7 @@ fn plain(
             title: sentinel::render::public_title(finding, audience),
             body: plain.prompt,
         },
+        checks: Vec::new(),
     };
     Explained {
         claims: plain.claims,

@@ -78,6 +78,7 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         scope: Some(proto_rating(offer.scope)),
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
+        checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
     }
 }
 
@@ -179,5 +180,7 @@ pub(in crate::grpc) fn proto_detail(
         is_hearted: detail.is_hearted,
         previous: detail.previous.map(proto_neighbour),
         next: detail.next.map(proto_neighbour),
+        plan: detail.plan.map(crate::grpc::inbox::fix::proto_plan),
+        fix: detail.fix.map(crate::grpc::inbox::fix::proto_fix),
     }
 }

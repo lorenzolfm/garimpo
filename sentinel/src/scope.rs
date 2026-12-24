@@ -96,6 +96,46 @@ fn join<T: std::fmt::Display>(items: impl IntoIterator<Item = T>, separator: &st
     items.into_iter().map(|item| item.to_string()).collect::<Vec<_>>().join(separator)
 }
 
+const CONDITIONS: [&str; 16] = [
+    "code",
+    "condition",
+    "detected_level",
+    "error",
+    "health_status",
+    "le",
+    "level",
+    "outcome",
+    "phase",
+    "quantile",
+    "reason",
+    "result",
+    "severity",
+    "status",
+    "status_code",
+    "sync_status",
+];
+
+fn without_conditions(matchers: &[Matcher]) -> Vec<&Matcher> {
+    matchers.iter().filter(|matcher| !CONDITIONS.contains(&matcher.label.as_str())).collect()
+}
+
+pub fn promql_reports(query: &str) -> Result<Option<String>, Refused> {
+    crate::scope::promql::reports(query)
+}
+
+pub fn promql_lookback(query: &str) -> Result<std::time::Duration, Refused> {
+    crate::scope::promql::lookback(query)
+}
+
+pub fn logql_reports(query: &str) -> Result<Option<String>, Refused> {
+    crate::scope::logql::reports(query)
+}
+
+#[must_use]
+pub fn logql_lookback(query: &str) -> std::time::Duration {
+    crate::scope::logql::lookback(query)
+}
+
 fn any_of<'a>(literals: impl IntoIterator<Item = &'a str>) -> String {
     join(literals.into_iter().map(escape_regex), "|")
 }

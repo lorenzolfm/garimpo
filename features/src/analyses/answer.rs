@@ -174,10 +174,28 @@ pub struct Choice {
     pub brief: String,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Goal {
+    Lower,
+    Higher,
+}
+
+impl From<Goal> for database::types::fixes::MetricGoal {
+    fn from(goal: Goal) -> Self {
+        match goal {
+            Goal::Lower => Self::Lower,
+            Goal::Higher => Self::Higher,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CitedSignal {
     pub note: String,
+    #[serde(default)]
+    pub goal: Option<Goal>,
     pub evidence: Evidence,
 }
 
@@ -473,7 +491,7 @@ fn solution_schema() -> serde_json::Value {
         "additionalProperties": false,
         "required": [
             "title", "summary", "impact", "scope", "risk", "where_to_look", "what_to_change",
-            "how_to_know_it_worked", "what_not_to_touch", "evidence"
+            "how_to_know_it_worked", "what_not_to_touch", "evidence", "checks"
         ],
         "properties": {
             "title": { "type": "string" },
@@ -490,7 +508,31 @@ fn solution_schema() -> serde_json::Value {
                 "minItems": 1,
                 "maxItems": sentinel::solution::CITATIONS_MAX,
                 "items": { "type": "string" }
+            },
+            "checks": {
+                "type": "array",
+                "maxItems": sentinel::check::PROPOSALS_MAX,
+                "items": check_schema()
             }
+        }
+    })
+}
+
+fn check_schema() -> serde_json::Value {
+    let sources = labels(&sentinel::check::Source::ALL, sentinel::check::Source::label);
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["title", "source", "query", "comparison", "threshold"],
+        "properties": {
+            "title": { "type": "string" },
+            "source": { "type": "string", "enum": sources },
+            "query": { "type": "string" },
+            "comparison": {
+                "type": "string",
+                "enum": [">", ">=", "<", "<="]
+            },
+            "threshold": { "type": "number" }
         }
     })
 }
@@ -617,8 +659,12 @@ fn data_schema() -> serde_json::Value {
     let signal = serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["note", "evidence"],
-        "properties": { "note": { "type": "string" }, "evidence": evidence_schema() }
+        "required": ["note", "goal", "evidence"],
+        "properties": {
+            "note": { "type": "string" },
+            "goal": { "type": "string", "enum": ["lower", "higher"] },
+            "evidence": evidence_schema()
+        }
     });
     let run = serde_json::json!({
         "type": "object",

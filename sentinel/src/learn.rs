@@ -285,6 +285,7 @@ pub struct Past {
     pub present: bool,
     pub seen_before_fix: u32,
     pub seen_after_fix: u32,
+    pub checked: Option<crate::check::Verdict>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -308,6 +309,13 @@ impl Past {
         let fixed = self.completed_at?;
         if now - fixed > WINDOW {
             return None;
+        }
+        match self.checked {
+            Some(crate::check::Verdict::Fixed) => return Some(FixVerdict::Gone),
+            Some(crate::check::Verdict::NotFixed | crate::check::Verdict::Worse) => {
+                return Some(FixVerdict::Unchanged);
+            },
+            Some(crate::check::Verdict::CantTell) | None => {},
         }
         let (before, after) = (self.seen_before_fix, self.seen_after_fix);
         Some(if before == 0 {

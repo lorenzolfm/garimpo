@@ -1,4 +1,5 @@
 pub(super) mod detail;
+pub(super) mod fix;
 
 const SEARCH_CHARS_MAX: usize = 200;
 const GROUP_CHARS_MAX: usize = 200;
@@ -36,6 +37,12 @@ const fn proto_state(state: features::inbox::item::State) -> crate::proto::Inbox
         features::inbox::item::State::Stopped => crate::proto::InboxState::Stopped,
         features::inbox::item::State::Resolved => crate::proto::InboxState::Resolved,
         features::inbox::item::State::Dismissed => crate::proto::InboxState::Dismissed,
+        features::inbox::item::State::GotWorse => crate::proto::InboxState::GotWorse,
+        features::inbox::item::State::NotFixed => crate::proto::InboxState::NotFixed,
+        features::inbox::item::State::CheckNow => crate::proto::InboxState::CheckNow,
+        features::inbox::item::State::CantTell => crate::proto::InboxState::CantTell,
+        features::inbox::item::State::Verifying => crate::proto::InboxState::Verifying,
+        features::inbox::item::State::Fixed => crate::proto::InboxState::Fixed,
     }
 }
 
@@ -58,6 +65,12 @@ const fn parse_state(state: crate::proto::InboxState) -> Option<features::inbox:
         crate::proto::InboxState::Stopped => Some(features::inbox::item::State::Stopped),
         crate::proto::InboxState::Resolved => Some(features::inbox::item::State::Resolved),
         crate::proto::InboxState::Dismissed => Some(features::inbox::item::State::Dismissed),
+        crate::proto::InboxState::GotWorse => Some(features::inbox::item::State::GotWorse),
+        crate::proto::InboxState::NotFixed => Some(features::inbox::item::State::NotFixed),
+        crate::proto::InboxState::CheckNow => Some(features::inbox::item::State::CheckNow),
+        crate::proto::InboxState::CantTell => Some(features::inbox::item::State::CantTell),
+        crate::proto::InboxState::Verifying => Some(features::inbox::item::State::Verifying),
+        crate::proto::InboxState::Fixed => Some(features::inbox::item::State::Fixed),
     }
 }
 

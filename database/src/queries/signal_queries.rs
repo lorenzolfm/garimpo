@@ -109,6 +109,24 @@ pub async fn logs_of_token(
         .await
 }
 
+pub async fn by_public_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    wanted: &[crate::types::Uuidv7],
+) -> Result<Vec<Recorded>, crate::Error> {
+    let Some(limit) = u16::try_from(wanted.len()).ok().and_then(std::num::NonZeroU16::new) else {
+        assert!(wanted.is_empty(), "{} results", wanted.len());
+        return Ok(Vec::new());
+    };
+    crate::schema::signal_queries::table
+        .inner_join(crate::schema::data_source_feeds::table)
+        .filter(crate::schema::signal_queries::project_id.eq(project_id))
+        .filter(crate::schema::signal_queries::public_id.eq_any(wanted))
+        .select(Recorded::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
 pub async fn record(
     connection: &mut crate::WriteConnection<'_>,
     new: &NewSignalQuery,

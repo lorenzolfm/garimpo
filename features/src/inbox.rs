@@ -1,7 +1,7 @@
 pub mod deeds;
 pub mod detail;
 pub mod item;
-mod sources;
+pub(crate) mod sources;
 pub mod view;
 
 #[derive(Debug, Clone, PartialEq)]

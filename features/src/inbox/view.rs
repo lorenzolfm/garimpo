@@ -137,7 +137,13 @@ fn follow_findings(items: Vec<crate::inbox::item::Item>) -> Vec<Vec<crate::inbox
             continue;
         };
         let finding = &together[0];
-        item.grade_by(finding.ruled.clone());
+        let is_judged = matches!(
+            item.state,
+            crate::inbox::item::State::GotWorse | crate::inbox::item::State::NotFixed
+        );
+        if !is_judged {
+            item.grade_by(finding.ruled.clone());
+        }
         item.goal = finding.goal.clone();
         if item.issue_url.is_none() && item.state == crate::inbox::item::State::Suggested {
             item.state = finding.state;

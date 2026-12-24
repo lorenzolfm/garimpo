@@ -1,4 +1,5 @@
 const MODEL_CONCURRENCY_MAX: usize = 4;
+const TRACES_ASKED: u32 = 100;
 pub const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
@@ -566,23 +567,90 @@ impl SentinelRuntime {
     ) -> crate::sentinel::sweep::ConnectedGrafanas {
         connections
             .iter()
-            .map(|connection| {
-                let grafana = features::data_sources::open_token(&self.cipher, connection)
-                    .map_err(|_| "its saved token doesn't open: replace the token".to_owned())
-                    .and_then(|token| {
-                        self.connector
-                            .grafana(
-                                features::data_sources::Target {
-                                    base_url: &connection.base_url,
-                                    token: &token,
-                                },
-                                crate::sentinel::http::Limits::default(),
-                            )
-                            .map_err(|error| error.to_string())
-                    });
-                (connection.id, grafana)
-            })
+            .map(|connection| (connection.id, self.connected_grafana(connection)))
             .collect()
+    }
+
+    fn connected_grafana(
+        &self,
+        connection: &database::queries::data_sources::SealedConnection,
+    ) -> Result<crate::sentinel::grafana::Grafana, String> {
+        let token = features::data_sources::open_token(&self.cipher, connection)
+            .map_err(|_| "its saved token doesn't open: replace the token".to_owned())?;
+        let target =
+            features::data_sources::Target { base_url: &connection.base_url, token: &token };
+        self.connector
+            .grafana(target, crate::sentinel::http::Limits::default())
+            .map_err(|error| error.to_string())
+    }
+
+    #[must_use]
+    pub fn signals<'a>(&'a self, pool: &'a database::Pool) -> features::signals::Garimpo<'a> {
+        features::signals::Garimpo { pool, cipher: &self.cipher, reader: self.connector.as_ref() }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> Option<&sentinel::config::Config> {
+        self.configured.as_ref().map(|configured| configured.config.as_ref())
+    }
+
+    async fn asked(
+        &self,
+        grafana: features::fixes::Grafana<'_>,
+        question: features::fixes::Question<'_>,
+    ) -> Result<Vec<features::fixes::Sample>, String> {
+        let connected;
+        let grafana = match grafana {
+            features::fixes::Grafana::Sentinel => {
+                let configured = self.configured.as_ref();
+                &configured.ok_or_else(|| "Sentinel isn't set up".to_owned())?.grafana
+            },
+            features::fixes::Grafana::Connected(connection) => {
+                connected = self.connected_grafana(connection)?;
+                &connected
+            },
+        };
+        let uid = sentinel::config::DatasourceUid::parse(question.datasource_uid)
+            .map_err(str::to_owned)?;
+        let answered = match question.language {
+            sentinel::check::Language::Promql => {
+                grafana.prometheus_instant(&uid, question.query, question.at).await
+            },
+            sentinel::check::Language::Logql => {
+                grafana.loki_instant(&uid, question.query, question.at).await
+            },
+            sentinel::check::Language::Traceql => {
+                let start =
+                    question.at - time::Duration::minutes(i64::from(question.window_minutes));
+                grafana
+                    .tempo_search(&uid, question.query, start, question.at, TRACES_ASKED)
+                    .await
+                    .map(|traces| {
+                        let count = u32::try_from(traces.len())
+                            .unwrap_or_else(|_| unreachable!("a search has a limit"));
+                        let labels = std::collections::BTreeMap::new();
+                        vec![sentinel::sources::Sample::new(labels, f64::from(count))]
+                    })
+            },
+        };
+        let samples = answered.map_err(|error| grafana.redact(&error.to_string()))?;
+        Ok(samples
+            .into_iter()
+            .map(|sample| features::fixes::Sample {
+                value: sample.value(),
+                labels: sample.labels().clone(),
+            })
+            .collect())
+    }
+}
+
+impl features::fixes::Eyes for SentinelRuntime {
+    fn look<'a>(
+        &'a self,
+        grafana: features::fixes::Grafana<'a>,
+        question: features::fixes::Question<'a>,
+    ) -> features::fixes::Looking<'a> {
+        Box::pin(self.asked(grafana, question))
     }
 }
 

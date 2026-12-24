@@ -1255,6 +1255,71 @@ pub async fn read_logs_again(
     Ok(Outcome::Read(()))
 }
 
+fn latest_values(found: &[sentinel::sources::Series]) -> Vec<f64> {
+    let latest = |series: &sentinel::sources::Series| {
+        series.points.iter().rev().map(|(_, value)| *value).find(|value| value.is_finite())
+    };
+    found.iter().filter_map(latest).collect()
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Checked {
+    Values(Vec<f64>),
+    Quiet,
+    Silent,
+}
+
+pub async fn check_metrics(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    query: &str,
+    window: Window,
+) -> Result<Outcome<Checked>, database::Error> {
+    let feed = crate::observability::FeedChoice::Default;
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Metrics, feed).await?);
+    let scope = or_refuse!(grounds.scope.metrics());
+    let scoped = or_refuse!(scope.scope(query, window.seconds()));
+    let place = grounds.place(window);
+    let step = window.step(None).unwrap_or_else(|error| unreachable!("the default step: {error}"));
+    let limit = u32::from(SERIES_MAX) + 1;
+    let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
+    let values = latest_values(&found);
+    if !values.is_empty() {
+        return Ok(Outcome::Read(Checked::Values(values)));
+    }
+    let Some(control) = or_refuse!(sentinel::scope::promql_reports(query)) else {
+        return Ok(Outcome::Read(Checked::Silent));
+    };
+    let control = or_refuse!(scope.scope(&control, window.seconds()));
+    let reported = or_refuse!(garimpo.reader.metrics(place, &control, step, 1).await);
+    let has_data = !latest_values(&reported).is_empty();
+    Ok(Outcome::Read(if has_data { Checked::Quiet } else { Checked::Silent }))
+}
+
+pub async fn check_logs(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    pipeline: &str,
+    window: Window,
+) -> Result<Outcome<Checked>, database::Error> {
+    let feed = crate::observability::FeedChoice::Default;
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, feed).await?);
+    let scope = or_refuse!(grounds.scope.logs());
+    let scoped = or_refuse!(scope.scope(pipeline));
+    let place = grounds.place(window);
+    let counted = std::time::Duration::from_secs(window.seconds().into());
+    let step = std::num::NonZeroU32::new(window.seconds())
+        .unwrap_or_else(|| unreachable!("a window is 60..=604800 seconds"));
+    let found = or_refuse!(garimpo.reader.log_counts(place, &scoped, counted, step).await);
+    let count: f64 = latest_values(&found).into_iter().sum();
+    if count > 0.0 {
+        return Ok(Outcome::Read(Checked::Values(vec![count])));
+    }
+    let everything = or_refuse!(scope.everything());
+    let any = or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await);
+    Ok(Outcome::Read(if any.is_empty() { Checked::Silent } else { Checked::Quiet }))
+}
+
 impl SignalKind {
     #[must_use]
     pub const fn of(kind: database::types::observability::ProjectProbeKind) -> Self {

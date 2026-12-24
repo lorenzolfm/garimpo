@@ -52,6 +52,39 @@ pub(super) fn selector(text: &str) -> Result<Vec<crate::scope::Matcher>, crate::
     Ok(found)
 }
 
+const UNITS: [(char, u64); 5] = [('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400), ('w', 604_800)];
+
+pub(super) fn lookback(query: &str) -> std::time::Duration {
+    let ranges = query.split('[').skip(1).filter_map(|rest| {
+        let range = rest.split(']').next()?.trim();
+        let digits = range.bytes().take_while(u8::is_ascii_digit).count();
+        let count: u64 = range[..digits].parse().ok()?;
+        let unit = range[digits..].chars().next()?;
+        let (_, seconds) = UNITS.into_iter().find(|(name, _)| *name == unit)?;
+        Some(std::time::Duration::from_secs(count.saturating_mul(seconds)))
+    });
+    ranges.max().unwrap_or_default()
+}
+
+pub(super) fn reports(query: &str) -> Result<Option<String>, crate::scope::Refused> {
+    let Some(at) = query.find('{') else {
+        return Err(crate::scope::Refused::new("the query selects no stream"));
+    };
+    let mut cursor = crate::scope::lex::Cursor::new(&query[at..])?;
+    let found = matchers(&mut cursor, &QUOTES)?;
+    let kept = crate::scope::without_conditions(&found);
+    let narrows = |matcher: &&crate::scope::Matcher| {
+        matches!(matcher.op, crate::scope::MatchOp::Equal | crate::scope::MatchOp::Regex)
+            && !matcher.value.is_empty()
+    };
+    if !kept.iter().any(narrows) {
+        return Ok(None);
+    }
+    let window = lookback(query).as_secs().max(60);
+    let selector = crate::scope::join(kept, ", ");
+    Ok(Some(format!("sum(count_over_time({{{selector}}} [{window}s]))")))
+}
+
 struct Pipeline<'a> {
     cursor: crate::scope::lex::Cursor<'a>,
     printed: Vec<String>,

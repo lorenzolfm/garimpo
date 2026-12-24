@@ -514,4 +514,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_query_says_which_data_must_still_arrive_when_it_answers_nothing() {
+        let reports = |query: &str| sentinel::scope::promql_reports(query).unwrap();
+        for (query, expected) in [
+            ("queue_length > 5", Some(r#"count({__name__="queue_length"})"#)),
+            (
+                r#"sum(rate(http_total{job="api",status=~"5.."}[5m])) / sum(rate(http_total[5m]))"#,
+                Some(concat!(
+                    r#"(count({__name__="http_total", job="api"}))"#,
+                    r#" and on () (count({__name__="http_total"}))"#,
+                )),
+            ),
+            (
+                r#"a{x="1"} or b"#,
+                Some(r#"(count({__name__="a", x="1"})) or on () (count({__name__="b"}))"#),
+            ),
+            (r#"absent(up{job="api"})"#, Some(r#"count({__name__="up", job="api"})"#)),
+            ("vector(1)", None),
+        ] {
+            assert_eq!(reports(query).as_deref(), expected, "{query}");
+        }
+        assert!(sentinel::scope::promql_reports("queue_length >").is_err());
+
+        let logs = |query: &str| sentinel::scope::logql_reports(query).unwrap();
+        assert_eq!(
+            logs(r#"sum by (app) (count_over_time({app="api", level="error"} |= "a{b" [30m]))"#)
+                .as_deref(),
+            Some(r#"sum(count_over_time({app="api"} [1800s]))"#)
+        );
+        assert_eq!(logs(r#"{level="error"}"#), None);
+        assert!(sentinel::scope::logql_reports("no stream").is_err());
+    }
+
+    #[test]
+    fn the_lookback_is_the_furthest_that_a_query_reaches() {
+        let hours = |hours: u64| std::time::Duration::from_secs(hours * 3_600);
+        let back = |query: &str| sentinel::scope::promql_lookback(query).unwrap();
+        assert_eq!(back("up"), hours(0));
+        assert_eq!(back("rate(a_total[1h]) > rate(a_total[1h] offset 1d)"), hours(25));
+        let logs =
+            r#"sum(count_over_time({app="a"} [10m])) / sum(count_over_time({app="a"} [2h]))"#;
+        assert_eq!(sentinel::scope::logql_lookback(logs), hours(2));
+        assert_eq!(sentinel::scope::logql_lookback(r#"{app="a"}"#), hours(0));
+    }
 }

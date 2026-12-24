@@ -609,16 +609,56 @@ pub(super) fn scope(
     scope: &crate::scope::Matcher,
     window_seconds: u32,
 ) -> Result<String, crate::scope::Refused> {
-    let cursor = crate::scope::lex::Cursor::new(query)?;
-    let mut parser = Parser { cursor, nodes: 0, selectors: 0, depth: 0 };
-    let expr = parser.expression(0)?;
-    if !parser.cursor.is_done() {
-        return Err(parser.cursor.unexpected("the end of the query"));
-    }
+    let expr = parsed(query)?;
     if lookback_ms(&expr, u64::from(window_seconds) * 1_000, 0)? > LOOKBACK_MAX_DAYS * DAY_MS {
         return Err(crate::scope::Refused::new(format!(
             "the ranges and offsets in the query reach over {LOOKBACK_MAX_DAYS} days back"
         )));
     }
     Ok(Scoped { expr: &expr, scope }.to_string())
+}
+
+fn parsed(query: &str) -> Result<Expr, crate::scope::Refused> {
+    let cursor = crate::scope::lex::Cursor::new(query)?;
+    let mut parser = Parser { cursor, nodes: 0, selectors: 0, depth: 0 };
+    let expr = parser.expression(0)?;
+    if !parser.cursor.is_done() {
+        return Err(parser.cursor.unexpected("the end of the query"));
+    }
+    Ok(expr)
+}
+
+pub(super) fn lookback(query: &str) -> Result<std::time::Duration, crate::scope::Refused> {
+    lookback_ms(&parsed(query)?, 0, 0).map(std::time::Duration::from_millis)
+}
+
+fn joined(parts: impl IntoIterator<Item = Option<String>>, operator: &str) -> Option<String> {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    let first = parts.first()?;
+    if parts.len() == 1 {
+        return Some(first.clone());
+    }
+    let wrapped = parts.iter().map(|part| format!("({part})"));
+    Some(wrapped.collect::<Vec<_>>().join(&format!(" {operator} on () ")))
+}
+
+fn alive(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Number(_) | Expr::Text(_) => None,
+        Expr::Selector { matchers, .. } => {
+            let kept = crate::scope::without_conditions(matchers);
+            let is_empty = kept.iter().all(|matcher| matcher.value.is_empty());
+            (!is_empty).then(|| format!("count({{{}}})", crate::scope::join(kept, ", ")))
+        },
+        Expr::Subquery { inner, .. } | Expr::Unary { inner, .. } => alive(inner),
+        Expr::Binary { operator, sides, .. } => {
+            let sides = [alive(&sides.0), alive(&sides.1)];
+            joined(sides, if *operator == "or" { "or" } else { "and" })
+        },
+        Expr::Call { arguments, .. } => joined(arguments.iter().map(alive), "and"),
+    }
+}
+
+pub(super) fn reports(query: &str) -> Result<Option<String>, crate::scope::Refused> {
+    Ok(alive(&parsed(query)?))
 }

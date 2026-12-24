@@ -9,6 +9,7 @@ pub struct Background {
     pub known: database::queries::analyses::Known,
     pub rejected: Vec<database::queries::reviews::RejectedProposal>,
     pub past: Vec<database::queries::reviews::PastInsight>,
+    pub tried: Vec<crate::fixes::view::Tried>,
     pub task: Task,
 }
 
@@ -51,6 +52,7 @@ pub struct Looking {
     pub asked: database::queries::loops::Loop,
     pub context: Vec<database::queries::loops::ContextItem>,
     pub earlier: Vec<database::queries::suggestions::Suggestion>,
+    pub measured: std::collections::BTreeMap<database::types::SuggestionId, String>,
 }
 
 async fn looking(
@@ -58,11 +60,23 @@ async fn looking(
     project_id: database::types::ProjectId,
     loop_id: database::types::LoopId,
 ) -> Result<Box<Looking>, database::Error> {
+    let earlier =
+        database::queries::suggestions::list_of_loop(connection, loop_id, EARLIER_MAX).await?;
+    let kind = database::queries::inbox::Kind::Suggestion;
+    let measured = database::queries::fixes::latest(connection, kind)
+        .await?
+        .iter()
+        .filter_map(|watch| {
+            let database::queries::inbox::Item::Suggestion(id) = watch.item else { return None };
+            earlier.iter().any(|suggestion| suggestion.id == id).then_some(())?;
+            Some((id, crate::fixes::view::measured(watch)?))
+        })
+        .collect();
     Ok(Box::new(Looking {
+        measured,
+        earlier,
         asked: database::queries::loops::get_by_id(connection, loop_id).await?,
         context: database::queries::loops::list_context(connection, project_id).await?,
-        earlier: database::queries::suggestions::list_of_loop(connection, loop_id, EARLIER_MAX)
-            .await?,
     }))
 }
 
@@ -115,7 +129,19 @@ pub(crate) async fn background(
             revising: revising(connection, version_id).await?,
         },
     };
-    Ok(Background { project_slug: project.slug, services, known, rejected, past, task })
+    let tried = match &task {
+        Task::Explain(finding) => {
+            let item = database::queries::inbox::Item::Finding(finding.fingerprint.clone());
+            let watches = database::queries::fixes::watches_of(connection, &item).await?;
+            crate::fixes::view::tried(&watches)
+        },
+        Task::Observe
+        | Task::Review
+        | Task::Suggest { .. }
+        | Task::Design { .. }
+        | Task::Revise { .. } => Vec::new(),
+    };
+    Ok(Background { project_slug: project.slug, services, known, rejected, past, tried, task })
 }
 
 const RULES: &str = "\
@@ -219,6 +245,10 @@ break: each is low, medium or high.
 - where_to_look, what_to_change, how_to_know_it_worked and what_not_to_touch are each a few \
 sentences. Don't invent file names.
 - evidence lists the result_ids that show the cause, and only ones that your insights cite.
+- checks has at most 3 extra measurements that show after the deploy if the solution worked, or is \
+empty. garimpo measures the finding itself again anyway. source is metrics, logs or database, and \
+query is one read-only query in PromQL, LogQL or SQL that gives one number. It is still a problem \
+while the value is comparison threshold, such as > 5.
 garimpo drops all solutions if one breaks these rules, or if no insight survives.
 
 The summary, the insight and the solutions can end up in a public issue. Describe what \
@@ -258,7 +288,8 @@ Evidence. A suggestion needs at least one piece of evidence that garimpo can che
 - runs: run_public_id is the public id of a CI, fuzz or mutation run of this project, and note \
 says what it shows.
 - signals: evidence names the result_id that a query tool returned in this session, what you \
-measured in it and the value you read, and note says what it shows. garimpo runs the same query \
+measured in it and the value you read, and note says what it shows. goal is lower when a good fix \
+lowers this value, and higher when it raises it. garimpo runs the same query \
 again and drops the suggestion if the value is more than 5% off. For query_metrics, measure is \
 last, min, max or mean of one series, and series lists the labels that pick it out, or nothing \
 when there is one. For query_logs, measure is lines and you ask with limit 200. For query_traces, \
@@ -266,7 +297,8 @@ measure is spans or max_duration_ms and you ask with limit 50. series is an empt
 
 Learn from the earlier suggestions of this loop, listed below. Don't suggest one of them again, in \
 other words either. A dismissal's reason tells you what this person doesn't want. An outcome tells \
-you what kind of work paid off here.
+you what kind of work paid off here. \"measured after the deploy\" is what garimpo read when the \
+fix ran: when it isn't fixed, suggest another approach and not the same one.
 ";
 
 const TOUR: &str = "\
@@ -392,7 +424,10 @@ fn finding(out: &mut String, finding: &database::queries::sentinel::SentinelFind
     listed(out, "Finding:", facts.into_iter().map(|(name, value)| format!("{name}: {value}")));
 }
 
-fn told(suggestion: &database::queries::suggestions::Suggestion) -> String {
+fn told(
+    suggestion: &database::queries::suggestions::Suggestion,
+    measured: Option<&String>,
+) -> String {
     let mut told = format!("[{}] {}", suggestion.state.label(), shown(suggestion.title.as_str()));
     let mut add = |name: &str, text: &str| {
         told.push_str(". ");
@@ -408,6 +443,9 @@ fn told(suggestion: &database::queries::suggestions::Suggestion) -> String {
     }
     if let Some(note) = &suggestion.outcome_note {
         add("note", note);
+    }
+    if let Some(measured) = measured {
+        add("measured after the deploy", measured);
     }
     told
 }
@@ -467,7 +505,11 @@ fn loop_prompt(rules: &str, background: &Background, looking: &Looking) -> Strin
         }
     }
     prompt.push('\n');
-    let earlier: Vec<String> = looking.earlier.iter().map(told).collect();
+    let earlier: Vec<String> = looking
+        .earlier
+        .iter()
+        .map(|suggestion| told(suggestion, looking.measured.get(&suggestion.id)))
+        .collect();
     if earlier.is_empty() {
         prompt.push_str("This loop has suggested nothing yet.\n");
     } else {
@@ -677,6 +719,14 @@ pub fn prompt(background: &Background) -> String {
     }
     if let Task::Explain(explained) = &background.task {
         finding(&mut prompt, explained);
+        listed(
+            &mut prompt,
+            "Fixes that were deployed and didn't solve it. Find another cause or approach:",
+            background.tried.iter().map(|tried| {
+                let title = tried.solution.as_deref().unwrap_or("a fix without a name");
+                format!("{}: {}. {}", shown(title), tried.verdict.label(), shown(&tried.reason))
+            }),
+        );
     }
     prompt
 }
