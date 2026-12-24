@@ -215,7 +215,7 @@ fn many_dismissed_rows_among_waiting_ones_sort_without_a_panic() {
         .collect();
     let rows = crate::inbox::view::rows(items.clone());
     assert_eq!(rows.len(), items.len());
-    assert!(rows.is_sorted_by_key(|row| row.tray()));
+    assert!(rows.is_sorted_by_key(crate::inbox::view::Row::tray));
     for turn in [1, 50, 99] {
         let mut turned = items.clone();
         turned.rotate_left(turn);
