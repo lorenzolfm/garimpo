@@ -3,7 +3,6 @@ import type { CreateInsightFieldErrors } from "$lib/performance";
 import type { StepArtifactView } from "$lib/runs";
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import { RerunRunMode } from "$lib/proto/garimpo/v1/control";
-import { RunState } from "$lib/proto/garimpo/v1/types";
 import {
   grpcCode,
   grpcProblem,
@@ -12,13 +11,13 @@ import {
   listProjects,
   listRunStepArtifacts,
   listWorkers,
-  manualRunJobs,
   parseId,
   projectMode,
-  runActor,
+  releaseHeldRun,
   runAnnotationView,
   runJobViews,
   runView,
+  type ReleaseHeldRunOutcome,
 } from "$lib/server/ci";
 import { normalizeDefaultBranch } from "$lib/projects";
 import { handleManualRunAction } from "$lib/server/dispatch";
@@ -161,46 +160,23 @@ export const actions: Actions = {
     if (runId === null) {
       return fail(404, { problem: "No such run." });
     }
-    let startedRunId: bigint;
+    let outcome: ReleaseHeldRunOutcome;
     try {
-      const client = control();
-      const metadata = authMetadata(session.token);
-      const [current, projects] = await Promise.all([
-        unary(client, client.getRun, { runId }, { metadata }),
-        listProjects(session.token),
-      ]);
-      const run = current.run;
-      invariant(run !== undefined, `GetRun returned no run for #${runId}`);
-      if (run.state !== RunState.HELD) {
-        return fail(409, { problem: "This run is no longer held." });
-      }
-      const project = projects.find((candidate) => candidate.id === run.projectId);
-      if (project === undefined) {
-        return fail(404, { problem: "Project not found for this run." });
-      }
-      const response = await unary(
-        client,
-        client.triggerRun,
-        {
-          projectId: run.projectId,
-          trigger: { oneofKind: "manual", manual: { inputs: {} } },
-          refName: run.refName,
-          headSha: run.headSha,
-          actor: runActor(),
-          jobs: manualRunJobs(project),
-        },
-        { metadata },
-      );
-      invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
-      startedRunId = response.run.id;
+      outcome = await releaseHeldRun(session.token, runId);
     } catch (caught) {
       console.error("Releasing a held run failed:", caught);
       return fail(502, { problem: grpcProblem(caught) });
     }
-    if (startedRunId !== runId) {
-      redirect(303, `/runs/${startedRunId}`);
+    switch (outcome.kind) {
+      case "released":
+        return { released: true };
+      case "started_another":
+        redirect(303, `/runs/${outcome.startedRunId}`);
+      case "not_held":
+        return fail(409, { problem: "This run is no longer held." });
+      case "project_missing":
+        return fail(404, { problem: "Project not found for this run." });
     }
-    return { released: true };
   },
   rerunRun: async ({ locals, params, request }) => {
     const session = requireAuthenticatedSession(locals);

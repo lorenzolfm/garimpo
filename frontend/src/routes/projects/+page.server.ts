@@ -5,6 +5,7 @@ import {
   getDispatchInputs,
   grpcProblem,
   iso,
+  listHeldRuns,
   listProjects,
   listUndeclaredRepos,
   parseBranch,
@@ -23,7 +24,7 @@ import {
   type DefaultBranchRunSummary,
 } from "$lib/projects";
 import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
-import { type DispatchInputSpecView, type RunView } from "$lib/runs";
+import { type DispatchInputSpecView, type HeldRunCount, type RunView } from "$lib/runs";
 import {
   authMetadata,
   control,
@@ -138,11 +139,31 @@ async function loadRecentRuns(sessionToken: string): Promise<RecentRunsResult> {
   }
 }
 
+type HeldRunCountsResult =
+  | { readonly ok: true; readonly counts: ReadonlyMap<string, number>; readonly hasMore: boolean }
+  | { readonly ok: false; readonly problem: string };
+
+async function loadHeldRunCounts(sessionToken: string): Promise<HeldRunCountsResult> {
+  try {
+    const { runs, hasMore } = await listHeldRuns(sessionToken, null);
+    const counts = new Map<string, number>();
+    for (const run of runs) {
+      const projectId = run.projectId.toString();
+      counts.set(projectId, (counts.get(projectId) ?? 0) + 1);
+    }
+    return { ok: true, counts, hasMore };
+  } catch (caught) {
+    console.error("ListRuns for held runs overview failed:", caught);
+    return { ok: false, problem: grpcProblem(caught) };
+  }
+}
+
 export const load: PageServerLoad = async ({ depends, locals, url }) => {
   const session = requireAuthenticatedSession(locals);
   depends("garimpo:projects");
   const undeclaredState = loadUndeclaredState(session.token);
   const recentRunsPromise = loadRecentRuns(session.token);
+  const heldRunCountsPromise = loadHeldRunCounts(session.token);
 
   let projects: {
     id: string;
@@ -157,6 +178,8 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
     allowForks: boolean;
     enabled: boolean;
     managedInGit: boolean;
+    holdBotPullRequests: boolean;
+    heldRuns: HeldRunCount | null;
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
@@ -193,6 +216,8 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
         allowForks: project.trustPolicy?.allowForks ?? false,
         enabled: project.enabled,
         managedInGit: project.managedInGit,
+        holdBotPullRequests: project.holdBotPullRequests,
+        heldRuns: null,
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
@@ -236,8 +261,9 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
   };
   const dispatchInputsPromise = loadDispatchInputsForProjects();
 
-  const [recentRuns, resolvedDispatchInputs] = await Promise.all([
+  const [recentRuns, heldRunCounts, resolvedDispatchInputs] = await Promise.all([
     recentRunsPromise,
+    heldRunCountsPromise,
     dispatchInputsPromise,
   ]);
   const runsProblem = recentRuns.ok ? null : recentRuns.problem;
@@ -248,6 +274,9 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
   if (projects.length > 0) {
     projects = projects.map((project, index) => ({
       ...project,
+      heldRuns: heldRunCounts.ok
+        ? { count: heldRunCounts.counts.get(project.id) ?? 0, hasMore: heldRunCounts.hasMore }
+        : null,
       defaultBranchRun: matchedRuns[project.id] ?? null,
       dispatchInputs: resolvedDispatchInputs[index],
     }));
@@ -257,6 +286,7 @@ export const load: PageServerLoad = async ({ depends, locals, url }) => {
     projects,
     problem,
     runsProblem,
+    heldRunsProblem: heldRunCounts.ok ? null : heldRunCounts.problem,
     undeclaredState:
       url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };

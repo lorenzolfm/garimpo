@@ -1,9 +1,9 @@
 import * as env from "$app/env/private";
 import { projectBadge } from "$lib/badges";
-import type { RunView } from "$lib/runs";
+import type { HeldRunCount, RunView } from "$lib/runs";
 import type { CiScheduleView } from "$lib/schedule";
 import { requireAuthenticatedSession } from "$lib/server/auth";
-import { grpcProblem, parseId, runView } from "$lib/server/ci";
+import { grpcProblem, listHeldRuns, parseId, runView } from "$lib/server/ci";
 import { handleManualRunAction } from "$lib/server/dispatch";
 import { authMetadata, control, unary } from "$lib/server/grpc";
 import { listCiSchedules, scheduleProblem } from "$lib/server/schedule";
@@ -16,6 +16,8 @@ export const load: PageServerLoad = async ({ locals, parent, url }) => {
   const { project } = await parent();
   const projectId = parseId(project.id);
   let recentRuns: RunView[] = [];
+  let heldRuns = null as HeldRunCount | null;
+  let heldRunsProblem = null as string | null;
   let runsProblem: string | null = null;
   let ciSchedules: CiScheduleView[] = [];
   let ciSchedulesProblem: string | null = null;
@@ -43,6 +45,18 @@ export const load: PageServerLoad = async ({ locals, parent, url }) => {
       }
     })(),
     (async () => {
+      if (projectId === null) {
+        return;
+      }
+      try {
+        const { runs, hasMore } = await listHeldRuns(session.token, projectId);
+        heldRuns = { count: runs.length, hasMore };
+      } catch (caught) {
+        console.error("ListRuns for held runs of a project failed:", caught);
+        heldRunsProblem = grpcProblem(caught);
+      }
+    })(),
+    (async () => {
       try {
         ciSchedules = await listCiSchedules(project.publicId);
       } catch (caught) {
@@ -55,6 +69,8 @@ export const load: PageServerLoad = async ({ locals, parent, url }) => {
   return {
     pageTitle: project.slug,
     recentRuns,
+    heldRuns,
+    heldRunsProblem,
     runsProblem,
     ciSchedules,
     ciSchedulesProblem,

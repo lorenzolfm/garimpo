@@ -844,6 +844,73 @@ export async function collectRunsPages(
   return { runs, hasOlder };
 }
 
+export async function listHeldRuns(
+  sessionToken: string,
+  projectId: bigint | null,
+): Promise<{ runs: Run[]; hasMore: boolean }> {
+  const client = control();
+  const metadata = authMetadata(sessionToken);
+  const filter = projectId === null ? {} : { projectId };
+  const { runs, hasOlder } = await collectRunsPages(RUNS_FETCH_MAX, (request, timeoutMs) =>
+    unary(
+      client,
+      client.listRuns,
+      { ...request, ...filter, state: RunState.HELD },
+      { metadata, timeoutMs },
+    ),
+  );
+  for (const run of runs) {
+    invariant(run.state === RunState.HELD, "ListRuns state mismatch");
+    invariant(projectId === null || run.projectId === projectId, "ListRuns project mismatch");
+  }
+  return { runs, hasMore: hasOlder };
+}
+
+export type ReleaseHeldRunOutcome =
+  | { kind: "released" }
+  | { kind: "started_another"; startedRunId: bigint }
+  | { kind: "not_held" }
+  | { kind: "project_missing" };
+
+export async function releaseHeldRun(
+  sessionToken: string,
+  runId: bigint,
+): Promise<ReleaseHeldRunOutcome> {
+  const client = control();
+  const metadata = authMetadata(sessionToken);
+  const [current, projects] = await Promise.all([
+    unary(client, client.getRun, { runId }, { metadata }),
+    listProjects(sessionToken),
+  ]);
+  const run = current.run;
+  invariant(run !== undefined, `GetRun returned no run for #${runId}`);
+  invariant(run.id === runId, `GetRun returned run #${run.id}, expected #${runId}`);
+  if (run.state !== RunState.HELD) {
+    return { kind: "not_held" };
+  }
+  const project = projects.find((candidate) => candidate.id === run.projectId);
+  if (project === undefined) {
+    return { kind: "project_missing" };
+  }
+  const response = await unary(
+    client,
+    client.triggerRun,
+    {
+      projectId: run.projectId,
+      trigger: { oneofKind: "manual", manual: { inputs: {} } },
+      refName: run.refName,
+      headSha: run.headSha,
+      actor: runActor(),
+      jobs: manualRunJobs(project),
+    },
+    { metadata },
+  );
+  invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
+  return response.run.id === runId
+    ? { kind: "released" }
+    : { kind: "started_another", startedRunId: response.run.id };
+}
+
 function workerCapabilities(worker: Worker): string[] {
   const caps: string[] = [];
   if (worker.capabilities?.nix) {
@@ -970,10 +1037,11 @@ export function cacheMachineInventoryView(
 export type ProjectSummary = {
   slug: string;
   mode: ProjectModeName;
+  holdBotPullRequests: boolean;
 };
 
 export function mapProjectSummaries(
-  projects: readonly Pick<Project, "id" | "slug" | "mode">[],
+  projects: readonly Pick<Project, "id" | "slug" | "mode" | "holdBotPullRequests">[],
 ): Record<string, ProjectSummary> {
   invariant(projects.length <= PROJECTS_LIMIT, "ListProjects exceeded its requested limit");
   const summaries: Record<string, ProjectSummary> = {};
@@ -983,6 +1051,7 @@ export function mapProjectSummaries(
     summaries[id] = {
       slug: project.slug,
       mode: projectMode(project.mode),
+      holdBotPullRequests: project.holdBotPullRequests,
     };
   }
   return summaries;

@@ -132,6 +132,9 @@
           {#if data.project.mode === "shadow"}
             <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
           {/if}
+          {#if data.project.holdBotPullRequests}
+            <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
+          {/if}
         </div>
         <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
           <a

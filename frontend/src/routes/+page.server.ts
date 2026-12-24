@@ -8,6 +8,7 @@ import {
   parseFindingSeverity,
   parseFindingState,
   type BriefingFindingsPayload,
+  type BriefingHeldRuns,
   type BriefingProject,
   type BriefingSource,
   type MorningBriefing,
@@ -21,6 +22,7 @@ import {
   collectRunsPages,
   grpcProblem,
   iso,
+  listHeldRuns,
   listInsights,
   listProjects,
   listWorkers,
@@ -44,6 +46,7 @@ export interface MorningBriefingLoaderDeps {
   readonly listWorkers: () => Promise<WorkerView[]>;
   readonly listProjects: () => Promise<BriefingProject[]>;
   readonly listRecentRuns: () => Promise<RunView[]>;
+  readonly listHeldRuns: () => Promise<BriefingHeldRuns>;
   readonly listInsights: () => Promise<InsightCardView[]>;
   readonly listSlots: (now: Date) => Promise<SlotView[]>;
   readonly listOpenFindings: () => Promise<BriefingFindingsPayload>;
@@ -92,6 +95,10 @@ function defaultBriefingDeps(sessionToken: string): MorningBriefingLoaderDeps {
         unary(client, client.listRuns, request, { timeoutMs, metadata }),
       );
       return runs.map(runView);
+    },
+    listHeldRuns: async () => {
+      const { runs, hasMore } = await listHeldRuns(sessionToken, null);
+      return { runs: runs.map(runView), hasMore };
     },
     listInsights: async () => {
       const insights = await listInsights(sessionToken, {
@@ -147,10 +154,11 @@ export async function _loadMorningBriefing(
   const now = deps.now();
   invariant(Number.isFinite(now.getTime()), "Morning briefing loader clock returned invalid Date");
 
-  const [workers, projects, runs, insights, slots, findings] = await Promise.allSettled([
+  const [workers, projects, runs, heldRuns, insights, slots, findings] = await Promise.allSettled([
     deps.listWorkers(),
     deps.listProjects(),
     deps.listRecentRuns(),
+    deps.listHeldRuns(),
     deps.listInsights(),
     deps.listSlots(now),
     deps.listOpenFindings(),
@@ -161,6 +169,7 @@ export async function _loadMorningBriefing(
       workers: settleSource(workers, "workers", grpcProblem),
       projects: settleSource(projects, "projects", grpcProblem),
       runs: settleSource(runs, "runs", grpcProblem),
+      heldRuns: settleSource(heldRuns, "held runs", grpcProblem),
       insights: settleSource(insights, "insights", grpcProblem),
       slots: settleSource(slots, "schedule", (caught) => scheduleProblem(caught).message),
       findings: settleSource(findings, "sentinel", (caught) => sentinelProblem(caught).message),

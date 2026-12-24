@@ -306,6 +306,8 @@ describe("projects page server loader with ListRuns", () => {
   let loadProjectsPage;
   /** @type {(req: { limit: number }, cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
   let handleListRuns = (_req, cb) => cb({ code: grpcStatus.UNIMPLEMENTED, details: "unset" });
+  /** @type {(cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
+  let handleListHeldRuns = (cb) => cb(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
   /** @type {typeof import("../src/lib/proto/garimpo/v1/control").ListRunsResponse} */
   let ListRunsResponse;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriority} */
@@ -417,6 +419,10 @@ describe("projects page server loader with ListRuns", () => {
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
           const decoded = ListRunsRequest.fromBinary(call.request);
+          if (decoded.state === RunState.HELD) {
+            handleListHeldRuns(callback);
+            return;
+          }
           handleListRuns({ limit: decoded.limit }, callback);
         },
       },
@@ -448,6 +454,67 @@ describe("projects page server loader with ListRuns", () => {
     }
     await loaderVite.close();
     controlService.forceShutdown();
+  });
+
+  it("counts held runs per project and reports a failed count instead of zero", async (t) => {
+    const initial = handleListHeldRuns;
+    t.after(() => {
+      handleListHeldRuns = initial;
+    });
+    handleListRuns = (_req, callback) =>
+      callback(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
+    const visit = () =>
+      loadProjectsPage({
+        depends() {},
+        locals: {
+          session: {
+            status: "authenticated",
+            token: "test-session-token",
+            publicId: "admin-1",
+          },
+        },
+        url: new URL("http://localhost/projects"),
+      });
+
+    handleListHeldRuns = (callback) =>
+      callback(
+        null,
+        Buffer.from(
+          ListRunsResponse.toBinary({
+            runs: [9n, 8n].map((id) => ({
+              id,
+              projectId: 1n,
+              version: 1n,
+              priority: RunPriority.LOW,
+              triggerEvent: RunTriggerEvent.PULL_REQUEST,
+              refName: "refs/pull/88/head",
+              headSha: "1111111111111111111111111111111111111111",
+              actor: "renovate[bot]",
+              state: RunState.HELD,
+              inputs: {},
+            })),
+          }),
+        ),
+      );
+    const counted = await visit();
+    assert.equal(counted.heldRunsProblem, null);
+    assert.deepEqual(
+      counted.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [
+        { count: 2, hasMore: false },
+        { count: 0, hasMore: false },
+      ],
+    );
+
+    handleListHeldRuns = (callback) =>
+      callback({ code: grpcStatus.UNAVAILABLE, details: "upstream down" });
+    const failed = await visit();
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.deepEqual(
+      failed.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [null, null],
+    );
   });
 
   it("registers garimpo:projects dependency and matches newest default-branch runs", async () => {
@@ -944,6 +1011,99 @@ describe("projects page default-branch health and GitOps sync UI", () => {
 
     assert.match(body, /Could not load CI schedules/);
     assert.doesNotMatch(body, /No declarative CI schedules synced/);
+  });
+
+  it("renders Bot PRs held badge and held links on /projects and /projects/[slug]", () => {
+    const projectsResult = render(projectsPage, {
+      props: {
+        data: {
+          pageTitle: "Projects",
+          projects: [
+            {
+              id: "1",
+              slug: "garimpo",
+              repository: "lorenzolfm/garimpo",
+              githubRepoId: "100",
+              defaultBranch: "main",
+              visibility: "public",
+              mode: "gate",
+              labels: [],
+              trustedAuthors: [],
+              allowForks: false,
+              enabled: true,
+              managedInGit: true,
+              holdBotPullRequests: true,
+              heldRuns: { count: 2, hasMore: false },
+              appInstalled: true,
+              appVisible: true,
+              lastRunHasX8664LinuxChecks: true,
+              configSyncError: null,
+              configSyncErrorAt: null,
+              defaultBranchRun: null,
+              dispatchInputs: [],
+            },
+          ],
+          problem: null,
+          runsProblem: null,
+          undeclaredState: { kind: "not_configured" },
+        },
+        form: null,
+      },
+    });
+    assert.match(projectsResult.body, /Bot PRs held/);
+    assert.match(
+      projectsResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?2 held runs/,
+    );
+
+    const layoutResult = render(projectLayout, {
+      context: new Map([["__request__", { page: { route: { id: "/projects/[slug]" } } }]]),
+      props: {
+        data: {
+          project: {
+            id: "1",
+            publicId: "01950000-0000-7000-8000-000000000001",
+            slug: "garimpo",
+            repository: "lorenzolfm/garimpo",
+            defaultBranch: "main",
+            visibility: "public",
+            mode: "gate",
+            enabled: true,
+            appVisible: true,
+            managedInGit: true,
+            holdBotPullRequests: true,
+            configSyncError: null,
+            configSyncErrorAt: null,
+            badgeToken: null,
+          },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+        },
+        children: createRawSnippet(() => ({ render: () => "<div>overview</div>" })),
+      },
+    });
+    assert.match(layoutResult.body, /Bot PRs held/);
+
+    const overviewResult = render(projectOverviewPage, {
+      props: {
+        data: {
+          project: { slug: "garimpo", holdBotPullRequests: true },
+          fuzzTargetCount: 0,
+          unacknowledgedCrashCount: 0,
+          heldRuns: { count: 250, hasMore: true },
+          heldRunsProblem: null,
+          runsProblem: null,
+          recentRuns: [],
+          ciSchedulesProblem: null,
+          ciSchedules: [],
+        },
+      },
+    });
+    assert.match(overviewResult.body, /250\+ held bot PR runs are waiting for manual release\./);
+    assert.match(
+      overviewResult.body,
+      /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?Review held runs/,
+    );
   });
 
   it("renders streamlined /projects rows with a single Run… button", () => {

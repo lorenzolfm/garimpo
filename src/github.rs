@@ -2024,6 +2024,7 @@ mod tests {
             enabled: true,
             managed_in_git: None,
             mode: None,
+            hold_bot_pull_requests: None,
             created_at: now,
             updated_at: now,
         };
