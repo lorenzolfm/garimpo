@@ -2968,8 +2968,13 @@ mod tests {
         drop(std::fs::remove_dir_all(&root));
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn concurrent_dag_scheduler_outperforms_serial_baseline_with_verification_delay() {
+        const VERIFICATION_DELAY: std::time::Duration = std::time::Duration::from_millis(30);
+        const LEAF_ROUNDS: u32 = 3;
+        const MID_ROUNDS: u32 = 1;
+        const ROOT_ROUNDS: u32 = 1;
+
         let tmp_dir =
             std::env::temp_dir().join(format!("garimpo-worker-bench-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -3042,7 +3047,7 @@ mod tests {
                             else {
                                 panic!("expected byte budget reservation");
                             };
-                            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                            tokio::time::sleep(VERIFICATION_DELAY).await;
                             drop(compressed);
                             reservation.commit(file_size);
                             Ok(crate::cache_push::PathPushResult::Completed {
@@ -3064,9 +3069,10 @@ mod tests {
 
         assert_eq!(serial_summary, concurrent_summary);
         assert_eq!(concurrent_summary.uploaded, 16);
-        assert!(
-            concurrent_elapsed.mul_f64(2.0) < serial_elapsed,
-            "expected >2x speedup: serial={serial_elapsed:?}, concurrent={concurrent_elapsed:?}"
+        assert_eq!(serial_elapsed, VERIFICATION_DELAY * 16);
+        assert_eq!(
+            concurrent_elapsed,
+            VERIFICATION_DELAY * (LEAF_ROUNDS + MID_ROUNDS + ROOT_ROUNDS)
         );
         assert_eq!(std::fs::read_dir(&tmp_dir).unwrap().count(), 0);
         drop(std::fs::remove_dir_all(&tmp_dir));
