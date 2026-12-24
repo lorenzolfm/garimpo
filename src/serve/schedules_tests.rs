@@ -821,6 +821,54 @@ async fn scheduled_run_failure_shows_on_schedule_and_clears_after_recovery() {
     assert_eq!(recovered_last.run_id, second_run.id);
     assert_eq!(recovered_last.state, i32::from(crate::proto::RunState::Succeeded));
     assert_eq!(recovered_last.failure_reason, None);
+
+    let historical_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[0].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(historical_slot.failure_reason.as_deref(), Some(refusal));
+
+    let succeeded_slot = schedules
+        .get_slot(crate::proto::GetSlotRequest {
+            public_id: created.materialized_slots[1].public_id.clone(),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slot
+        .unwrap();
+    assert_eq!(succeeded_slot.failure_reason, None);
+
+    let range_start = created.materialized_slots[0].starts_at.unwrap().seconds - 3600;
+    let range_end = created.materialized_slots[1].ends_at.unwrap().seconds + 3600;
+    let listed_slots = schedules
+        .list_slots(crate::proto::ListSlotsRequest {
+            range_start: Some(ts(range_start)),
+            range_end: Some(ts(range_end)),
+            project_public_id: Some(project.public_id.clone()),
+            capacity_unit: None,
+            exclude_cancelled: false,
+            limit: Some(10),
+        })
+        .await
+        .unwrap()
+        .into_inner()
+        .slots;
+    let listed_failed = listed_slots
+        .iter()
+        .find(|slot| slot.public_id == created.materialized_slots[0].public_id)
+        .expect("historical failed slot present in ListSlots");
+    assert_eq!(listed_failed.failure_reason.as_deref(), Some(refusal));
+    let listed_succeeded = listed_slots
+        .iter()
+        .find(|slot| slot.public_id == created.materialized_slots[1].public_id)
+        .expect("succeeded slot present in ListSlots");
+    assert_eq!(listed_succeeded.failure_reason, None);
 }
 
 #[tokio::test]

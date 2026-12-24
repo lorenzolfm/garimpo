@@ -254,6 +254,7 @@ fn proto_slot(view: &features::schedules::SlotView) -> crate::proto::Slot {
         run_id: view.slot.run_id.map(|id| *id),
         shard_index,
         shard_count,
+        failure_reason: view.failure_reason.clone(),
     }
 }
 

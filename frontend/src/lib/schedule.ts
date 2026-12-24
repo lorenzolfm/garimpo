@@ -1,7 +1,7 @@
 import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
-import { runStateLabel, workerArchLabel } from "$lib/labels";
+import { runCancelReasonLabel, runStateLabel, workerArchLabel } from "$lib/labels";
 import {
   formatExactCores,
   workerStatusTone,
@@ -17,7 +17,8 @@ export type BatchKindName = "fuzz" | "mutation";
 export type CiScheduleReadiness =
   "ready" | "project_disabled" | "app_not_installed" | "missing_branch_head";
 export type SlotStatusName = "scheduled" | "active" | "completed" | "cancelled" | "missed";
-export type SlotDisplayState = "booked" | "running" | "done" | "crashed" | "missed" | "cancelled";
+export type SlotDisplayState =
+  "booked" | "running" | "done" | "crashed" | "failed" | "missed" | "cancelled";
 export type RepeatMode = "once" | "every_night" | "chosen_days";
 
 export const WEEKDAY_KEYS = [
@@ -436,6 +437,7 @@ export interface SlotView {
   runPublicId: string | null;
   runState: string | null;
   hasCrashedJob: boolean;
+  failureReason?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   shardIndex: number | null;
@@ -657,7 +659,7 @@ export function hasAnyDaySelected(days: DaysOfWeekValue): boolean {
 }
 
 export function slotDisplayState(
-  slot: Pick<SlotView, "status" | "hasCrashedJob">,
+  slot: Pick<SlotView, "status" | "hasCrashedJob"> & { runState?: string | null },
 ): SlotDisplayState {
   switch (slot.status) {
     case "scheduled":
@@ -665,7 +667,10 @@ export function slotDisplayState(
     case "active":
       return "running";
     case "completed":
-      return slot.hasCrashedJob ? "crashed" : "done";
+      if (slot.hasCrashedJob) {
+        return "crashed";
+      }
+      return slot.runState === "failed" ? "failed" : "done";
     case "missed":
       return "missed";
     case "cancelled":
@@ -673,6 +678,31 @@ export function slotDisplayState(
     default:
       return assertNever(slot.status);
   }
+}
+
+export function resolveSlotFailureReason(
+  detail: Pick<SlotDetailView, "slot" | "schedule" | "run">,
+): string | null {
+  const slotReason = detail.slot.failureReason?.trim();
+  if (slotReason) {
+    return slotReason;
+  }
+  const lastRun = detail.schedule?.lastRun ?? null;
+  const lastRunReason = lastRun?.failureReason?.trim();
+  if (lastRun && lastRunReason) {
+    const slotRunId = detail.run?.id ?? detail.slot.runId;
+    const slotRunPublicId = detail.run?.publicId ?? detail.slot.runPublicId;
+    const matchesRunId = slotRunId !== null && lastRun.runId === slotRunId;
+    const matchesRunPublicId = slotRunPublicId !== null && lastRun.runPublicId === slotRunPublicId;
+    if (matchesRunId || matchesRunPublicId) {
+      return lastRunReason;
+    }
+  }
+  const cancelReason = detail.run?.cancelReason?.trim();
+  if (cancelReason) {
+    return `Run cancelled: ${runCancelReasonLabel(cancelReason)}`;
+  }
+  return null;
 }
 
 export interface SlotStateVisual {
@@ -713,6 +743,14 @@ export const SLOT_STATE_VISUALS: Record<SlotDisplayState, SlotStateVisual> = {
     blockClass:
       "border-status-error-border bg-status-error-bg text-status-error-text " +
       "hover:border-status-error-dot/75",
+    dotClass: "bg-status-error-dot",
+  },
+  failed: {
+    label: "failed",
+    blockClass:
+      "border-status-error-border bg-status-error-bg text-status-error-text " +
+      "hover:border-status-error-dot/75",
+    badgeClass: "border-status-error-border bg-status-error-bg text-status-error-text",
     dotClass: "bg-status-error-dot",
   },
   missed: {

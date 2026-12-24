@@ -26,6 +26,7 @@
     isDifferentTimeZone,
     jobStateTone,
     missingTargetsNotice,
+    resolveSlotFailureReason,
     slotDisplayState,
     slotDurationSeconds as computeSlotDurationSeconds,
     type ProjectScheduleOption,
@@ -80,6 +81,15 @@
   const jobs = $derived(detail.jobs);
   const displayState = $derived(slotDisplayState(slot));
   const visual = $derived(SLOT_STATE_VISUALS[displayState]);
+  const failureReason = $derived(resolveSlotFailureReason(detail));
+  const showFailureBanner = $derived(failureReason !== null || displayState === "failed");
+  const failureBannerTitle = $derived(
+    displayState === "failed"
+      ? "Run failed"
+      : displayState === "crashed"
+        ? "Crash detected"
+        : "Run cancelled",
+  );
   const slotDurationSeconds = $derived(computeSlotDurationSeconds(slot.startsAt, slot.endsAt));
   const projectOption = $derived(
     projects.find((candidate) => candidate.publicId === slot.projectPublicId),
@@ -225,6 +235,27 @@
       Close
     </a>
   </div>
+
+  {#if showFailureBanner}
+    <AlertBanner tone="error" title={failureBannerTitle}>
+      {#if failureReason}
+        <p class="font-mono text-xs break-words">{failureReason}</p>
+      {:else}
+        <p class="text-xs">
+          This run failed without a recorded failure reason.
+          {#if runIdForLinks}
+            <a
+              href={`/runs/${runIdForLinks}`}
+              class="ml-1 font-mono font-medium text-fg-primary underline underline-offset-2
+                     hover:text-accent-hover"
+            >
+              Open run #{runIdForLinks}
+            </a>
+          {/if}
+        </p>
+      {/if}
+    </AlertBanner>
+  {/if}
 
   <nav aria-label="Related views" class="flex flex-wrap items-center gap-2">
     <Button href={projectHref} variant="secondary" size="sm" class="min-h-9 bg-surface-elevated">
