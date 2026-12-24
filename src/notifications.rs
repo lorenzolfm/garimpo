@@ -375,6 +375,205 @@ pub struct Delivery {
     pub cipher: std::sync::Arc<seal::Cipher>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeliveryKind {
+    RunNotification,
+    WorkerGateAlert,
+}
+
+impl DeliveryKind {
+    const fn invalid_channel_message(self) -> &'static str {
+        match self {
+            Self::RunNotification => "dropping notification with invalid channel_id",
+            Self::WorkerGateAlert => "dropping worker gate alert with invalid channel_id",
+        }
+    }
+
+    const fn channel_deleted_message(self) -> &'static str {
+        match self {
+            Self::RunNotification => "channel deleted before delivery status could be recorded",
+            Self::WorkerGateAlert => {
+                "channel deleted before worker gate alert delivery status could be recorded"
+            },
+        }
+    }
+}
+
+enum OutboxDelivery {
+    RunNotification(features::notifications::DeliverNotification),
+    WorkerGateAlert(features::notifications::DeliverWorkerGateAlert),
+}
+
+impl OutboxDelivery {
+    const fn kind(&self) -> DeliveryKind {
+        match self {
+            Self::RunNotification(_) => DeliveryKind::RunNotification,
+            Self::WorkerGateAlert(_) => DeliveryKind::WorkerGateAlert,
+        }
+    }
+
+    const fn channel_id(&self) -> i64 {
+        match self {
+            Self::RunNotification(message) => message.channel_id,
+            Self::WorkerGateAlert(message) => message.channel_id,
+        }
+    }
+
+    fn log_unconfigured(&self, id: database::queries::outbox::MessageId) {
+        match self {
+            Self::RunNotification(message) => {
+                let text =
+                    "skipping notification delivery because notifications client is not configured";
+                tracing::warn!(
+                    outbox_id = *id,
+                    channel_id = message.channel_id,
+                    run_id = message.run_id,
+                    "{text}"
+                );
+            },
+            Self::WorkerGateAlert(message) => {
+                let text = concat!(
+                    "skipping worker gate alert delivery ",
+                    "because notifications client is not configured",
+                );
+                tracing::warn!(
+                    outbox_id = *id,
+                    channel_id = message.channel_id,
+                    worker_id = message.worker_id,
+                    "{text}"
+                );
+            },
+        }
+    }
+}
+
+fn run_notification_payload(
+    event: features::notifications::NotificationEvent,
+    run_ctx: database::queries::notifications::RunNotificationContext,
+) -> features::notifications::DeliveryPayload {
+    features::notifications::DeliveryPayload {
+        event,
+        project_slug: run_ctx.project_slug.as_str().to_owned(),
+        repository: format!("{}/{}", run_ctx.github_owner.as_str(), run_ctx.github_repo.as_str()),
+        run_id: Some(run_ctx.run_id),
+        ref_name: run_ctx.ref_name.as_str().to_owned(),
+        head_sha: run_ctx.head_sha.as_str().to_owned(),
+        trigger_event: run_ctx.trigger_event.as_str().to_owned(),
+        actor: run_ctx.actor.as_str().to_owned(),
+        failed_jobs: run_ctx.failed_jobs,
+        crashed_jobs: run_ctx.crashed_jobs,
+    }
+}
+
+fn classify_delivery_result(
+    result: features::notifications::DeliveryResult,
+) -> (database::queries::notifications::DeliveryOutcome, Option<String>) {
+    let retry_error = match &result {
+        features::notifications::DeliveryResult::TransientFailure { message, .. } => {
+            Some(message.clone())
+        },
+        features::notifications::DeliveryResult::Succeeded { .. }
+        | features::notifications::DeliveryResult::PermanentFailure { .. } => None,
+    };
+    (result.into_outcome(), retry_error)
+}
+
+async fn deliver_outbox(
+    context: crate::outbox::Context,
+    id: database::queries::outbox::MessageId,
+    delivery: OutboxDelivery,
+) -> Result<(), crate::outbox::Error> {
+    let Some(Delivery { client, cipher }) = context.notifications else {
+        delivery.log_unconfigured(id);
+        return Ok(());
+    };
+    let kind = delivery.kind();
+    let raw_channel_id = delivery.channel_id();
+    let Ok(channel_id) = database::types::NotificationChannelId::try_from(raw_channel_id) else {
+        let message = kind.invalid_channel_message();
+        tracing::warn!(outbox_id = *id, channel_id = raw_channel_id, "{message}");
+        return Ok(());
+    };
+    let run_id = match &delivery {
+        OutboxDelivery::RunNotification(message) => {
+            let Ok(run_id) = database::types::RunId::try_from(message.run_id) else {
+                return Ok(());
+            };
+            Some(run_id)
+        },
+        OutboxDelivery::WorkerGateAlert(_) => None,
+    };
+    let pool = context.database.pool();
+    let loaded = pool
+        .read(async move |connection| {
+            let found = database::queries::notifications::get_stored_notification_channel_by_id(
+                connection, channel_id,
+            )
+            .await?;
+            let database::queries::notifications::GetStoredNotificationChannelOutcome::Found(
+                channel,
+            ) = found
+            else {
+                return Ok(None);
+            };
+            if !channel.enabled {
+                return Ok(None);
+            }
+            let Some(run_id) = run_id else {
+                return Ok(Some((channel, None)));
+            };
+            let run_ctx =
+                database::queries::notifications::load_run_notification_context(connection, run_id)
+                    .await?;
+            match run_ctx {
+                database::queries::notifications::RunNotificationContextOutcome::Found(ctx) => {
+                    Ok(Some((channel, Some(ctx))))
+                },
+                database::queries::notifications::RunNotificationContextOutcome::NotFound => {
+                    Ok(None)
+                },
+            }
+        })
+        .await?;
+    let Some((channel, run_ctx)) = loaded else {
+        return Ok(());
+    };
+    let target = features::notifications::decrypt_delivery_target(&cipher, &channel.target)?;
+    let result = match (delivery, run_ctx) {
+        (OutboxDelivery::RunNotification(message), Some(run_ctx)) => {
+            let payload = run_notification_payload(message.event, *run_ctx);
+            features::notifications::NotificationSender::deliver(&*client, &target, &payload).await
+        },
+        (OutboxDelivery::WorkerGateAlert(message), None) => {
+            client.deliver_worker_gate_alert(&target, &message).await
+        },
+        (OutboxDelivery::RunNotification(_), None)
+        | (OutboxDelivery::WorkerGateAlert(_), Some(_)) => {
+            unreachable!("run notification context presence matches delivery kind")
+        },
+    };
+    let (outcome, retry_error) = classify_delivery_result(result);
+    let recorded = pool
+        .write(async move |connection| {
+            database::queries::notifications::record_notification_delivery(
+                connection, channel_id, &outcome,
+            )
+            .await
+        })
+        .await?;
+    match recorded {
+        database::queries::notifications::RecordNotificationDeliveryOutcome::Recorded => {},
+        database::queries::notifications::RecordNotificationDeliveryOutcome::NotFound => {
+            let message = kind.channel_deleted_message();
+            tracing::debug!(channel_id = *channel_id, "{message}");
+        },
+    }
+    if let Some(error) = retry_error {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl crate::outbox::Outside for features::notifications::DeliverNotification {
     const TRANSACTIONS: database::Budget = database::Budget::of(2);
 
@@ -384,109 +583,7 @@ impl crate::outbox::Outside for features::notifications::DeliverNotification {
         message: Self,
     ) -> Result<(), crate::outbox::Error> {
         tracing::Span::current().record("run_id", message.run_id);
-        let Some(Delivery { client, cipher }) = context.notifications else {
-            tracing::warn!(
-                outbox_id = *id,
-                channel_id = message.channel_id,
-                run_id = message.run_id,
-                "skipping notification delivery because notifications client is not configured"
-            );
-            return Ok(());
-        };
-        let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
-        else {
-            tracing::warn!(
-                outbox_id = *id,
-                channel_id = message.channel_id,
-                "dropping worker gate alert with invalid channel_id"
-            );
-            return Ok(());
-        };
-        let Ok(run_id) = database::types::RunId::try_from(message.run_id) else {
-            return Ok(());
-        };
-        let pool = context.database.pool();
-        let loaded = pool
-            .read(async move |connection| {
-                let channel =
-                    database::queries::notifications::get_stored_notification_channel_by_id(
-                        connection, channel_id,
-                    )
-                    .await?;
-                let database::queries::notifications::GetStoredNotificationChannelOutcome::Found(
-                    channel,
-                ) = channel
-                else {
-                    return Ok(None);
-                };
-                if !channel.enabled {
-                    return Ok(None);
-                }
-                let run_ctx = database::queries::notifications::load_run_notification_context(
-                    connection, run_id,
-                )
-                .await?;
-                match run_ctx {
-                    database::queries::notifications::RunNotificationContextOutcome::Found(ctx) => {
-                        Ok(Some((channel, ctx)))
-                    },
-                    database::queries::notifications::RunNotificationContextOutcome::NotFound => {
-                        Ok(None)
-                    },
-                }
-            })
-            .await?;
-        let Some((channel, run_ctx)) = loaded else {
-            return Ok(());
-        };
-        let target = features::notifications::decrypt_delivery_target(&cipher, &channel.target)?;
-        let payload = features::notifications::DeliveryPayload {
-            event: message.event,
-            project_slug: run_ctx.project_slug.as_str().to_owned(),
-            repository: format!(
-                "{}/{}",
-                run_ctx.github_owner.as_str(),
-                run_ctx.github_repo.as_str()
-            ),
-            run_id: Some(run_ctx.run_id),
-            ref_name: run_ctx.ref_name.as_str().to_owned(),
-            head_sha: run_ctx.head_sha.as_str().to_owned(),
-            trigger_event: run_ctx.trigger_event.as_str().to_owned(),
-            actor: run_ctx.actor.as_str().to_owned(),
-            failed_jobs: run_ctx.failed_jobs,
-            crashed_jobs: run_ctx.crashed_jobs,
-        };
-        let result =
-            features::notifications::NotificationSender::deliver(&*client, &target, &payload).await;
-        let retry_error = match &result {
-            features::notifications::DeliveryResult::TransientFailure { message, .. } => {
-                Some(message.clone())
-            },
-            features::notifications::DeliveryResult::Succeeded { .. }
-            | features::notifications::DeliveryResult::PermanentFailure { .. } => None,
-        };
-        let outcome = result.into_outcome();
-        let recorded = pool
-            .write(async move |connection| {
-                database::queries::notifications::record_notification_delivery(
-                    connection, channel_id, &outcome,
-                )
-                .await
-            })
-            .await?;
-        match recorded {
-            database::queries::notifications::RecordNotificationDeliveryOutcome::Recorded => {},
-            database::queries::notifications::RecordNotificationDeliveryOutcome::NotFound => {
-                tracing::debug!(
-                    channel_id = *channel_id,
-                    "channel deleted before delivery status could be recorded"
-                );
-            },
-        }
-        if let Some(error) = retry_error {
-            return Err(error.into());
-        }
-        Ok(())
+        deliver_outbox(context, id, OutboxDelivery::RunNotification(message)).await
     }
 }
 
@@ -498,74 +595,7 @@ impl crate::outbox::Outside for features::notifications::DeliverWorkerGateAlert 
         id: database::queries::outbox::MessageId,
         message: Self,
     ) -> Result<(), crate::outbox::Error> {
-        let Some(Delivery { client, cipher }) = context.notifications else {
-            tracing::warn!(
-                outbox_id = *id,
-                channel_id = message.channel_id,
-                worker_id = message.worker_id,
-                "skipping worker gate alert delivery because notifications client is not configured"
-            );
-            return Ok(());
-        };
-        let Ok(channel_id) = database::types::NotificationChannelId::try_from(message.channel_id)
-        else {
-            tracing::warn!(
-                outbox_id = *id,
-                channel_id = message.channel_id,
-                "dropping worker gate alert with invalid channel_id"
-            );
-            return Ok(());
-        };
-        let pool = context.database.pool();
-        let channel = pool
-            .read(async move |connection| {
-                let found =
-                    database::queries::notifications::get_stored_notification_channel_by_id(
-                        connection, channel_id,
-                    )
-                    .await?;
-                match found {
-                    database::queries::notifications::GetStoredNotificationChannelOutcome::Found(
-                        channel,
-                    ) if channel.enabled => Ok(Some(channel)),
-                    _ => Ok(None),
-                }
-            })
-            .await?;
-        let Some(channel) = channel else {
-            return Ok(());
-        };
-        let target = features::notifications::decrypt_delivery_target(&cipher, &channel.target)?;
-        let result = client.deliver_worker_gate_alert(&target, &message).await;
-        let retry_error = match &result {
-            features::notifications::DeliveryResult::TransientFailure { message, .. } => {
-                Some(message.clone())
-            },
-            features::notifications::DeliveryResult::Succeeded { .. }
-            | features::notifications::DeliveryResult::PermanentFailure { .. } => None,
-        };
-        let outcome = result.into_outcome();
-        let recorded = pool
-            .write(async move |connection| {
-                database::queries::notifications::record_notification_delivery(
-                    connection, channel_id, &outcome,
-                )
-                .await
-            })
-            .await?;
-        match recorded {
-            database::queries::notifications::RecordNotificationDeliveryOutcome::Recorded => {},
-            database::queries::notifications::RecordNotificationDeliveryOutcome::NotFound => {
-                tracing::debug!(
-                    channel_id = *channel_id,
-                    "channel deleted before worker gate alert delivery status could be recorded"
-                );
-            },
-        }
-        if let Some(error) = retry_error {
-            return Err(error.into());
-        }
-        Ok(())
+        deliver_outbox(context, id, OutboxDelivery::WorkerGateAlert(message)).await
     }
 }
 
@@ -1139,5 +1169,84 @@ mod tests {
         assert_eq!(parsed["gate_reason"], serde_json::json!("root disk at 85%, limit 85%"));
         assert_eq!(parsed["disk_free_mib"], serde_json::json!(68_000));
         assert_eq!(parsed["machines_url"], serde_json::json!("https://ci.example.com/machines"));
+    }
+
+    #[test]
+    fn classify_delivery_result_extracts_retry_only_for_transient_failures() {
+        let (succeeded_outcome, succeeded_retry) = crate::notifications::classify_delivery_result(
+            features::notifications::DeliveryResult::Succeeded { http_status: status(204) },
+        );
+        assert_eq!(
+            succeeded_outcome,
+            database::queries::notifications::DeliveryOutcome::Succeeded {
+                http_status: status(204),
+            }
+        );
+        assert_eq!(succeeded_retry, None);
+
+        let (permanent_outcome, permanent_retry) = crate::notifications::classify_delivery_result(
+            features::notifications::DeliveryResult::PermanentFailure {
+                http_status: Some(status(400)),
+                message: "HTTP 400: bad payload".to_owned(),
+            },
+        );
+        assert_eq!(
+            permanent_outcome,
+            database::queries::notifications::DeliveryOutcome::Failed {
+                http_status: Some(status(400)),
+                error: "HTTP 400: bad payload".to_owned(),
+            }
+        );
+        assert_eq!(permanent_retry, None);
+
+        let (transient_outcome, transient_retry) = crate::notifications::classify_delivery_result(
+            features::notifications::DeliveryResult::TransientFailure {
+                http_status: Some(status(503)),
+                message: "HTTP 503: upstream busy".to_owned(),
+            },
+        );
+        assert_eq!(
+            transient_outcome,
+            database::queries::notifications::DeliveryOutcome::Failed {
+                http_status: Some(status(503)),
+                error: "HTTP 503: upstream busy".to_owned(),
+            }
+        );
+        assert_eq!(transient_retry.as_deref(), Some("HTTP 503: upstream busy"));
+
+        let (timeout_outcome, timeout_retry) = crate::notifications::classify_delivery_result(
+            features::notifications::DeliveryResult::TransientFailure {
+                http_status: None,
+                message: "delivery timed out after 5s".to_owned(),
+            },
+        );
+        assert_eq!(
+            timeout_outcome,
+            database::queries::notifications::DeliveryOutcome::Failed {
+                http_status: None,
+                error: "delivery timed out after 5s".to_owned(),
+            }
+        );
+        assert_eq!(timeout_retry.as_deref(), Some("delivery timed out after 5s"));
+    }
+
+    #[test]
+    fn delivery_kind_log_messages_match_delivery_kind() {
+        assert_eq!(
+            crate::notifications::DeliveryKind::RunNotification.invalid_channel_message(),
+            "dropping notification with invalid channel_id"
+        );
+        assert_eq!(
+            crate::notifications::DeliveryKind::WorkerGateAlert.invalid_channel_message(),
+            "dropping worker gate alert with invalid channel_id"
+        );
+        assert_eq!(
+            crate::notifications::DeliveryKind::RunNotification.channel_deleted_message(),
+            "channel deleted before delivery status could be recorded"
+        );
+        assert_eq!(
+            crate::notifications::DeliveryKind::WorkerGateAlert.channel_deleted_message(),
+            "channel deleted before worker gate alert delivery status could be recorded"
+        );
     }
 }
