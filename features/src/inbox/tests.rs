@@ -231,6 +231,13 @@ fn an_insight_that_repeats_a_finding_follows_it() {
     assert_eq!((muted.len(), muted[0].members.len()), (1, 2));
     assert_eq!(muted[0].tray(), crate::inbox::item::Tray::Done);
     assert_eq!(muted[0].grade, high);
+    let choice = crate::inbox::item::Choice { grade: low, ruled_then: high };
+    let chosen = crate::inbox::item::Item {
+        choice: Some(choice),
+        ..finding(1, low, crate::inbox::item::State::Held)
+    };
+    let together = crate::inbox::view::rows(vec![chosen, repeats()]);
+    assert!(together[0].members.iter().all(|item| item.choice == Some(choice)));
     let filed = crate::inbox::item::Item {
         state: crate::inbox::item::State::Filed,
         issue_url: Some("https://github.com/acme/web/issues/1".to_owned()),

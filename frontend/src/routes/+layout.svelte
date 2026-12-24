@@ -2,7 +2,7 @@
   import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
   import { Button, TextInput } from "$lib/components/ui";
-  import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText } from "$lib/inbox";
+  import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText, isAway } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
   import {
     createKeyboardShortcutRouter,
@@ -380,15 +380,33 @@
     if (!isAuthenticated) {
       return;
     }
+    // Each request keeps the admin session alive, so a page that nobody uses must stop asking.
+    let lastActiveAt = Date.now();
     const refresh = () => {
-      if (document.visibilityState === "visible") {
+      if (document.visibilityState === "visible" && !isAway(lastActiveAt, Date.now())) {
         void invalidate(ACT_NOW_KEY).catch((caught) => {
           console.error("Refreshing the Act now count failed:", caught);
         });
       }
     };
+    const noteActivity = () => {
+      const wasAway = isAway(lastActiveAt, Date.now());
+      lastActiveAt = Date.now();
+      if (wasAway) {
+        refresh();
+      }
+    };
+    const activities = ["pointerdown", "pointermove", "keydown", "wheel"] as const;
+    for (const activity of activities) {
+      window.addEventListener(activity, noteActivity, { passive: true });
+    }
     const timer = setInterval(refresh, ACT_NOW_REFRESH_MS);
-    return () => clearInterval(timer);
+    return () => {
+      clearInterval(timer);
+      for (const activity of activities) {
+        window.removeEventListener(activity, noteActivity);
+      }
+    };
   });
 
   function handleWindowKeydown(event: KeyboardEvent) {

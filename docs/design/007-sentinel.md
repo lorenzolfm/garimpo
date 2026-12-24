@@ -457,7 +457,8 @@ can write that.
 | 11 | Any other with severity `warning` | Medium | Medium |
 
 - **Now** means that the probe saw it in one of its last 3 sweeps, and that Grafana didn't say that the
-  alert ended. A finding that stopped is never Critical.
+  alert ended. Missed sweeps aren't counted for a finding that is muted or whose issue is closed, so
+  there it means the last 3 hours. A finding that stopped is never Critical.
 - **About a backup**, **a disk**, **down** and so on are matched by whole words in the names of the
   probe and the alert, and by known Kubernetes metrics in the query. `CrashLoopBackOff` in the
   `reason` label is a crash loop.
@@ -485,7 +486,8 @@ The time runs from the first member, and rows don't chain: a finding that shares
 and a workload with another joins only the first. Two subjects of one probe aren't enough, because a
 slow probe sweeps once an hour and unrelated problems often start in the same sweep.
 
-A finding starts when Sentinel first saw it, or saw it again after it was gone for 3 sweeps or a day.
+A finding starts when Sentinel first saw it, or saw it again after it was gone for 3 sweeps or a day,
+or for 3 hours when it is muted or its issue is closed.
 An alert starts when Grafana says that it did. Garimpo can't tell apart problems that began before the
 first sweep of a probe, so on a new installation they can share a row.
 

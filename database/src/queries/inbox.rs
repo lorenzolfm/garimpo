@@ -20,6 +20,8 @@ pub enum Part {
 }
 
 impl Part {
+    pub const ALL: [Self; 2] = [Self::Active, Self::Finished];
+
     #[must_use]
     pub const fn rows_max(self) -> std::num::NonZeroU16 {
         match self {

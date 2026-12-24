@@ -75,6 +75,8 @@
   <ul aria-label={group.name} class="border-t border-border-subtle">
     {#each group.rows as row (rowKey(row))}
       <InboxRow {row} {now} {gradeAction} />
+    {:else}
+      <li class="px-4 py-3 text-sm text-fg-secondary">Nothing from this group is here.</li>
     {/each}
   </ul>
   {#if showAllHref && group.rowsTotal > group.rows.length}

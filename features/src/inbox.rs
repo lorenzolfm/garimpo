@@ -46,17 +46,13 @@ fn put_together(
     }
 }
 
-async fn load(
-    pool: &database::Pool,
-    scope: sources::Scope,
-) -> Result<(Everything, bool), database::Error> {
+async fn load(pool: &database::Pool) -> Result<(Everything, bool), database::Error> {
     let findings = pool.read(async move |connection| {
         let paused = database::queries::sentinel::control(connection).await?.paused();
-        Ok((sources::findings(connection, scope).await?, paused))
+        Ok((sources::findings(connection).await?, paused))
     });
-    let insights = pool.read(async move |connection| sources::insights(connection, scope).await);
-    let suggestions =
-        pool.read(async move |connection| sources::suggestions(connection, scope).await);
+    let insights = pool.read(async move |connection| sources::insights(connection).await);
+    let suggestions = pool.read(async move |connection| sources::suggestions(connection).await);
     let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
     let paused = findings.as_ref().is_ok_and(|(_, paused)| *paused);
     let everything = put_together([
@@ -68,7 +64,7 @@ async fn load(
 }
 
 pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, database::Error> {
-    let (everything, paused) = load(pool, sources::Scope::Everything).await?;
+    let (everything, paused) = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(Inbox {
         view: view::view(&rows, query, everything.read_at),
@@ -85,7 +81,7 @@ pub struct ActNow {
 }
 
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
-    let (everything, _) = load(pool, sources::Scope::Active).await?;
+    let (everything, _) = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(ActNow {
         rows: u32::try_from(view::act_now(&rows).len()).unwrap_or(u32::MAX),
@@ -139,8 +135,21 @@ async fn find(
     })
 }
 
-fn pick(items: Vec<item::Item>, id: &item::ItemId) -> Option<item::Item> {
-    view::rows(items).into_iter().flat_map(|row| row.members).find(|item| item.id == *id)
+struct Picked {
+    item: item::Item,
+    follows: Option<database::queries::inbox::Item>,
+}
+
+fn pick(items: Vec<item::Item>, id: &item::ItemId) -> Option<Picked> {
+    let row = view::rows(items).into_iter().find(|row| row.has(|item| item.id == *id))?;
+    let follows = row.members.iter().find_map(|member| match &member.id {
+        item::ItemId::Finding(fingerprint) if member.id != *id => {
+            Some(database::queries::inbox::Item::Finding(fingerprint.clone()))
+        },
+        item::ItemId::Finding(_) | item::ItemId::Insight(_) | item::ItemId::Suggestion(_) => None,
+    });
+    let item = row.members.into_iter().find(|member| member.id == *id)?;
+    Some(Picked { item, follows })
 }
 
 pub async fn set_grade(
@@ -155,15 +164,15 @@ pub async fn set_grade(
         let Some(before) = pick(items, &id) else { return Ok(SetGradeOutcome::NotFound) };
         database::queries::inbox::insert_regrade(
             connection,
-            &stored,
-            item::to_db(before.ruled.grade),
+            before.follows.as_ref().unwrap_or(&stored),
+            item::to_db(before.item.ruled.grade),
             chosen.map(item::to_db),
         )
         .await?;
         let after = find(connection, &id).await?.and_then(|(_, items)| pick(items, &id));
-        Ok(after.map_or(SetGradeOutcome::NotFound, |item| SetGradeOutcome::Set {
-            grade: item.grade,
-            reason: item.reason,
+        Ok(after.map_or(SetGradeOutcome::NotFound, |after| SetGradeOutcome::Set {
+            grade: after.item.grade,
+            reason: after.item.reason,
         }))
     })
     .await

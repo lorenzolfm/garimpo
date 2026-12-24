@@ -1,4 +1,10 @@
 const GONE_AFTER: time::Duration = time::Duration::days(1);
+const UNCOUNTED_GONE_AFTER: time::Duration = time::Duration::hours(3);
+
+const _: () = assert!(
+    UNCOUNTED_GONE_AFTER.whole_minutes()
+        >= 3 * crate::sentinel::suggestions::SLOW_SWEEP_EVERY.whole_minutes()
+);
 
 type Fingerprint = database::types::sentinel::SentinelFingerprint;
 
@@ -7,24 +13,6 @@ pub struct Loaded {
     pub items: Vec<crate::inbox::item::Item>,
     pub is_cut: bool,
     pub read_at: time::OffsetDateTime,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Scope {
-    Active,
-    Everything,
-}
-
-impl Scope {
-    fn parts(self) -> Vec<database::queries::inbox::Part> {
-        match self {
-            Self::Active => vec![database::queries::inbox::Part::Active],
-            Self::Everything => vec![
-                database::queries::inbox::Part::Active,
-                database::queries::inbox::Part::Finished,
-            ],
-        }
-    }
 }
 
 pub(super) struct Projects(Vec<database::queries::inbox::ProjectName>);
@@ -86,6 +74,27 @@ fn goal_of_finding(finding: &sentinel::finding::Finding) -> crate::inbox::item::
             }
         },
     }
+}
+
+const fn counts_missed_sweeps(state: database::types::sentinel::SentinelFindingState) -> bool {
+    match state {
+        database::types::sentinel::SentinelFindingState::Held
+        | database::types::sentinel::SentinelFindingState::Open
+        | database::types::sentinel::SentinelFindingState::Quiet => true,
+        database::types::sentinel::SentinelFindingState::Muted
+        | database::types::sentinel::SentinelFindingState::ClosedCompleted
+        | database::types::sentinel::SentinelFindingState::ClosedNotPlanned => false,
+    }
+}
+
+fn is_finding_now(
+    row: &database::queries::sentinel::SentinelFinding,
+    finding: &sentinel::finding::Finding,
+    now: time::OffsetDateTime,
+) -> bool {
+    let absent = u32::try_from(*row.absent_sweeps).unwrap_or(u32::MAX);
+    let is_recent = counts_missed_sweeps(row.state) || now - row.last_seen <= UNCOUNTED_GONE_AFTER;
+    is_recent && sentinel::grade::is_now(finding.evidence(), absent)
 }
 
 fn state_of_finding(
@@ -168,8 +177,7 @@ fn item_of_finding(
     finding: sentinel::finding::Finding,
     around: &Around,
 ) -> crate::inbox::item::Item {
-    let absent = u32::try_from(*row.absent_sweeps).unwrap_or(u32::MAX);
-    let is_now = sentinel::grade::is_now(finding.evidence(), absent);
+    let is_now = is_finding_now(row, &finding, around.now);
     let came_back = around
         .completed
         .get(&row.fingerprint)
@@ -260,11 +268,10 @@ pub(super) async fn finding_items(
 
 pub(super) async fn findings(
     connection: &mut database::ReadConnection<'_>,
-    scope: Scope,
 ) -> Result<Loaded, database::Error> {
     let mut rows = Vec::new();
     let mut is_cut = false;
-    for part in scope.parts() {
+    for part in database::queries::inbox::Part::ALL {
         let page = database::queries::inbox::findings(connection, part).await?;
         is_cut |= page.more_after().is_some();
         rows.extend(page.into_rows());
@@ -433,11 +440,10 @@ pub(super) async fn insight_items(
 
 pub(super) async fn insights(
     connection: &mut database::ReadConnection<'_>,
-    scope: Scope,
 ) -> Result<Loaded, database::Error> {
     let mut rows = Vec::new();
     let mut is_cut = false;
-    for part in scope.parts() {
+    for part in database::queries::inbox::Part::ALL {
         let page = database::queries::insights::list_for_inbox(connection, part).await?;
         is_cut |= page.more_after().is_some();
         rows.extend(page.into_rows());
@@ -559,11 +565,10 @@ pub(super) async fn suggestion_items(
 
 pub(super) async fn suggestions(
     connection: &mut database::ReadConnection<'_>,
-    scope: Scope,
 ) -> Result<Loaded, database::Error> {
     let mut rows = Vec::new();
     let mut is_cut = false;
-    for part in scope.parts() {
+    for part in database::queries::inbox::Part::ALL {
         let states: Vec<_> = database::types::loops::SuggestionState::ALL
             .iter()
             .copied()

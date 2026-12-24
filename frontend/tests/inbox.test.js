@@ -376,6 +376,12 @@ describe("inbox page", () => {
     assert.match(searched, /Clear the search and the filters/);
   });
 
+  it("says so when an open group has nothing in the tray", async () => {
+    inbox.groups = [group("reliability", "Reliability", [])];
+    const { body } = await visit("/inbox?tray=snoozed&group=reliability");
+    assert.match(body, /Nothing from this group is here/);
+  });
+
   it("doesn't call the inbox empty while a source is missing", async () => {
     inbox.groups = [];
     inbox.missing = [proto.InboxKind.INSIGHT, proto.InboxKind.SUGGESTION];
@@ -484,6 +490,17 @@ describe("inbox helpers", () => {
     assert.equal(lib.openForText("2026-12-24T11:59:30Z", now), "less than a minute");
     assert.equal(lib.openForText("2026-12-24T09:00:00Z", now), "3 h");
     assert.equal(lib.openForText("2026-12-22T09:30:00Z", now), "2 d 2 h");
+  });
+
+  it("says when something last happened", () => {
+    const now = Date.parse("2026-12-24T12:00:00Z");
+    assert.equal(lib.activityText("2026-12-24T11:59:30Z", now), "just now");
+    assert.equal(lib.activityText("2026-12-24T09:00:00Z", now), "3 h ago");
+  });
+
+  it("takes a person as away after five minutes without input", () => {
+    assert.equal(lib.isAway(0, lib.AWAY_AFTER_MS - 1), false);
+    assert.equal(lib.isAway(0, lib.AWAY_AFTER_MS), true);
   });
 
   it("says since when in the viewer's zone, with the day when it isn't today", () => {

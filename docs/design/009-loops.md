@@ -204,7 +204,7 @@ A held finding that nobody acted on, and that Sentinel hasn't seen for 24 hours,
 
 An insight that repeats a finding follows that finding until it has an issue of its own: it takes the
 finding's tray and grade, and shows inside the finding's row. So muting a finding also takes its
-insight out of the way.
+insight out of the way, and changing the grade of either changes the finding's.
 
 ### Grades
 
@@ -245,8 +245,10 @@ isn't hidden by an old "Low".
 Critical items in **Needs you** and **In flight** are pinned above everything in their own lane, the
 one that has been open for longest first. The lane ignores the search and the filters, so a filter
 that someone forgot can't hide an outage. The navigation shows how many rows it has on every page, and
-refreshes the number each minute. With none, the lane is one quiet line. When Sentinel is paused, or
-its findings can't be loaded, the page says so instead of claiming that all is well.
+refreshes the number each minute. It stops after 5 minutes without input, so an open page that nobody
+uses doesn't keep its session alive, and starts again at the next input. With none, the lane is one
+quiet line. When Sentinel is paused, or its findings can't be loaded, the page says so instead of
+claiming that all is well.
 
 ### Groups
 

@@ -5,6 +5,7 @@
   import {
     INBOX_GRADES,
     INBOX_KINDS,
+    activityText,
     itemHref,
     labelIn,
     openForText,
@@ -57,7 +58,7 @@
       {stateText(item)}
       {#if item.changedAt}
         <span class="text-fg-muted">
-          for <RelativeTime iso={item.changedAt} {now} text={openForText} />
+          (last activity <RelativeTime iso={item.changedAt} {now} text={activityText} />)
         </span>
       {/if}
       {#if item.issueUrl}

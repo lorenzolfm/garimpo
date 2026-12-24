@@ -50,6 +50,7 @@ export const SEARCH_MAX_LENGTH = 200;
 export const ROWS_PER_PAGE = 50;
 export const ACT_NOW_KEY = "garimpo:act-now";
 export const ACT_NOW_REFRESH_MS = 60_000;
+export const AWAY_AFTER_MS = 5 * 60_000;
 
 export interface InboxMemberView {
   kind: InboxKindName;
@@ -231,6 +232,11 @@ export function ageText(iso: string, now: number): string {
   return found ? `${Math.floor(seconds / found.seconds)} ${found.unit}` : "now";
 }
 
+export function activityText(iso: string, now: number): string {
+  const age = ageText(iso, now);
+  return age === "now" ? "just now" : `${age} ago`;
+}
+
 export function openForText(iso: string, now: number): string {
   const seconds = Math.max(0, Math.floor((now - Date.parse(iso)) / 1000));
   const days = Math.floor(seconds / 86_400);
@@ -305,6 +311,10 @@ export interface ActNowView {
 
 export function actNowText({ rows, isPartial }: ActNowView): string {
   return isPartial ? `at least ${rows} to act on now` : `${rows} to act on now`;
+}
+
+export function isAway(lastActiveAt: number, now: number): boolean {
+  return now - lastActiveAt >= AWAY_AFTER_MS;
 }
 
 export function nextRowIndex(key: string, current: number, count: number): number | null {

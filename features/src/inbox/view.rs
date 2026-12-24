@@ -87,7 +87,7 @@ impl Row {
             })
     }
 
-    fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
+    pub(super) fn has(&self, wanted: impl Fn(&crate::inbox::item::Item) -> bool) -> bool {
         self.members.iter().any(wanted)
     }
 }
@@ -142,6 +142,7 @@ fn follow_findings(items: Vec<crate::inbox::item::Item>) -> Vec<Vec<crate::inbox
         if item.issue_url.is_none() && item.state == crate::inbox::item::State::Suggested {
             item.state = finding.state;
             item.note.clone_from(&finding.note);
+            item.choice = finding.choice;
             item.grade = finding.grade;
             item.reason.clone_from(&finding.reason);
             together.push(item);

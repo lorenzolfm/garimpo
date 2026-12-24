@@ -217,6 +217,63 @@ async fn a_person_changes_a_grade_and_the_scorecard_counts_it() {
 }
 
 #[tokio::test]
+async fn grading_an_insight_that_follows_a_finding_grades_the_finding() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let insight = add_insight(&bench, "Site down", &format!("metrics:sentinel:{DOWN}")).await;
+    let low = crate::proto::InboxGrade::Low;
+    let lowered = set_grade(&bench, crate::proto::InboxKind::Insight, &insight, low).await.unwrap();
+    assert_eq!(lowered.grade(), low);
+    assert_eq!(count(&bench).await, (0, false));
+    let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
+    let members = &inbox.groups[0].rows[0].members;
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|item| item.grade() == low && item.chosen_grade() == low));
+    let sql = "SELECT count(*) FROM inbox_regrades WHERE finding_fingerprint = $1::text";
+    let kept: i64 = bench.client().query_one(sql, &[&DOWN]).await.unwrap().get(0);
+    assert_eq!(kept, 1);
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn a_closed_finding_that_nobody_sees_any_more_leaves_act_now() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    let close = "UPDATE sentinel_findings SET state = 'closed_completed', issue_repo = 'acme/elo',
+                     issue_number = 1, issue_url = 'https://github.com/acme/elo/issues/1',
+                     issue_created_at = now(), issue_updated_at = now()";
+    bench.client().execute(close, &[]).await.unwrap();
+    assert_eq!(count(&bench).await, (1, false), "it came back and its reopening is held");
+    let stop = "UPDATE sentinel_findings SET first_seen = now() - INTERVAL '9 days',
+                    last_seen = now() - INTERVAL '4 hours'";
+    bench.client().execute(stop, &[]).await.unwrap();
+    assert_eq!(count(&bench).await, (0, false));
+    let inbox = list(&bench, asks(crate::proto::InboxTray::Done)).await.unwrap();
+    assert_eq!((inbox.needs_you, inbox.act_now_total, inbox.done), (0, 0, 1));
+    let again = "UPDATE sentinel_findings SET last_seen = now()
+                 RETURNING active_since = last_seen";
+    let restarted: bool = bench.client().query_one(again, &[]).await.unwrap().get(0);
+    assert!(restarted, "missed sweeps of a closed finding aren't counted, so time decides");
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn act_now_counts_what_the_inbox_pins_when_a_followed_finding_is_muted() {
+    let bench = Box::pin(Bench::start()).await;
+    add_alert(&bench, DOWN, "PublicSiteDown").await;
+    add_insight(&bench, "Site down", &format!("metrics:sentinel:{DOWN}")).await;
+    let mute = "UPDATE sentinel_findings SET state = 'muted', hold_reason = NULL,
+                    mute_reason = 'known'";
+    bench.client().execute(mute, &[]).await.unwrap();
+    let file = "UPDATE insights SET github_issue_number = 7";
+    bench.client().execute(file, &[]).await.unwrap();
+    let inbox = list(&bench, asks(crate::proto::InboxTray::InFlight)).await.unwrap();
+    assert_eq!((inbox.in_flight, inbox.done, inbox.act_now_total), (1, 1, 1));
+    assert_eq!(count(&bench).await, (inbox.act_now_total, false));
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
 async fn a_finding_starts_again_after_three_sweeps_or_a_day_without_it() {
     let bench = Box::pin(Bench::start()).await;
     add_alert(&bench, DOWN, "PublicSiteDown").await;
