@@ -55,11 +55,11 @@ impl Bench {
         Ok(answer.into_inner())
     }
 
-    fn accepting(id: &str, name: &str) -> crate::proto::AcceptProbeRequest {
+    fn accepting(id: &str, name: &str, query: &str) -> crate::proto::AcceptProbeRequest {
         crate::proto::AcceptProbeRequest {
             proposal_public_id: id.to_owned(),
             name: name.to_owned(),
-            query: "sum(up)".to_owned(),
+            query: query.to_owned(),
             threshold: Some(limit(50.0)),
             window_seconds: 900,
             severity: crate::proto::ProjectProbeSeverity::High.into(),
@@ -70,8 +70,9 @@ impl Bench {
         &self,
         id: &str,
         name: &str,
+        query: &str,
     ) -> Result<crate::proto::AcceptProbeResponse, tonic::Status> {
-        let request = self.with_session(Self::accepting(id, name));
+        let request = self.with_session(Self::accepting(id, name, query));
         Ok(self.projects().await.accept_probe(request).await?.into_inner())
     }
 
@@ -263,18 +264,20 @@ async fn a_person_answers_each_proposed_probe_once() {
     let later = bench.try_probe(errors, "sum(up)", 1.0).await.unwrap_err();
     assert_eq!(later.code(), tonic::Code::Aborted, "{later:?}");
 
-    let anonymous = Bench::accepting(errors, "errors-rise");
+    let anonymous = Bench::accepting(errors, "errors-rise", "sum(up)");
     let anonymous = bench.projects().await.accept_probe(anonymous).await.unwrap_err();
     assert_eq!(anonymous.code(), tonic::Code::Unauthenticated);
     assert_eq!(bench.signals.count("SELECT count(*) FROM project_probes").await, 0);
-    let accepted = bench.accept(errors, "errors-rise").await.unwrap();
+    let broken = bench.accept(errors, "errors-rise", "up{job=\"a\"").await.unwrap_err();
+    assert_eq!(broken.code(), tonic::Code::InvalidArgument, "{broken:?}");
+    let accepted = bench.accept(errors, "errors-rise", "sum(up)").await.unwrap();
     assert_eq!(accepted.probe_name, "errors-rise");
-    let taken = bench.accept(queue, "errors-rise").await.unwrap_err();
+    let taken = bench.accept(queue, "errors-rise", "sum(up)").await.unwrap_err();
     assert_eq!(taken.code(), tonic::Code::AlreadyExists);
     let saved = "SELECT count(*) FROM project_probes WHERE enabled AND name = 'errors-rise'
-            AND query = 'sum(up)' AND threshold_value = 50 AND window_seconds = 900
-            AND severity = 'high'";
-    assert_eq!(bench.signals.count(saved).await, 1);
+            AND query LIKE 'sum({job=~\"%elo-signet%\", __name__=\"up\"})'
+            AND threshold_value = 50 AND window_seconds = 900 AND severity = 'high'";
+    assert_eq!(bench.signals.count(saved).await, 1, "it runs what a try showed");
 
     let silent = bench.reject(latency, " ").await.unwrap_err();
     assert_eq!(silent.code(), tonic::Code::InvalidArgument);
@@ -283,8 +286,8 @@ async fn a_person_answers_each_proposed_probe_once() {
     for again in [
         bench.reject(latency, reason).await,
         bench.reject(errors, reason).await,
-        bench.accept(latency, "latency").await.map(|_| ()),
-        bench.accept(errors, "errors").await.map(|_| ()),
+        bench.accept(latency, "latency", "sum(up)").await.map(|_| ()),
+        bench.accept(errors, "errors", "sum(up)").await.map(|_| ()),
         bench.try_probe(latency, "up", 1.0).await.map(|_| ()),
     ] {
         assert_eq!(again.unwrap_err().code(), tonic::Code::FailedPrecondition);
@@ -311,6 +314,16 @@ async fn a_person_answers_each_proposed_probe_once() {
     assert!(known.contains("errors-rise") && known.contains("queue-long"), "{prompt}");
     assert!(!known.contains("latency-high"), "{prompt}");
     assert!(rejected.contains("latency-high") && rejected.contains(reason), "{prompt}");
+
+    let disable = "UPDATE project_observability SET enabled = false
+            WHERE project_id = (SELECT id FROM projects WHERE slug = 'elo')";
+    assert_eq!(bench.signals.client.execute(disable, &[]).await.unwrap(), 1);
+    let unscoped = bench.accept(queue, "queue-long", "sum(up)").await.unwrap_err();
+    assert_eq!(unscoped.code(), tonic::Code::Aborted, "{unscoped:?}");
+    bench.accept(queue, "queue-long", &open[1].query).await.unwrap();
+    let as_proposed = "SELECT count(*) FROM project_probes JOIN probe_proposals USING (query)
+            WHERE project_probes.name = 'queue-long' AND probe_id = project_probes.id";
+    assert_eq!(bench.signals.count(as_proposed).await, 1);
     bench.signals.closer.close();
 }
 
@@ -338,6 +351,10 @@ async fn an_insight_shows_its_evidence_and_no_log_line_reaches_its_issue() {
                 crate::serve::analyses_tests::option("Roll back", &copied),
                 crate::serve::analyses_tests::option("Retry them", &copied),
             ]);
+            for option in insight["options"].as_array_mut().unwrap() {
+                option["summary"] = "Ask ops@example.com first.".into();
+                option["risk"] = "ops@example.com may be away.".into();
+            }
             investigated(&serde_json::json!([insight]))
         })
     });
@@ -370,6 +387,8 @@ async fn an_insight_shows_its_evidence_and_no_log_line_reaches_its_issue() {
     for option in &detail.options {
         assert!(option.issue_body.contains("[log line left out]"), "{}", option.issue_body);
         assert!(!option.issue_body.contains("@alice"), "{}", option.issue_body);
+        assert!(!option.issue_body.contains("example.com"), "{}", option.issue_body);
+        assert_eq!(option.issue_body.matches("<email>").count(), 3, "{}", option.issue_body);
         assert!(option.issue_body.contains("the log query is in garimpo"), "{}", option.issue_body);
     }
 

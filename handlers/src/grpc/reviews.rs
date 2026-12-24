@@ -355,6 +355,14 @@ fn already_decided(state: database::queries::analyses::ProposalState) -> tonic::
     tonic::Status::failed_precondition(format!("this probe is already {state}"))
 }
 
+fn refused(refusal: &features::signals::Refusal) -> tonic::Status {
+    if refusal.may_pass() {
+        tonic::Status::aborted(format!("{refusal}. Try it again in a moment."))
+    } else {
+        crate::grpc::analyses::invalid("query", refusal)
+    }
+}
+
 pub(super) fn tried(
     outcome: features::analyses::review::TryOutcome,
 ) -> Result<crate::proto::TryProbeResponse, tonic::Status> {
@@ -375,12 +383,7 @@ pub(super) fn tried(
         features::analyses::review::TryOutcome::Invalid(error) => {
             Err(crate::grpc::analyses::invalid("probe", error))
         },
-        features::analyses::review::TryOutcome::Refused(refusal) if refusal.may_pass() => {
-            Err(tonic::Status::aborted(format!("{refusal}. Try it again in a moment.")))
-        },
-        features::analyses::review::TryOutcome::Refused(refusal) => {
-            Err(crate::grpc::analyses::invalid("query", refusal))
-        },
+        features::analyses::review::TryOutcome::Refused(refusal) => Err(refused(&refusal)),
     }
 }
 
@@ -422,6 +425,10 @@ pub(super) fn accepted(
         features::analyses::review::AcceptOutcome::UnusableFeed(unusable) => {
             Err(tonic::Status::failed_precondition(unusable.to_string()))
         },
+        features::analyses::review::AcceptOutcome::Invalid(error) => {
+            Err(crate::grpc::analyses::invalid("query", error))
+        },
+        features::analyses::review::AcceptOutcome::Refused(refusal) => Err(refused(&refusal)),
     }
 }
 

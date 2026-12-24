@@ -2,15 +2,17 @@ pub const LABEL: &str = "garimpo-insight";
 
 struct Writer {
     is_public: bool,
+    clean: fn(&str) -> String,
 }
 
 impl Writer {
-    fn clean(&self, text: &str) -> String {
-        if self.is_public { sentinel::redact::mask_personal(text) } else { text.to_owned() }
+    fn new(is_public: bool) -> Self {
+        let clean = if is_public { sentinel::redact::mask_personal } else { str::to_owned };
+        Self { is_public, clean }
     }
 
     fn quiet(&self, text: &str) -> String {
-        crate::loops::brief::quiet(&self.clean(text))
+        crate::loops::brief::quiet(&(self.clean)(text))
     }
 
     fn signal(&self, cited: &database::queries::analyses::Evidence) -> String {
@@ -19,7 +21,7 @@ impl Writer {
             .as_ref()
             .filter(|series| !matches!(series.as_str(), "" | "{}"))
             .map_or_default(|series| {
-                format!(" of {}", sentinel::render::code(&self.clean(series)))
+                format!(" of {}", sentinel::render::code(&(self.clean)(series)))
             });
         let query = match cited.kind {
             database::types::observability::ProjectProbeKind::Logs => {
@@ -27,7 +29,7 @@ impl Writer {
             },
             database::types::observability::ProjectProbeKind::Metrics
             | database::types::observability::ProjectProbeKind::Traces => {
-                sentinel::render::code(&self.clean(&cited.query))
+                sentinel::render::code(&(self.clean)(&cited.query))
             },
         };
         format!(
@@ -77,7 +79,7 @@ pub fn draft(
     chosen: Option<usize>,
 ) -> crate::loops::brief::Draft {
     let insight = detail.insight();
-    let writer = Writer { is_public: is_public(detail) };
+    let writer = Writer::new(is_public(detail));
     let mut body = String::new();
     crate::loops::brief::section(&mut body, "What is happening", &writer.quiet(&insight.summary));
     if let Some(importance) = &insight.importance {
@@ -90,15 +92,15 @@ pub fn draft(
         },
         Some(chosen) => {
             let option = &detail.options[chosen];
-            let plan = writer.clean(&crate::loops::brief::plan(option));
+            let plan = crate::loops::brief::plan(option, writer.clean);
             crate::loops::brief::section(&mut body, "What to do", &plan);
             crate::loops::brief::section(&mut body, "Brief", &writer.quiet(&option.brief));
-            let others = crate::loops::brief::not_taken(&detail.options, chosen);
-            crate::loops::brief::section(&mut body, "Options not taken", &writer.clean(&others));
+            let others = crate::loops::brief::not_taken(&detail.options, chosen, writer.clean);
+            crate::loops::brief::section(&mut body, "Options not taken", &others);
         },
     }
     crate::loops::brief::section(&mut body, "Who says so", &author(detail));
-    let title = crate::loops::brief::titled(&writer.clean(insight.title.as_str()));
+    let title = crate::loops::brief::titled(&(writer.clean)(insight.title.as_str()));
     crate::loops::brief::Draft { title, body }
 }
 

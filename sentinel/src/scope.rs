@@ -283,7 +283,7 @@ mod tests {
             "sum by (pod) (a) / on (pod) group_left (node) b",
         ] {
             let scoped = metrics.scope(query, 604_800).unwrap();
-            assert!(metrics.scope(scoped.as_str(), 604_800).is_ok(), "{}", scoped.as_str());
+            assert_eq!(metrics.scope(scoped.as_str(), 604_800).unwrap(), scoped);
         }
     }
 }

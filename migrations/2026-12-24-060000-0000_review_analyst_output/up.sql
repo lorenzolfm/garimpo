@@ -43,6 +43,11 @@ BEGIN
     RAISE EXCEPTION 'a proposed probe is answered once'
       USING ERRCODE = 'check_violation', CONSTRAINT = 'probe_proposals_transitions';
   END IF;
+  IF OLD.decided_at IS NULL AND NEW.decided_at IS NOT NULL
+    AND NEW.reject_reason IS NULL AND NEW.probe_id IS NULL THEN
+    RAISE EXCEPTION 'an answer names the probe it made, or why there is none'
+      USING ERRCODE = 'check_violation', CONSTRAINT = 'probe_proposals_transitions';
+  END IF;
   RETURN NEW;
 END
 $$;

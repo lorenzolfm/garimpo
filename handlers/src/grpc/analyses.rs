@@ -822,6 +822,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
         let audit_body = serde_json::json!({
             "proposal_public_id": req.proposal_public_id,
             "query": req.query,
+            "threshold": crate::grpc::observability::threshold_audit(req.threshold.as_ref()),
             "window_seconds": req.window_seconds,
         });
         self.write(&metadata, "TryProbe", &audit_body, || async {
@@ -854,6 +855,7 @@ impl crate::grpc::whole::public::ProjectAnalysisService for ProjectAnalysis {
             "proposal_public_id": req.proposal_public_id,
             "name": req.name,
             "query": req.query,
+            "threshold": crate::grpc::observability::threshold_audit(req.threshold.as_ref()),
             "window_seconds": req.window_seconds,
             "severity": req.severity.as_str_name(),
         });

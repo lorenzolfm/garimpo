@@ -107,8 +107,8 @@ run, and no issue is filed, until a signed-in person presses the button.
 Each one shows what it watches and why, its query, and the last 7 days of data with the threshold on
 the chart and how often it would have fired. A link opens the same query in Grafana.
 
-- Edit the query, threshold or window, and **Try on the last 7 days** to see the week again. The query
-  stays inside the project's scope.
+- Edit the query, threshold or window, and **Try on the last 7 days** to see the week again. garimpo
+  keeps an edited query inside the project's scope, both when you try it and when you accept it.
 - **Accept** makes it a [project probe](observability.md#data-sources), which the next sweep runs.
 - **Reject** asks why. Later `observe` runs get the last 40 rejected probes with their reasons.
 
@@ -129,12 +129,13 @@ issue gets the label `garimpo-insight` and a link back. The text leaves out:
 | Log lines that the agent copied | Always |
 | Log queries, as they can quote a line | Always |
 | Personal details of known shapes | In a public repository |
-| Numbers from the project's database | In a public repository |
+| The cited queries of the project's database, with their numbers | In a public repository |
 
 To find copied log lines, garimpo reads again the logs and the CI job logs that the analysis read, and
 replaces each run of 5 or more of their words with `[log line left out]`. A shorter line counts from
 3 words. It does that before it stores the insight. When it can't read the logs again, the analysis goes
-back to the queue. An agent can still describe a line in other words, so read the text before you file it.
+back to the queue. An agent can still describe a line in other words, or write a number that it read in
+the database, so read the text before you file it.
 
 ### Did It Help?
 

@@ -190,7 +190,7 @@ goal, where to start, constraints, and how to tell that it is done. Don't invent
 index in evidence, from 0, and better is the direction that is an improvement, lower or higher. \
 garimpo reads it again after the work is done. It is null when no piece would show it, and always \
 when the insight only has database_evidence.
-- Report an insight only if someone should act on it. Don't repeat an insight that is already open.
+- Report an insight only if someone should act on it. Don't repeat one that the project already has.
 - An insight can become a public issue. Describe what a log says in your own words, and don't copy \
 its lines: garimpo cuts copied lines out. Don't write anything that names a customer.
 - Learn from the earlier insights, listed below. Don't report one again that a person dismissed, \
@@ -662,7 +662,7 @@ pub fn prompt(background: &Background) -> String {
         Task::Review | Task::Explain(_) => {
             listed(
                 &mut prompt,
-                "Insights that are already open:",
+                "Insights it already has, whose titles can't be used again:",
                 background.known.insight_titles.iter().map(|title| shown(title.as_str())),
             );
             listed(

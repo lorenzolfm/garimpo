@@ -180,6 +180,14 @@ pub(super) fn parse_severity(
     }
 }
 
+pub(super) fn threshold_audit(
+    raw: Option<&crate::grpc::whole::public::ProbeThreshold>,
+) -> Option<serde_json::Value> {
+    raw.map(
+        |raw| serde_json::json!({ "comparator": raw.comparator.as_str_name(), "value": raw.value }),
+    )
+}
+
 pub(super) fn parse_threshold(
     raw: Option<crate::grpc::whole::public::ProbeThreshold>,
 ) -> Result<Option<database::types::observability::ProbeThreshold>, tonic::Status> {
@@ -404,10 +412,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "kind": req.kind.as_str_name(),
             "feed_public_id": req.feed_public_id,
             "query": req.query,
-            "threshold": req.threshold.as_ref().map(|t| serde_json::json!({
-                "comparator": t.comparator.as_str_name(),
-                "value": t.value,
-            })),
+            "threshold": threshold_audit(req.threshold.as_ref()),
             "window_seconds": req.window_seconds,
             "severity": req.severity.as_str_name(),
             "enabled": req.enabled,

@@ -36,21 +36,42 @@ fn words(text: &str) -> Vec<Word> {
     words
 }
 
-fn phrase(words: &[Word]) -> Option<String> {
-    let is_telling = |word: &&Word| {
-        word.text.chars().count() >= LETTERS_MIN && word.text.chars().all(char::is_alphabetic)
-    };
-    if words.iter().filter(is_telling).count() < TELLING_WORDS_MIN {
-        return None;
-    }
+fn phrase(words: &[Word]) -> String {
     let words: Vec<&str> = words.iter().map(|word| word.text.as_str()).collect();
-    Some(words.join(" "))
+    words.join(" ")
 }
 
-fn written(words: &[Word]) -> Option<String> {
-    let (first, last) = (words.first()?, words.last()?);
-    let is_one_name = last.spaces_before - first.spaces_before < SPACES_MIN;
-    if is_one_name { None } else { phrase(words) }
+fn is_telling(words: &[Word]) -> bool {
+    let tells = |word: &&Word| {
+        word.text.chars().count() >= LETTERS_MIN && word.text.chars().all(char::is_alphabetic)
+    };
+    words.iter().filter(tells).count() >= TELLING_WORDS_MIN
+}
+
+fn is_one_name(words: &[Word]) -> bool {
+    let (Some(first), Some(last)) = (words.first(), words.last()) else {
+        unreachable!("a phrase has {LINE_WORDS_MIN} words or more");
+    };
+    last.spaces_before - first.spaces_before < SPACES_MIN
+}
+
+fn runs(
+    words: &[Word],
+    count: usize,
+    known: &std::collections::BTreeSet<String>,
+) -> Vec<std::ops::Range<usize>> {
+    assert!((LINE_WORDS_MIN..=PHRASE_WORDS).contains(&count));
+    let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
+    for (start, words) in words.windows(count).enumerate() {
+        if !known.contains(&phrase(words)) {
+            continue;
+        }
+        match runs.last_mut() {
+            Some(run) if run.end == start => run.end = start + 1,
+            Some(_) | None => runs.push(start..start + 1),
+        }
+    }
+    runs
 }
 
 #[derive(Debug, Default)]
@@ -66,7 +87,7 @@ impl Quotes {
         for text in texts {
             let words = words(text);
             for count in LINE_WORDS_MIN..=PHRASE_WORDS {
-                phrases.extend(words.windows(count).filter_map(written));
+                phrases.extend(words.windows(count).map(phrase));
             }
         }
         Self { written: phrases, quoted: std::collections::BTreeSet::new() }
@@ -86,9 +107,11 @@ impl Quotes {
         if words.len() < LINE_WORDS_MIN {
             return;
         }
-        for quoted in words.windows(words.len().min(PHRASE_WORDS)).filter_map(phrase) {
-            if self.written.contains(&quoted) {
-                self.quoted.insert(quoted);
+        let count = words.len().min(PHRASE_WORDS);
+        for run in runs(&words, count, &self.written) {
+            let copied = || words.windows(count).skip(run.start).take(run.len());
+            if copied().any(is_telling) {
+                self.quoted.extend(copied().map(phrase));
             }
         }
     }
@@ -101,9 +124,10 @@ impl Quotes {
         let words = words(text);
         let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
         for count in LINE_WORDS_MIN..=PHRASE_WORDS {
-            for found in words.windows(count) {
-                if written(found).is_some_and(|phrase| self.quoted.contains(&phrase)) {
-                    let (first, last) = (&found[0], &found[count - 1]);
+            for run in runs(&words, count, &self.quoted) {
+                let mut copied = words.windows(count).skip(run.start).take(run.len());
+                if copied.any(|found| is_telling(found) && !is_one_name(found)) {
+                    let (first, last) = (&words[run.start], &words[run.end + count - 2]);
                     cuts.push(first.at.start..last.at.end);
                 }
             }
@@ -193,6 +217,7 @@ pub(super) async fn left_out(
         return Ok(Ok(found));
     }
     let Sources { logs, texts } = sources(garimpo.pool, analysis, token_id).await?;
+    let too_many = logs.len() >= usize::from(database::queries::signal_queries::LOGS_REREAD_MAX);
     for text in &texts {
         quotes.read(text);
     }
@@ -207,7 +232,6 @@ pub(super) async fn left_out(
             by_feed.entry(log.feed).or_default().push(log);
         }
     }
-    let too_many = asked.len() >= usize::from(database::queries::signal_queries::LOGS_REREAD_MAX);
     if too_many || by_feed.len() > usize::from(LOG_FEEDS_MAX) {
         tracing::warn!(analysis = %*analysis.public_id, "read too many logs to compare with");
         return Ok(Err(crate::analyses::verify::Unavailable));
@@ -280,6 +304,18 @@ mod tests {
         ] {
             assert_eq!(without(text, &[line]), None, "{text}");
         }
+    }
+
+    #[test]
+    fn the_numbers_of_a_copied_line_go_with_its_words() {
+        let line = "sshd: login failed for user 8812 from 10.1.2.3 port 55321";
+        let copied = "It says `login failed for user 8812 from 10.1.2.3 port 55321` often.";
+        assert_eq!(without(copied, &[line]).unwrap(), "It says `[log line left out]` often.");
+        let apart = "Logins fail. Traffic from 10.1.2.3 port 55321 is the most.";
+        assert_eq!(without(apart, &[line]), None);
+        let both = format!("{copied} {apart}");
+        let expected = format!("It says `[log line left out]` often. {apart}");
+        assert_eq!(without(&both, &[line]).unwrap(), expected);
     }
 
     #[test]

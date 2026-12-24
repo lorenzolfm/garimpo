@@ -290,9 +290,9 @@ pub fn draft(
     if !comparison.is_empty() {
         section(&mut body, "Compared with competitors", &comparison);
     }
-    section(&mut body, "What to do", &plan(option));
+    section(&mut body, "What to do", &plan(option, str::to_owned));
     section(&mut body, "Brief", &quiet(&option.brief));
-    section(&mut body, "Options not taken", &not_taken(&detail.options, chosen));
+    section(&mut body, "Options not taken", &not_taken(&detail.options, chosen, str::to_owned));
     Draft { title: titled(suggestion.title.as_str()), body }
 }
 
@@ -304,11 +304,15 @@ pub(crate) fn titled(text: &str) -> String {
     title
 }
 
-pub(crate) fn plan(option: &database::queries::suggestions::SuggestedOption) -> String {
+pub(crate) fn plan(
+    option: &database::queries::suggestions::SuggestedOption,
+    clean: fn(&str) -> String,
+) -> String {
+    let line = |text: &str| line(&clean(text));
     format!(
         "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
         line(option.title.as_str()),
-        quiet(&option.summary),
+        quiet(&clean(&option.summary)),
         line(&option.impact),
         line(&option.scope),
         option.risk_level.label(),
@@ -319,7 +323,9 @@ pub(crate) fn plan(option: &database::queries::suggestions::SuggestedOption) -> 
 pub(crate) fn not_taken(
     options: &[database::queries::suggestions::SuggestedOption],
     chosen: usize,
+    clean: fn(&str) -> String,
 ) -> String {
+    let line = |text: &str| line(&clean(text));
     let others: Vec<String> = options
         .iter()
         .enumerate()

@@ -76,6 +76,8 @@ pub enum AcceptOutcome {
     NameTaken,
     TooManyProbes,
     UnusableFeed(crate::observability::UnusableFeed),
+    Invalid(database::types::observability::ObservabilityValueError),
+    Refused(crate::signals::Refusal),
 }
 
 pub async fn accept_probe(
@@ -101,6 +103,24 @@ pub async fn accept_probe(
         if taken.is_some() {
             return Ok(AcceptOutcome::NameTaken);
         }
+        let query = if edited.query == proposal.query {
+            proposal.query.clone()
+        } else {
+            let scope = match crate::signals::ProjectScope::of(connection, project_id).await? {
+                Ok(scope) => scope,
+                Err(refusal) => return Ok(AcceptOutcome::Refused(refusal)),
+            };
+            let kind = crate::signals::SignalKind::of(proposal.kind);
+            let scoped = match scope.probe(kind, edited.query.as_str()) {
+                Ok(scoped) => scoped,
+                Err(refused) => return Ok(AcceptOutcome::Refused(refused.into())),
+            };
+            let query = scoped.as_str().to_owned();
+            match database::types::observability::ObservabilityProbeQuery::parse(query) {
+                Ok(query) => query,
+                Err(error) => return Ok(AcceptOutcome::Invalid(error)),
+            }
+        };
         let feed = database::queries::data_sources::get_feed_by_id(connection, proposal.feed_id)
             .await?
             .unwrap_or_else(|| unreachable!("probe_proposals refers to its feed"));
@@ -110,7 +130,7 @@ pub async fn accept_probe(
             feed: crate::observability::FeedChoice::PublicId(feed.feed.public_id),
             draft: crate::observability::ProbeDraft {
                 kind: proposal.kind,
-                query: edited.query.clone(),
+                query,
                 threshold: edited.threshold,
                 window_seconds: edited.window_seconds,
                 severity,

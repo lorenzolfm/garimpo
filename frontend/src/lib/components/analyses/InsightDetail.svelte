@@ -265,13 +265,14 @@
       <SectionHeading id="file" title="Hand off to GitHub" />
       {#if detail.isPublic}
         <AlertBanner tone="warning" title={`${detail.repository} is public`}>
-          Anyone can read this issue. garimpo left out log lines, log queries, personal details and
-          database numbers. What you add yourself is sent as you write it.
+          Anyone can read this issue. garimpo left out copied log lines, log queries, personal
+          details of known shapes and database evidence. Read the agent's text before you file it.
+          What you add yourself is sent as you write it.
         </AlertBanner>
       {:else}
         <p class="text-sm text-fg-secondary">
-          This issue goes to {detail.repository}. garimpo left out log lines and log queries. What
-          you add yourself is sent as you write it.
+          This issue goes to {detail.repository}. garimpo left out copied log lines and log queries.
+          What you add yourself is sent as you write it.
         </p>
       {/if}
       <form method="POST" action="?/file" class="space-y-4" use:enhance={submitting("file")}>
