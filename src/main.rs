@@ -652,27 +652,11 @@ async fn serve(
             failure = tasks.failure() => break 'ran failed(&failure),
         };
         let signalled = tokio::time::Instant::now();
-        let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
         let drain_seconds = drain_window.get().as_secs();
         tracing::info!(signal = signal.name(), drain_seconds, "draining");
-        drop(drain);
         assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
-        let window = tokio::select! {
-            () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-            failure = tasks.failure() => {
-                stopped(&failure);
-                Window::CutShort
-            },
-        };
-
-        let stopping = tasks.stop();
-
-        let waited = tokio::select! {
-            waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-        };
-        ended(window, waited, flush_by)
+        let window = tokio::time::sleep(drain_window.get());
+        drain_and_stop(signalled, drain, window, tasks, &mut signals).await
     };
     let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
@@ -721,6 +705,33 @@ enum Ran {
 enum Window {
     RanItsCourse,
     CutShort,
+}
+
+async fn drain_and_stop(
+    signalled: tokio::time::Instant,
+    drain: stop::Drain,
+    window: impl Future<Output = ()>,
+    mut tasks: stop::Tasks,
+    signals: &mut crate::shutdown::Signals,
+) -> Ran {
+    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    drop(drain);
+    let window = tokio::select! {
+        () = window => Window::RanItsCourse,
+        signal = signals.next() => return Ran::Interrupted(signal),
+        failure = tasks.failure() => {
+            stopped(&failure);
+            Window::CutShort
+        },
+    };
+
+    let stopping = tasks.stop();
+
+    let waited = tokio::select! {
+        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted(signal),
+    };
+    ended(window, waited, flush_by)
 }
 
 fn ended(

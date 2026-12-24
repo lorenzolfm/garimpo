@@ -20,9 +20,11 @@ pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
+    pub(crate) state: handlers::state::AppState,
+    pub(crate) draining: stop::Draining,
+    pub(crate) drain: stop::Drain,
+    pub(crate) tasks: stop::Tasks,
     router: axum::Router,
-    _drain: stop::Drain,
-    _tasks: stop::Tasks,
 }
 
 impl Served {
@@ -119,23 +121,21 @@ impl Served {
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
         let (draining, drain) = stop::Draining::within(&tasks);
-        let serve =
-            crate::serve::grpc(listener, state.clone(), draining.clone(), std::future::pending());
-        tokio::spawn(serve);
+        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
+        tasks.spawn("gRPC", |stop| {
+            crate::serve::grpc(listener, grpc_state, grpc_draining, stop.closed())
+        });
         let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
         let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;
-        let serve_admin = crate::serve::admin_grpc(
-            admin_listener,
-            admin,
-            draining.clone(),
-            std::future::pending(),
-        );
-        tokio::spawn(serve_admin);
+        let admin_draining = draining.clone();
+        tasks.spawn("admin gRPC", |stop| {
+            crate::serve::admin_grpc(admin_listener, admin, admin_draining, stop.closed())
+        });
 
-        let router = handlers::rest::router(state, draining);
+        let router = handlers::rest::router(state.clone(), draining.clone());
         let grpc_url = format!("http://{address}");
         let admin_url = format!("http://{admin_address}");
-        Ok(Self { test_database, grpc_url, admin_url, router, _drain: drain, _tasks: tasks })
+        Ok(Self { test_database, grpc_url, admin_url, state, draining, drain, tasks, router })
     }
 
     pub(crate) async fn rest(
