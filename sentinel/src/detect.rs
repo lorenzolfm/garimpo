@@ -552,10 +552,11 @@ fn project_sample_identity(
     pairs
 }
 
-#[must_use]
-pub fn project_metric(
+fn project_sample_findings(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
+    kind: crate::finding::ProbeKind,
+    mut build: impl FnMut(&crate::sources::Sample) -> (String, crate::finding::Evidence),
 ) -> Vec<crate::finding::Finding> {
     assert!(spec.threshold.is_finite());
     let mut findings = Vec::new();
@@ -565,38 +566,18 @@ pub fn project_metric(
         }
         let subject = sample_subject(sample, &spec.default_subject);
         let identity = project_sample_identity(&spec.project_slug, sample);
-        let fingerprint = crate::fingerprint::Fingerprint::of(
-            crate::finding::ProbeKind::Metric,
-            &spec.probe_name,
-            &subject,
-            &identity,
-        );
-        let title = format!(
-            "{} breached {} {} (observed {})",
-            spec.probe_name,
-            spec.comparison.as_str(),
-            crate::config::format_value(spec.threshold),
-            crate::config::rounded(sample.value, false),
-        );
+        let fingerprint =
+            crate::fingerprint::Fingerprint::of(kind, &spec.probe_name, &subject, &identity);
+        let (title, evidence) = build(sample);
         findings.push(crate::finding::Finding::from_parts(
             fingerprint,
             spec.probe_name.clone(),
-            crate::finding::ProbeKind::Metric,
+            kind,
             subject,
             spec.severity,
             &title,
             None,
-            crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
-                datasource_uid: spec.datasource_uid.as_str().to_owned(),
-                language: crate::config::QueryLanguage::Promql,
-                query: spec.query.clone(),
-                value: sample.value,
-                comparison: spec.comparison,
-                threshold: spec.threshold,
-                labels: evidence_labels(&sample.labels),
-                project_slug: Some(spec.project_slug.clone()),
-                project_repo: Some(spec.project_repo.clone()),
-            }),
+            evidence,
         ));
         if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
             break;
@@ -605,6 +586,34 @@ pub fn project_metric(
     keep_unique(&mut findings);
     assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
     findings
+}
+
+#[must_use]
+pub fn project_metric(
+    spec: &ProjectProbeContext,
+    samples: &[crate::sources::Sample],
+) -> Vec<crate::finding::Finding> {
+    project_sample_findings(spec, samples, crate::finding::ProbeKind::Metric, |sample| {
+        let title = format!(
+            "{} breached {} {} (observed {})",
+            spec.probe_name,
+            spec.comparison.as_str(),
+            crate::config::format_value(spec.threshold),
+            crate::config::rounded(sample.value, false),
+        );
+        let evidence = crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
+            datasource_uid: spec.datasource_uid.as_str().to_owned(),
+            language: crate::config::QueryLanguage::Promql,
+            query: spec.query.clone(),
+            value: sample.value,
+            comparison: spec.comparison,
+            threshold: spec.threshold,
+            labels: evidence_labels(&sample.labels),
+            project_slug: Some(spec.project_slug.clone()),
+            project_repo: Some(spec.project_repo.clone()),
+        });
+        (title, evidence)
+    })
 }
 
 #[must_use]
@@ -635,58 +644,31 @@ pub fn project_log_metric(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
-    assert!(spec.threshold.is_finite());
     assert!(spec.window_seconds >= 60);
     let window_minutes = spec.window_seconds / 60;
-    let mut findings = Vec::new();
-    for sample in samples {
-        if !spec.comparison.breaches(sample.value, spec.threshold) {
-            continue;
-        }
-        let subject = sample_subject(sample, &spec.default_subject);
-        let identity = project_sample_identity(&spec.project_slug, sample);
-        let fingerprint = crate::fingerprint::Fingerprint::of(
-            crate::finding::ProbeKind::Logs,
-            &spec.probe_name,
-            &subject,
-            &identity,
-        );
+    project_sample_findings(spec, samples, crate::finding::ProbeKind::Logs, |sample| {
         let title = format!(
             "{} matched {} log events in {}m",
             spec.probe_name,
             crate::config::rounded(sample.value, true),
             window_minutes,
         );
-        findings.push(crate::finding::Finding::from_parts(
-            fingerprint,
-            spec.probe_name.clone(),
-            crate::finding::ProbeKind::Logs,
-            subject,
-            spec.severity,
-            &title,
-            None,
-            crate::finding::Evidence::Logs(crate::finding::LogEvidence {
-                datasource_uid: spec.datasource_uid.as_str().to_owned(),
-                volume_query: spec.query.clone(),
-                lines_query: spec.query.clone(),
-                window_minutes,
-                baseline_offset_hours: 24,
-                current: sample.value,
-                baseline: 0.0,
-                verdict: crate::finding::LogVerdict::New,
-                sampled: 0,
-                templates: Vec::new(),
-                project_slug: Some(spec.project_slug.clone()),
-                project_repo: Some(spec.project_repo.clone()),
-            }),
-        ));
-        if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
-            break;
-        }
-    }
-    keep_unique(&mut findings);
-    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
-    findings
+        let evidence = crate::finding::Evidence::Logs(crate::finding::LogEvidence {
+            datasource_uid: spec.datasource_uid.as_str().to_owned(),
+            volume_query: spec.query.clone(),
+            lines_query: spec.query.clone(),
+            window_minutes,
+            baseline_offset_hours: 24,
+            current: sample.value,
+            baseline: 0.0,
+            verdict: crate::finding::LogVerdict::New,
+            sampled: 0,
+            templates: Vec::new(),
+            project_slug: Some(spec.project_slug.clone()),
+            project_repo: Some(spec.project_repo.clone()),
+        });
+        (title, evidence)
+    })
 }
 
 #[must_use]
@@ -765,20 +747,7 @@ pub fn project_mimir_traces(
     spec: &ProjectProbeContext,
     samples: &[crate::sources::Sample],
 ) -> Vec<crate::finding::Finding> {
-    assert!(spec.threshold.is_finite());
-    let mut findings = Vec::new();
-    for sample in samples {
-        if !spec.comparison.breaches(sample.value, spec.threshold) {
-            continue;
-        }
-        let subject = sample_subject(sample, &spec.default_subject);
-        let identity = project_sample_identity(&spec.project_slug, sample);
-        let fingerprint = crate::fingerprint::Fingerprint::of(
-            crate::finding::ProbeKind::Traces,
-            &spec.probe_name,
-            &subject,
-            &identity,
-        );
+    project_sample_findings(spec, samples, crate::finding::ProbeKind::Traces, |sample| {
         let span_name = sample.label("span_name").map(str::to_owned);
         let service = sample
             .label("service_name")
@@ -801,38 +770,24 @@ pub fn project_mimir_traces(
                 crate::config::rounded(sample.value, false),
             ),
         };
-        findings.push(crate::finding::Finding::from_parts(
-            fingerprint,
-            spec.probe_name.clone(),
-            crate::finding::ProbeKind::Traces,
-            subject,
-            spec.severity,
-            &title,
-            None,
-            crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
-                datasource_uid: spec.datasource_uid.as_str().to_owned(),
-                query: spec.query.clone(),
-                service: Some(service),
-                span_name,
-                trace_id: None,
-                value: sample.value,
-                comparison: spec.comparison,
-                threshold: spec.threshold,
-                window_seconds: spec.window_seconds,
-                p95_ms: None,
-                sample_count: None,
-                labels: evidence_labels(&sample.labels),
-                project_slug: Some(spec.project_slug.clone()),
-                project_repo: Some(spec.project_repo.clone()),
-            }),
-        ));
-        if findings.len() >= FINDINGS_PER_PROBE_MAX * 2 {
-            break;
-        }
-    }
-    keep_unique(&mut findings);
-    assert!(findings.len() <= FINDINGS_PER_PROBE_MAX);
-    findings
+        let evidence = crate::finding::Evidence::Traces(crate::finding::TraceEvidence {
+            datasource_uid: spec.datasource_uid.as_str().to_owned(),
+            query: spec.query.clone(),
+            service: Some(service),
+            span_name,
+            trace_id: None,
+            value: sample.value,
+            comparison: spec.comparison,
+            threshold: spec.threshold,
+            window_seconds: spec.window_seconds,
+            p95_ms: None,
+            sample_count: None,
+            labels: evidence_labels(&sample.labels),
+            project_slug: Some(spec.project_slug.clone()),
+            project_repo: Some(spec.project_repo.clone()),
+        });
+        (title, evidence)
+    })
 }
 
 #[cfg(test)]
@@ -920,5 +875,231 @@ title = "down"
         assert_eq!(trace_findings[0].kind(), crate::finding::ProbeKind::Traces);
         assert_eq!(config.route_finding(&trace_findings[0]).repo, &repo_a);
         assert!(!trace_findings[0].accepts_repo(&repo_b));
+    }
+
+    fn sample_context(
+        probe_name: &str,
+        datasource_uid: &str,
+        query: &str,
+        threshold: f64,
+        window_seconds: u32,
+    ) -> super::ProjectProbeContext {
+        super::ProjectProbeContext {
+            project_slug: "alpha".to_owned(),
+            project_repo: crate::config::Repo::parse("acme/alpha").unwrap(),
+            probe_name: crate::config::ProbeName::parse(probe_name).unwrap(),
+            datasource_uid: crate::config::DatasourceUid::parse(datasource_uid).unwrap(),
+            query: query.to_owned(),
+            comparison: crate::config::Comparison::Above,
+            threshold,
+            window_seconds,
+            severity: crate::finding::Severity::Warning,
+            default_subject: "fallback-svc".to_owned(),
+        }
+    }
+
+    #[test]
+    fn project_log_metric_builds_findings_deduplicates_and_caps() {
+        let ctx = sample_context(
+            "error-logs",
+            "loki",
+            "sum by (service_name) (count_over_time({app=\"api\"}[15m]))",
+            0.0,
+            900,
+        );
+        let samples = vec![
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([("service_name".to_owned(), "api".to_owned())]),
+                0.0,
+            ),
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([("service_name".to_owned(), "api".to_owned())]),
+                12.4,
+            ),
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([("service_name".to_owned(), "api".to_owned())]),
+                99.0,
+            ),
+        ];
+
+        let findings = super::project_log_metric(&ctx, &samples);
+        assert_eq!(findings.len(), 1);
+        let finding = &findings[0];
+        assert_eq!(finding.kind(), crate::finding::ProbeKind::Logs);
+        assert_eq!(finding.subject().as_str(), "api");
+        assert_eq!(finding.title(), "error-logs matched 12 log events in 15m");
+        match finding.evidence() {
+            crate::finding::Evidence::Logs(logs) => {
+                assert_eq!(logs.datasource_uid, "loki");
+                assert_eq!(logs.volume_query, ctx.query);
+                assert_eq!(logs.lines_query, ctx.query);
+                assert_eq!(logs.window_minutes, 15);
+                assert_eq!(logs.baseline_offset_hours, 24);
+                assert_eq!(logs.current.to_bits(), 12.4_f64.to_bits());
+                assert_eq!(logs.baseline.to_bits(), 0.0_f64.to_bits());
+                assert_eq!(logs.verdict, crate::finding::LogVerdict::New);
+                assert_eq!(logs.sampled, 0);
+                assert_eq!(logs.templates, Vec::new());
+                assert_eq!(logs.project_slug.as_deref(), Some("alpha"));
+                assert_eq!(logs.project_repo.as_ref(), Some(&ctx.project_repo));
+            },
+            other => panic!("expected log evidence, got {other:?}"),
+        }
+
+        let many: Vec<_> = (0..(super::FINDINGS_PER_PROBE_MAX * 2 + 10))
+            .map(|index| {
+                crate::sources::Sample::new(
+                    std::collections::BTreeMap::from([(
+                        "service_name".to_owned(),
+                        format!("svc-{index}"),
+                    )]),
+                    5.0,
+                )
+            })
+            .collect();
+        let capped = super::project_log_metric(&ctx, &many);
+        assert_eq!(capped.len(), super::FINDINGS_PER_PROBE_MAX);
+        assert_eq!(capped[0].subject().as_str(), "svc-0");
+        assert_eq!(
+            capped[super::FINDINGS_PER_PROBE_MAX - 1].subject().as_str(),
+            format!("svc-{}", super::FINDINGS_PER_PROBE_MAX - 1),
+        );
+    }
+
+    #[test]
+    fn project_mimir_traces_builds_findings_deduplicates_and_caps() {
+        let ctx = sample_context(
+            "span-latency",
+            "mimir",
+            "histogram_quantile(0.95, sum by (le, service_name) (rate(span_latency[5m])))",
+            0.5,
+            600,
+        );
+        let samples = vec![
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([
+                    ("service_name".to_owned(), "checkout".to_owned()),
+                    ("span_name".to_owned(), "POST /pay".to_owned()),
+                ]),
+                0.25,
+            ),
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([
+                    ("service_name".to_owned(), "checkout".to_owned()),
+                    ("span_name".to_owned(), "POST /pay".to_owned()),
+                    ("__name__".to_owned(), "traces_spanmetrics_latency".to_owned()),
+                ]),
+                1.25,
+            ),
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([
+                    ("service_name".to_owned(), "checkout".to_owned()),
+                    ("span_name".to_owned(), "POST /pay".to_owned()),
+                ]),
+                9.5,
+            ),
+            crate::sources::Sample::new(
+                std::collections::BTreeMap::from([("env".to_owned(), "prod".to_owned())]),
+                2.5,
+            ),
+        ];
+
+        let findings = super::project_mimir_traces(&ctx, &samples);
+        assert_eq!(findings.len(), 2);
+
+        let with_span = &findings[0];
+        assert_eq!(with_span.kind(), crate::finding::ProbeKind::Traces);
+        assert_eq!(with_span.subject().as_str(), "checkout");
+        assert_eq!(
+            with_span.title(),
+            "trace metric span-latency on POST /pay breached > 0.5 (observed 1.2)",
+        );
+        match with_span.evidence() {
+            crate::finding::Evidence::Traces(trace) => {
+                assert_eq!(trace.datasource_uid, "mimir");
+                assert_eq!(trace.query, ctx.query);
+                assert_eq!(trace.service.as_deref(), Some("checkout"));
+                assert_eq!(trace.span_name.as_deref(), Some("POST /pay"));
+                assert_eq!(trace.trace_id, None);
+                assert_eq!(trace.value.to_bits(), 1.25_f64.to_bits());
+                assert_eq!(trace.comparison, crate::config::Comparison::Above);
+                assert_eq!(trace.threshold.to_bits(), 0.5_f64.to_bits());
+                assert_eq!(trace.window_seconds, 600);
+                assert_eq!(trace.p95_ms, None);
+                assert_eq!(trace.sample_count, None);
+                assert_eq!(
+                    trace.labels,
+                    vec![
+                        ("service_name".to_owned(), "checkout".to_owned()),
+                        ("span_name".to_owned(), "POST /pay".to_owned()),
+                    ],
+                );
+                assert_eq!(trace.project_slug.as_deref(), Some("alpha"));
+                assert_eq!(trace.project_repo.as_ref(), Some(&ctx.project_repo));
+            },
+            other => panic!("expected trace evidence, got {other:?}"),
+        }
+
+        let without_span = &findings[1];
+        assert_eq!(without_span.kind(), crate::finding::ProbeKind::Traces);
+        assert_eq!(without_span.subject().as_str(), "fallback-svc");
+        assert_eq!(without_span.title(), "trace metric span-latency breached > 0.5 (observed 2.5)");
+        match without_span.evidence() {
+            crate::finding::Evidence::Traces(trace) => {
+                assert_eq!(trace.service.as_deref(), Some("fallback-svc"));
+                assert_eq!(trace.span_name, None);
+                assert_eq!(trace.value.to_bits(), 2.5_f64.to_bits());
+            },
+            other => panic!("expected trace evidence, got {other:?}"),
+        }
+
+        let many: Vec<_> = (0..(super::FINDINGS_PER_PROBE_MAX * 2 + 10))
+            .map(|index| {
+                crate::sources::Sample::new(
+                    std::collections::BTreeMap::from([(
+                        "service".to_owned(),
+                        format!("svc-{index}"),
+                    )]),
+                    3.0,
+                )
+            })
+            .collect();
+        let capped = super::project_mimir_traces(&ctx, &many);
+        assert_eq!(capped.len(), super::FINDINGS_PER_PROBE_MAX);
+        assert_eq!(capped[0].subject().as_str(), "svc-0");
+    }
+
+    #[test]
+    #[should_panic(expected = "spec.threshold.is_finite()")]
+    fn project_metric_panics_on_non_finite_threshold() {
+        let ctx = sample_context("error-rate", "mimir", "up", f64::NAN, 300);
+        let _ = super::project_metric(&ctx, &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "spec.threshold.is_finite()")]
+    fn project_log_metric_panics_on_non_finite_threshold() {
+        let ctx = sample_context(
+            "error-logs",
+            "loki",
+            "count_over_time({app=\"a\"}[5m])",
+            f64::INFINITY,
+            300,
+        );
+        let _ = super::project_log_metric(&ctx, &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "spec.window_seconds >= 60")]
+    fn project_log_metric_panics_when_window_is_under_one_minute() {
+        let ctx = sample_context("error-logs", "loki", "count_over_time({app=\"a\"}[5m])", 0.0, 59);
+        let _ = super::project_log_metric(&ctx, &[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "spec.threshold.is_finite()")]
+    fn project_mimir_traces_panics_on_non_finite_threshold() {
+        let ctx = sample_context("span-latency", "mimir", "up", f64::NEG_INFINITY, 300);
+        let _ = super::project_mimir_traces(&ctx, &[]);
     }
 }
