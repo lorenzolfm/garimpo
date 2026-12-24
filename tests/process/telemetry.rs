@@ -3,6 +3,8 @@ const DURATION_BUCKETS: [f64; 14] =
 
 const KEY_CHECK: &str = "key check";
 
+const NO_LOGIN_SWEEP: &str = "no-login session sweep";
+
 const CRON_SLOT: &str = "cron slot";
 
 const OUTBOX_CLAIM: &str = "outbox claim";
@@ -46,6 +48,7 @@ fn without_background(
 )> {
     let mut theirs = background_traces(spans);
     theirs.extend(traces_of(spans, KEY_CHECK));
+    theirs.extend(traces_of(spans, NO_LOGIN_SWEEP));
     let others = spans.iter().filter(|(_, span)| !theirs.contains(&span.trace_id));
     others.cloned().collect()
 }
@@ -558,6 +561,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let spans = collector.spans();
     assert_eq!(names(&without_background(&spans)), ["read transaction"]);
     assert_eq!(traces_of(&spans, KEY_CHECK).len(), 1);
+    assert_eq!(traces_of(&spans, NO_LOGIN_SWEEP).len(), 1);
     assert_eq!(traces_of(&spans, DELIVERY_GAUGES).len(), 1);
     assert_eq!(claimed_cron_keys(&spans), all_keys);
     let runs: std::collections::BTreeSet<_> = spans

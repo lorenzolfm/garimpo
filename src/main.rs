@@ -25,6 +25,8 @@ mod shutdown;
 #[cfg(test)]
 mod testing;
 
+use tracing::Instrument as _;
+
 const _: () =
     assert!(garimpo::cron::FINISHED_WITHIN.as_secs() < crate::shutdown::WAIT_MIN.as_secs());
 
@@ -170,6 +172,7 @@ async fn serve(
         admin_error_floor,
         trusted_proxies,
         relying_party,
+        login,
         database_url,
         cipher,
         indexes,
@@ -265,6 +268,7 @@ async fn serve(
         error_floor: admin_error_floor,
         trusted_proxies: std::sync::Arc::new(trusted_proxies),
         relying_party: std::sync::Arc::new(relying_party),
+        login,
         schedule: std::sync::Arc::clone(&schedule),
         commit,
     };
@@ -459,6 +463,31 @@ async fn serve(
         match checked {
             Ok(checked) => tracing::info!(?checked, "the keys are the database's"),
             Err(error) => break 'ran failed(&error),
+        }
+        let admins = databases.admin.pool();
+        let swept = tokio::select! {
+            biased;
+            signal = signals.next() => {
+                break 'ran failed(&format!("{} during the boot", signal.name()))
+            },
+            swept = database::within(
+                database::Budget::of(1),
+                features::admin_login::end_sessions(&admins),
+            )
+            .instrument(tracing::info_span!("no-login session sweep")) => swept,
+        };
+        match swept {
+            Ok(0) => {},
+            Ok(count) => tracing::info!(count, "ended the sessions opened without a login"),
+            Err(error) => {
+                break 'ran failed(&format!("ending the sessions opened without a login: {error}"));
+            },
+        }
+        if let features::admin_login::Login::None { admin } = login {
+            tracing::warn!(
+                admin = %*admin,
+                "GARIMPO_LOGIN=none: whoever reaches the web app acts as this admin"
+            );
         }
         if let Some(path) = cache.as_ref().and_then(|settings| settings.signing_key_file.as_ref())
             && let Err(error) =
