@@ -51,8 +51,45 @@ function recordExternalCrate(build: Build, crateName: string) {
   }
 }
 
+export type CargoTimingSort = "rebuilds" | "slowest" | "original";
+
 export function hasCacheMiss(timing: CargoTiming): boolean {
   return timing.restoreId !== null && timing.external > 0;
+}
+
+export function filterCargoTimings(
+  timings: readonly CargoTiming[],
+  cacheMissesOnly: boolean,
+): CargoTiming[] {
+  return cacheMissesOnly ? timings.filter(hasCacheMiss) : [...timings];
+}
+
+function compareSecondsDesc(a: number | null, b: number | null): number {
+  if (a === b) return 0;
+  if (a === null) return 1;
+  if (b === null) return -1;
+  return b - a;
+}
+
+export function sortCargoTimings(
+  timings: readonly CargoTiming[],
+  sort: CargoTimingSort,
+): CargoTiming[] {
+  const copy = [...timings];
+  switch (sort) {
+    case "original":
+      return copy;
+    case "slowest":
+      return copy.sort((a, b) => compareSecondsDesc(a.seconds, b.seconds));
+    case "rebuilds":
+      return copy.sort((a, b) => {
+        const missDiff = Number(hasCacheMiss(b)) - Number(hasCacheMiss(a));
+        if (missDiff !== 0) return missDiff;
+        const externalDiff = b.external - a.external;
+        if (externalDiff !== 0) return externalDiff;
+        return compareSecondsDesc(a.seconds, b.seconds);
+      });
+  }
 }
 
 type PackageGroup = {
