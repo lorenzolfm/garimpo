@@ -104,7 +104,6 @@ import {
   RunTriggerEvent,
   WebhookDeliveryStatus,
   WorkerArch,
-  WorkerGateKind,
   WorkerOwnerBudget,
   WorkerOs,
 } from "$lib/proto/garimpo/v1/types";
@@ -127,6 +126,7 @@ import {
   projectMode,
   requireIso,
   workerBatchLaneView,
+  workerGateKindName,
   workerStatusName,
   type ProjectModeName,
 } from "$lib/server/proto";
@@ -844,7 +844,7 @@ export function workerView(worker: Worker): WorkerView {
       worker.gate === undefined
         ? null
         : {
-            kind: enumName(WorkerGateKind, worker.gate.kind),
+            kind: workerGateKindName(worker.gate.kind),
             reason: worker.gate.reason,
             since: iso(worker.gate.since),
           },

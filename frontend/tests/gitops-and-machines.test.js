@@ -690,9 +690,10 @@ describe("machines page", () => {
     assert.match(body, /homelab-2/);
     assert.match(body, /online/);
     assert.match(body, /Linux \/ x86-64/);
-    assert.match(body, /16c/);
-    assert.match(body, /32\.0 GiB/);
-    assert.match(body, /nix, podman/);
+    assert.match(body, /16 cores/);
+    assert.match(body, /32\.0 GiB RAM/);
+    assert.match(body, />nix</);
+    assert.match(body, />podman</);
   });
 
   it("explains CLI enrollment when no machines are paired yet", () => {
@@ -896,7 +897,7 @@ describe("machines page", () => {
       },
     }).body;
     assert.match(drainHtml, /id="drain-row-1"[^>]*class="[^"]*bg-status-warning-bg/);
-    assert.match(drainHtml, /id="drain-row-1"[\s\S]*?<td colspan="8"/);
+    assert.match(drainHtml, /id="drain-row-1"[\s\S]*?<td colspan="6"/);
     assert.match(drainHtml, /id="cancel-drain-1"/);
     assert.match(
       drainHtml,
@@ -920,7 +921,7 @@ describe("machines page", () => {
       },
     }).body;
     assert.match(revokeHtml, /id="revoke-row-1"[^>]*class="[^"]*bg-status-error-bg/);
-    assert.match(revokeHtml, /id="revoke-row-1"[\s\S]*?<td colspan="8"/);
+    assert.match(revokeHtml, /id="revoke-row-1"[\s\S]*?<td colspan="6"/);
     assert.match(revokeHtml, /id="cancel-revoke-1"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*name="cancel"[^>]*aria-expanded="true"/);
     assert.match(revokeHtml, /id="revoke-btn-1"[^>]*aria-controls="revoke-row-1"/);
@@ -2098,7 +2099,7 @@ describe("machines page", () => {
       name: "macbook",
       status: /** @type {const} */ ("gated"),
       gate: {
-        kind: "disk",
+        kind: /** @type {const} */ ("disk"),
         reason: "root disk at 85%, limit 85%",
         since: "2026-12-21T14:00:00.000Z",
       },
@@ -2129,7 +2130,8 @@ describe("machines page", () => {
       },
     });
     assert.match(body, />gated</);
-    assert.match(body, /root disk at 85%, limit 85%/);
+    assert.match(body, /Paused for low disk space/);
+    assert.match(body, /id="details-row-9"[^>]*hidden[\s\S]*root disk at 85%, limit 85%/);
     assert.doesNotMatch(body, /not accepting work/);
   });
 
@@ -2193,8 +2195,8 @@ describe("machines page", () => {
           'View schedule for homelab-2"',
       ),
     );
-    assert.match(body, /Ready slots[\s\S]*?>\s*2\s*</);
-    assert.match(body, /Deploy workers[\s\S]*?>\s*0\s*</);
+    assert.match(body, /Ready \/ total slots[\s\S]*?>\s*2\s*<[\s\S]*?>\s*\/\s*<[\s\S]*?>\s*4\s*</);
+    assert.match(body, /\(0 deploy\)/);
   });
 
   it("supports ?preset=deploy, deploy snippets, and macOS deploy warning", async (t) => {
@@ -2366,7 +2368,10 @@ describe("machines page", () => {
     }).body;
     assert.match(active, /border-status-ok-border bg-status-ok-bg/);
     assert.match(active, /bg-status-ok-dot/);
-    assert.match(active, /id="copy-pairing-token-btn"[^>]*>Copy token</);
+    assert.match(
+      active,
+      /id="copy-pairing-token-btn"[^>]*>(?:<!--.*?-->)*Copy token(?:<!--.*?-->)*</,
+    );
     assert.doesNotMatch(active, /id="mint-fresh-token-btn"/);
 
     const expired = render(machinesPage, {
@@ -2839,8 +2844,10 @@ describe("machines page", () => {
       },
       now,
     );
-    assert.equal(fresh.primary, "4.2c free · 12.0 GiB avail");
-    assert.match(fresh.secondary ?? "", /root 100\.0 GiB · store 80\.0 GiB · owner away · 8s ago/);
+    assert.equal(fresh.primary, "4.2 cores free, 12.0 GiB memory free");
+    assert.equal(fresh.diskSummary, "Root disk 100.0 GiB free, Nix store 80.0 GiB free");
+    assert.equal(fresh.ownerSummary, "Owner away");
+    assert.equal(fresh.reportedSummary, "Reported 8s ago");
     assert.equal(fresh.stale, false);
     assert.equal(fresh.known, true);
 
@@ -2856,54 +2863,61 @@ describe("machines page", () => {
       },
       now,
     );
-    assert.equal(stale.primary, "unknown (stale)");
-    assert.equal(stale.secondary, "last reported 1m ago");
+    assert.equal(stale.primary, "Headroom stale");
+    assert.equal(stale.reportedSummary, "Last reported 1m ago");
     assert.equal(stale.stale, true);
     assert.equal(stale.known, false);
 
     const unknown = machinesLib.formatWorkerHeadroom(null, now);
-    assert.equal(unknown.primary, "unknown");
-    assert.equal(unknown.secondary, null);
+    assert.equal(unknown.primary, "No live headroom");
+    assert.equal(unknown.diskSummary, null);
 
-    const { body } = render(machinesPage, {
-      props: {
-        data: {
-          cacheMachinesState: NO_PUBLISHERS,
-          pageTitle: "Machines",
-          problem: null,
-          workers: [
-            {
-              id: "11",
-              name: "desktop",
-              status: "online",
-              headroom: {
-                coresFreeMillicores: 24000,
-                memoryAvailableMib: 49152,
-                rootDiskFreeMib: "204800",
-                nixStoreDiskFreeMib: "204800",
-                ownerActive: true,
-                reportedAt: "2026-12-21T15:59:55.000Z",
-                stale: false,
-              },
-              os: "linux",
-              arch: "x86_64",
-              cpuCores: 32,
-              memoryMib: 61440,
-              diskFreeMib: "204800",
-              capabilities: ["nix"],
-              labels: ["desktop"],
-              maxConcurrency: 4,
-              paused: false,
-              acceptingWork: true,
-              lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
-              revokedAt: null,
-            },
-          ],
-        },
+    const worker = {
+      id: "11",
+      name: "desktop",
+      status: /** @type {const} */ ("online"),
+      headroom: {
+        coresFreeMillicores: 24000,
+        memoryAvailableMib: 49152,
+        rootDiskFreeMib: "204800",
+        nixStoreDiskFreeMib: "204800",
+        ownerActive: true,
+        reportedAt: "2026-12-21T15:59:55.000Z",
+        stale: false,
       },
-    });
-    assert.match(body, /24\.0c free · 48\.0 GiB avail/);
-    assert.match(body, /owner active/);
+      os: "linux",
+      arch: "x86_64",
+      cpuCores: 32,
+      memoryMib: 61440,
+      diskFreeMib: "204800",
+      capabilities: ["nix"],
+      labels: ["desktop"],
+      maxConcurrency: 4,
+      paused: false,
+      acceptingWork: true,
+      lastHeartbeatAt: "2026-12-21T15:59:55.000Z",
+      revokedAt: null,
+    };
+    /** @param {typeof worker} shown */
+    const page = (shown) =>
+      render(machinesPage, {
+        props: {
+          data: {
+            cacheMachinesState: NO_PUBLISHERS,
+            pageTitle: "Machines",
+            problem: null,
+            workers: [shown],
+          },
+        },
+      }).body;
+    const body = page(worker);
+    assert.match(body, /24\.0 cores free, 48\.0 GiB memory free/);
+    assert.match(body, /Owner active/);
+    assert.doesNotMatch(body, /mem unknown|cpu unknown|cores unknown/);
+
+    const staleBody = page({ ...worker, headroom: { ...worker.headroom, stale: true } });
+    assert.match(staleBody, /id="details-row-11"[^]*Headroom stale[^]*Last reported/);
+    assert.doesNotMatch(staleBody, /No disk headroom reported/);
   });
 
   it("renders worker budget summary and Fixed slots rollback control on /machines", () => {
@@ -2944,7 +2958,10 @@ describe("machines page", () => {
         },
       },
     });
-    assert.match(body, /budget 12\.0c · 12\.0 GiB · max 8 · floor 2\.0 GiB/);
+    assert.match(
+      body,
+      /Budget leasing active: up to 12\.0 cores, 12\.0 GiB memory, max 8 jobs, 2\.0 GiB floor/,
+    );
     assert.doesNotMatch(body, /action="\?\/fixedSlots"/);
     assert.match(body, /Fallback: fixed slots \(missing headroom\)/);
   });
@@ -3063,22 +3080,22 @@ describe("machines page", () => {
   it("says which of the owner's budgets applies to a workstation", () => {
     const budget = { coresMillicores: 24000, memoryMib: 40960, maxJobs: 8, memoryFloorMib: 4096 };
     const base = { budgetLeasing: true, supportsBudgetLeasing: true, budget };
-    const summary = "24.0c · 40.0 GiB · max 8 · floor 4.0 GiB";
+    const summary = "up to 24.0 cores, 40.0 GiB memory, max 8 jobs, 4.0 GiB floor";
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: "away" }),
-      `budget while its owner is away: ${summary}`,
+      `Budget while owner is away: ${summary}`,
     );
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: "present" }),
-      `budget while its owner uses it: ${summary}`,
+      `Budget while owner is active: ${summary}`,
     );
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: "suspended" }),
-      `no jobs while its owner uses it (away: ${summary})`,
+      `Paused while owner is active (away budget: ${summary})`,
     );
     assert.equal(
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
-      `budget ${summary}`,
+      `Budget leasing active: ${summary}`,
     );
   });
 
@@ -3342,6 +3359,9 @@ describe("machines page", () => {
       },
     });
     assert.match(body, /Batch lane: 2\.0c · 4096 MiB/);
-    assert.match(body, /nix, podman, fuzz/);
+    assert.match(body, /details-row-21/);
+    assert.match(body, />nix</);
+    assert.match(body, />podman</);
+    assert.match(body, />fuzz</);
   });
 });

@@ -548,13 +548,20 @@ describe("machines route accessibility", () => {
     assertAccessibleTable(tables[0], "Machines", [
       "Machine",
       "Status",
-      "Headroom",
-      "Hardware",
-      "Slots",
+      "Capacity",
       "Labels",
-      "Heartbeat",
+      { label: "Heartbeat", align: "right" },
       { label: "Actions", align: "right" },
     ]);
+    assertSingleButton(
+      tables[0],
+      {
+        "aria-label": "Show details for homelab-2",
+        "aria-expanded": "false",
+        "aria-controls": "details-row-7",
+      },
+      "Details",
+    );
     assertSingleButton(tables[0], { "aria-label": "Pause homelab-2" }, "Pause");
     assertSingleButton(tables[0], { "aria-label": "Drain homelab-2" }, "Drain");
     assertSingleButton(

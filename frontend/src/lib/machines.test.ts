@@ -7,6 +7,9 @@ import {
   buildWorkerDarwinSnippet,
   buildWorkerNixosSnippet,
   buildWorkerSetupSnippets,
+  formatWorkerBudget,
+  formatWorkerGateLabel,
+  formatWorkerHeadroom,
   hasDeployLabel,
   pairingWorkerMode,
   summarizeFleet,
@@ -135,6 +138,94 @@ describe("worker setup snippet label serialization", () => {
     assert.throws(
       () => buildWorkerNixosSnippet("deploy-linux-1", serverUrl, "dedicated", ["deploy", "deploy"]),
       /Invariant violation: duplicate worker label/,
+    );
+  });
+});
+
+describe("plain-language headroom, budget, and gate formatters", () => {
+  const now = new Date("2026-12-21T16:00:00.000Z");
+
+  it("omits missing headroom metrics instead of emitting unknown labels", () => {
+    const partial = formatWorkerHeadroom(
+      {
+        coresFreeMillicores: 6400,
+        memoryAvailableMib: null,
+        rootDiskFreeMib: "86016",
+        nixStoreDiskFreeMib: null,
+        ownerActive: true,
+        reportedAt: "2026-12-21T15:59:42.000Z",
+        stale: false,
+      },
+      now,
+    );
+    assert.equal(partial.primary, "6.4 cores free");
+    assert.equal(partial.diskSummary, "Root disk 84.0 GiB free");
+    assert.equal(partial.ownerSummary, "Owner active");
+    assert.equal(partial.reportedSummary, "Reported 18s ago");
+    assert.equal(partial.known, true);
+    assert.doesNotMatch(partial.primary, /unknown/);
+
+    const empty = formatWorkerHeadroom(
+      {
+        coresFreeMillicores: null,
+        memoryAvailableMib: null,
+        rootDiskFreeMib: null,
+        nixStoreDiskFreeMib: null,
+        ownerActive: null,
+        reportedAt: null,
+        stale: false,
+      },
+      now,
+    );
+    assert.equal(empty.primary, "No live headroom");
+    assert.equal(empty.known, false);
+    assert.equal(empty.diskSummary, null);
+
+    const memoryOnly = formatWorkerHeadroom(
+      {
+        coresFreeMillicores: null,
+        memoryAvailableMib: 12288,
+        rootDiskFreeMib: null,
+        nixStoreDiskFreeMib: null,
+        ownerActive: null,
+        reportedAt: null,
+        stale: false,
+      },
+      now,
+    );
+    assert.equal(memoryOnly.primary, "12.0 GiB memory free");
+  });
+
+  it("formats worker budget and gate labels in plain language", () => {
+    assert.equal(
+      formatWorkerBudget({
+        budgetLeasing: false,
+        supportsBudgetLeasing: true,
+        ownerBudget: null,
+        budget: {
+          coresMillicores: 6000,
+          memoryMib: 24576,
+          maxJobs: 4,
+          memoryFloorMib: 4096,
+        },
+      }),
+      "Fixed slots (saved budget: up to 6.0 cores, 24.0 GiB memory, max 4 jobs, 4.0 GiB floor)",
+    );
+    assert.equal(
+      formatWorkerGateLabel({ kind: "idle", reason: "hid_idle=14s < 300s", since: null }),
+      "Paused by owner activity",
+    );
+    assert.equal(
+      formatWorkerGateLabel({ kind: "disk", reason: "root disk at 85%", since: null }),
+      "Paused for low disk space",
+    );
+    assert.equal(
+      formatWorkerGateLabel({ kind: "power", reason: "on battery", since: null }),
+      "Paused on battery power",
+    );
+    assert.equal(
+      formatWorkerGateLabel({ kind: "custom", reason: "maintenance", since: null }),
+      "Paused by worker gate",
     );
   });
 });

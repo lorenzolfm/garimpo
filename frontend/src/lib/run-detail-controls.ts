@@ -5,7 +5,6 @@ import { serializeStreamCursor } from "$lib/stream-cursor";
 export { serializeStreamCursor };
 
 export const SCROLL_SLACK_PX = 48;
-export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type StreamConnection =
   "connecting" | "live" | "retrying" | "paused" | "ended" | "disconnected";
@@ -95,11 +94,6 @@ export type CancelFlowEvent =
   | { readonly kind: "run_terminal" }
   | { readonly kind: "run_changed" };
 
-export type CopyFeedback =
-  | { readonly kind: "idle" }
-  | { readonly kind: "copied"; readonly jobId: string }
-  | { readonly kind: "failed"; readonly jobId: string };
-
 export interface ScrollMetrics {
   readonly scrollHeight: number;
   readonly scrollTop: number;
@@ -130,51 +124,6 @@ export function transitionCancelFlow(
     default:
       return assertNever(event);
   }
-}
-
-export function copyFeedbackCopied(jobId: string): CopyFeedback {
-  assertNonEmptyId(jobId, "jobId");
-  return { kind: "copied", jobId };
-}
-
-export function copyFeedbackFailed(jobId: string): CopyFeedback {
-  assertNonEmptyId(jobId, "jobId");
-  return { kind: "failed", jobId };
-}
-
-export function clearCopyFeedbackIfMatching(feedback: CopyFeedback, jobId: string): CopyFeedback {
-  assertNonEmptyId(jobId, "jobId");
-  if (feedback.kind !== "idle" && feedback.jobId === jobId) {
-    return { kind: "idle" };
-  }
-  return feedback;
-}
-
-export function copyButtonText(feedback: CopyFeedback, jobId: string): string {
-  assertNonEmptyId(jobId, "jobId");
-  if (feedback.kind === "copied" && feedback.jobId === jobId) {
-    return "Copied";
-  }
-  if (feedback.kind === "failed" && feedback.jobId === jobId) {
-    return "Copy failed";
-  }
-  return "Copy logs";
-}
-
-export function copyButtonAriaLabel(
-  feedback: CopyFeedback,
-  jobId: string,
-  jobName: string,
-): string {
-  assertNonEmptyId(jobId, "jobId");
-  assertNonEmptyId(jobName, "jobName");
-  if (feedback.kind === "copied" && feedback.jobId === jobId) {
-    return `Copied logs for ${jobName}`;
-  }
-  if (feedback.kind === "failed" && feedback.jobId === jobId) {
-    return `Copy failed for ${jobName}`;
-  }
-  return `Copy logs for ${jobName}`;
 }
 
 export function isAutoScrollPaused(

@@ -13,7 +13,7 @@
     FormField,
     HiddenInput,
     SectionHeading,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -643,20 +643,20 @@
                  bg-canvas px-3.5 py-3 md:grid-cols-3"
         >
           <FormField for="suggest-service-feed" label="Services and namespace from">
-            <SelectField id="suggest-service-feed" name="serviceFeed" size="sm">
+            <SelectInput id="suggest-service-feed" name="serviceFeed" size="sm">
               {#each serviceFeeds as feed (feed.publicId)}
                 <option value={feed.publicId}>{feedLabel(feed)}</option>
               {/each}
               <option value="">None</option>
-            </SelectField>
+            </SelectInput>
           </FormField>
           <FormField for="suggest-trace-feed" label="Tempo service from">
-            <SelectField id="suggest-trace-feed" name="traceFeed" size="sm">
+            <SelectInput id="suggest-trace-feed" name="traceFeed" size="sm">
               {#each traceFeeds as feed (feed.publicId)}
                 <option value={feed.publicId}>{feedLabel(feed)}</option>
               {/each}
               <option value="">None</option>
-            </SelectField>
+            </SelectInput>
           </FormField>
           <Button type="submit" variant="secondary" size="sm" disabled={pendingMutation !== null}>
             {pendingMutation === "suggestScope" ? "Suggesting..." : "Suggest scope"}
@@ -1074,7 +1074,7 @@
           </FormField>
 
           <FormField for="probe-kind" label="Kind">
-            <SelectField
+            <SelectInput
               id="probe-kind"
               name="kind"
               disabled={!canManage}
@@ -1084,11 +1084,11 @@
               {#each PROBE_KIND_OPTIONS as kindOption (kindOption)}
                 <option value={kindOption}>{kindOption}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
 
           <FormField for="probe-feed" label="Feed">
-            <SelectField
+            <SelectInput
               id="probe-feed"
               name="feedPublicId"
               disabled={!canManage || probeFeeds.length === 0}
@@ -1099,7 +1099,7 @@
               {:else}
                 <option value="">No connected feed fits</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
         </div>
 
@@ -1124,7 +1124,7 @@
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
           <FormField for="probe-comparator" label="Threshold Comparator">
-            <SelectField
+            <SelectInput
               id="probe-comparator"
               name="thresholdComparator"
               disabled={!canManage || probeKind === "logs"}
@@ -1134,7 +1134,7 @@
               {#each COMPARATOR_OPTIONS as comp (comp.value)}
                 <option value={comp.value}>{comp.label}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
 
           <FormField for="probe-threshold-value" label="Threshold Value">
@@ -1165,7 +1165,7 @@
           </FormField>
 
           <FormField for="probe-severity" label="Severity">
-            <SelectField
+            <SelectInput
               id="probe-severity"
               name="severity"
               disabled={!canManage}
@@ -1174,7 +1174,7 @@
               {#each SEVERITY_OPTIONS as sev (sev)}
                 <option value={sev}>{sev}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
         </div>
 
