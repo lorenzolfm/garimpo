@@ -237,6 +237,7 @@ async fn answerable(
     pool: &database::Pool,
     id: crate::inbox::item::ItemId,
     around: crate::inbox::detail::Around<'_>,
+    answer: Answer,
 ) -> Result<Result<Answerable, AnswerOutcome>, database::Error> {
     let link = crate::fixes::view::link(around.base_url, &id);
     let config = around.config.cloned();
@@ -251,6 +252,11 @@ async fn answerable(
         let watch = watch.id;
         if crate::fixes::is_paused(connection, &item).await? {
             return Ok(Err(AnswerOutcome::NotNow(crate::inbox::detail::PAUSED)));
+        }
+        if answer == Answer::Reopen
+            && crate::inbox::problem::is_started_elsewhere(connection, &id).await?
+        {
+            return Ok(Err(AnswerOutcome::NotNow(crate::inbox::problem::STARTED)));
         }
         let target = crate::fixes::target(connection, &item).await?;
         let Some((target, number)) =
@@ -278,7 +284,7 @@ pub async fn answer(
     by: crate::inbox::deeds::By,
 ) -> Result<AnswerOutcome, database::Error> {
     let Some(opener) = opener else { return Ok(AnswerOutcome::NotNow(NO_GITHUB)) };
-    let found = match answerable(pool, id, around).await? {
+    let found = match answerable(pool, id, around, answer).await? {
         Ok(found) => found,
         Err(outcome) => return Ok(outcome),
     };
@@ -326,7 +332,7 @@ pub async fn again(
     by: crate::inbox::deeds::By,
 ) -> Result<AnswerOutcome, database::Error> {
     let Some(opener) = opener else { return Ok(AnswerOutcome::NotNow(NO_GITHUB)) };
-    let found = match answerable(pool, id, around).await? {
+    let found = match answerable(pool, id, around, Answer::Reopen).await? {
         Ok(found) => found,
         Err(outcome) => return Ok(outcome),
     };

@@ -10,6 +10,7 @@ pub mod admin_totp;
 pub mod admins;
 pub mod analyses;
 pub mod batch;
+pub mod checks;
 pub mod ci_projects;
 pub mod ci_runs;
 pub mod ci_schedules;

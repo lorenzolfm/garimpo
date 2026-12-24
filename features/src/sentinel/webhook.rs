@@ -300,7 +300,7 @@ pub async fn load(
     observed_at: time::OffsetDateTime,
 ) -> Result<NotificationFindings, Box<dyn std::error::Error + Send + Sync>> {
     let queued = message.clone();
-    let (rows, waiting, suggested) = pool
+    let (rows, waiting, suggested, pasts) = pool
         .read(async move |connection| {
             let rows = queued.current_findings(connection).await?;
             let keys: Vec<_> = rows.iter().map(|(_, row)| row.fingerprint.clone()).collect();
@@ -315,7 +315,8 @@ pub async fn load(
             let now = connection.now().get();
             let (suggested, _) =
                 crate::sentinel::suggestions::suggested_since_yesterday(connection, now).await?;
-            Ok((rows, waiting, suggested))
+            let pasts = crate::inbox::past::Pasts::load(connection, &keys).await?;
+            Ok((rows, waiting, suggested, pasts))
         })
         .await?;
     let mut observations = std::collections::BTreeMap::new();
@@ -352,6 +353,7 @@ pub async fn load(
             mute_reason: row.mute_reason.as_ref().map(|reason| (**reason).to_owned()),
             snoozed_until: row.snoozed_until,
             waiting: waiting.get(&row.fingerprint).copied(),
+            past: pasts.of(&row.fingerprint),
         });
         observations.insert(fp, presence);
     }

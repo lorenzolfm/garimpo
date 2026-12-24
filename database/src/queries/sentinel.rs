@@ -186,6 +186,7 @@ pub struct NewSentinelAction {
     pub reason: Option<crate::types::NonEmptyText>,
     pub issue: Option<IssueRef>,
     pub payload_json: Option<serde_json::Value>,
+    pub grade: Option<crate::types::inbox::InboxGrade>,
     pub explained: bool,
     pub created_at: time::OffsetDateTime,
     pub completed_at: Option<time::OffsetDateTime>,
@@ -460,6 +461,7 @@ pub async fn list_actions_for_finding(
 #[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct SuggestionMade {
     pub target_repo: Option<crate::types::sentinel::SentinelRepo>,
+    pub grade: Option<crate::types::inbox::InboxGrade>,
     pub created_at: time::OffsetDateTime,
     pub explained_at: Option<time::OffsetDateTime>,
 }
@@ -1143,6 +1145,7 @@ pub async fn insert_action(
             crate::schema::sentinel_actions::issue_number.eq(issue_number),
             crate::schema::sentinel_actions::issue_url.eq(issue_url),
             crate::schema::sentinel_actions::payload_json.eq(action.payload_json.as_ref()),
+            crate::schema::sentinel_actions::grade.eq(action.grade),
             crate::schema::sentinel_actions::explained_at
                 .eq(action.explained.then_some(action.created_at)),
             crate::schema::sentinel_actions::error_message.eq(no_error),
@@ -1457,6 +1460,36 @@ pub async fn mute_finding(
     .await
 }
 
+pub async fn unmute_finding(
+    connection: &mut crate::WriteConnection<'_>,
+    muted: &SentinelFinding,
+    until_decided: &crate::types::NonEmptyText,
+) -> Result<Option<SentinelFinding>, crate::Error> {
+    let muted_state = crate::types::sentinel::SentinelFindingState::Muted;
+    let (state, hold_reason) = match (&muted.issue_repo, muted.quiet_notified_at) {
+        (Some(_), Some(_)) => (crate::types::sentinel::SentinelFindingState::Quiet, None),
+        (Some(_), None) => (crate::types::sentinel::SentinelFindingState::Open, None),
+        (None, _) => (crate::types::sentinel::SentinelFindingState::Held, Some(until_decided)),
+    };
+    let notified_at = muted.quiet_notified_at.filter(|_| muted.issue_repo.is_some());
+    diesel::update(
+        crate::schema::sentinel_findings::table
+            .find(&muted.fingerprint)
+            .filter(crate::schema::sentinel_findings::state.eq(muted_state)),
+    )
+    .set((
+        crate::schema::sentinel_findings::state.eq(state),
+        crate::schema::sentinel_findings::mute_reason
+            .eq(Option::<crate::types::NonEmptyText>::None),
+        crate::schema::sentinel_findings::hold_reason.eq(hold_reason),
+        crate::schema::sentinel_findings::quiet_notified_at.eq(notified_at),
+        crate::schema::sentinel_findings::updated_at.eq(connection.now().get()),
+    ))
+    .returning(SentinelFinding::as_returning())
+    .get_at_most_one(connection)
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     fn fingerprint(hex: &str) -> crate::types::sentinel::SentinelFingerprint {
@@ -1682,6 +1715,7 @@ mod tests {
                         reason: None,
                         issue: None,
                         payload_json: Some(serde_json::json!({ "op": "open" })),
+                        grade: None,
                         explained: false,
                         created_at: now + time::Duration::seconds(30),
                         completed_at: None,

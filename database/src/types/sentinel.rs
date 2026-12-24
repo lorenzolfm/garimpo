@@ -64,6 +64,7 @@ crate::types::ci::sql_enum! {
         FileIssue => "file_issue",
         Mute => "mute",
         Snooze => "snooze",
+        Unmute => "unmute",
     }
 }
 

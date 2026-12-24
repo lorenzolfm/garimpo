@@ -24,7 +24,7 @@ let proto;
 let calls;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").ListInboxResponse} */
 let inbox;
-/** @type {{ rows: number; isPartial: boolean }} */
+/** @type {{ problems: number; isPartial: boolean }} */
 let actNow;
 /** @type {Record<string, { code: number; message: string }>} */
 let refusals;
@@ -145,7 +145,8 @@ function member(member) {
  */
 function row(members, over = {}) {
   const [{ title, grade, reason, startedAt }] = members;
-  return proto.InboxRow.create({ title, grade, reason, startedAt, members, ...over });
+  const shown = { title, grade, reason, startedAt, members, problems: 1 };
+  return proto.InboxRow.create({ ...shown, ...over });
 }
 
 /**
@@ -193,7 +194,7 @@ function suggestion() {
 beforeEach(() => {
   calls = [];
   refusals = {};
-  actNow = { rows: 0, isPartial: false };
+  actNow = { problems: 0, isPartial: false };
   inbox = proto.ListInboxResponse.create({
     needsYou: 3,
     inFlight: 2,
@@ -305,7 +306,7 @@ describe("inbox page", () => {
     );
     inbox.groups = [
       group("reliability", "Reliability", [
-        row(members, { title: "2 services restarting", sharesCause: true }),
+        row(members, { title: "2 services restarting", sharesCause: true, problems: 2 }),
       ]),
     ];
     const { body } = await visit("/inbox");
@@ -315,6 +316,36 @@ describe("inbox page", () => {
     );
     assert.match(body, /2 together/);
     assert.doesNotMatch(body, /aria-label="Start: 2 services/);
+  });
+
+  it("counts a finding and the insight made from it as one problem", async () => {
+    const pair = row([
+      member({ grade: proto.InboxGrade.CRITICAL, state: proto.InboxState.FILED }),
+      member({
+        item: { kind: proto.InboxKind.INSIGHT, id: "12" },
+        title: "Clean the disk",
+        state: proto.InboxState.FILED,
+      }),
+    ]);
+    inbox.actNowTotal = 1;
+    inbox.actNow = [pair];
+    inbox.groups = [];
+    const { body } = await visit("/inbox?tray=in-flight");
+    assert.doesNotMatch(body, /together|Only the 1/);
+    assert.doesNotMatch(body, /aria-label="Start:/);
+    assert.match(body, /Nothing else is in flight/);
+    inbox.actNowTotal = 5;
+    assert.match((await visit("/inbox?tray=in-flight")).body, /Only the 1 that have been open/);
+  });
+
+  it("filters muted findings, so that they can still be found", async () => {
+    const { body } = await visit("/inbox?tray=done&kind=finding&state=muted");
+    const { tray, kind, state } = requestOf("ListInbox");
+    assert.deepEqual(
+      [tray, kind, state],
+      [proto.InboxTray.DONE, proto.InboxKind.FINDING, proto.InboxState.MUTED],
+    );
+    assert.match(body, /<option[^>]*value="muted"[^>]*selected/);
   });
 
   it("sends the search, the filters and the page to the server and keeps them", async () => {
@@ -449,12 +480,12 @@ describe("inbox actions", () => {
 describe("Act now in the navigation", () => {
   it("counts on every page, even a missing one, and stays quiet at zero", async () => {
     assert.doesNotMatch((await visit("/no-such-page")).body, /data-act-now/);
-    actNow = { rows: 3, isPartial: false };
+    actNow = { problems: 3, isPartial: false };
     assert.match(
       (await visit("/no-such-page")).body,
       /data-act-now[\s\S]{0,400}\(3 to act on now\)/,
     );
-    actNow = { rows: 3, isPartial: true };
+    actNow = { problems: 3, isPartial: true };
     assert.match((await visit("/no-such-page")).body, /at least 3 to act on now/);
   });
 

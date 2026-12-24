@@ -174,6 +174,13 @@ Follow-up counts runs by the same rules, so a run that only timed out does not l
 It reads the project's latest 500 fuzz jobs, so on a busy project it can cover less than the whole
 follow-up window.
 
+## Findings of Sentinel
+
+The sweep makes no card from a Sentinel finding, because the finding is already in the inbox. It used
+to, and it closes the old cards that nobody started: they expire, so they don't count as dismissed.
+Cards that someone started keep their issue and their follow-up. See
+[One Problem, One Item](design/009-loops.md#one-problem-one-item).
+
 ## History and ownership
 
 A full sweep combines queue samples across up to 256 enabled projects. A larger fleet
@@ -224,6 +231,6 @@ removed only when none of those runs has it, so one pull request that deletes a 
 hide it while other refs still run it. Without a complete run, no check counts as removed. Fuzz
 and mutation batch jobs never count as removed because their runs list only scheduled targets.
 
-**Show resolved, expired and dismissed** includes the reason and the original evidence. A recurrence
-links to the previous occurrence. Explicit dismissal keeps suppressing the same problem.
+**Done** in [the inbox](design/009-loops.md#the-inbox) lists the resolved, expired and dismissed cards,
+with the reason and the original evidence. Explicit dismissal keeps suppressing the same problem.
 Manual insights and suggestions linked to GitHub issues never expire, but they can be resolved.

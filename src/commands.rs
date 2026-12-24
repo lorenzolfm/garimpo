@@ -2474,13 +2474,16 @@ fn sentinel_status_text(status: &features::sentinel::suggestions::Status) -> Str
     };
     format!(
         "{}last sweep: {}\nlast sweep of the slow signals: {}\nwaiting suggestions: {}\n\
-         suggested in the last hour: {}\nsuggested in the last day: {}\n",
+         suggested in the last hour: {}\nsuggested in the last day: {}\n\
+         critical in the last hour: {}\ncritical in the last day: {}\n",
         sentinel_pause_text(&status.control),
         at(status.control.swept_at),
         at(status.control.slow_swept_at),
         status.waiting,
-        status.suggested_last_hour,
-        status.suggested_last_day,
+        status.suggested_last_hour.all,
+        status.suggested_last_day.all,
+        status.suggested_last_hour.critical,
+        status.suggested_last_day.critical,
     )
 }
 
@@ -2515,6 +2518,9 @@ fn sentinel_filed_text(
         },
         features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
             Err("the suggestion no longer fits the finding, so it was withdrawn")
+        },
+        features::sentinel::FileIssueOutcome::StartedElsewhere(_) => {
+            Err(features::inbox::problem::STARTED)
         },
         features::sentinel::FileIssueOutcome::CorruptEvidence(_) => {
             Err("the finding's stored evidence is invalid")

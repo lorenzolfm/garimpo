@@ -775,6 +775,9 @@ pub async fn handoff(
             ) {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
+            if loaded.insight.is_copy() {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            }
             let options = loaded.insight.options.as_slice();
             let option_index =
                 option_index.filter(|idx| *idx > 0 || !is_written || !options.is_empty());

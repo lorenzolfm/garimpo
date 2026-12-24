@@ -246,7 +246,9 @@ pub(super) async fn suggested_since_yesterday(
         .into_iter()
         .filter_map(|row| {
             let repo = sentinel::config::Repo::parse(row.target_repo?.as_str()).ok()?;
-            Some(sentinel::budget::Suggested { repo, at: row.created_at })
+            let grade = row.grade.map(crate::inbox::item::from_db);
+            let urgency = sentinel::budget::Urgency::of(grade);
+            Some(sentinel::budget::Suggested { repo, at: row.created_at, urgency })
         })
         .collect();
     Ok((suggested, explained))
@@ -311,8 +313,27 @@ pub fn render_context<'c>(
 pub struct Status {
     pub control: database::queries::sentinel::SentinelControl,
     pub waiting: u32,
-    pub suggested_last_hour: u32,
-    pub suggested_last_day: u32,
+    pub suggested_last_hour: Used,
+    pub suggested_last_day: Used,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Used {
+    pub all: u32,
+    pub critical: u32,
+}
+
+impl Used {
+    fn of<'s>(made: impl Iterator<Item = &'s sentinel::budget::Suggested>) -> Self {
+        let mut used = Self::default();
+        for suggested in made {
+            used.all = used.all.saturating_add(1);
+            if suggested.urgency == sentinel::budget::Urgency::Critical {
+                used.critical = used.critical.saturating_add(1);
+            }
+        }
+        used
+    }
 }
 
 pub async fn load_status(
@@ -323,17 +344,26 @@ pub async fn load_status(
     let waiting = database::queries::sentinel::list_waiting_kinds(connection).await?;
     let (suggested, _) = suggested_since_yesterday(connection, now).await?;
     let hour_ago = now - time::Duration::HOUR;
-    let last_hour = suggested.iter().filter(|made| made.at > hour_ago).count();
     Ok(Status {
         control,
         waiting: u32::try_from(waiting.len()).unwrap_or(u32::MAX),
-        suggested_last_hour: u32::try_from(last_hour).unwrap_or(u32::MAX),
-        suggested_last_day: u32::try_from(suggested.len()).unwrap_or(u32::MAX),
+        suggested_last_hour: Used::of(suggested.iter().filter(|made| made.at > hour_ago)),
+        suggested_last_day: Used::of(suggested.iter()),
     })
 }
 
 pub async fn status(pool: &database::Pool) -> Result<Status, database::Error> {
     pool.read(async move |connection| load_status(connection).await).await
+}
+
+pub async fn status_and_last_sweep(
+    pool: &database::Pool,
+) -> Result<(Status, Option<crate::checks::LastSweep>), database::Error> {
+    pool.read(async move |connection| {
+        let status = load_status(connection).await?;
+        Ok((status, crate::checks::last_sweep(connection).await?))
+    })
+    .await
 }
 
 pub async fn pause(

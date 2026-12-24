@@ -1069,7 +1069,7 @@ pub(crate) fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -
     if let Some(garimpo) = context.garimpo_url {
         out.push_str("\nAccept or reject the changes in [garimpo](");
         out.push_str(garimpo.as_str());
-        out.push_str("/sentinel/learning).\n");
+        out.push_str("/inbox/checks#learning).\n");
     }
     out
 }
