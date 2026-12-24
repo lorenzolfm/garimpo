@@ -250,8 +250,8 @@ pub(crate) async fn run<M: Mode, T>(
                     (Ok(value), crate::connection::sealed::Standing::Alive) => {
                         let committed = commit(connection, Ok(value)).await;
                         if matches!(committed, Attempt::Done(Ok(_))) {
-                            for counted in on_commit {
-                                counted.take();
+                            for pending in on_commit {
+                                pending.record();
                             }
                         }
                         return committed;

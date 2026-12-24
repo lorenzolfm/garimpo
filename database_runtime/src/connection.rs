@@ -36,20 +36,20 @@ impl diesel::serialize::ToSql<diesel::sql_types::Timestamptz, diesel::pg::Pg> fo
 
 pub(crate) mod sealed {
     #[derive(Debug, Clone, Copy)]
-    pub struct Counted {
+    pub struct PendingCount {
         pub count: fn(&'static str, u64),
         pub name: &'static str,
         pub amount: u64,
     }
 
-    impl Counted {
-        pub fn take(self) {
+    impl PendingCount {
+        pub fn record(self) {
             (self.count)(self.name, self.amount);
         }
     }
 
     pub trait Session: Send {
-        fn take_on_commit(&mut self) -> Vec<Counted>;
+        fn take_on_commit(&mut self) -> Vec<PendingCount>;
 
         fn raw(&mut self) -> &mut crate::Connection;
 
@@ -171,7 +171,7 @@ impl<'connection> ReadConnection<'connection> {
 
 pub struct WriteConnection<'connection> {
     read: ReadConnection<'connection>,
-    on_commit: Vec<sealed::Counted>,
+    on_commit: Vec<sealed::PendingCount>,
 }
 
 impl<'connection> WriteConnection<'connection> {
@@ -189,7 +189,7 @@ impl<'connection> WriteConnection<'connection> {
         name: &'static str,
         amount: u64,
     ) {
-        self.on_commit.push(sealed::Counted { count, name, amount });
+        self.on_commit.push(sealed::PendingCount { count, name, amount });
     }
 }
 
@@ -208,7 +208,7 @@ impl std::ops::DerefMut for WriteConnection<'_> {
 }
 
 impl sealed::Session for ReadConnection<'_> {
-    fn take_on_commit(&mut self) -> Vec<sealed::Counted> {
+    fn take_on_commit(&mut self) -> Vec<sealed::PendingCount> {
         vec![]
     }
 
@@ -250,7 +250,7 @@ impl sealed::Session for ReadConnection<'_> {
 }
 
 impl sealed::Session for WriteConnection<'_> {
-    fn take_on_commit(&mut self) -> Vec<sealed::Counted> {
+    fn take_on_commit(&mut self) -> Vec<sealed::PendingCount> {
         std::mem::take(&mut self.on_commit)
     }
 

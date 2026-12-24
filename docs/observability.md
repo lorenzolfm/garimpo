@@ -201,6 +201,10 @@ For completeness, the server also exports these infrastructure instruments:
 A message that was handled but couldn't be deleted isn't counted yet: it is delivered again, and
 counts when it ends. A dead message that is revived counts again when it ends.
 
+Neither counts a message when the answer to its commit is lost, as the commit may have failed.
+`garimpo admin` commands export no metrics, so `garimpo.outbox.created` misses what
+`garimpo admin sentinel file` sends, and `garimpo.outbox.processed` still counts it.
+
 Every database transaction that fails with a serialization failure (`40001`) or a deadlock
 (`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
 and adds at most 4.26 s in all. `db.transaction.serialization_failures` counts both, and

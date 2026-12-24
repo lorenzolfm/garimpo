@@ -416,6 +416,46 @@ async fn a_rolled_back_send_is_never_handled_and_a_retried_one_once() {
     assert_eq!(pinged(), [id]);
 }
 
+#[tokio::test]
+async fn a_send_whose_commit_is_refused_and_retried_counts_once() {
+    let counted = Counted::start();
+    let (test_database, client) = setup().await;
+    client
+        .batch_execute(
+            "CREATE SEQUENCE commits;
+             CREATE FUNCTION refuse_first() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               IF nextval('commits') = 1 THEN
+                 RAISE EXCEPTION 'refused at its commit' USING ERRCODE = '40001';
+               END IF;
+               RETURN NULL;
+             END $$;
+             CREATE CONSTRAINT TRIGGER refuse_first AFTER INSERT ON outbox
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_first();",
+        )
+        .await
+        .unwrap();
+    let database = database_on(test_database.url());
+    let outgoing = garimpo::outbox::Outgoing::new(&Ping).unwrap();
+
+    let attempts = std::sync::atomic::AtomicUsize::new(0);
+    let sent = database::within(
+        database::Budget::of(1),
+        database.write(async |connection| {
+            attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            garimpo::outbox::send(connection, &outgoing).await
+        }),
+    );
+    let id = sent.await.unwrap();
+    assert_eq!(attempts.into_inner(), 2);
+
+    let worker = Worker::start(&PINGS, test_database.url(), database, HOUR);
+    until_empty(&client).await;
+    worker.stop().await;
+    assert_eq!(pinged(), [id]);
+    counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 1, [0, 0, 1]);
+}
+
 diesel::table! {
     applied (message) {
         message -> BigInt,

@@ -159,7 +159,7 @@ struct Counters {
 fn counters() -> &'static Counters {
     static COUNTERS: std::sync::OnceLock<Counters> = std::sync::OnceLock::new();
     COUNTERS.get_or_init(|| {
-        let meter = opentelemetry::global::meter("garimpo");
+        let meter = opentelemetry::global::meter(crate::SERVICE_NAME);
         Counters {
             created: meter
                 .u64_counter("garimpo.outbox.created")
@@ -251,6 +251,7 @@ pub async fn send_many(
         .await?;
         ids.extend(batch_ids);
     }
+    assert_eq!(ids.len(), outgoing.len(), "each message sent has an id");
     let messages = u64::try_from(ids.len()).unwrap_or_else(|_| unreachable!("{}", ids.len()));
     connection.count_on_commit(count_created, first.address.get(), messages);
     Ok(ids)
