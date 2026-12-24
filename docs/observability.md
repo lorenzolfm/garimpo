@@ -186,7 +186,7 @@ For completeness, the server also exports these infrastructure instruments:
 | --- | --- | --- | --- | --- |
 | `garimpo.outbox` | `garimpo` | Gauge (`u64`) | `{message}` | `message.state`, `message.address` |
 | `garimpo.outbox.created` | `garimpo` | Counter (`u64`) | `{message}` | `message.address` |
-| `garimpo.outbox.processed` | `garimpo` | Counter (`u64`) | `{message}` | `message.outcome`, `message.address` *(optional)* |
+| `garimpo.outbox.processed` | `garimpo` | Counter (`u64`) | `{message}` | `message.outcome`, `message.address` |
 | `admin.logs.unanswered` | `garimpo` | Counter (`u64`) | `{request}` | *(none)* |
 | `http.server.request.duration` | `telemetry` | Histogram (`f64`) | `s` | `http.request.method`, `http.route` *(optional)*, `http.response.status_code`, `url.scheme`, `error.type` *(optional)* |
 | `rpc.server.call.duration` | `telemetry` | Histogram (`f64`) | `s` | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` *(optional)* |
@@ -198,8 +198,8 @@ For completeness, the server also exports these infrastructure instruments:
 
 `garimpo.outbox.created` counts a message once the transaction that sent it commits.
 `garimpo.outbox.processed` counts it once it is `handled`, `dead` or `expired`, not each failed try.
-A message whose worker died on its last try counts as `dead` with no `message.address`. A dead message
-that is revived counts again when it ends.
+A message that was handled but couldn't be deleted isn't counted yet: it is delivered again, and
+counts when it ends. A dead message that is revived counts again when it ends.
 
 Every database transaction that fails with a serialization failure (`40001`) or a deadlock
 (`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms

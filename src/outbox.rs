@@ -91,6 +91,7 @@ impl Mode {
 #[derive(Debug, PartialEq, Eq)]
 enum Delivered {
     Handled,
+    Undeleted,
     Lost,
     Deferred(Deferred),
     Failed(String),
@@ -260,7 +261,7 @@ fn deliver_outside<M: Outside>(
             Ok(false) => Delivered::Lost,
             Err(error) => {
                 tracing::warn!(%error, "an outbox message was handled, and not deleted");
-                Delivered::Handled
+                Delivered::Undeleted
             },
         }
     })
@@ -912,17 +913,13 @@ pub async fn run(
                 };
                 span.record("outbox.claimed", claim.messages.len());
                 let buried_max = usize::from(database::queries::outbox::BURIED_MAX.get());
-                assert!(claim.buried <= buried_max, "{} buried", claim.buried);
-                if claim.buried > 0 {
-                    let messages = u64::try_from(claim.buried)
-                        .unwrap_or_else(|_| unreachable!("{}", claim.buried));
-                    features::outbox::count_processed(
-                        None,
-                        features::outbox::Outcome::Dead,
-                        messages,
-                    );
+                assert!(claim.buried.len() <= buried_max, "{} buried", claim.buried.len());
+                for address in &claim.buried {
+                    features::outbox::count_processed(*address, features::outbox::Outcome::Dead);
+                }
+                if !claim.buried.is_empty() {
                     tracing::error!(
-                        buried = claim.buried,
+                        buried = claim.buried.len(),
                         "outbox messages are dead, their last try lost"
                     );
                 }
@@ -937,11 +934,7 @@ pub async fn run(
                 let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
                 assert!(claim.expired.len() <= expired_max, "{} expired", claim.expired.len());
                 for database::queries::outbox::Expired { id, address } in &claim.expired {
-                    features::outbox::count_processed(
-                        Some(*address),
-                        features::outbox::Outcome::Expired,
-                        1,
-                    );
+                    features::outbox::count_processed(*address, features::outbox::Outcome::Expired);
                     let (id, address) = (**id, address.get());
                     tracing::warn!(
                         message.id = id,
@@ -993,13 +986,13 @@ pub async fn run(
                         let due_again = match Caught(Some(delivery)).await {
                             Delivered::Handled => {
                                 features::outbox::count_processed(
-                                    Some(address),
+                                    address,
                                     features::outbox::Outcome::Handled,
-                                    1,
                                 );
                                 tracing::debug!("outbox message handled");
                                 None
                             },
+                            Delivered::Undeleted => None,
                             Delivered::Lost => {
                                 tracing::warn!(
                                     "an outbox message's claim had passed to another worker"
@@ -1273,12 +1266,12 @@ async fn put_back(
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
-            features::outbox::count_processed(Some(address), features::outbox::Outcome::Dead, 1);
+            features::outbox::count_processed(address, features::outbox::Outcome::Dead);
             tracing::error!(error, "an outbox message failed its last try, and is dead");
             None
         },
         Ok(database::queries::outbox::PutBack::Expired) => {
-            features::outbox::count_processed(Some(address), features::outbox::Outcome::Expired, 1);
+            features::outbox::count_processed(address, features::outbox::Outcome::Expired);
             tracing::warn!(error, "an outbox message failed, and expired");
             None
         },
