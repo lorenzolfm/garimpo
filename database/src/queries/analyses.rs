@@ -84,6 +84,14 @@ pub struct Analysis {
     pub revises_version_id: Option<crate::types::DesignVersionId>,
     #[diesel(column_name = tour_json)]
     pub tour: crate::types::loops::Tour,
+    pub fix_title: Option<crate::types::insights::InsightTitle>,
+    pub fix_brief: Option<crate::types::analyses::AnalystProse>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub title: crate::types::insights::InsightTitle,
+    pub brief: crate::types::analyses::AnalystProse,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,6 +435,7 @@ pub async fn count_daily_since(
 pub struct RecentFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub first_seen: time::OffsetDateTime,
+    pub severity: crate::types::sentinel::SentinelSeverity,
 }
 
 #[must_use]
@@ -456,12 +465,27 @@ pub async fn list_findings_never_analyzed(
         ]))
         .filter(diesel::dsl::not(crate::schema::sentinel_findings::fingerprint.eq_any(analyzed)))
         .order((
+            crate::schema::sentinel_findings::severity.desc(),
             crate::schema::sentinel_findings::first_seen.asc(),
             crate::schema::sentinel_findings::fingerprint.asc(),
         ))
         .select(RecentFinding::as_select())
         .load_up_to(connection, limit)
         .await
+}
+
+pub async fn latest_explanation_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+) -> Result<Option<Analysis>, crate::Error> {
+    let latest = crate::schema::analyses::table
+        .filter(crate::schema::analyses::finding_fingerprint.eq(fingerprint))
+        .filter(crate::schema::analyses::state.eq(crate::types::analyses::AnalysisState::Completed))
+        .order((crate::schema::analyses::finished_at.desc(), crate::schema::analyses::id.desc()))
+        .select(Analysis::as_select())
+        .load_up_to(connection, std::num::NonZeroU16::MIN)
+        .await?;
+    Ok(latest.into_iter().next())
 }
 
 #[must_use]
@@ -718,8 +742,10 @@ pub async fn complete(
     connection: &mut crate::WriteConnection<'_>,
     verified: &Analysis,
     summary: &crate::types::analyses::AnalystProse,
+    fix: Option<&Fix>,
 ) -> Result<(), crate::Error> {
     assert_eq!(verified.state, crate::types::analyses::AnalysisState::Verifying);
+    assert!(fix.is_none() || verified.finding_fingerprint.is_some());
     let now = connection.now().get();
     diesel::update(
         crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(verified.id)),
@@ -730,6 +756,8 @@ pub async fn complete(
         crate::schema::analyses::deadline_at.eq(None::<time::OffsetDateTime>),
         crate::schema::analyses::last_failure.eq(None::<crate::types::analyses::AnalysisFailure>),
         crate::schema::analyses::summary.eq(Some(summary)),
+        crate::schema::analyses::fix_title.eq(fix.map(|fix| &fix.title)),
+        crate::schema::analyses::fix_brief.eq(fix.map(|fix| &fix.brief)),
         crate::schema::analyses::finished_at.eq(Some(now)),
     ))
     .execute_one(connection)

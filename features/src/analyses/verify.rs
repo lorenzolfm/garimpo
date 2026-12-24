@@ -18,6 +18,7 @@ pub struct Verified {
     pub suggestions: Vec<database::queries::suggestions::NewSuggestion>,
     pub revision: Option<database::queries::designs::NewVersion>,
     pub design_system: Option<DesignSystem>,
+    pub fix: Option<database::queries::analyses::Fix>,
     pub rejected: Vec<database::queries::analyses::Rejected>,
 }
 
@@ -791,6 +792,7 @@ pub(crate) async fn verify(
         suggestions: Vec::new(),
         revision: None,
         design_system: None,
+        fix: None,
         rejected: Vec::new(),
     };
     match answer {
@@ -842,6 +844,14 @@ pub(crate) async fn verify(
                     },
                     Verdict::Unavailable => return Ok(Err(Unavailable)),
                 }
+            }
+            if analysis.finding_fingerprint.is_some() && !verified.insights.is_empty() {
+                verified.fix = investigated.fix.as_ref().and_then(|fix| {
+                    Some(database::queries::analyses::Fix {
+                        title: title(&fix.title)?,
+                        brief: prose(&fix.brief)?,
+                    })
+                });
             }
         },
         crate::analyses::answer::Answer::Designed(designed, page, versions) => {
@@ -967,7 +977,17 @@ pub(crate) async fn store(
         .await?;
     }
     database::queries::analyses::insert_rejections(connection, analysis, &rejected).await?;
-    database::queries::analyses::complete(connection, analysis, &verified.summary).await
+    database::queries::analyses::complete(
+        connection,
+        analysis,
+        &verified.summary,
+        verified.fix.as_ref(),
+    )
+    .await?;
+    if let Some(fingerprint) = &analysis.finding_fingerprint {
+        crate::sentinel::investigation::attach(connection, fingerprint).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

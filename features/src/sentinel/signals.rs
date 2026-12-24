@@ -60,6 +60,13 @@ pub async fn load(
         observations.repos.extend(db_probes.repos);
         observations.visibilities =
             crate::sentinel::suggestions::Visibilities::load(connection).await?;
+        for name in database::queries::sentinel_learning::flaky_issue_repos(connection).await? {
+            if let Ok(repo) = sentinel::config::Repo::parse(name.as_str())
+                && observations.visibilities.of(&repo).is_some()
+            {
+                observations.repos.push(repo);
+            }
+        }
         if scope != Scope::Repositories {
             let (skipped, due): (Vec<_>, Vec<_>) = db_probes
                 .probes

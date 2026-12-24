@@ -295,12 +295,6 @@ pub async fn status(pool: &database::Pool) -> Result<Status, database::Error> {
     pool.read(async move |connection| load_status(connection).await).await
 }
 
-pub async fn load_control(
-    pool: &database::Pool,
-) -> Result<database::queries::sentinel::SentinelControl, database::Error> {
-    pool.read(async move |connection| database::queries::sentinel::control(connection).await).await
-}
-
 pub async fn pause(
     pool: &database::Pool,
     reason: database::types::NonEmptyText,
@@ -343,6 +337,33 @@ pub enum SnoozeOutcome {
     NotFound,
 }
 
+pub(super) async fn snooze(
+    connection: &mut database::WriteConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+    until: time::OffsetDateTime,
+) -> Result<SnoozeOutcome, database::Error> {
+    let now = connection.now().get();
+    let Some(finding) =
+        database::queries::sentinel::snooze_finding(connection, fingerprint, until).await?
+    else {
+        return Ok(SnoozeOutcome::NotFound);
+    };
+    if let Some(waiting) = waiting_for(connection, fingerprint).await? {
+        withdraw(connection, waiting.id, "the finding was snoozed").await?;
+    }
+    let reason = crate::sentinel::non_empty(&sentinel::triage::Hold::Snoozed { until }.to_string());
+    let action = crate::sentinel::record_action(
+        connection,
+        fingerprint,
+        database::types::sentinel::SentinelActionKind::Snooze,
+        reason,
+        finding.issue_ref(),
+        now,
+    )
+    .await?;
+    Ok(SnoozeOutcome::Snoozed { finding: Box::new(finding), action: Box::new(action) })
+}
+
 pub async fn snooze_finding(
     pool: &database::Pool,
     fingerprint: database::types::sentinel::SentinelFingerprint,
@@ -350,28 +371,8 @@ pub async fn snooze_finding(
 ) -> Result<SnoozeOutcome, database::Error> {
     assert!(length.is_positive() && length <= SNOOZE_MAX);
     pool.write(async move |connection| {
-        let now = connection.now().get();
-        let until = now + length;
-        let Some(finding) =
-            database::queries::sentinel::snooze_finding(connection, &fingerprint, until).await?
-        else {
-            return Ok(SnoozeOutcome::NotFound);
-        };
-        if let Some(waiting) = waiting_for(connection, &fingerprint).await? {
-            withdraw(connection, waiting.id, "the finding was snoozed").await?;
-        }
-        let reason =
-            crate::sentinel::non_empty(&sentinel::triage::Hold::Snoozed { until }.to_string());
-        let action = crate::sentinel::record_action(
-            connection,
-            &fingerprint,
-            database::types::sentinel::SentinelActionKind::Snooze,
-            reason,
-            finding.issue_ref(),
-            now,
-        )
-        .await?;
-        Ok(SnoozeOutcome::Snoozed { finding: Box::new(finding), action: Box::new(action) })
+        let until = connection.now().get() + length;
+        snooze(connection, &fingerprint, until).await
     })
     .await
 }

@@ -254,7 +254,9 @@ impl EvidencePacket {
         let from = now - time::Duration::HOUR * 6;
         let mut grafana_links = Vec::new();
         let evidence = match finding.evidence() {
-            crate::finding::Evidence::Test { .. } => PacketEvidence::Test {},
+            crate::finding::Evidence::Test { .. } | crate::finding::Evidence::Digest(_) => {
+                PacketEvidence::Test {}
+            },
             crate::finding::Evidence::Metric(metric) => {
                 if let Some(grafana) = grafana_url {
                     grafana_links.push(crate::render::explore_url(

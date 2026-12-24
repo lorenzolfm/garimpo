@@ -122,7 +122,7 @@ pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
     std::time::Duration::from_mins(5),
     std::time::Duration::from_mins(2),
-    database::Budget::of(3),
+    database::Budget::of(6),
     |context, _stop| {
         Box::pin(async move {
             let Some(runtime) = context.sentinel else {
