@@ -61,7 +61,7 @@ impl SentinelWrite {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Explained {
     audience: sentinel::render::Audience,
     explanation: sentinel::explain::Explanation,

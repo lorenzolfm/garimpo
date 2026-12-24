@@ -41,6 +41,10 @@ impl Tray {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    GotWorse,
+    NotFixed,
+    CheckNow,
+    CantTell,
     ReadyForReview,
     Suggested,
     Held,
@@ -49,6 +53,8 @@ pub enum State {
     Filed,
     InProgress,
     Measuring,
+    Verifying,
+    Fixed,
     Snoozed,
     Muted,
     Closed,
@@ -61,31 +67,49 @@ impl State {
     #[must_use]
     pub const fn tray(self) -> Tray {
         match self {
-            Self::ReadyForReview | Self::Suggested | Self::Held | Self::Reflect => Tray::NeedsYou,
-            Self::Filing | Self::Filed | Self::InProgress | Self::Measuring => Tray::InFlight,
-            Self::Snoozed => Tray::Snoozed,
-            Self::Muted | Self::Closed | Self::Stopped | Self::Resolved | Self::Dismissed => {
-                Tray::Done
+            Self::GotWorse
+            | Self::NotFixed
+            | Self::CheckNow
+            | Self::CantTell
+            | Self::ReadyForReview
+            | Self::Suggested
+            | Self::Held
+            | Self::Reflect => Tray::NeedsYou,
+            Self::Filing | Self::Filed | Self::InProgress | Self::Measuring | Self::Verifying => {
+                Tray::InFlight
             },
+            Self::Snoozed => Tray::Snoozed,
+            Self::Fixed
+            | Self::Muted
+            | Self::Closed
+            | Self::Stopped
+            | Self::Resolved
+            | Self::Dismissed => Tray::Done,
         }
     }
 
     pub(super) const fn order(self) -> u8 {
         match self {
-            Self::ReadyForReview => 0,
-            Self::Suggested => 1,
-            Self::Held => 2,
-            Self::Reflect => 3,
+            Self::GotWorse => 0,
+            Self::NotFixed => 1,
+            Self::ReadyForReview => 2,
+            Self::CheckNow => 3,
+            Self::CantTell => 4,
+            Self::Suggested => 5,
+            Self::Held => 6,
+            Self::Reflect => 7,
             Self::Filing
             | Self::Filed
             | Self::InProgress
             | Self::Measuring
+            | Self::Verifying
+            | Self::Fixed
             | Self::Snoozed
             | Self::Muted
             | Self::Closed
             | Self::Stopped
             | Self::Resolved
-            | Self::Dismissed => 4,
+            | Self::Dismissed => 8,
         }
     }
 }
@@ -159,7 +183,7 @@ pub struct Item {
 }
 
 impl Item {
-    pub(super) fn grade_by(&mut self, ruled: sentinel::grade::Graded) {
+    pub(crate) fn grade_by(&mut self, ruled: sentinel::grade::Graded) {
         let graded = self.choice.map_or_else(|| ruled.clone(), |choice| choice.apply(&ruled));
         self.grade = graded.grade;
         self.reason = graded.reason;

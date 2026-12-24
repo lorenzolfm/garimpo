@@ -118,7 +118,7 @@ pub struct ListedFindings {
     >,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FindingDetail {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub suggestion: Option<suggestions::Suggestion>,

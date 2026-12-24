@@ -11,9 +11,24 @@ pair_not_equal!(
 pub const KEPT: time::Duration = time::Duration::days(90);
 const PRUNED_PER_RECORD_MAX: u16 = 100;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asker {
+    Token(crate::types::McpTokenId),
+    FixWatch(crate::types::FixWatchId),
+}
+
+impl Asker {
+    const fn columns(self) -> (Option<crate::types::McpTokenId>, Option<crate::types::FixWatchId>) {
+        match self {
+            Self::Token(id) => (Some(id), None),
+            Self::FixWatch(id) => (None, Some(id)),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRead {
-    pub token_id: crate::types::McpTokenId,
+    pub asker: Asker,
     pub project_id: crate::types::ProjectId,
     pub kind: crate::types::integrations::IntegrationKind,
     pub saved_query: Option<crate::types::sentinel::SentinelProbeName>,
@@ -91,10 +106,12 @@ pub async fn record(
 ) -> Result<Admitted, crate::Error> {
     let now = connection.now();
     let public_id = crate::types::Uuidv7::new(now);
+    let (token_id, fix_watch_id) = new.asker.columns();
     let id = diesel::insert_into(crate::schema::integration_reads::table)
         .values((
             crate::schema::integration_reads::public_id.eq(public_id),
-            crate::schema::integration_reads::token_id.eq(new.token_id),
+            crate::schema::integration_reads::token_id.eq(token_id),
+            crate::schema::integration_reads::fix_watch_id.eq(fix_watch_id),
             crate::schema::integration_reads::project_id.eq(new.project_id),
             crate::schema::integration_reads::kind.eq(new.kind),
             crate::schema::integration_reads::saved_query.eq(new.saved_query.as_ref()),

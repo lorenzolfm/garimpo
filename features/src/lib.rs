@@ -20,6 +20,7 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod fixes;
 pub mod forwarded;
 pub mod fuzz;
 pub mod github;

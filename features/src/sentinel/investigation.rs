@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Investigation {
     pub analysis: database::types::Uuidv7,
     pub finished_at: time::OffsetDateTime,
