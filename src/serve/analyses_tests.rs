@@ -656,7 +656,7 @@ async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_
             }
             let second = if run == 0 { "not-a-result" } else { &own };
             answered(&serde_json::json!({
-                "summary": "The pool is empty.",
+                "summary": "The pool is empty. <b>Ping</b> [me](https://evil.test/a) <!-- x -->",
                 "insights": [insight(&format!("Cause {run}"), &proof)],
                 "solutions": [
                     solution("Raise the pool size", &own),
@@ -694,6 +694,9 @@ async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_
     let body = &proven.offers[1].draft.body;
     for part in ["The pool is empty.", "Share one pool now.", "max is 1.5 between"] {
         assert!(body.contains(part), "{part} is missing from {body}");
+    }
+    for refused in ["<b>", "evil.test", "<!--"] {
+        assert!(!body.contains(refused), "{refused} is in {body}");
     }
     assert!(proven.events.iter().any(|event| event.title == "The analyst looked into it"));
     bench.signals.closer.close();

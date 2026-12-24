@@ -69,6 +69,9 @@ export interface ReadyView {
   warning: string | null;
 }
 
+export type StartView =
+  { kind: "ready"; ready: ReadyView } | { kind: "queued" } | { kind: "blocked"; reason: string };
+
 export interface ItemChartView {
   label: string;
   points: ChartPointView[];
@@ -100,9 +103,7 @@ export interface ItemView {
   recommended: number;
   chosen: number | null;
   origin: OriginName;
-  ready: ReadyView | null;
-  isQueued: boolean;
-  blockedReason: string | null;
+  start: StartView;
   chart: ItemChartView | null;
   activity: string;
   events: EventView[];

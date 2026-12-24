@@ -15,12 +15,21 @@ pub struct Cited {
 }
 
 const CAUSES_CLAIMED: usize = sentinel::solution::CLAIMS_MAX - 1;
+const CLAIM_CHARS_MAX: usize = database::types::insights::INSIGHT_TITLE_BYTES_MAX
+    + database::types::analyses::ANALYST_PROSE_BYTES_MAX
+    + 2;
+
+pub(crate) fn claim(text: &str, sources: Vec<String>) -> Option<sentinel::solution::Claim> {
+    let hosts = sentinel::explain::AllowedHosts::new(None, None);
+    let text = sentinel::explain::sanitize_text(text, &hosts, CLAIM_CHARS_MAX);
+    (!text.is_empty()).then_some(sentinel::solution::Claim { text, sources })
+}
 
 fn claims(
     summary: &str,
     insights: &[database::queries::analyses::CitedInsight],
 ) -> Vec<sentinel::solution::Claim> {
-    let summary = sentinel::solution::Claim { text: summary.to_owned(), sources: Vec::new() };
+    let summary = claim(summary, Vec::new());
     let causes = insights.iter().take(CAUSES_CLAIMED).map(|cited| {
         let from_databases = cited.database_evidence.iter().map(|evidence| evidence.result_id);
         let sources: std::collections::BTreeSet<String> = cited
@@ -30,17 +39,16 @@ fn claims(
             .chain(from_databases)
             .map(|id| id.to_string())
             .collect();
-        sentinel::solution::Claim {
-            text: format!("{}. {}", cited.insight.title.as_str(), cited.insight.summary.as_str()),
-            sources: sources.into_iter().collect(),
-        }
+        let (title, summary) = (cited.insight.title.as_str(), cited.insight.summary.as_str());
+        claim(&format!("{title}. {summary}"), sources.into_iter().collect())
     });
-    std::iter::once(summary).chain(causes).collect()
+    std::iter::once(summary).chain(causes).flatten().collect()
 }
 
 fn sources(insights: &[database::queries::analyses::CitedInsight]) -> Vec<Cited> {
     let mut found: Vec<Cited> = Vec::new();
-    let mut add = |id: String, label: &str, text: String, is_from_database: bool| {
+    let mut add = |id: String, label: &str, text: &str, is_from_database: bool| {
+        let text = sentinel::render::code(text);
         if let Some(known) = found.iter_mut().find(|cited| cited.source.id == id) {
             known.source.text.push_str("; ");
             known.source.text.push_str(&text);
@@ -56,10 +64,10 @@ fn sources(insights: &[database::queries::analyses::CitedInsight]) -> Vec<Cited>
                 database::types::observability::ProjectProbeKind::Logs => "Logs",
                 database::types::observability::ProjectProbeKind::Traces => "Traces",
             };
-            add(evidence.result_id.to_string(), label, measured(evidence), false);
+            add(evidence.result_id.to_string(), label, &measured(evidence), false);
         }
         for evidence in &cited.database_evidence {
-            add(evidence.result_id.to_string(), "Database", counted(evidence), true);
+            add(evidence.result_id.to_string(), "Database", &counted(evidence), true);
         }
     }
     found

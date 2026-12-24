@@ -127,10 +127,8 @@ fn plain(
         claim.sources.retain(|id| sources.iter().any(|source| source.id == *id));
     }
     if let Some(fix) = found.and_then(|found| found.text.fix.as_ref()) {
-        claims.push(sentinel::solution::Claim {
-            text: format!("The analyst's idea for a small fix: {}. {}", fix.title, fix.brief),
-            sources: Vec::new(),
-        });
+        let idea = format!("The analyst's idea for a small fix: {}. {}", fix.title, fix.brief);
+        claims.extend(crate::sentinel::investigation::claim(&idea, Vec::new()));
     }
     let investigated = sentinel::solution::Investigated { claims: &claims, sources: &sources };
     let plain = sentinel::solution::plain(finding, context, investigated);
@@ -465,7 +463,6 @@ pub(super) async fn read(
             return Ok(None);
         },
     };
-    let now = connection.now().get();
     let visibilities = crate::sentinel::suggestions::Visibilities::load(connection).await?;
     let (start, context) = match around.config {
         None => {
@@ -474,7 +471,7 @@ pub(super) async fn read(
                 garimpo_url: None,
                 evidence: sentinel::config::EvidencePolicy::Templates,
                 audience: sentinel::render::Audience::Public,
-                now,
+                now: row.last_seen,
             };
             (crate::inbox::detail::Start::Blocked(NOT_SET_UP), context)
         },
@@ -491,7 +488,7 @@ pub(super) async fn read(
                 &finding,
                 &repo,
                 &visibilities,
-                now,
+                row.last_seen,
             );
             (start, context)
         },

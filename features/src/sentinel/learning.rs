@@ -284,8 +284,8 @@ async fn load_opinions(
             database::queries::inbox::Deed::Archive(reason) => Some((view(reason), done.at)),
             _ => None,
         });
-        let liked = crate::inbox::deeds::is_hearted(deeds)
-            .then(|| (sentinel::learn::View::Useful, deeds[0].at));
+        let liked =
+            crate::inbox::deeds::hearted_at(deeds).map(|at| (sentinel::learn::View::Useful, at));
         opinions.extend(archived.into_iter().chain(liked).map(|(view, at)| {
             sentinel::learn::Opinion { probe: probe_key(&finding), kind: finding.kind(), view, at }
         }));

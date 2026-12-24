@@ -108,7 +108,9 @@ before(async () => {
   register(proto.LoopsService, (method, request) => {
     if (method === "CountActNow") return {};
     calls.push({ method, request });
-    if (method === "StartInboxItem") return { actionId: 99n };
+    if (method === "StartInboxItem") {
+      return { outcome: { oneofKind: "queuedActionId", queuedActionId: 99n } };
+    }
     return method === "GetInboxItem" ? item : {};
   });
   http = createHttpServer((request, response) => {
@@ -176,12 +178,16 @@ beforeEach(() => {
     ],
     solutions: [solution(0)],
     origin: proto.InboxOrigin.MODEL,
-    ready: {
-      verb: proto.InboxVerb.OPEN,
-      repository: "acme/ops",
-      labels: ["sentinel"],
-      ending: "Filed by garimpo.",
-      digest,
+    start: {
+      oneofKind: "ready",
+      ready: {
+        verb: proto.InboxVerb.OPEN,
+        repository: "acme/ops",
+        labels: ["sentinel"],
+        ending: "Filed by garimpo.",
+        digest,
+        warning: "",
+      },
     },
     chart: {
       label: "Value in each sweep",
@@ -303,8 +309,10 @@ describe("item page", () => {
   });
 
   it("says why it can't be started and offers no button for it", async () => {
-    item.ready = undefined;
-    item.blockedReason = "An open issue already tracks it.";
+    item.start = {
+      oneofKind: "blockedReason",
+      blockedReason: "An open issue already tracks it.",
+    };
     const { body } = await visit(path);
     assert.match(body, /You can't start it: An open issue already tracks it\./);
     assert.doesNotMatch(body, /aria-label="Start solution/);
@@ -312,10 +320,10 @@ describe("item page", () => {
   });
 
   it("shows a text that can't be edited as it is", async () => {
-    assert.ok(item.ready);
-    item.ready.verb = proto.InboxVerb.NOTE_AND_CLOSE;
-    item.ready.issueNumber = 42n;
-    item.ready.fixedText = "It stopped.";
+    assert.ok(item.start.oneofKind === "ready");
+    item.start.ready.verb = proto.InboxVerb.NOTE_AND_CLOSE;
+    item.start.ready.issueNumber = 42n;
+    item.start.ready.fixedText = "It stopped.";
     const { body } = await visit(path);
     const card = cardOf(body);
     assert.match(card, /<pre[^>]*>It stopped\.<\/pre>/);
@@ -418,9 +426,10 @@ describe("item actions", () => {
   });
 
   it("says when it waits for GitHub and when GitHub refused", async () => {
-    item.isQueued = true;
+    const { start } = item;
+    item.start = { oneofKind: "queued", queued: {} };
     assert.match((await visit(`${path}?action=99`)).body, /Started\. It waits for GitHub/);
-    item.isQueued = false;
+    item.start = start;
     filing = "failed";
     assert.match((await visit(`${path}?action=99`)).body, /GitHub didn't take it/);
     assert.doesNotMatch((await visit(path)).body, /GitHub didn't take it/);

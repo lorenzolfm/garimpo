@@ -370,7 +370,6 @@ page with solutions and a ready prompt ([#638](https://github.com/lorenzolfm/gar
 
 Later slices, each an issue of its own:
 
-  ([#638](https://github.com/lorenzolfm/garimpo/issues/638))
 - A check after the deploy ([#639](https://github.com/lorenzolfm/garimpo/issues/639))
 - Reflect by measuring the cited signals again
   ([#600](https://github.com/lorenzolfm/garimpo/issues/600))

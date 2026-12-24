@@ -33,7 +33,7 @@ fn measured(
     if let Some(link) = link {
         add("Link", evidence.link_label().unwrap_or("Evidence"), Some(link));
     }
-    add("Query", evidence.query().unwrap_or_default(), None);
+    add("Query", &evidence.query().map_or_default(sentinel::render::code), None);
     if !is_fleet {
         for detail in evidence.details() {
             add("Detail", detail, None);
@@ -169,10 +169,18 @@ fn offers(
             draft: draft(Some(found)),
         })
         .collect();
-    let recommended = recommended(insight);
-    offers.sort_by_key(|offer| (offer.option != recommended, offer.option));
+    let (recommended, chosen) = (recommended(insight), chosen(insight));
+    offers.sort_by_key(|offer| {
+        (offer.option != recommended, Some(offer.option) != chosen, offer.option)
+    });
     offers.truncate(sentinel::solution::SOLUTIONS_MAX);
     offers
+}
+
+fn chosen(insight: &database::queries::insights::Insight) -> Option<usize> {
+    let title = insight.chosen_option.as_ref()?;
+    let options = insight.options.as_slice();
+    options.iter().position(|option| option.title() == title.as_str())
 }
 
 fn recommended(insight: &database::queries::insights::Insight) -> usize {
@@ -288,10 +296,6 @@ pub(super) async fn read(
         repository,
         number,
     });
-    let chosen = insight.chosen_option.as_ref().and_then(|title| {
-        let options = insight.options.as_slice();
-        options.iter().position(|option| option.title() == title.as_str())
-    });
     let activity = match &issue {
         Some(issue) => format!(
             "garimpo measured it over {} samples. It is in {}#{}.",
@@ -307,7 +311,7 @@ pub(super) async fn read(
         sources,
         offers,
         recommended: recommended(insight),
-        chosen,
+        chosen: chosen(insight),
         origin: crate::inbox::detail::Origin::Rules,
         start: start(&found, around.can_file),
         chart: None,

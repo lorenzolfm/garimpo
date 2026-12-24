@@ -17,6 +17,7 @@ import type {
   OriginName,
   RatingView,
   SourceView,
+  StartView,
   VerbName,
 } from "$lib/inbox-item";
 import {
@@ -29,6 +30,7 @@ import {
   InboxTray,
   InboxVerb,
   SuggestionLevel,
+  type GetInboxItemResponse,
   type InboxMember,
   type InboxNeighbour,
   type InboxRating,
@@ -283,6 +285,19 @@ function readyView(ready: InboxReady) {
   };
 }
 
+function startView(start: GetInboxItemResponse["start"]): StartView {
+  switch (start.oneofKind) {
+    case "ready":
+      return { kind: "ready", ready: readyView(start.ready) };
+    case "queued":
+      return { kind: "queued" };
+    case "blockedReason":
+      return { kind: "blocked", reason: start.blockedReason };
+    default:
+      throw new InvalidResponseError("An inbox item doesn't say whether it can be started");
+  }
+}
+
 function neighbourView(neighbour: InboxNeighbour | undefined) {
   if (!neighbour?.item) {
     return null;
@@ -320,9 +335,7 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
     recommended: found.recommendedOption,
     chosen: found.chosenOption ?? null,
     origin: nameOf(ORIGINS, found.origin),
-    ready: found.ready ? readyView(found.ready) : null,
-    isQueued: found.isQueued,
-    blockedReason: found.blockedReason || null,
+    start: startView(found.start),
     chart: found.chart
       ? {
           label: found.chart.label,
@@ -359,7 +372,7 @@ export interface ItemStart {
 
 export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
   const client = loops();
-  const { issueUrl, actionId } = await unary(
+  const { outcome } = await unary(
     client,
     client.startInboxItem,
     {
@@ -373,8 +386,7 @@ export async function startInboxItem(token: string, item: ItemRef, start: ItemSt
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
   return {
-    issueUrl: webUrl(issueUrl),
-    actionId: actionId === undefined ? null : String(actionId),
+    actionId: outcome.oneofKind === "queuedActionId" ? String(outcome.queuedActionId) : null,
   };
 }
 

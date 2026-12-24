@@ -125,14 +125,14 @@ fn proto_event(
     event: features::inbox::detail::Event,
     people: &std::collections::BTreeMap<database::types::AdminUserId, String>,
 ) -> crate::proto::InboxEvent {
-    let email = event.admin.and_then(|admin| people.get(&admin));
+    let email = event.actor.admin().and_then(|admin| people.get(&admin));
     crate::proto::InboxEvent {
         at: Some(crate::grpc::timestamp(event.at)),
         title: event.title,
         text: event.text.unwrap_or_default(),
         points: event.points,
         url: event.url,
-        is_by_person: event.by_person,
+        is_by_person: matches!(event.actor, features::inbox::detail::Actor::Person(_)),
         email: email.cloned().unwrap_or_default(),
     }
 }
@@ -147,10 +147,16 @@ fn proto_neighbour(neighbour: features::inbox::detail::Neighbour) -> crate::prot
 pub(in crate::grpc) fn proto_detail(
     detail: features::inbox::detail::Detail,
 ) -> crate::proto::GetInboxItemResponse {
-    let (ready, is_queued, blocked_reason) = match detail.start {
-        features::inbox::detail::Start::Ready(ready) => (Some(proto_ready(*ready)), false, ""),
-        features::inbox::detail::Start::Queued => (None, true, ""),
-        features::inbox::detail::Start::Blocked(why) => (None, false, why),
+    let start = match detail.start {
+        features::inbox::detail::Start::Ready(ready) => {
+            crate::proto::get_inbox_item_response::Start::Ready(proto_ready(*ready))
+        },
+        features::inbox::detail::Start::Queued => {
+            crate::proto::get_inbox_item_response::Start::Queued(())
+        },
+        features::inbox::detail::Start::Blocked(why) => {
+            crate::proto::get_inbox_item_response::Start::BlockedReason(why.to_owned())
+        },
     };
     let people = detail.people;
     crate::proto::GetInboxItemResponse {
@@ -166,9 +172,7 @@ pub(in crate::grpc) fn proto_detail(
         recommended_option: option(detail.recommended),
         chosen_option: detail.chosen.map(option),
         origin: proto_origin(detail.origin).into(),
-        ready,
-        is_queued,
-        blocked_reason: blocked_reason.to_owned(),
+        start: Some(start),
         chart: detail.chart.map(proto_chart),
         activity: detail.activity,
         events: detail.events.into_iter().map(|event| proto_event(event, &people)).collect(),

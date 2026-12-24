@@ -344,6 +344,10 @@ pub fn sources(
     sources.found
 }
 
+fn unmarked(text: &str) -> String {
+    text.replace("<!--", "&lt;!--")
+}
+
 fn quiet(text: &str) -> String {
     let mut quiet = String::with_capacity(text.len());
     for found in text.chars() {
@@ -352,7 +356,7 @@ fn quiet(text: &str) -> String {
             quiet.push(ZERO_WIDTH_SPACE);
         }
     }
-    quiet.replace("<!--", "&lt;!--")
+    unmarked(&quiet)
 }
 
 fn section(out: &mut String, heading: &str, text: &str) {
@@ -371,10 +375,10 @@ fn evidence_list(sources: &[&Source]) -> String {
         out.push_str("\n- ");
         out.push_str(&source.label);
         out.push_str(": ");
-        out.push_str(&quiet(&source.text));
+        out.push_str(&quiet(&source.text.replace(['\r', '\n'], " ")));
         if let Some(url) = &source.url {
             out.push_str(" ([open](");
-            out.push_str(url);
+            out.push_str(&url.replace('(', "%28").replace(')', "%29"));
             out.push_str("))");
         }
     }
@@ -395,13 +399,29 @@ pub fn prompt(
     sources: &[&Source],
     plan: &Plan,
 ) -> String {
+    prompt_with(audience, claims, sources, plan, None)
+}
+
+fn prompt_with(
+    audience: crate::render::Audience,
+    claims: &[Claim],
+    sources: &[&Source],
+    plan: &Plan,
+    runbook: Option<&str>,
+) -> String {
     assert!(audience.explained(), "a repository gets the details of its own findings only");
     let clean = |text: &str| quiet(&audience.clean(text));
     let problem: Vec<String> = claims.iter().map(|claim| clean(&claim.text)).collect();
     let mut out = String::new();
     section(&mut out, "Problem", &problem.join("\n\n"));
     section(&mut out, "Evidence", &audience.clean(&evidence_list(sources)));
-    section(&mut out, "Where to look", &clean(&plan.where_to_look));
+    let mut where_to_look = clean(&plan.where_to_look);
+    if let Some(runbook) = runbook {
+        where_to_look.push_str("\n\n");
+        let runbook = audience.clean(&unmarked(runbook));
+        where_to_look.push_str(&crate::render::fenced(&runbook, "text"));
+    }
+    section(&mut out, "Where to look", &where_to_look);
     section(&mut out, "What to change", &clean(&plan.what_to_change));
     section(&mut out, "How to know that it worked", &clean(&plan.how_to_know_it_worked));
     section(&mut out, "What not to touch", &clean(&plan.what_not_to_touch));
@@ -484,10 +504,9 @@ pub fn plain(
         };
     }
     let where_to_look = match &finding.runbook {
-        Some(runbook) => format!(
-            "Follow the runbook of the probe {}:\n\n{}",
+        Some(_) => format!(
+            "Follow the runbook of the probe {}:",
             crate::render::code(finding.probe.as_str()),
-            crate::render::fenced(runbook, "text"),
         ),
         None => "The probe has no runbook, so start from the evidence above.".to_owned(),
     };
@@ -499,7 +518,8 @@ pub fn plain(
         what_not_to_touch: WHAT_NOT_TO_TOUCH.to_owned(),
     };
     let shown: Vec<&Source> = sources.iter().collect();
-    let prompt = prompt(context.audience, &claims, &shown, &plan);
+    let runbook = finding.runbook.as_deref();
+    let prompt = prompt_with(context.audience, &claims, &shown, &plan, runbook);
     let title =
         if finding.runbook.is_some() { "Follow the runbook" } else { "Start from the evidence" };
     Plain { title, summary: fix, claims, sources, prompt }

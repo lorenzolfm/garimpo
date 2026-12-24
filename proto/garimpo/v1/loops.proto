@@ -4,6 +4,7 @@ package garimpo.v1;
 import "garimpo/v1/analyses.proto";
 import "garimpo/v1/observability.proto";
 import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service LoopsService {
@@ -595,9 +596,11 @@ message GetInboxItemResponse {
   uint32 recommended_option = 6;
   optional uint32 chosen_option = 7;
   InboxOrigin origin = 8;
-  optional InboxReady ready = 9;
-  bool is_queued = 10;
-  string blocked_reason = 11;
+  oneof start {
+    InboxReady ready = 9;
+    google.protobuf.Empty queued = 10;
+    string blocked_reason = 11;
+  }
   optional InboxChart chart = 12;
   string activity = 13;
   repeated InboxEvent events = 14;
@@ -615,10 +618,16 @@ message StartInboxItemRequest {
   string solution_title = 6;
 }
 
+message InboxFiledIssue {
+  uint32 number = 1;
+  string url = 2;
+}
+
 message StartInboxItemResponse {
-  optional uint32 issue_number = 1;
-  optional string issue_url = 2;
-  optional int64 action_id = 3;
+  oneof outcome {
+    InboxFiledIssue filed = 1;
+    int64 queued_action_id = 2;
+  }
 }
 
 message ArchiveInboxItemRequest {

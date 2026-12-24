@@ -1,5 +1,5 @@
 const MODEL_CONCURRENCY_MAX: usize = 4;
-const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
+pub const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
 const _: () = assert!(SWEEP_TIMEOUT.as_secs() >= 2 * crate::sentinel::model::TIMEOUT.as_secs());

@@ -750,6 +750,7 @@ pub async fn complete(
         (fix.is_none() && solutions.is_none()) || verified.finding_fingerprint.is_some(),
         "only an explanation of a finding says how to fix it"
     );
+    assert!(fix.is_none() || solutions.is_none(), "solutions replace the older kind of fix");
     let now = connection.now().get();
     diesel::update(
         crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(verified.id)),

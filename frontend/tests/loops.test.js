@@ -206,16 +206,18 @@ function inboxItem() {
     recommendedOption: detail.recommendedOption,
     chosenOption: detail.chosenOption,
     origin: proto.InboxOrigin.LOOP,
-    ready: isNew
+    start: isNew
       ? {
-          verb: proto.InboxVerb.OPEN,
-          repository: "acme/elo",
-          labels: ["garimpo-loop"],
-          ending: detail.issueFooter,
-          warning: detail.startWasInterrupted ? "An earlier start didn't finish." : "",
+          oneofKind: "ready",
+          ready: {
+            verb: proto.InboxVerb.OPEN,
+            repository: "acme/elo",
+            labels: ["garimpo-loop"],
+            ending: detail.issueFooter,
+            warning: detail.startWasInterrupted ? "An earlier start didn't finish." : "",
+          },
         }
-      : undefined,
-    blockedReason: isNew ? "" : "It is started.",
+      : { oneofKind: "blockedReason", blockedReason: "It is started." },
     activity: "The loop suggested it.",
     events: [{ at, title: "The loop suggested it" }],
   };

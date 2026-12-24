@@ -61,6 +61,7 @@ ALTER TABLE analyses
       AND octet_length(solutions_json::text) <= 262144
       AND finding_fingerprint IS NOT NULL
       AND summary IS NOT NULL
+      AND fix_title IS NULL
     )
   );
 

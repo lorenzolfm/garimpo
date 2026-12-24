@@ -91,8 +91,23 @@ pub struct Event {
     pub text: Option<String>,
     pub points: Vec<String>,
     pub url: Option<String>,
-    pub admin: Option<database::types::AdminUserId>,
-    pub by_person: bool,
+    pub actor: Actor,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Actor {
+    Garimpo,
+    Person(Option<database::types::AdminUserId>),
+}
+
+impl Actor {
+    #[must_use]
+    pub const fn admin(self) -> Option<database::types::AdminUserId> {
+        match self {
+            Self::Garimpo => None,
+            Self::Person(admin) => admin,
+        }
+    }
 }
 
 impl Event {
@@ -103,8 +118,7 @@ impl Event {
             text: None,
             points: Vec::new(),
             url: None,
-            admin: None,
-            by_person: false,
+            actor: Actor::Garimpo,
         }
     }
 
@@ -205,8 +219,7 @@ fn done(done: database::queries::inbox::Done) -> Event {
     };
     Event {
         text: done.note.map(|note| (*note).to_owned()),
-        admin: done.admin,
-        by_person: true,
+        actor: Actor::Person(done.admin),
         ..Event::new(done.at, title)
     }
 }
@@ -219,7 +232,7 @@ fn regraded(regrade: &database::queries::inbox::Regrade) -> Event {
         },
         None => format!("Graded by the rules again: {ruled}"),
     };
-    Event { admin: regrade.admin, by_person: true, ..Event::new(regrade.chosen_at, title) }
+    Event { actor: Actor::Person(regrade.admin), ..Event::new(regrade.chosen_at, title) }
 }
 
 fn pull_request(
@@ -276,7 +289,7 @@ async fn read(
     }
     found.events.sort_by_key(|event| event.at);
     let people: std::collections::BTreeSet<_> =
-        found.events.iter().filter_map(|event| event.admin).collect();
+        found.events.iter().filter_map(|event| event.actor.admin()).collect();
     let mut emails = Vec::with_capacity(people.len());
     for id in people {
         emails.push((id, database::queries::admin_users::email(connection, id).await?));

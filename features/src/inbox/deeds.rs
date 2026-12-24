@@ -57,17 +57,22 @@ pub const fn reason_text(reason: database::types::inbox::ArchiveReason) -> &'sta
 }
 
 #[must_use]
-pub fn is_hearted(deeds: &[database::queries::inbox::Done]) -> bool {
-    deeds
+pub fn hearted_at(newest_first: &[database::queries::inbox::Done]) -> Option<time::OffsetDateTime> {
+    newest_first
         .iter()
         .find_map(|done| match done.deed {
-            database::queries::inbox::Deed::Heart => Some(true),
-            database::queries::inbox::Deed::Unheart => Some(false),
+            database::queries::inbox::Deed::Heart => Some(Some(done.at)),
+            database::queries::inbox::Deed::Unheart => Some(None),
             database::queries::inbox::Deed::Start
             | database::queries::inbox::Deed::Archive(_)
             | database::queries::inbox::Deed::Snooze => None,
         })
-        .unwrap_or(false)
+        .flatten()
+}
+
+#[must_use]
+pub fn is_hearted(newest_first: &[database::queries::inbox::Done]) -> bool {
+    hearted_at(newest_first).is_some()
 }
 
 #[must_use]
@@ -206,6 +211,16 @@ mod tests {
         let start = database::queries::inbox::Deed::Start;
         assert!(!super::is_hearted(&[]));
         assert!(super::is_hearted(&[done(start.clone()), done(heart.clone())]));
-        assert!(!super::is_hearted(&[done(unheart), done(heart)]));
+        assert!(!super::is_hearted(&[done(unheart), done(heart.clone())]));
+
+        let liked_at = time::OffsetDateTime::UNIX_EPOCH + time::Duration::DAY;
+        let archived = database::queries::inbox::Done {
+            at: liked_at + time::Duration::DAY,
+            ..done(database::queries::inbox::Deed::Archive(
+                database::types::inbox::ArchiveReason::Expected,
+            ))
+        };
+        let liked = database::queries::inbox::Done { at: liked_at, ..done(heart) };
+        assert_eq!(super::hearted_at(&[archived, liked]), Some(liked_at));
     }
 }

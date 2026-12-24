@@ -58,6 +58,8 @@
 
   const uid = $props.id();
   const design = $derived(suggestion?.design ?? null);
+  const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
+  const isQueued = $derived(item.start.kind === "queued");
   const issue = $derived(suggestion === null ? item.member.issueUrl : null);
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
@@ -153,6 +155,7 @@
     }
     const outcome = readFilingOutcome(result);
     if (outcome.kind === "failed") {
+      await invalidate("garimpo:inbox-item");
       throw new StepUpActionError(outcome.problem);
     }
     toConfirm = null;
@@ -193,7 +196,7 @@
 
   $effect(() => {
     isPollingPaused = false;
-    if (!item.isQueued) {
+    if (!isQueued) {
       return;
     }
     let remaining = STARTED_POLLS_MAX;
@@ -233,7 +236,7 @@
   {:else if message}
     <AlertBanner tone="ok">{message}</AlertBanner>
   {/if}
-  {#if item.isQueued}
+  {#if isQueued}
     <AlertBanner tone="status">
       Started. It waits for GitHub.
       {#if isPollingPaused}
@@ -245,8 +248,8 @@
   {:else if hasFailed}
     <AlertBanner>GitHub didn't take it. Activity says why. You can start it again.</AlertBanner>
   {/if}
-  {#if item.ready?.warning}
-    <AlertBanner tone="warning">{item.ready.warning}</AlertBanner>
+  {#if ready?.warning}
+    <AlertBanner tone="warning">{ready.warning}</AlertBanner>
   {/if}
   {#if issue}
     <AlertBanner tone="ok">
@@ -276,14 +279,14 @@
       <h2 id="solutions" class="sr-only">Solutions</h2>
       <div class="max-w-3xl space-y-1 text-sm text-fg-secondary">
         <p>{originText(item.origin)}</p>
-        {#if item.ready}
+        {#if ready}
           <p>
-            {startText(item.ready)}
-            {#if item.ready.labels.length > 0}Labels: {item.ready.labels.join(", ")}.{/if}
+            {startText(ready)}
+            {#if ready.labels.length > 0}Labels: {ready.labels.join(", ")}.{/if}
             Nothing is sent before that.
           </p>
-        {:else if item.blockedReason}
-          <p>You can't start it: {item.blockedReason}</p>
+        {:else if item.start.kind === "blocked"}
+          <p>You can't start it: {item.start.reason}</p>
         {/if}
       </div>
       {#if design && suggestion}
@@ -300,7 +303,7 @@
           {solution}
           {index}
           count={item.solutions.length}
-          ready={item.ready}
+          {ready}
           draft={draftOf(solution)}
           isEdited={edits[keyOf(solution)] !== undefined}
           isChosen={item.chosen === solution.option}

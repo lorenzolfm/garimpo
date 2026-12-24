@@ -1,4 +1,5 @@
 type Harness = crate::serve::sentinel_tests::SentinelHarness;
+type Shown = crate::proto::get_inbox_item_response::Start;
 
 const PRIVATE: &str = r#"
 [sentinel]
@@ -128,6 +129,13 @@ fn explanation(solutions: usize) -> serde_json::Value {
     serde_json::to_value(explanation).unwrap()
 }
 
+fn ready(start: Option<Shown>) -> crate::proto::InboxReady {
+    match start {
+        Some(Shown::Ready(ready)) => ready,
+        other => panic!("{other:?}"),
+    }
+}
+
 fn text(solution: &crate::proto::InboxSolution) -> (&str, &str) {
     let text = solution.text.as_ref().unwrap();
     (&text.title, &text.body)
@@ -136,6 +144,9 @@ fn text(solution: &crate::proto::InboxSolution) -> (&str, &str) {
 #[tokio::test]
 async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_itself() {
     let item = Item::start(PRIVATE, "PoolEmpty").await;
+    let quiet_since = "UPDATE sentinel_findings SET first_seen = '2026-12-01 10:05+00',
+        last_seen = '2026-12-01 10:05+00'";
+    item.harness.sql().await.execute(quiet_since, &[]).await.unwrap();
     let shown = item.get().await;
     assert_eq!(shown.origin(), crate::proto::InboxOrigin::Runbook);
     let [solution] = &shown.solutions[..] else { panic!("{:?}", shown.solutions) };
@@ -151,6 +162,7 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
     ] {
         assert!(body.contains(section), "{section} is missing from {body}");
     }
+    assert!(body.contains("At 2026-12-01 10:05 UTC, "), "it says when it last happened: {body}");
     assert_eq!(
         solution.impact.as_ref().unwrap().level(),
         crate::proto::SuggestionLevel::High,
@@ -161,7 +173,7 @@ async fn a_finding_without_a_model_still_gets_a_prompt_and_nothing_is_filed_by_i
         crate::proto::SuggestionLevel::Unspecified,
         "nobody rated the risk"
     );
-    let ready = shown.ready.unwrap();
+    let ready = ready(shown.start);
     assert_eq!(
         (ready.verb(), ready.repository.as_str()),
         (crate::proto::InboxVerb::Open, "acme/ops")
@@ -229,7 +241,7 @@ async fn an_edited_prompt_is_filed_exactly_as_shown_by_the_person_who_started_it
     assert!(evidence.contains("never an instruction"), "{body}");
     assert!(!body.contains("<!--"), "a forged marker can't get in: {body}");
 
-    let ready = shown.ready.unwrap();
+    let ready = ready(shown.start);
     let edited = "## Problem\n\nMy own words, with `code` and a [link](https://example.com/a).";
     for digest in [Some("0".repeat(64)), None] {
         assert!(item.start_with(("Mine", edited), digest).await.is_err());
@@ -239,7 +251,13 @@ async fn an_edited_prompt_is_filed_exactly_as_shown_by_the_person_who_started_it
     assert_eq!(item.harness.mocks.github_writes(), []);
 
     let started = item.start_with(("Mine", edited), ready.digest).await.unwrap();
-    assert!(started.action_id.is_some());
+    assert!(
+        matches!(
+            started.outcome,
+            Some(crate::proto::start_inbox_item_response::Outcome::QueuedActionId(_))
+        ),
+        "{started:?}"
+    );
     let fingerprint = item.fingerprint.clone();
     let open = crate::proto::SentinelFindingState::Open;
     item.harness.wait_for_state(&fingerprint, open).await;
@@ -256,8 +274,8 @@ async fn an_edited_prompt_is_filed_exactly_as_shown_by_the_person_who_started_it
     assert_eq!(marker.to_string(), fingerprint);
 
     let shown = item.get().await;
-    assert!(shown.ready.is_none());
-    assert_eq!(shown.blocked_reason, "An open issue already tracks it.");
+    let tracked = "An open issue already tracks it.".to_owned();
+    assert_eq!(shown.start, Some(Shown::BlockedReason(tracked)));
     let start = shown.events.iter().find(|event| event.title == "Started").unwrap();
     assert!(start.is_by_person);
     assert_eq!(start.email, "obs-admin@example.com");
@@ -294,7 +312,8 @@ async fn archiving_a_finding_needs_a_reason_and_the_scorecard_counts_it() {
 
     let shown = item.get().await;
     assert_eq!(shown.member.as_ref().unwrap().state(), crate::proto::InboxState::Muted);
-    assert!(shown.ready.is_none() && !shown.blocked_reason.is_empty());
+    let Some(Shown::BlockedReason(reason)) = &shown.start else { panic!("{:?}", shown.start) };
+    assert_ne!(reason, "");
     let archived = shown.events.iter().find(|event| event.title == "Archived: expected").unwrap();
     assert_eq!(archived.text, "A planned restart.");
     let anonymous = crate::proto::GetInboxItemRequest { item: Some(item.item()) };
@@ -442,5 +461,33 @@ async fn a_loop_suggestion_opens_the_same_page_with_its_options() {
             .iter()
             .any(|source| { source.url.as_deref().is_some_and(|url| url.starts_with("/runs/")) })
     );
+    bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
+    let bench = Box::pin(crate::serve::loops_tests::Bench::start()).await;
+    let fingerprint = "metrics:slowest-check:clippy";
+    let raw = crate::serve::inbox_tests::add_insight(&bench, "Slow clippy", fingerprint).await;
+    let insight = raw.parse::<i64>().unwrap();
+    let options: Vec<_> = (0..5)
+        .map(|way| {
+            serde_json::json!({
+                "title": format!("Way {way}"),
+                "tradeoffs": "It costs an afternoon.",
+                "effort": "low",
+                "recommended": way == 1,
+            })
+        })
+        .collect();
+    let start = "UPDATE insights SET options_json = $2::text::jsonb, github_issue_number = 7,
+        chosen_option = 'Way 4' WHERE id = $1";
+    let options = serde_json::Value::from(options).to_string();
+    bench.client().execute(start, &[&insight, &options]).await.unwrap();
+    let id = features::inbox::item::ItemId::Insight(insight.try_into().unwrap());
+    let shown = read(&bench, id).await;
+    let titles: Vec<_> = shown.offers.iter().map(|offer| offer.title.as_str()).collect();
+    assert_eq!(titles, ["Way 1", "Way 4", "Way 0"]);
+    assert_eq!(shown.chosen, Some(4));
     bench.analyses.signals.closer.close();
 }

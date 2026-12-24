@@ -930,11 +930,9 @@ impl Loops {
                         .await
                         .map_err(status)?;
                 let (_, action) = crate::grpc::sentinel::queued(outcome)?;
-                return Ok(crate::proto::StartInboxItemResponse {
-                    issue_number: None,
-                    issue_url: None,
-                    action_id: Some(*action.id),
-                });
+                let queued =
+                    crate::proto::start_inbox_item_response::Outcome::QueuedActionId(*action.id);
+                return Ok(crate::proto::StartInboxItemResponse { outcome: Some(queued) });
             },
             features::inbox::item::ItemId::Insight(id) => {
                 let draft = draft.ok_or_else(needs_text)?;
@@ -962,11 +960,10 @@ impl Loops {
                 started(outcome)?
             },
         };
-        Ok(crate::proto::StartInboxItemResponse {
-            issue_number: Some(positive(issue_number)),
-            issue_url: Some(issue_url),
-            action_id: None,
-        })
+        let filed =
+            crate::proto::InboxFiledIssue { number: positive(issue_number), url: issue_url };
+        let filed = crate::proto::start_inbox_item_response::Outcome::Filed(filed);
+        Ok(crate::proto::StartInboxItemResponse { outcome: Some(filed) })
     }
 }
 
