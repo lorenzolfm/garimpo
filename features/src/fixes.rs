@@ -45,12 +45,13 @@ pub enum Grafana<'a> {
     Connected(&'a database::queries::data_sources::SealedConnection),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Question<'a> {
     pub datasource_uid: &'a str,
     pub language: sentinel::check::Language,
     pub query: &'a str,
     pub window_minutes: u32,
+    pub threshold: f64,
     pub at: time::OffsetDateTime,
 }
 
@@ -194,6 +195,36 @@ pub(crate) fn plan_of(
     watch: &database::queries::fixes::Watch,
 ) -> Result<sentinel::check::Plan, serde_json::Error> {
     <sentinel::check::Plan as serde::Deserialize>::deserialize(&watch.plan)
+}
+
+pub(crate) async fn judge(
+    connection: &mut database::WriteConnection<'_>,
+    watch_id: database::types::FixWatchId,
+    verdict: database::types::fixes::FixVerdict,
+    reason: &database::types::NonEmptyText,
+) -> Result<(), database::Error> {
+    if !database::queries::fixes::judge(connection, watch_id, verdict, reason).await? {
+        return Ok(());
+    }
+    let event = database::queries::fixes::Event {
+        kind: database::types::fixes::FixEventKind::Judged,
+        at: connection.now().get(),
+        note: Some(reason.clone()),
+        version: None,
+        verdict: Some(verdict),
+        admin_user_id: None,
+    };
+    database::queries::fixes::insert_event(connection, watch_id, &event).await
+}
+
+pub(crate) async fn is_paused(
+    connection: &mut database::ReadConnection<'_>,
+    item: &database::queries::inbox::Item,
+) -> Result<bool, database::Error> {
+    if !matches!(item, database::queries::inbox::Item::Finding(_)) {
+        return Ok(false);
+    }
+    Ok(database::queries::sentinel::control(connection).await?.paused())
 }
 
 pub(crate) async fn note(

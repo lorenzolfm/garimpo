@@ -1,4 +1,11 @@
 const SWEEP_MARGIN: time::Duration = time::Duration::minutes(10);
+
+#[expect(clippy::as_conversions, reason = "a u32 to an i64, which widens, as `From` isn't const")]
+const _: () = assert!(
+    SWEEP_MARGIN.whole_minutes() + crate::sentinel::suggestions::SLOW_SWEEP_EVERY.whole_minutes()
+        < sentinel::check::LEDGER_LAG_MINUTES as i64
+);
+
 const NOTHING_ARRIVES: &str = "its data no longer arrives, so silence proves nothing";
 
 pub(crate) struct Reader<'a> {
@@ -81,6 +88,7 @@ impl Reader<'_> {
                     language,
                     query: &query,
                     window_minutes: check.window_minutes,
+                    threshold: check.threshold,
                     at: self.now,
                 };
                 eyes.look(grafana, question).await
@@ -90,23 +98,24 @@ impl Reader<'_> {
             Ok(samples) => samples,
             Err(error) => return unreadable(error),
         };
-        if language == sentinel::check::Language::Traceql {
-            return worst(check, &samples).map_or_else(|| unreadable(NOTHING_ARRIVES), found);
-        }
-        if let Some(value) = worst(check, &samples) {
+        let counts_items = language != sentinel::check::Language::Promql;
+        let is_silent_at =
+            |value: f64| language == sentinel::check::Language::Traceql && value <= 0.0;
+        if let Some(value) = worst(check, &samples).filter(|value| !is_silent_at(*value)) {
             return found(value);
         }
-        let (control, counts_lines) = match language {
-            sentinel::check::Language::Promql => {
-                (sentinel::scope::promql_reports(&check.query), false)
+        let control = match language {
+            sentinel::check::Language::Promql => sentinel::scope::promql_reports(&check.query),
+            sentinel::check::Language::Logql => sentinel::scope::logql_reports(&check.query),
+            sentinel::check::Language::Traceql => {
+                Ok(sentinel::scope::traceql_reports(&check.query))
             },
-            _ => (sentinel::scope::logql_reports(&check.query), true),
         };
         let Ok(Some(control)) = control else {
             return unreadable("garimpo can't tell silence from missing data for this query");
         };
         let is_alive = |sample: &crate::fixes::Sample| {
-            fits(sample, &check.labels) && (!counts_lines || sample.value > 0.0)
+            fits(sample, &check.labels) && (!counts_items || sample.value > 0.0)
         };
         match ask(&control).await {
             Ok(reported) if reported.iter().any(is_alive) => sentinel::check::Reading::Quiet,
@@ -266,13 +275,30 @@ impl Reader<'_> {
             window_end: window.end(),
             step_seconds,
         };
-        let series: crate::signals::Labels = cited
-            .series
-            .as_deref()
-            .and_then(|series| serde_json::from_str(series).ok())
-            .unwrap_or_default();
+        let series = cited.series.as_deref().map_or_else(
+            || Ok(crate::signals::Labels::new()),
+            serde_json::from_str::<crate::signals::Labels>,
+        );
+        let Ok(series) = series else {
+            return Ok(unreadable("garimpo no longer has the series that was cited"));
+        };
         let citation = crate::signals::Citation { result: &result, measure, series: &series };
         let read = crate::signals::measure_again(signals, project_id, citation).await?;
+        let is_nothing = matches!(
+            &read,
+            crate::signals::Outcome::Read(crate::signals::Measurement { value: Some(value), .. })
+                if *value == 0.0
+        );
+        if is_nothing {
+            let kind = crate::signals::SignalKind::of(kind);
+            let measured =
+                crate::signals::is_zero_measured(signals, project_id, feed, kind, window);
+            match measured.await? {
+                crate::signals::Outcome::Read(true) => {},
+                crate::signals::Outcome::Read(false) => return Ok(unreadable(NOTHING_ARRIVES)),
+                crate::signals::Outcome::Refused(refusal) => return Ok(unreadable(refusal)),
+            }
+        }
         Ok(match read {
             crate::signals::Outcome::Read(crate::signals::Measurement {
                 value: Some(value),

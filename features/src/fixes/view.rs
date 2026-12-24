@@ -251,13 +251,20 @@ pub(crate) fn measured(watch: &database::queries::fixes::Watch) -> Option<String
     Some(format!("{}{who}. {}", decided.verdict.label(), decided.reason))
 }
 
-pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -> Option<String> {
-    if tried.is_empty() {
-        return None;
+impl Tried {
+    pub(crate) const fn has_failed(&self) -> bool {
+        match self.verdict {
+            sentinel::check::Verdict::NotFixed | sentinel::check::Verdict::Worse => true,
+            sentinel::check::Verdict::Fixed | sentinel::check::Verdict::CantTell => false,
+        }
     }
+}
+
+pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -> Option<String> {
     let is_private = audience == sentinel::render::Audience::Private;
     let lines: Vec<String> = tried
         .iter()
+        .filter(|tried| tried.has_failed())
         .map(|tried| {
             let title = tried.solution.as_deref().unwrap_or("An earlier fix");
             let verdict = tried.verdict.label();
@@ -268,6 +275,9 @@ pub(crate) fn as_prompt(tried: &[Tried], audience: sentinel::render::Audience) -
             }
         })
         .collect();
+    if lines.is_empty() {
+        return None;
+    }
     Some(audience.clean(&format!(
         "## Already tried\n\nThese fixes were deployed and checked. Don't repeat them:\n\n{}",
         lines.join("\n")
@@ -309,7 +319,7 @@ fn table(
                 if *watch.round == 0 { Vec::new() } else { of(*watch.round).collect() };
             reads.sort_by_key(|read| read.read_at);
             let verdict = reads.last().and_then(|last| {
-                let window = time::Duration::minutes(i64::from(check.window_minutes));
+                let window = time::Duration::minutes(i64::from(check.settles_after_minutes()));
                 elapsed_at(last.read_at).filter(|elapsed| *elapsed >= window)?;
                 let after = crate::fixes::watch::reading_of(last);
                 let measured = sentinel::check::Measured {

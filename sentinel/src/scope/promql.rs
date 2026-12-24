@@ -538,7 +538,7 @@ impl Parser<'_> {
     }
 }
 
-fn duration_ms(text: &str) -> Option<u64> {
+pub(super) fn duration_ms(text: &str) -> Option<u64> {
     const UNITS: [(&str, u64); 7] = [
         ("y", 365 * DAY_MS),
         ("w", 7 * DAY_MS),

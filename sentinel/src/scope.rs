@@ -136,6 +136,11 @@ pub fn logql_lookback(query: &str) -> std::time::Duration {
     crate::scope::logql::lookback(query)
 }
 
+#[must_use]
+pub fn traceql_reports(query: &str) -> Option<String> {
+    crate::scope::traceql::reports(query)
+}
+
 fn any_of<'a>(literals: impl IntoIterator<Item = &'a str>) -> String {
     join(literals.into_iter().map(escape_regex), "|")
 }

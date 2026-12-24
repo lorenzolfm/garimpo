@@ -820,10 +820,14 @@ pub enum CheckSql<'a> {
     Written(&'a str),
 }
 
-fn only_number(rows: &integrations::answer::Rows) -> Option<f64> {
-    let [row] = rows.rows.as_slice() else { return None };
-    let [cell] = row.as_slice() else { return None };
+fn number_or_rows(rows: &integrations::answer::Rows) -> Option<f64> {
+    let [row] = rows.rows.as_slice() else { return Some(count(rows.rows.len())) };
+    let [cell] = row.as_slice() else { return Some(count(rows.rows.len())) };
     cell.as_ref()?.parse::<f64>().ok().filter(|value| value.is_finite())
+}
+
+fn count(rows: usize) -> f64 {
+    f64::from(u32::try_from(rows).unwrap_or(u32::MAX))
 }
 
 pub async fn check_database(
@@ -834,7 +838,6 @@ pub async fn check_database(
     let (_, config) = integrations.project(asker.project_id).await?;
     let config = or_refuse!(config.ok_or(Refusal::NotConfigured("database")));
     let postgres = or_refuse!(config.postgres().ok_or(Refusal::NotConfigured("database")));
-    let count = |rows: usize| f64::from(u32::try_from(rows).unwrap_or(u32::MAX));
     match check {
         CheckSql::Written(sql) => {
             let ask = DatabaseAsk { sql, shown: &[] };
@@ -842,8 +845,9 @@ pub async fn check_database(
                 Outcome::Read(answered) => answered,
                 Outcome::Refused(refusal) => return Ok(Outcome::Refused(refusal)),
             };
-            let rows = &answered.answer.rows;
-            Ok(Outcome::Read(only_number(rows).unwrap_or_else(|| count(rows.rows.len()))))
+            let no_number = || Refusal::Invalid("the query gave no number".to_owned());
+            let number = number_or_rows(&answered.answer.rows).ok_or_else(no_number);
+            Ok(Outcome::Read(or_refuse!(number)))
         },
         CheckSql::Saved(name) => {
             let saved = or_refuse!(

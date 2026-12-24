@@ -86,6 +86,10 @@ impl Window {
         self.end
     }
 
+    fn last_moment(self) -> Self {
+        Self { start: self.end - time::Duration::SECOND, end: self.end }
+    }
+
     fn seconds(&self) -> u32 {
         u32::try_from((self.end - self.start).whole_seconds())
             .unwrap_or_else(|_| unreachable!("a window is 60..=604800 seconds"))
@@ -1255,6 +1259,8 @@ pub async fn read_logs_again(
     Ok(Outcome::Read(()))
 }
 
+const ONE_POINT: std::num::NonZeroU32 = std::num::NonZeroU32::new(60).unwrap();
+
 fn latest_values(found: &[sentinel::sources::Series]) -> Vec<f64> {
     let latest = |series: &sentinel::sources::Series| {
         series.points.iter().rev().map(|(_, value)| *value).find(|value| value.is_finite())
@@ -1279,10 +1285,9 @@ pub async fn check_metrics(
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Metrics, feed).await?);
     let scope = or_refuse!(grounds.scope.metrics());
     let scoped = or_refuse!(scope.scope(query, window.seconds()));
-    let place = grounds.place(window);
-    let step = window.step(None).unwrap_or_else(|error| unreachable!("the default step: {error}"));
+    let place = grounds.place(window.last_moment());
     let limit = u32::from(SERIES_MAX) + 1;
-    let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
+    let found = or_refuse!(garimpo.reader.metrics(place, &scoped, ONE_POINT, limit).await);
     let values = latest_values(&found);
     if !values.is_empty() {
         return Ok(Outcome::Read(Checked::Values(values)));
@@ -1291,7 +1296,7 @@ pub async fn check_metrics(
         return Ok(Outcome::Read(Checked::Silent));
     };
     let control = or_refuse!(scope.scope(&control, window.seconds()));
-    let reported = or_refuse!(garimpo.reader.metrics(place, &control, step, 1).await);
+    let reported = or_refuse!(garimpo.reader.metrics(place, &control, ONE_POINT, 1).await);
     let has_data = !latest_values(&reported).is_empty();
     Ok(Outcome::Read(if has_data { Checked::Quiet } else { Checked::Silent }))
 }
@@ -1306,18 +1311,39 @@ pub async fn check_logs(
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, feed).await?);
     let scope = or_refuse!(grounds.scope.logs());
     let scoped = or_refuse!(scope.scope(pipeline));
-    let place = grounds.place(window);
-    let counted = std::time::Duration::from_secs(window.seconds().into());
-    let step = std::num::NonZeroU32::new(window.seconds())
-        .unwrap_or_else(|| unreachable!("a window is 60..=604800 seconds"));
-    let found = or_refuse!(garimpo.reader.log_counts(place, &scoped, counted, step).await);
+    let place = grounds.place(window.last_moment());
+    let counted = std::time::Duration::from_secs((window.seconds() - 1).into());
+    let found = or_refuse!(garimpo.reader.log_counts(place, &scoped, counted, ONE_POINT).await);
     let count: f64 = latest_values(&found).into_iter().sum();
     if count > 0.0 {
         return Ok(Outcome::Read(Checked::Values(vec![count])));
     }
     let everything = or_refuse!(scope.everything());
-    let any = or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await);
+    let any = or_refuse!(garimpo.reader.log_lines(grounds.place(window), &everything, 1).await);
     Ok(Outcome::Read(if any.is_empty() { Checked::Silent } else { Checked::Quiet }))
+}
+
+pub async fn is_zero_measured(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    feed: database::types::Uuidv7,
+    kind: SignalKind,
+    window: Window,
+) -> Result<Outcome<bool>, database::Error> {
+    let choice = crate::observability::FeedChoice::PublicId(feed);
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, choice).await?);
+    let place = grounds.place(window);
+    Ok(Outcome::Read(match kind {
+        SignalKind::Metrics => true,
+        SignalKind::Logs => {
+            let everything = or_refuse!(grounds.scope.logs().and_then(|scope| scope.everything()));
+            !or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await).is_empty()
+        },
+        SignalKind::Traces => {
+            let everything = or_refuse!(grounds.scope.traces().and_then(|scope| scope.scope("")));
+            or_refuse!(garimpo.reader.spans(place, &everything, 1, 1).await).traces > 0
+        },
+    }))
 }
 
 impl SignalKind {

@@ -457,6 +457,21 @@ pub async fn look_again_at(
     .await
 }
 
+pub async fn postpone(
+    connection: &mut crate::WriteConnection<'_>,
+    id: crate::types::FixWatchId,
+    next_look_at: time::OffsetDateTime,
+) -> Result<bool, crate::Error> {
+    diesel::update(
+        crate::schema::fix_watches::table.filter(crate::schema::fix_watches::id.eq(id)).filter(
+            crate::schema::fix_watches::state.ne(crate::types::fixes::FixWatchState::Judged),
+        ),
+    )
+    .set(crate::schema::fix_watches::next_look_at.eq(next_look_at))
+    .execute_at_most_one(connection)
+    .await
+}
+
 pub async fn ask(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::FixWatchId,
@@ -593,6 +608,7 @@ pub async fn judge(
     )
     .set((
         crate::schema::fix_watches::state.eq(crate::types::fixes::FixWatchState::Judged),
+        crate::schema::fix_watches::asked_at.eq(None::<time::OffsetDateTime>),
         crate::schema::fix_watches::stuck_reason.eq(None::<crate::types::NonEmptyText>),
         crate::schema::fix_watches::verdict.eq(verdict),
         crate::schema::fix_watches::verdict_reason.eq(reason),

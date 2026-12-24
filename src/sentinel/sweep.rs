@@ -204,7 +204,7 @@ async fn observe_log_probe(
     .map_err(|error| (probe.name().clone(), error.to_string()))
 }
 
-fn tempo_search_limit(threshold: f64) -> u32 {
+pub(super) fn tempo_search_limit(threshold: f64) -> u32 {
     assert!(threshold.is_finite());
     let max_traces = u32::try_from(sentinel::sources::TRACES_MAX)
         .unwrap_or_else(|_| unreachable!("TRACES_MAX fits in u32"));

@@ -73,6 +73,12 @@ CREATE TABLE fix_watches (
       WHEN 'judged' THEN stuck_reason IS NULL
     END
   ),
+  CONSTRAINT fix_watches_version_of_a_deploy CHECK (
+    deployed_version IS NULL OR deployed_at IS NOT NULL
+  ),
+  CONSTRAINT fix_watches_only_open_ones_are_asked CHECK (
+    state <> 'judged' OR asked_at IS NULL
+  ),
   CONSTRAINT fix_watches_judged_has_verdict CHECK (
     (state = 'judged') = (verdict IS NOT NULL)
     AND num_nonnulls(verdict, verdict_reason, judged_at) IN (0, 3)
@@ -103,6 +109,7 @@ CREATE TRIGGER fix_watches_plan_immutable BEFORE UPDATE ON fix_watches
   FOR EACH ROW
   WHEN (
     OLD.plan_json IS DISTINCT FROM NEW.plan_json
+    OR OLD.solution IS DISTINCT FROM NEW.solution
     OR OLD.started_at IS DISTINCT FROM NEW.started_at
     OR OLD.finding_fingerprint IS DISTINCT FROM NEW.finding_fingerprint
     OR OLD.insight_id IS DISTINCT FROM NEW.insight_id
@@ -147,7 +154,9 @@ CREATE TABLE fix_readings (
   CONSTRAINT fix_readings_only_found_has_a_value CHECK (
     (outcome = 'found') = (value IS NOT NULL)
   ),
-  CONSTRAINT fix_readings_unreadable_says_why CHECK (outcome <> 'unreadable' OR note IS NOT NULL),
+  CONSTRAINT fix_readings_only_unreadable_says_why CHECK (
+    (outcome = 'unreadable') = (note IS NOT NULL)
+  ),
   CONSTRAINT fix_readings_value_finite CHECK (
     value NOT IN ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
   ),

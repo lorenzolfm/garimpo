@@ -546,6 +546,19 @@ mod tests {
         );
         assert_eq!(logs(r#"{level="error"}"#), None);
         assert!(sentinel::scope::logql_reports("no stream").is_err());
+
+        let traces = sentinel::scope::traceql_reports;
+        assert_eq!(
+            traces(r#"{ resource.service.name="api" && status = error }"#).as_deref(),
+            Some(r#"{ resource.service.name = "api" }"#)
+        );
+        assert_eq!(
+            traces(r#"{ duration > 1s && resource.service.name =~ "api.*" }"#).as_deref(),
+            Some(r#"{ resource.service.name =~ "api.*" }"#)
+        );
+        for blind in [r#"{ resource.service.name != "api" }"#, "{ status = error }"] {
+            assert_eq!(traces(blind), None, "{blind}");
+        }
     }
 
     #[test]
@@ -558,5 +571,7 @@ mod tests {
             r#"sum(count_over_time({app="a"} [10m])) / sum(count_over_time({app="a"} [2h]))"#;
         assert_eq!(sentinel::scope::logql_lookback(logs), hours(2));
         assert_eq!(sentinel::scope::logql_lookback(r#"{app="a"}"#), hours(0));
+        let half = r#"count_over_time({app="a"} |~ "[0-9]" [1h30m])"#;
+        assert_eq!(sentinel::scope::logql_lookback(half), hours(3) / 2);
     }
 }

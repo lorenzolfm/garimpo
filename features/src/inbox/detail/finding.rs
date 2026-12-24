@@ -1,7 +1,6 @@
 const CAME_BACK_AFTER: time::Duration = time::Duration::hours(3);
 
 const NOT_SET_UP: &str = "Sentinel isn't set up here, so garimpo can't file this for you.";
-const PAUSED: &str = "Sentinel is paused. Resume it before you start.";
 const ARCHIVED: &str = "It is archived, or its issue was closed as not planned.";
 const TRACKED: &str = "An open issue already tracks it.";
 const UNREADABLE: &str = "garimpo can't read the suggestion that waits for this finding.";
@@ -412,7 +411,10 @@ async fn start(
     };
     let repo = filing.write.repo();
     if database::queries::sentinel::control(connection).await?.paused() {
-        return Ok((crate::inbox::detail::Start::Blocked(PAUSED), Some(repo)));
+        return Ok((
+            crate::inbox::detail::Start::Blocked(crate::inbox::detail::PAUSED),
+            Some(repo),
+        ));
     }
     let (repository, issue_number) = filing.write.target();
     let verb = filing.verb();

@@ -17,6 +17,8 @@ impl Queries {
              kube_pod_container_info{{image=~\"(.*/)?{image}(-[a-z0-9-]+)?[:@].*\"}})"
         );
         let pods = format!("max by (namespace, pod) ({containers})");
+        let not_ready = "kube_pod_status_ready{condition=\"false\"}";
+        let evicted = "(kube_pod_status_phase{phase=\"Failed\"} == 1)";
         let finished = "(kube_pod_status_phase{phase=~\"Succeeded|Failed\"} == 1)";
         Self {
             restarts: format!(
@@ -24,7 +26,8 @@ impl Queries {
                  * on (namespace, pod) group_left () {pods})"
             ),
             not_ready: format!(
-                "sum((min_over_time(kube_pod_status_ready{{condition=\"false\"}}[10m]) \
+                "sum((min_over_time({not_ready}[10m]) \
+                 and on (namespace, pod) {not_ready} offset 10m == 1 \
                  unless on (namespace, pod) {finished}) \
                  * on (namespace, pod) group_left () {pods})"
             ),
@@ -33,7 +36,7 @@ impl Queries {
                  * on (dest_namespace) group_left () label_replace(max by (namespace) ({pods}), \
                  \"dest_namespace\", \"$1\", \"namespace\", \"(.*)\"))"
             ),
-            running: containers,
+            running: format!("{containers} unless on (namespace, pod) {evicted}"),
         }
     }
 }
@@ -149,7 +152,14 @@ pub fn rollout(
             "the running images don't say which commit they come from".to_owned(),
         );
     }
+    if watched.iter().any(|found| is_left_out(found, compared)) {
+        return Rollout::Unknown("too many versions of this repository run at once".to_owned());
+    }
     Rollout::NotYet
+}
+
+fn is_left_out(found: &Running, compared: &Compared) -> bool {
+    found.version.as_ref().is_some_and(|version| !compared.contains_key(version))
 }
 
 #[cfg(test)]
@@ -215,7 +225,8 @@ mod tests {
         assert_eq!(decide(&[new.clone(), web], Some("shop-web")), super::Rollout::NotYet);
         let foreign = pod("other", Some(FOREIGN));
         assert_eq!(decide(&[new, foreign.clone()], Some("gone")), runs(FIXED));
-        for blind in [vec![], vec![pod("shop", None)], vec![foreign]] {
+        let uncompared = pod("shop", Some("ddddddd"));
+        for blind in [vec![], vec![pod("shop", None)], vec![foreign], vec![old, uncompared]] {
             assert!(matches!(decide(&blind, None), super::Rollout::Unknown(_)), "{blind:?}");
         }
     }
@@ -223,7 +234,7 @@ mod tests {
     #[test]
     fn each_cluster_query_has_a_control_that_proves_its_data_arrives() {
         let queries = super::Queries::of("shop.web");
-        for query in [&queries.restarts, &queries.not_ready, &queries.unhealthy] {
+        for query in [&queries.running, &queries.restarts, &queries.not_ready, &queries.unhealthy] {
             let control = sentinel::scope::promql_reports(query);
             assert!(matches!(control, Ok(Some(_))), "{query}: {control:?}");
         }

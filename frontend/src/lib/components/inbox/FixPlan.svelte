@@ -13,6 +13,7 @@
     type PlanView,
     type ProposalView,
   } from "$lib/fix-check";
+  import NumberField from "./NumberField.svelte";
 
   interface Props {
     plan: PlanView;
@@ -130,16 +131,11 @@
               >
                 {#each COMPARISONS as { id, label } (id)}<option value={id}>{label}</option>{/each}
               </SelectInput>
-              <TextInput
-                type="number"
-                step="any"
-                size="sm"
+              <NumberField
                 class="min-h-11 !w-32 sm:min-h-9"
-                aria-label={`Limit of ${check.title}`}
-                bind:value={
-                  () => current.threshold,
-                  (threshold) => change(position, { threshold: threshold ?? check.threshold })
-                }
+                ariaLabel={`Limit of ${check.title}`}
+                value={current.threshold}
+                oncommit={(threshold) => change(position, { threshold })}
               />
             </div>
           {/if}
@@ -182,25 +178,14 @@
   {/if}
 
   {#if isEditing}
-    <TextInput
-      type="number"
+    <NumberField
       label="Hours to watch"
-      size="sm"
       min={plan.watchHoursMin}
       max={plan.watchHoursMax}
       step="1"
       wrapperClass="max-w-40"
-      bind:value={
-        () => edit.watchHours,
-        (hours) =>
-          onedit({
-            ...edit,
-            watchHours: Math.min(
-              plan.watchHoursMax,
-              Math.max(plan.watchHoursMin, Math.round(hours ?? plan.watchHours)),
-            ),
-          })
-      }
+      value={edit.watchHours}
+      oncommit={(hours) => onedit({ ...edit, watchHours: Math.round(hours) })}
     />
     {#if count < plan.checksMax}
       <fieldset class="space-y-3 rounded-control border border-border-subtle p-4">
@@ -231,13 +216,11 @@
           >
             {#each COMPARISONS as { id, label } (id)}<option value={id}>{label}</option>{/each}
           </SelectInput>
-          <TextInput
-            type="number"
-            step="any"
+          <NumberField
             label="Limit"
-            size="sm"
             wrapperClass="w-32"
-            bind:value={() => draft.threshold, (threshold) => (draft.threshold = threshold ?? 0)}
+            value={draft.threshold}
+            oncommit={(threshold) => (draft.threshold = threshold)}
           />
           <Button size="sm" class="min-h-11 sm:min-h-9" disabled={!canAdd} onclick={add}>Add</Button
           >

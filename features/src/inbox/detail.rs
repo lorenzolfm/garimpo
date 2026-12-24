@@ -2,6 +2,8 @@ mod finding;
 mod insight;
 mod suggestion;
 
+pub(crate) const PAUSED: &str = "Sentinel is paused. Resume it before you start.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub id: String,
@@ -354,7 +356,9 @@ async fn read(
         }
     }
     let again = starts_again(&found, history.fix.as_ref(), around);
-    let is_again = again.is_some();
+    let is_paused = again.is_some() && crate::fixes::is_paused(connection, &stored).await?;
+    let again = again.map(|again| if is_paused { Start::Blocked(PAUSED) } else { again });
+    let is_again = again.is_some() && !is_paused;
     if let Some(again) = again {
         found.start = again;
     }

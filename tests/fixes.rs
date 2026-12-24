@@ -33,6 +33,7 @@ title = "Errors"
         errors: Option<f64>,
         is_reporting: bool,
         restarts: f64,
+        not_ready: f64,
         running: Vec<&'static str>,
         holds: Vec<&'static str>,
         is_open: bool,
@@ -70,7 +71,7 @@ title = "Errors"
             } else if query.starts_with("sum(increase(kube_pod_container_status_restarts") {
                 vec![sample(&[], seen.restarts)]
             } else if query.starts_with("sum((min_over_time(kube_pod_status_ready") {
-                vec![sample(&[], 0.0)]
+                vec![sample(&[], seen.not_ready)]
             } else if query.starts_with("count(argocd_app_info{health_status") {
                 Vec::new()
             } else if query.starts_with("(kube_pod_container_info") {
@@ -222,6 +223,7 @@ title = "Errors"
                 errors: Some(9.0),
                 is_reporting: true,
                 restarts: 0.0,
+                not_ready: 0.0,
                 running: vec![OLD],
                 holds: vec![FIX, LATER],
                 is_open: true,
@@ -609,6 +611,83 @@ title = "Errors"
     }
 
     #[tokio::test]
+    async fn pods_that_never_get_ready_are_worse_ten_minutes_after_the_deploy() {
+        let bench = Bench::start().await;
+        bench.watched().await;
+        bench.world.set(|seen| seen.not_ready = 1.0);
+        assert_eq!(bench.after(MINUTE * 10).await.judged, 1);
+        let (verdict, reason) = bench.verdict().await;
+        assert_eq!(verdict, Verdict::Worse, "{reason}");
+        assert!(reason.contains("weren't ready"), "{reason}");
+        bench.end();
+    }
+
+    #[tokio::test]
+    async fn starting_another_solution_ends_the_check_of_the_first() {
+        let bench = Bench::start().await;
+        let plan = bench.prepare().await.plan.unwrap();
+        bench.open(&plan, "Add an index").await;
+        let pool = bench.pool();
+        let title = "Add an index".to_owned().try_into().unwrap();
+        let twice = features::fixes::acts::open(&pool, id(), &plan, Some(title), None);
+        assert_eq!(
+            database::within(database::Budget::of(1), twice).await.unwrap(),
+            features::fixes::acts::OpenOutcome::AlreadyOpen
+        );
+        bench.open(&plan, "Cache it").await;
+        let fix = bench.detail().await.fix.unwrap();
+        assert_eq!((fix.stage, fix.solution.as_deref()), (Stage::Started, Some("Cache it")));
+        let [tried] = &fix.tried[..] else { panic!("{:?}", fix.tried) };
+        assert_eq!(
+            (tried.solution.as_deref(), tried.verdict),
+            (Some("Add an index"), Verdict::CantTell)
+        );
+        bench.end();
+    }
+
+    #[tokio::test]
+    async fn a_paused_sentinel_answers_no_issue() {
+        let bench = Bench::start().await;
+        bench.watched().await;
+        assert_eq!(bench.after(DAY + HOUR).await.judged, 1);
+        bench
+            .sql(
+                "INSERT INTO sentinel_control (only_row, paused_at, pause_reason)
+                 VALUES (true, $1, 'maintenance')
+                 ON CONFLICT (only_row) DO UPDATE
+                     SET paused_at = excluded.paused_at, pause_reason = excluded.pause_reason",
+            )
+            .await;
+        let start = bench.detail().await.start;
+        assert!(
+            matches!(start, features::inbox::detail::Start::Blocked(why) if why.contains("paused")),
+            "{start:?}"
+        );
+        let pool = bench.pool();
+        for answer in
+            [features::fixes::acts::Answer::Comment, features::fixes::acts::Answer::Reopen]
+        {
+            let answering = features::fixes::acts::answer(
+                &pool,
+                Some(&bench.world),
+                bench.around(),
+                id(),
+                answer,
+                None,
+            );
+            let outcome =
+                Box::pin(database::within(database::Budget::of(1), answering)).await.unwrap();
+            assert!(
+                matches!(outcome, features::fixes::acts::AnswerOutcome::NotNow(why)
+                    if why.contains("paused")),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(bench.world.0.lock().unwrap().said, Vec::<String>::new());
+        bench.end();
+    }
+
+    #[tokio::test]
     async fn silence_without_data_proves_nothing() {
         let bench = Bench::start().await;
         bench.watched().await;
@@ -622,7 +701,10 @@ title = "Errors"
         let (verdict, reason) = bench.verdict().await;
         assert_eq!(verdict, Verdict::CantTell, "{reason}");
         assert!(reason.contains("no longer arrives"), "{reason}");
-        assert_eq!(bench.state().await, State::CantTell);
+        let detail = bench.detail().await;
+        assert_eq!(detail.item.state, State::CantTell);
+        let body = &detail.offers[0].draft.body;
+        assert!(!body.contains("Already tried"), "nobody knows if it worked: {body}");
 
         bench.world.set(|seen| seen.is_reporting = true);
         let pool = bench.pool();

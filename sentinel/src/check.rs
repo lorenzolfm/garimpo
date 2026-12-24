@@ -4,6 +4,9 @@ pub const TITLE_MAX_CHARS: usize = 120;
 pub const WINDOW_MINUTES_MAX: u32 = 7 * 24 * 60;
 pub const WATCH_HOURS_MIN: u32 = 24;
 pub const WATCH_HOURS_MAX: u32 = 30 * 24;
+pub const LEDGER_LAG_MINUTES: u32 = 75;
+
+const STALE_MINUTES: u32 = 5;
 
 const WORSE_SHARE: f64 = 0.25;
 const GUARD_WORSE_SHARE: f64 = 1.0;
@@ -115,6 +118,26 @@ pub struct Check {
     pub before: Option<f64>,
 }
 
+impl Check {
+    #[must_use]
+    pub fn settles_after_minutes(&self) -> u32 {
+        let lag = match self.place {
+            Place::Ledger => LEDGER_LAG_MINUTES,
+            Place::Cited(_) => {
+                let lookback = crate::scope::promql_lookback(&self.query).unwrap_or_default();
+                let minutes = u32::try_from(lookback.as_secs().div_ceil(60)).unwrap_or(u32::MAX);
+                minutes.saturating_add(STALE_MINUTES)
+            },
+            Place::Sentinel { .. }
+            | Place::Connected { .. }
+            | Place::Project { .. }
+            | Place::Runs
+            | Place::Insight => 0,
+        };
+        self.window_minutes.saturating_add(lag)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Proposal {
     pub title: String,
@@ -153,7 +176,7 @@ impl Plan {
 
     #[must_use]
     pub fn watch_hours_least(&self) -> u32 {
-        let longest = self.checks.iter().map(|check| check.window_minutes).max().unwrap_or(0);
+        let longest = self.checks.iter().map(Check::settles_after_minutes).max().unwrap_or(0);
         longest.div_ceil(60).clamp(WATCH_HOURS_MIN, WATCH_HOURS_MAX)
     }
 
@@ -552,10 +575,33 @@ mod tests {
     #[test]
     fn a_plan_watches_at_least_a_day_and_as_long_as_its_slowest_check() {
         let mut slow = check(super::Role::Problem, crate::config::Comparison::Above);
-        let day = super::Plan::new(vec![slow.clone()], super::Deploy::Merge);
-        assert_eq!(day.watch_hours, 24);
+        let hours = |check: &super::Check| {
+            super::Plan::new(vec![check.clone()], super::Deploy::Merge).watch_hours
+        };
+        assert_eq!(hours(&slow), 24);
+        slow.place = super::Place::Insight;
         slow.window_minutes = super::WINDOW_MINUTES_MAX;
-        assert_eq!(super::Plan::new(vec![slow], super::Deploy::Merge).watch_hours, 7 * 24);
+        assert_eq!(hours(&slow), 7 * 24);
+        slow.place = super::Place::Ledger;
+        assert_eq!(hours(&slow), 7 * 24 + 2, "Sentinel's next slow sweep comes later");
+        slow.window_minutes = super::WATCH_HOURS_MAX * 60;
+        assert_eq!(hours(&slow), super::WATCH_HOURS_MAX);
+    }
+
+    #[test]
+    fn a_cited_range_settles_once_its_first_point_no_longer_sees_the_old_version() {
+        let mut cited = check(super::Role::Problem, crate::config::Comparison::Above);
+        cited.place = super::Place::Cited(super::Cited {
+            feed_public_id: None,
+            kind: "metrics".to_owned(),
+            measure: "max".to_owned(),
+            series: None,
+            step_seconds: Some(60),
+        });
+        cited.query = "rate(errors_total[10m])".to_owned();
+        assert_eq!(cited.settles_after_minutes(), 60 + 10 + 5);
+        cited.query = r#"|= "timeout""#.to_owned();
+        assert_eq!(cited.settles_after_minutes(), 60 + 5);
     }
 
     #[test]

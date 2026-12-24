@@ -133,7 +133,9 @@ pub(crate) async fn background(
         Task::Explain(finding) => {
             let item = database::queries::inbox::Item::Finding(finding.fingerprint.clone());
             let watches = database::queries::fixes::watches_of(connection, &item).await?;
-            crate::fixes::view::tried(&watches)
+            let mut tried = crate::fixes::view::tried(&watches);
+            tried.retain(crate::fixes::view::Tried::has_failed);
+            tried
         },
         Task::Observe
         | Task::Review

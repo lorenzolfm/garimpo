@@ -1,5 +1,6 @@
 const TRAFFIC_WINDOW_MINUTES: u32 = 24 * 60;
 const GUARD_WINDOW_MINUTES: u32 = 60;
+const NOT_READY_WINDOW_MINUTES: u32 = 10;
 const PROPOSAL_WINDOW_MINUTES: u32 = 60;
 const ERROR_LINES_MAX: f64 = 20.0;
 const RESTARTS_MAX: f64 = 2.0;
@@ -109,25 +110,41 @@ impl Ground {
         if let (Some(uid), Some(repository)) = (&self.cluster, &self.repository)
             && let Some((_, name)) = repository.split_once('/')
         {
-            let cluster = |title: &str, query: String, threshold: f64| sentinel::check::Check {
-                title: title.to_owned(),
-                role: sentinel::check::Role::Guard,
-                place: sentinel::check::Place::Sentinel {
-                    datasource_uid: uid.clone(),
-                    language: sentinel::check::Language::Promql,
-                },
-                query,
-                labels: Vec::new(),
-                window_minutes: GUARD_WINDOW_MINUTES,
-                comparison: sentinel::config::Comparison::Above,
-                threshold,
-                before: None,
-            };
+            let cluster =
+                |title: &str, query: String, minutes: u32, threshold: f64| sentinel::check::Check {
+                    title: title.to_owned(),
+                    role: sentinel::check::Role::Guard,
+                    place: sentinel::check::Place::Sentinel {
+                        datasource_uid: uid.clone(),
+                        language: sentinel::check::Language::Promql,
+                    },
+                    query,
+                    labels: Vec::new(),
+                    window_minutes: minutes,
+                    comparison: sentinel::config::Comparison::Above,
+                    threshold,
+                    before: None,
+                };
             let queries = crate::fixes::rollout::Queries::of(name);
             guards.extend([
-                cluster("Restarts of its pods in an hour", queries.restarts, RESTARTS_MAX),
-                cluster("Its pods that aren't ready", queries.not_ready, 0.0),
-                cluster("Unhealthy Argo CD apps of its namespaces", queries.unhealthy, 0.0),
+                cluster(
+                    "Restarts of its pods in an hour",
+                    queries.restarts,
+                    GUARD_WINDOW_MINUTES,
+                    RESTARTS_MAX,
+                ),
+                cluster(
+                    "Its pods that weren't ready for 10 minutes",
+                    queries.not_ready,
+                    NOT_READY_WINDOW_MINUTES,
+                    0.0,
+                ),
+                cluster(
+                    "Unhealthy Argo CD apps of its namespaces",
+                    queries.unhealthy,
+                    GUARD_WINDOW_MINUTES,
+                    0.0,
+                ),
             ]);
         }
         guards
@@ -156,10 +173,9 @@ impl Ground {
     }
 }
 
-fn minutes(lookback: std::time::Duration, least: u32) -> u32 {
-    u32::try_from(lookback.as_secs().div_ceil(60))
-        .unwrap_or(u32::MAX)
-        .clamp(least, sentinel::check::WINDOW_MINUTES_MAX)
+fn minutes(lookback: std::time::Duration, range: std::ops::RangeInclusive<u32>) -> u32 {
+    let minutes = u32::try_from(lookback.as_secs().div_ceil(60)).unwrap_or(u32::MAX);
+    minutes.clamp(*range.start(), *range.end())
 }
 
 fn stable(labels: &[(String, String)]) -> Vec<(String, String)> {
@@ -227,7 +243,7 @@ fn problem_of(finding: &sentinel::finding::Finding) -> Option<Vec<sentinel::chec
                     sentinel::scope::logql_lookback(metric.query())
                 },
             };
-            let window = minutes(lookback, sweep_minutes);
+            let window = minutes(lookback, sweep_minutes..=sentinel::check::WATCH_HOURS_MAX * 60);
             let asked = Asked {
                 uid: metric.datasource_uid(),
                 language: metric.language().into(),
@@ -241,7 +257,7 @@ fn problem_of(finding: &sentinel::finding::Finding) -> Option<Vec<sentinel::chec
         sentinel::finding::Evidence::Traces(traces) => {
             let window = minutes(
                 std::time::Duration::from_secs(traces.window_seconds().into()),
-                sweep_minutes,
+                sweep_minutes..=sentinel::check::WINDOW_MINUTES_MAX,
             );
             let is_traceql = traces.query().trim_start().starts_with('{');
             let asked = Asked {
@@ -378,7 +394,7 @@ fn cited_check(
         }),
         query: signal.query.as_str().to_owned(),
         labels: Vec::new(),
-        window_minutes: minutes(window, 1),
+        window_minutes: minutes(window, 1..=sentinel::check::WINDOW_MINUTES_MAX),
         comparison,
         threshold,
         before: Some(observed),
@@ -545,7 +561,7 @@ pub(crate) fn window_of(proposal: &sentinel::check::Proposal) -> u32 {
     match proposal.source {
         sentinel::check::Source::Metrics => {
             let lookback = sentinel::scope::promql_lookback(&proposal.query).unwrap_or_default();
-            minutes(lookback, PROPOSAL_WINDOW_MINUTES)
+            minutes(lookback, PROPOSAL_WINDOW_MINUTES..=sentinel::check::WINDOW_MINUTES_MAX)
         },
         sentinel::check::Source::Logs | sentinel::check::Source::Database => {
             PROPOSAL_WINDOW_MINUTES

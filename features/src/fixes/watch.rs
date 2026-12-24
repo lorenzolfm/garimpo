@@ -104,7 +104,8 @@ pub(crate) fn judge(
         .iter()
         .zip(before.iter().zip(after))
         .map(|(check, (before, after))| {
-            let is_after = elapsed >= time::Duration::minutes(i64::from(check.window_minutes));
+            let is_after =
+                elapsed >= time::Duration::minutes(i64::from(check.settles_after_minutes()));
             sentinel::check::Measured {
                 check,
                 before: before.as_ref(),
@@ -208,18 +209,7 @@ impl Step<'_> {
         let verdict = crate::fixes::verdict_to_db(verdict);
         self.pool()
             .write(async move |connection| {
-                if database::queries::fixes::judge(connection, id, verdict, &reason).await? {
-                    let event = database::queries::fixes::Event {
-                        kind: database::types::fixes::FixEventKind::Judged,
-                        at: connection.now().get(),
-                        note: Some(reason.clone()),
-                        version: None,
-                        verdict: Some(verdict),
-                        admin_user_id: None,
-                    };
-                    database::queries::fixes::insert_event(connection, id, &event).await?;
-                }
-                Ok(())
+                crate::fixes::judge(connection, id, verdict, &reason).await
             })
             .await?;
         Ok(Next::Judged)
@@ -338,6 +328,7 @@ impl Step<'_> {
             language: sentinel::check::Language::Promql,
             query: &query,
             window_minutes: 5,
+            threshold: 0.0,
             at: self.now,
         };
         let samples = match eyes.look(crate::fixes::Grafana::Sentinel, question).await {
@@ -444,7 +435,7 @@ impl Step<'_> {
             },
             _ if self.now - merge.at >= WAIT_MAX => {
                 let reason = if was_rolled_back {
-                    "The fix was rolled back and didn't come back in 30 days."
+                    "The fix was rolled back, and it still isn't back 30 days after its merge."
                 } else {
                     "garimpo saw no deploy of the fix in the 30 days after its merge."
                 };
@@ -677,6 +668,13 @@ pub async fn look_at_due(
             Err(error) => {
                 tracing::error!(%error, id = *id, "couldn't check a fix");
                 looked.errors += 1;
+                let retry_at = sources.pool.now().get() + LOOK_EVERY;
+                sources
+                    .pool
+                    .write(async move |connection| {
+                        database::queries::fixes::postpone(connection, id, retry_at).await
+                    })
+                    .await?;
             },
         }
     }

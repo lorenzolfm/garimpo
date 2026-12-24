@@ -5,6 +5,7 @@ const NOT_JUDGED: &str = "garimpo has no verdict to change yet";
 const NO_ISSUE: &str = "this item has no issue on GitHub";
 const NO_GITHUB: &str = "garimpo needs its GitHub App for this";
 const NOT_AGAIN: &str = "this item can't be started again now";
+const REPLACED: &str = "Someone started it again before garimpo had checked this one.";
 const AGAIN: &str = "Someone started it again in garimpo, because the last fix didn't work.";
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +68,17 @@ pub async fn open(
         let Some(item) = crate::inbox::deeds::stored(connection, &id).await? else {
             return Ok(OpenOutcome::NotFound);
         };
+        let watches = database::queries::fixes::watches_of(connection, &item).await?;
+        if let Some(watch) = watches.first().filter(|watch| watch.is_open()) {
+            let is_waiting = matches!(watch.phase, database::queries::fixes::Phase::Waiting { .. });
+            let is_same = watch.plan == plan && watch.solution == solution;
+            if is_waiting && watch.merge.is_none() && is_same {
+                return Ok(OpenOutcome::AlreadyOpen);
+            }
+            let verdict = database::types::fixes::FixVerdict::CantTell;
+            let reason = crate::fixes::text(REPLACED);
+            crate::fixes::judge(connection, watch.id, verdict, &reason).await?;
+        }
         let admin = crate::inbox::deeds::admin(connection, by).await?;
         let new = database::queries::fixes::NewWatch {
             item,
@@ -237,6 +249,9 @@ async fn answerable(
             return Ok(Err(AnswerOutcome::NotNow(NOT_JUDGED)));
         };
         let watch = watch.id;
+        if crate::fixes::is_paused(connection, &item).await? {
+            return Ok(Err(AnswerOutcome::NotNow(crate::inbox::detail::PAUSED)));
+        }
         let target = crate::fixes::target(connection, &item).await?;
         let Some((target, number)) =
             target.and_then(|target| target.issue_number.map(|number| (target, number)))

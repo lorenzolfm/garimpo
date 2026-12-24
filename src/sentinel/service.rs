@@ -1,5 +1,4 @@
 const MODEL_CONCURRENCY_MAX: usize = 4;
-const TRACES_ASKED: u32 = 100;
 pub const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
@@ -622,15 +621,15 @@ impl SentinelRuntime {
             sentinel::check::Language::Traceql => {
                 let start =
                     question.at - time::Duration::minutes(i64::from(question.window_minutes));
-                grafana
-                    .tempo_search(&uid, question.query, start, question.at, TRACES_ASKED)
-                    .await
-                    .map(|traces| {
+                let limit = crate::sentinel::sweep::tempo_search_limit(question.threshold);
+                grafana.tempo_search(&uid, question.query, start, question.at, limit).await.map(
+                    |traces| {
                         let count = u32::try_from(traces.len())
                             .unwrap_or_else(|_| unreachable!("a search has a limit"));
                         let labels = std::collections::BTreeMap::new();
                         vec![sentinel::sources::Sample::new(labels, f64::from(count))]
-                    })
+                    },
+                )
             },
         };
         let samples = answered.map_err(|error| grafana.redact(&error.to_string()))?;

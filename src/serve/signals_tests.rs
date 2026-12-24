@@ -692,3 +692,46 @@ async fn read_tools_show_an_analyst_only_its_own_project() {
     assert_eq!(workers["error"]["code"], -32_003, "{workers}");
     harness.closer.close();
 }
+
+#[tokio::test]
+async fn a_check_of_a_fix_reads_one_moment_and_nothing_from_before_its_window() {
+    let harness = Harness::start().await;
+    let (cipher, reader) = (
+        seal::testing::cipher(),
+        garimpo::data_sources::GrafanaConnector::new(garimpo::github::client::SharedTls::default()),
+    );
+    let signals =
+        features::signals::Garimpo { pool: &harness.pool, cipher: &cipher, reader: &reader };
+    let now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
+    let window = features::signals::Window::ending(None, Some(3_600), now).unwrap();
+    let budget = database::Budget::of(1);
+    let one = features::signals::Outcome::Read(features::signals::Checked::Values(vec![1.5]));
+    harness.grafana.answer("/query_range", 200, &matrix(1, 1));
+
+    let reading = features::signals::check_logs(signals, harness.elo.id, r#"|= "x""#, window);
+    assert_eq!(Box::pin(database::within(budget, reading)).await.unwrap(), one);
+    let reading = features::signals::check_metrics(signals, harness.elo.id, "up", window);
+    assert_eq!(Box::pin(database::within(budget, reading)).await.unwrap(), one);
+    let asked = harness.asked();
+    assert!(asked[0].query["query"].contains("[3599s]"), "{asked:?}");
+    let format = &time::format_description::well_known::Rfc3339;
+    for request in &asked {
+        let at = |name| time::OffsetDateTime::parse(&request.query[name], format).unwrap();
+        assert_eq!((at("start"), at("end")), (now - time::Duration::SECOND, now));
+    }
+
+    let loki = "SELECT f.public_id::text FROM data_source_feeds f WHERE f.uid = 'loki'";
+    let feed: String = harness.client.query_one(loki, &[]).await.unwrap().get(0);
+    let feed = feed.parse().unwrap();
+    for (lines, is_measured) in [(vec![], false), (vec!["started".to_owned()], true)] {
+        harness.grafana.answer("/query_range", 200, &streams("elo", &lines));
+        let kind = features::signals::SignalKind::Logs;
+        let measuring =
+            features::signals::is_zero_measured(signals, harness.elo.id, feed, kind, window);
+        assert_eq!(
+            Box::pin(database::within(budget, measuring)).await.unwrap(),
+            features::signals::Outcome::Read(is_measured)
+        );
+    }
+    harness.closer.close();
+}

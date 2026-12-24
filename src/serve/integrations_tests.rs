@@ -739,7 +739,7 @@ async fn a_loop_sees_what_its_own_project_may_read_and_nobody_else_can_ask() {
 #[tokio::test]
 async fn a_check_of_a_fix_reads_the_database_until_its_budget_is_spent() {
     let harness = Harness::start(|config| {
-        config.replace("[postgres.budget]", "[postgres.budget]\nreads_per_day = 2")
+        config.replace("[postgres.budget]", "[postgres.budget]\nreads_per_day = 3")
     })
     .await;
     harness
@@ -769,6 +769,7 @@ async fn a_check_of_a_fix_reads_the_database_until_its_budget_is_spent() {
     let checks = vec![
         check("Saved", "unfinished-games"),
         check("Hidden", "SELECT count(card) FROM shop.games"),
+        check("Empty", "SELECT max(id) FROM shop.games WHERE id < 0"),
         check("Too many", "SELECT count(id) FROM shop.games"),
     ];
     let plan = sentinel::check::Plan::new(checks, sentinel::check::Deploy::Merge);
@@ -804,7 +805,8 @@ async fn a_check_of_a_fix_reads_the_database_until_its_budget_is_spent() {
     let stored: Vec<String> = stored.iter().map(|row| row.get(0)).collect();
     assert_eq!(stored[0], "before 0 found 2");
     assert!(stored[1].contains("permission denied for table games"), "{stored:?}");
-    let spent = "the project's postgres budget of 2 reads in 24 hours is spent";
-    assert_eq!(stored[2], format!("before 2 unreadable {spent}"));
+    let spent = "the project's postgres budget of 3 reads in 24 hours is spent";
+    assert_eq!(stored[2], "before 2 unreadable the query gave no number");
+    assert_eq!(stored[3], format!("before 3 unreadable {spent}"));
     harness.end().await;
 }

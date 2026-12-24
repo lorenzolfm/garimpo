@@ -349,7 +349,7 @@ plan on the server changed since the page was opened.
 | --- | --- | --- |
 | The problem | The finding's own query and limit, whether Sentinel still reports it, each signal that a suggestion cites, or garimpo's measurement for an insight | Whether it is gone |
 | Extra ones | The solution or a person: PromQL, LogQL, one SQL query, or the name of a [saved query](../integrations.md#saved-queries) | Whether it is gone |
-| Guards | Error lines, restarts, pods that aren't ready, unhealthy Argo CD apps | Whether something else broke |
+| Guards | Error lines, restarts, pods that weren't ready for 10 minutes, unhealthy Argo CD apps | Whether something else broke |
 | Use | Normal log lines in a day, against the day before | Whether enough happened to prove anything |
 
 A cited signal is fixed when it is at least 20% better than the cited value. Lower counts as better
@@ -369,8 +369,9 @@ test starts with the merge, because nothing is deployed.
 
 **When it reads.** The `check-fixes` cron looks each minute for what is due. garimpo reads 10 minutes
 after the deploy, after 1 hour, and at the end: 24 hours, or longer when a query looks further back or
-an insight needs more days. A check counts only when its whole window is after the deploy. Everything
-is in Postgres, so a restart loses nothing.
+an insight needs more days. A check counts only when its whole window is after the deploy. Whether
+Sentinel still reports the problem counts 75 minutes later, after its next slow sweep. Everything is in
+Postgres, so a restart loses nothing.
 
 | Verdict | When | Then |
 | --- | --- | --- |
@@ -386,7 +387,10 @@ reason, and never as zero.
 **After the verdict** a person can overrule it, post the result as a comment, or reopen the issue. After
 "Not fixed" or "Worse", the solutions that were tried are gone from the page, and the prompt of the
 others lists them under "Already tried". Starting one of them reopens the same issue, adds the new
-prompt as a comment, and begins a new watch.
+prompt as a comment, and begins a new watch. Starting another solution while a fix is still being
+watched ends that watch with "Can't tell".
+
+The [kill switch](007-sentinel.md#kill-switch) also stops the comment and the reopening for a finding.
 
 A comment on an issue in a public repository has the verdict and a link, and no values.
 

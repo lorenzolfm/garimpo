@@ -52,18 +52,12 @@ pub(super) fn selector(text: &str) -> Result<Vec<crate::scope::Matcher>, crate::
     Ok(found)
 }
 
-const UNITS: [(char, u64); 5] = [('s', 1), ('m', 60), ('h', 3_600), ('d', 86_400), ('w', 604_800)];
-
 pub(super) fn lookback(query: &str) -> std::time::Duration {
     let ranges = query.split('[').skip(1).filter_map(|rest| {
         let range = rest.split(']').next()?.trim();
-        let digits = range.bytes().take_while(u8::is_ascii_digit).count();
-        let count: u64 = range[..digits].parse().ok()?;
-        let unit = range[digits..].chars().next()?;
-        let (_, seconds) = UNITS.into_iter().find(|(name, _)| *name == unit)?;
-        Some(std::time::Duration::from_secs(count.saturating_mul(seconds)))
+        crate::scope::promql::duration_ms(range)
     });
-    ranges.max().unwrap_or_default()
+    ranges.max().map_or_default(std::time::Duration::from_millis)
 }
 
 pub(super) fn reports(query: &str) -> Result<Option<String>, crate::scope::Refused> {
