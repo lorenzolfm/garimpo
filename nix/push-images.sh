@@ -90,4 +90,7 @@ keep_builds() {
     ln --symbolic --force --no-target-directory \
       "$(readlink "$archive")" "$ROOTS/${archive##*/}"
   done
+  if [ -n "${PACKAGES:-}" ]; then
+    ln --symbolic --force --no-target-directory "$PACKAGES" "$ROOTS/packages"
+  fi
 }

@@ -5,6 +5,7 @@
   scripts,
   ci,
   images,
+  publicPackages,
   batchImages,
 }:
 let
@@ -40,6 +41,23 @@ let
     '';
   };
 
+  cachix = pkgs.writeShellApplication {
+    name = "cachix";
+    text = ''
+      printf '%s\n' "$*" >>"$FAKES/arguments"
+      [ "$CACHIX_AUTH_TOKEN" = cachix-secret ]
+      if env | grep --quiet --extended-regexp '(user|ghcr|homelab)-secret'; then
+        echo "cachix got another secret" >&2
+        exit 1
+      fi
+      if [[ "$*" =~ ''${FAIL_CACHIX:-^$} ]]; then
+        echo "refused: $*" >&2
+        exit 1
+      fi
+      printf '%s\n' "$*" >>"$FAKES/cachix"
+    '';
+  };
+
   imageDeploy = pkgs.writeText "image_deploy.py" ''
     import os
     import pathlib
@@ -53,7 +71,8 @@ let
     with open(fakes / "arguments", "a", encoding="utf-8") as log:
         log.write(" ".join(arguments) + "\n")
     assert os.environ["GH_TOKEN"] == "homelab-secret"
-    assert not {"GHCR_TOKEN", "GHCR_USERNAME", "HOMELAB_REPO_TOKEN"} & set(os.environ)
+    secrets = {"CACHIX_AUTH_TOKEN", "GHCR_TOKEN", "GHCR_USERNAME", "HOMELAB_REPO_TOKEN"}
+    assert not secrets & set(os.environ)
 
     merge = os.environ.get("MERGE", "works")
     commit = arguments[arguments.index("--sha") + 1]
@@ -113,6 +132,7 @@ pkgs.runCommand "garimpo-deploy-check"
     inputs
     // {
       nativeBuildInputs = [
+        cachix
         migrationsOnlyGrow
         pkgs.git
         pkgs.python3
@@ -121,6 +141,7 @@ pkgs.runCommand "garimpo-deploy-check"
       ];
       DEPLOY = pkgs.writeText "deploy.sh" scripts.deploy;
       DEPLOY_IMAGES = fakes "fake-images" images;
+      DEPLOY_PACKAGES = fakes "fake-public-packages" publicPackages;
       DEPLOY_SECRETS = secretsOf "deploy";
       PUBLISH = pkgs.writeText "publish-batch-images.sh" scripts.publish-batch-images;
       PUBLISH_IMAGES = fakes "fake-batch-images" batchImages;
