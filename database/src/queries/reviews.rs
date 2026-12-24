@@ -33,7 +33,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::probe_proposals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::probe_proposals)]
 pub struct ChartedProposal {
     #[diesel(embed)]
     pub proposal: crate::queries::analyses::Proposal,
@@ -56,7 +56,7 @@ pub async fn open_proposals(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::probe_proposals, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::probe_proposals)]
 pub struct RejectedProposal {
     pub name: crate::types::sentinel::SentinelProbeName,
     pub kind: crate::types::observability::ProjectProbeKind,
@@ -162,7 +162,7 @@ pub async fn insights_of_project(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insights)]
 pub struct PastInsight {
     pub title: crate::types::insights::InsightTitle,
     pub dismissal: Option<crate::types::analyses::InsightDismissal>,
@@ -190,7 +190,7 @@ pub async fn past_insights(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insight_evidence, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insight_evidence)]
 pub struct Citation {
     pub insight_id: crate::types::AnalystInsightId,
     pub kind: crate::types::observability::ProjectProbeKind,
@@ -223,7 +223,7 @@ pub async fn unwanted_citations(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct Repository {
     pub slug: crate::types::ProjectSlug,
     pub github_owner: crate::types::GithubLogin,
@@ -235,7 +235,7 @@ pub struct Repository {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insight_evidence, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insight_evidence)]
 struct EvidencePoints {
     position: crate::types::NonNegativeSmallint,
     points_json: Option<serde_json::Value>,
@@ -244,7 +244,7 @@ struct EvidencePoints {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insights, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insights)]
 struct OutcomePoints {
     outcome_points_json: Option<serde_json::Value>,
 }
@@ -252,7 +252,7 @@ struct OutcomePoints {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyses, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyses)]
 pub struct Author {
     pub harness: Option<crate::types::analyses::AnalysisHarness>,
     pub model: Option<crate::types::analyses::AnalysisModel>,
@@ -261,7 +261,7 @@ pub struct Author {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insight_options, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insight_options)]
 struct InsightOption {
     title: crate::types::insights::InsightTitle,
     summary: crate::types::analyses::AnalystProse,
@@ -525,7 +525,6 @@ pub async fn dismiss(
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct FollowedInsight {
     #[diesel(embed)]
     pub insight: crate::queries::analyses::Insight,
@@ -572,7 +571,7 @@ pub async fn tracked_evidence(
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analyst_insight_evidence, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyst_insight_evidence)]
 pub struct TrackedEvidence {
     #[diesel(embed)]
     pub evidence: crate::queries::analyses::Evidence,
@@ -672,7 +671,6 @@ pub async fn postpone_measuring(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct FeedLink {
     #[diesel(embed)]
     pub feed: crate::queries::data_sources::DataSourceFeedRow,

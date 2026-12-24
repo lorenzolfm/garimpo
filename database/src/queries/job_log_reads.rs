@@ -10,7 +10,7 @@ const PRUNED_PER_RECORD_MAX: u16 = 100;
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_log_reads, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_reads)]
 pub struct JobLogRead {
     pub job_id: crate::types::JobId,
     pub start_byte: crate::types::NonNegativeBigint,
