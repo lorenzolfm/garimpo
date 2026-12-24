@@ -476,6 +476,257 @@ describe("item actions", () => {
   });
 });
 
+describe("checking a fix", () => {
+  /** @type {import("../src/lib/fix-check").PlanEdit} */
+  let edit;
+
+  beforeEach(() => {
+    const { FixComparison, FixRole } = proto;
+    item.plan = proto.FixPlan.create({
+      digest: "0123456789abcdef",
+      checks: [
+        {
+          title: "Errors",
+          role: FixRole.PROBLEM,
+          source: "Metrics",
+          query: 'rate(errors{app="<b>"}[10m])',
+          comparison: FixComparison.ABOVE,
+          threshold: 5,
+          windowMinutes: 10,
+          before: 9,
+        },
+        {
+          title: "Restarts",
+          role: FixRole.GUARD,
+          source: "Metrics",
+          query: "restarts",
+          comparison: FixComparison.ABOVE,
+          threshold: 2,
+          windowMinutes: 60,
+        },
+      ],
+      watchHours: 24,
+      watchHoursMin: 24,
+      watchHoursMax: 720,
+      checksMax: 8,
+      starts: "garimpo waits until the fix runs.",
+      notes: ["garimpo can't read a database here."],
+    });
+    edit = {
+      digest: "0123456789abcdef",
+      watchHours: 48,
+      kept: [{ position: 0, comparison: "at-least", threshold: 2.5 }],
+      added: [
+        {
+          title: "Queue",
+          source: "database",
+          query: "SELECT count(*) FROM queue",
+          comparison: "above",
+          threshold: 10,
+        },
+      ],
+    };
+  });
+
+  function judged() {
+    const { FixStage, FixVerdict } = proto;
+    assert.ok(item.plan && item.member);
+    item.member.state = proto.InboxState.GOT_WORSE;
+    item.fix = proto.InboxFix.create({
+      stage: FixStage.JUDGED,
+      plan: item.plan,
+      solution: "Way 0",
+      startedAt: at,
+      pullRequestUrl: "https://github.com/acme/ops/pull/8",
+      pullRequestNumber: 8,
+      mergedAt: at,
+      deployedAt: at,
+      version: "a".repeat(40),
+      decision: {
+        verdict: FixVerdict.WORSE,
+        verdictOfGarimpo: FixVerdict.WORSE,
+        reason: "Restarts: 7 now, 0 before.",
+        at,
+      },
+      rows: [
+        {
+          check: item.plan.checks[0],
+          readings: [
+            { label: "Soon after", at, outcome: { oneofKind: "value", value: 1.5 } },
+            { label: "At the end", at, outcome: { oneofKind: "unreadable", unreadable: "<i>" } },
+          ],
+          verdict: FixVerdict.CANT_TELL,
+        },
+        {
+          check: item.plan.checks[1],
+          before: { label: "Before", at, outcome: { oneofKind: "quiet", quiet: {} } },
+          readings: [{ label: "Soon after", at, outcome: { oneofKind: "value", value: 7 } }],
+          verdict: FixVerdict.WORSE,
+        },
+      ],
+      rollBack: "Roll back pull request #8.",
+      comment: "garimpo checked the fix: **Worse**.",
+      canReopen: true,
+      tried: [{ solution: "Way 9", verdict: FixVerdict.NOT_FIXED, reason: "Still 9.", at }],
+    });
+  }
+
+  it("shows the plan before the start, with the query and the value before", async () => {
+    const { body } = await visit(path);
+    assert.match(body, /How garimpo checks the fix/);
+    assert.match(body, /garimpo waits until the fix runs\./);
+    assert.match(body, /Still a problem while the value is\s+> 5, over 10 minutes\. Before:\s+9\./);
+    assert.match(body, /Worse if the value is\s+> 2, over 1 hour\./);
+    assert.match(body, /rate\(errors\{app="&lt;b>"}\[10m]\)/);
+    assert.match(body, /garimpo can't read a database here\./);
+    assert.doesNotMatch(body, /Did the fix work\?/);
+  });
+
+  it("sends the plan as the person edited it, and refuses one it can't read", async () => {
+    const start = (/** @type {string} */ plan) =>
+      visit(`${path}?/start`, {
+        fields: [
+          ["option", "0"],
+          ["digest", digest],
+          ["title", "Mine"],
+          ["body", "Words"],
+          ["password", password],
+          ["plan", plan],
+        ],
+      });
+    const [added] = edit.added;
+    for (const wrong of [
+      "{",
+      "[]",
+      JSON.stringify({ ...edit, watchHours: -1 }),
+      JSON.stringify({ ...edit, kept: [{ ...edit.kept[0], comparison: "equals" }] }),
+      JSON.stringify({ ...edit, added: [{ ...added, threshold: "10" }] }),
+      JSON.stringify({ ...edit, added: [{ ...added, source: "shell" }] }),
+      JSON.stringify({ ...edit, digest: "x".repeat(70_000) }),
+    ]) {
+      assert.equal((await start(wrong)).status, 400, wrong.slice(0, 80));
+    }
+    assert.equal(requestOf("StartInboxItem"), undefined);
+    assert.equal((await start(JSON.stringify(edit))).status, 303);
+    const { plan } = requestOf("StartInboxItem");
+    const { FixComparison, FixSource } = proto;
+    assert.deepEqual([plan.digest, plan.watchHours], [edit.digest, 48]);
+    assert.deepEqual(
+      plan.checks.map((/** @type {any} */ { check }) => check),
+      [
+        {
+          oneofKind: "kept",
+          kept: { position: 0, comparison: FixComparison.AT_LEAST, threshold: 2.5 },
+        },
+        {
+          oneofKind: "added",
+          added: {
+            title: "Queue",
+            source: FixSource.DATABASE,
+            query: "SELECT count(*) FROM queue",
+            comparison: FixComparison.ABOVE,
+            threshold: 10,
+          },
+        },
+      ],
+    );
+  });
+
+  it("shows each value before and after, the verdict and what to roll back", async () => {
+    judged();
+    const { body } = await visit(path);
+    assert.match(body, /Did the fix work\?/);
+    assert.match(body, /Restarts: 7 now, 0 before\./);
+    assert.match(body, /Roll back pull request #8\./);
+    const [table] = body.match(/<table[^]*?<\/table>/) ?? [];
+    const [, first, second] = (table ?? "").split("<tr>").slice(1);
+    const cells = (/** @type {string} */ row) =>
+      [...row.matchAll(/<td[^>]*>([^]*?)<\/td>/g)].map(([, cell]) =>
+        cell
+          .replaceAll(/<[a-z/][^>]*>/g, " ")
+          .replaceAll(/\s+/g, " ")
+          .trim(),
+      );
+    assert.deepEqual(cells(first).slice(0, 2), ["9", "1.5 soon after Not read: &lt;i> at the end"]);
+    assert.match(cells(first)[2], /Can't tell/);
+    assert.deepEqual(cells(second).slice(0, 2), ["Nothing found", "7 soon after"]);
+    assert.match(cells(second)[2], /Worse/);
+    assert.match(body, /href="https:\/\/github\.com\/acme\/ops\/pull\/8"/);
+    assert.match(body, /Already tried[^]*Not fixed[^]*Way 9[^]*Still 9\./);
+    assert.match(body, /garimpo checked the fix: \*\*Worse\*\*\./);
+    assert.doesNotMatch(body, />\s*Check now\s*</);
+    for (const method of ["AnswerFixIssue", "OverruleFix", "CheckFixNow"]) {
+      assert.equal(requestOf(method), undefined, "looking at the page does nothing");
+    }
+  });
+
+  it("offers Check now while garimpo can't tell which version runs", async () => {
+    judged();
+    assert.ok(item.fix);
+    item.fix.stage = proto.FixStage.STUCK;
+    item.fix.stuckReason = "garimpo can't tell which version runs.";
+    item.fix.decision = undefined;
+    const { body } = await visit(path);
+    assert.match(body, /can't tell which version runs/);
+    assert.match(body, />\s*Check now\s*</);
+    assert.equal((await visit(`${path}?/checkNow`, { fields: [] })).status, 200);
+    assert.equal(requestOf("CheckFixNow").item.id, fingerprint);
+  });
+
+  it("lets a person overrule each verdict", async () => {
+    const overrule = (/** @type {string} */ verdict) =>
+      visit(`${path}?/overrule`, { fields: [["verdict", verdict]] });
+    assert.equal((await overrule("great")).status, 400);
+    assert.equal(requestOf("OverruleFix"), undefined);
+    const { FixVerdict } = proto;
+    for (const [name, verdict] of /** @type {const} */ ([
+      ["fixed", FixVerdict.FIXED],
+      ["not-fixed", FixVerdict.NOT_FIXED],
+      ["worse", FixVerdict.WORSE],
+      ["cant-tell", FixVerdict.CANT_TELL],
+    ])) {
+      calls = [];
+      assert.equal((await overrule(name)).status, 200);
+      assert.equal(requestOf("OverruleFix").verdict, verdict);
+    }
+  });
+
+  it("answers on GitHub only on a click, with a fresh proof for a finding", async () => {
+    const answer = (
+      /** @type {string} */ where,
+      /** @type {string} */ what,
+      /** @type {[string, string][]} */ ...more
+    ) => visit(`${where}?/answerFix`, { fields: [["answer", what], ...more] });
+    assert.equal((await answer(path, "delete", ["password", password])).status, 400);
+    assert.equal((await answer(path, "comment")).status, 400);
+    assert.equal((await answer(path, "comment", ["password", "wrong"])).status, 403);
+    assert.equal(requestOf("AnswerFixIssue"), undefined);
+    const { FixAnswer } = proto;
+    assert.equal((await answer(path, "comment", ["password", password])).status, 303);
+    assert.equal(requestOf("AnswerFixIssue").answer, FixAnswer.COMMENT);
+    calls = [];
+    assert.equal((await answer("/inbox/insight/12", "reopen")).status, 200);
+    assert.equal(requestOf("AnswerFixIssue").answer, FixAnswer.REOPEN);
+  });
+
+  it("has a name for each new state", async () => {
+    const { InboxState: State } = proto;
+    for (const [state, name] of /** @type {const} */ ([
+      [State.VERIFYING, "Verifying"],
+      [State.FIXED, "Fixed"],
+      [State.NOT_FIXED, "Not fixed"],
+      [State.GOT_WORSE, "Got worse"],
+      [State.CANT_TELL, "Can't tell"],
+      [State.CHECK_NOW, "Check now"],
+    ])) {
+      assert.ok(item.member);
+      item.member.state = state;
+      const { body } = await visit(path);
+      assert.ok(body.includes(name), name);
+    }
+  });
+});
+
 describe("item helpers", () => {
   it("moves with j and k and stops at the ends", () => {
     const before = { kind: /** @type {const} */ ("finding"), id: "a", title: "Before" };
