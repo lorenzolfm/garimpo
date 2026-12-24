@@ -28,6 +28,9 @@ export function isProjectTabActive(tabId: ProjectTabId, routeId: string | null):
   if (routeId === "/projects/[slug]/loops/[loop]") {
     return tabId === "loops";
   }
+  if (routeId === "/projects/[slug]/observability/insights/[id]") {
+    return tabId === "observability";
+  }
   return routeId === projectTabPath("[slug]", tabId);
 }
 
@@ -38,40 +41,6 @@ export function scrollToProjectTab(
 ) {
   const left = tab.offsetLeft + (tab.offsetWidth - rail.clientWidth) / 2;
   rail.scrollTo({ left, behavior });
-}
-
-export interface HorizontalScrollMetrics {
-  scrollLeft: number;
-  clientWidth: number;
-  scrollWidth: number;
-}
-
-export interface HorizontalScrollFades {
-  showStartFade: boolean;
-  showEndFade: boolean;
-}
-
-const SCROLL_FADE_EPSILON_PX = 1;
-
-export function computeHorizontalScrollFades(
-  metrics: HorizontalScrollMetrics,
-  epsilon: number = SCROLL_FADE_EPSILON_PX,
-): HorizontalScrollFades {
-  const { scrollLeft, clientWidth, scrollWidth } = metrics;
-  if (
-    !Number.isFinite(scrollLeft) ||
-    !Number.isFinite(clientWidth) ||
-    !Number.isFinite(scrollWidth) ||
-    clientWidth <= 0 ||
-    scrollWidth <= clientWidth + epsilon
-  ) {
-    return { showStartFade: false, showEndFade: false };
-  }
-
-  return {
-    showStartFade: scrollLeft > epsilon,
-    showEndFade: scrollLeft + clientWidth < scrollWidth - epsilon,
-  };
 }
 
 export function resolveTabScrollBehavior(

@@ -4,10 +4,21 @@ package garimpo.v1;
 import "garimpo/v1/analyses.proto";
 import "garimpo/v1/observability.proto";
 import "garimpo/v1/types.proto";
+import "google/protobuf/empty.proto";
 import "google/protobuf/timestamp.proto";
 
 service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
+  rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
+  rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
+  rpc GetInboxItem(GetInboxItemRequest) returns (GetInboxItemResponse);
+  rpc StartInboxItem(StartInboxItemRequest) returns (StartInboxItemResponse);
+  rpc ArchiveInboxItem(ArchiveInboxItemRequest) returns (ArchiveInboxItemResponse);
+  rpc SetInboxHeart(SetInboxHeartRequest) returns (SetInboxHeartResponse);
+  rpc SnoozeInboxItem(SnoozeInboxItemRequest) returns (SnoozeInboxItemResponse);
+  rpc CheckFixNow(CheckFixNowRequest) returns (CheckFixNowResponse);
+  rpc OverruleFix(OverruleFixRequest) returns (OverruleFixResponse);
+  rpc AnswerFixIssue(AnswerFixIssueRequest) returns (AnswerFixIssueResponse);
   rpc GetProjectLoops(GetProjectLoopsRequest) returns (GetProjectLoopsResponse);
   rpc GetLoop(GetLoopRequest) returns (GetLoopResponse);
   rpc GetSuggestion(GetSuggestionRequest) returns (GetSuggestionResponse);
@@ -20,6 +31,10 @@ service LoopsService {
   rpc StartSuggestion(StartSuggestionRequest) returns (StartSuggestionResponse);
   rpc DismissSuggestion(DismissSuggestionRequest) returns (DismissSuggestionResponse);
   rpc ReflectSuggestion(ReflectSuggestionRequest) returns (ReflectSuggestionResponse);
+  rpc GetDesignScreen(GetDesignScreenRequest) returns (GetDesignScreenResponse);
+  rpc CommentOnDesign(CommentOnDesignRequest) returns (CommentOnDesignResponse);
+  rpc RemoveDesignComment(RemoveDesignCommentRequest) returns (RemoveDesignCommentResponse);
+  rpc ReviseDesign(ReviseDesignRequest) returns (ReviseDesignResponse);
 }
 
 enum LoopCadence {
@@ -43,6 +58,22 @@ enum ContextKind {
   CONTEXT_KIND_LINK = 1;
   CONTEXT_KIND_NOTE = 2;
   CONTEXT_KIND_INSTRUCTION = 3;
+  CONTEXT_KIND_DESIGN_SYSTEM = 4;
+}
+
+enum DesignGoal {
+  DESIGN_GOAL_UNSPECIFIED = 0;
+  DESIGN_GOAL_CLARITY = 1;
+  DESIGN_GOAL_CONVERSION = 2;
+  DESIGN_GOAL_ACCESSIBILITY = 3;
+  DESIGN_GOAL_CONSISTENCY = 4;
+}
+
+enum DesignCheck {
+  DESIGN_CHECK_UNSPECIFIED = 0;
+  DESIGN_CHECK_CONTRAST = 1;
+  DESIGN_CHECK_LABELS = 2;
+  DESIGN_CHECK_FOCUS_ORDER = 3;
 }
 
 enum SuggestionState {
@@ -57,13 +88,6 @@ enum SuggestionState {
   SUGGESTION_STATE_DISMISSED = 8;
 }
 
-enum SuggestionLevel {
-  SUGGESTION_LEVEL_UNSPECIFIED = 0;
-  SUGGESTION_LEVEL_LOW = 1;
-  SUGGESTION_LEVEL_MEDIUM = 2;
-  SUGGESTION_LEVEL_HIGH = 3;
-}
-
 enum SuggestionOutcome {
   SUGGESTION_OUTCOME_UNSPECIFIED = 0;
   SUGGESTION_OUTCOME_WORKED = 1;
@@ -76,6 +100,77 @@ enum InboxTray {
   INBOX_TRAY_NEEDS_YOU = 1;
   INBOX_TRAY_IN_FLIGHT = 2;
   INBOX_TRAY_DONE = 3;
+  INBOX_TRAY_SNOOZED = 4;
+}
+
+enum InboxKind {
+  INBOX_KIND_UNSPECIFIED = 0;
+  INBOX_KIND_FINDING = 1;
+  INBOX_KIND_INSIGHT = 2;
+  INBOX_KIND_SUGGESTION = 3;
+}
+
+enum InboxGrade {
+  INBOX_GRADE_UNSPECIFIED = 0;
+  INBOX_GRADE_LOW = 1;
+  INBOX_GRADE_MEDIUM = 2;
+  INBOX_GRADE_HIGH = 3;
+  INBOX_GRADE_CRITICAL = 4;
+}
+
+enum InboxState {
+  INBOX_STATE_UNSPECIFIED = 0;
+  INBOX_STATE_READY_FOR_REVIEW = 1;
+  INBOX_STATE_SUGGESTED = 2;
+  INBOX_STATE_HELD = 3;
+  INBOX_STATE_REFLECT = 4;
+  INBOX_STATE_FILING = 5;
+  INBOX_STATE_FILED = 6;
+  INBOX_STATE_IN_PROGRESS = 7;
+  INBOX_STATE_MEASURING = 8;
+  INBOX_STATE_SNOOZED = 9;
+  INBOX_STATE_MUTED = 10;
+  INBOX_STATE_CLOSED = 11;
+  INBOX_STATE_STOPPED = 12;
+  INBOX_STATE_RESOLVED = 13;
+  INBOX_STATE_DISMISSED = 14;
+  INBOX_STATE_VERIFYING = 15;
+  INBOX_STATE_FIXED = 16;
+  INBOX_STATE_NOT_FIXED = 17;
+  INBOX_STATE_GOT_WORSE = 18;
+  INBOX_STATE_CANT_TELL = 19;
+  INBOX_STATE_CHECK_NOW = 20;
+}
+
+enum InboxOrigin {
+  INBOX_ORIGIN_UNSPECIFIED = 0;
+  INBOX_ORIGIN_INVESTIGATION = 1;
+  INBOX_ORIGIN_MODEL = 2;
+  INBOX_ORIGIN_RUNBOOK = 3;
+  INBOX_ORIGIN_RULES = 4;
+  INBOX_ORIGIN_LOOP = 5;
+}
+
+enum InboxVerb {
+  INBOX_VERB_UNSPECIFIED = 0;
+  INBOX_VERB_OPEN = 1;
+  INBOX_VERB_COMMENT = 2;
+  INBOX_VERB_REOPEN = 3;
+  INBOX_VERB_NOTE = 4;
+  INBOX_VERB_NOTE_AND_CLOSE = 5;
+}
+
+enum InboxArchiveReason {
+  INBOX_ARCHIVE_REASON_UNSPECIFIED = 0;
+  INBOX_ARCHIVE_REASON_NOT_WORTH_IT = 1;
+  INBOX_ARCHIVE_REASON_EXPECTED = 2;
+  INBOX_ARCHIVE_REASON_WRONG = 3;
+}
+
+enum InboxGrouping {
+  INBOX_GROUPING_UNSPECIFIED = 0;
+  INBOX_GROUPING_GOAL = 1;
+  INBOX_GROUPING_PROJECT = 2;
 }
 
 enum LoopSpentBudget {
@@ -99,6 +194,33 @@ message LoopSettings {
   repeated LoopRead reads = 4;
   uint32 runs_per_week_max = 5;
   uint64 tokens_per_week_max = 6;
+  optional string page_url = 7;
+  optional string template = 8;
+  repeated TourPage tour = 9;
+}
+
+enum LoopTemplateArea {
+  LOOP_TEMPLATE_AREA_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_AREA_PRODUCT = 1;
+  LOOP_TEMPLATE_AREA_GROWTH = 2;
+  LOOP_TEMPLATE_AREA_ENGINEERING = 3;
+}
+
+enum LoopTemplatePages {
+  LOOP_TEMPLATE_PAGES_UNSPECIFIED = 0;
+  LOOP_TEMPLATE_PAGES_UNUSED = 1;
+  LOOP_TEMPLATE_PAGES_OPTIONAL = 2;
+  LOOP_TEMPLATE_PAGES_NEEDED = 3;
+  LOOP_TEMPLATE_PAGES_NEEDED_WITH_COMPETITORS = 4;
+  LOOP_TEMPLATE_PAGES_REDESIGNED = 5;
+}
+
+message LoopTemplate {
+  LoopTemplateArea area = 1;
+  string purpose = 2;
+  string evidence = 3;
+  LoopTemplatePages pages = 4;
+  LoopSettings settings = 5;
 }
 
 message LoopUse {
@@ -158,17 +280,6 @@ message InboxItem {
   string project_slug = 4;
 }
 
-message SuggestionOption {
-  string title = 1;
-  string summary = 2;
-  string impact = 3;
-  string scope = 4;
-  string risk = 5;
-  SuggestionLevel risk_level = 6;
-  string issue_title = 7;
-  string issue_body = 8;
-}
-
 message SuggestionSignal {
   string note = 1;
   ProjectProbeKind kind = 2;
@@ -179,6 +290,35 @@ message SuggestionSignal {
   optional string series = 7;
   double cited_value = 8;
   double observed_value = 9;
+  repeated ChartPoint points = 10;
+}
+
+message PageItem {
+  string area = 1;
+  string element = 2;
+  string detail = 3;
+}
+
+message PageMeasure {
+  string name = 1;
+  double value = 2;
+}
+
+message SuggestionPage {
+  string url = 1;
+  string label = 2;
+  bool is_competitor = 3;
+  string note = 4;
+  DesignScreen screen = 5;
+  google.protobuf.Timestamp captured_at = 6;
+  optional PageItem item = 7;
+  optional PageMeasure measure = 8;
+}
+
+message ComparedRow {
+  string aspect = 1;
+  string ours = 2;
+  string theirs = 3;
 }
 
 message SuggestionRun {
@@ -195,16 +335,480 @@ message SuggestionEvent {
   google.protobuf.Timestamp at = 2;
 }
 
+message DesignToken {
+  string value = 1;
+  uint32 uses = 2;
+}
+
+message DesignSystem {
+  repeated DesignToken colors = 1;
+  repeated DesignToken fonts = 2;
+  repeated DesignToken type_sizes = 3;
+  repeated DesignToken spacing = 4;
+  repeated DesignToken radii = 5;
+  repeated DesignToken components = 6;
+  repeated string inconsistencies = 7;
+}
+
+message DesignScreen {
+  string public_id = 1;
+  DesignViewport viewport = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message PermilleRegion {
+  uint32 left = 1;
+  uint32 top = 2;
+  uint32 width = 3;
+  uint32 height = 4;
+}
+
+message DesignComment {
+  string public_id = 1;
+  DesignViewport viewport = 2;
+  optional PermilleRegion region = 3;
+  string body = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message DesignFinding {
+  DesignCheck check = 1;
+  bool blocks = 2;
+  DesignViewport viewport = 3;
+  string element = 4;
+  string detail = 5;
+}
+
+message DesignVersion {
+  string public_id = 1;
+  uint32 option = 2;
+  uint32 number = 3;
+  optional uint32 revises_number = 4;
+  string rationale = 5;
+  repeated DesignGoal improves = 6;
+  string html = 7;
+  string css = 8;
+  bool accessible = 9;
+  repeated DesignFinding findings = 10;
+  repeated DesignScreen screens = 11;
+  repeated DesignComment comments = 12;
+  string issue_title = 13;
+  string issue_body = 14;
+  google.protobuf.Timestamp created_at = 15;
+}
+
+message Design {
+  string page_url = 1;
+  google.protobuf.Timestamp captured_at = 2;
+  DesignSystem system = 3;
+  repeated DesignScreen screens = 4;
+  repeated DesignComment comments = 5;
+  repeated DesignVersion versions = 6;
+  optional LoopRun revision = 7;
+  optional string revised_version_public_id = 8;
+  optional string chosen_version_public_id = 9;
+  uint32 versions_per_option_max = 10;
+}
+
+message InboxRef {
+  InboxKind kind = 1;
+  string id = 2;
+}
+
+message InboxMember {
+  InboxRef item = 1;
+  string title = 2;
+  string subject = 3;
+  string probe = 4;
+  string project_slug = 5;
+  string loop_name = 6;
+  InboxState state = 7;
+  string note = 8;
+  InboxGrade grade = 9;
+  string reason = 10;
+  InboxGrade ruled_grade = 11;
+  InboxGrade chosen_grade = 12;
+  google.protobuf.Timestamp started_at = 13;
+  google.protobuf.Timestamp changed_at = 14;
+  string issue_url = 15;
+}
+
+message InboxRow {
+  string title = 1;
+  bool shares_cause = 2;
+  InboxGrade grade = 3;
+  string reason = 4;
+  google.protobuf.Timestamp started_at = 5;
+  repeated InboxMember members = 6;
+}
+
+message InboxGroup {
+  string key = 1;
+  string name = 2;
+  uint32 suggested = 3;
+  uint32 in_progress = 4;
+  uint32 ready_for_review = 5;
+  repeated uint32 new_by_day = 6;
+  uint32 rows_total = 7;
+  repeated InboxRow rows = 8;
+}
+
 message ListInboxRequest {
   InboxTray tray = 1;
+  string search = 2;
+  string project_slug = 3;
+  InboxKind kind = 4;
+  InboxGrade grade = 5;
+  InboxState state = 6;
+  InboxGrouping grouping = 7;
+  string group = 8;
+  uint32 skip = 9;
 }
 
 message ListInboxResponse {
-  repeated InboxItem items = 1;
-  bool has_more = 2;
+  reserved 1, 2;
+  reserved "items", "has_more";
   uint32 needs_you = 3;
   uint32 in_flight = 4;
   uint32 done = 5;
+  uint32 snoozed = 6;
+  repeated InboxRow act_now = 7;
+  uint32 act_now_total = 8;
+  repeated InboxGroup groups = 9;
+  repeated string project_slugs = 10;
+  repeated InboxKind missing = 11;
+  bool is_cut = 12;
+  bool sentinel_paused = 13;
+}
+
+message CountActNowRequest {}
+
+message CountActNowResponse {
+  uint32 rows = 1;
+  bool is_partial = 2;
+}
+
+message SetInboxGradeRequest {
+  InboxRef item = 1;
+  InboxGrade grade = 2;
+}
+
+message SetInboxGradeResponse {
+  InboxGrade grade = 1;
+  string reason = 2;
+}
+
+message InboxClaim {
+  string text = 1;
+  repeated string source_ids = 2;
+}
+
+message InboxSource {
+  string id = 1;
+  string label = 2;
+  string text = 3;
+  optional string url = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+message InboxRating {
+  SuggestionLevel level = 1;
+  string note = 2;
+}
+
+message InboxSolution {
+  uint32 option = 1;
+  string title = 2;
+  string summary = 3;
+  InboxRating impact = 4;
+  InboxRating scope = 5;
+  InboxRating risk = 6;
+  InboxText text = 7;
+  repeated FixProposal checks = 8;
+}
+
+message InboxText {
+  string title = 1;
+  string body = 2;
+}
+
+message InboxReady {
+  InboxVerb verb = 1;
+  string repository = 2;
+  optional uint64 issue_number = 3;
+  repeated string labels = 4;
+  string ending = 5;
+  optional string digest = 6;
+  optional string fixed_text = 7;
+  string warning = 8;
+}
+
+message InboxChart {
+  string label = 1;
+  repeated ChartPoint points = 2;
+  optional InboxChartLine line = 3;
+}
+
+message InboxChartLine {
+  string label = 1;
+  double value = 2;
+}
+
+message InboxEvent {
+  google.protobuf.Timestamp at = 1;
+  string title = 2;
+  string text = 3;
+  repeated string points = 4;
+  optional string url = 5;
+  bool is_by_person = 6;
+  string email = 7;
+}
+
+message InboxNeighbour {
+  InboxRef item = 1;
+  string title = 2;
+}
+
+message GetInboxItemRequest {
+  InboxRef item = 1;
+}
+
+message GetInboxItemResponse {
+  InboxMember member = 1;
+  string goal = 2;
+  repeated InboxClaim claims = 3;
+  repeated InboxSource sources = 4;
+  repeated InboxSolution solutions = 5;
+  uint32 recommended_option = 6;
+  optional uint32 chosen_option = 7;
+  InboxOrigin origin = 8;
+  oneof start {
+    InboxReady ready = 9;
+    google.protobuf.Empty queued = 10;
+    string blocked_reason = 11;
+  }
+  optional InboxChart chart = 12;
+  string activity = 13;
+  repeated InboxEvent events = 14;
+  bool is_hearted = 15;
+  optional InboxNeighbour previous = 16;
+  optional InboxNeighbour next = 17;
+  optional FixPlan plan = 18;
+  optional InboxFix fix = 19;
+}
+
+message StartInboxItemRequest {
+  InboxRef item = 1;
+  uint32 option = 2;
+  optional InboxText text = 3;
+  optional string digest = 4;
+  optional string design_version_public_id = 5;
+  string solution_title = 6;
+  optional FixPlanEdit plan = 7;
+}
+
+message InboxFiledIssue {
+  uint32 number = 1;
+  string url = 2;
+}
+
+message StartInboxItemResponse {
+  oneof outcome {
+    InboxFiledIssue filed = 1;
+    int64 queued_action_id = 2;
+  }
+}
+
+message ArchiveInboxItemRequest {
+  InboxRef item = 1;
+  InboxArchiveReason reason = 2;
+  string note = 3;
+}
+
+message ArchiveInboxItemResponse {}
+
+message SetInboxHeartRequest {
+  InboxRef item = 1;
+  bool is_hearted = 2;
+}
+
+message SetInboxHeartResponse {}
+
+message SnoozeInboxItemRequest {
+  InboxRef item = 1;
+  uint32 hours = 2;
+}
+
+message SnoozeInboxItemResponse {}
+
+enum FixVerdict {
+  FIX_VERDICT_UNSPECIFIED = 0;
+  FIX_VERDICT_FIXED = 1;
+  FIX_VERDICT_NOT_FIXED = 2;
+  FIX_VERDICT_WORSE = 3;
+  FIX_VERDICT_CANT_TELL = 4;
+}
+
+enum FixStage {
+  FIX_STAGE_UNSPECIFIED = 0;
+  FIX_STAGE_STARTED = 1;
+  FIX_STAGE_MERGED = 2;
+  FIX_STAGE_STUCK = 3;
+  FIX_STAGE_WATCHING = 4;
+  FIX_STAGE_JUDGED = 5;
+}
+
+enum FixComparison {
+  FIX_COMPARISON_UNSPECIFIED = 0;
+  FIX_COMPARISON_ABOVE = 1;
+  FIX_COMPARISON_AT_LEAST = 2;
+  FIX_COMPARISON_BELOW = 3;
+  FIX_COMPARISON_AT_MOST = 4;
+}
+
+enum FixSource {
+  FIX_SOURCE_UNSPECIFIED = 0;
+  FIX_SOURCE_METRICS = 1;
+  FIX_SOURCE_LOGS = 2;
+  FIX_SOURCE_DATABASE = 3;
+}
+
+enum FixRole {
+  FIX_ROLE_UNSPECIFIED = 0;
+  FIX_ROLE_PROBLEM = 1;
+  FIX_ROLE_GUARD = 2;
+  FIX_ROLE_TRAFFIC = 3;
+}
+
+enum FixAnswer {
+  FIX_ANSWER_UNSPECIFIED = 0;
+  FIX_ANSWER_COMMENT = 1;
+  FIX_ANSWER_REOPEN = 2;
+}
+
+message FixProposal {
+  string title = 1;
+  FixSource source = 2;
+  string query = 3;
+  FixComparison comparison = 4;
+  double threshold = 5;
+}
+
+message FixCheck {
+  string title = 1;
+  FixRole role = 2;
+  string source = 3;
+  string query = 4;
+  FixComparison comparison = 5;
+  double threshold = 6;
+  uint32 window_minutes = 7;
+  optional double before = 8;
+}
+
+message FixPlan {
+  string digest = 1;
+  repeated FixCheck checks = 2;
+  uint32 watch_hours = 3;
+  uint32 watch_hours_min = 4;
+  uint32 watch_hours_max = 5;
+  uint32 checks_max = 6;
+  string starts = 7;
+  repeated string notes = 8;
+}
+
+message FixKeptCheck {
+  uint32 position = 1;
+  FixComparison comparison = 2;
+  double threshold = 3;
+}
+
+message FixCheckEdit {
+  oneof check {
+    FixKeptCheck kept = 1;
+    FixProposal added = 2;
+  }
+}
+
+message FixPlanEdit {
+  string digest = 1;
+  repeated FixCheckEdit checks = 2;
+  uint32 watch_hours = 3;
+}
+
+message FixReading {
+  string label = 1;
+  google.protobuf.Timestamp at = 2;
+  oneof outcome {
+    double value = 3;
+    google.protobuf.Empty quiet = 4;
+    string unreadable = 5;
+  }
+}
+
+message FixRow {
+  FixCheck check = 1;
+  optional FixReading before = 2;
+  repeated FixReading readings = 3;
+  FixVerdict verdict = 4;
+}
+
+message FixTried {
+  string solution = 1;
+  FixVerdict verdict = 2;
+  string reason = 3;
+  google.protobuf.Timestamp at = 4;
+}
+
+message FixDecision {
+  FixVerdict verdict = 1;
+  FixVerdict verdict_of_garimpo = 2;
+  string reason = 3;
+  google.protobuf.Timestamp at = 4;
+  bool is_overruled = 5;
+}
+
+message InboxFix {
+  FixStage stage = 1;
+  FixPlan plan = 2;
+  string solution = 3;
+  google.protobuf.Timestamp started_at = 4;
+  optional string pull_request_url = 5;
+  optional uint32 pull_request_number = 6;
+  optional google.protobuf.Timestamp merged_at = 7;
+  optional google.protobuf.Timestamp deployed_at = 8;
+  optional string version = 9;
+  optional google.protobuf.Timestamp next_look_at = 10;
+  bool is_asked = 11;
+  string stuck_reason = 12;
+  optional FixDecision decision = 13;
+  repeated FixRow rows = 14;
+  string roll_back = 15;
+  string comment = 16;
+  bool can_reopen = 17;
+  repeated FixTried tried = 18;
+}
+
+message CheckFixNowRequest {
+  InboxRef item = 1;
+}
+
+message CheckFixNowResponse {}
+
+message OverruleFixRequest {
+  InboxRef item = 1;
+  FixVerdict verdict = 2;
+}
+
+message OverruleFixResponse {}
+
+message AnswerFixIssueRequest {
+  InboxRef item = 1;
+  FixAnswer answer = 2;
+}
+
+message AnswerFixIssueResponse {
+  InboxFiledIssue issue = 1;
 }
 
 message GetProjectLoopsRequest {
@@ -215,6 +819,7 @@ message GetProjectLoopsResponse {
   repeated ContextItem context = 1;
   repeated Loop loops = 2;
   string project_public_id = 3;
+  repeated LoopTemplate templates = 4;
 }
 
 message GetLoopRequest {
@@ -245,6 +850,9 @@ message GetSuggestionResponse {
   bool can_file = 10;
   bool being_started = 11;
   bool start_was_interrupted = 12;
+  optional Design design = 13;
+  repeated SuggestionPage pages = 14;
+  repeated ComparedRow comparison = 15;
 }
 
 message AddContextItemRequest {
@@ -304,6 +912,7 @@ message StartSuggestionRequest {
   uint32 option = 2;
   string issue_title = 3;
   string issue_body = 4;
+  optional string design_version_public_id = 5;
 }
 
 message StartSuggestionResponse {
@@ -325,3 +934,39 @@ message ReflectSuggestionRequest {
 }
 
 message ReflectSuggestionResponse {}
+
+message GetDesignScreenRequest {
+  string suggestion_public_id = 1;
+  string screen_public_id = 2;
+}
+
+message GetDesignScreenResponse {
+  bytes image_webp = 1;
+}
+
+message CommentOnDesignRequest {
+  string suggestion_public_id = 1;
+  optional string version_public_id = 2;
+  DesignViewport viewport = 3;
+  optional PermilleRegion region = 4;
+  string body = 5;
+}
+
+message CommentOnDesignResponse {}
+
+message RemoveDesignCommentRequest {
+  string suggestion_public_id = 1;
+  string comment_public_id = 2;
+}
+
+message RemoveDesignCommentResponse {}
+
+message ReviseDesignRequest {
+  string suggestion_public_id = 1;
+  string version_public_id = 2;
+}
+
+message ReviseDesignResponse {
+  string run_public_id = 1;
+  bool already_open = 2;
+}

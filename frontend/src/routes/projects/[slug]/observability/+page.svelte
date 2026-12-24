@@ -3,7 +3,6 @@
   import { afterNavigate, goto, invalidate, replaceState } from "$app/navigation";
   import { navigating, page } from "$app/state";
   import AnalysisPanel from "$lib/components/analyses/AnalysisPanel.svelte";
-  import CreateInsightDrawer from "$lib/components/performance/CreateInsightDrawer.svelte";
   import PerformanceDashboard from "$lib/components/performance/PerformanceDashboard.svelte";
   import {
     AlertBanner,
@@ -13,19 +12,13 @@
     FormField,
     HiddenInput,
     SectionHeading,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
     TextareaInput,
     type DataTableColumns,
   } from "$lib/components/ui";
-  import {
-    buildAnalysisInsightDraft,
-    type AnalysisInsightDraft,
-    type AnalystInsightView,
-    type ProposedProbeView,
-  } from "$lib/analyses";
   import {
     COMPARATOR_OPTIONS,
     OBSERVABILITY_WINDOW_SECONDS_DEFAULT,
@@ -82,7 +75,6 @@
 
   let localCheckSelection = $state<string | null>(null);
   let retryFailure = $state.raw<{ data: PageData; message: string } | null>(null);
-  let analysisInsightDraft = $state<AnalysisInsightDraft | null>(null);
   let confirmDeleteProbeId = $state<string | null>(null);
 
   type PendingPageMutation =
@@ -93,7 +85,6 @@
   afterNavigate(() => {
     localCheckSelection = null;
     retryFailure = null;
-    analysisInsightDraft = null;
     confirmDeleteProbeId = null;
     activeMutationToken += 1;
     pendingMutation = null;
@@ -213,12 +204,7 @@
   const analysisMessage = $derived(form && "analysisMessage" in form ? form.analysisMessage : null);
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const projectInsightsHref = $derived(`/insights?project=${encodeURIComponent(slug)}`);
-  const insightCheckNames = $derived(
-    readyPerformance ? readyPerformance.checkDurationSeries.map((c) => c.checkName) : [],
-  );
-  const insightMachineNames = $derived(
-    readyPerformance ? readyPerformance.workerUtilisation.map((w) => w.workerName) : [],
-  );
+  const probeReview = $derived(form && "review" in form ? (form.review ?? null) : null);
   const probeError = $derived(form && "probeError" in form ? form.probeError : null);
   const probeSavedMessage = $derived(
     form && "probeSaved" in form && form.probeSaved && "probeMessage" in form
@@ -458,29 +444,6 @@
     await focusProbeEditor();
   }
 
-  async function loadProposedProbe(probe: ProposedProbeView) {
-    if (pendingMutation !== null) {
-      return;
-    }
-    const threshold = probe.kind === "logs" ? null : probe.threshold;
-    confirmDeleteProbeId = null;
-    editingProbeId = "";
-    chosenFeedId = "";
-    probeName = probe.name;
-    probeKind = probe.kind;
-    probeQuery = probe.query;
-    probeComparator = threshold ? threshold.comparator : "";
-    probeThresholdValue = threshold ? String(threshold.value) : "";
-    probeWindowSeconds = String(probe.windowSeconds);
-    probeSeverity = probe.severity;
-    probeEnabled = true;
-    await focusProbeEditor();
-  }
-
-  function trackAnalysisInsight(insight: AnalystInsightView) {
-    analysisInsightDraft = buildAnalysisInsightDraft(insight);
-  }
-
   function resetProbeForm() {
     editingProbeId = "";
     probeName = "";
@@ -643,20 +606,20 @@
                  bg-canvas px-3.5 py-3 md:grid-cols-3"
         >
           <FormField for="suggest-service-feed" label="Services and namespace from">
-            <SelectField id="suggest-service-feed" name="serviceFeed" size="sm">
+            <SelectInput id="suggest-service-feed" name="serviceFeed" size="sm">
               {#each serviceFeeds as feed (feed.publicId)}
                 <option value={feed.publicId}>{feedLabel(feed)}</option>
               {/each}
               <option value="">None</option>
-            </SelectField>
+            </SelectInput>
           </FormField>
           <FormField for="suggest-trace-feed" label="Tempo service from">
-            <SelectField id="suggest-trace-feed" name="traceFeed" size="sm">
+            <SelectInput id="suggest-trace-feed" name="traceFeed" size="sm">
               {#each traceFeeds as feed (feed.publicId)}
                 <option value={feed.publicId}>{feedLabel(feed)}</option>
               {/each}
               <option value="">None</option>
-            </SelectField>
+            </SelectInput>
           </FormField>
           <Button type="submit" variant="secondary" size="sm" disabled={pendingMutation !== null}>
             {pendingMutation === "suggestScope" ? "Suggesting..." : "Suggest scope"}
@@ -767,9 +730,7 @@
         error={analysisError ?? null}
         message={analysisMessage ?? null}
         mapped={data.observability?.enabled ?? false}
-        loadProbeDisabled={pendingMutation !== null}
-        onLoadProbe={(probe) => void loadProposedProbe(probe)}
-        onTrackInsight={trackAnalysisInsight}
+        review={probeReview}
       />
     {/if}
 
@@ -1074,7 +1035,7 @@
           </FormField>
 
           <FormField for="probe-kind" label="Kind">
-            <SelectField
+            <SelectInput
               id="probe-kind"
               name="kind"
               disabled={!canManage}
@@ -1084,11 +1045,11 @@
               {#each PROBE_KIND_OPTIONS as kindOption (kindOption)}
                 <option value={kindOption}>{kindOption}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
 
           <FormField for="probe-feed" label="Feed">
-            <SelectField
+            <SelectInput
               id="probe-feed"
               name="feedPublicId"
               disabled={!canManage || probeFeeds.length === 0}
@@ -1099,7 +1060,7 @@
               {:else}
                 <option value="">No connected feed fits</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
         </div>
 
@@ -1124,7 +1085,7 @@
 
         <div class="grid grid-cols-1 gap-4 md:grid-cols-4">
           <FormField for="probe-comparator" label="Threshold Comparator">
-            <SelectField
+            <SelectInput
               id="probe-comparator"
               name="thresholdComparator"
               disabled={!canManage || probeKind === "logs"}
@@ -1134,7 +1095,7 @@
               {#each COMPARATOR_OPTIONS as comp (comp.value)}
                 <option value={comp.value}>{comp.label}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
 
           <FormField for="probe-threshold-value" label="Threshold Value">
@@ -1165,7 +1126,7 @@
           </FormField>
 
           <FormField for="probe-severity" label="Severity">
-            <SelectField
+            <SelectInput
               id="probe-severity"
               name="severity"
               disabled={!canManage}
@@ -1174,7 +1135,7 @@
               {#each SEVERITY_OPTIONS as sev (sev)}
                 <option value={sev}>{sev}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           </FormField>
         </div>
 
@@ -1224,18 +1185,4 @@
       </form>
     </SurfaceCard>
   </div>
-
-  {#if analysisInsightDraft}
-    <CreateInsightDrawer
-      projectSlug={slug}
-      checkNames={insightCheckNames}
-      machineNames={insightMachineNames}
-      initialMetric={analysisInsightDraft.metric}
-      initialScope={analysisInsightDraft.scope}
-      initialTitle={analysisInsightDraft.title}
-      initialAction={analysisInsightDraft.action}
-      formAction="?/createInsight"
-      onclose={() => (analysisInsightDraft = null)}
-    />
-  {/if}
 </div>

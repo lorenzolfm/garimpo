@@ -480,7 +480,8 @@ jobs:
           deploy_worker=false
           deploy_analyst=false
           if [[ "$status" != "behind" ]]; then
-            worker_inputs='^(worker|runner|artifacts|project_config|proto_build|proto)/'
+            worker_inputs='^(worker|runner|artifacts|json_logging|nix_cache_core'
+            worker_inputs+='|project_config|proto_build|proto)/'
             worker_inputs+="|^($build_files|nix/worker-image\.nix)\$"
             if needs_deploy garimpo-worker apps/garimpo/worker.yaml "$worker_inputs"; then
               deploy_worker=true

@@ -535,7 +535,7 @@ mod tests {
     }
 
     #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-    #[diesel(table_name = counters, check_for_backend(diesel::pg::Pg))]
+    #[diesel(table_name = counters)]
     struct Counter {
         id: i32,
         value: i32,

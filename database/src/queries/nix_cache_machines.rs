@@ -22,7 +22,7 @@ pub const MACHINES_MAX: u16 = 64;
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_cache_machines, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_machines)]
 pub struct Machine {
     pub id: crate::types::NixCacheMachineId,
     pub name: crate::types::WorkerName,
@@ -165,7 +165,7 @@ pub async fn record_path(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::nix_cache_machine_paths, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::nix_cache_machine_paths)]
 pub struct MachinePath {
     #[diesel(embed)]
     pub nar: crate::queries::nix_cache::NixCacheNarRow,

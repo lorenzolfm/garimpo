@@ -1,3 +1,5 @@
+import { assertInvariant } from "$lib/invariant";
+
 export type NavSectionIcon =
   | "overview"
   | "inbox"
@@ -45,12 +47,6 @@ export const EXTERNAL_MODAL_ELEMENTS_MAX = 64;
 
 const LOWERCASE_CHORD_KEY_PATTERN = /^[a-z]$/;
 
-function assertInvariant(condition: boolean, message: string): asserts condition {
-  if (!condition) {
-    throw new Error(`Invariant violation: ${message}`);
-  }
-}
-
 export const NAV_SECTIONS: readonly NavSection[] = [
   {
     href: "/",
@@ -67,8 +63,8 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     icon: "inbox",
     tier: "primary",
     chordKey: "b",
-    keywords: ["loops", "suggestions", "review"],
-    owns: (id: string) => id === "/inbox" || id.startsWith("/suggestions/"),
+    keywords: ["loops", "suggestions", "review", "findings", "insights", "act now"],
+    owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
     href: "/projects",

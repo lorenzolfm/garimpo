@@ -47,6 +47,26 @@ pub mod upload;
 pub mod workstation;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const BUILD: Option<&str> = option_env!("GARIMPO_WORKER_BUILD");
+
+const _: () = assert!(build_is_well_formed(BUILD));
+
+const fn build_is_well_formed(build: Option<&str>) -> bool {
+    let Some(build) = build else {
+        return true;
+    };
+    let mut bytes = build.as_bytes();
+    if bytes.len() < 8 || bytes.len() > 64 {
+        return false;
+    }
+    while let [first, rest @ ..] = bytes {
+        if !first.is_ascii_lowercase() && !first.is_ascii_digit() {
+            return false;
+        }
+        bytes = rest;
+    }
+    true
+}
 
 #[must_use]
 pub fn proto_duration(duration: std::time::Duration) -> prost_types::Duration {
@@ -1253,7 +1273,8 @@ pub fn run(command: &Command, out: &mut impl std::io::Write) -> Result<(), RunEr
             crate::publish::run(args, words, out).map_err(RunError::Publish)?;
         },
         Command::Version => {
-            writeln!(out, "garimpo-worker {VERSION}").map_err(RunError::Write)?;
+            let build = BUILD.map_or_else(String::new, |build| format!(" (build {build})"));
+            writeln!(out, "garimpo-worker {VERSION}{build}").map_err(RunError::Write)?;
         },
         Command::Help => {
             writeln!(out, "{USAGE}").map_err(RunError::Write)?;
@@ -1733,7 +1754,9 @@ mod tests {
     fn writes_expected_command_output() {
         let mut buf = Vec::new();
         assert!(crate::run(&crate::Command::Version, &mut buf).is_ok());
-        assert_eq!(String::from_utf8_lossy(&buf), format!("garimpo-worker {}\n", crate::VERSION));
+        let shown = String::from_utf8_lossy(&buf);
+        assert!(shown.starts_with(&format!("garimpo-worker {}", crate::VERSION)), "{shown}");
+        assert_eq!(shown.contains("(build "), crate::BUILD.is_some(), "{shown}");
 
         buf.clear();
         assert!(crate::run(&crate::Command::Info, &mut buf).is_ok());
@@ -1743,6 +1766,17 @@ mod tests {
         assert!(info.contains(&format!("arch: {}\n", host.arch())));
         assert!(info.contains(&format!("nix_system: {}\n", host.nix_system())));
         assert!(info.contains(&format!("cpu_cores: {}\n", host.cpu_cores())));
+    }
+
+    #[test]
+    fn a_build_id_is_eight_to_sixty_four_lowercase_letters_and_digits() {
+        for build in ["siqjsnab", &"0".repeat(64)] {
+            assert!(crate::build_is_well_formed(Some(build)), "{build}");
+        }
+        for build in ["", "siqjsna", &"0".repeat(65), "SIQJSNAB", "siqjsnab-dirty"] {
+            assert!(!crate::build_is_well_formed(Some(build)), "{build}");
+        }
+        assert!(crate::build_is_well_formed(None));
     }
 
     #[test]

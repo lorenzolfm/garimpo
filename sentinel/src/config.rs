@@ -18,9 +18,13 @@ pub const URL_MAX_LEN: usize = 512;
 pub const RUNBOOK_MAX_CHARS: usize = 1_024;
 pub const REASON_MAX_CHARS: usize = 256;
 pub const MATCHER_VALUE_MAX_LEN: usize = 256;
-pub const OPENED_PER_SWEEP_MAX: u32 = 50;
-pub const OPENED_PER_DAY_MAX: u32 = 200;
-pub const COMMENTS_PER_SWEEP_MAX: u32 = 100;
+pub const EXCLUDED_VALUES_MAX: usize = 64;
+pub const EXCLUDED_LINES_MAX: usize = 32;
+pub const EXCLUDED_LINE_MIN_LEN: usize = 3;
+pub const EXCLUDED_LINE_MAX_LEN: usize = 256;
+pub const SUGGESTIONS_PER_HOUR_MAX: u32 = 50;
+pub const SUGGESTIONS_PER_DAY_MAX: u32 = 200;
+pub const SLOW_WINDOW_MINUTES_MIN: u32 = 60;
 pub const MODEL_CALLS_PER_DAY_MAX: u32 = 200;
 pub const RECURRENCE_HOURS_MIN: u32 = 1;
 pub const RECURRENCE_HOURS_MAX: u32 = 24 * 30;
@@ -37,9 +41,10 @@ pub const SAMPLE_LINES_MAX: u32 = 1_000;
 pub const ACTIVE_MINUTES_MAX: u32 = 7 * 24 * 60;
 pub const LOG_TEMPLATES_MAX: u32 = 20;
 
-const DEFAULT_OPENED_PER_SWEEP: u32 = 3;
-const DEFAULT_OPENED_PER_DAY: u32 = 10;
-const DEFAULT_COMMENTS_PER_SWEEP: u32 = 5;
+const DEFAULT_SUGGESTIONS_PER_HOUR: u32 = 5;
+const DEFAULT_SUGGESTIONS_PER_DAY: u32 = 20;
+const DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR: u32 = 3;
+const DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY: u32 = 10;
 const DEFAULT_MODEL_CALLS_PER_DAY: u32 = 20;
 const DEFAULT_RECURRENCE_HOURS: u32 = 24;
 const DEFAULT_QUIET_HOURS: u32 = 24;
@@ -55,9 +60,10 @@ const DEFAULT_ALERT_SUBJECT_LABELS: [&str; 5] =
     ["service_name", "app", "job", "namespace", "alertname"];
 const DEFAULT_ALERT_IDENTITY_LABELS: [&str; 1] = ["alertname"];
 
-const _: () = assert!(DEFAULT_OPENED_PER_SWEEP <= OPENED_PER_SWEEP_MAX);
-const _: () = assert!(DEFAULT_OPENED_PER_DAY <= OPENED_PER_DAY_MAX);
-const _: () = assert!(DEFAULT_COMMENTS_PER_SWEEP <= COMMENTS_PER_SWEEP_MAX);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR <= DEFAULT_SUGGESTIONS_PER_HOUR);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY <= DEFAULT_SUGGESTIONS_PER_DAY);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_HOUR <= SUGGESTIONS_PER_HOUR_MAX);
+const _: () = assert!(DEFAULT_SUGGESTIONS_PER_DAY <= SUGGESTIONS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_MODEL_CALLS_PER_DAY <= MODEL_CALLS_PER_DAY_MAX);
 const _: () = assert!(DEFAULT_SAMPLE_LINES <= SAMPLE_LINES_MAX);
 const _: () = assert!(DEFAULT_LOG_TEMPLATES <= LOG_TEMPLATES_MAX);
@@ -186,6 +192,134 @@ impl TestProbe {
 
 impl Config {
     #[must_use]
+    pub fn with_changes(&self, changes: &[crate::learn::Change]) -> Self {
+        let mut tuned = self.clone();
+        for change in changes {
+            tuned.apply(change);
+        }
+        tuned
+    }
+
+    fn apply(&mut self, change: &crate::learn::Change) {
+        let mute = |target| Mute { target, reason: change.to_string(), accepted: true };
+        match change {
+            crate::learn::Change::MuteFinding { fingerprint } => {
+                self.mutes.push(mute(MuteTarget::Fingerprint {
+                    fingerprint: *fingerprint,
+                    probe: None,
+                    subject: None,
+                }));
+            },
+            crate::learn::Change::MuteProbe { probe, subject } => {
+                let subject = match subject {
+                    Some(subject) => match SubjectPattern::literal(subject) {
+                        Some(pattern) => Some(pattern),
+                        None => return,
+                    },
+                    None => None,
+                };
+                self.mutes.push(mute(MuteTarget::Probe { probe: probe.clone(), subject }));
+            },
+            crate::learn::Change::Threshold { probe, project: None, dial, to, .. } => {
+                if let Some(current) = self.dial(probe)
+                    && current.moves(change)
+                {
+                    self.set_dial(probe, *dial, *to);
+                }
+            },
+            crate::learn::Change::AddTestProbe { name, project, consecutive_failures } => {
+                let taken = self.probe_names().any(|declared| declared == name)
+                    || self.test_probes.iter().any(|probe| probe.project == *project);
+                if !taken {
+                    self.test_probes.push(TestProbe {
+                        name: name.clone(),
+                        project: project.clone(),
+                        consecutive_failures: *consecutive_failures,
+                    });
+                }
+            },
+            crate::learn::Change::Threshold { project: Some(_), .. }
+            | crate::learn::Change::CapSeverity { .. }
+            | crate::learn::Change::RaiseSeverity { .. }
+            | crate::learn::Change::Snooze { .. } => {},
+        }
+    }
+
+    pub fn probe_names(&self) -> impl Iterator<Item = &ProbeName> {
+        let metrics = self.metric_probes.iter().map(|probe| &probe.name);
+        let logs = self.log_probes.iter().map(|probe| &probe.name);
+        let alerts = self.alert_probes.iter().map(|probe| &probe.name);
+        let tests = self.test_probes.iter().map(|probe| &probe.name);
+        metrics.chain(logs).chain(alerts).chain(tests)
+    }
+
+    #[must_use]
+    pub fn dial(&self, name: &ProbeName) -> Option<crate::learn::Setting> {
+        let metric = self.metric_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+            crate::learn::Setting {
+                dial: crate::learn::Dial::Threshold,
+                comparison: probe.comparison,
+                value: probe.threshold,
+            }
+        });
+        let log = || {
+            self.log_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+                crate::learn::Setting {
+                    dial: crate::learn::Dial::MinCount,
+                    comparison: Comparison::AtLeast,
+                    value: f64::from(probe.min_count),
+                }
+            })
+        };
+        let alert = || {
+            self.alert_probes.iter().find(|probe| probe.name == *name).map(|probe| {
+                crate::learn::Setting {
+                    dial: crate::learn::Dial::MinActiveMinutes,
+                    comparison: Comparison::AtLeast,
+                    value: f64::from(probe.min_active_minutes),
+                }
+            })
+        };
+        metric.or_else(log).or_else(alert)
+    }
+
+    #[must_use]
+    pub fn alert_is_old_enough(
+        &self,
+        finding: &crate::finding::Finding,
+        now: time::OffsetDateTime,
+    ) -> bool {
+        if finding.alert().is_none() {
+            return true;
+        }
+        let Some(setting) = self.dial(finding.probe()) else { return true };
+        finding
+            .evidence()
+            .observed(now)
+            .is_none_or(|minutes| setting.comparison.breaches(minutes, setting.value))
+    }
+
+    fn set_dial(&mut self, name: &ProbeName, dial: crate::learn::Dial, value: f64) {
+        match dial {
+            crate::learn::Dial::Threshold => {
+                for probe in self.metric_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.threshold = value;
+                }
+            },
+            crate::learn::Dial::MinCount => {
+                for probe in self.log_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.min_count = whole(value).unwrap_or(probe.min_count);
+                }
+            },
+            crate::learn::Dial::MinActiveMinutes => {
+                for probe in self.alert_probes.iter_mut().filter(|probe| probe.name == *name) {
+                    probe.min_active_minutes = whole(value).unwrap_or(probe.min_active_minutes);
+                }
+            },
+        }
+    }
+
+    #[must_use]
     pub fn test_probes(&self) -> &[TestProbe] {
         &self.test_probes
     }
@@ -206,6 +340,20 @@ impl Config {
     #[must_use]
     pub fn routes(&self) -> &[Route] {
         &self.routes
+    }
+
+    #[must_use]
+    pub fn cluster_datasource(&self) -> Option<&DatasourceUid> {
+        if let Some(uid) = &self.policy.cluster_datasource_uid {
+            return Some(uid);
+        }
+        let mut uids = self
+            .metric_probes
+            .iter()
+            .filter(|probe| probe.language() == QueryLanguage::Promql)
+            .map(MetricProbe::datasource_uid);
+        let first = uids.next()?;
+        uids.all(|uid| uid == first).then_some(first)
     }
 
     #[must_use]
@@ -239,7 +387,7 @@ impl Config {
     #[must_use]
     pub fn route_for(&self, subject: &crate::finding::Subject) -> ResolvedRoute<'_> {
         for route in &self.routes {
-            if route.subjects.iter().any(|pattern| pattern.matches(subject.as_str())) {
+            if route.matches(subject) {
                 return ResolvedRoute {
                     repo: &route.repo,
                     labels: &route.labels,
@@ -272,6 +420,52 @@ impl Config {
     }
 
     #[must_use]
+    pub fn visibility_for_repo(&self, repo: &Repo) -> RepoVisibility {
+        let declared: Vec<RepoVisibility> = self
+            .routes
+            .iter()
+            .filter(|route| route.repo.same_repository(repo))
+            .map(|route| route.visibility)
+            .chain(
+                self.policy
+                    .default_repo
+                    .same_repository(repo)
+                    .then_some(self.policy.default_visibility),
+            )
+            .collect();
+        let private = !declared.is_empty()
+            && declared.iter().all(|visibility| *visibility == RepoVisibility::Private);
+        if private { RepoVisibility::Private } else { RepoVisibility::Public }
+    }
+
+    #[must_use]
+    pub fn audience(
+        &self,
+        finding: &crate::finding::Finding,
+        repo: &Repo,
+        project: Option<RepoVisibility>,
+    ) -> crate::render::Audience {
+        match project.unwrap_or_else(|| self.visibility_for_repo(repo)) {
+            RepoVisibility::Private => crate::render::Audience::Private,
+            RepoVisibility::Public => {
+                let claimed = match finding.project_repo() {
+                    Some(owner) => owner.same_repository(repo),
+                    None => self
+                        .routes
+                        .iter()
+                        .find(|route| route.matches(finding.subject()))
+                        .is_some_and(|route| route.repo.same_repository(repo)),
+                };
+                if claimed {
+                    crate::render::Audience::Public
+                } else {
+                    crate::render::Audience::PublicUnclaimed
+                }
+            },
+        }
+    }
+
+    #[must_use]
     pub fn repos(&self) -> Vec<&Repo> {
         let mut repos: Vec<&Repo> = std::iter::once(&self.policy.default_repo)
             .chain(self.routes.iter().map(|route| &route.repo))
@@ -293,16 +487,16 @@ pub struct ResolvedRoute<'c> {
 pub struct Policy {
     pub(crate) default_repo: Repo,
     pub(crate) default_evidence: EvidencePolicy,
+    pub(crate) default_visibility: RepoVisibility,
     pub(crate) grafana_url: Option<GrafanaUrl>,
     pub(crate) garimpo_url: Option<GarimpoUrl>,
     pub(crate) min_severity: crate::finding::Severity,
-    pub(crate) max_opened_per_sweep: u32,
-    pub(crate) max_opened_per_day: u32,
-    pub(crate) max_comments_per_sweep: u32,
+    pub(crate) limits: crate::budget::Limits,
     pub(crate) max_model_calls_per_day: u32,
     pub(crate) recurrence_after_hours: u32,
     pub(crate) quiet_after_hours: u32,
     pub(crate) close_on_quiet: bool,
+    pub(crate) cluster_datasource_uid: Option<DatasourceUid>,
 }
 
 impl Policy {
@@ -332,18 +526,8 @@ impl Policy {
     }
 
     #[must_use]
-    pub const fn max_opened_per_sweep(&self) -> u32 {
-        self.max_opened_per_sweep
-    }
-
-    #[must_use]
-    pub const fn max_opened_per_day(&self) -> u32 {
-        self.max_opened_per_day
-    }
-
-    #[must_use]
-    pub const fn max_comments_per_sweep(&self) -> u32 {
-        self.max_comments_per_sweep
+    pub const fn limits(&self) -> crate::budget::Limits {
+        self.limits
     }
 
     #[must_use]
@@ -378,9 +562,20 @@ pub struct Route {
     pub(crate) repo: Repo,
     pub(crate) labels: Vec<GithubLabel>,
     pub(crate) evidence: EvidencePolicy,
+    pub(crate) visibility: RepoVisibility,
 }
 
 impl Route {
+    #[must_use]
+    pub fn matches(&self, subject: &crate::finding::Subject) -> bool {
+        self.subjects.iter().any(|pattern| pattern.matches(subject.as_str()))
+    }
+
+    #[must_use]
+    pub const fn visibility(&self) -> RepoVisibility {
+        self.visibility
+    }
+
     #[must_use]
     pub fn subjects(&self) -> &[SubjectPattern] {
         &self.subjects
@@ -407,6 +602,13 @@ impl Route {
 pub enum EvidencePolicy {
     Templates,
     Raw,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RepoVisibility {
+    Public,
+    Private,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -446,11 +648,39 @@ impl Comparison {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum QueryLanguage {
+    #[default]
+    Promql,
+    Logql,
+}
+
+impl QueryLanguage {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Promql => "promql",
+            Self::Logql => "logql",
+        }
+    }
+
+    #[must_use]
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde calls a skip_serializing_if predicate with a reference"
+    )]
+    pub(crate) const fn is_promql(&self) -> bool {
+        matches!(self, Self::Promql)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct MetricProbe {
     pub(crate) name: ProbeName,
     pub(crate) datasource_uid: DatasourceUid,
-    pub(crate) promql: Query,
+    pub(crate) language: QueryLanguage,
+    pub(crate) query: Query,
     pub(crate) comparison: Comparison,
     pub(crate) threshold: f64,
     pub(crate) identity_labels: Vec<LabelName>,
@@ -472,8 +702,13 @@ impl MetricProbe {
     }
 
     #[must_use]
-    pub const fn promql(&self) -> &Query {
-        &self.promql
+    pub const fn language(&self) -> QueryLanguage {
+        self.language
+    }
+
+    #[must_use]
+    pub const fn query(&self) -> &Query {
+        &self.query
     }
 
     #[must_use]
@@ -517,6 +752,7 @@ pub struct LogProbe {
     pub(crate) name: ProbeName,
     pub(crate) datasource_uid: DatasourceUid,
     pub(crate) selector: StreamSelector,
+    pub(crate) exclude: Vec<ExcludedLine>,
     pub(crate) levels: Vec<LogLevel>,
     pub(crate) subject_label: LabelName,
     pub(crate) window_minutes: u32,
@@ -552,6 +788,7 @@ impl LogProbe {
             name,
             datasource_uid,
             selector,
+            exclude: Vec::new(),
             levels,
             subject_label,
             window_minutes: clamped_window,
@@ -581,6 +818,11 @@ impl LogProbe {
     }
 
     #[must_use]
+    pub fn exclude(&self) -> &[ExcludedLine] {
+        &self.exclude
+    }
+
+    #[must_use]
     pub fn levels(&self) -> &[LogLevel] {
         &self.levels
     }
@@ -588,6 +830,11 @@ impl LogProbe {
     #[must_use]
     pub const fn subject_label(&self) -> &LabelName {
         &self.subject_label
+    }
+
+    #[must_use]
+    pub const fn is_slow(&self) -> bool {
+        self.window_minutes >= SLOW_WINDOW_MINUTES_MIN
     }
 
     #[must_use]
@@ -635,6 +882,7 @@ impl LogProbe {
 pub struct AlertProbe {
     pub(crate) name: ProbeName,
     pub(crate) matchers: Vec<(LabelName, String)>,
+    pub(crate) exclude: Vec<(LabelName, Vec<String>)>,
     pub(crate) min_active_minutes: u32,
     pub(crate) identity_labels: Vec<LabelName>,
     pub(crate) subject_labels: Vec<LabelName>,
@@ -650,6 +898,21 @@ impl AlertProbe {
     #[must_use]
     pub fn matchers(&self) -> &[(LabelName, String)] {
         &self.matchers
+    }
+
+    #[must_use]
+    pub fn exclude(&self) -> &[(LabelName, Vec<String>)] {
+        &self.exclude
+    }
+
+    #[must_use]
+    pub fn watches(&self, labels: &std::collections::BTreeMap<String, String>) -> bool {
+        let matched =
+            self.matchers.iter().all(|(name, value)| labels.get(name.as_str()) == Some(value));
+        let excluded = self.exclude.iter().any(|(name, values)| {
+            labels.get(name.as_str()).is_some_and(|value| values.contains(value))
+        });
+        matched && !excluded
     }
 
     #[must_use]
@@ -692,11 +955,17 @@ pub struct Mute {
     #[serde(flatten)]
     pub(crate) target: MuteTarget,
     pub(crate) reason: String,
+    #[serde(skip)]
+    pub(crate) accepted: bool,
 }
 
 impl Mute {
     #[must_use]
     pub fn matches(&self, finding: &crate::finding::Finding) -> bool {
+        let by_probe = matches!(self.target, MuteTarget::Probe { .. });
+        if self.accepted && by_probe && finding.project_slug().is_some() {
+            return false;
+        }
         self.matches_parts(finding.fingerprint(), finding.probe(), finding.subject())
     }
 
@@ -732,13 +1001,44 @@ impl Mute {
     pub fn reason(&self) -> &str {
         &self.reason
     }
+
+    #[must_use]
+    pub const fn is_accepted_change(&self) -> bool {
+        self.accepted
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct ProbeName(String);
 
+pub const FLAKY_TESTS_PROBE: &str = "flaky-tests";
+pub const WEEKLY_DIGEST_PROBE: &str = "weekly-digest";
+const BUILT_IN_PROBES: [&str; 2] = [FLAKY_TESTS_PROBE, WEEKLY_DIGEST_PROBE];
+
+impl<'de> serde::Deserialize<'de> for ProbeName {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Self::parse(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 impl ProbeName {
+    #[must_use]
+    pub fn flaky_tests() -> Self {
+        Self(FLAKY_TESTS_PROBE.to_owned())
+    }
+
+    #[must_use]
+    pub fn weekly_digest() -> Self {
+        Self(WEEKLY_DIGEST_PROBE.to_owned())
+    }
+
+    #[must_use]
+    pub fn is_built_in(&self) -> bool {
+        BUILT_IN_PROBES.contains(&self.as_str())
+    }
+
     pub fn parse(value: &str) -> Result<Self, &'static str> {
         let bytes = value.as_bytes();
         if bytes.is_empty() || bytes.len() > PROBE_NAME_MAX_LEN {
@@ -934,6 +1234,30 @@ impl LogLevel {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct ExcludedLine(String);
+
+impl ExcludedLine {
+    pub fn parse(value: &str) -> Result<Self, &'static str> {
+        if value.len() < EXCLUDED_LINE_MIN_LEN || value.len() > EXCLUDED_LINE_MAX_LEN {
+            return Err("an excluded log text is 3..=256 bytes");
+        }
+        if value.trim() != value {
+            return Err("an excluded log text has no leading or trailing space");
+        }
+        if value.chars().any(char::is_control) {
+            return Err("an excluded log text holds no control characters");
+        }
+        Ok(Self(value.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 pub struct Repo {
     owner: String,
@@ -1052,6 +1376,10 @@ impl SubjectPattern {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    fn literal(value: &str) -> Option<Self> {
+        Self::parse(value).ok().filter(|_| !value.contains('*'))
     }
 
     #[must_use]
@@ -1219,7 +1547,10 @@ impl TitleTemplate {
                 break;
             };
             match &after[1..close] {
-                "value" => filled.push_str(&format_value(value)),
+                "value" => {
+                    let counts = after[close + 1..].starts_with(" time");
+                    filled.push_str(&rounded(value, counts));
+                },
                 "subject" => filled.push_str(subject.as_str()),
                 name => filled.push_str(labels.get(name).map_or("", String::as_str)),
             }
@@ -1230,12 +1561,40 @@ impl TitleTemplate {
     }
 }
 
+fn whole(value: f64) -> Option<u32> {
+    format!("{value:.0}").parse().ok()
+}
+
+#[must_use]
+pub fn can_mute_subject(subject: &crate::finding::Subject) -> bool {
+    SubjectPattern::literal(subject.as_str()).is_some()
+}
+
 #[must_use]
 pub fn format_value(value: f64) -> String {
     if !value.is_finite() {
         return value.to_string();
     }
     let shown = format!("{value:.3}");
+    let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
+}
+
+#[must_use]
+pub fn rounded(value: f64, counts: bool) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let size = value.abs();
+    let shown = if size >= 100.0 || (counts && size >= 1.0) {
+        return format!("{value:.0}");
+    } else if size >= 1.0 {
+        format!("{value:.1}")
+    } else if size >= 0.1 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.3}")
+    };
     let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
 }
@@ -1271,16 +1630,19 @@ struct RawTestProbe {
 struct RawPolicy {
     default_repo: String,
     default_evidence: Option<EvidencePolicy>,
+    default_visibility: Option<RepoVisibility>,
     grafana_url: Option<String>,
     garimpo_url: Option<String>,
     min_severity: Option<String>,
-    max_opened_per_sweep: Option<u32>,
-    max_opened_per_day: Option<u32>,
-    max_comments_per_sweep: Option<u32>,
+    max_suggestions_per_hour: Option<u32>,
+    max_suggestions_per_day: Option<u32>,
+    max_suggestions_per_repo_per_hour: Option<u32>,
+    max_suggestions_per_repo_per_day: Option<u32>,
     max_model_calls_per_day: Option<u32>,
     recurrence_after_hours: Option<u32>,
     quiet_after_hours: Option<u32>,
     close_on_quiet: Option<bool>,
+    cluster_datasource_uid: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1291,6 +1653,7 @@ struct RawRoute {
     #[serde(default)]
     labels: Vec<String>,
     evidence: Option<EvidencePolicy>,
+    visibility: Option<RepoVisibility>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1298,7 +1661,8 @@ struct RawRoute {
 struct RawMetricProbe {
     name: String,
     datasource_uid: String,
-    promql: String,
+    promql: Option<String>,
+    logql: Option<String>,
     op: Comparison,
     threshold: f64,
     #[serde(default)]
@@ -1315,6 +1679,8 @@ struct RawLogProbe {
     name: String,
     datasource_uid: String,
     selector: String,
+    #[serde(default)]
+    exclude: Vec<String>,
     levels: Option<Vec<String>>,
     subject_label: Option<String>,
     window_minutes: Option<u32>,
@@ -1333,6 +1699,8 @@ struct RawAlertProbe {
     name: String,
     #[serde(default)]
     matchers: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    exclude: std::collections::BTreeMap<String, Vec<String>>,
     min_active_minutes: Option<u32>,
     identity_labels: Option<Vec<String>>,
     subject_labels: Option<Vec<String>>,
@@ -1551,6 +1919,12 @@ impl Errors {
         }
         let mut seen_names: Vec<&ProbeName> = Vec::with_capacity(declared_names.len());
         for name in &declared_names {
+            if name.is_built_in() {
+                self.list.push(ValidationError::Invalid {
+                    path: "probes.name".to_owned(),
+                    reason: "a probe can't take the name of a built-in probe",
+                });
+            }
             if seen_names.contains(&name) {
                 self.list.push(ValidationError::Duplicate {
                     path: "probes.name".to_owned(),
@@ -1583,27 +1957,36 @@ impl Errors {
             None => None,
         };
         let min_severity = self.severity("sentinel.min_severity", raw.min_severity.as_deref());
-        let max_opened_per_sweep = self.bounded(
-            "sentinel.max_opened_per_sweep",
-            raw.max_opened_per_sweep,
-            DEFAULT_OPENED_PER_SWEEP,
-            0,
-            OPENED_PER_SWEEP_MAX,
-        );
-        let max_opened_per_day = self.bounded(
-            "sentinel.max_opened_per_day",
-            raw.max_opened_per_day,
-            DEFAULT_OPENED_PER_DAY,
-            0,
-            OPENED_PER_DAY_MAX,
-        );
-        let max_comments_per_sweep = self.bounded(
-            "sentinel.max_comments_per_sweep",
-            raw.max_comments_per_sweep,
-            DEFAULT_COMMENTS_PER_SWEEP,
-            0,
-            COMMENTS_PER_SWEEP_MAX,
-        );
+        let limits = crate::budget::Limits {
+            per_hour: self.bounded(
+                "sentinel.max_suggestions_per_hour",
+                raw.max_suggestions_per_hour,
+                DEFAULT_SUGGESTIONS_PER_HOUR,
+                0,
+                SUGGESTIONS_PER_HOUR_MAX,
+            ),
+            per_day: self.bounded(
+                "sentinel.max_suggestions_per_day",
+                raw.max_suggestions_per_day,
+                DEFAULT_SUGGESTIONS_PER_DAY,
+                0,
+                SUGGESTIONS_PER_DAY_MAX,
+            ),
+            per_repo_per_hour: self.bounded(
+                "sentinel.max_suggestions_per_repo_per_hour",
+                raw.max_suggestions_per_repo_per_hour,
+                DEFAULT_SUGGESTIONS_PER_REPO_PER_HOUR,
+                0,
+                SUGGESTIONS_PER_HOUR_MAX,
+            ),
+            per_repo_per_day: self.bounded(
+                "sentinel.max_suggestions_per_repo_per_day",
+                raw.max_suggestions_per_repo_per_day,
+                DEFAULT_SUGGESTIONS_PER_REPO_PER_DAY,
+                0,
+                SUGGESTIONS_PER_DAY_MAX,
+            ),
+        };
         let max_model_calls_per_day = self.bounded(
             "sentinel.max_model_calls_per_day",
             raw.max_model_calls_per_day,
@@ -1626,19 +2009,22 @@ impl Errors {
             QUIET_HOURS_MAX,
         );
         let close_on_quiet = raw.close_on_quiet.unwrap_or(false);
+        let cluster_datasource_uid = raw.cluster_datasource_uid.as_deref().and_then(|uid| {
+            self.check(|| "sentinel.cluster_datasource_uid".to_owned(), DatasourceUid::parse(uid))
+        });
         Some(Policy {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
+            default_visibility: raw.default_visibility.unwrap_or(RepoVisibility::Public),
             grafana_url,
             garimpo_url,
             min_severity,
-            max_opened_per_sweep,
-            max_opened_per_day,
-            max_comments_per_sweep,
+            limits,
             max_model_calls_per_day,
             recurrence_after_hours,
             quiet_after_hours,
             close_on_quiet,
+            cluster_datasource_uid,
         })
     }
 
@@ -1676,7 +2062,92 @@ impl Errors {
             repo: repo?,
             labels,
             evidence: raw.evidence.unwrap_or(EvidencePolicy::Templates),
+            visibility: raw.visibility.unwrap_or(RepoVisibility::Public),
         })
+    }
+
+    fn metric_query(
+        &mut self,
+        path: &str,
+        promql: Option<&str>,
+        logql: Option<&str>,
+    ) -> Option<(QueryLanguage, Query)> {
+        let (language, text) = match (promql, logql) {
+            (Some(text), None) => (QueryLanguage::Promql, text),
+            (None, Some(text)) => (QueryLanguage::Logql, text),
+            (None, None) | (Some(_), Some(_)) => {
+                self.list.push(ValidationError::Invalid {
+                    path: format!("{path}.promql"),
+                    reason: "a metric probe has either promql or logql",
+                });
+                return None;
+            },
+        };
+        let query = self.check(|| format!("{path}.{}", language.as_str()), Query::parse(text))?;
+        Some((language, query))
+    }
+
+    fn excluded_labels(
+        &mut self,
+        path: &str,
+        raw: &std::collections::BTreeMap<String, Vec<String>>,
+    ) -> Vec<(LabelName, Vec<String>)> {
+        self.count(path, raw.len(), MATCHERS_MAX);
+        let mut excluded = Vec::with_capacity(raw.len().min(MATCHERS_MAX));
+        for (key, values) in raw.iter().take(MATCHERS_MAX) {
+            let path = format!("{path}.{key}");
+            self.count(&path, values.len(), EXCLUDED_VALUES_MAX);
+            let label = self.check(|| path.clone(), LabelName::parse(key));
+            let mut kept: Vec<String> = Vec::with_capacity(values.len().min(EXCLUDED_VALUES_MAX));
+            for (index, value) in values.iter().take(EXCLUDED_VALUES_MAX).enumerate() {
+                if value.trim().is_empty()
+                    || value.len() > MATCHER_VALUE_MAX_LEN
+                    || value.chars().any(char::is_control)
+                {
+                    self.list.push(ValidationError::Invalid {
+                        path: format!("{path}[{index}]"),
+                        reason: "an excluded value is 1..=256 bytes with no control characters",
+                    });
+                } else if kept.contains(value) {
+                    self.list.push(ValidationError::Duplicate {
+                        path: format!("{path}[{index}]"),
+                        value: value.clone(),
+                    });
+                } else {
+                    kept.push(value.clone());
+                }
+            }
+            if values.is_empty() {
+                self.list.push(ValidationError::Invalid {
+                    path: path.clone(),
+                    reason: "an excluded label lists at least one value",
+                });
+            }
+            if let Some(label) = label {
+                excluded.push((label, kept));
+            }
+        }
+        excluded
+    }
+
+    fn excluded_lines(&mut self, path: &str, raw: &[String]) -> Vec<ExcludedLine> {
+        self.count(path, raw.len(), EXCLUDED_LINES_MAX);
+        let mut excluded: Vec<ExcludedLine> = Vec::with_capacity(raw.len().min(EXCLUDED_LINES_MAX));
+        for (index, value) in raw.iter().take(EXCLUDED_LINES_MAX).enumerate() {
+            let Some(line) = self.check(|| format!("{path}[{index}]"), ExcludedLine::parse(value))
+            else {
+                continue;
+            };
+            if excluded.contains(&line) {
+                self.list.push(ValidationError::Duplicate {
+                    path: format!("{path}[{index}]"),
+                    value: value.clone(),
+                });
+                continue;
+            }
+            excluded.push(line);
+        }
+        excluded
     }
 
     fn metric_probe(
@@ -1692,7 +2163,7 @@ impl Errors {
         }
         let datasource_uid = self
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
-        let promql = self.check(|| format!("{path}.promql"), Query::parse(&raw.promql));
+        let query = self.metric_query(&path, raw.promql.as_deref(), raw.logql.as_deref());
         if !raw.threshold.is_finite() {
             self.list.push(ValidationError::Invalid {
                 path: format!("{path}.threshold"),
@@ -1709,10 +2180,12 @@ impl Errors {
         let severity = self.severity(&format!("{path}.severity"), raw.severity.as_deref());
         let title = self.check(|| format!("{path}.title"), TitleTemplate::parse(&raw.title));
         let runbook = self.text(&format!("{path}.runbook"), raw.runbook, RUNBOOK_MAX_CHARS);
+        let (language, query) = query?;
         Some(MetricProbe {
             name: name?,
             datasource_uid: datasource_uid?,
-            promql: promql?,
+            language,
+            query,
             comparison: raw.op,
             threshold: if raw.threshold.is_finite() { raw.threshold } else { return None },
             identity_labels,
@@ -1738,6 +2211,7 @@ impl Errors {
             .check(|| format!("{path}.datasource_uid"), DatasourceUid::parse(&raw.datasource_uid));
         let selector =
             self.check(|| format!("{path}.selector"), StreamSelector::parse(&raw.selector));
+        let exclude = self.excluded_lines(&format!("{path}.exclude"), &raw.exclude);
         let raw_levels = raw
             .levels
             .unwrap_or_else(|| DEFAULT_LEVELS.iter().map(|level| (*level).to_owned()).collect());
@@ -1816,6 +2290,7 @@ impl Errors {
             name: name?,
             datasource_uid: datasource_uid?,
             selector: selector?,
+            exclude,
             levels,
             subject_label: subject_label?,
             window_minutes,
@@ -1855,6 +2330,7 @@ impl Errors {
                 matchers.push((label, value.clone()));
             }
         }
+        let exclude = self.excluded_labels(&format!("{path}.exclude"), &raw.exclude);
         let min_active_minutes = self.bounded(
             &format!("{path}.min_active_minutes"),
             raw.min_active_minutes,
@@ -1883,6 +2359,7 @@ impl Errors {
         Some(AlertProbe {
             name: name?,
             matchers,
+            exclude,
             min_active_minutes,
             identity_labels,
             subject_labels,
@@ -1916,7 +2393,7 @@ impl Errors {
         };
         let probe = match raw.probe.as_deref() {
             Some(name) => match self.check(|| format!("{path}.probe"), ProbeName::parse(name)) {
-                Some(parsed) if probes.contains(&parsed) => Some(parsed),
+                Some(parsed) if parsed.is_built_in() || probes.contains(&parsed) => Some(parsed),
                 Some(_) => {
                     self.list.push(ValidationError::Invalid {
                         path: format!("{path}.probe"),
@@ -1953,6 +2430,6 @@ impl Errors {
             (None, Some(probe)) => MuteTarget::Probe { probe, subject },
             (None, None) => unreachable!("has_target proved fingerprint or probe is Some"),
         };
-        Some(Mute { target, reason })
+        Some(Mute { target, reason, accepted: false })
     }
 }

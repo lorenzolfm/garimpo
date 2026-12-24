@@ -1,5 +1,6 @@
 <script lang="ts">
   import Timestamp from "$lib/components/Timestamp.svelte";
+  import RunPriorityBadge from "$lib/components/RunPriorityBadge.svelte";
   import { SectionHeading, StatusBadge, SurfaceCard } from "$lib/components/ui";
   import { signalKindLabel, signalKindTone } from "$lib/insights";
   import { runStateLabel } from "$lib/labels";
@@ -8,7 +9,7 @@
     slotStatusTone,
     type BriefingViewState,
   } from "$lib/morning-briefing";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
 
   interface Props {
     state: BriefingViewState;
@@ -225,9 +226,26 @@
             <StatusBadge
               size="sm"
               live={false}
-              tone={active.pendingCount > 0 ? "warning" : "neutral"}
-              label={`${active.pendingCount} queued`}
+              tone={active.waitingCount > 0 ? "warning" : "neutral"}
+              label={`${active.waitingCount} waiting`}
             />
+            <StatusBadge
+              size="sm"
+              live={false}
+              tone={active.pendingCount > 0 ? "warning" : "neutral"}
+              label={`${active.pendingCount} pending`}
+            />
+            <a
+              href="/runs?state=held"
+              class="inline-flex rounded-full transition-opacity hover:opacity-85"
+            >
+              <StatusBadge
+                size="sm"
+                live={false}
+                tone={active.held.count > 0 ? "warning" : "neutral"}
+                label={`${heldRunCountLabel(active.held)} held`}
+              />
+            </a>
           </div>
 
           {#if active.items.length === 0}
@@ -251,12 +269,15 @@
                         {run.shortRef} · {shortSha(run.headSha)}
                       </p>
                     </div>
-                    <StatusBadge
-                      size="sm"
-                      live={false}
-                      tone={stateTone(run.state)}
-                      label={runStateLabel(run.state)}
-                    />
+                    <div class="flex shrink-0 flex-wrap items-center justify-end gap-1.5">
+                      <RunPriorityBadge {run} />
+                      <StatusBadge
+                        size="sm"
+                        live={false}
+                        tone={stateTone(run.state)}
+                        label={runStateLabel(run.state)}
+                      />
+                    </div>
                   </a>
                 </li>
               {/each}

@@ -133,6 +133,13 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         Err(tonic::Status::unimplemented("unused"))
     }
 
+    async fn list_cache_machines(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::ListCacheMachinesRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::ListCacheMachinesResponse>, tonic::Status> {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
     async fn update_worker(
         &self,
         _request: tonic::Request<garimpo_cli::proto::UpdateWorkerRequest>,
@@ -175,6 +182,7 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             }],
         }))
     }

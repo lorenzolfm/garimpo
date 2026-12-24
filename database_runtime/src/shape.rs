@@ -3,6 +3,11 @@ impl<T: diesel::Selectable<diesel::pg::Pg>> crate::connection::sealed::Shape
 {
 }
 
+impl<T: diesel::Selectable<diesel::pg::Pg>, V: crate::connection::sealed::Shape>
+    crate::connection::sealed::Shape for (diesel::dsl::AsSelect<T, diesel::pg::Pg>, V)
+{
+}
+
 impl<T: crate::connection::sealed::Shape> crate::connection::sealed::Shape
     for diesel::sql_types::Nullable<T>
 {
@@ -24,6 +29,7 @@ shapes_of_one_value!(
     diesel::sql_types::Date,
     diesel::sql_types::Timestamp,
     diesel::sql_types::Timestamptz,
+    diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>,
     diesel::sql_types::Array<diesel::sql_types::Timestamptz>,
     diesel::sql_types::Uuid
 );

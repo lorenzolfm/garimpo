@@ -1,16 +1,19 @@
 <script lang="ts">
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
   import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import { normalizeDefaultBranch } from "$lib/projects";
   import {
-    computeHorizontalScrollFades,
     isProjectTabActive,
     PROJECT_TABS,
     projectTabHref,
     resolveTabScrollBehavior,
     scrollToProjectTab,
-    type HorizontalScrollFades,
   } from "$lib/project-tabs";
+  import { horizontalScrollFades, NO_SCROLL_FADES } from "$lib/scroll-fades";
   import type { LayoutProps } from "./$types";
 
   let { data, children }: LayoutProps = $props();
@@ -18,21 +21,33 @@
   const routeId = $derived(page.route.id);
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
+  const defaultBranch = $derived(normalizeDefaultBranch(data.project.defaultBranch));
+  const canDispatch = $derived(data.project.enabled && data.project.appVisible);
+  const dispatchProject = $derived<DispatchRunProject>({
+    id: data.project.id,
+    slug,
+    repository: data.project.repository,
+    defaultBranch,
+  });
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
-  let scrollFades = $state<HorizontalScrollFades>({ showStartFade: false, showEndFade: false });
+  let scrollFades = $state.raw(NO_SCROLL_FADES);
   let hasScrolledInitialTab = false;
+  let dispatchModalOpen = $state(false);
+  let dispatchSubmitting = $state(false);
+
+  $effect(() => {
+    void slug;
+    dispatchModalOpen = false;
+    dispatchSubmitting = false;
+  });
 
   function updateScrollFades() {
     if (!tabRail) {
-      scrollFades = { showStartFade: false, showEndFade: false };
+      scrollFades = NO_SCROLL_FADES;
       return;
     }
-    scrollFades = computeHorizontalScrollFades({
-      scrollLeft: tabRail.scrollLeft,
-      clientWidth: tabRail.clientWidth,
-      scrollWidth: tabRail.scrollWidth,
-    });
+    scrollFades = horizontalScrollFades(tabRail);
   }
 
   $effect(() => {
@@ -117,6 +132,9 @@
           {#if data.project.mode === "shadow"}
             <StatusBadge tone="info" label="Shadow" size="sm" live={false} />
           {/if}
+          {#if data.project.holdBotPullRequests}
+            <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
+          {/if}
         </div>
         <p class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
           <a
@@ -134,7 +152,20 @@
         </p>
       </div>
 
-      <div class="grid w-full grid-cols-3 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+      <div class="grid w-full grid-cols-2 gap-2 sm:flex sm:w-auto sm:flex-wrap sm:items-center">
+        <Button
+          type="button"
+          variant="primary"
+          size="sm"
+          class="min-h-9"
+          disabled={dispatchSubmitting || !canDispatch}
+          aria-label={`Run now for ${slug}`}
+          onclick={() => {
+            dispatchModalOpen = true;
+          }}
+        >
+          Run now
+        </Button>
         <Button
           href={`/runs?project=${encodeURIComponent(slug)}`}
           variant="secondary"
@@ -232,3 +263,25 @@
 
   {@render children()}
 </div>
+
+<DispatchRunModal
+  open={dispatchModalOpen}
+  project={dispatchProject}
+  initialBranch={defaultBranch}
+  initialSha=""
+  action={`/projects/${encodeURIComponent(slug)}?/run`}
+  submitting={dispatchSubmitting}
+  onSubmitStart={() => {
+    if (dispatchSubmitting || !canDispatch) {
+      return false;
+    }
+    dispatchSubmitting = true;
+    return true;
+  }}
+  onSubmitEnd={() => {
+    dispatchSubmitting = false;
+  }}
+  onClose={() => {
+    dispatchModalOpen = false;
+  }}
+/>

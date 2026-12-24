@@ -168,6 +168,87 @@ struct HistogramPoint {
     bounds: Vec<f64>,
 }
 
+fn assert_sentinel_metrics(exported: &opentelemetry_sdk::metrics::data::ResourceMetrics) {
+    let mut sweeps = u64_counter_points(exported, features::metrics::SENTINEL_SWEEPS);
+    sweeps.sort();
+    let sweep = |trigger, result| {
+        let labels = [
+            (features::metrics::ATTR_SENTINEL_TRIGGER, trigger),
+            (features::metrics::ATTR_SENTINEL_RESULT, result),
+        ];
+        (bt(&labels), 1)
+    };
+    assert_eq!(sweeps, [sweep("schedule", "finished"), sweep("person", "paused")]);
+    assert_eq!(
+        u64_counter_points(exported, features::metrics::SENTINEL_PROBE_FAILURES),
+        [(bt(&[]), 2)]
+    );
+    assert_eq!(
+        u64_counter_points(exported, features::metrics::SENTINEL_BUDGET_REFUSALS),
+        [(bt(&[(features::metrics::ATTR_SENTINEL_BUDGET, "hour")]), 3)]
+    );
+    let findings = u64_gauge_points(exported, features::metrics::SENTINEL_FINDINGS);
+    assert_eq!(findings.len(), 6);
+    assert!(findings.iter().all(|(_, count)| *count == 0), "{findings:?}");
+    for gauge in [
+        features::metrics::SENTINEL_SUGGESTIONS_WAITING,
+        features::metrics::SENTINEL_SUGGESTIONS_LAST_DAY,
+        features::metrics::SENTINEL_PAUSED,
+    ] {
+        assert_eq!(u64_gauge_points(exported, gauge), [(bt(&[]), 0)], "{gauge}");
+    }
+    let labelled = |gauge, label, counts: &[(&str, u64)]| {
+        let mut points = u64_gauge_points(exported, gauge);
+        points.sort();
+        let expected: Vec<_> =
+            counts.iter().map(|(value, count)| (bt(&[(label, value)]), *count)).collect();
+        assert_eq!(points, expected, "{gauge}");
+    };
+    labelled(
+        features::metrics::SENTINEL_OUTCOMES,
+        features::metrics::ATTR_SENTINEL_OUTCOME,
+        &[("acted", 3), ("dismissed", 1), ("ignored", 0), ("undecided", 1)],
+    );
+    labelled(
+        features::metrics::SENTINEL_FIXES,
+        features::metrics::ATTR_SENTINEL_FIX,
+        &[("gone", 2), ("reduced", 0), ("too_early", 0), ("unchanged", 1), ("unknown", 0)],
+    );
+    for (gauge, expected) in [
+        (features::metrics::SENTINEL_PRECISION, 0.75),
+        (features::metrics::SENTINEL_TIME_TO_ACTION, 5_400.0),
+    ] {
+        assert_eq!(f64_gauge_points(exported, gauge), [(bt(&[]), expected)], "{gauge}");
+    }
+}
+
+async fn store_scorecard(pool: &database::Pool) {
+    let until = pool.now().get();
+    let scorecard = sentinel::learn::Scorecard {
+        since: until - sentinel::learn::WINDOW,
+        until,
+        first_raised: Some(until - time::Duration::DAY),
+        total: sentinel::learn::Tallies {
+            raised: 5,
+            acted: 3,
+            dismissed: 1,
+            ignored: 0,
+            undecided: 1,
+        },
+        minutes_to_action: Some(90),
+        fixes: sentinel::learn::Fixes { gone: 2, unchanged: 1, ..Default::default() },
+        probes: Vec::new(),
+        regrades: sentinel::learn::Regrades::default(),
+        opinions: sentinel::learn::Opinions::default(),
+    };
+    let stored = serde_json::to_value(&scorecard).unwrap();
+    pool.write(async move |connection| {
+        database::queries::sentinel_learning::set_scorecard(connection, &stored).await
+    })
+    .await
+    .unwrap();
+}
+
 fn f64_histogram_points(
     exported: &opentelemetry_sdk::metrics::data::ResourceMetrics,
     name: &str,
@@ -415,9 +496,26 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
         assert_eq!(sweeper.sweep().await.unwrap().recovered, recovered);
     }
 
+    let refused = features::sentinel::SweepSummary {
+        findings_observed: 4,
+        probe_failures: 2,
+        tally: sentinel::triage::Tally::default(),
+        refusals: std::collections::BTreeMap::from([("hour", 3)]),
+        slow: false,
+        actions: Vec::new(),
+    };
+    for (trigger, outcome) in [
+        (features::sentinel::Trigger::Schedule, Ok(refused)),
+        (features::sentinel::Trigger::Person, Err(features::sentinel::SweepError::Paused)),
+    ] {
+        features::metrics::record_sentinel_sweep(trigger, &outcome);
+    }
+
+    store_scorecard(&pool).await;
     let mut gauges = features::metrics::DomainGauges::new();
     features::metrics::sample_domain_gauges(&pool, &mut gauges).await.unwrap();
     let while_queued = latest_resource_metrics(&meters, &exporter);
+    assert_sentinel_metrics(&while_queued);
     let queued_jobs = u64_gauge_points(&while_queued, features::metrics::JOBS);
     assert_eq!(
         queued_jobs,
@@ -2297,6 +2395,61 @@ fn f64_gauge_points(
                 .collect::<Vec<_>>()
         })
         .collect()
+}
+
+#[test]
+fn delivery_gauges_export_the_last_readings_and_nothing_once_the_leader_is_gone() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let queued = |slug: &str, lane: &str, value: f64| features::delivery::Reading {
+        metric: features::delivery::JOB_QUEUED_OLDEST,
+        labels: vec![
+            (features::metrics::ATTR_PROJECT_SLUG, slug.to_owned()),
+            (features::delivery::ATTR_JOB_LANE, lane.to_owned()),
+        ],
+        value,
+    };
+    let failures = features::delivery::Reading {
+        metric: features::delivery::JOB_NETWORK_FAILURES,
+        labels: vec![(features::metrics::ATTR_PROJECT_SLUG, "despesas".to_owned())],
+        value: 2.0,
+    };
+    let point = |slug: &str, lane: &str, value: f64| {
+        let labels = [
+            (features::metrics::ATTR_PROJECT_SLUG, slug),
+            (features::delivery::ATTR_JOB_LANE, lane),
+        ];
+        (bt(&labels), value)
+    };
+
+    let gauges = features::delivery::Gauges::new();
+    gauges.record(vec![queued("lune", "build", 8_700.0), queued("elo", "deploy", 780.0), failures]);
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    let mut waits = f64_gauge_points(&snapshot, features::delivery::JOB_QUEUED_OLDEST);
+    waits.sort_by(|left, right| left.1.total_cmp(&right.1));
+    assert_eq!(waits, [point("elo", "deploy", 780.0), point("lune", "build", 8_700.0)]);
+    assert_eq!(
+        f64_gauge_points(&snapshot, features::delivery::JOB_NETWORK_FAILURES),
+        [(bt(&[(features::metrics::ATTR_PROJECT_SLUG, "despesas")]), 2.0)]
+    );
+
+    gauges.record(vec![queued("lune", "build", 60.0)]);
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    assert_eq!(
+        f64_gauge_points(&snapshot, features::delivery::JOB_QUEUED_OLDEST),
+        [point("lune", "build", 60.0)]
+    );
+
+    drop(gauges);
+    exporter.reset();
+    meters.force_flush().unwrap();
+    for exported in exporter.get_finished_metrics().unwrap() {
+        assert_eq!(f64_gauge_points(&exported, features::delivery::JOB_QUEUED_OLDEST), []);
+    }
 }
 
 #[tokio::test]

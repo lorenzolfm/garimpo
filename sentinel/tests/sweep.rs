@@ -23,7 +23,7 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
                 ("container", "garimpo-web"),
                 ("reason", "ImagePullBackOff"),
             ]),
-            1.0,
+            30.0,
         ),
         sentinel::sources::Sample::new(
             labels(&[
@@ -32,7 +32,7 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
                 ("container", "garimpo"),
                 ("reason", "ContainerCreating"),
             ]),
-            1.0,
+            30.0,
         ),
         sentinel::sources::Sample::new(
             labels(&[
@@ -119,7 +119,7 @@ fn metric_breaches_become_findings_with_label_titles() {
     let found = stuck_findings(&config);
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].subject().as_str(), "garimpo-web");
-    assert_eq!(found[0].title(), "stuck in ImagePullBackOff for at least 30 minutes");
+    assert_eq!(found[0].title(), "stuck in ImagePullBackOff for 30 of the last 30 minutes");
     assert_eq!(found[0].kind(), sentinel::finding::ProbeKind::Metric);
     assert_ne!(found[0].fingerprint(), found[1].fingerprint());
 }
@@ -226,18 +226,18 @@ fn a_log_finding_carries_templates_and_both_queries() {
     };
     assert_eq!(logs.templates()[0].count(), 2);
     let selector = r#"{namespace="default"}"#;
-    let levels = r#"| detected_level=~"error|critical|fatal""#;
+    let filter = r#"!= "opentelemetry_sdk" | detected_level=~"error|critical|fatal""#;
     assert_eq!(
         logs.lines_query(),
-        format!(r#"{{namespace="default", service_name="atlas"}} {levels}"#)
+        format!(r#"{{namespace="default", service_name="atlas"}} {filter}"#)
     );
     assert_eq!(
         logs.volume_query(),
-        format!("sum by (service_name) (count_over_time({selector} {levels} [60m]))")
+        format!("sum by (service_name) (count_over_time({selector} {filter} [60m]))")
     );
     assert_eq!(
         sentinel::detect::log_volume_query(probe, true),
-        format!("sum by (service_name) (count_over_time({selector} {levels} [60m] offset 24h))")
+        format!("sum by (service_name) (count_over_time({selector} {filter} [60m] offset 24h))")
     );
 }
 
@@ -246,7 +246,7 @@ fn alerts_respect_state_age_and_severity_labels() {
     let config = config().unwrap();
     let body = br#"[
       {"labels":{"alertname":"young","severity":"critical"},"annotations":{},
-       "startsAt":"2026-12-13T00:20:00Z","status":{"state":"active"}},
+       "startsAt":"2026-12-13T00:26:00Z","status":{"state":"active"}},
       {"labels":{"alertname":"silenced"},"annotations":{},
        "startsAt":"2026-12-12T00:00:00Z","status":{"state":"suppressed"}},
       {"labels":{"alertname":"old","severity":"critical","app":"elo"},"annotations":{},
@@ -356,28 +356,9 @@ fn budgets_hold_the_overflow_and_criticals_go_first() {
     assert!(matches!(plan.items()[0].decision, sentinel::triage::Decision::Open { .. }));
     assert_eq!(
         plan.items()[5].decision,
-        sentinel::triage::Decision::Held(sentinel::triage::Hold::SweepBudget)
-    );
-}
-
-#[test]
-fn the_day_budget_counts_issues_opened_in_the_last_24_hours() {
-    let config = config().unwrap();
-    let found = vec![alert_finding(&config, "new-one", "warning").unwrap()];
-    let ledger: Vec<sentinel::ledger::LedgerEntry> = (0..10)
-        .map(|index| {
-            let other = alert_finding(&config, &format!("old-{index}"), "warning").unwrap();
-            let mut issue = Issue::about(&other).unwrap();
-            issue.created = now() - time::Duration::hours(2);
-            issue.updated = now();
-            issue.entry(index).unwrap()
+        sentinel::triage::Decision::Held(sentinel::triage::Hold::RepoHourBudget {
+            repo: "lorenzolfm/homelab".to_owned()
         })
-        .collect();
-    let plan = sentinel::triage::plan(&found, &ledger, &config, now());
-    assert_eq!(plan.opened_last_day(), 10);
-    assert_eq!(
-        plan.items()[0].decision,
-        sentinel::triage::Decision::Held(sentinel::triage::Hold::DayBudget)
     );
 }
 
@@ -415,13 +396,15 @@ fn a_rendered_issue_carries_title_labels_links_and_a_parseable_marker() {
         route,
         sentinel::render::Context {
             grafana_url: config.policy().grafana_url(),
+            garimpo_url: None,
+            audience: sentinel::render::Audience::Private,
             evidence: route.evidence,
             now: now(),
         },
     );
     assert_eq!(
         draft.title,
-        "[sentinel] garimpo-web: stuck in ImagePullBackOff for at least 30 minutes"
+        "[sentinel] garimpo-web: stuck in ImagePullBackOff for 30 of the last 30 minutes"
     );
     assert_eq!(draft.labels, ["sentinel", "sentinel:warning", "sentinel:metric", "ops"]);
     assert!(draft.body.contains("https://grafana.lorenzo.sh/explore?schemaVersion=1"));
@@ -433,7 +416,7 @@ fn a_rendered_issue_carries_title_labels_links_and_a_parseable_marker() {
 }
 
 #[test]
-fn raw_lines_reach_only_routes_that_allow_them() {
+fn raw_lines_reach_only_private_routes_that_allow_them_and_never_with_a_secret() {
     let config = config().unwrap();
     let probe = &config.log_probes()[0];
     let flags = sentinel::detect::log_flags(
@@ -441,23 +424,37 @@ fn raw_lines_reach_only_routes_that_allow_them() {
         &[sentinel::sources::Sample::new(labels(&[("service_name", "elo")]), 50.0)],
         &[],
     );
-    let secret = "ERROR token=hunter2hunter2 rejected for user 42";
+    let secret = "ERROR token=hunter2hunter2 rejected for ana@example.com";
     let body = format!(
         r#"{{"status":"success","data":{{"resultType":"streams","result":[
             {{"stream":{{}},"values":[["1","{secret}"]]}}]}}}}"#
     );
     let lines = sentinel::sources::parse_streams(body.as_bytes()).unwrap();
     let finding = sentinel::detect::log_finding(probe, &flags[0], &lines);
-    let render = |evidence| {
+    let render = |evidence, audience| {
         sentinel::render::issue(
             &finding,
             config.route_for(finding.subject()),
-            sentinel::render::Context { grafana_url: None, evidence, now: now() },
+            sentinel::render::Context {
+                grafana_url: None,
+                garimpo_url: None,
+                evidence,
+                audience,
+                now: now(),
+            },
         )
         .body
     };
-    assert!(!render(sentinel::config::EvidencePolicy::Templates).contains(secret));
-    assert!(render(sentinel::config::EvidencePolicy::Raw).contains(secret));
+    let raw = sentinel::config::EvidencePolicy::Raw;
+    let templates = sentinel::config::EvidencePolicy::Templates;
+    let private = render(raw, sentinel::render::Audience::Private);
+    assert!(private.contains("rejected for ana@example.com"), "{private}");
+    assert!(!private.contains("hunter2"), "{private}");
+    assert!(!render(templates, sentinel::render::Audience::Private).contains("as logged"));
+    let public = render(raw, sentinel::render::Audience::Public);
+    assert!(!public.contains("as logged"), "{public}");
+    assert!(!public.contains("ana@example.com") && !public.contains("hunter2"), "{public}");
+    assert!(public.contains("50 error lines"), "{public}");
 }
 
 #[test]
@@ -476,6 +473,8 @@ fn comments_carry_no_marker_so_they_never_enter_the_ledger() {
     let found = stuck_findings(&config);
     let context = sentinel::render::Context {
         grafana_url: None,
+        garimpo_url: None,
+        audience: sentinel::render::Audience::Private,
         evidence: sentinel::config::EvidencePolicy::Templates,
         now: now(),
     };
@@ -557,6 +556,8 @@ proptest::proptest! {
             config.route_for(finding.subject()),
             sentinel::render::Context {
                 grafana_url: config.policy().grafana_url(),
+                garimpo_url: None,
+                audience: sentinel::render::Audience::Private,
                 evidence: sentinel::config::EvidencePolicy::Raw,
                 now: now(),
             },
@@ -566,4 +567,73 @@ proptest::proptest! {
         proptest::prop_assert!(!draft.title.contains('\n'));
         proptest::prop_assert!(sentinel::ledger::parse_marker(&draft.body).is_some());
     }
+}
+
+#[test]
+fn a_public_repository_gets_a_finding_that_no_route_claims_without_its_details() {
+    let config = sentinel::config::parse(
+        r#"
+[sentinel]
+default_repo = "acme/public"
+garimpo_url = "https://garimpo.example"
+
+[[route]]
+subjects = ["web"]
+repo = "acme/public"
+
+[[route]]
+subjects = ["vault"]
+repo = "acme/secret"
+visibility = "private"
+
+[[metric_probe]]
+name = "load"
+datasource_uid = "mimir"
+promql = "load"
+op = ">"
+threshold = 1
+subject_label = "app"
+title = "load is {value}"
+"#,
+    )
+    .unwrap();
+    let probe = &config.metric_probes()[0];
+    let find = |app: &str| {
+        sentinel::detect::metric(
+            probe,
+            &[sentinel::sources::Sample::new(labels(&[("app", app)]), 77.5)],
+        )
+        .remove(0)
+    };
+    let audience = |app: &str, project: Option<sentinel::config::RepoVisibility>| {
+        let finding = find(app);
+        config.audience(&finding, config.route_for(finding.subject()).repo, project)
+    };
+    assert_eq!(audience("web", None), sentinel::render::Audience::Public);
+    assert_eq!(audience("payroll", None), sentinel::render::Audience::PublicUnclaimed);
+    assert_eq!(audience("vault", None), sentinel::render::Audience::Private);
+    let public = Some(sentinel::config::RepoVisibility::Public);
+    assert_eq!(audience("vault", public), sentinel::render::Audience::Public);
+
+    let finding = find("payroll");
+    let context = sentinel::render::Context {
+        grafana_url: None,
+        garimpo_url: config.policy().garimpo_url(),
+        evidence: sentinel::config::EvidencePolicy::Raw,
+        audience: sentinel::render::Audience::PublicUnclaimed,
+        now: now(),
+    };
+    let route = config.route_for(finding.subject());
+    let draft = sentinel::render::issue(&finding, route, context);
+    let link = format!("https://garimpo.example/inbox/finding/{}", finding.fingerprint());
+    for text in [
+        draft.title,
+        draft.body.clone(),
+        sentinel::render::recurrence_comment(&finding, context),
+        sentinel::render::regression_comment(&finding, context),
+    ] {
+        assert!(!text.contains("payroll") && !text.contains("77.5"), "{text}");
+    }
+    assert!(draft.body.contains(&link), "{}", draft.body);
+    assert!(sentinel::ledger::parse_marker(&draft.body).is_some());
 }

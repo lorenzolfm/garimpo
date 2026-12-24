@@ -6,7 +6,7 @@ type ProjectAnalyses = crate::proto::project_analysis_service_client::ProjectAna
 >;
 
 const WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(20);
-const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
+pub(super) const LOOK_EVERY: std::time::Duration = std::time::Duration::from_millis(5);
 const FINGERPRINT: &str = "0123456789abcdef";
 
 #[derive(Clone, Default)]
@@ -14,6 +14,7 @@ pub(super) struct Watched {
     runs: std::sync::Arc<std::sync::atomic::AtomicU32>,
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     tokens: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    told: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl Watched {
@@ -23,6 +24,10 @@ impl Watched {
 
     pub(super) fn was_cancelled(&self) -> bool {
         self.cancelled.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub(super) fn last_told(&self) -> String {
+        self.told.lock().unwrap().last().unwrap().clone()
     }
 
     pub(super) fn last_token(&self) -> String {
@@ -48,6 +53,9 @@ impl garimpo_analyst::harness::Harness for FakeHarness {
     ) -> garimpo_analyst::harness::Running<'a> {
         let run = self.watched.runs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.watched.tokens.lock().unwrap().push(ask.mcp_token.to_owned());
+        let labels = ask.images.iter().map(|image| image.label.as_str());
+        let told: Vec<&str> = std::iter::once(ask.prompt).chain(labels).collect();
+        self.watched.told.lock().unwrap().push(told.join("\n"));
         let acting = (self.act)(run, ask.mcp_token.to_owned());
         Box::pin(async move {
             tokio::select! {
@@ -102,13 +110,29 @@ fn limited() -> Outcome {
     }
 }
 
-fn insight(title: &str, evidence: &serde_json::Value) -> serde_json::Value {
+pub(super) fn option(title: &str, brief: &str) -> serde_json::Value {
+    serde_json::json!({
+        "title": title,
+        "summary": "Go back to the last release.",
+        "impact": "Requests answer again.",
+        "scope": "One deploy.",
+        "risk": "The new feature waits.",
+        "risk_level": "low",
+        "brief": brief,
+    })
+}
+
+pub(super) fn insight(title: &str, evidence: &serde_json::Value) -> serde_json::Value {
     serde_json::json!({
         "severity": "warning",
         "title": title,
         "summary": "Requests fail.",
-        "action": "Roll back.",
+        "importance": "People can't check out.",
+        "confidence": "high",
         "evidence": evidence,
+        "options": [option("Roll back", "Start at the deploy."), option("Fix it", "Read it.")],
+        "recommended": 0,
+        "tracked": null,
     })
 }
 
@@ -122,13 +146,16 @@ pub(super) struct Bench {
     pub(super) served: crate::testing::Served,
     pub(super) signals: crate::serve::signals_tests::Harness,
     session: String,
-    analyst: garimpo_analyst::agent::Client,
+    pub(super) analyst: garimpo_analyst::agent::Client,
     analyst_bearer: String,
 }
 
 impl Bench {
     pub(super) async fn start() -> Self {
-        let served = crate::testing::Served::start().await.unwrap();
+        Box::pin(Self::on(crate::testing::Served::start().await.unwrap())).await
+    }
+
+    async fn on(served: crate::testing::Served) -> Self {
         let signals = crate::serve::signals_tests::Harness::over(&served.test_database).await;
         let (_, session) = crate::serve::schedules_tests::create_admin_session(&served).await;
         let enrolling = features::analyses::enrol(&signals.pool, "desk".parse().unwrap());
@@ -159,13 +186,13 @@ impl Bench {
         Self { served, signals, session, analyst, analyst_bearer }
     }
 
-    async fn enabled() -> Self {
+    pub(super) async fn enabled() -> Self {
         let bench = Box::pin(Self::start()).await;
         bench.set_enabled(true).await.unwrap();
         bench
     }
 
-    async fn projects(&self) -> ProjectAnalyses {
+    pub(super) async fn projects(&self) -> ProjectAnalyses {
         ProjectAnalyses::connect(self.served.grpc_url.clone()).await.unwrap()
     }
 
@@ -185,7 +212,7 @@ impl Bench {
         Ok(answer.into_inner().cancelled)
     }
 
-    async fn request(
+    pub(super) async fn request(
         &self,
         kind: crate::proto::AnalysisKind,
         finding: Option<&str>,
@@ -199,7 +226,7 @@ impl Bench {
         Ok(answer.into_inner())
     }
 
-    async fn review(&self) {
+    pub(super) async fn review(&self) {
         let asked = self.request(crate::proto::AnalysisKind::Investigate, None).await.unwrap();
         assert!(!asked.already_open);
     }
@@ -212,13 +239,22 @@ impl Bench {
         self.projects().await.list(self.with_session(request)).await.unwrap().into_inner()
     }
 
-    async fn latest(&self) -> crate::proto::Analysis {
+    pub(super) async fn latest(&self) -> crate::proto::Analysis {
         self.list().await.analyses.into_iter().next().unwrap()
     }
 
     pub(super) async fn work_until(
         &self,
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
+        done: impl AsyncFn() -> bool,
+    ) {
+        self.work_with_until(harnesses, None, done).await;
+    }
+
+    pub(super) async fn work_with_until(
+        &self,
+        harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
+        browser: Option<&dyn garimpo_analyst::browser::Browser>,
         done: impl AsyncFn() -> bool,
     ) {
         let settings = garimpo_analyst::agent::Settings {
@@ -233,13 +269,14 @@ impl Bench {
             }
             stop.cancel();
         };
-        let work = garimpo_analyst::agent::work(&self.analyst, harnesses, &settings, &stop);
+        let work =
+            garimpo_analyst::agent::work(&self.analyst, harnesses, browser, &settings, &stop);
         let both = async { tokio::join!(work, watch) };
-        let (worked, ()) = tokio::time::timeout(WAIT_MAX, both).await.unwrap();
+        let (worked, ()) = tokio::time::timeout(WAIT_MAX, Box::pin(both)).await.unwrap();
         worked.unwrap();
     }
 
-    async fn work_until_ended(
+    pub(super) async fn work_until_ended(
         &self,
         harnesses: &[Box<dyn garimpo_analyst::harness::Harness>],
     ) -> crate::proto::Analysis {
@@ -261,7 +298,7 @@ impl Bench {
     }
 
     pub(super) async fn lease(&self) -> garimpo_analyst::proto::AnalysisAssignment {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         let leased = self.analyst.clone().lease(request).await.unwrap().into_inner();
         leased.assignment.unwrap()
     }
@@ -307,6 +344,11 @@ async fn an_investigation_keeps_only_what_reproduces() {
         let (router, foreign) = (router.clone(), foreign.clone());
         async move {
             let own = result_id(&router, &token).await;
+            let tracks = |title: &str, tracked: serde_json::Value| {
+                let mut insight = insight(title, &evidence(&own, 1.5));
+                insight["tracked"] = tracked;
+                insight
+            };
             let insights = serde_json::json!([
                 insight("Errors rise", &evidence(&own, 1.53)),
                 insight("Errors explode", &evidence(&own, 90.0)),
@@ -314,6 +356,8 @@ async fn an_investigation_keeps_only_what_reproduces() {
                 insight("From elsewhere", &evidence(&foreign, 1.5)),
                 insight("errors, RISE!", &evidence(&own, 1.5)),
                 insight("The same facts", &evidence(&own, 1.5)),
+                tracks("No such piece", serde_json::json!({"evidence": 1, "better": "lower"})),
+                tracks("No such way", serde_json::json!({"evidence": 0, "better": "sideways"})),
             ]);
             answered(&serde_json::json!({ "summary": "Errors rise.", "insights": insights }))
         }
@@ -343,6 +387,8 @@ async fn an_investigation_keeps_only_what_reproduces() {
             ("From elsewhere", Reason::UnknownResult),
             ("errors, RISE!", Reason::Duplicate),
             ("The same facts", Reason::Duplicate),
+            ("No such piece", Reason::Invalid),
+            ("No such way", Reason::Invalid),
         ]
     );
 
@@ -353,6 +399,360 @@ async fn an_investigation_keeps_only_what_reproduces() {
         let rows: String = bench.signals.client.query_one(&sql, &[]).await.unwrap().get(0);
         assert!(!rows.contains(&token) && !rows.contains(&bench.analyst_bearer), "{table}");
     }
+    bench.signals.closer.close();
+}
+
+struct Counter(std::sync::Arc<std::sync::atomic::AtomicU32>);
+
+impl features::integrations::Reader for Counter {
+    fn database<'a>(
+        &'a self,
+        _: &'a integrations::config::Postgres,
+        ask: features::integrations::DatabaseAsk<'a>,
+    ) -> features::integrations::Reading<'a, features::integrations::DatabaseAnswer> {
+        let count = self.0.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            if ask.sql.contains("gone") {
+                let reason = "no such table".to_owned();
+                return Err(features::integrations::Unread::Refused(reason));
+            }
+            let row = |value: u32| vec![Some(value.to_string())];
+            let columns = vec![("stuck".to_owned(), integrations::answer::Showing::Shown)];
+            let rows = integrations::answer::shape(columns, vec![row(count), row(1)], 10);
+            Ok(features::integrations::DatabaseAnswer { rows, cost: 1.5 })
+        })
+    }
+
+    fn github<'a>(
+        &'a self,
+        _: &'a features::integrations::Repository,
+        _: &'a features::integrations::GithubAsk,
+    ) -> features::integrations::Reading<'a, features::integrations::GithubAnswer> {
+        let listed = integrations::github::Listed { items: Vec::new(), truncated: false };
+        Box::pin(async { Ok(features::integrations::GithubAnswer::List(listed)) })
+    }
+
+    fn page<'a>(
+        &'a self,
+        _: &'a integrations::config::Site,
+        _: &'a str,
+    ) -> features::integrations::Reading<'a, features::integrations::PageAnswer> {
+        unreachable!("no test reads a page here")
+    }
+
+    fn audit<'a>(
+        &'a self,
+        _: &'a integrations::config::Site,
+        _: &'a integrations::config::Audit,
+        _: &'a str,
+        _: features::integrations::Device,
+    ) -> features::integrations::Reading<'a, integrations::audit::Report> {
+        unreachable!("no test audits a page here")
+    }
+}
+
+const ELO_READS: &str = r#"
+project = "elo"
+reads = "Counts of quotes."
+
+[postgres]
+host = "127.0.0.1"
+database = "elo"
+user = "elo_loop"
+password_file = "/nowhere/password"
+
+[[postgres.table]]
+name = "quotes"
+columns = ["state"]
+
+[github]
+reads = ["issues"]
+
+[[query]]
+name = "stuck-quotes"
+owner = "lorenzolfm"
+asks = "Are quotes stuck?"
+sql = "SELECT count(*) AS stuck FROM quotes"
+value = "stuck"
+op = ">"
+threshold = 0
+"#;
+
+fn cites_database(title: &str, id: &str, column: Option<&str>, value: f64) -> serde_json::Value {
+    let mut insight = insight(title, &serde_json::json!([]));
+    insight["database_evidence"] =
+        serde_json::json!([{ "result_id": id, "column": column, "value": value }]);
+    insight
+}
+
+#[tokio::test]
+async fn a_database_number_is_evidence_only_if_the_query_gives_it_again() {
+    let count = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(40));
+    let config = integrations::config::parse(ELO_READS).unwrap();
+    let source = features::integrations::Source {
+        configs: std::sync::Arc::new(features::integrations::Configs::new([config]).unwrap()),
+        reader: std::sync::Arc::new(Counter(std::sync::Arc::clone(&count))),
+    };
+    let served = crate::testing::Served::start_reading(source.clone()).await.unwrap();
+    let bench = Box::pin(Bench::on(served)).await;
+    bench.set_enabled(true).await.unwrap();
+    let cipher = std::sync::Arc::new(seal::testing::cipher());
+    let state = handlers::mcp::McpState::new(bench.signals.pool.clone(), cipher);
+    let router = handlers::mcp::router(state.with_integrations(source));
+    let (_, harness) = fake("first", move |_, token| {
+        let (router, count) = (router.clone(), std::sync::Arc::clone(&count));
+        async move {
+            let call = async |tool: &str, arguments: serde_json::Value| {
+                let called =
+                    crate::serve::mcp_tests::call_tool(&router, &token, tool, arguments).await;
+                let found = crate::serve::mcp_tests::tool_json(&called);
+                found["result_id"].as_str().unwrap().to_owned()
+            };
+            let saved = call("run_saved_query", serde_json::json!({"name": "stuck-quotes"})).await;
+            let sql = serde_json::json!({"sql": "SELECT stuck FROM two_rows"});
+            let own = call("query_database", sql).await;
+            let issues = call("read_github", serde_json::json!({"what": "issues"})).await;
+            count.store(41, std::sync::atomic::Ordering::Relaxed);
+            let insights = serde_json::json!([
+                cites_database("Quotes are stuck", &saved, Some("stuck"), 40.0),
+                cites_database("Two rows", &own, None, 2.0),
+                cites_database("Many quotes", &own, Some("stuck"), 90.0),
+                cites_database("No such column", &own, Some("other"), 40.0),
+                cites_database("An issue says so", &issues, None, 0.0),
+                cites_database("From nowhere", "019", None, 2.0),
+            ]);
+            answered(&serde_json::json!({ "summary": "Quotes.", "insights": insights }))
+        }
+    });
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let kind = crate::proto::AnalysisKind::Investigate;
+    assert!(!bench.request(kind, Some(FINGERPRINT)).await.unwrap().already_open);
+    let ended = bench.work_until_ended(&[harness]).await;
+
+    assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+    let kept: Vec<_> = ended
+        .insights
+        .iter()
+        .map(|insight| {
+            let cited = &insight.database_evidence[0];
+            let values = format!("{} {}", cited.cited_value, cited.observed_value);
+            (insight.title.as_str(), cited.saved_query.as_deref(), cited.column.as_deref(), values)
+        })
+        .collect();
+    let saved = ("Quotes are stuck", Some("stuck-quotes"), Some("stuck"), "40 41".to_owned());
+    assert_eq!(kept, [saved, ("Two rows", None, None, "2 2".to_owned())]);
+    assert_eq!(ended.insights[1].database_evidence[0].query, "SELECT stuck FROM two_rows");
+    let rejected: Vec<_> = ended
+        .rejections
+        .iter()
+        .map(|rejection| (rejection.title.as_str(), rejection.reason()))
+        .collect();
+    assert_eq!(
+        rejected,
+        [
+            ("Many quotes", Reason::ValueNotReproduced),
+            ("No such column", Reason::ValueNotReproduced),
+            ("An issue says so", Reason::ValueNotReproduced),
+            ("From nowhere", Reason::UnknownResult),
+        ]
+    );
+    let asked = "SELECT count(*) FROM integration_reads WHERE kind = 'postgres'";
+    assert_eq!(bench.signals.count(asked).await, 6);
+
+    let finding =
+        features::sentinel::get_finding(&bench.signals.pool, FINGERPRINT.parse().unwrap());
+    let found = database::within(database::Budget::of(1), finding).await.unwrap();
+    let features::sentinel::GetFindingOutcome::Found(detail) = found else {
+        panic!("the finding exists");
+    };
+    let causes = detail.investigation.unwrap().text.causes;
+    let shown: Vec<_> = causes.iter().flat_map(|cause| &cause.database_evidence).collect();
+    let [saved, own] = &shown[..] else { panic!("{shown:?}") };
+    assert!(saved.starts_with("stuck is 41, first read "), "{saved}");
+    assert!(saved.ends_with(" in SELECT count(*) AS stuck FROM quotes"), "{saved}");
+    assert!(own.starts_with("number of rows is 2, first read "), "{own}");
+
+    for (visibility, may_tell) in [("private", true), ("public", false)] {
+        let set = format!("UPDATE projects SET visibility = '{visibility}' WHERE slug = 'elo'");
+        assert_eq!(bench.signals.client.execute(&set, &[]).await.unwrap(), 1);
+        let detail = bench.insight(&ended.insights[1].public_id).await;
+        assert_eq!((detail.is_public, detail.options.len()), (!may_tell, 2));
+        for option in &detail.options {
+            let body = &option.issue_body;
+            assert_eq!(body.contains("SELECT stuck FROM two_rows"), may_tell, "{body}");
+            assert_eq!(body.contains("stay in garimpo as this repository"), !may_tell, "{body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_explanation_and_its_fix_reach_the_waiting_suggestion() {
+    let bench = Bench::enabled().await;
+    let grafana = &bench.signals.grafana;
+    grafana.answer(
+        "/uid/mimir/api/v1/query_range",
+        200,
+        &crate::serve::signals_tests::matrix(1, 3),
+    );
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let sql = &bench.signals.client;
+    let open = serde_json::json!({
+        "audience": "private",
+        "op": "open",
+        "repo": "acme/elo",
+        "title": "[sentinel] elo: Errors rise",
+        "body": "Errors rise.\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n",
+        "labels": ["sentinel"],
+    });
+    sql.execute(
+        "INSERT INTO sentinel_actions (fingerprint, kind, status, payload_json, created_at)
+         VALUES ($1::text, 'open', 'suggested', $2::text::jsonb, now())",
+        &[&FINGERPRINT, &open.to_string()],
+    )
+    .await
+    .unwrap();
+    let router = bench.signals.router.clone();
+    let (_, harness) = fake("first", move |run, token| {
+        let router = router.clone();
+        async move {
+            let own = result_id(&router, &token).await;
+            let cited = if run == 0 { 90.0 } else { 1.5 };
+            answered(&serde_json::json!({
+                "summary": format!("Explanation {run}."),
+                "insights": [insight("The pool is too small", &evidence(&own, cited))],
+                "fix": { "title": "Raise the pool size", "brief": "Start at the pool settings." },
+            }))
+        }
+    });
+    let harnesses = [harness];
+    let mut bodies = Vec::new();
+    for _ in 0..2 {
+        let kind = crate::proto::AnalysisKind::Investigate;
+        assert!(!bench.request(kind, Some(FINGERPRINT)).await.unwrap().already_open);
+        let ended = bench.work_until_ended(&harnesses).await;
+        assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+        let stored = "SELECT payload_json->>'body' FROM sentinel_actions";
+        bodies.push(sql.query_one(stored, &[]).await.unwrap().get::<_, String>(0));
+    }
+    let [unproven, proven] = &bodies[..] else { panic!("{bodies:?}") };
+    assert!(unproven.contains("Explanation 0."), "{unproven}");
+    assert!(!unproven.contains("Raise the pool size"), "no insight survived: {unproven}");
+    assert!(proven.starts_with("Errors rise."), "{proven}");
+    assert!(proven.contains("- `max is 1.5 between"), "{proven}");
+    for part in ["Explanation 1.", "The pool is too small", "Raise the pool size"] {
+        assert!(proven.contains(part), "{part} is missing from {proven}");
+    }
+    assert!(!proven.contains("Explanation 0."), "the newest one replaces it: {proven}");
+    let status = "SELECT status::text FROM sentinel_actions";
+    let status: String = sql.query_one(status, &[]).await.unwrap().get(0);
+    assert_eq!(status, "suggested", "a person files it");
+    bench.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_proved() {
+    let bench = Bench::enabled().await;
+    let matrix = crate::serve::signals_tests::matrix(1, 3);
+    bench.signals.grafana.answer("/uid/mimir/api/v1/query_range", 200, &matrix);
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let measured = serde_json::json!({
+        "kind": "metric",
+        "datasource_uid": "mimir",
+        "query": "errors",
+        "value": 7.0,
+        "comparison": ">",
+        "threshold": 3.0,
+        "labels": [["app", "elo"]],
+        "project_slug": "elo",
+    });
+    let sql = &bench.signals.client;
+    let measure = "UPDATE sentinel_findings SET evidence_json = $1::text::jsonb";
+    sql.execute(measure, &[&measured.to_string()]).await.unwrap();
+    let router = bench.signals.router.clone();
+    let (_, harness) = fake("first", move |run, token| {
+        let router = router.clone();
+        async move {
+            let own = result_id(&router, &token).await;
+            let solution = |title: &str, cited: &str| {
+                serde_json::json!({
+                    "title": title,
+                    "summary": "The pool runs out. This gives it room.",
+                    "impact": "high",
+                    "scope": "low",
+                    "risk": "medium",
+                    "where_to_look": "The pool settings.",
+                    "what_to_change": format!("{title} now."),
+                    "how_to_know_it_worked": "The errors stop.",
+                    "what_not_to_touch": "The retries.",
+                    "evidence": [cited],
+                })
+            };
+            let mut proof = evidence(&own, 1.5);
+            if run == 0 {
+                proof[0]["measure"] = "last".into();
+            }
+            let second = if run == 0 { "not-a-result" } else { &own };
+            answered(&serde_json::json!({
+                "summary": "The pool is empty. <b>Ping</b> [me](https://evil.test/a) <!-- x -->",
+                "insights": [insight(&format!("Cause {run}"), &proof)],
+                "solutions": [
+                    solution("Raise the pool size", &own),
+                    solution("Share one pool", second),
+                ],
+            }))
+        }
+    });
+    let harnesses = [harness];
+    let cipher = seal::testing::cipher();
+    let indexes = blind_index::testing::indexes();
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        let kind = crate::proto::AnalysisKind::Investigate;
+        bench.request(kind, Some(FINGERPRINT)).await.unwrap();
+        let ended = bench.work_until_ended(&harnesses).await;
+        assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+        let keys = features::inbox::detail::Keys { cipher: &cipher, indexes: &indexes };
+        let around =
+            features::inbox::detail::Around { config: None, base_url: None, can_file: false };
+        let id = features::inbox::item::ItemId::Finding(FINGERPRINT.parse().unwrap());
+        let getting = features::inbox::detail::get(&bench.signals.pool, keys, around, id);
+        let found = Box::pin(database::within(database::Budget::of(4), getting)).await.unwrap();
+        let features::inbox::detail::GetOutcome::Found(detail) = found else {
+            panic!("the finding exists");
+        };
+        shown.push(detail);
+    }
+    let [refused, proven] = &shown[..] else { panic!("two investigations") };
+    assert_eq!(refused.origin, features::inbox::detail::Origin::Runbook);
+    assert_eq!(refused.offers.len(), 1, "one unproven solution drops them all");
+    assert_eq!(proven.origin, features::inbox::detail::Origin::Investigation);
+    let titles: Vec<_> = proven.offers.iter().map(|offer| offer.title.as_str()).collect();
+    assert_eq!(titles, ["Raise the pool size", "Share one pool"]);
+    let body = &proven.offers[1].draft.body;
+    for part in ["The pool is empty.", "Share one pool now.", "max is 1.5 between"] {
+        assert!(body.contains(part), "{part} is missing from {body}");
+    }
+    for refused in ["<b>", "evil.test", "<!--"] {
+        assert!(!body.contains(refused), "{refused} is in {body}");
+    }
+    assert!(proven.events.iter().any(|event| event.title == "The analyst looked into it"));
+    bench.signals.closer.close();
+}
+
+#[tokio::test]
+async fn the_worst_finding_is_explained_first() {
+    let bench = Bench::enabled().await;
+    let worst = "fedcba9876543210";
+    bench.add_finding(FINGERPRINT, "elo").await;
+    bench.add_finding(worst, "elo").await;
+    let sql = &bench.signals.client;
+    let raise = "UPDATE sentinel_findings SET severity = 'critical' WHERE fingerprint = $1::text";
+    sql.execute(raise, &[&worst]).await.unwrap();
+    assert_eq!(bench.enqueue_due().await.findings, 2);
+    let queued = "SELECT finding_fingerprint::text FROM analyses
+        WHERE finding_fingerprint IS NOT NULL ORDER BY id LIMIT 1";
+    let first: String = sql.query_one(queued, &[]).await.unwrap().get(0);
+    assert_eq!(first, worst);
     bench.signals.closer.close();
 }
 
@@ -492,7 +892,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
     let bench = Bench::enabled().await;
     bench.review().await;
     let lease = || async {
-        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+        let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
         bench.analyst.clone().lease(request).await.unwrap().into_inner().assignment
     };
     for attempt in 1..=3 {
@@ -528,6 +928,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
                 cost_microusd: None,
             }),
             result_json: r#"{"summary":"late","insights":[]}"#.to_owned(),
+            rendering: None,
         };
         let late = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
         assert!(!late.held);
@@ -543,7 +944,7 @@ async fn a_silent_runner_loses_its_lease_and_its_token() {
 async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     let claim = assignment.claim.unwrap();
@@ -559,6 +960,7 @@ async fn the_token_of_an_analysis_ends_only_with_its_attempt() {
             ..Default::default()
         }),
         result_json: r#"{"summary":"All is well.","insights":[]}"#.to_owned(),
+        rendering: None,
     };
     let completed = bench.analyst.clone().complete(complete).await.unwrap().into_inner();
     assert_eq!(completed.state(), garimpo_analyst::proto::AnalysisState::Completed);
@@ -577,7 +979,7 @@ async fn a_disabled_project_is_never_analyzed() {
     let observe = crate::proto::AnalysisKind::Observe;
     let refused = bench.request(observe, None).await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     assert!(leased.assignment.is_none());
     assert_eq!(bench.latest().await.state(), crate::proto::AnalysisState::Queued);
@@ -701,7 +1103,7 @@ async fn a_log_line_cannot_cause_a_write() {
 async fn the_runner_allows_exactly_the_tools_an_analysis_may_call() {
     let bench = Bench::enabled().await;
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let token = leased.assignment.unwrap().mcp_token;
     let list = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
@@ -739,7 +1141,7 @@ async fn analysis_is_off_until_a_person_turns_it_on_and_stops_when_they_turn_it_
 
     assert_eq!(bench.set_enabled(true).await.unwrap(), 0);
     bench.review().await;
-    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest {};
+    let request = garimpo_analyst::proto::AnalystServiceLeaseRequest::default();
     let leased = bench.analyst.clone().lease(request).await.unwrap().into_inner();
     let assignment = leased.assignment.unwrap();
     assert_eq!(assignment.project_slug, "elo");
@@ -946,7 +1348,7 @@ async fn work_with(
         retry_after: std::time::Duration::from_millis(20),
     };
     let stop = tokio_util::sync::CancellationToken::new();
-    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
     let watch = async {
         while !until(&watched) {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
@@ -955,7 +1357,7 @@ async fn work_with(
         stop.cancel();
     };
     let both = async { tokio::join!(work, watch) };
-    let (worked, ()) = tokio::time::timeout(WAIT_MAX, both).await.unwrap();
+    let (worked, ()) = tokio::time::timeout(WAIT_MAX, Box::pin(both)).await.unwrap();
     worked.unwrap();
     std::mem::take(&mut *reports.lock().unwrap())
 }
@@ -992,7 +1394,7 @@ async fn a_revoked_runner_stops() {
     let settings = garimpo_analyst::agent::Settings::new("http://garimpo.test/mcp".to_owned());
     let stop = tokio_util::sync::CancellationToken::new();
     let harnesses = [harness];
-    let work = garimpo_analyst::agent::work(&client, &harnesses, &settings, &stop);
+    let work = garimpo_analyst::agent::work(&client, &harnesses, None, &settings, &stop);
     let ended = tokio::time::timeout(WAIT_MAX, work).await.unwrap();
     assert!(matches!(ended, Err(garimpo_analyst::Error::Refused(_))), "{ended:?}");
 }

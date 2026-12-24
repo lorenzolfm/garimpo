@@ -13,10 +13,14 @@
     type CargoTiming,
   } from "$lib/cargo-log";
   import CargoTimings from "$lib/components/CargoTimings.svelte";
+  import DispatchRunModal, {
+    type DispatchRunProject,
+  } from "$lib/components/DispatchRunModal.svelte";
+  import JobRerunActions from "$lib/components/JobRerunActions.svelte";
   import RunArtifactsSection from "$lib/components/RunArtifactsSection.svelte";
   import RunSummaryPanel from "$lib/components/RunSummaryPanel.svelte";
   import RunPipelineSplitView from "$lib/components/RunPipelineSplitView.svelte";
-  import type { RerunSubmit, RerunTarget } from "$lib/components/RunDag.svelte";
+  import type { RerunSubmit, RerunTarget } from "$lib/run-rerun";
   import TestReport from "$lib/components/TestReport.svelte";
   import TestTimings from "$lib/components/TestTimings.svelte";
   import type { JobTestTimings } from "$lib/proto/garimpo/v1/control";
@@ -34,6 +38,7 @@
   import {
     AlertBanner,
     Button,
+    CopyButton,
     HiddenInput,
     LiveRefreshControl,
     PageHeader,
@@ -43,21 +48,27 @@
   } from "$lib/components/ui";
   import { jobStateLabel, runCancelReasonLabel, runStateLabel, runTriggerLabel } from "$lib/labels";
   import {
+    branchFromRefName,
     buildRunsUrl,
     formatDuration,
     formatJobExpectedSize,
+    formatJobExpectedSummary,
     formatRunSeconds,
     formatJobMeasuredSize,
+    formatJobMeasuredSummary,
     formatWorkerLabel,
     isRerunnableJob,
     isTerminalRun,
-    groupWaitReasons,
+    hasCodeRuleWaitReason,
+    jobStatusBadge,
+    jobWaitLabel,
     queuedWaitJobs,
     runPriorityLabel,
     runTimes,
     shortSha,
     stateTone,
     deployWaitText,
+    waitBannerTitle,
     type JobView,
     type LogChunkView,
     type RunAnnotationView,
@@ -76,19 +87,12 @@
     type JobLog,
   } from "$lib/run-log";
   import {
-    COPY_FEEDBACK_DURATION_MS,
     buildRunEventsUrl,
     canFollowStream,
-    clearCopyFeedbackIfMatching,
-    copyButtonAriaLabel,
-    copyButtonText,
-    copyFeedbackCopied,
-    copyFeedbackFailed,
     createStreamRetryBudget,
     matchRunDetailShortcut,
     transitionCancelFlow,
     type CancelFlowState,
-    type CopyFeedback,
     type StreamConnection,
   } from "$lib/run-detail-controls";
   import {
@@ -97,7 +101,11 @@
     createStepJobTerminalTracker,
     createTrailingThrottle,
   } from "$lib/run-artifacts";
-  import { buildWaterfallTimeline } from "$lib/run-waterfall";
+  import {
+    buildWaterfallLiveOverlay,
+    buildWaterfallStaticModel,
+    evaluateRunTimings,
+  } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -163,9 +171,6 @@
   let refreshing = false;
   let pinnedPages = $state<Record<string, number | null>>({});
   let showTimes = $state(false);
-  let copyFeedback = $state<CopyFeedback>({ kind: "idle" });
-  let copyTimer: ReturnType<typeof setTimeout> | null = null;
-  let copyRequestId = 0;
   let destroyed = false;
   let statusAnnouncement = $state("");
   let streamGeneration = $state(0);
@@ -185,6 +190,21 @@
   let mobileJobsOpen = $state(false);
   let mobileSelectorTrigger = $state<HTMLButtonElement | undefined>(undefined);
   let insightDraft = $state<MutationClusterInsightDraft | null>(null);
+  let resourceDetailsOpen = $state(false);
+  let dispatchModalOpen = $state(false);
+  let dispatchSubmitting = $state(false);
+
+  const dispatchProject = $derived<DispatchRunProject | null>(
+    data.project
+      ? {
+          id: data.project.id,
+          slug: data.project.slug,
+          repository: data.project.repository,
+          defaultBranch: data.project.defaultBranch,
+        }
+      : null,
+  );
+  const dispatchBranch = $derived(branchFromRefName(run.refName));
 
   const createdInsight = $derived(form && "created" in form && form.created ? form.created : null);
   const createdInsightHref = $derived.by(() => {
@@ -218,6 +238,7 @@
   const matrixFamilies = $derived(inferMatrixFamilies(jobs));
   const deployWait = $derived(deployWaitText(jobs));
   const waitingJobs = $derived(queuedWaitJobs(jobs));
+  const waitingOnCodeRule = $derived(hasCodeRuleWaitReason(waitingJobs));
   const failingJobs = $derived(jobs.filter((job) => isFailingJobState(job.state)));
   const failingSummaries = $derived(
     failingJobs.filter((job) => job.summary !== null && job.summary.trim().length > 0),
@@ -238,7 +259,9 @@
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
   const failedJob = $derived(failingJobs[0] ?? null);
-  const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const waterfallStatic = $derived(buildWaterfallStaticModel(run, jobs, matrixFamilies));
+  const liveTimings = $derived(evaluateRunTimings(waterfallStatic, now));
+  const waterfallOverlay = $derived(buildWaterfallLiveOverlay(waterfallStatic, liveTimings));
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -270,22 +293,8 @@
   let pending: LogChunkView[] = [];
   let frame: number | undefined;
 
-  function clearCopyTimer() {
-    if (copyTimer !== null) {
-      clearTimeout(copyTimer);
-      copyTimer = null;
-    }
-  }
-
-  function resetCopyFeedback() {
-    copyRequestId += 1;
-    clearCopyTimer();
-    copyFeedback = { kind: "idle" };
-  }
-
   onDestroy(() => {
     destroyed = true;
-    clearCopyTimer();
     artifactRefreshThrottle.cancel();
   });
 
@@ -365,7 +374,6 @@
       rerunning = null;
       lineTarget = null;
       cancelState = transitionCancelFlow(cancelState, { kind: "run_changed" });
-      resetCopyFeedback();
       statusAnnouncement = "";
       userSelectedJobId = null;
       jobFilter = "all";
@@ -373,6 +381,8 @@
       sidebarGroupOverrides = {};
       mobileJobsOpen = false;
       insightDraft = null;
+      dispatchModalOpen = false;
+      dispatchSubmitting = false;
     };
   });
 
@@ -613,50 +623,6 @@
     };
   }
 
-  function scheduleCopyFeedbackReset(jobId: string, announcement: string) {
-    clearCopyTimer();
-    copyTimer = setTimeout(() => {
-      copyFeedback = clearCopyFeedbackIfMatching(copyFeedback, jobId);
-      if (statusAnnouncement === announcement) {
-        statusAnnouncement = "";
-      }
-      copyTimer = null;
-    }, COPY_FEEDBACK_DURATION_MS);
-  }
-
-  async function copyLogs(job: JobView) {
-    const text = joinJobLogText(
-      logs[job.id],
-      showTimes ? { startedAt: job.startedAt, zone: $viewerZone } : null,
-    );
-    if (text.length === 0) {
-      return;
-    }
-    const requestId = ++copyRequestId;
-    try {
-      if (typeof navigator === "undefined" || navigator.clipboard === undefined) {
-        throw new Error("Clipboard API is unavailable in this browser context.");
-      }
-      await navigator.clipboard.writeText(text);
-      if (destroyed || requestId !== copyRequestId) {
-        return;
-      }
-      const announcement = `Copied logs for ${job.name}.`;
-      copyFeedback = copyFeedbackCopied(job.id);
-      statusAnnouncement = announcement;
-      scheduleCopyFeedbackReset(job.id, announcement);
-    } catch (caught) {
-      console.error("Copying job logs failed:", caught);
-      if (destroyed || requestId !== copyRequestId) {
-        return;
-      }
-      const announcement = `Could not copy logs for ${job.name}.`;
-      copyFeedback = copyFeedbackFailed(job.id);
-      statusAnnouncement = announcement;
-      scheduleCopyFeedbackReset(job.id, announcement);
-    }
-  }
-
   async function openCancelConfirmation() {
     cancelState = transitionCancelFlow(cancelState, { kind: "request" });
     statusAnnouncement = `Confirm cancellation for run #${run.id}.`;
@@ -817,7 +783,7 @@
       syncJobUrl(job.id);
     }
     if (announce) {
-      statusAnnouncement = `Selected job ${job.name} (${jobStateLabel(job.state)}).`;
+      statusAnnouncement = `Selected job ${job.name} (${jobStatusBadge(job).label}).`;
     }
   }
 
@@ -946,7 +912,7 @@
   }
 
   function handleWindowKeydown(event: KeyboardEvent) {
-    if (event.defaultPrevented || insightDraft !== null) {
+    if (event.defaultPrevented || insightDraft !== null || dispatchModalOpen) {
       return;
     }
     if (event.key === "Escape") {
@@ -1280,6 +1246,18 @@
             </form>
           </div>
         {/if}
+        {#if dispatchProject && dispatchBranch !== null}
+          <Button
+            type="button"
+            variant="secondary"
+            size="sm"
+            class="min-h-9"
+            disabled={data.project?.enabled === false || dispatchSubmitting}
+            onclick={() => (dispatchModalOpen = true)}
+          >
+            Edit and re-dispatch
+          </Button>
+        {/if}
       </div>
     {/snippet}
   </PageHeader>
@@ -1313,24 +1291,38 @@
   {#if deployWait !== null}
     <AlertBanner tone="status" title={deployWait} class="wrap-anywhere">
       <p>A step with secrets runs only on a deploy worker. It stays queued until one is free.</p>
+      {#snippet action()}
+        <Button href="/machines?pair=1&preset=deploy" variant="secondary" size="sm" class="min-h-9">
+          Pair deploy worker
+        </Button>
+      {/snippet}
     </AlertBanner>
   {/if}
+  {#snippet manageMachinesAction()}
+    <Button href="/machines" variant="secondary" size="sm" class="min-h-9">Manage machines</Button>
+  {/snippet}
   {#if waitingJobs.length > 0}
     <AlertBanner
       tone="warning"
-      title={waitingJobs.length === 1
-        ? `Job ${waitingJobs[0].name} is waiting for a worker`
-        : `${waitingJobs.length} queued jobs are waiting for a worker`}
+      title={waitBannerTitle(waitingJobs)}
+      action={waitingOnCodeRule ? manageMachinesAction : undefined}
       class="wrap-anywhere"
     >
-      <ul class="space-y-1 font-mono text-xs">
-        {#each groupWaitReasons(waitingJobs) as group (group.reason)}
-          <li>
-            <span class="font-semibold text-fg-primary">{group.names.join(", ")}:</span>
-            {" "}{group.reason}
-          </li>
-        {/each}
-      </ul>
+      <p class="text-xs text-fg-secondary">
+        {#if waitingJobs.length === 1}
+          Queued job <span class="font-mono text-fg-primary">{waitingJobs[0].name}</span>.
+          {#if selectedJobEntry?.job.id === waitingJobs[0].id}
+            See the job header below for wait details.
+          {:else}
+            Select it below to view wait details.
+          {/if}
+        {:else}
+          Queued jobs:
+          <span class="font-mono text-fg-primary"
+            >{waitingJobs.map((job) => job.name).join(", ")}</span
+          >. Select a queued job below to view its wait details.
+        {/if}
+      </p>
     </AlertBanner>
   {/if}
   {#if cargoCacheSummary}
@@ -1369,8 +1361,9 @@
     <RunPipelineSplitView
       {run}
       {jobs}
-      {now}
-      {timeline}
+      {waterfallStatic}
+      {liveTimings}
+      {waterfallOverlay}
       {failedJob}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       {rerunning}
@@ -1385,6 +1378,7 @@
 
   {#if runSummaryItems.length > 0}
     <RunSummaryPanel
+      {runId}
       items={runSummaryItems}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       onSelectJob={(job) => void jumpToJob(job, "summary")}
@@ -1616,6 +1610,7 @@
   )}
     {@const active = selectedJobEntry?.job.id === job.id}
     {@const sidebarWorker = formatWorkerLabel(job.workerId, data.workerNames)}
+    {@const jobBadge = jobStatusBadge(job)}
     <Button
       type="button"
       variant="plain"
@@ -1638,17 +1633,13 @@
         <span class="min-w-0 truncate font-mono text-xs font-medium text-fg-primary">
           {displayName}
         </span>
-        <StatusBadge
-          tone={stateTone(job.state)}
-          label={job.waitsForDeployWorker
-            ? "Waiting for a deploy worker"
-            : jobStateLabel(job.state)}
-          size="sm"
-          live={false}
-        />
+        <StatusBadge tone={jobBadge.tone} label={jobBadge.label} size="sm" live={false} />
       </div>
       <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs text-fg-muted">
         <span>{formatDuration(job.startedAt, job.finishedAt, now)}</span>
+        {#if job.replacedByRunId}
+          <span>· replaced by #{job.replacedByRunId}</span>
+        {/if}
         {#if job.exitCode !== null}
           <span>· exit {job.exitCode}</span>
         {/if}
@@ -1657,8 +1648,8 @@
         {/if}
       </div>
       {#if job.state === "queued" && job.waitReason}
-        <p class="truncate font-mono text-[11px] text-status-warning-text" title={job.waitReason}>
-          {job.waitReason}
+        <p class="truncate text-[11px] text-status-warning-text">
+          {jobWaitLabel(job.waitReason)}
         </p>
       {/if}
     </Button>
@@ -1773,7 +1764,8 @@
       data.stepArtifacts ?? [],
       selectedJob.id,
     )}
-    {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
+    {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
       <SurfaceCard padding="none" class="overflow-hidden">
@@ -1798,8 +1790,8 @@
           </div>
           <div class="flex shrink-0 items-center gap-2">
             <StatusBadge
-              tone={stateTone(selectedJob.state)}
-              label={jobStateLabel(selectedJob.state)}
+              tone={selectedJobBadge.tone}
+              label={selectedJobBadge.label}
               size="sm"
               live={false}
             />
@@ -1862,8 +1854,8 @@
                 {selectedJob.name}
               </h2>
               <StatusBadge
-                tone={stateTone(selectedJob.state)}
-                label={jobStateLabel(selectedJob.state)}
+                tone={selectedJobBadge.tone}
+                label={selectedJobBadge.label}
                 size="sm"
                 live={false}
               />
@@ -1878,7 +1870,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
+                · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               {#if selectedJobArtifactCount > 0}
@@ -1897,57 +1889,32 @@
                   {artifactCountLabel} <span aria-hidden="true">↑</span>
                 </Button>
               {/if}
-              <Button
-                type="button"
+              <CopyButton
+                value={() =>
+                  joinJobLogText(
+                    logs[selectedJob.id],
+                    showTimes ? { startedAt: selectedJob.startedAt, zone: $viewerZone } : null,
+                  )}
+                resetKey={`${runId}:${selectedJob.id}`}
+                disabled={!hasOutput}
+                label="Copy logs"
+                ariaLabels={{
+                  idle: `Copy logs for ${selectedJob.name}`,
+                  copied: `Copied logs for ${selectedJob.name}`,
+                  failed: `Copy failed for ${selectedJob.name} logs`,
+                }}
+                statusMessage={`Copied logs for ${selectedJob.name}.`}
+                errorMessage={`Could not copy logs for ${selectedJob.name}.`}
                 variant="secondary"
                 size="sm"
-                disabled={!hasOutput}
-                aria-label={copyButtonAriaLabel(copyFeedback, selectedJob.id, selectedJob.name)}
-                onclick={() => void copyLogs(selectedJob)}
-                class="min-h-9 gap-1.5"
-              >
-                <svg
-                  aria-hidden="true"
-                  viewBox="0 0 16 16"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  class="h-3.5 w-3.5 shrink-0"
-                >
-                  <rect x="5.5" y="5.5" width="8" height="8" rx="1.25" />
-                  <path
-                    d="M10.5 5.5V3.75A1.25 1.25 0 0 0 9.25 2.5h-5.5
-                       A1.25 1.25 0 0 0 2.5 3.75v5.5a1.25 1.25 0 0 0 1.25 1.25H5.5"
-                  />
-                </svg>
-                <span>{copyButtonText(copyFeedback, selectedJob.id)}</span>
-              </Button>
+              />
               {#if run.state !== "succeeded" && isRerunnableJob(selectedJob.state)}
-                <form
-                  method="POST"
-                  action="?/rerun"
-                  use:enhance={submitRerun(() => ({
-                    kind: "job",
-                    id: selectedJob.id,
-                    name: selectedJob.name,
-                    includeDownstream: true,
-                  }))}
-                >
-                  <HiddenInput name="jobId" value={selectedJob.id} />
-                  <HiddenInput name="includeDownstream" value="true" />
-                  <Button
-                    type="submit"
-                    variant="warning"
-                    size="sm"
-                    disabled={rerunning !== null}
-                    aria-label={`Rerun job ${selectedJob.name}`}
-                    class="min-h-9"
-                  >
-                    {rerunning?.kind === "job" && rerunning.id === selectedJob.id
-                      ? "Rerunning…"
-                      : "Rerun job"}
-                  </Button>
-                </form>
+                <JobRerunActions
+                  job={selectedJob}
+                  hasDownstream={jobs.some((job) => job.dependsOn?.includes(selectedJob.name))}
+                  {rerunning}
+                  {submitRerun}
+                />
               {/if}
             </div>
           </header>
@@ -1959,36 +1926,90 @@
               This job failed only on a network fetch.
             </p>
           {/if}
-          {#if selectedJob.placement}
-            <p
-              class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2 font-mono
-                     text-[11px] text-fg-secondary"
-            >
-              <span class="text-fg-muted">placement:</span>
-              {selectedJob.placement}
-            </p>
-          {/if}
-          {#if selectedJob.measuredSize || selectedJob.expectedSize}
-            <div
-              class="flex flex-wrap items-center gap-x-5 gap-y-1 border-b border-border-subtle
-                     bg-surface-subtle/60 px-5 py-2 font-mono text-[11px] text-fg-secondary"
-            >
-              <span>
-                <span class="text-fg-muted">measured:</span>
-                {formatJobMeasuredSize(selectedJob.measuredSize)}
-              </span>
-              <span>
-                <span class="text-fg-muted">expected:</span>
-                {formatJobExpectedSize(selectedJob.expectedSize)}
-              </span>
+          {@const measuredSummary = formatJobMeasuredSummary(selectedJob.measuredSize)}
+          {@const expectedSummary = formatJobExpectedSummary(selectedJob.expectedSize)}
+          {@const measuredDetails = formatJobMeasuredSize(selectedJob.measuredSize)}
+          {@const expectedDetails = formatJobExpectedSize(selectedJob.expectedSize)}
+          {@const hasResourceInfo =
+            measuredSummary !== null || expectedSummary !== null || Boolean(selectedJob.placement)}
+          {@const placementOnly =
+            measuredSummary === null && expectedSummary === null && Boolean(selectedJob.placement)}
+          {#if hasResourceInfo}
+            <div class="border-b border-border-subtle bg-surface-subtle/60 px-5 py-2">
+              <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1.5">
+                <div class="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-fg-secondary">
+                  {#if measuredSummary !== null}
+                    <span>
+                      <span class="text-fg-muted">Measured:</span>
+                      {" "}<span class="font-mono text-fg-primary tabular-nums"
+                        >{measuredSummary}</span
+                      >
+                    </span>
+                  {/if}
+                  {#if expectedSummary !== null}
+                    <span>
+                      <span class="text-fg-muted">Expected:</span>
+                      {" "}<span class="font-mono text-fg-primary tabular-nums"
+                        >{expectedSummary}</span
+                      >
+                    </span>
+                  {/if}
+                  {#if placementOnly}
+                    <span class="text-fg-secondary">Placement recorded</span>
+                  {/if}
+                </div>
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  aria-expanded={resourceDetailsOpen}
+                  aria-controls="selected-job-resource-details"
+                  onclick={() => {
+                    resourceDetailsOpen = !resourceDetailsOpen;
+                  }}
+                  class="font-mono text-[11px]"
+                >
+                  {resourceDetailsOpen ? "Hide resource details" : "Resource details"}
+                </Button>
+              </div>
+              <div
+                id="selected-job-resource-details"
+                hidden={!resourceDetailsOpen}
+                class="mt-2.5 space-y-1.5 border-t border-border-subtle pt-2.5 text-xs
+                       text-fg-secondary"
+              >
+                {#if measuredDetails !== null}
+                  <div>
+                    <span class="text-fg-muted">Measured usage:</span>
+                    {" "}<span class="font-mono text-fg-primary tabular-nums"
+                      >{measuredDetails}</span
+                    >
+                  </div>
+                {/if}
+                {#if expectedDetails !== null}
+                  <div>
+                    <span class="text-fg-muted">Expected sizing:</span>
+                    {" "}<span class="font-mono text-fg-primary tabular-nums"
+                      >{expectedDetails}</span
+                    >
+                  </div>
+                {/if}
+                {#if selectedJob.placement}
+                  <div>
+                    <span class="text-fg-muted">Placement:</span>
+                    {" "}<span class="font-mono text-fg-primary">{selectedJob.placement}</span>
+                  </div>
+                {/if}
+              </div>
             </div>
           {/if}
           {#if selectedJob.state === "queued" && selectedJob.waitReason}
             <div
               class="border-b border-status-warning-border bg-status-warning-bg px-5 py-2.5
-                     font-mono text-xs text-status-warning-text"
+                     text-xs text-status-warning-text"
             >
-              {selectedJob.waitReason}
+              <span class="font-semibold">{jobWaitLabel(selectedJob.waitReason)}:</span>
+              {" "}{selectedJob.waitReason}
             </div>
           {/if}
           {#if selectedJob.replacedByRunId}
@@ -2064,6 +2085,28 @@
       initialAction={insightDraft.action}
       formAction="?/createInsight"
       onclose={() => (insightDraft = null)}
+    />
+  {/if}
+
+  {#if dispatchProject && dispatchBranch !== null}
+    <DispatchRunModal
+      open={dispatchModalOpen}
+      project={dispatchProject}
+      initialBranch={dispatchBranch}
+      initialSha={run.headSha}
+      initialInputs={run.inputs ?? null}
+      submitting={dispatchSubmitting}
+      onSubmitStart={() => {
+        if (dispatchSubmitting) {
+          return false;
+        }
+        dispatchSubmitting = true;
+        return true;
+      }}
+      onSubmitEnd={() => {
+        dispatchSubmitting = false;
+      }}
+      onClose={() => (dispatchModalOpen = false)}
     />
   {/if}
 </div>

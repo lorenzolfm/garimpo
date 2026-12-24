@@ -59,6 +59,7 @@ impl Drop for Fake {
 fn ask() -> garimpo_analyst::harness::Ask<'static> {
     garimpo_analyst::harness::Ask {
         prompt: "the prompt",
+        images: &[],
         result_schema_json: r#"{"type":"object"}"#,
         mcp_url: "http://garimpo.test/mcp",
         mcp_token: "gmcp_secret",
@@ -113,6 +114,7 @@ async fn claude_gets_only_the_read_tools_and_no_key() {
     let servers = config["mcpServers"].as_object().unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers["garimpo"]["url"], "http://garimpo.test/mcp");
+    assert_eq!(servers["garimpo"]["timeout"], 180_000);
     let header = &servers["garimpo"]["headers"]["Authorization"];
     assert_eq!(*header, "Bearer ${GARIMPO_MCP_TOKEN}");
     let allowed: Vec<&str> = value("--allowedTools").split(',').collect();
@@ -133,6 +135,43 @@ async fn claude_gets_only_the_read_tools_and_no_key() {
             "PATH",
         ]
     );
+}
+
+#[tokio::test]
+async fn claude_sees_the_images_beside_the_prompt() {
+    let events: Vec<serde_json::Value> = serde_json::from_str(ANSWERED).unwrap();
+    let lines: Vec<String> = events.iter().map(ToString::to_string).collect();
+    let record = format!(
+        "printf '%s\\n' \"$@\" > \"$HOME/args\"\ncat > \"$HOME/stdin\"\ncat <<'END'\n{}\nEND",
+        lines.join("\n")
+    );
+    let fake = Fake::new("claude-images", SIGNED_IN, &record);
+    let images = [garimpo_analyst::harness::Image {
+        label: "The page at a desktop size".to_owned(),
+        webp: b"RIFF".to_vec(),
+    }];
+    let seeing = garimpo_analyst::harness::Ask { images: &images, ..ask() };
+    let harness = fake.harness();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let limit = std::time::Duration::from_secs(20);
+    let outcome = tokio::time::timeout(limit, harness.run(&seeing, cancel)).await.unwrap();
+    assert!(
+        matches!(&outcome, garimpo_analyst::harness::Outcome::Answered { result_json, .. }
+            if result_json == r#"{"summary":"ok"}"#),
+        "{outcome:?}"
+    );
+    let args = fake.wrote("args");
+    for pair in ["--output-format\nstream-json\n", "--input-format\nstream-json\n"] {
+        assert!(args.contains(pair), "{args}");
+    }
+    let told = fake.wrote("stdin");
+    assert_eq!(told.lines().count(), 1);
+    let told: serde_json::Value = serde_json::from_str(&told).unwrap();
+    let content = &told["message"]["content"];
+    assert_eq!(content[0]["text"], "the prompt");
+    assert_eq!(content[1]["text"], "The page at a desktop size");
+    assert_eq!(content[2]["source"]["media_type"], "image/webp");
+    assert_eq!(content[2]["source"]["data"], "UklGRg==");
 }
 
 #[tokio::test]

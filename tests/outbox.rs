@@ -1015,7 +1015,7 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slo
     assert_eq!(ids, [after.to_string()]);
     assert!(!held.contains(&after));
     assert_eq!((rows[0].attempts, rows[0].claimed), (0, false));
-    assert_eq!(listeners(&client).await, 0);
+    until_listening(&client, 0).await;
 }
 
 static LARGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -1319,14 +1319,11 @@ impl garimpo::outbox::Message for Stuck {
 
 impl garimpo::outbox::InDatabase for Stuck {
     async fn handle(
-        connection: &mut database::WriteConnection<'_>,
+        _: &mut database::WriteConnection<'_>,
         _: garimpo::outbox::MessageId,
         _: &Self,
     ) -> Result<(), database::Error> {
-        for _ in 0..3 {
-            diesel::select(slept(4.0)).load_one::<i32>(connection).await?;
-        }
-        Ok(())
+        std::future::pending().await
     }
 }
 
@@ -1338,7 +1335,6 @@ static QUICK_AND_STUCK: [garimpo::outbox::Handler; 2] = [
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
     let (test_database, client) = setup().await;
-    create_slept(&client).await;
     let database = database_on(test_database.url());
     let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;

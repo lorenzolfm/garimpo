@@ -2,13 +2,15 @@ pub const ACCEPT: &str = "application/json";
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const OPENAI_API: &str = "https://api.openai.com";
-pub const MAX_TOKENS: u32 = 1_024;
+pub const MAX_TOKENS: u32 = 6_144;
+pub const TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 pub const MODEL_NAME_MAX_LEN: usize = 128;
 
 const ANTHROPIC_PATH: &str = "/v1/messages";
 const OPENAI_PATH: &str = "/v1/chat/completions";
 
 const _: () = assert!(MAX_TOKENS > 0);
+const _: () = assert!(!TIMEOUT.is_zero());
 const _: () = assert!(MODEL_NAME_MAX_LEN > 0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +150,13 @@ impl Model {
         provider: Provider,
         name: ModelName,
     ) -> Result<Self, crate::sentinel::http::Error> {
-        let mut client = crate::sentinel::http::Client::new_with_tls(endpoint, tls, token, ACCEPT)?;
+        let mut client = crate::sentinel::http::Client::bounded(
+            endpoint,
+            tls,
+            token,
+            ACCEPT,
+            crate::sentinel::http::Limits { timeout: TIMEOUT, ..Default::default() },
+        )?;
         if provider == Provider::Anthropic {
             client = client
                 .with_auth_header("x-api-key")
@@ -206,7 +214,7 @@ impl Model {
         if text.trim().is_empty() {
             return Err(Error::EmptyResponse);
         }
-        Ok(sentinel::explain::parse_and_sanitize(&text, allowed_hosts)?)
+        Ok(sentinel::explain::parse_and_sanitize(&text, allowed_hosts, packet.evidence_to_cite())?)
     }
 }
 

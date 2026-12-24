@@ -5,6 +5,22 @@ use tracing_subscriber::layer::SubscriberExt as _;
 
 const EMAIL: &str = "admin@example.com";
 
+pub(super) const SIGN_IN_WAS_EARLIER: &str = "WITH earlier AS (
+       INSERT INTO admin_user_auth_attempts (
+         admin_user_id, email_blind_index, kind, method, outcome, client_address, at
+       )
+       SELECT admin_user_id, email_blind_index, kind, method, outcome,
+         client_address, at - interval '2 minutes'
+       FROM admin_user_auth_attempts
+       RETURNING id, admin_user_id, at
+     )
+     UPDATE admin_sessions
+     SET sign_in_attempt_id = earlier.id, created_at = earlier.at,
+       last_seen_at = earlier.at
+     FROM earlier
+     WHERE admin_sessions.admin_user_id = earlier.admin_user_id
+       AND admin_sessions.created_at = earlier.at + interval '2 minutes'";
+
 const NEW: &str = "correct horse battery staple";
 
 const NO_FACTOR_TO_SIGN_IN: Option<crate::proto::admin::sign_in_request::SecondFactor> =
@@ -146,20 +162,7 @@ async fn who_am_i_of_a_session_last_seen_a_step_ago_sees_it_again() {
     let mut client = client(&served.admin_url).await;
     let token = sign_in(&mut client, EMAIL, &password).await.unwrap().session_token;
     let look = served.look().await.unwrap();
-    let back = "WITH earlier AS (
-                  INSERT INTO admin_user_auth_attempts (
-                    admin_user_id, email_blind_index, kind, method, outcome, client_address, at
-                  )
-                  SELECT admin_user_id, email_blind_index, kind, method, outcome,
-                    client_address, at - interval '2 minutes'
-                  FROM admin_user_auth_attempts
-                  RETURNING id, at
-                )
-                UPDATE admin_sessions
-                SET sign_in_attempt_id = earlier.id, created_at = earlier.at,
-                  last_seen_at = earlier.at
-                FROM earlier";
-    assert_eq!(look.execute(back, &[]).await.unwrap(), 1);
+    assert_eq!(look.execute(SIGN_IN_WAS_EARLIER, &[]).await.unwrap(), 1);
 
     let refused = who_am_i(&mut client, &token).await;
 
@@ -1580,6 +1583,17 @@ fn the_response_oneofs_match_the_service_descriptors() {
             ("/garimpo.v1.WorkerService/GetFlakeInput".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.RunsService/GetArtifactPayload".to_owned(), "payload".to_owned()),
             ("/garimpo.v1.SentinelService/GetFilingStatus".to_owned(), "filing".to_owned()),
+            ("/garimpo.v1.AnalystService/Lease".to_owned(), "assignment.design.subject".to_owned()),
+            ("/garimpo.v1.LoopsService/GetInboxItem".to_owned(), "start".to_owned()),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.readings.outcome".to_owned()
+            ),
+            (
+                "/garimpo.v1.LoopsService/GetInboxItem".to_owned(),
+                "fix.rows.before.outcome".to_owned()
+            ),
+            ("/garimpo.v1.LoopsService/StartInboxItem".to_owned(), "outcome".to_owned()),
             ("/garimpo.v1.MachineCacheService/UploadMachineNar".to_owned(), "outcome".to_owned()),
         ]
     );

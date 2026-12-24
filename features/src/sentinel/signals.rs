@@ -1,5 +1,14 @@
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Repositories,
+    Fast,
+    All,
+}
+
 #[derive(Default)]
 pub struct Observations {
+    pub skipped: Vec<sentinel::config::ProbeName>,
+    pub visibilities: crate::sentinel::suggestions::Visibilities,
     pub failures: Vec<(sentinel::config::ProbeName, String)>,
     pub repos: Vec<sentinel::config::Repo>,
     pub findings: Vec<sentinel::finding::Finding>,
@@ -15,7 +24,7 @@ struct MutationBudget {
 pub async fn load(
     pool: &database::Pool,
     config: Option<&sentinel::config::Config>,
-    include_findings: bool,
+    scope: Scope,
 ) -> Result<Observations, String> {
     let probes = config.map_or_else(Vec::new, |config| config.test_probes().to_vec());
     pool.read(async move |connection| {
@@ -38,7 +47,10 @@ pub async fn load(
             )) else {
                 return Ok(Err(format!("invalid repository for {}", probe.project())));
             };
-            if include_findings && row.enabled {
+            if scope == Scope::Fast {
+                observations.skipped.push(probe.name().clone());
+            }
+            if scope == Scope::All && row.enabled {
                 observe(connection, &row, probe, &repo, &mut observations, &mut budget).await?;
             }
             observations.repos.push(repo);
@@ -46,8 +58,22 @@ pub async fn load(
         let db_probes =
             crate::sentinel::observability::load_active_probes_in_tx(connection).await?;
         observations.repos.extend(db_probes.repos);
-        if include_findings {
-            observations.project_probes = db_probes.probes;
+        observations.visibilities =
+            crate::sentinel::suggestions::Visibilities::load(connection).await?;
+        for name in database::queries::sentinel_learning::flaky_issue_repos(connection).await? {
+            if let Ok(repo) = sentinel::config::Repo::parse(name.as_str())
+                && observations.visibilities.of(&repo).is_some()
+            {
+                observations.repos.push(repo);
+            }
+        }
+        if scope != Scope::Repositories {
+            let (skipped, due): (Vec<_>, Vec<_>) = db_probes
+                .probes
+                .into_iter()
+                .partition(|probe| scope == Scope::Fast && probe.is_slow());
+            observations.skipped.extend(skipped.into_iter().map(|probe| probe.probe_name));
+            observations.project_probes = due;
             observations.connections = db_probes.connections;
             observations.failures.extend(db_probes.failures);
         }

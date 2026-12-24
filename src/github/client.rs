@@ -376,7 +376,7 @@ impl SharedTls {
     }
 }
 
-const fn is_private(address: std::net::IpAddr) -> bool {
+pub(crate) const fn is_private(address: std::net::IpAddr) -> bool {
     match address.to_canonical() {
         std::net::IpAddr::V4(v4) => {
             let [first, second, ..] = v4.octets();
@@ -932,7 +932,16 @@ struct ClosingPullRequestNode {
     number: i32,
     state: String,
     is_draft: bool,
+    #[serde(default)]
+    merged_at: Option<String>,
+    #[serde(default)]
+    merge_commit: Option<MergeCommit>,
     repository: RepositoryName,
+}
+
+#[derive(serde::Deserialize)]
+struct MergeCommit {
+    oid: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -944,7 +953,13 @@ struct RepositoryName {
 const TRACKED_ISSUE_QUERY: &str = "query($owner: String!, $repo: String!, $number: Int!) { \
      repository(owner: $owner, name: $repo) { issue(number: $number) { state \
      closedByPullRequestsReferences(first: 50, includeClosedPrs: true) { \
-     nodes { number state isDraft repository { nameWithOwner } } } } } }";
+     nodes { number state isDraft mergedAt mergeCommit { oid } \
+     repository { nameWithOwner } } } } } }";
+
+#[derive(serde::Deserialize)]
+struct CompareResponse {
+    status: String,
+}
 
 #[derive(serde::Deserialize)]
 struct CreatedIssueResponse {
@@ -1227,9 +1242,10 @@ impl InstallationTokenScope {
     }
 }
 
-#[derive(Clone, Copy)]
-enum RepoTokenScope {
+#[derive(Debug, Clone, Copy)]
+pub enum RepoTokenScope {
     ContentsRead,
+    DiscussionsRead,
     IssuesRead,
     IssuesWrite,
     PullRequestsRead,
@@ -1240,6 +1256,7 @@ impl RepoTokenScope {
     const fn permissions(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::ContentsRead => &[("contents", "read")],
+            Self::DiscussionsRead => &[("discussions", "read")],
             Self::IssuesRead => &[("issues", "read")],
             Self::IssuesWrite => &[("issues", "write")],
             Self::PullRequestsRead => &[("pull_requests", "read")],
@@ -1309,6 +1326,7 @@ pub struct Client {
     issue_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     issue_write_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     contents_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
+    discussion_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     pull_request_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     tracking_tokens: std::sync::Arc<tokio::sync::Mutex<RepoTokenCache>>,
     installation_ids: std::sync::Arc<tokio::sync::Mutex<RepoLookupCache>>,
@@ -1357,6 +1375,7 @@ impl Client {
             issue_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             issue_write_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             contents_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
+            discussion_tokens: std::sync::Arc::new(tokio::sync::Mutex::new(RepoTokenCache::new())),
             pull_request_tokens: std::sync::Arc::new(
                 tokio::sync::Mutex::new(RepoTokenCache::new()),
             ),
@@ -1879,6 +1898,7 @@ impl Client {
     fn repo_token_cache(&self, scope: RepoTokenScope) -> &tokio::sync::Mutex<RepoTokenCache> {
         match scope {
             RepoTokenScope::ContentsRead => &self.contents_tokens,
+            RepoTokenScope::DiscussionsRead => &self.discussion_tokens,
             RepoTokenScope::IssuesRead => &self.issue_tokens,
             RepoTokenScope::IssuesWrite => &self.issue_write_tokens,
             RepoTokenScope::PullRequestsRead => &self.pull_request_tokens,
@@ -1925,7 +1945,13 @@ impl Client {
                 hint_installation_id,
                 TokenInvalidation::OnInstallationChange,
                 |installation_id| {
-                    self.post_issue_with_token(installation_id, repo, &path, &payload)
+                    self.write_issue_with_token::<CreatedIssueResponse>(
+                        installation_id,
+                        repo,
+                        &http::Method::POST,
+                        &path,
+                        &payload,
+                    )
                 },
             )
             .await?;
@@ -1954,18 +1980,19 @@ impl Client {
         Ok(features::insights::OpenedIssue { number, url: response.html_url })
     }
 
-    async fn post_issue_with_token(
+    async fn write_issue_with_token<Resp: serde::de::DeserializeOwned>(
         &self,
         installation_id: database::types::PositiveBigint,
         repository: &database::types::GithubRepoName,
+        method: &http::Method,
         path: &str,
         payload: &serde_json::Value,
-    ) -> Result<CreatedIssueResponse, GithubError> {
+    ) -> Result<Resp, GithubError> {
         let (mut token, origin) = self
             .get_or_mint_repo_scoped_token(installation_id, repository, RepoTokenScope::IssuesWrite)
             .await?;
         let mut response =
-            self.send_json(http::Method::POST, path, token.bearer.as_str(), payload).await;
+            self.send_json(method.clone(), path, token.bearer.as_str(), payload).await;
         if origin == TokenOrigin::Cached
             && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
         {
@@ -1977,11 +2004,108 @@ impl Client {
                     RepoTokenScope::IssuesWrite,
                 )
                 .await?;
-            response =
-                self.send_json(http::Method::POST, path, token.bearer.as_str(), payload).await;
+            response = self.send_json(method.clone(), path, token.bearer.as_str(), payload).await;
         }
         if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
             self.issue_write_tokens.lock().await.remove_rejected(&token);
+        }
+        response
+    }
+
+    pub async fn answer_issue(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: features::insights::IssueAnswer<'_>,
+    ) -> Result<(), GithubError> {
+        let issue = format!("/repos/{}/{}/issues/{}", owner.as_str(), repo.as_str(), *issue_number);
+        let (method, path, payload) = match answer {
+            features::insights::IssueAnswer::Comment(body) => (
+                http::Method::POST,
+                format!("{issue}/comments"),
+                serde_json::json!({ "body": body }),
+            ),
+            features::insights::IssueAnswer::Reopen => {
+                (http::Method::PATCH, issue, serde_json::json!({ "state": "open" }))
+            },
+        };
+        let written = self.with_installation_refresh(
+            owner,
+            repo,
+            hint_installation_id,
+            TokenInvalidation::OnInstallationChange,
+            |installation_id| {
+                self.write_issue_with_token::<serde::de::IgnoredAny>(
+                    installation_id,
+                    repo,
+                    &method,
+                    &path,
+                    &payload,
+                )
+            },
+        );
+        tokio::time::timeout(OPERATION_TIMEOUT, written)
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        Ok(())
+    }
+
+    pub async fn contains_commit(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        commit: &database::types::Commit,
+        version: &database::types::fixes::RunningVersion,
+    ) -> Result<bool, GithubError> {
+        let path = format!(
+            "/repos/{}/{}/compare/{}...{}?per_page=1&page=2",
+            owner.as_str(),
+            repo.as_str(),
+            commit.as_str(),
+            version.as_str(),
+        );
+        let compared = self.with_installation_refresh(
+            owner,
+            repo,
+            hint_installation_id,
+            TokenInvalidation::OnInstallationChange,
+            |installation_id| self.compare_with_token(installation_id, repo, &path),
+        );
+        let (response, _) = tokio::time::timeout(OPERATION_TIMEOUT, compared)
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        match response.status.as_str() {
+            "ahead" | "identical" => Ok(true),
+            "behind" | "diverged" => Ok(false),
+            other => Err(GithubError::InvalidResponse(format!(
+                "unexpected GitHub comparison status {other:?}"
+            ))),
+        }
+    }
+
+    async fn compare_with_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        path: &str,
+    ) -> Result<CompareResponse, GithubError> {
+        let scope = RepoTokenScope::ContentsRead;
+        let (mut token, origin) =
+            self.get_or_mint_repo_scoped_token(installation_id, repository, scope).await?;
+        let mut response = self.send_get(path, token.bearer.as_str()).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.contents_tokens.lock().await.remove_rejected(&token);
+            (token, _) =
+                self.get_or_mint_repo_scoped_token(installation_id, repository, scope).await?;
+            response = self.send_get(path, token.bearer.as_str()).await;
+        }
+        if matches!(response, Err(GithubError::HttpStatus { status: 401, .. })) {
+            self.contents_tokens.lock().await.remove_rejected(&token);
         }
         response
     }
@@ -2380,6 +2504,11 @@ impl Client {
             .await
             .entries
             .retain(|key, _| key.installation_id != installation_id);
+        self.discussion_tokens
+            .lock()
+            .await
+            .entries
+            .retain(|key, _| key.installation_id != installation_id);
         self.tracking_tokens
             .lock()
             .await
@@ -2748,6 +2877,81 @@ impl Client {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RepoRead<'a> {
+    pub scope: RepoTokenScope,
+    pub path: &'a str,
+    pub graphql: Option<&'a serde_json::Value>,
+}
+
+impl Client {
+    pub async fn read_repository(
+        &self,
+        owner: &database::types::GithubLogin,
+        repo: &database::types::GithubRepoName,
+        hint_installation_id: Option<database::types::PositiveBigint>,
+        read: RepoRead<'_>,
+    ) -> Result<serde_json::Value, GithubError> {
+        assert!(read.scope.permissions().iter().all(|(_, access)| *access == "read"));
+        assert!(read.path.starts_with('/'));
+        assert!(read.path.len() <= URL_MAX_LEN);
+        let reading = self.with_installation_refresh(
+            owner,
+            repo,
+            hint_installation_id,
+            TokenInvalidation::OnInstallationChange,
+            |installation_id| self.read_with_token(installation_id, repo, read),
+        );
+        let (body, _) = tokio::time::timeout(PULL_REQUESTS_OPERATION_TIMEOUT, reading)
+            .await
+            .map_err(|_| GithubError::Timeout)??;
+        Ok(body)
+    }
+
+    async fn read_with_token(
+        &self,
+        installation_id: database::types::PositiveBigint,
+        repository: &database::types::GithubRepoName,
+        read: RepoRead<'_>,
+    ) -> Result<serde_json::Value, GithubError> {
+        let transport = self
+            .transport
+            .clone()
+            .with_timeout(PULL_REQUESTS_REQUEST_TIMEOUT)
+            .with_response_body_max(PULL_REQUESTS_PAGE_BODY_MAX_BYTES);
+        let (mut token, origin) =
+            self.get_or_mint_repo_scoped_token(installation_id, repository, read.scope).await?;
+        let mut response = self.send_read(&transport, read, token.bearer.as_str()).await;
+        if origin == TokenOrigin::Cached
+            && matches!(response, Err(GithubError::HttpStatus { status: 401, .. }))
+        {
+            self.repo_token_cache(read.scope).lock().await.remove_rejected(&token);
+            (token, _) =
+                self.get_or_mint_repo_scoped_token(installation_id, repository, read.scope).await?;
+            response = self.send_read(&transport, read, token.bearer.as_str()).await;
+        }
+        if matches!(response, Err(GithubError::HttpStatus { status: 401 | 404, .. })) {
+            self.repo_token_cache(read.scope).lock().await.remove_rejected(&token);
+        }
+        response
+    }
+
+    async fn send_read(
+        &self,
+        transport: &HttpTransport,
+        read: RepoRead<'_>,
+        bearer: &str,
+    ) -> Result<serde_json::Value, GithubError> {
+        let (method, body) = match read.graphql {
+            Some(query) => (http::Method::POST, Some(encode_json_body(query)?)),
+            None => (http::Method::GET, None),
+        };
+        let (_, answer) =
+            self.send_request_over(transport, method, read.path, bearer, body).await?;
+        Ok(answer)
+    }
+}
+
 fn parse_pull_request_summary(
     raw: &PullRequestSummaryResponse,
 ) -> Result<database::queries::pull_requests::PullRequestRecord, GithubError> {
@@ -3113,6 +3317,45 @@ impl features::insights::IssueOpener for Client {
                 .map_err(|error| issue_open_error(&error))
         })
     }
+
+    fn answer_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        Box::pin(async move {
+            self.answer_issue(owner, repo, installation_id, issue_number, answer)
+                .await
+                .map_err(|error| issue_open_error(&error))
+        })
+    }
+}
+
+impl features::fixes::Releases for Client {
+    fn contains_commit<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        commit: &'a database::types::Commit,
+        version: &'a database::types::fixes::RunningVersion,
+    ) -> features::fixes::Comparing<'a> {
+        Box::pin(async move {
+            match self.contains_commit(owner, repo, installation_id, commit, version).await {
+                Ok(true) => Ok(features::fixes::Holds::Yes),
+                Ok(false) => Ok(features::fixes::Holds::No),
+                Err(GithubError::HttpStatus { status: 404 | 422, .. }) => {
+                    Ok(features::fixes::Holds::UnknownVersion)
+                },
+                Err(error) => {
+                    Err(features::insights::IssueFetchError::new(error.operator_summary()))
+                },
+            }
+        })
+    }
 }
 
 fn issue_open_error(error: &GithubError) -> features::insights::IssueOpenError {
@@ -3296,7 +3539,20 @@ fn parse_tracked_issue(
         let number = pull.number.try_into().map_err(|_| {
             GithubError::InvalidResponse("a pull request's number must be positive".to_owned())
         })?;
-        closed_by.push(features::loops::ClosingPullRequest { number, state });
+        let merge = pull
+            .merged_at
+            .map(|at| {
+                time::OffsetDateTime::parse(&at, &time::format_description::well_known::Rfc3339)
+                    .map(|at| features::loops::Merge {
+                        at,
+                        commit: pull.merge_commit.and_then(|merged| merged.oid.parse().ok()),
+                    })
+                    .map_err(|error| {
+                        GithubError::InvalidResponse(format!("invalid pull mergedAt: {error}"))
+                    })
+            })
+            .transpose()?;
+        closed_by.push(features::loops::ClosingPullRequest { number, state, merge });
     }
     Ok(features::loops::TrackedIssue { is_open, closed_by })
 }
@@ -3939,6 +4195,7 @@ mod tests {
 
         let issue = track(3).await.unwrap();
         let draft = features::loops::ClosingPullRequest {
+            merge: None,
             number: 7.try_into().unwrap(),
             state: features::loops::PullRequestState::Draft,
         };

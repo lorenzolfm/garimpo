@@ -1,0 +1,97 @@
+body {
+  margin: 0 auto;
+  max-width: 960px;
+  padding: 0 16px;
+  font: 16px/1.5 sans-serif;
+  color: #222;
+}
+.bar {
+  display: flex;
+  gap: 20px;
+  align-items: center;
+  padding: 14px 0;
+  border-bottom: 1px solid #ddd;
+}
+.logo {
+  font-weight: 700;
+  font-size: 20px;
+  margin-right: auto;
+}
+a {
+  color: #1b5fa8;
+}
+h1 {
+  font-size: 30px;
+  line-height: 1.2;
+}
+.hint {
+  color: #b4b4b4;
+}
+.small {
+  font-size: 11px;
+}
+.button {
+  display: inline-block;
+  padding: 10px 18px;
+  border-radius: 6px;
+  background: #f2a541;
+  color: #fff;
+}
+.cards,
+#results {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 16px;
+}
+.card {
+  width: 200px;
+  padding: 12px;
+  border: 1px solid #ddd;
+  border-radius: 8px;
+}
+.card img {
+  width: 100%;
+  height: 120px;
+}
+.plus {
+  float: right;
+  font-style: normal;
+  cursor: pointer;
+  color: #bbb;
+}
+.promo {
+  margin: 0;
+  padding: 18px;
+  background: #203a5c;
+  color: #fff;
+  text-align: center;
+}
+form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  max-width: 420px;
+}
+input {
+  padding: 10px;
+  border: 1px solid #ccc;
+  border-radius: 6px;
+  font-size: 16px;
+}
+.need {
+  border-color: #e06666;
+}
+.gap {
+  height: 700px;
+}
+button {
+  padding: 12px;
+  border: 0;
+  border-radius: 6px;
+  background: #1b5fa8;
+  color: #fff;
+  font-size: 16px;
+}
+button:disabled {
+  opacity: 0.4;
+}

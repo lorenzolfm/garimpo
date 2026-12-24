@@ -824,7 +824,7 @@ impl Hold {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct ClaimedRow {
     id: MessageId,
     address: AddressText,
@@ -1428,13 +1428,13 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct HeldAddress {
     address: AddressText,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct ExpiredRow {
     id: MessageId,
     address: AddressText,
@@ -1724,7 +1724,7 @@ pub struct DeadPage {
 
 #[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct DeadRow {
     id: MessageId,
     address: AddressText,
@@ -1819,7 +1819,7 @@ pub struct Counts {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::outbox)]
 struct AddressCountRow {
     address: AddressText,
     #[diesel(select_expression = diesel::dsl::count_star())]

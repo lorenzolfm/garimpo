@@ -7,7 +7,7 @@
     FormField,
     PageHeader,
     SectionHeading,
-    Select,
+    SelectInput,
     SurfaceCard,
     TextInput,
   } from "$lib/components/ui";
@@ -136,11 +136,11 @@
 
       <div class="space-y-2 border-t border-border-subtle pt-4">
         <FormField for="secondFactorKind" label="Second Factor (if TOTP is enabled)">
-          <Select id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
+          <SelectInput id="secondFactorKind" name="secondFactorKind" bind:value={secondFactorKind}>
             <option value="none">None</option>
             <option value="totp">Authenticator code (TOTP)</option>
             <option value="recovery">One-time recovery code</option>
-          </Select>
+          </SelectInput>
         </FormField>
 
         {#if secondFactorKind !== "none"}

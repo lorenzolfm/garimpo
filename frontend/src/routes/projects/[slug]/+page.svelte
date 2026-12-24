@@ -10,7 +10,7 @@
   } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import { ciScheduleReadinessLabel, ciScheduleReadinessTone } from "$lib/schedule";
   import type { PageData } from "./$types";
 
@@ -21,11 +21,6 @@
   const fuzzTargetCount = $derived(data.fuzzTargetCount);
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
-
-  const copyButtonClass =
-    "inline-flex min-h-8 items-center rounded-control border border-border-default " +
-    "bg-surface-subtle px-3 font-mono text-xs font-medium text-fg-primary transition-colors " +
-    "hover:border-border-strong hover:bg-surface-elevated";
 
   const runColumns: DataTableColumns = [
     { label: "Run" },
@@ -60,6 +55,25 @@
         class="ml-2 font-mono font-semibold underline underline-offset-2"
       >
         Open Fuzzing tab
+      </a>
+    </AlertBanner>
+  {/if}
+
+  {#if data.heldRunsProblem}
+    <AlertBanner tone="warning">Could not count held runs: {data.heldRunsProblem}</AlertBanner>
+  {:else if data.heldRuns && data.heldRuns.count > 0}
+    {@const heldCount = heldRunCountLabel(data.heldRuns)}
+    <AlertBanner tone="warning">
+      <span>
+        {heldCount === "1"
+          ? "1 held bot PR run is waiting for manual release."
+          : `${heldCount} held bot PR runs are waiting for manual release.`}
+      </span>
+      <a
+        href={`/runs?project=${encodeURIComponent(slug)}&state=held`}
+        class="ml-2 font-mono font-semibold underline underline-offset-2"
+      >
+        Review held runs
       </a>
     </AlertBanner>
   {/if}
@@ -211,7 +225,9 @@
             value={data.badge.markdown}
             label="Copy Markdown"
             statusMessage="Copied badge Markdown snippet"
-            class={copyButtonClass}
+            variant="secondary"
+            size="sm"
+            class="font-mono"
           />
         </div>
         <pre

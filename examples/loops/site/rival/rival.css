@@ -1,0 +1,43 @@
+body {
+  margin: 0 auto;
+  max-width: 900px;
+  padding: 0 16px;
+  font: 17px/1.5 sans-serif;
+  color: #1c1c1c;
+}
+header {
+  display: flex;
+  gap: 24px;
+  padding: 16px 0;
+  border-bottom: 1px solid #ddd;
+}
+a {
+  color: #0a5a3c;
+}
+.button,
+button {
+  padding: 12px 20px;
+  border: 0;
+  border-radius: 8px;
+  background: #0a5a3c;
+  color: #fff;
+}
+.button {
+  display: inline-block;
+}
+button {
+  font-size: 16px;
+}
+label {
+  display: block;
+  margin: 12px 0;
+}
+form {
+  max-width: 420px;
+}
+input:not([type="checkbox"]) {
+  display: block;
+  width: 100%;
+  padding: 12px;
+  font-size: 16px;
+}
