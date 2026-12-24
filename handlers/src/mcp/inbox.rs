@@ -284,6 +284,7 @@ pub(crate) struct GetInboxItemOutput {
     pub(crate) goal: String,
     pub(crate) marked_useful: bool,
     pub(crate) problem: Vec<InboxClaimOutput>,
+    pub(crate) stopped_note: Option<String>,
     pub(crate) solutions_from: &'static str,
     pub(crate) no_solutions: Option<&'static str>,
     pub(crate) solutions: Vec<InboxSolutionOutput>,
@@ -405,7 +406,8 @@ pub(crate) const fn summary(tool: InboxTool) -> &'static str {
             "Fetch one inbox item by the kind and id of list_inbox: its problem, its solutions \
              with impact, scope, risk and the prompt of each one, its evidence, its activity, and \
              the plan and verdict of the check after the deploy. A prompt is a proposal that a \
-             person must approve. Only a person can start, snooze, archive or grade an item, on \
+             person must approve. If stopped_note isn't null, the problem stopped and no prompt \
+             has work left. Only a person can start, snooze, archive or grade an item, on \
              its page."
         },
     }
@@ -960,21 +962,29 @@ pub(crate) fn map_detail(
             evidence_ids: claim.sources,
         })
         .collect();
-    let has_solutions = detail.origin != features::inbox::detail::Origin::Runbook;
-    let mut offers = detail.offers;
-    let runbook_prompt = if has_solutions || offers.is_empty() {
-        None
-    } else {
-        Some(map_prompt(offers.remove(0).draft, "runbook_prompt", &mut cuts))
+    let stopped_note = match detail.start {
+        features::inbox::detail::Start::Ready(ready) => ready.fixed_text,
+        features::inbox::detail::Start::Queued | features::inbox::detail::Start::Blocked(_) => None,
     };
-    let solutions: Vec<_> = offers
-        .into_iter()
-        .filter(|_| has_solutions)
-        .enumerate()
-        .map(|(index, offer)| {
-            map_solution(index, offer, detail.recommended, detail.chosen, &mut cuts)
-        })
-        .collect();
+    let stopped_note = stopped_note.map(|text| cuts.text("stopped_note", text, PROMPT_BYTES_MAX));
+    let mut offers = detail.offers.into_iter();
+    let (solutions, runbook_prompt) = match detail.origin {
+        features::inbox::detail::Origin::Runbook => {
+            let runbook = offers.next();
+            assert!(offers.next().is_none(), "a runbook is one prompt");
+            let prompt = runbook.map(|offer| map_prompt(offer.draft, "runbook_prompt", &mut cuts));
+            (Vec::new(), prompt)
+        },
+        features::inbox::detail::Origin::Investigation
+        | features::inbox::detail::Origin::Model
+        | features::inbox::detail::Origin::Rules
+        | features::inbox::detail::Origin::Loop => {
+            let solutions = offers.enumerate().map(|(index, offer)| {
+                map_solution(index, offer, detail.recommended, detail.chosen, &mut cuts)
+            });
+            (solutions.collect(), None)
+        },
+    };
     let plan = detail.plan.or_else(|| detail.fix.as_ref().map(|fix| fix.plan.clone()));
     GetInboxItemOutput {
         notice: NOTICE,
@@ -982,8 +992,9 @@ pub(crate) fn map_detail(
         goal: detail.goal,
         marked_useful: detail.is_hearted,
         problem,
+        stopped_note,
         solutions_from: origin_name(detail.origin),
-        no_solutions: solutions.is_empty().then_some(NO_SOLUTIONS),
+        no_solutions: runbook_prompt.is_some().then_some(NO_SOLUTIONS),
         solutions,
         runbook_prompt,
         evidence: map_evidence(detail.sources, base_url, &mut cuts),

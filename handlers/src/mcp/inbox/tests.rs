@@ -323,6 +323,29 @@ fn each_cut_text_of_a_fix_is_named() {
 }
 
 #[test]
+fn an_item_that_stopped_gives_the_note_that_the_page_shows_in_place_of_its_prompts() {
+    let starts = |fixed_text: Option<&str>| features::inbox::detail::Detail {
+        start: features::inbox::detail::Start::Ready(Box::new(features::inbox::detail::Ready {
+            verb: features::sentinel::filing::Verb::Quiet { closes: true },
+            repository: "acme/elo".to_owned(),
+            issue_number: Some(7),
+            labels: Vec::new(),
+            ending: String::new(),
+            digest: None,
+            fixed_text: fixed_text.map(str::to_owned),
+            warning: None,
+        })),
+        ..detail()
+    };
+    let shown = crate::mcp::inbox::map_detail(starts(Some("It stopped.")), BASE);
+    assert_eq!(shown.stopped_note.as_deref(), Some("It stopped."));
+    let shown = crate::mcp::inbox::map_detail(starts(None), BASE);
+    assert_eq!(shown.stopped_note, None);
+    let shown = crate::mcp::inbox::map_detail(detail(), BASE);
+    assert_eq!(shown.stopped_note, None);
+}
+
+#[test]
 fn an_item_without_solutions_says_so_and_gives_the_runbook_prompt() {
     let runbook = features::inbox::detail::Detail {
         origin: features::inbox::detail::Origin::Runbook,

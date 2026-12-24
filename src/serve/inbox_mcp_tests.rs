@@ -660,3 +660,50 @@ async fn insights_and_suggestions_open_with_their_own_solutions() {
     assert_eq!(shown["pull_request_url"], "https://github.com/lorenzolfm/elo/pull/8");
     bench.analyses.signals.closer.close();
 }
+
+#[tokio::test]
+async fn a_suggestion_with_a_design_gives_the_prompt_of_the_version_on_the_page() {
+    let bench = Box::pin(crate::serve::designs_tests::Bench::start()).await;
+    let id = bench.suggestion().await;
+    let reader = Reader::new(bench.loops.pool(), None).await;
+    let prompt = async |option: u64| {
+        let shown = reader.item("suggestion", &id).await;
+        let solutions = shown["solutions"].as_array().unwrap();
+        let of_option = |found: &&serde_json::Value| found["option"].as_u64() == Some(option);
+        prompt_of(&solutions.iter().find(of_option).unwrap()["prompt"]).1
+    };
+    let first = bench.canvas(&id).await.versions[0].public_id.clone();
+    bench.comment(&id, Some(&first), None).await.unwrap();
+    bench.ask_revision(&id, &first).await.unwrap();
+    bench.revise(&id, &crate::serve::designs_tests::FakeBrowser::new()).await;
+    let newest = prompt(0).await;
+    assert!(newest.contains("Version 2 of this design"), "{newest}");
+    assert!(newest.contains("## HTML and CSS"), "{newest}");
+    let other = prompt(1).await;
+    assert!(other.contains("Version 1 of this design"), "{other}");
+
+    let contrast = serde_json::json!([{
+        "check": "contrast", "blocks": true, "viewport": "mobile", "element": "h1",
+        "detail": "2.1:1",
+    }]);
+    let find = async |findings: serde_json::Value, from_number: i16| {
+        let sql = "UPDATE design_versions SET findings_json = $1::text::jsonb
+                    WHERE number >= $2::int2";
+        let findings = findings.to_string();
+        bench.loops.client().execute(sql, &[&findings, &from_number]).await.unwrap()
+    };
+    assert_eq!(find(contrast.clone(), 2).await, 1);
+    let passing = prompt(0).await;
+    assert!(passing.contains("Version 1 of this design"), "{passing}");
+    assert_eq!(find(contrast, 1).await, 3);
+    let plain = prompt(0).await;
+    assert!(!plain.contains("of this design"), "no version passes: {plain}");
+    assert_eq!(find(serde_json::json!([]), 1).await, 3);
+
+    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let started = bench.pick(&opener, &id, 0, Some(&first)).await;
+    assert!(matches!(started, features::loops::StartOutcome::Started { .. }), "{started:?}");
+    let chosen = prompt(0).await;
+    assert!(chosen.contains("Version 1 of this design"), "the started one stays: {chosen}");
+    bench.loops.analyses.signals.closer.close();
+}

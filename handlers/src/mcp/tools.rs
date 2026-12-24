@@ -172,9 +172,7 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
         name: "list_insights",
         summary: "List tracked CI performance insights with lifecycle status, baseline and \
                   current metric values, and linked GitHub issues, optionally filtered by \
-                  project (slug or public_id) and state. Bounded to 50 insights per page. For \
-                  what needs a person now, with grades and solutions, use list_inbox: it holds \
-                  the insights too.",
+                  project (slug or public_id) and state. Bounded to 50 insights per page.",
     },
     inbox_tool(crate::mcp::inbox::InboxTool::List, "list_inbox"),
     inbox_tool(crate::mcp::inbox::InboxTool::Get, "get_inbox_item"),
@@ -244,8 +242,16 @@ pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
     TOOLS.iter().copied().find(|spec| spec.name == name)
 }
 
-pub(crate) fn tool_description(spec: ToolSpec) -> String {
-    format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
+const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
+                             list_inbox: it holds the insights too.";
+
+fn tool_description(spec: ToolSpec, caller: Caller) -> String {
+    let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
+    let pointer = match spec.kind {
+        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
+        _ => "",
+    };
+    format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
 fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
@@ -786,7 +792,7 @@ pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec),
+                "description": tool_description(spec, caller),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,

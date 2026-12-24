@@ -780,6 +780,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_token_that_may_read_the_inbox_is_told_about_it() {
+        for (scope, is_told) in [
+            (database::types::mcp::McpTokenScope::Read, true),
+            (database::types::mcp::McpTokenScope::Write, true),
+            (database::types::mcp::McpTokenScope::Analyst, false),
+        ] {
+            let listed = crate::mcp::tools::tools_list_json(caller(scope));
+            let insights = listed["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tool| tool["name"] == "list_insights")
+                .unwrap();
+            let description = insights["description"].as_str().unwrap();
+            assert_eq!(description.contains("use list_inbox"), is_told, "{description}");
+            assert_eq!(listed.to_string().contains("list_inbox"), is_told, "{scope:?}");
+        }
+    }
+
+    #[test]
     fn a_loop_lists_only_the_tools_for_what_it_may_read() {
         let analyst = database::types::mcp::McpTokenScope::Analyst;
         let listed = |loop_reads| -> Vec<String> {
@@ -1125,6 +1145,7 @@ mod tests {
                 text: "The pool is empty.".to_owned(),
                 evidence_ids: vec!["e1".to_owned()],
             }],
+            stopped_note: Some("It stopped.".to_owned()),
             solutions_from: "model",
             no_solutions: Some("This item has no solutions."),
             solutions: vec![sample_inbox_solution()],
@@ -2179,6 +2200,7 @@ mod tests {
                     ("started_at", "String"),
                     ("state", "&str"),
                     ("state_note", "Option<String>"),
+                    ("stopped_note", "Option<String>"),
                     ("subject", "Option<String>"),
                     ("title", "String"),
                     ("url", "String"),
