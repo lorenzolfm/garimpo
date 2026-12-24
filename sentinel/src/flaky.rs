@@ -108,7 +108,8 @@ pub struct Flake {
 impl Flake {
     fn is_gone(&self) -> bool {
         let attempts_until_last_failure = self.attempts - self.streak.passes;
-        assert!(self.failures > 0 && self.failures <= attempts_until_last_failure);
+        assert!(self.failures > 0);
+        assert!(self.failures <= attempts_until_last_failure);
         let rate = f64::from(self.failures) / f64::from(attempts_until_last_failure);
         let luck = (1.0 - rate).powf(f64::from(self.streak.passes));
         self.streak.passes >= STREAK_MIN && luck < LUCK_MAX
@@ -118,7 +119,7 @@ impl Flake {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Past {
     pub fixed_at: Option<time::OffsetDateTime>,
-    pub left_at: Option<time::OffsetDateTime>,
+    pub left_after: Option<time::OffsetDateTime>,
 }
 
 #[must_use]
@@ -159,7 +160,7 @@ fn examine(name: Name, ordered: &[&Attempt], past: Past) -> Option<Flake> {
     let passes: Vec<&Attempt> =
         recent.filter(|item| item.passed() && checks.contains(item.check.as_str())).collect();
     let (first, last) = (failures.first()?, failures.last()?);
-    if past.left_at.is_some_and(|left_at| last.at <= left_at) {
+    if past.left_after.is_some_and(|failed_at| last.at <= failed_at) {
         return None;
     }
 

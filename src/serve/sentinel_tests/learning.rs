@@ -297,15 +297,19 @@ async fn a_flaky_test_leaves_after_enough_passes_and_only_a_new_failure_brings_i
     db.batch_execute("ALTER TABLE runs ENABLE TRIGGER runs_state_transition").await.unwrap();
     assert_eq!(harness.sweep().await.findings_observed, 0, "it hasn't failed again");
 
-    db.execute(
-        "UPDATE sentinel_findings SET first_seen = first_seen - INTERVAL '2 hours',
-            last_seen = last_seen - INTERVAL '2 hours' WHERE fingerprint = $1::text",
-        &[&fingerprint],
-    )
-    .await
-    .unwrap();
+    let stored = "SELECT evidence_json::text FROM sentinel_findings WHERE fingerprint = $1::text";
+    let evidence: String = db.query_one(stored, &[&fingerprint]).await.unwrap().get(0);
+    let forget_streak = "UPDATE sentinel_findings
+        SET evidence_json = evidence_json #- '{signal,streak}' WHERE fingerprint = $1::text";
+    db.execute(forget_streak, &[&fingerprint]).await.unwrap();
+    assert_eq!(harness.sweep().await.findings_observed, 0, "it left before streaks were stored");
+    let restore = "UPDATE sentinel_findings SET evidence_json = $2::text::jsonb
+        WHERE fingerprint = $1::text";
+    db.execute(restore, &[&fingerprint, &evidence]).await.unwrap();
+
     fail(1).await;
-    assert_eq!(harness.sweep().await.findings_observed, 1);
+    let late = harness.sweep().await;
+    assert_eq!(late.findings_observed, 1, "a failure from before the last sighting is new too");
     assert_eq!(harness.finding_of(flaky).await.as_deref(), Some(fingerprint.as_str()));
     let back = harness.detail(&fingerprint).await.finding.unwrap();
     let evidence: serde_json::Value = serde_json::from_str(&back.evidence_json).unwrap();

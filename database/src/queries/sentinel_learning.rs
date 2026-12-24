@@ -276,6 +276,7 @@ pub async fn end_snooze(
 #[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct FlakeLeft {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub evidence_json: serde_json::Value,
     pub last_seen: time::OffsetDateTime,
 }
 
@@ -284,11 +285,11 @@ pub async fn flakes_left_since(
     since: time::OffsetDateTime,
 ) -> Result<Vec<FlakeLeft>, crate::Error> {
     let flaky = crate::types::sentinel::SentinelProbeKind::Flaky;
-    let none = crate::types::NonNegativeInteger::try_from(0)
+    let zero = crate::types::NonNegativeInteger::try_from(0)
         .unwrap_or_else(|_| unreachable!("0 is non-negative"));
     crate::schema::sentinel_findings::table
         .filter(crate::schema::sentinel_findings::kind.eq(flaky))
-        .filter(crate::schema::sentinel_findings::absent_sweeps.gt(none))
+        .filter(crate::schema::sentinel_findings::absent_sweeps.gt(zero))
         .filter(crate::schema::sentinel_findings::last_seen.ge(since))
         .order((
             crate::schema::sentinel_findings::last_seen.desc(),

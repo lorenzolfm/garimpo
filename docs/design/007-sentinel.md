@@ -457,9 +457,11 @@ issue. It leaves when so many passes in a row would be unlikely if it still fail
 | 3 / 244 | 153 | 15% | Stays |
 | 17 / 93 | 3 | 55% | Stays |
 
-A new failure brings it back in the next sweep, with its history of the last 14 days. Nothing else
-does: when old runs drop out of the 14 days, the rate changes, but a flake that left stays away until
-it fails again.
+A failure after the last one it left with brings it back in the next sweep, with its history of the
+last 14 days. A failure that a sweep reads late counts too. Nothing else brings it back: when old
+runs drop out of the 14 days, the rate changes, but a flake that left stays away until it fails again.
+The exception is a flake that failed again after its issue was closed. Sweeps don't count how often
+they miss a finding whose issue is closed, so a changed rate can bring that flake back.
 
 Closing the issue as completed also counts as a fix. It starts a new count one day later, so branches
 without the fix don't reopen it.

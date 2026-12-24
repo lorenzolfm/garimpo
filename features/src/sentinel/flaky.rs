@@ -76,11 +76,11 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
                 fixed_at.entry(row.fingerprint).or_insert(row.happened_at);
             }
         }
-        let left_at: std::collections::BTreeMap<_, _> =
+        let left_after: std::collections::BTreeMap<_, _> =
             database::queries::sentinel_learning::flakes_left_since(connection, since)
                 .await?
                 .into_iter()
-                .map(|left| (left.fingerprint, left.last_seen))
+                .map(failure_before_leaving)
                 .collect();
         let limit = std::num::NonZeroU16::new(database::queries::projects::LIST_LIMIT_MAX)
             .unwrap_or_else(|| unreachable!("LIST_LIMIT_MAX is positive"));
@@ -104,7 +104,7 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
                 );
                 sentinel::flaky::Past {
                     fixed_at: fixed_at.get(&fingerprint).copied(),
-                    left_at: left_at.get(&fingerprint).copied(),
+                    left_after: left_after.get(&fingerprint).copied(),
                 }
             });
             findings.extend(
@@ -114,6 +114,19 @@ pub async fn observe(pool: &database::Pool) -> Result<Seen, database::Error> {
         Ok(Seen { findings, newly_read: reader.newly_read })
     })
     .await
+}
+
+fn failure_before_leaving(
+    left: database::queries::sentinel_learning::FlakeLeft,
+) -> (database::types::sentinel::SentinelFingerprint, time::OffsetDateTime) {
+    let failed_at = match serde_json::from_value(left.evidence_json) {
+        Ok(sentinel::finding::Evidence::Test {
+            signal: sentinel::finding::TestSignal::Flaky { streak: Some(streak), .. },
+            ..
+        }) => streak.last_failed_at,
+        _ => left.last_seen,
+    };
+    (left.fingerprint, failed_at)
 }
 
 pub async fn remember(pool: &database::Pool, seen: &mut Seen) -> Result<(), database::Error> {

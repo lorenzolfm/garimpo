@@ -113,8 +113,8 @@ fn a_flake_that_left_needs_a_new_failure_and_not_a_shorter_history() {
     let attempts = history(&failed(&["serve shutdown"]), (2, 100, 10));
     let last_failed = 99;
     let left = |hour| {
-        let left_at = Some(START + time::Duration::hours(hour));
-        let past = sentinel::flaky::Past { left_at, ..Default::default() };
+        let left_after = Some(START + time::Duration::hours(hour));
+        let past = sentinel::flaky::Past { left_after, ..Default::default() };
         sentinel::flaky::detect(&attempts, |_| past).len()
     };
     assert_eq!(detect(&attempts).len(), 1);
