@@ -185,6 +185,14 @@ impl Worker {
         poll_every: std::time::Duration,
     ) -> Self {
         let outbox = garimpo::outbox::Outbox::new(handlers).unwrap().polling_every(poll_every);
+        Self::start_with_outbox(outbox, url, database)
+    }
+
+    fn start_with_outbox(
+        outbox: garimpo::outbox::Outbox,
+        url: &str,
+        database: database_runtime::Database,
+    ) -> Self {
         let url: database_runtime::Url = url.parse().unwrap();
         let (sessions, _close) = database_runtime::Sessions::new(&url);
         let (stop, guard) = stop::new();
@@ -1386,6 +1394,7 @@ async fn in_database_messages_are_claimed_one_at_a_time_so_none_runs_out_another
 }
 
 static QUICK_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static QUICK_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Quick;
@@ -1404,64 +1413,59 @@ impl garimpo::outbox::Outside for Quick {
         _: garimpo::outbox::MessageId,
         _: Self,
     ) -> Result<(), garimpo::outbox::Error> {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        QUICK_GATE.acquire().await?.forget();
         QUICK_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
-struct Stuck;
-
-impl garimpo::outbox::Message for Stuck {
-    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("stuck");
-    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
-    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
-}
-
-impl garimpo::outbox::InDatabase for Stuck {
-    async fn handle(
-        _: &mut database::WriteConnection<'_>,
-        _: garimpo::outbox::MessageId,
-        _: &Self,
-    ) -> Result<(), database::Error> {
-        std::future::pending().await
-    }
-}
-
-static QUICK_AND_STUCK: [garimpo::outbox::Handler; 2] = [
-    garimpo::outbox::Handler::outside::<Quick>(),
-    garimpo::outbox::Handler::in_database::<Stuck>(),
-];
+static QUICKS: [garimpo::outbox::Handler; 1] = [garimpo::outbox::Handler::outside::<Quick>()];
 
 #[tokio::test]
 async fn an_outside_message_s_delete_waits_past_its_deadline_and_it_is_not_put_back() {
     let (test_database, client) = setup().await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&QUICK_AND_STUCK, test_database.url(), database.clone(), HOUR);
+    let worker = Worker::start(&QUICKS, test_database.url(), database.clone(), HOUR);
     until_listening(&client, 1).await;
-    let (quick, stuck) = (
-        garimpo::outbox::Outgoing::new(&Quick).unwrap(),
-        garimpo::outbox::Outgoing::new(&Stuck).unwrap(),
-    );
     let sent = tokio::time::Instant::now();
-    let quick = database::within(
-        database::Budget::of(1),
-        database.write(async |connection| {
-            let stuck = garimpo::outbox::send(connection, &stuck).await?;
-            let quick = garimpo::outbox::send(connection, &quick).await?;
-            Ok((quick, stuck))
-        }),
+    let quick = send(&database, &Quick).await;
+
+    let claimed = async || {
+        rows(&client)
+            .await
+            .into_iter()
+            .any(|row| row.id == quick.to_string() && row.claimed)
+            .then_some(())
+    };
+    until("the quick message claimed", claimed).await;
+
+    let (locker, connection) =
+        tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    locker.batch_execute("BEGIN").await.unwrap();
+    locker.query_one("SELECT id FROM outbox WHERE id = $1 FOR UPDATE", &[&*quick]).await.unwrap();
+
+    tokio::time::sleep_until(sent + std::time::Duration::from_secs(9)).await;
+    QUICK_GATE.add_permits(1);
+    until("the quick handler finished", async || {
+        (QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+
+    tokio::time::sleep_until(
+        sent + database::queries::outbox::HANDLING_MAX + std::time::Duration::from_millis(200),
     )
-    .await
-    .unwrap()
-    .0;
+    .await;
+    locker.batch_execute("COMMIT").await.unwrap();
 
     let gone = async || rows(&client).await.iter().all(|row| row.id != quick.to_string());
     until("the quick message deleted", async || gone().await.then_some(())).await;
     let took = sent.elapsed();
     assert_eq!(QUICK_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(took >= std::time::Duration::from_secs(10), "it didn't wait for the turn: {took:?}");
+    assert!(
+        took >= database::queries::outbox::HANDLING_MAX,
+        "it didn't wait past deadline: {took:?}"
+    );
     worker.stop().await;
 }
 
@@ -2042,7 +2046,11 @@ async fn a_stop_while_a_claim_waits_for_the_turn_claims_nothing_more() {
     let (test_database, client) = setup().await;
     create_slept(&client).await;
     let database = database_on(test_database.url());
-    let worker = Worker::start(&HOLD_AND_AFTER_STOP, test_database.url(), database.clone(), HOUR);
+    let outbox = garimpo::outbox::Outbox::new(&HOLD_AND_AFTER_STOP)
+        .unwrap()
+        .polling_every(HOUR)
+        .with_write_permits(std::num::NonZeroUsize::MIN);
+    let worker = Worker::start_with_outbox(outbox, test_database.url(), database.clone());
     until_listening(&client, 1).await;
 
     send(&database, &HoldTurn).await;
@@ -2215,4 +2223,83 @@ async fn messages_sent_as_a_batch_count_one_each_once_the_batch_commits() {
     sent.sort_unstable();
     assert_eq!(handled, sent);
     counted.expect(<Ping as garimpo::outbox::Message>::ADDRESS.get(), 3, [0, 0, 3]);
+}
+
+static CONCURRENT_SLOW_STARTED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+static CONCURRENT_FAST_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SlowConcurrent;
+
+impl garimpo::outbox::Message for SlowConcurrent {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("slow-concurrent");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(1);
+}
+
+impl garimpo::outbox::InDatabase for SlowConcurrent {
+    async fn handle(
+        connection: &mut database::WriteConnection<'_>,
+        _: garimpo::outbox::MessageId,
+        _: &Self,
+    ) -> Result<(), database::Error> {
+        CONCURRENT_SLOW_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        diesel::select(slept(4.0)).load_one::<i32>(connection).await.map(drop)
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FastOutside;
+
+impl garimpo::outbox::Message for FastOutside {
+    const ADDRESS: garimpo::outbox::Address = garimpo::outbox::Address::new("fast-outside");
+    const KIND: garimpo::outbox::Kind = garimpo::outbox::Kind::Lasting;
+    const CONCURRENCY: garimpo::outbox::Concurrency = garimpo::outbox::Concurrency::concurrent(4);
+}
+
+impl garimpo::outbox::Outside for FastOutside {
+    const TRANSACTIONS: database::Budget = database::Budget::of(0);
+
+    fn handle(
+        _: garimpo::outbox::Context,
+        _: garimpo::outbox::MessageId,
+        _: Self,
+    ) -> impl Future<Output = Result<(), garimpo::outbox::Error>> {
+        CONCURRENT_FAST_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::future::ready(Ok(()))
+    }
+}
+
+static SLOW_AND_FAST: [garimpo::outbox::Handler; 2] = [
+    garimpo::outbox::Handler::in_database::<SlowConcurrent>(),
+    garimpo::outbox::Handler::outside::<FastOutside>(),
+];
+
+#[tokio::test]
+async fn an_outside_message_finishes_while_a_slow_in_database_handler_runs() {
+    let (test_database, client) = setup().await;
+    create_slept(&client).await;
+    let database = database_on(test_database.url());
+    let worker = Worker::start(&SLOW_AND_FAST, test_database.url(), database.clone(), HOUR);
+    until_listening(&client, 1).await;
+
+    send(&database, &SlowConcurrent).await;
+    until("the slow in-database handler running", async || {
+        (CONCURRENT_SLOW_STARTED.load(std::sync::atomic::Ordering::SeqCst) == 1).then_some(())
+    })
+    .await;
+
+    let sent = tokio::time::Instant::now();
+    let fast = send(&database, &FastOutside).await;
+    let gone = async || rows(&client).await.iter().all(|row| row.id != fast.to_string());
+    until("the fast outside message deleted", async || gone().await.then_some(())).await;
+    let took = sent.elapsed();
+
+    assert_eq!(CONCURRENT_FAST_CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(took < std::time::Duration::from_secs(1), "outside waited on in-database: {took:?}");
+
+    until_empty(&client).await;
+    worker.stop().await;
 }

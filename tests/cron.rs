@@ -11,7 +11,7 @@ const EVERY: std::time::Duration = std::time::Duration::from_millis(200);
 
 const CHILD_DATABASE_URL: &str = "CRON_TEST_CHILD_DATABASE_URL";
 
-const SWITCHED_ON: [&str; 26] = [
+const SWITCHED_ON: [&str; 28] = [
     "prune-cron-runs",
     "expire-totp-enrolments",
     "expire-passkey-challenges",
@@ -38,6 +38,8 @@ const SWITCHED_ON: [&str; 26] = [
     "left-on",
     "in-flight",
     "beside-the-unswitched",
+    "aligned-first",
+    "aligned-second",
 ];
 
 async fn setup()
@@ -1208,4 +1210,85 @@ async fn a_cron_no_admin_switched_on_never_runs_and_its_claims_write_no_switch()
     assert_eq!(runs(&client, "never-switched").await, []);
     let rows = client.query("SELECT FROM crons WHERE key = 'never-switched'", &[]).await.unwrap();
     assert_eq!(rows.len(), 0);
+}
+
+static ALIGNED_BARRIER: std::sync::LazyLock<tokio::sync::Barrier> =
+    std::sync::LazyLock::new(|| tokio::sync::Barrier::new(2));
+
+static ALIGNED: [garimpo::cron::Cron; 2] = [
+    garimpo::cron::Cron::new(
+        "aligned-first",
+        std::time::Duration::from_hours(1),
+        std::time::Duration::from_secs(10),
+        database::Budget::of(0),
+        |_, _| {
+            Box::pin(async {
+                ALIGNED_BARRIER.wait().await;
+                Ok(garimpo::cron::JobEnd::Finished)
+            })
+        },
+    ),
+    garimpo::cron::Cron::new(
+        "aligned-second",
+        std::time::Duration::from_hours(1),
+        std::time::Duration::from_secs(10),
+        database::Budget::of(0),
+        |_, _| {
+            Box::pin(async {
+                ALIGNED_BARRIER.wait().await;
+                Ok(garimpo::cron::JobEnd::Finished)
+            })
+        },
+    ),
+];
+
+#[tokio::test]
+async fn aligned_crons_claim_and_finish_concurrently() {
+    let (test_database, client, _switcher) = setup().await;
+    client
+        .batch_execute(
+            "CREATE FUNCTION slow_aligned_write() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+             BEGIN
+               IF NEW.key IN ('aligned-first', 'aligned-second') THEN
+                 PERFORM pg_sleep(0.5);
+               END IF;
+               RETURN NEW;
+             END $$;
+             CREATE TRIGGER slow_aligned_write BEFORE INSERT OR UPDATE ON cron_runs
+               FOR EACH ROW EXECUTE FUNCTION slow_aligned_write();",
+        )
+        .await
+        .unwrap();
+
+    let observer = observer(&test_database).await;
+    let scheduler = Scheduler::on(&ALIGNED, test_database.url());
+    let concurrent_claims = "SELECT count(*) >= 2 FROM pg_stat_activity
+                             WHERE datname = current_database() AND state = 'active'
+                               AND query LIKE '%INSERT INTO \"cron_runs\"%'";
+    until_some("two concurrent cron claims", async || {
+        let row = observer.query_one(concurrent_claims, &[]).await.unwrap();
+        row.get::<_, bool>(0).then_some(())
+    })
+    .await;
+
+    let concurrent_finishes = "SELECT count(*) >= 2 FROM pg_stat_activity
+                               WHERE datname = current_database() AND state = 'active'
+                                 AND query LIKE '%UPDATE \"cron_runs\" SET \"finished_at\"%'";
+    until_some("two concurrent cron finishes", async || {
+        let row = observer.query_one(concurrent_finishes, &[]).await.unwrap();
+        row.get::<_, bool>(0).then_some(())
+    })
+    .await;
+
+    let (first, second) = tokio::join!(
+        until_finished(&client, "aligned-first", 1),
+        until_finished(&client, "aligned-second", 1),
+    );
+    scheduler.stop().await;
+
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert_eq!(second.len(), 1, "{second:?}");
+    assert!(success(&first[0]), "{first:?}");
+    assert!(success(&second[0]), "{second:?}");
+    assert_eq!(first[0].slot, second[0].slot);
 }
