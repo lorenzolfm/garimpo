@@ -237,8 +237,10 @@ A copy and its finding are still one problem:
 - A finding that would wait in **Needs you** follows its started copy to the copy's tray.
 - Nobody can start the same problem twice. While an item of a problem has work under way, **Start** on
   the others is blocked, says why, and links to that item. The server checks it again when it files,
-  so the CLI and the API follow the same rule. A comment on an issue that is already open, or the note
-  that a finding stopped, isn't a second start.
+  so the CLI and the API follow the same rule. Reopening an issue after a failed fix is a start too. A
+  comment on an issue, or the note that a finding stopped, isn't.
+- A started copy whose fix failed still blocks its finding, but not another copy in the same state, so
+  one of them can always be started again.
 
 ### Grades
 
@@ -329,7 +331,8 @@ says "4 together", and the counts count 4.
 garimpo looks for problems every 5 minutes. **Check now** in the inbox does it at once: it runs the
 Sentinel sweep and the sweep of CI insights side by side, and then says what each found. When one
 fails, the other's result still counts, and the inbox names the one that failed and why. A paused
-Sentinel is skipped, and the inbox says so.
+Sentinel is skipped, and the inbox says so. Without a `sentinel.toml` it still checks the probes and the
+test results of each project.
 
 Beside the button, the inbox says when garimpo last checked. That is the older of the two sweeps, so a
 source that stopped can't hide behind the other. When the last sweep of a source failed, on schedule or

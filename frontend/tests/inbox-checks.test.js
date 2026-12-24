@@ -187,13 +187,17 @@ describe("Check now", () => {
     assert.match(body, /Grafana &lt;said> no/);
   });
 
-  it("skips Sentinel while it is paused or isn't set up, and says why", async () => {
+  it("skips Sentinel while it is paused, and says why", async () => {
     sentinelStatus.pause = { pausedAt: at, reason: "Noisy deploy" };
     assert.match(await checkNow(), /Sentinel skipped.*It is paused, so it was skipped: Noisy/);
-    sentinelStatus = sentinel.GetSentinelStatusResponse.create({});
-    assert.match(await checkNow(), /Sentinel skipped.*It isn't set up/);
     assert.ok(!calls.includes("SweepNow"));
-    assert.equal(calls.filter((method) => method === "SweepInsights").length, 2);
+    assert.ok(calls.includes("SweepInsights"));
+  });
+
+  it("checks the probes of the projects even without a sentinel.toml", async () => {
+    sentinelStatus = sentinel.GetSentinelStatusResponse.create({});
+    assert.match(await checkNow(), /Sentinel checked.*It saw 2 findings/);
+    assert.equal(calls.filter((method) => method === "SweepNow").length, 1);
   });
 
   it("keeps the place in the inbox, and is one big button on a phone", async () => {
@@ -264,14 +268,17 @@ describe("checks page", () => {
     assert.match(body, /Only the first 2 of 30 are here\./);
   });
 
-  it("says that Sentinel is paused, that it isn't set up, or that it never swept", async () => {
+  it("says that Sentinel is paused, that it never swept, or what it can't do", async () => {
     sentinelStatus.pause = { pausedAt: at, reason: "Noisy <deploy>" };
     sentinelStatus.lastSweep = undefined;
     const paused = await read();
     assert.match(paused, /Sentinel is paused since .*Noisy &lt;deploy>/);
     assert.match(paused, /No sweep yet\./);
     sentinelStatus = sentinel.GetSentinelStatusResponse.create({});
-    assert.match(await read(), /Sentinel isn't set up\./);
+    assert.match(
+      await read(),
+      /Sentinel has no <code[^>]*>sentinel\.toml<\/code>.*it can't file issues/,
+    );
   });
 
   it("shows when each source last worked and which one fails", async () => {

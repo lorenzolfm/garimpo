@@ -39,6 +39,29 @@ pub struct SourceCheck {
     pub failure: Option<Failure>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum Success {
+    Sentinel { report: serde_json::Value },
+    Insights,
+}
+
+impl Success {
+    #[must_use]
+    pub const fn source(&self) -> crate::types::inbox::CheckSource {
+        match self {
+            Self::Sentinel { .. } => crate::types::inbox::CheckSource::Sentinel,
+            Self::Insights => crate::types::inbox::CheckSource::Insights,
+        }
+    }
+
+    const fn report(&self) -> Option<&serde_json::Value> {
+        match self {
+            Self::Sentinel { report } => Some(report),
+            Self::Insights => None,
+        }
+    }
+}
+
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<SourceCheck>, crate::Error> {
@@ -60,12 +83,11 @@ pub async fn list(
         .collect())
 }
 
-pub async fn report(
+pub async fn sentinel_report(
     connection: &mut crate::ReadConnection<'_>,
-    source: crate::types::inbox::CheckSource,
 ) -> Result<Option<serde_json::Value>, crate::Error> {
     let row = crate::schema::source_checks::table
-        .find(source)
+        .find(crate::types::inbox::CheckSource::Sentinel)
         .select(ReportRow::as_select())
         .load_at_most_one(connection)
         .await?;
@@ -74,16 +96,15 @@ pub async fn report(
 
 pub async fn record_success(
     connection: &mut crate::WriteConnection<'_>,
-    source: crate::types::inbox::CheckSource,
-    report: Option<&serde_json::Value>,
+    success: &Success,
 ) -> Result<(), crate::Error> {
     diesel::insert_into(crate::schema::source_checks::table)
         .values((
-            crate::schema::source_checks::source.eq(source),
+            crate::schema::source_checks::source.eq(success.source()),
             crate::schema::source_checks::checked_at.eq(Some(connection.now().get())),
             crate::schema::source_checks::failing_since.eq(None::<time::OffsetDateTime>),
             crate::schema::source_checks::error.eq(None::<&crate::types::NonEmptyText>),
-            crate::schema::source_checks::report_json.eq(report),
+            crate::schema::source_checks::report_json.eq(success.report()),
         ))
         .on_conflict(crate::schema::source_checks::source)
         .do_update()

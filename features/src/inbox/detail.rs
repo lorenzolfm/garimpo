@@ -381,10 +381,15 @@ async fn read(
     if let Some(again) = again {
         found.start = again;
     }
-    if starts_work(&found.start) && same_problem.iter().any(|other| other.is_under_way) {
+    let is_started_elsewhere = same_problem.iter().any(|other| other.is_under_way);
+    if starts_work(&found.start) && is_started_elsewhere {
         found.start = Start::Blocked(crate::inbox::problem::STARTED);
         is_again = false;
     }
+    let fix = history.fix.map(|fix| crate::fixes::view::Fix {
+        can_reopen: fix.can_reopen && !is_started_elsewhere,
+        ..fix
+    });
     let plan = if matches!(found.start, Start::Ready(_)) && !is_quiet(&found.start) {
         let config = around.config.map(std::sync::Arc::as_ref);
         crate::fixes::plan::default_plan(connection, config, &stored).await?
@@ -402,7 +407,7 @@ async fn read(
         item,
         found,
         plan,
-        fix: history.fix,
+        fix,
         is_again,
         is_hearted,
         same_problem,
@@ -468,7 +473,7 @@ pub async fn get<C: seal::Open>(
     let Read { item, found, plan, fix, is_again: _, is_hearted, same_problem, covered_by, emails } =
         read;
     let (previous, next) = match inbox {
-        Ok((everything, _)) => neighbours(&crate::inbox::view::rows(everything.items), &id),
+        Ok(everything) => neighbours(&crate::inbox::view::rows(everything.items), &id),
         Err(error) => {
             tracing::warn!(%error, "an inbox item is shown without its neighbours");
             (None, None)

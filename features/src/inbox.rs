@@ -51,35 +51,25 @@ fn put_together(
     }
 }
 
-#[derive(Default)]
-struct Around {
-    paused: bool,
-    checks: Vec<crate::checks::SourceCheck>,
-}
-
-async fn load(pool: &database::Pool) -> Result<(Everything, Around), database::Error> {
-    let findings = pool.read(async move |connection| {
-        let paused = database::queries::sentinel::control(connection).await?.paused();
-        let checks = database::queries::source_checks::list(connection).await?;
-        Ok((sources::findings(connection).await?, Around { paused, checks }))
-    });
+async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
+    let findings = pool.read(async move |connection| sources::findings(connection).await);
     let insights = pool.read(async move |connection| sources::insights(connection).await);
     let suggestions = pool.read(async move |connection| sources::suggestions(connection).await);
     let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    let (findings, around) = match findings {
-        Ok((loaded, around)) => (Ok(loaded), around),
-        Err(error) => (Err(error), Around::default()),
-    };
-    let everything = put_together([
+    put_together([
         (item::Kind::Finding, findings),
         (item::Kind::Insight, insights),
         (item::Kind::Suggestion, suggestions),
-    ])?;
-    Ok((everything, around))
+    ])
 }
 
 pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, database::Error> {
-    let (everything, Around { paused, checks }) = load(pool).await?;
+    let around = pool.read(async move |connection| {
+        let paused = database::queries::sentinel::control(connection).await?.paused();
+        Ok((paused, database::queries::source_checks::list(connection).await?))
+    });
+    let (everything, around) = tokio::join!(load(pool), around);
+    let (everything, (paused, checks)) = (everything?, around?);
     let rows = view::rows(everything.items);
     Ok(Inbox {
         view: view::view(&rows, query, everything.read_at),
@@ -97,7 +87,7 @@ pub struct ActNow {
 }
 
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
-    let (everything, _) = load(pool).await?;
+    let everything = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(ActNow {
         problems: view::count_problems(view::act_now(&rows)),

@@ -59,13 +59,11 @@ CREATE TABLE source_checks (
     (failing_since IS NULL) = (error IS NULL)
   ),
   CONSTRAINT source_checks_error_length CHECK (octet_length(error) <= 4096),
-  CONSTRAINT source_checks_report_of_a_check CHECK (
-    report_json IS NULL
-    OR (
-      checked_at IS NOT NULL
-      AND jsonb_typeof(report_json) = 'object'
-      AND octet_length(report_json::text) <= 4194304
-    )
+  CONSTRAINT source_checks_report_of_a_sweep CHECK (
+    (report_json IS NOT NULL) = (source = 'sentinel' AND checked_at IS NOT NULL)
+  ),
+  CONSTRAINT source_checks_report_object CHECK (
+    jsonb_typeof(report_json) = 'object' AND octet_length(report_json::text) <= 4194304
   )
 );
 

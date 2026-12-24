@@ -2362,10 +2362,12 @@ pub async fn sweep_all_projects(
     window_days: crate::insights::BaselineDays,
 ) -> Result<SweepSummary, database::Error> {
     let swept = Box::pin(sweep_each_project(pool, window_days)).await;
-    let source = database::types::inbox::CheckSource::Insights;
     match &swept {
-        Ok(_) => crate::checks::worked(pool, source, None).await,
-        Err(error) => crate::checks::failed(pool, source, &error.to_string()).await,
+        Ok(_) => crate::checks::worked(pool, crate::checks::Success::Insights).await,
+        Err(error) => {
+            let source = database::types::inbox::CheckSource::Insights;
+            crate::checks::failed(pool, source, &error.to_string()).await;
+        },
     }
     swept
 }

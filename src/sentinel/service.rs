@@ -666,16 +666,18 @@ async fn remember_check(
     pool: &database::Pool,
     outcome: &Result<features::sentinel::SweepSummary, features::sentinel::SweepError>,
 ) {
-    let source = database::types::inbox::CheckSource::Sentinel;
     match outcome {
         Ok(summary) => {
             let report = features::checks::SweepReport::of(summary).to_json();
-            features::checks::worked(pool, source, Some(report)).await;
+            features::checks::worked(pool, features::checks::Success::Sentinel { report }).await;
         },
         Err(
             features::sentinel::SweepError::AlreadyRunning | features::sentinel::SweepError::Paused,
         ) => {},
-        Err(error) => features::checks::failed(pool, source, &error.to_string()).await,
+        Err(error) => {
+            let source = database::types::inbox::CheckSource::Sentinel;
+            features::checks::failed(pool, source, &error.to_string()).await;
+        },
     }
 }
 

@@ -1,10 +1,11 @@
 pub const ERROR_BYTES_MAX: usize = 4_096;
 pub const FAILED_PROBES_MAX: usize = 50;
-pub const STEPS_MAX: usize = 500;
+pub const STEPS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(500).unwrap();
 
 const PROBE_ERROR_CHARS_MAX: usize = 500;
 
 pub type SourceCheck = database::queries::source_checks::SourceCheck;
+pub type Success = database::queries::source_checks::Success;
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FailedProbe {
@@ -91,7 +92,7 @@ impl SweepReport {
             failed_probes: failed_probes.iter().take(FAILED_PROBES_MAX).cloned().collect(),
             tally: *tally,
             steps_total: u32::try_from(actions.len()).unwrap_or(u32::MAX),
-            steps: actions.iter().take(STEPS_MAX).map(Step::of).collect(),
+            steps: actions.iter().take(usize::from(STEPS_MAX.get())).map(Step::of).collect(),
         }
     }
 
@@ -121,8 +122,7 @@ pub struct LastSweep {
 pub(crate) async fn last_sweep(
     connection: &mut database::ReadConnection<'_>,
 ) -> Result<Option<LastSweep>, database::Error> {
-    let source = database::types::inbox::CheckSource::Sentinel;
-    let stored = database::queries::source_checks::report(connection, source).await?;
+    let stored = database::queries::source_checks::sentinel_report(connection).await?;
     let Some(report) = stored.and_then(SweepReport::from_json) else {
         return Ok(None);
     };
@@ -133,9 +133,8 @@ pub(crate) async fn last_sweep(
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect();
-    let limit = std::num::NonZeroU16::new(500).unwrap_or(std::num::NonZeroU16::MIN);
     let titles =
-        database::queries::sentinel::findings_by_fingerprint(connection, &fingerprints, limit)
+        database::queries::sentinel::findings_by_fingerprint(connection, &fingerprints, STEPS_MAX)
             .await?
             .into_iter()
             .map(|row| (row.fingerprint.as_str().to_owned(), row.title.as_str().to_owned()))
@@ -151,15 +150,11 @@ fn bounded(error: &str) -> database::types::NonEmptyText {
         .unwrap_or_else(|| unreachable!("the fallback has text"))
 }
 
-pub async fn worked(
-    pool: &database::Pool,
-    source: database::types::inbox::CheckSource,
-    report: Option<serde_json::Value>,
-) {
+pub async fn worked(pool: &database::Pool, success: Success) {
+    let source = success.source();
     let recorded = pool
         .write(async move |connection| {
-            database::queries::source_checks::record_success(connection, source, report.as_ref())
-                .await
+            database::queries::source_checks::record_success(connection, &success).await
         })
         .await;
     if let Err(error) = recorded {
@@ -210,7 +205,7 @@ mod tests {
         };
         assert_eq!(read().await, None);
 
-        super::worked(pool, source, None).await;
+        super::worked(pool, super::Success::Insights).await;
         let first = read().await.unwrap();
         assert_eq!(first.failure, None);
         super::failed(pool, source, "Grafana timed out").await;
@@ -222,7 +217,7 @@ mod tests {
         assert_eq!(before.since, after.since);
         assert_eq!(&*after.error, "Grafana said no");
 
-        super::worked(pool, source, None).await;
+        super::worked(pool, super::Success::Insights).await;
         let last = read().await.unwrap();
         assert_eq!(last.failure, None);
         assert!(last.checked_at > first.checked_at);

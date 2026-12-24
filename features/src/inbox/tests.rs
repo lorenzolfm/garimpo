@@ -291,6 +291,20 @@ fn a_copy_whose_fix_failed_keeps_its_problem_in_needs_you_and_raises_it() {
 }
 
 #[test]
+fn two_copies_whose_fixes_failed_hold_the_finding_but_not_each_other() {
+    let waiting = finding(1, sentinel::grade::Grade::High, crate::inbox::item::State::Suggested);
+    let failed = [1, 2].map(|number| copy(number, 1, crate::inbox::item::State::NotFixed));
+    let blocks = crate::inbox::problem::is_under_way;
+    assert!(blocks(&failed[0], Some(&waiting)));
+    assert!(!blocks(&failed[0], Some(&failed[1])));
+    assert!(!blocks(&failed[1], Some(&failed[0])));
+    assert!(!blocks(&waiting, Some(&failed[0])));
+    let in_flight = copy(2, 1, crate::inbox::item::State::Filed);
+    assert!(blocks(&in_flight, Some(&failed[0])));
+    assert!(blocks(&in_flight, Some(&waiting)));
+}
+
+#[test]
 fn four_services_with_old_copies_count_as_four_everywhere() {
     let mut items: Vec<_> = (1..=4)
         .flat_map(|number| {

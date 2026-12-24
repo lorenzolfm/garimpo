@@ -61,6 +61,15 @@ impl Watched {
         self.harness.loops_client.clone().unmute_inbox_item(request).await.map(drop)
     }
 
+    async fn mute(&self, item: crate::proto::InboxRef) {
+        let archive = self.signed(crate::proto::ArchiveInboxItemRequest {
+            item: Some(item),
+            reason: crate::proto::InboxArchiveReason::Expected.into(),
+            note: String::new(),
+        });
+        self.harness.loops_client.clone().archive_inbox_item(archive).await.unwrap();
+    }
+
     async fn add_copy(&self, fingerprint: &str) -> crate::proto::InboxRef {
         let client = self.harness.sql().await;
         client.execute(PROJECT, &[]).await.unwrap();
@@ -141,6 +150,130 @@ async fn nobody_starts_a_problem_again_that_an_old_copy_already_started() {
 }
 
 #[tokio::test]
+async fn a_failed_fix_takes_a_comment_but_no_reopening_while_its_finding_is_under_way() {
+    let mut watched = Watched::start(&[("PoolEmpty", "payroll", "critical")]).await;
+    let fingerprint = watched.harness.sweep().await.actions[0].fingerprint.clone();
+    let copy = watched.add_copy(&fingerprint).await;
+    let sql = watched.harness.sql().await;
+    sql.execute("UPDATE insights SET github_issue_number = 7", &[]).await.unwrap();
+    let insight: database::types::InsightId = copy.id.parse::<i64>().unwrap().try_into().unwrap();
+    let id = features::inbox::item::ItemId::Insight(insight);
+    let pool = &watched.harness.pool;
+    let plan = sentinel::check::Plan::new(Vec::new(), sentinel::check::Deploy::Merge);
+    let opening = features::fixes::acts::open(pool, id.clone(), &plan, None, None);
+    let watched_from_now = database::within(database::Budget::of(1), opening).await.unwrap();
+    assert_eq!(watched_from_now, features::fixes::acts::OpenOutcome::Opened);
+    let judging = pool.write(async move |connection| {
+        let of = database::queries::inbox::Item::Insight(insight);
+        let watch = database::queries::fixes::watches_of(connection, &of).await?.remove(0);
+        let reason = "Still reported.".to_owned().try_into().unwrap();
+        let verdict = database::types::fixes::FixVerdict::NotFixed;
+        database::queries::fixes::judge(connection, watch.id, verdict, &reason).await
+    });
+    assert!(database::within(database::Budget::of(1), judging).await.unwrap());
+    assert!(watched.get(copy.clone()).await.fix.unwrap().can_reopen);
+
+    let file = "UPDATE sentinel_findings SET state = 'open', hold_reason = NULL,
+        issue_repo = 'acme/ops', issue_number = 3,
+        issue_url = 'https://github.com/acme/ops/issues/3', issue_created_at = now(),
+        issue_updated_at = now()";
+    sql.execute(file, &[]).await.unwrap();
+    assert!(!watched.get(copy).await.fix.unwrap().can_reopen);
+    let opener = crate::serve::loops_tests::FakeOpener::default();
+    let answer = async |answer| {
+        let around =
+            features::inbox::detail::Around { config: None, base_url: None, can_file: true };
+        let answering =
+            features::fixes::acts::answer(pool, Some(&opener), around, id.clone(), answer, None);
+        Box::pin(database::within(database::Budget::of(2), answering)).await.unwrap()
+    };
+    assert_eq!(
+        answer(features::fixes::acts::Answer::Reopen).await,
+        features::fixes::acts::AnswerOutcome::NotNow(features::inbox::problem::STARTED)
+    );
+    let commented = answer(features::fixes::acts::Answer::Comment).await;
+    assert!(
+        matches!(commented, features::fixes::acts::AnswerOutcome::Answered { .. }),
+        "{commented:?}"
+    );
+    let said = opener.opened.lock().unwrap().clone();
+    assert_eq!(said.iter().map(|(kind, _)| kind.as_str()).collect::<Vec<_>>(), ["comment"]);
+    watched.harness.stop().await;
+}
+
+fn planned_while_muted(
+    fingerprint: &str,
+    now: time::OffsetDateTime,
+) -> features::sentinel::CommitSweepInput {
+    let evidence = serde_json::json!({
+        "kind": "alert", "alertname": "PoolEmpty", "labels": [], "summary": null,
+        "description": null, "generator_url": null, "starts_at": "2026-12-01T08:00:00Z",
+    });
+    let finding = sentinel::finding::Finding::from_parts(
+        sentinel::fingerprint::Fingerprint::parse(fingerprint).unwrap(),
+        sentinel::config::ProbeName::parse("alerts").unwrap(),
+        sentinel::finding::ProbeKind::Alert,
+        sentinel::finding::Subject::from_label(Some("payroll")),
+        sentinel::finding::Severity::Critical,
+        "PoolEmpty",
+        None,
+        serde_json::from_value(evidence).unwrap(),
+    );
+    let hold = sentinel::triage::Hold::MutedInLedger { reason: "expected".to_owned() };
+    features::sentinel::CommitSweepInput {
+        ledger_started_at: now,
+        limits: sentinel::budget::Limits {
+            per_hour: 1,
+            per_day: 1,
+            per_repo_per_hour: 1,
+            per_repo_per_day: 1,
+        },
+        stale_after: time::Duration::DAY,
+        ledger: Vec::new(),
+        active_items: vec![features::sentinel::PlannedActiveItem {
+            finding,
+            grade: sentinel::grade::Grade::Critical,
+            decision: features::sentinel::PlannedActiveDecision::Held { hold, entry: None },
+            explanation: None,
+        }],
+        quiet_items: Vec::new(),
+        coverage: features::sentinel::Coverage::Sweep {
+            started_at: now,
+            slow: false,
+            unswept_probes: Vec::new(),
+        },
+        study: None,
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_that_began_before_the_unmute_does_not_hold_the_finding_as_muted() {
+    let mut watched = Watched::start(&[("PoolEmpty", "payroll", "critical")]).await;
+    let fingerprint = watched.harness.sweep().await.actions[0].fingerprint.clone();
+    let item = finding(&fingerprint);
+    let commit = async || {
+        let committing = watched.harness.pool.write(async |connection| {
+            let input = planned_while_muted(&fingerprint, connection.now().get());
+            features::sentinel::commit_plan(connection, &input).await
+        });
+        match Box::pin(database::within(database::Budget::of(1), committing)).await.unwrap() {
+            features::sentinel::CommitPlanOutcome::Committed(plan) => plan.actions.len(),
+            features::sentinel::CommitPlanOutcome::Paused => panic!("nobody paused it"),
+        }
+    };
+    watched.mute(item.clone()).await;
+    assert_eq!(commit().await, 1, "it is still muted, and the plan says so");
+    assert!(watched.get(item.clone()).await.can_unmute);
+
+    watched.unmute(item.clone()).await.unwrap();
+    assert_eq!(commit().await, 0);
+    let member = watched.get(item).await.member.unwrap();
+    assert_eq!(member.state(), crate::proto::InboxState::Held);
+    assert_eq!(member.note, "someone unmuted it, and the next sweep decides");
+    watched.harness.stop().await;
+}
+
+#[tokio::test]
 async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refused() {
     let mut watched = Watched::start(&[("PoolEmpty", "payroll", "critical")]).await;
     let fingerprint = watched.harness.sweep().await.actions[0].fingerprint.clone();
@@ -154,12 +287,7 @@ async fn an_unmuted_finding_waits_for_the_next_sweep_and_stops_counting_as_refus
     let wrong = watched.unmute(insight).await.unwrap_err();
     assert_eq!(wrong.code(), tonic::Code::InvalidArgument);
 
-    let archive = watched.signed(crate::proto::ArchiveInboxItemRequest {
-        item: Some(item.clone()),
-        reason: crate::proto::InboxArchiveReason::Expected.into(),
-        note: String::new(),
-    });
-    watched.harness.loops_client.clone().archive_inbox_item(archive).await.unwrap();
+    watched.mute(item.clone()).await;
     assert!(watched.get(item.clone()).await.can_unmute);
     let opinions = async || {
         let config = std::sync::Arc::new(sentinel::config::parse(CONFIG).unwrap());

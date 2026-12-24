@@ -1042,7 +1042,7 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::LoopsService for Loops {
-    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(6);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(5);

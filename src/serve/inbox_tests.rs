@@ -151,6 +151,9 @@ async fn a_source_that_fails_is_named_and_the_others_still_show() {
         let sql = format!("ALTER TABLE {table} RENAME TO {table}_gone");
         bench.client().batch_execute(&sql).await.unwrap();
     };
+    let sentinel = database::types::inbox::CheckSource::Sentinel;
+    let failing = features::checks::failed(bench.pool(), sentinel, "Grafana is down");
+    database::within(database::Budget::of(1), failing).await;
     hide("suggestions").await;
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!(inbox.missing().collect::<Vec<_>>(), [crate::proto::InboxKind::Suggestion]);
@@ -160,6 +163,15 @@ async fn a_source_that_fails_is_named_and_the_others_still_show() {
     let inbox = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.unwrap();
     assert_eq!(inbox.missing.len(), 2);
     assert_eq!((inbox.needs_you, inbox.act_now_total), (1, 0));
+    assert_eq!(inbox.checks.len(), 1, "a missing source doesn't hide when it was last checked");
+    hide("source_checks").await;
+    let unknown = list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await;
+    assert!(unknown.is_err(), "garimpo doesn't say that it never checked when it can't know");
+    bench
+        .client()
+        .batch_execute("ALTER TABLE source_checks_gone RENAME TO source_checks")
+        .await
+        .unwrap();
     hide("insights").await;
     assert!(list(&bench, asks(crate::proto::InboxTray::NeedsYou)).await.is_err());
     bench.analyses.signals.closer.close();

@@ -213,6 +213,12 @@ pub enum PlannedActiveDecision {
     Held { hold: sentinel::triage::Hold, entry: Option<sentinel::ledger::LedgerEntry> },
 }
 
+impl PlannedActiveDecision {
+    const fn is_for_a_muted_finding(&self) -> bool {
+        matches!(self, Self::Held { hold: sentinel::triage::Hold::MutedInLedger { .. }, .. })
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PlannedActiveItem {
     pub finding: sentinel::finding::Finding,
@@ -1118,6 +1124,12 @@ pub async fn commit_plan(
             continue;
         }
         let existing = database::queries::sentinel::get_finding_for_update(connection, &fp).await?;
+        let existing_is_muted = existing
+            .as_ref()
+            .is_some_and(|row| row.state == database::types::sentinel::SentinelFindingState::Muted);
+        if item.decision.is_for_a_muted_finding() && !existing_is_muted {
+            continue;
+        }
         let previous_alert = existing.as_ref().and_then(webhook::stored_alert);
         let mut finding = std::borrow::Cow::Borrowed(&item.finding);
         if let (Some(incoming), Some(previous)) = (finding.alert(), &previous_alert) {
@@ -1190,9 +1202,6 @@ pub async fn commit_plan(
             (None, _) => Step::Keep,
         };
         let existing_mute_reason = existing.as_ref().and_then(|row| row.mute_reason.clone());
-        let existing_is_muted = existing
-            .as_ref()
-            .is_some_and(|row| row.state == database::types::sentinel::SentinelFindingState::Muted);
         let (state, hold_reason, mute_reason) = if existing_is_muted
             && existing_mute_reason.is_some()
         {

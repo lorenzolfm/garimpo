@@ -484,6 +484,20 @@ fn unclaimed_handoff(at: time::OffsetDateTime) -> UnclaimedHandoff {
         .or(crate::schema::insights::handoff_until.le(at))
 }
 
+type Answered = diesel::dsl::Or<
+    diesel::dsl::IsNotNull<crate::schema::insights::github_issue_number>,
+    diesel::dsl::And<
+        diesel::dsl::Eq<crate::schema::insights::state, crate::types::insights::InsightState>,
+        diesel::dsl::IsNull<crate::schema::insights::expiry_reason>,
+    >,
+>;
+
+fn is_answered() -> Answered {
+    crate::schema::insights::github_issue_number.is_not_null().or(crate::schema::insights::state
+        .eq(crate::types::insights::InsightState::Dismissed)
+        .and(crate::schema::insights::expiry_reason.is_null()))
+}
+
 fn corrupt_insight(id: crate::types::InsightId, message: &str) -> crate::Error {
     crate::Error::Query(diesel::result::Error::DeserializationError(
         format!("insight {}: {message}", *id).into(),
@@ -1315,10 +1329,7 @@ pub async fn list_for_inbox(
     let is_shown = crate::schema::insights::fingerprint
         .is_null()
         .or(diesel::dsl::not(is_copy))
-        .or(crate::schema::insights::github_issue_number.is_not_null())
-        .or(crate::schema::insights::state
-            .eq(crate::types::insights::InsightState::Dismissed)
-            .and(crate::schema::insights::expiry_reason.is_null()));
+        .or(is_answered());
     let query = crate::schema::insights::table
         .filter(is_shown)
         .select(InsightRow::as_select())
@@ -1338,15 +1349,10 @@ pub async fn shown_copies_of(
     connection: &mut crate::ReadConnection<'_>,
     finding: &crate::types::sentinel::SentinelFingerprint,
 ) -> Result<Vec<Insight>, crate::Error> {
-    let is_answered = crate::schema::insights::github_issue_number.is_not_null().or(
-        crate::schema::insights::state
-            .eq(crate::types::insights::InsightState::Dismissed)
-            .and(crate::schema::insights::expiry_reason.is_null()),
-    );
     let copies = crate::types::insights::InsightFingerprint::copies_of(finding);
     crate::schema::insights::table
         .filter(crate::schema::insights::fingerprint.eq_any(copies))
-        .filter(is_answered)
+        .filter(is_answered())
         .order(crate::schema::insights::id.desc())
         .select(InsightRow::as_select())
         .load_up_to(connection, COPIES_MAX)

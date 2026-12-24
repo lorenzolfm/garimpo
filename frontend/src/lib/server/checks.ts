@@ -9,10 +9,7 @@ function counted(count: number, one: string, many: string): string {
 }
 
 async function checkSentinel(): Promise<Checked> {
-  const { pause, budget } = await getSentinelStatus();
-  if (budget === null) {
-    return { outcome: "skipped", text: "It isn't set up, so it was skipped." };
-  }
+  const { pause } = await getSentinelStatus();
   if (pause !== null) {
     return { outcome: "skipped", text: `It is paused, so it was skipped: ${pause.reason}` };
   }

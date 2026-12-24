@@ -93,7 +93,10 @@
           </p>
         </div>
       {:else}
-        <p class="text-sm text-fg-secondary">Sentinel isn't set up.</p>
+        <p class="max-w-3xl text-sm text-fg-secondary">
+          Sentinel has no <code>sentinel.toml</code>. It still checks the probes and the test
+          results of each project, but it can't file issues.
+        </p>
       {/if}
       <div class="space-y-3">
         <h3 class="font-medium">Plan of the last sweep</h3>
