@@ -36,6 +36,8 @@ let runDetailPage;
 let machinesPage;
 /** @type {typeof import("../src/lib/server/ci").mapProjectSummaries} */
 let mapProjectSummaries;
+/** @type {typeof import("../src/lib/server/ci").workerView} */
+let workerView;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/types").ProjectMode} */
 let ProjectMode;
 
@@ -55,7 +57,7 @@ before(async () => {
   ({ formatMib, workerStatusTone } = machinesLib);
   ({ control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
-  ({ mapProjectSummaries } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
+  ({ mapProjectSummaries, workerView } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
   ({ ProjectMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts"));
   ({ projectStatus } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
@@ -2967,5 +2969,70 @@ describe("machines page", () => {
       machinesLib.formatWorkerBudget({ ...base, ownerBudget: null }),
       `budget ${summary}`,
     );
+  });
+
+  it("preserves fuzz capability and batchLane in workerView and renders them on /machines", () => {
+    assert.equal(machinesLib.formatWorkerBatchLane(null), null);
+    assert.equal(machinesLib.formatWorkerBatchLane(undefined), null);
+    assert.equal(
+      machinesLib.formatWorkerBatchLane({ maxCpuMillicores: 2000, maxMemoryMib: 4096 }),
+      "Batch lane: 2.0c · 4096 MiB",
+    );
+
+    const mapped = workerView(
+      /** @type {any} */ ({
+        id: 21n,
+        name: "worker-mini",
+        status: 1,
+        os: 1,
+        arch: 1,
+        hardware: { cpuCores: 4, memoryMib: 8192, diskFreeMib: 102400n },
+        capabilities: {
+          nix: true,
+          nixEvalJobs: false,
+          podman: true,
+          docker: false,
+          fuzz: true,
+          batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+        },
+        labels: ["homelab"],
+        maxConcurrency: 2,
+        paused: false,
+        acceptingWork: true,
+      }),
+    );
+    assert.deepEqual(mapped.capabilities, ["nix", "podman", "fuzz"]);
+    assert.deepEqual(mapped.batchLane, { maxCpuMillicores: 2000, maxMemoryMib: 4096 });
+
+    const withoutLane = workerView(
+      /** @type {any} */ ({
+        id: 22n,
+        name: "worker-plain",
+        status: 1,
+        os: 1,
+        arch: 1,
+        hardware: { cpuCores: 4, memoryMib: 8192, diskFreeMib: 102400n },
+        capabilities: { nix: true, fuzz: false },
+        labels: [],
+        maxConcurrency: 2,
+        paused: false,
+        acceptingWork: true,
+      }),
+    );
+    assert.deepEqual(withoutLane.capabilities, ["nix"]);
+    assert.equal(withoutLane.batchLane, null);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workers: [mapped, withoutLane],
+        },
+      },
+    });
+    assert.match(body, /Batch lane: 2\.0c · 4096 MiB/);
+    assert.match(body, /nix, podman, fuzz/);
   });
 });
