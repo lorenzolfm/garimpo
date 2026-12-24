@@ -6,7 +6,7 @@ pub const BUDGET_WINDOW: time::Duration = time::Duration::days(7);
 pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2 + 2;
 
 const TRACK_PAGES_MAX: u16 = 4;
-const TRACKED_TOGETHER_MAX: usize = 8;
+pub(crate) const TRACKED_TOGETHER_MAX: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRef {
@@ -750,7 +750,7 @@ pub fn progress(issue: &TrackedIssue) -> database::queries::suggestions::Progres
     }
 }
 
-async fn together<T>(
+pub(crate) async fn together<T>(
     mut running: Vec<std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>>>,
 ) -> Vec<T> {
     assert!(running.len() <= TRACKED_TOGETHER_MAX);

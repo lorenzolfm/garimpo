@@ -64,4 +64,5 @@ migrations = [
   "2026-12-24-020000-0000_worker_build",
   "2026-12-24-030000-0000_inbox_grades",
   "2026-12-24-100000-0000_item_detail",
+  "2026-12-24-120000-0000_review_analyst_output",
 ]

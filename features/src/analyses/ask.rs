@@ -7,6 +7,8 @@ pub struct Background {
     pub project_slug: database::types::ProjectSlug,
     pub services: Vec<String>,
     pub known: database::queries::analyses::Known,
+    pub rejected: Vec<database::queries::reviews::RejectedProposal>,
+    pub past: Vec<database::queries::reviews::PastInsight>,
     pub task: Task,
 }
 
@@ -91,6 +93,8 @@ pub(crate) async fn background(
         mapping.service_names_list().iter().map(|name| name.as_str().to_owned()).collect()
     });
     let known = database::queries::analyses::known(connection, project_id).await?;
+    let rejected = database::queries::reviews::rejected_proposals(connection, project_id).await?;
+    let past = database::queries::reviews::past_insights(connection, project_id).await?;
     let task = match analysis.ask() {
         database::queries::analyses::Ask::Observe => Task::Observe,
         database::queries::analyses::Ask::Review => Task::Review,
@@ -111,7 +115,7 @@ pub(crate) async fn background(
             revising: revising(connection, version_id).await?,
         },
     };
-    Ok(Background { project_slug: project.slug, services, known, task })
+    Ok(Background { project_slug: project.slug, services, known, rejected, past, task })
 }
 
 const RULES: &str = "\
@@ -149,6 +153,9 @@ number of matching traces in the window, at most 199.
 - feed_public_id is null, unless several feeds of that type are connected: then it names the one \
 you queried.
 - name is lowercase words joined by hyphens. Prefer a few probes that matter to many that don't.
+- rationale says what the probe watches, and why that matters to this project.
+- Learn from the probes that a person rejected, listed below with the reason. Don't propose one of \
+them again, and nothing else that the same reason rules out.
 ";
 
 const INVESTIGATE: &str = "\
@@ -167,8 +174,30 @@ column names the column that has the value, or is null when the value is the num
 garimpo runs the SQL again now, so ask over a fixed range of time when the numbers move fast.
 - run_saved_query with PromQL or LogQL: cite it in evidence, as last or as lines.
 - What you read on GitHub or the website explains an insight, but isn't evidence.
-- Report an insight only if someone should act on it, and say what to do in action. Don't repeat \
-an insight that is already open.
+
+Each insight:
+- title names it in a few words. summary says what is happening, and since when. importance says \
+why it matters: who it hurts, and what happens if nobody acts.
+- confidence is how sure you are of the cause: low, medium or high. Say in summary what you \
+couldn't check.
+- options has 2 or 3 real ways to deal with it, which differ in approach and not only in size. \
+Leaving it as it is can be one. recommended is the index of the best one, from 0.
+- In each option, summary says what would be done, impact what it changes, scope which parts it \
+touches and how much work it is, and risk what could go wrong. risk_level is low, medium or high. \
+brief is Markdown for the person or agent who does the work and has seen nothing of this: the \
+goal, where to start, constraints, and how to tell that it is done. Don't invent file names.
+- tracked names the piece of evidence that will show whether the work paid off: evidence is its \
+index in evidence, from 0, and better is the direction that is an improvement, lower or higher. \
+garimpo reads it again after the work is done. It is null when no piece would show it, and always \
+when the insight only has database_evidence.
+- Report an insight only if someone should act on it. Don't repeat one that the project already has.
+- An insight can become a public issue. Describe what a log says in your own words, and don't copy \
+its lines: garimpo cuts copied lines out. Don't write anything that names a customer.
+- Learn from the earlier insights, listed below. Don't report one again that a person dismissed, \
+in other words either: wrong means that it wasn't true, known that the person knew it already, and \
+not_worth_it that it isn't worth their time. If it became much worse, give it a title that says so \
+and cite a query that shows the change. An outcome says whether the work on an insight changed \
+what it tracked.
 ";
 
 const REVIEW: &str = "\
@@ -383,6 +412,34 @@ fn told(suggestion: &database::queries::suggestions::Suggestion) -> String {
     told
 }
 
+fn joined(text: &str) -> String {
+    shown(text).replace(['\n', '\t'], " ")
+}
+
+fn rejected(proposal: &database::queries::reviews::RejectedProposal) -> String {
+    let reason = proposal.reject_reason.as_ref().map_or_default(|reason| joined(reason));
+    format!(
+        "{}, {}: {}. Rejected because: {reason}",
+        proposal.name.as_str(),
+        proposal.kind.label(),
+        joined(proposal.query.as_str())
+    )
+}
+
+fn past(insight: &database::queries::reviews::PastInsight) -> String {
+    let mut told = joined(insight.title.as_str());
+    if let Some(dismissal) = insight.dismissal {
+        crate::designs::add(&mut told, format_args!(". Dismissed as {}", dismissal.label()));
+    }
+    if let Some(note) = &insight.dismiss_note {
+        crate::designs::add(&mut told, format_args!(": {}", joined(note)));
+    }
+    if let Some(outcome) = insight.outcome {
+        crate::designs::add(&mut told, format_args!(". Outcome: {}", outcome.label()));
+    }
+    told
+}
+
 fn loop_prompt(rules: &str, background: &Background, looking: &Looking) -> String {
     let mut prompt = String::from(rules);
     prompt.push_str("\nObjective:\n");
@@ -590,16 +647,30 @@ pub fn prompt(background: &Background) -> String {
     prompt.push('\n');
     listed(&mut prompt, "Services:", background.services.iter().cloned());
     match &background.task {
-        Task::Observe => listed(
-            &mut prompt,
-            "Probes it already has or that wait for an answer:",
-            background.known.probe_names.iter().map(|name| name.as_str().to_owned()),
-        ),
-        Task::Review | Task::Explain(_) => listed(
-            &mut prompt,
-            "Insights that are already open:",
-            background.known.insight_titles.iter().map(|title| shown(title.as_str())),
-        ),
+        Task::Observe => {
+            listed(
+                &mut prompt,
+                "Probes it already has or that wait for an answer:",
+                background.known.probe_names.iter().map(|name| name.as_str().to_owned()),
+            );
+            listed(
+                &mut prompt,
+                "Probes that a person rejected, newest first:",
+                background.rejected.iter().map(rejected),
+            );
+        },
+        Task::Review | Task::Explain(_) => {
+            listed(
+                &mut prompt,
+                "Insights it already has, whose titles can't be used again:",
+                background.known.insight_titles.iter().map(|title| shown(title.as_str())),
+            );
+            listed(
+                &mut prompt,
+                "Earlier insights that a person dismissed or that were followed up, newest first:",
+                background.past.iter().map(past),
+            );
+        },
         Task::Suggest { .. } | Task::Design { .. } | Task::Revise { .. } => {
             unreachable!("a loop has a prompt of its own")
         },

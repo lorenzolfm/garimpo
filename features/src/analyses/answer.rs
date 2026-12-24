@@ -65,10 +65,21 @@ pub struct Insight {
     pub severity: String,
     pub title: String,
     pub summary: String,
-    pub action: String,
+    pub importance: String,
+    pub confidence: String,
     pub evidence: Vec<Evidence>,
     #[serde(default)]
     pub database_evidence: Vec<DatabaseEvidence>,
+    pub options: Vec<Choice>,
+    pub recommended: usize,
+    pub tracked: Option<Tracked>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tracked {
+    pub evidence: usize,
+    pub better: String,
 }
 
 impl Insight {
@@ -233,6 +244,44 @@ impl Answer {
     }
 }
 
+impl Choice {
+    fn prose_mut(&mut self) -> [&mut String; 6] {
+        [
+            &mut self.title,
+            &mut self.summary,
+            &mut self.impact,
+            &mut self.scope,
+            &mut self.risk,
+            &mut self.brief,
+        ]
+    }
+}
+
+impl Investigated {
+    pub(crate) fn prose_mut(&mut self) -> Vec<&mut String> {
+        let mut prose = vec![&mut self.summary];
+        for insight in &mut self.insights {
+            prose.extend([&mut insight.title, &mut insight.summary, &mut insight.importance]);
+            prose.extend(insight.options.iter_mut().flat_map(Choice::prose_mut));
+        }
+        if let Some(fix) = &mut self.fix {
+            prose.extend([&mut fix.title, &mut fix.brief]);
+        }
+        for solution in &mut self.solutions {
+            let sentinel::solution::Solution { title, summary, plan, .. } = solution;
+            let sentinel::solution::Plan {
+                where_to_look,
+                what_to_change,
+                how_to_know_it_worked,
+                what_not_to_touch,
+            } = plan;
+            prose.extend([title, summary, where_to_look, what_to_change]);
+            prose.extend([how_to_know_it_worked, what_not_to_touch]);
+        }
+        prose
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InvalidAnswer(&'static str);
 
@@ -298,6 +347,8 @@ pub fn parse(
         return Err(InvalidAnswer("the result is too long"));
     }
     let mismatch = |_| InvalidAnswer("the result doesn't match the schema");
+    let has_choice =
+        |insight: &Insight| (OPTIONS_MIN..=OPTIONS_MAX).contains(&insight.options.len());
     match ask {
         database::queries::analyses::Ask::Observe => {
             let observed: Observed = serde_json::from_str(json).map_err(mismatch)?;
@@ -313,6 +364,9 @@ pub fn parse(
             }
             if investigated.insights.iter().any(|insight| insight.cited() > EVIDENCE_MAX) {
                 return Err(InvalidAnswer("an insight has more than 8 pieces of evidence"));
+            }
+            if !investigated.insights.iter().all(has_choice) {
+                return Err(InvalidAnswer("an insight has 2 or 3 options"));
             }
             Ok(Answer::Investigated(investigated))
         },
@@ -591,12 +645,7 @@ fn data_schema() -> serde_json::Value {
                     "title": { "type": "string" },
                     "problem": { "type": "string" },
                     "impact": { "type": "string", "enum": levels() },
-                    "options": {
-                        "type": "array",
-                        "minItems": OPTIONS_MIN,
-                        "maxItems": OPTIONS_MAX,
-                        "items": option_schema()
-                    },
+                    "options": options_schema(&option_schema()),
                     "recommended": {
                         "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1
                     },
@@ -606,6 +655,45 @@ fn data_schema() -> serde_json::Value {
             } }
         }
     })
+}
+
+fn options_schema(option: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "type": "array",
+        "minItems": OPTIONS_MIN,
+        "maxItems": OPTIONS_MAX,
+        "items": option
+    })
+}
+
+fn insight_option_schema() -> serde_json::Value {
+    let mut schema = option_schema();
+    schema["required"] =
+        serde_json::json!(["title", "summary", "impact", "scope", "risk", "risk_level", "brief"]);
+    if let Some(properties) = schema["properties"].as_object_mut() {
+        properties.remove("impact_level");
+        properties.remove("scope_level");
+    }
+    schema
+}
+
+fn tracked_schema() -> serde_json::Value {
+    let directions = labels(
+        database::types::analyses::BetterDirection::ALL,
+        database::types::analyses::BetterDirection::label,
+    );
+    serde_json::json!({ "anyOf": [
+        { "type": "null" },
+        {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["evidence", "better"],
+            "properties": {
+                "evidence": { "type": "integer", "minimum": 0, "maximum": EVIDENCE_MAX - 1 },
+                "better": { "type": "string", "enum": directions }
+            }
+        }
+    ] })
 }
 
 fn investigated_schema(severities: &[&str]) -> serde_json::Value {
@@ -619,14 +707,20 @@ fn investigated_schema(severities: &[&str]) -> serde_json::Value {
                 "type": "object",
                 "additionalProperties": false,
                 "required": [
-                    "severity", "title", "summary", "action", "evidence",
-                    "database_evidence"
+                    "severity", "title", "summary", "importance", "confidence", "evidence",
+                    "database_evidence", "options", "recommended", "tracked"
                 ],
                 "properties": {
                     "severity": { "type": "string", "enum": severities },
                     "title": { "type": "string" },
                     "summary": { "type": "string" },
-                    "action": { "type": "string" },
+                    "importance": { "type": "string" },
+                    "confidence": { "type": "string", "enum": levels() },
+                    "options": options_schema(&insight_option_schema()),
+                    "recommended": {
+                        "type": "integer", "minimum": 0, "maximum": OPTIONS_MAX - 1
+                    },
+                    "tracked": tracked_schema(),
                     "evidence": {
                         "type": "array",
                         "maxItems": EVIDENCE_MAX,
@@ -726,5 +820,31 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
         database::queries::analyses::Ask::Suggest { tour, .. } => suggested_schema(tour),
         database::queries::analyses::Ask::Design { .. } => designed_schema(),
         database::queries::analyses::Ask::Revise { .. } => revised_schema(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_text_of_a_solution_is_compared_with_the_logs() {
+        let mut found: super::Investigated = serde_json::from_value(serde_json::json!({
+            "summary": "found",
+            "insights": [],
+            "solutions": [{
+                "title": "title",
+                "summary": "summary",
+                "impact": "high",
+                "scope": "low",
+                "risk": "low",
+                "where_to_look": "where",
+                "what_to_change": "what",
+                "how_to_know_it_worked": "how",
+                "what_not_to_touch": "not",
+                "evidence": ["id"],
+            }],
+        }))
+        .unwrap();
+        let texts: Vec<&str> = found.prose_mut().into_iter().map(|text| text.as_str()).collect();
+        assert_eq!(texts, ["found", "title", "summary", "where", "what", "how", "not"]);
     }
 }

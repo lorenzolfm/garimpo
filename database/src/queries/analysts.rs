@@ -135,6 +135,16 @@ pub async fn seen(
     .await
 }
 
+pub async fn last_seen_at(
+    connection: &mut crate::ReadConnection<'_>,
+) -> Result<Option<time::OffsetDateTime>, crate::Error> {
+    crate::schema::analysts::table
+        .filter(crate::schema::analysts::revoked_at.is_null())
+        .select(diesel::dsl::max(crate::schema::analysts::last_seen_at))
+        .load_one(connection)
+        .await
+}
+
 pub async fn list(
     connection: &mut crate::ReadConnection<'_>,
 ) -> Result<Vec<Analyst>, crate::Error> {

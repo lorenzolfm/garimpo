@@ -1,11 +1,8 @@
 import assert from "node:assert/strict";
-import { once } from "node:events";
-import { createServer as createHttpServer } from "node:http";
 import { after, before, beforeEach, describe, it } from "node:test";
-import { Server, ServerCredentials, status } from "@grpc/grpc-js";
-import { createServer } from "vite";
+import { status } from "@grpc/grpc-js";
+import { refused, startFakeGarimpo, token } from "./fake-garimpo.js";
 
-const token = "test-admin-token";
 const projectId = "01900000-0000-7000-8000-000000000001";
 const loopId = "01900000-0000-7000-8000-000000000002";
 const suggestionId = "01900000-0000-7000-8000-000000000003";
@@ -13,14 +10,9 @@ const issueUrl = "https://github.com/acme/elo/issues/7";
 const suggestionPath = `/inbox/suggestion/${suggestionId}`;
 const screensPath = `/suggestions/${suggestionId}/screens`;
 const at = { seconds: 1_790_000_000n, nanos: 0 };
-const rpc = new Server();
 
-/** @type {import("vite").ViteDevServer} */
-let vite;
-/** @type {import("node:http").Server} */
-let http;
-/** @type {string} */
-let origin;
+/** @type {Awaited<ReturnType<typeof startFakeGarimpo>>} */
+let app;
 /** @type {typeof import("../src/lib/loops")} */
 let lib;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
@@ -38,54 +30,9 @@ let templates;
 /** @type {{ code: number; message: string } | null} */
 let refusal;
 
-/**
- * @param {import("@protobuf-ts/runtime-rpc").ServiceType} service
- * @param {(name: string, request: any) => object} answer
- * @param {boolean} needsSession
- */
-function register(service, answer, needsSession = true) {
-  /** @type {Record<string, import("@grpc/grpc-js").MethodDefinition<any, any>>} */
-  const definition = {};
-  /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
-  const implementation = {};
-  for (const method of service.methods) {
-    definition[method.name] = {
-      path: `/${service.typeName}/${method.name}`,
-      requestStream: false,
-      responseStream: false,
-      requestSerialize: (data) => Buffer.from(method.I.toBinary(data)),
-      requestDeserialize: (data) => method.I.fromBinary(data),
-      responseSerialize: (data) => Buffer.from(method.O.toBinary(data)),
-      responseDeserialize: (data) => method.O.fromBinary(data),
-    };
-    implementation[method.name] = (
-      /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
-      /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
-    ) => {
-      try {
-        const sent = needsSession ? [`Bearer ${token}`] : [];
-        assert.deepEqual(call.metadata.get("authorization"), sent);
-        reply(null, method.O.create(answer(method.name, call.request)));
-      } catch (error) {
-        reply(/** @type {Error} */ (error));
-      }
-    };
-  }
-  rpc.addService(definition, implementation);
-}
-
 before(async () => {
-  const port = await new Promise((resolve, reject) => {
-    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
-      if (error) reject(error);
-      else resolve(port);
-    });
-  });
-  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
-  vite = await createServer({
-    logLevel: "error",
-    server: { middlewareMode: true, hmr: false, ws: false },
-  });
+  app = await startFakeGarimpo();
+  const { register, vite } = app;
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   proto = /** @type {typeof proto} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
@@ -116,10 +63,7 @@ before(async () => {
     if (method === "CountActNow") return {};
     calls.push({ method, request });
     if (refusal && !method.startsWith("Get") && !method.startsWith("List")) {
-      throw Object.assign(new Error(refusal.message), {
-        code: refusal.code,
-        details: refusal.message,
-      });
+      throw refused(refusal);
     }
     switch (method) {
       case "GetLoop":
@@ -143,31 +87,21 @@ before(async () => {
         return {};
     }
   });
-  http = createHttpServer((request, response) => {
-    vite.middlewares(request, response);
-  });
-  http.listen(0, "127.0.0.1");
-  await once(http, "listening");
-  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
-  origin = `http://127.0.0.1:${address.port}`;
 });
 
 after(async () => {
-  http.closeAllConnections();
-  http.close();
-  await vite.close();
-  rpc.forceShutdown();
+  await app.stop();
 });
 
 /** @param {string} issueBody */
 function option(issueBody) {
-  return proto.SuggestionOption.create({
+  return analyses.SuggestionOption.create({
     title: "Fake the clock",
     summary: "Stop reading the time.",
     impact: "No reruns.",
     scope: "One file.",
     risk: "Little.",
-    riskLevel: proto.SuggestionLevel.LOW,
+    riskLevel: analyses.SuggestionLevel.LOW,
     issueTitle: "The clock test is flaky",
     issueBody,
   });
@@ -182,7 +116,7 @@ function inboxItem() {
     option,
     title,
     summary,
-    impact: { level: proto.SuggestionLevel.HIGH, note: "No reruns." },
+    impact: { level: analyses.SuggestionLevel.HIGH, note: "No reruns." },
     text: { title: issueTitle, body: issueBody },
   }));
   solutions.unshift(...solutions.splice(detail.recommendedOption, 1));
@@ -230,7 +164,7 @@ beforeEach(() => {
     publicId: suggestionId,
     title: "The clock test is flaky",
     problem: "It fails <b>once</b> a week.",
-    impact: proto.SuggestionLevel.HIGH,
+    impact: analyses.SuggestionLevel.HIGH,
     state: proto.SuggestionState.NEW,
     createdAt: at,
     stateChangedAt: at,
@@ -307,31 +241,13 @@ beforeEach(() => {
 });
 
 /** @param {string} path */
-async function page(path) {
-  const response = await fetch(`${origin}${path}`, {
-    headers: { cookie: `garimpo_session=${token}` },
-    redirect: "manual",
-  });
-  return { status: response.status, body: await response.text() };
-}
+const page = (path) => app.page(path);
 
 /**
  * @param {string} path
  * @param {[string, string][]} fields
  */
-async function submit(path, fields) {
-  const response = await fetch(`${origin}${path}`, {
-    method: "POST",
-    headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
-    body: new URLSearchParams(fields),
-    redirect: "manual",
-  });
-  return {
-    status: response.status,
-    location: response.headers.get("location"),
-    body: await response.text(),
-  };
-}
+const submit = (path, fields) => app.submit(path, fields);
 
 /** @param {string} method */
 function requestOf(method) {
@@ -485,6 +401,9 @@ describe("evidence of a template", () => {
     const chart = lib.chartOf(view, 80, 90);
     assert.equal(chart?.path, "M0.0 80.0L10.0 70.0L20.0 60.0M80.0 0.0");
     assert.deepEqual([chart?.low, chart?.high, chart?.zeroY], [0, 4.5, 90]);
+    assert.equal(chart?.lineY, null);
+    const above = lib.chartOf(view, 80, 90, 9);
+    assert.deepEqual([above?.high, above?.lineY], [9, 0], "a line above the points is in view");
     const below = lib.chartOf(
       view.map((point) => ({ ...point, value: -point.value })),
       80,
@@ -649,7 +568,7 @@ describe("design canvas", () => {
   });
 
   it("serves a screen as an image and nothing else", async () => {
-    const path = `${origin}${screensPath}/${screenId}`;
+    const path = `${app.origin}${screensPath}/${screenId}`;
     const response = await fetch(path, { headers: { cookie: `garimpo_session=${token}` } });
     assert.equal(response.headers.get("content-type"), "image/webp");
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");
@@ -791,7 +710,7 @@ describe("loops of a project", () => {
 
   it("says what the week has used and why a loop can't run", async () => {
     const server = /** @type {typeof import("../src/lib/server/loops")} */ (
-      await vite.ssrLoadModule("/src/lib/server/loops.ts")
+      await app.vite.ssrLoadModule("/src/lib/server/loops.ts")
     );
     const view = server.loopView(loops[0]);
     assert.equal(lib.usageText(view), "1 of 3 runs · 1.2M of 5M tokens · $1.50");
@@ -813,15 +732,5 @@ describe("loops of a project", () => {
  * @param {[string, string][]} fields
  */
 async function fetchProjectAction(action, fields) {
-  const response = await fetch(`${origin}/projects/elo/loops?/${action}`, {
-    method: "POST",
-    headers: {
-      cookie: `garimpo_session=${token}`,
-      origin,
-      accept: "application/json",
-      "x-sveltekit-action": "true",
-    },
-    body: new URLSearchParams(fields),
-  });
-  return { result: await response.json() };
+  return { result: await app.act(`/projects/elo/loops?/${action}`, fields) };
 }

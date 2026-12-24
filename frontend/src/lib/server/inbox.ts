@@ -20,6 +20,7 @@ import type {
   StartView,
   VerbName,
 } from "$lib/inbox-item";
+import { SuggestionLevel } from "$lib/proto/garimpo/v1/analyses";
 import {
   InboxArchiveReason,
   InboxGrade,
@@ -29,7 +30,6 @@ import {
   InboxState,
   InboxTray,
   InboxVerb,
-  SuggestionLevel,
   type GetInboxItemResponse,
   type InboxMember,
   type InboxNeighbour,

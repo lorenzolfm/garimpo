@@ -82,6 +82,10 @@ pub mod sql_types {
     pub struct AnalysisTrigger;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "analyst_insight_outcome"))]
+    pub struct AnalystInsightOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "analyst_name"))]
     pub struct AnalystName;
 
@@ -124,6 +128,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "batch_kind"))]
     pub struct BatchKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "better_direction"))]
+    pub struct BetterDirection;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "branch_pattern"))]
@@ -280,6 +288,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_action"))]
     pub struct InsightAction;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "insight_dismissal"))]
+    pub struct InsightDismissal;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_expected_impact"))]
@@ -1006,6 +1018,7 @@ diesel::table! {
     use super::sql_types::PositiveInteger;
     use super::sql_types::EvidenceMeasure;
     use super::sql_types::AnalystSeries;
+    use super::sql_types::ObservabilityProbeQuery;
 
     analyst_insight_evidence (insight_id, position) {
         insight_id -> Int8,
@@ -1020,6 +1033,31 @@ diesel::table! {
         series -> Nullable<AnalystSeries>,
         cited_value -> Float8,
         observed_value -> Float8,
+        feed_id -> Nullable<Int8>,
+        scoped_query -> Nullable<ObservabilityProbeQuery>,
+        labels_json -> Nullable<Jsonb>,
+        points_json -> Nullable<Jsonb>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::InsightTitle;
+    use super::sql_types::AnalystProse;
+    use super::sql_types::SuggestionLevel;
+    use super::sql_types::LoopText;
+
+    analyst_insight_options (insight_id, position) {
+        insight_id -> Int8,
+        position -> NonNegativeSmallint,
+        title -> InsightTitle,
+        summary -> AnalystProse,
+        impact -> AnalystProse,
+        scope -> AnalystProse,
+        risk -> AnalystProse,
+        risk_level -> SuggestionLevel,
+        brief -> LoopText,
     }
 }
 
@@ -1030,6 +1068,13 @@ diesel::table! {
     use super::sql_types::InsightTitle;
     use super::sql_types::AnalystProse;
     use super::sql_types::Sha256;
+    use super::sql_types::SuggestionLevel;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::BetterDirection;
+    use super::sql_types::InsightDismissal;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::GithubIssueUrl;
+    use super::sql_types::AnalystInsightOutcome;
 
     analyst_insights (id) {
         id -> Int8,
@@ -1042,6 +1087,27 @@ diesel::table! {
         action -> AnalystProse,
         fingerprint_sha256 -> Sha256,
         created_at -> Timestamptz,
+        importance -> Nullable<AnalystProse>,
+        confidence -> Nullable<SuggestionLevel>,
+        recommended_position -> Nullable<NonNegativeSmallint>,
+        tracked_position -> Nullable<NonNegativeSmallint>,
+        tracked_better -> Nullable<BetterDirection>,
+        dismissed_at -> Nullable<Timestamptz>,
+        dismissal -> Nullable<InsightDismissal>,
+        dismiss_note -> Nullable<AnalystProse>,
+        handoff_until -> Nullable<Timestamptz>,
+        chosen_position -> Nullable<NonNegativeSmallint>,
+        issue_number -> Nullable<PositiveInteger>,
+        issue_url -> Nullable<GithubIssueUrl>,
+        filed_at -> Nullable<Timestamptz>,
+        issue_closed_at -> Nullable<Timestamptz>,
+        measure_after -> Nullable<Timestamptz>,
+        measured_at -> Nullable<Timestamptz>,
+        outcome -> Nullable<AnalystInsightOutcome>,
+        outcome_value -> Nullable<Float8>,
+        outcome_window_start -> Nullable<Timestamptz>,
+        outcome_window_end -> Nullable<Timestamptz>,
+        outcome_points_json -> Nullable<Jsonb>,
     }
 }
 
@@ -1587,6 +1653,20 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::NonNegativeBigint;
+
+    job_log_reads (id) {
+        id -> Int8,
+        token_id -> Int8,
+        job_id -> Int8,
+        start_byte -> NonNegativeBigint,
+        end_byte -> NonNegativeBigint,
+        read_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::NonNegativeSmallint;
 
     job_test_reports (job_id, attempt) {
@@ -2021,6 +2101,10 @@ diesel::table! {
         points_evaluated -> PositiveInteger,
         points_fired -> NonNegativeInteger,
         created_at -> Timestamptz,
+        points_json -> Nullable<Jsonb>,
+        decided_at -> Nullable<Timestamptz>,
+        reject_reason -> Nullable<AnalystProse>,
+        probe_id -> Nullable<Int8>,
     }
 }
 
@@ -2790,7 +2874,7 @@ diesel::joinable!(analyses -> projects (project_id));
 diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
 diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
-diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
+diesel::joinable!(analyst_insight_evidence -> data_source_feeds (feed_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(commit_pushes -> projects (project_id));
 diesel::joinable!(cron_runs -> crons (key));
@@ -2824,6 +2908,8 @@ diesel::joinable!(job_attempt_resources -> projects (project_id));
 diesel::joinable!(job_attempt_resources -> workers (worker_id));
 diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
+diesel::joinable!(job_log_reads -> jobs (job_id));
+diesel::joinable!(job_log_reads -> mcp_tokens (token_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> workers (worker_id));
@@ -2850,6 +2936,7 @@ diesel::joinable!(nix_cache_uploads -> jobs (job_id));
 diesel::joinable!(nix_cache_uploads -> nix_cache_nars (nar_id));
 diesel::joinable!(nix_cache_uploads -> nix_caches (cache_id));
 diesel::joinable!(nix_cache_upstream_paths -> nix_cache_narinfos (narinfo_id));
+diesel::joinable!(probe_proposals -> project_probes (probe_id));
 diesel::joinable!(project_analysis_opt_ins -> project_observability (project_id));
 diesel::joinable!(project_context_items -> projects (project_id));
 diesel::joinable!(project_notification_channels -> projects (project_id));
