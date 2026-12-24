@@ -106,6 +106,7 @@ export type ProjectHeaderView = {
   enabled: boolean;
   appVisible: boolean;
   managedInGit: boolean;
+  holdBotPullRequests: boolean;
   configSyncError: string | null;
   configSyncErrorAt: string | null;
   badgeToken: string | null;

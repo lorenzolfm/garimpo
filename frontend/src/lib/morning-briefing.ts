@@ -9,7 +9,12 @@ import {
 } from "$lib/insights";
 import type { WorkerView } from "$lib/machines";
 import { formatConfigSyncErrorPreview, hasConfigSyncError } from "$lib/projects";
-import { runPriorityRank, type RunPriorityContext, type RunView } from "$lib/runs";
+import {
+  runPriorityRank,
+  type HeldRunCount,
+  type RunPriorityContext,
+  type RunView,
+} from "$lib/runs";
 import type { BatchKindName, SlotStatusName, SlotView } from "$lib/schedule";
 
 export const BRIEFING_WORKERS_MAX = 200;
@@ -98,7 +103,7 @@ export interface ActiveRunItem extends Readonly<RunPriorityContext> {
   readonly refName: string;
   readonly shortRef: string;
   readonly headSha: string;
-  readonly state: "running" | "waiting" | "pending";
+  readonly state: "running" | "waiting" | "pending" | "held";
   readonly createdAt: string | null;
   readonly startedAt: string | null;
   readonly href: string;
@@ -106,7 +111,9 @@ export interface ActiveRunItem extends Readonly<RunPriorityContext> {
 
 export interface ActiveRunsBriefing {
   readonly runningCount: number;
+  readonly waitingCount: number;
   readonly pendingCount: number;
+  readonly held: HeldRunCount;
   readonly items: readonly ActiveRunItem[];
 }
 
@@ -204,10 +211,16 @@ export type BriefingViewState =
   | { readonly kind: "ready"; readonly briefing: MorningBriefing }
   | { readonly kind: "disconnected" };
 
+export interface BriefingHeldRuns {
+  readonly runs: readonly RunView[];
+  readonly hasMore: boolean;
+}
+
 export interface MorningBriefingSources {
   readonly workers: BriefingSource<readonly WorkerView[]>;
   readonly projects: BriefingSource<readonly BriefingProject[]>;
   readonly runs: BriefingSource<readonly RunView[]>;
+  readonly heldRuns: BriefingSource<BriefingHeldRuns>;
   readonly insights: BriefingSource<readonly InsightCardView[]>;
   readonly findings: BriefingSource<BriefingFindingsPayload>;
   readonly slots: BriefingSource<readonly SlotView[]>;
@@ -447,12 +460,38 @@ function comparePendingRuns(left: ActiveRunItem, right: ActiveRunItem): number {
   return 0;
 }
 
+function activeRunItem(
+  run: RunView,
+  state: ActiveRunItem["state"],
+  projectsById: ReadonlyMap<string, BriefingProject>,
+): ActiveRunItem {
+  return {
+    id: run.id,
+    projectSlug: projectsById.get(run.projectId)?.slug ?? `project #${run.projectId}`,
+    refName: run.refName,
+    shortRef: normalizeBranchRef(run.refName),
+    headSha: run.headSha,
+    state,
+    trigger: run.trigger,
+    priority: run.priority,
+    prSenderIsBot: run.prSenderIsBot,
+    prPriorHumanPush: run.prPriorHumanPush,
+    createdAt: run.createdAt,
+    startedAt: run.startedAt,
+    href: `/runs/${encodeURIComponent(run.id)}`,
+  };
+}
+
 function deriveActiveRuns(
   runsSource: BriefingSource<readonly RunView[]>,
+  heldRunsSource: BriefingSource<BriefingHeldRuns>,
   projectsById: ReadonlyMap<string, BriefingProject>,
 ): BriefingSource<ActiveRunsBriefing> {
   if (runsSource.status === "error") {
     return runsSource;
+  }
+  if (heldRunsSource.status === "error") {
+    return heldRunsSource;
   }
   assertInvariant(
     runsSource.data.length <= BRIEFING_RUNS_LIMIT,
@@ -460,43 +499,41 @@ function deriveActiveRuns(
   );
 
   const running: ActiveRunItem[] = [];
+  const waiting: ActiveRunItem[] = [];
   const pending: ActiveRunItem[] = [];
 
   for (const run of runsSource.data) {
-    if (run.state !== "running" && run.state !== "waiting" && run.state !== "pending") {
-      continue;
+    switch (run.state) {
+      case "running":
+        running.push(activeRunItem(run, run.state, projectsById));
+        break;
+      case "waiting":
+        waiting.push(activeRunItem(run, run.state, projectsById));
+        break;
+      case "pending":
+        pending.push(activeRunItem(run, run.state, projectsById));
+        break;
     }
-    const item: ActiveRunItem = {
-      id: run.id,
-      projectSlug: projectsById.get(run.projectId)?.slug ?? `project #${run.projectId}`,
-      refName: run.refName,
-      shortRef: normalizeBranchRef(run.refName),
-      headSha: run.headSha,
-      state: run.state,
-      trigger: run.trigger,
-      priority: run.priority,
-      prSenderIsBot: run.prSenderIsBot,
-      prPriorHumanPush: run.prPriorHumanPush,
-      createdAt: run.createdAt,
-      startedAt: run.startedAt,
-      href: `/runs/${encodeURIComponent(run.id)}`,
-    };
-    if (run.state === "running") {
-      running.push(item);
-    } else {
-      pending.push(item);
+  }
+
+  const listedStates = new Map(runsSource.data.map((run) => [run.id, run.state]));
+  const held: ActiveRunItem[] = [];
+  for (const run of heldRunsSource.data.runs) {
+    assertInvariant(run.state === "held", `run #${run.id} in heldRuns is ${run.state}`);
+    if ((listedStates.get(run.id) ?? "held") === "held") {
+      held.push(activeRunItem(run, run.state, projectsById));
     }
   }
 
   pending.sort(comparePendingRuns);
 
-  const items = [...running, ...pending].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
+  const items = [...running, ...waiting, ...pending, ...held].slice(0, BRIEFING_ACTIVE_RUNS_MAX);
   assertInvariant(
     items.length <= BRIEFING_ACTIVE_RUNS_MAX,
     "active runs items exceeded BRIEFING_ACTIVE_RUNS_MAX",
   );
   assertInvariant(
-    items.length <= running.length + pending.length,
+    items.length <= running.length + waiting.length + pending.length + held.length,
     "active runs items cannot exceed total active count",
   );
 
@@ -504,7 +541,9 @@ function deriveActiveRuns(
     status: "ok",
     data: {
       runningCount: running.length,
+      waitingCount: waiting.length,
       pendingCount: pending.length,
+      held: { count: held.length, hasMore: heldRunsSource.data.hasMore },
       items,
     },
   };
@@ -782,7 +821,7 @@ export function deriveMorningBriefing(
   return {
     loadedAt: nowIso,
     capacity: deriveCapacity(sources.workers),
-    activeRuns: deriveActiveRuns(sources.runs, projectsById),
+    activeRuns: deriveActiveRuns(sources.runs, sources.heldRuns, projectsById),
     defaultBranchFailures: deriveDefaultBranchFailures(
       sources.runs,
       sources.projects,
