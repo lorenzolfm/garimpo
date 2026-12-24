@@ -335,6 +335,14 @@ export function formatMillicores(millicores: number | null | undefined): string 
   return `${(millicores / 1000).toFixed(1)}c`;
 }
 
+export function formatExactCores(millicores: number): string {
+  return (millicores / 1000).toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  });
+}
+
 export function formatWorkerBatchLane(
   batchLane: WorkerBatchLaneView | null | undefined,
 ): string | null {
@@ -342,7 +350,7 @@ export function formatWorkerBatchLane(
     return null;
   }
   return (
-    `Batch lane: ${formatMillicores(batchLane.maxCpuMillicores)} · ` +
+    `Batch lane: ${formatExactCores(batchLane.maxCpuMillicores)}c · ` +
     `${batchLane.maxMemoryMib} MiB`
   );
 }

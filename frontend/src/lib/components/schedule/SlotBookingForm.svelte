@@ -29,6 +29,7 @@
     enabledTargetsForKind,
     everyNightDays,
     findWorkerByName,
+    formatCpuMemory,
     formatMinuteOfDay,
     formatSliceDuration,
     formatWorkerOptionLabel,
@@ -309,6 +310,7 @@
   );
   const matchingTargets = $derived(enabledTargetsForKind(selectedProject, batchKind));
   const batchLaneCheck = $derived(checkTargetsFitBatchLane(selectedWorker, matchingTargets));
+  const willBeEnabled = $derived(mode.kind !== "edit-schedule" || scheduleEnabled);
   const durationSeconds = $derived(
     Number.isFinite(durationMinutes) && durationMinutes > 0 ? Math.round(durationMinutes) * 60 : 0,
   );
@@ -365,7 +367,7 @@
     !submitting &&
       projectPublicId.trim().length > 0 &&
       conflictCheck.ok &&
-      batchLaneCheck.ok &&
+      (batchLaneCheck.ok || !willBeEnabled) &&
       durationSeconds >= 60 &&
       durationSeconds <= 86_400 &&
       (!showShardConfig || isValidMutationShardCount(shardCount)),
@@ -540,7 +542,12 @@
       {/if}
 
       {#if !batchLaneCheck.ok}
-        <AlertBanner tone="error">{batchLaneCheck.message}</AlertBanner>
+        <AlertBanner tone={willBeEnabled ? "error" : "warning"}>
+          {batchLaneCheck.message}
+          {willBeEnabled
+            ? "Choose a larger machine to continue."
+            : "You can save this paused schedule, but it cannot resume until every target fits."}
+        </AlertBanner>
       {/if}
 
       {#if mode.kind !== "edit-slot"}
@@ -771,7 +778,8 @@
             density="compact"
           >
             {#each targetSlices as slice (slice.target.publicId)}
-              {@const exceedsLane = batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+              {@const exceedsLane =
+                !batchLaneCheck.ok && batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
               <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
                 <td
                   class={[
@@ -797,8 +805,7 @@
                 >
                   <span class="inline-flex flex-wrap items-center gap-2">
                     <span>
-                      {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU ·
-                      {slice.target.memoryMib} MiB
+                      {formatCpuMemory(slice.target.cpuMillicores, slice.target.memoryMib)}
                     </span>
                     {#if exceedsLane}
                       <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />

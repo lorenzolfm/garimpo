@@ -67,7 +67,13 @@ import {
   schedules,
   unary,
 } from "$lib/server/grpc";
-import { enumName, iso, requireIso, workerStatusName } from "$lib/server/proto";
+import {
+  enumName,
+  iso,
+  requireIso,
+  workerBatchLaneView,
+  workerStatusName,
+} from "$lib/server/proto";
 
 const PROJECTS_PAGE_LIMIT = 100;
 const PROJECTS_MAX_PAGES = 20;
@@ -225,13 +231,7 @@ function workerOption(worker: Worker): WorkerOption {
     arch: enumName(WorkerArch, worker.arch),
     fuzzCapable: worker.capabilities?.fuzz ?? false,
     paused: worker.paused,
-    batchLane:
-      worker.capabilities?.batchLane === undefined
-        ? null
-        : {
-            maxCpuMillicores: worker.capabilities.batchLane.maxCpuMillicores,
-            maxMemoryMib: worker.capabilities.batchLane.maxMemoryMib,
-          },
+    batchLane: workerBatchLaneView(worker),
   };
 }
 

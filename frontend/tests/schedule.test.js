@@ -1001,6 +1001,7 @@ describe("schedule pure logic", () => {
       arch: "x86_64",
       fuzzCapable: true,
       paused: false,
+      batchLane: null,
     });
     const pausedNoFuzz = /** @type {const} */ ({
       name: "arm-box",
@@ -1008,6 +1009,7 @@ describe("schedule pure logic", () => {
       arch: "aarch64",
       fuzzCapable: false,
       paused: true,
+      batchLane: null,
     });
     const offlineRevoked = /** @type {const} */ ({
       name: "old-box",
@@ -1015,6 +1017,7 @@ describe("schedule pure logic", () => {
       arch: "x86_64",
       fuzzCapable: true,
       paused: false,
+      batchLane: null,
     });
 
     const choices = scheduleLib.buildMachineChoices([onlineFuzz, pausedNoFuzz], ["legacy-1"]);
@@ -1165,16 +1168,12 @@ describe("schedule pure logic", () => {
       oversizedCpuAndMem,
     ]);
     assert.equal(singleFail.ok, false);
-    assert.equal(singleFail.violations.length, 1);
-    assert.equal(singleFail.violations[0].cpuOver, true);
-    assert.equal(singleFail.violations[0].memoryOver, true);
-    assert.equal(singleFail.exceedingTargetIds.has(oversizedCpuAndMem.publicId), true);
-    assert.equal(singleFail.exceedingTargetIds.has(exactFitTarget.publicId), false);
+    assert.deepEqual([...singleFail.exceedingTargetIds], [oversizedCpuAndMem.publicId]);
     assert.match(
       singleFail.message,
       new RegExp(
         "worker-mini batch lane \\(2\\.0 CPU · 4096 MiB\\) cannot run 1 enabled target: " +
-          "parser_fuzz requests 4\\.0 CPU · 8192 MiB",
+          "parser_fuzz \\(4\\.0 CPU · 8192 MiB\\)",
       ),
     );
 
@@ -1183,16 +1182,27 @@ describe("schedule pure logic", () => {
       oversizedMemOnly,
     ]);
     assert.equal(multiFail.ok, false);
-    assert.equal(multiFail.violations.length, 2);
-    assert.equal(multiFail.violations[1].cpuOver, false);
-    assert.equal(multiFail.violations[1].memoryOver, true);
-    assert.equal(multiFail.exceedingTargetIds.size, 2);
+    assert.deepEqual(
+      [...multiFail.exceedingTargetIds],
+      [oversizedCpuAndMem.publicId, oversizedMemOnly.publicId],
+    );
     assert.match(
       multiFail.message,
       new RegExp(
         "cannot run 2 enabled targets: parser_fuzz \\(4\\.0 CPU · 8192 MiB\\), " +
           "codec_fuzz \\(1\\.5 CPU · 6144 MiB\\)",
       ),
+    );
+
+    const barelyOver = scheduleLib.checkTargetsFitBatchLane(
+      { ...miniWorker, batchLane: { maxCpuMillicores: 1960, maxMemoryMib: 4096 } },
+      [exactFitTarget],
+    );
+    assert.equal(barelyOver.ok, false);
+    assert.equal(
+      barelyOver.message,
+      "worker-mini batch lane (1.96 CPU · 4096 MiB) cannot run 1 enabled target: " +
+        "exact_fuzz (2.0 CPU · 4096 MiB).",
     );
   });
 
@@ -1377,6 +1387,7 @@ describe("schedule SSR and accessibility", () => {
             arch: "x86_64",
             fuzzCapable: true,
             paused: false,
+            batchLane: null,
           },
         ],
         existingSlots,
@@ -1482,7 +1493,82 @@ describe("schedule SSR and accessibility", () => {
     );
     assert.match(body, /bg-status-error-bg/);
     assert.match(body, />Exceeds lane</);
-    assert.match(body, /<button[^>]*type="submit"[^>]*disabled/);
+    assert.match(body, /<button(?=[^>]*type="submit")(?=[^>]*disabled="")/);
+  });
+
+  it("lets a paused schedule be saved when a target exceeds the batch lane", () => {
+    const schedule = {
+      publicId: "01950000-0000-7000-8000-000000000921",
+      projectPublicId: ELO_PROJECT_ID,
+      projectSlug: "garimpo",
+      kind: /** @type {const} */ ("fuzz"),
+      capacityUnit: "worker-mini",
+      daysOfWeek: scheduleLib.everyNightDays(),
+      startMinuteOfDay: 60,
+      timeZone: "UTC",
+      durationSeconds: 14_400,
+      createdAt: null,
+      updatedAt: null,
+      shardCount: null,
+      nextShard: null,
+      shardCoverage: null,
+      lastRun: null,
+    };
+    /** @param {boolean} enabled */
+    const renderEdit = (enabled) =>
+      render(bookingFormComponent, {
+        props: {
+          mode: { kind: "edit-schedule", schedule: { ...schedule, enabled } },
+          projects: [
+            {
+              publicId: ELO_PROJECT_ID,
+              slug: "garimpo",
+              enabled: true,
+              config: {
+                status: "synced",
+                targets: [
+                  {
+                    publicId: TARGET_A_ID,
+                    name: "parser_fuzz",
+                    kind: "fuzz",
+                    cpuMillicores: 4000,
+                    memoryMib: 8192,
+                    defaultDurationSeconds: 3600,
+                    enabled: true,
+                  },
+                ],
+              },
+            },
+          ],
+          workers: [
+            {
+              name: "worker-mini",
+              status: "online",
+              arch: "x86_64",
+              fuzzCapable: true,
+              paused: false,
+              batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+            },
+          ],
+          existingSlots: [],
+          browserTimeZone: "UTC",
+          now: new Date("2026-12-16T12:00:00.000Z"),
+          serverProblem: null,
+          onClose: () => {},
+          onSuccess: () => {},
+        },
+      }).body;
+
+    const paused = renderEdit(false);
+    assert.match(paused, /cannot resume until every target fits/);
+    assert.match(paused, />Exceeds lane</);
+    assert.doesNotMatch(paused, /role="alert"/);
+    assert.doesNotMatch(paused, /<button(?=[^>]*type="submit")(?=[^>]*disabled="")/);
+
+    const active = renderEdit(true);
+    assert.match(active, /role="alert"/);
+    assert.match(active, /Choose a larger machine to continue/);
+    assert.match(active, /<button(?=[^>]*type="submit")(?=[^>]*disabled="")/);
   });
 
   it("distinguishes never-synced config from synced projects without enabled targets", () => {
@@ -1521,6 +1607,7 @@ describe("schedule SSR and accessibility", () => {
           arch: "x86_64",
           fuzzCapable: true,
           paused: false,
+          batchLane: null,
         },
       ],
       existingSlots: [],
@@ -1841,6 +1928,7 @@ describe("schedule SSR and accessibility", () => {
             arch: "aarch64",
             fuzzCapable: false,
             paused: true,
+            batchLane: null,
           },
         ],
         existingSlots: [],
@@ -1905,6 +1993,7 @@ describe("schedule SSR and accessibility", () => {
               arch: "x86_64",
               fuzzCapable: true,
               paused: false,
+              batchLane: null,
             },
           ],
           schedules: [],
