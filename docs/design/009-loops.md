@@ -25,7 +25,7 @@ The shape comes from Stitch Loop. What garimpo keeps, changes and leaves out:
 | --- | --- | --- |
 | Suggestions with options, one recommended | Kept | Comparing options is the decision |
 | Start is the only way to act | Kept | A person answers for every change |
-| Reflect on what merged | Kept, answered by a person | A loop needs to know what worked |
+| Reflect on what merged | Kept. garimpo measures it, and a person can overrule it | A loop needs to know what worked |
 | The agent writes the code | Left out | garimpo files the brief. A person or lune builds it |
 | Free-form analysis | Every suggestion cites evidence that garimpo checks | An unchecked claim costs a person's time |
 
@@ -77,7 +77,9 @@ inbox](#the-inbox) puts the three in one list.
 The `track-suggestions` cron reads GitHub every 5 minutes. It follows the pull requests that GitHub
 itself says will close the issue, so a pull request needs `Closes #123`. One that only mentions the
 issue changes nothing. A pull request that goes back to draft, or closes without merging, moves the
-suggestion back. `merged` and `closed` wait for Reflect and aren't read again.
+suggestion back. `merged` and `closed` wait for Reflect and aren't read again. A suggestion that cites a
+signal is [checked by garimpo](#did-the-fix-work) instead. One that cites only CI runs keeps the
+outcome that a person fills in.
 
 Postgres enforces the lifecycle: which columns each state has, and which moves exist.
 
@@ -157,8 +159,9 @@ can't check the note, and the page says that.
 ### Learning
 
 The prompt lists the loop's earlier suggestions: title, state, why each was dismissed, and whether the
-ones that shipped worked. The agent is told not to repeat them and to learn from the reasons. This is
-the first step of [#590](https://github.com/lorenzolfm/garimpo/issues/590).
+ones that shipped worked. For each fix that garimpo [checked](#did-the-fix-work), it also gives the
+verdict with the values before and after. The agent is told not to repeat what failed and to learn from
+the reasons. This is the first step of [#590](https://github.com/lorenzolfm/garimpo/issues/590).
 
 Log lines, commit messages and branch names can be written by anyone, and so can influence what the
 agent suggests. That is why a run can't write, evidence is checked, and a person reads the exact issue
@@ -196,9 +199,10 @@ and nothing is filed from the list.
 | Tray | Sentinel findings | CI insights | Suggestions |
 | --- | --- | --- | --- |
 | **Needs you** | A suggestion waits, or the finding is held | Open, with no issue | New, ready for review, or merged or closed with no reflection |
-| **In flight** | The issue is open, or is being filed | The issue is open, or the fix is being measured | Started or in progress |
+| | [A fix](#did-the-fix-work) didn't work, made it worse, can't be judged, or waits for **Check now** | The same | The same |
+| **In flight** | The issue is open, or is being filed, or the fix is **Verifying** | The issue is open, or the fix is being measured or **Verifying** | Started, in progress or **Verifying** |
 | **Snoozed** | Snoozed | | |
-| **Done** | Muted, closed, or stopped by itself | Resolved, measured or dismissed | Reflected or dismissed |
+| **Done** | Fixed, muted, closed, or stopped by itself | Fixed, resolved, measured or dismissed | Fixed, reflected or dismissed |
 
 A held finding that nobody acted on, and that Sentinel hasn't seen for 24 hours, stopped by itself.
 
@@ -330,6 +334,69 @@ finding and dismisses an insight or a suggestion. The reason, the heart and the 
 After an insight or a finding has an issue in a repository that is a project, the `track-suggestions`
 cron also looks for the pull request that closes it, and Activity shows it.
 
+### Did the Fix Work?
+
+A merge doesn't prove a fix. After a person starts a solution, garimpo waits until the fix runs, reads
+the same signals again, and says whether the problem is gone. It only reads. It writes on GitHub only
+when a person clicks.
+
+**The plan is fixed before the fix.** The page shows it before **Start**, and Start stores it with the
+values of that moment. Each check has a query, a limit and the value before. A person can change a
+limit, leave a check out, add one, or watch for longer, from 1 to 30 days. An edit is refused when the
+plan on the server changed since the page was opened.
+
+| Check | From | Says |
+| --- | --- | --- |
+| The problem | The finding's own query and limit, whether Sentinel still reports it, each signal that a suggestion cites, or garimpo's measurement for an insight | Whether it is gone |
+| Extra ones | The solution or a person: PromQL, LogQL, one SQL query, or the name of a [saved query](../integrations.md#saved-queries) | Whether it is gone |
+| Guards | Error lines, restarts, pods that aren't ready, unhealthy Argo CD apps | Whether something else broke |
+| Use | Normal log lines in a day, against the day before | Whether enough happened to prove anything |
+
+A cited signal is fixed when it is at least 20% better than the cited value. Lower counts as better
+unless the loop's agent said otherwise, and the plan says so.
+
+**It waits for the deploy, and not for the merge.** The pull request that closes the issue gives the
+merge commit. The cluster's metrics give the versions that run: the `sha` label of
+`kube_pod_container_info`, or else the tag of the image. GitHub says whether a version contains the
+commit. The fix is deployed once every pod of a deployment has it. The plan of a CI change or a flaky
+test starts with the merge, because nothing is deployed.
+
+- When garimpo can't tell which version runs, or 6 hours pass with no deploy, the item says so and
+  waits for a person to press **Check now**. That press counts as the deploy.
+- A rollback ends the round. The checks start over with the next deploy.
+- A later deploy doesn't end the watch. The timeline shows it, and a "Worse" names it.
+- After 30 days with no deploy, or 90 days with no merge, the verdict is "Can't tell".
+
+**When it reads.** The `check-fixes` cron looks each minute for what is due. garimpo reads 10 minutes
+after the deploy, after 1 hour, and at the end: 24 hours, or longer when a query looks further back or
+an insight needs more days. A check counts only when its whole window is after the deploy. Everything
+is in Postgres, so a restart loses nothing.
+
+| Verdict | When | Then |
+| --- | --- | --- |
+| **Fixed** | At the end, no check of the problem is over its limit, and there was enough use | **Done**, with the values before and after |
+| **Not fixed** | At the end, one still is | **Needs you**, one grade higher, with what was tried |
+| **Worse** | At any reading after its window: the problem grew by over 25%, or a guard broke | **Act now**, naming the pull request to roll back. garimpo rolls nothing back |
+| **Can't tell** | At the end, data is missing or there was too little use | **Needs you** |
+
+Silence proves a fix only when a second query shows that the data still arrives. A source that was
+removed, a scope that changed, a spent budget and a query that fails all read as "not read", with the
+reason, and never as zero.
+
+**After the verdict** a person can overrule it, post the result as a comment, or reopen the issue. After
+"Not fixed" or "Worse", the solutions that were tried are gone from the page, and the prompt of the
+others lists them under "Already tried". Starting one of them reopens the same issue, adds the new
+prompt as a comment, and begins a new watch.
+
+A comment on an issue in a public repository has the verdict and a link, and no values.
+
+What garimpo can't see:
+
+- Items that weren't started from their page, such as an issue that Sentinel filed by itself, have no
+  plan. **Check now** makes one, and the page says that the values before are missing or too late.
+- An alert rule that someone deleted in Grafana looks like an alert that stopped.
+- It reads the cluster only through its metrics, and never through the Kubernetes API.
+
 ### Limits and Failures
 
 - Each source loads by itself. When one fails, the others still show, and the page names the one that
@@ -366,13 +433,13 @@ cron also looks for the pull request that closes it, and Activity shows it.
 The first slice shipped the whole path with one template, "Trustworthy tests": model, runs, inbox, Start,
 tracking and a Reflect that a person fills in. The next one put Sentinel findings and CI insights in
 the inbox ([#637](https://github.com/lorenzolfm/garimpo/issues/637)), and then gave the three kinds one
-page with solutions and a ready prompt ([#638](https://github.com/lorenzolfm/garimpo/issues/638)).
+page with solutions and a ready prompt ([#638](https://github.com/lorenzolfm/garimpo/issues/638)). Then
+came [the check after the deploy](#did-the-fix-work)
+([#639](https://github.com/lorenzolfm/garimpo/issues/639)), which also measures the signals that a
+suggestion cites ([#600](https://github.com/lorenzolfm/garimpo/issues/600)).
 
 Later slices, each an issue of its own:
 
-- A check after the deploy ([#639](https://github.com/lorenzolfm/garimpo/issues/639))
-- Reflect by measuring the cited signals again
-  ([#600](https://github.com/lorenzolfm/garimpo/issues/600))
 - Hand a started suggestion to lune from garimpo
   ([#601](https://github.com/lorenzolfm/garimpo/issues/601))
 - Files and skills in a project's context
