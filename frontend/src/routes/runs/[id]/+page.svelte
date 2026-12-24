@@ -101,7 +101,11 @@
     createStepJobTerminalTracker,
     createTrailingThrottle,
   } from "$lib/run-artifacts";
-  import { buildWaterfallTimeline } from "$lib/run-waterfall";
+  import {
+    buildWaterfallLiveOverlay,
+    buildWaterfallStaticModel,
+    evaluateRunTimings,
+  } from "$lib/run-waterfall";
   import {
     buildJobSelectionUrl,
     filterJobs,
@@ -255,7 +259,9 @@
   const selectedJobEntry = $derived(resolveSelectedJob(jobs, selectedJobId));
 
   const failedJob = $derived(failingJobs[0] ?? null);
-  const timeline = $derived(buildWaterfallTimeline(run, jobs, now));
+  const waterfallStatic = $derived(buildWaterfallStaticModel(run, jobs, matrixFamilies));
+  const liveTimings = $derived(evaluateRunTimings(waterfallStatic, now));
+  const waterfallOverlay = $derived(buildWaterfallLiveOverlay(waterfallStatic, liveTimings));
 
   const cargoTimingsByJob = $derived.by(() => {
     const byJob: Record<string, CargoTiming[]> = {};
@@ -1355,8 +1361,9 @@
     <RunPipelineSplitView
       {run}
       {jobs}
-      {now}
-      {timeline}
+      {waterfallStatic}
+      {liveTimings}
+      {waterfallOverlay}
       {failedJob}
       selectedJobId={selectedJobEntry?.job.id ?? null}
       {rerunning}
@@ -1757,7 +1764,7 @@
       data.stepArtifacts ?? [],
       selectedJob.id,
     )}
-    {@const row = timeline.rows[selectedJobEntry.index]}
+    {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
@@ -1863,7 +1870,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
+                · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               {#if selectedJobArtifactCount > 0}
