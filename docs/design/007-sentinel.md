@@ -41,7 +41,7 @@ adding a datasource never adds a credential.
 
 | Probe kind | Question asked | Grafana API |
 | --- | --- | --- |
-| `metric` | Which series of this PromQL breach a threshold right now? | `api/v1/query` (instant) |
+| `metric` | Which series of this PromQL or LogQL breach a threshold right now? | `api/v1/query` (instant), or the same of Loki |
 | `logs` | Which services log more errors than their own baseline? | Loki `query` + `query_range` |
 | `alerts` | Which Grafana alerts fire, unsilenced? | `alertmanager/grafana/api/v2/alerts` |
 
@@ -55,18 +55,22 @@ A finding of a probe that the sweep skipped keeps its state, and doesn't count a
 
 ### Metric Probes
 
-A metric probe is a PromQL expression, a comparison (`>`, `>=`, `<`, `<=`) and a threshold. Every
-returned series that breaches is one signal. `identity_labels` name the labels that tell two
-series apart (and enter the fingerprint); `subject_label` names the label that routes it.
+A metric probe is a query, a comparison (`>`, `>=`, `<`, `<=`) and a threshold. The query is either
+`promql`, or `logql` that counts log lines. Every returned series that breaches is one signal.
+`identity_labels` name the labels that tell two series apart (and enter the fingerprint);
+`subject_label` names the label that routes it.
 
 Sentinel is stateless between sweeps, so **duration lives in the query**: write
-`min_over_time(x[30m]) > 0.9`, not "`x > 0.9` for 30 minutes".
+`min_over_time(x[30m]) > 0.9`, not "`x > 0.9` for 30 minutes". A metric that exists only while
+something is wrong needs `count_over_time(x[30m:1m]) >= 30` instead, because one sample already
+satisfies `min_over_time`.
 
 ### Log Probes
 
 A log probe watches a Loki stream selector (e.g. `{namespace="default"}`) for lines whose
 `detected_level` is one of `levels` (default `error`, `critical`, `fatal`), per `subject_label`
-(default `service_name`):
+(default `service_name`). A line that contains one of the texts in `exclude` doesn't count, so
+known noise neither fires the probe nor hides a real error behind a high baseline:
 
 1. **Volume.** One metric query counts error lines per subject over `window`; a second counts them
    over the same window `baseline_offset` earlier.
@@ -87,8 +91,73 @@ from filing the same incident twice.
 
 An alert probe lists Grafana-managed alerts that are active, not silenced and not inhibited,
 optionally filtered by label matchers and by `min_active_minutes` (how long the alert has been
-firing, from `startsAt`). Grafana already did the detection; Sentinel only adds the tracking.
+firing, from `startsAt`). `exclude` lists label values whose alerts are left out, such as the names
+of alerts that another probe covers. Grafana already did the detection; Sentinel only adds the
+tracking.
 The fingerprint is `(probe, alertname, identity labels)`.
+
+### The Homelab Probes
+
+`examples/sentinel-homelab.toml` holds the probes of the homelab. They cover what broke on
+2026-12-21 and 2026-12-22 and nobody was told about
+([#591](https://github.com/lorenzolfm/garimpo/issues/591)). Each probe's `runbook` says where to
+look first, and the issue shows it.
+
+**Cluster**
+
+| Probe | Fires when | What it means and what to do |
+| --- | --- | --- |
+| `stuck-containers` | A container waited for one reason for 20 of the last 30 minutes. | A missing secret, a wrong image or a crash loop. Read the pod's events, then the logs of the previous container. |
+| `container-restarts` | 3 restarts in an hour. | The app crashes or fails its liveness probe. Read the previous container's logs and exit code. |
+| `container-oom` | The kernel killed a process of the container in the last hour. | The memory limit is too low or the app leaks. Compare the working set with the limit. |
+| `pods-pending` | A pod was pending for 15 minutes, for a reason that `stuck-containers` doesn't report. | No node has what it asks for. Free that resource or lower the request. |
+| `node-disk-low` | Under 18% of `/` or `/mnt/hdd` is free. | Under 15% of `/`, the kubelet deletes images and evicts pods. Find what grew, usually the CI store. |
+| `node-disk-filling` | At the pace of the last 6 hours, `/` reaches 15% free, or `/mnt/hdd` is full, within a day. | The same as above, with hours left. |
+| `node-pressure` | The kubelet reported disk, memory or PID pressure in the last 10 minutes. | Pods are being evicted now. Free the resource. Evicted pods come back on their own. |
+| `node-memory-low` | At most 10% of a node's memory was available for 10 minutes. | Pods get evicted next. Lower a limit or move a job. |
+| `argocd-out-of-sync` | An application was out of sync for 20 minutes. | What was merged isn't what runs. Read the last sync error. |
+| `argocd-unhealthy` | An application was degraded, missing or unknown for 15 minutes. | A resource of it doesn't work. `root` is left out, because it only repeats its children. |
+| `postgres-connections` | 80% of the shared Postgres connections were in use for 5 minutes. | At 100% every app fails to connect. Find the app that holds them. |
+| `postgres-growth` | A database grew 5 GiB in a day. | A table lost its retention, or something writes in a loop. |
+| `grafana-alerts` | A Grafana alert fired for 15 minutes. | Read the alert. `exclude` leaves out the alerts that a probe here covers, so one problem makes one issue. |
+
+**Apps**
+
+| Probe | Fires when | What it means and what to do |
+| --- | --- | --- |
+| `error-logs` | An app logged at least 20 errors in an hour, and none or a quarter of that a day before. | Something new breaks. Line the first error up with deploys. Put known noise in `exclude`, or mute the app. |
+| `database-conflicts` | A serialization failure, a lock timeout or a deadlock reached a client in 15 minutes. | The app doesn't retry the transaction, or holds a lock too long. Find the request in the log line. |
+| `http-server-errors` | 5% of an app's requests, and at least 5, failed with a 5xx in 15 minutes. | Group the metric by `http_route` to find the route. |
+| `public-site-unreachable` | The tunnel couldn't reach a site's service 10 times in 15 minutes. | The site is down for everyone. Check that a pod is ready behind the service. |
+| `public-sites-server-errors` | The public sites answered 20 requests with a 5xx in 15 minutes. | The tunnel doesn't say which site. Compare the two probes above. |
+
+**CI and delivery**
+
+These read the [delivery gauges](../observability.md#delivery-gauges) of the server.
+
+| Probe | Fires when | What it means and what to do |
+| --- | --- | --- |
+| `garimpo-job-overrunning` | A job ran for 3 times the p95 of its check, and for at least 10 minutes. | It hangs and holds a worker slot. Read the end of its log and cancel it. A check needs 5 uncached successes in 30 days to have a p95. |
+| `garimpo-queue-wait` | A job that is ready waited an hour for a worker. | No worker that can run it is online, open and free. `/machines` shows why. |
+| `garimpo-jobs-stuck-queued` | Jobs were queued for 15 minutes and no job ran at all. | The workers or the scheduler stopped. |
+| `garimpo-job-failures` | 3 jobs of a project were lost, crashed or timed out in an hour. | The worker or the runner breaks, not the project's code. |
+| `garimpo-deploy-waiting` | A deploy that is ready waited 10 minutes. | Deploys run one at a time, so another one is slow. |
+| `garimpo-deploy-slow` | The last deploy of a project took 10 minutes. | It builds what an earlier job should have cached, and holds up every other deploy. |
+| `garimpo-deploy-failed` | The last deploy of a default branch failed. | What was merged isn't live. Rerun it after a network failure. |
+| `garimpo-network-failures` | 3 jobs in a day failed on the network. | GitHub, a registry or the worker's network is unreliable. Make the step retry. |
+| `garimpo-schedule-failing` | The last fuzz or mutation slot of a schedule failed or didn't run. | Nobody watches these runs. A crash that fuzzing found isn't a failure. |
+| `garimpo-no-online-workers` | No worker was online for 15 minutes. | Nothing is built or deployed. |
+| `garimpo-worker-offline` | A `homelab-*` worker was offline for 15 minutes, or another one for 3 days. | Read the worker's logs on that machine. Revoke a worker that is gone. |
+| `garimpo-worker-held-back` | A worker took no job for 30 minutes for lack of disk or memory. | Free it. Jobs that only this worker can run wait. |
+| `garimpo-worker-build-behind` | Another worker has run a newer build for 2 days. | Update the machine. `garimpo-worker --version` prints its build. |
+| `garimpo-outbox-failed` | The outbox gave up on a message. | GitHub or a notification channel missed something. Read the server's log. |
+
+`sentinel/tests/probes.toml` holds what each metric probe reads and what it must answer, once when
+it fires and once when it stays quiet. The `sentinelProbes` check runs the queries of the example
+on those series and log lines with `promtool` and `logcli`, and `sentinel/tests/probes.rs` turns
+the answers into findings. A new metric probe without both cases fails the tests. The series have
+the shape of the real metrics and of the incidents, but this repository is public, so the numbers
+and log lines of private systems are made up.
 
 ### Project Test Probes
 
@@ -365,7 +434,9 @@ database; the finding's page still shows them. Findings without a project aren't
 [gitops-runbook.md](../gitops-runbook.md)). `examples/sentinel-garimpo.toml` watches `garimpo`
 itself and routes exclusively to `lorenzolfm/garimpo`; `examples/sentinel-homelab.toml` watches
 the full homelab and routes each service to its repository (`garimpo`, `elo`, `serialmint`,
-`lune`, `hohoyou`, `despesas`, falling back to `homelab`) with `templates` evidence by default.
+`lune`, `hohoyou`, `despesas`, `palheiro`, falling back to `homelab`) with `templates` evidence by
+default. Findings that name a check go to the repository of its project, so the name of a private
+check never reaches a public repository.
 
 **v2:**
 
@@ -459,10 +530,21 @@ severity = "warning"
 title = "restarted {value} times in the last hour"
 runbook = "kubectl describe pod; kubectl logs --previous"
 
+[[metric_probe]]
+name = "database-conflicts"
+datasource_uid = "loki"
+logql = 'sum by (app) (count_over_time({app!="postgres"} |= "could not serialize" [15m]))'
+op = ">"                                 # "logql" or "promql", never both
+threshold = 0
+identity_labels = ["app"]
+subject_label = "app"
+title = "{value} transactions failed in 15 minutes"
+
 [[log_probe]]
 name = "error-logs"
 datasource_uid = "loki"
 selector = '{namespace="default"}'
+exclude = ["opentelemetry_sdk"]          # up to 32 texts of 3 to 256 bytes
 window_minutes = 60
 baseline_offset_hours = 24
 min_count = 20
@@ -472,8 +554,9 @@ severity = "warning"
 
 [[alert_probe]]
 name = "grafana-alerts"
-min_active_minutes = 30
+min_active_minutes = 15
 identity_labels = ["alertname"]
+exclude = { alertname = ["Public site is unreachable"] }  # up to 64 values per label
 
 [[mute]]
 probe = "error-logs"

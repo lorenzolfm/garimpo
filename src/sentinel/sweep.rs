@@ -175,8 +175,14 @@ async fn observe_metric_probe(
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
-    let result = with_permit(&limit, || {
-        grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now)
+    let result = with_permit(&limit, async || {
+        let (uid, query) = (probe.datasource_uid(), probe.query().as_str());
+        match probe.language() {
+            sentinel::config::QueryLanguage::Promql => {
+                grafana.prometheus_instant(uid, query, now).await
+            },
+            sentinel::config::QueryLanguage::Logql => grafana.loki_instant(uid, query, now).await,
+        }
     })
     .await;
     match result {

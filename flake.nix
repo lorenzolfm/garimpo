@@ -67,6 +67,7 @@
               cargoFiles
               ./examples
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
               (pkgs.lib.fileset.fileFilter (file: file.name == "clippy.toml") ./.)
             ];
           };
@@ -80,6 +81,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -93,6 +95,7 @@
               ./examples
               ./fuzz/corpus
               ./garimpo.toml
+              ./sentinel/tests/probes.toml
             ];
           };
 
@@ -495,6 +498,11 @@
               '';
 
           workerDeploy = import ./nix/worker-deploy-check.nix {
+            inherit pkgs;
+            root = ./.;
+          };
+
+          sentinelProbes = import ./nix/sentinel-probes.nix {
             inherit pkgs;
             root = ./.;
           };
@@ -1714,7 +1722,12 @@
               workerDeploy
               ;
             lineWidth = lineWidthCheck;
-            inherit selectExpressionsAreOneValue testOnlyQueries vulnixWhitelist;
+            inherit
+              selectExpressionsAreOneValue
+              sentinelProbes
+              testOnlyQueries
+              vulnixWhitelist
+              ;
             runnerEntrypoint = runnerEntrypointBundle.check;
             test = tested;
             testPostgres = testPostgresCheck;
