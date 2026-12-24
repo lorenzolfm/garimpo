@@ -1,4 +1,5 @@
 use crate::Run as _;
+#[cfg(feature = "testing")]
 use diesel::expression::IntoSql as _;
 use diesel::expression::SelectableHelper as _;
 use diesel::expression_methods::BoolExpressionMethods as _;
@@ -625,17 +626,6 @@ impl diesel::deserialize::FromSql<crate::schema::sql_types::OutboxError, diesel:
     }
 }
 
-diesel::infix_operator!(
-    PlusSmallint,
-    " + ",
-    crate::schema::sql_types::NonNegativeSmallint,
-    backend: diesel::pg::Pg
-);
-
-diesel::infix_operator!(ShortOf, " < ", backend: diesel::pg::Pg);
-
-diesel::infix_operator!(NotShortOf, " >= ", backend: diesel::pg::Pg);
-
 #[cfg(feature = "testing")]
 diesel::infix_operator!(
     PlusInteger,
@@ -1010,374 +1000,122 @@ pub async fn claim(
     let requested = rooms.requested;
     let now = connection.now();
     let expired: Vec<Expired> = {
-        let ids: Vec<MessageId> = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(crate::schema::outbox::kind.eq(StoredKind::Expiring))
-            .filter(live())
-            .filter(crate::schema::outbox::available_at.le(now))
-            .filter(crate::schema::outbox::expires_at.le(now))
-            .filter(crate::schema::outbox::address.eq_any(addresses))
-            .for_update()
-            .skip_locked()
-            .load_up_to(connection, EXPIRED_MAX)
-            .await?;
-        if ids.is_empty() {
-            Vec::new()
-        } else {
-            let lapsed = OutboxError::cut(
-                "the claim of its try lapsed past its expiry, as its worker died or ran past it",
-            );
-            let last_error =
-                diesel::dsl::case_when(crate::schema::outbox::claim.is_not_null(), Some(lapsed))
-                    .otherwise(crate::schema::outbox::last_error);
-            let end = diesel::update(
-                crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids)),
-            )
-            .set((
-                crate::schema::outbox::expired_at.eq(Some(now)),
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(last_error),
-            ));
-            let expired_rows: Vec<EndedRow> = end
-                .returning(EndedRow::as_returning())
-                .get_at_most(connection, EXPIRED_MAX.get())
-                .await?;
-            assert_eq!(
-                expired_rows.len(),
-                ids.len(),
-                "expired {} of {} locked",
-                expired_rows.len(),
-                ids.len()
-            );
-            let expired = expired_rows.into_iter().map(|EndedRow { id, address }| Expired {
-                id,
-                address: named(id, &address, addresses),
-            });
-            expired.collect()
-        }
+        let lapsed = OutboxError::cut(
+            "the claim of its try lapsed past its expiry, as its worker died or ran past it",
+        );
+        let sweep = database_runtime::WithUpdate::new(ExpireSweep {
+            now,
+            addresses,
+            limit: i64::from(EXPIRED_MAX.get()),
+            lapsed,
+        });
+        let expired_rows: Vec<EndedRow> = sweep.get_at_most(connection, EXPIRED_MAX.get()).await?;
+        expired_rows
+            .into_iter()
+            .map(|EndedRow { id, address }| Expired { id, address: named(id, &address, addresses) })
+            .collect()
     };
-    let buried: Vec<_> = {
-        let ids: Vec<MessageId> = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(live())
-            .filter(crate::schema::outbox::claim.is_not_null())
-            .filter(crate::schema::outbox::available_at.le(now))
-            .filter(unexpired(now))
-            .filter(NotShortOf::new(
-                crate::schema::outbox::attempts,
-                crate::schema::outbox::tries_max,
-            ))
-            .filter(crate::schema::outbox::address.eq_any(addresses))
-            .for_update()
-            .skip_locked()
-            .load_up_to(connection, BURIED_MAX)
-            .await?;
-        if ids.is_empty() {
-            Vec::new()
-        } else {
-            let error = OutboxError::cut(
-                "the claim of its last try lapsed, as its worker died or ran past it",
-            );
-            let bury = diesel::update(
-                crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids)),
-            )
-            .set((
-                crate::schema::outbox::dead_at.eq(Some(now)),
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(Some(error)),
-            ));
-            let buried_rows: Vec<EndedRow> = bury
-                .returning(EndedRow::as_returning())
-                .get_at_most(connection, BURIED_MAX.get())
-                .await?;
-            assert_eq!(
-                buried_rows.len(),
-                ids.len(),
-                "buried {} of {} locked",
-                buried_rows.len(),
-                ids.len()
-            );
-            let buried = buried_rows
-                .into_iter()
-                .map(|EndedRow { id, address }| named(id, &address, addresses));
-            buried.collect()
+    let (buried, released) = {
+        let buried_error =
+            OutboxError::cut("the claim of its last try lapsed, as its worker died or ran past it");
+        let released_error =
+            OutboxError::cut("the claim of its try lapsed, as its worker died or ran past it");
+        let sweep = database_runtime::WithUpdate::new(LapsedSweep {
+            now,
+            addresses,
+            buried_limit: i64::from(BURIED_MAX.get()),
+            released_limit: i64::from(RELEASED_MAX.get()),
+            buried_error,
+            released_error,
+        });
+        let lapsed_max = BURIED_MAX.get() + RELEASED_MAX.get();
+        let lapsed_rows: Vec<(EndedRow, bool)> = sweep.get_at_most(connection, lapsed_max).await?;
+        let mut buried = Vec::new();
+        let mut released = 0_usize;
+        for (EndedRow { id, address }, was_buried) in lapsed_rows {
+            if was_buried {
+                buried.push(named(id, &address, addresses));
+            } else {
+                released += 1;
+            }
         }
-    };
-    let released = {
-        let ids: Vec<MessageId> = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(live())
-            .filter(crate::schema::outbox::claim.is_not_null())
-            .filter(crate::schema::outbox::available_at.le(now))
-            .filter(unexpired(now))
-            .filter(ShortOf::new(crate::schema::outbox::attempts, crate::schema::outbox::tries_max))
-            .filter(crate::schema::outbox::address.eq_any(addresses))
-            .for_update()
-            .skip_locked()
-            .load_up_to(connection, RELEASED_MAX)
-            .await?;
-        if ids.is_empty() {
-            0
-        } else {
-            let error =
-                OutboxError::cut("the claim of its try lapsed, as its worker died or ran past it");
-            let release = diesel::update(
-                crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids)),
-            )
-            .set((
-                crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
-                crate::schema::outbox::last_error.eq(Some(error)),
-            ));
-            let updated =
-                release.execute_at_most(connection, usize::from(RELEASED_MAX.get())).await?;
-            assert_eq!(updated, ids.len(), "released {updated} of {} locked", ids.len());
-            updated
-        }
+        (buried, released)
     };
     let purged = {
-        let ids: Vec<MessageId> = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(crate::schema::outbox::expired_at.le(now.get() - EXPIRED_KEPT_FOR))
-            .for_update()
-            .skip_locked()
-            .load_up_to(connection, PURGED_MAX)
-            .await?;
-        if ids.is_empty() {
-            0
-        } else {
-            let purge = diesel::delete(
-                crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids)),
-            );
-            let deleted = purge.execute_at_most(connection, usize::from(PURGED_MAX.get())).await?;
-            assert_eq!(deleted, ids.len(), "purged {deleted} of {} locked", ids.len());
-            deleted
-        }
+        let sweep = database_runtime::WithDelete::new(PurgeSweep {
+            cutoff: now.get() - EXPIRED_KEPT_FOR,
+            limit: i64::from(PURGED_MAX.get()),
+        });
+        sweep.execute_at_most(connection, usize::from(PURGED_MAX.get())).await?
     };
 
     let token = crate::types::Uuidv7::new(now);
+    let available_at = now.get() + CLAIM_FOR;
     let mut messages = Vec::with_capacity(requested);
-    let one = crate::types::NonNegativeSmallint::try_from(1).unwrap_or_else(|_| unreachable!());
+    let mut open_concurrent_addresses = Vec::new();
+    let mut open_concurrent_limits = Vec::new();
+    let mut open_concurrent_requested = 0_u16;
+    let mut open_serial_addresses = Vec::new();
     let mut shared_concurrent = Vec::new();
     let mut shared_serial = Vec::new();
     for &AddressRoom { address, room } in &rooms.entries {
-        let open = match room {
-            Room::Full => continue,
-            Room::Open(open) => open,
-            Room::Shared(Concurrency::Concurrent) => {
-                shared_concurrent.push(address);
-                continue;
+        match room {
+            Room::Full => {},
+            Room::Open(OpenRoom::Concurrent(rows_max)) => {
+                open_concurrent_addresses.push(address);
+                open_concurrent_limits.push(i32::from(rows_max.get()));
+                open_concurrent_requested += rows_max.get();
             },
-            Room::Shared(Concurrency::Serial) => {
-                shared_serial.push(address);
-                continue;
-            },
-        };
-        let rows_max = open.rows_max();
-        let due_ids = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(live())
-            .filter(crate::schema::outbox::claim.is_null())
-            .filter(crate::schema::outbox::available_at.le(now))
-            .filter(unexpired(now))
-            .filter(ShortOf::new(crate::schema::outbox::attempts, crate::schema::outbox::tries_max))
-            .filter(crate::schema::outbox::address.eq(address))
-            .order((crate::schema::outbox::available_at, crate::schema::outbox::id));
-        let concurrency = match open {
-            OpenRoom::Concurrent(_) => Concurrency::Concurrent,
-            OpenRoom::Serial => Concurrency::Serial,
-        };
-        let update_values = || {
-            (
-                crate::schema::outbox::attempts.eq(PlusSmallint::new(
-                    crate::schema::outbox::attempts,
-                    one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
-                )),
-                crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
-                crate::schema::outbox::claim.eq(Some(token)),
-                crate::schema::outbox::concurrency.eq(concurrency),
-            )
-        };
-        let ids: Vec<MessageId> = match open {
-            OpenRoom::Concurrent(_) => {
-                let serial_held = diesel::alias!(crate::schema::outbox as serial_held);
-                let serial_held = serial_held
-                    .select(serial_held.field(crate::schema::outbox::id))
-                    .filter(serial_held.field(crate::schema::outbox::address).eq(address))
-                    .filter(
-                        serial_held
-                            .field(crate::schema::outbox::concurrency)
-                            .eq(Concurrency::Serial),
-                    )
-                    .filter(serial_held.field(crate::schema::outbox::claim).is_not_null())
-                    .filter(serial_held.field(crate::schema::outbox::dead_at).is_null())
-                    .filter(serial_held.field(crate::schema::outbox::expired_at).is_null());
-                due_ids
-                    .filter(diesel::dsl::not(diesel::dsl::exists(serial_held)))
-                    .for_update()
-                    .skip_locked()
-                    .load_up_to(connection, rows_max)
-                    .await?
-            },
-            OpenRoom::Serial => {
-                let held = diesel::alias!(crate::schema::outbox as held);
-                let held = held
-                    .select(held.field(crate::schema::outbox::id))
-                    .filter(held.field(crate::schema::outbox::address).eq(address))
-                    .filter(held.field(crate::schema::outbox::claim).is_not_null())
-                    .filter(held.field(crate::schema::outbox::dead_at).is_null())
-                    .filter(held.field(crate::schema::outbox::expired_at).is_null());
-                due_ids
-                    .filter(diesel::dsl::not(diesel::dsl::exists(held)))
-                    .for_update()
-                    .load_up_to(connection, rows_max)
-                    .await?
-            },
-        };
-        if ids.is_empty() {
-            continue;
+            Room::Open(OpenRoom::Serial) => open_serial_addresses.push(address),
+            Room::Shared(Concurrency::Concurrent) => shared_concurrent.push(address),
+            Room::Shared(Concurrency::Serial) => shared_serial.push(address),
         }
-        let target = crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids));
-        let take = diesel::update(target).set(update_values());
-        let claimed: Vec<ClaimedRow> = match open {
-            OpenRoom::Concurrent(_) => {
-                take.returning(ClaimedRow::as_returning())
-                    .get_at_most(connection, rows_max.get())
-                    .await?
-            },
-            OpenRoom::Serial => take
-                .returning(ClaimedRow::as_returning())
-                .get_at_most(connection, rows_max.get())
-                .await
-                .map_err(map_serial_claim_conflict)?,
-        };
-        assert_eq!(claimed.len(), ids.len(), "claimed {} of {} locked", claimed.len(), ids.len());
+    }
+
+    if !open_concurrent_addresses.is_empty() {
+        let take = database_runtime::WithUpdate::new(ClaimOpenConcurrent {
+            addresses: &open_concurrent_addresses,
+            limits: &open_concurrent_limits,
+            now,
+            available_at,
+            token,
+        });
+        let claimed: Vec<ClaimedRow> =
+            take.get_at_most(connection, open_concurrent_requested).await?;
         messages.extend(
-            claimed
-                .into_iter()
-                .map(|row| claimed_message(row, token, std::slice::from_ref(&address))),
+            claimed.into_iter().map(|row| claimed_message(row, token, &open_concurrent_addresses)),
         );
     }
 
-    let open_concurrent = if shared_concurrent.is_empty() {
-        Vec::new()
-    } else {
-        let max = u16::try_from(shared_concurrent.len()).unwrap_or_else(|_| unreachable!());
-        let held: Vec<HeldAddress> = crate::schema::outbox::table
-            .select(HeldAddress::as_select())
-            .distinct()
-            .filter(crate::schema::outbox::address.eq_any(&shared_concurrent))
-            .filter(crate::schema::outbox::concurrency.eq(Concurrency::Serial))
-            .filter(crate::schema::outbox::claim.is_not_null())
-            .filter(live())
-            .load_at_most(connection, max)
-            .await?;
-        shared_concurrent
-            .iter()
-            .copied()
-            .filter(|address| !held.iter().any(|row| row.address.0 == address.get()))
-            .collect()
-    };
-    let open_serial = if shared_serial.is_empty() {
-        Vec::new()
-    } else {
-        let max = u16::try_from(shared_serial.len()).unwrap_or_else(|_| unreachable!());
-        let held: Vec<HeldAddress> = crate::schema::outbox::table
-            .select(HeldAddress::as_select())
-            .distinct()
-            .filter(crate::schema::outbox::address.eq_any(&shared_serial))
-            .filter(crate::schema::outbox::claim.is_not_null())
-            .filter(live())
-            .load_at_most(connection, max)
-            .await?;
-        shared_serial
-            .iter()
-            .copied()
-            .filter(|address| !held.iter().any(|row| row.address.0 == address.get()))
-            .collect()
-    };
-    let mut claimable = Vec::with_capacity(open_concurrent.len() + open_serial.len());
-    claimable.extend_from_slice(&open_concurrent);
-    claimable.extend_from_slice(&open_serial);
-    if !claimable.is_empty() {
-        let ids: Vec<MessageId> = crate::schema::outbox::table
-            .select(crate::schema::outbox::id)
-            .filter(live())
-            .filter(crate::schema::outbox::claim.is_null())
-            .filter(crate::schema::outbox::available_at.le(now))
-            .filter(unexpired(now))
-            .filter(ShortOf::new(crate::schema::outbox::attempts, crate::schema::outbox::tries_max))
-            .filter(crate::schema::outbox::address.eq_any(&claimable))
-            .order((crate::schema::outbox::available_at, crate::schema::outbox::id))
-            .for_update()
-            .skip_locked()
-            .load_up_to(connection, std::num::NonZeroU16::MIN)
-            .await?;
-        if !ids.is_empty() {
-            let target =
-                crate::schema::outbox::table.filter(crate::schema::outbox::id.eq_any(&ids));
-            let claimed: Vec<ClaimedRow> =
-                match (open_concurrent.is_empty(), open_serial.is_empty()) {
-                    (false, true) => {
-                        let take = diesel::update(target).set((
-                            crate::schema::outbox::attempts.eq(PlusSmallint::new(
-                                crate::schema::outbox::attempts,
-                                one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
-                            )),
-                            crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
-                            crate::schema::outbox::claim.eq(Some(token)),
-                            crate::schema::outbox::concurrency.eq(Concurrency::Concurrent),
-                        ));
-                        take.returning(ClaimedRow::as_returning())
-                            .get_at_most(connection, 1)
-                            .await?
-                    },
-                    (true, false) => {
-                        let take = diesel::update(target).set((
-                            crate::schema::outbox::attempts.eq(PlusSmallint::new(
-                                crate::schema::outbox::attempts,
-                                one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
-                            )),
-                            crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
-                            crate::schema::outbox::claim.eq(Some(token)),
-                            crate::schema::outbox::concurrency.eq(Concurrency::Serial),
-                        ));
-                        take.returning(ClaimedRow::as_returning())
-                            .get_at_most(connection, 1)
-                            .await
-                            .map_err(map_serial_claim_conflict)?
-                    },
-                    (false, false) => {
-                        let concurrency = diesel::dsl::case_when(
-                            crate::schema::outbox::address.eq_any(&open_serial),
-                            Concurrency::Serial
-                                .into_sql::<crate::schema::sql_types::OutboxConcurrency>(),
-                        )
-                        .otherwise(Concurrency::Concurrent);
-                        let take = diesel::update(target).set((
-                            crate::schema::outbox::attempts.eq(PlusSmallint::new(
-                                crate::schema::outbox::attempts,
-                                one.into_sql::<crate::schema::sql_types::NonNegativeSmallint>(),
-                            )),
-                            crate::schema::outbox::available_at.eq(now.get() + CLAIM_FOR),
-                            crate::schema::outbox::claim.eq(Some(token)),
-                            crate::schema::outbox::concurrency.eq(concurrency),
-                        ));
-                        take.returning(ClaimedRow::as_returning())
-                            .get_at_most(connection, 1)
-                            .await
-                            .map_err(map_serial_claim_conflict)?
-                    },
-                    (true, true) => unreachable!(),
-                };
-            assert_eq!(
-                claimed.len(),
-                ids.len(),
-                "claimed {} of {} locked",
-                claimed.len(),
-                ids.len()
-            );
-            messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, &claimable)));
-        }
+    if !open_serial_addresses.is_empty() {
+        let serial_requested =
+            u16::try_from(open_serial_addresses.len()).unwrap_or_else(|_| unreachable!());
+        let take = database_runtime::WithUpdate::new(ClaimOpenSerial {
+            addresses: &open_serial_addresses,
+            now,
+            available_at,
+            token,
+        });
+        let claimed: Vec<ClaimedRow> = take
+            .get_at_most(connection, serial_requested)
+            .await
+            .map_err(map_serial_claim_conflict)?;
+        messages.extend(
+            claimed.into_iter().map(|row| claimed_message(row, token, &open_serial_addresses)),
+        );
+    }
+
+    if !shared_concurrent.is_empty() || !shared_serial.is_empty() {
+        let take = database_runtime::WithUpdate::new(ClaimShared {
+            concurrent: &shared_concurrent,
+            serial: &shared_serial,
+            now,
+            available_at,
+            token,
+        });
+        let claimed: Vec<ClaimedRow> =
+            take.get_at_most(connection, 1).await.map_err(map_serial_claim_conflict)?;
+        messages.extend(claimed.into_iter().map(|row| claimed_message(row, token, addresses)));
     }
 
     let next_due = {
@@ -1450,10 +1188,415 @@ fn named(id: MessageId, address: &AddressText, addresses: &[Address]) -> Address
     named
 }
 
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::outbox)]
-struct HeldAddress {
-    address: AddressText,
+struct ExpireSweep<'a> {
+    now: crate::TransactionAt,
+    addresses: &'a [Address],
+    limit: i64,
+    lapsed: OutboxError,
+}
+
+impl diesel::query_builder::QueryId for ExpireSweep<'_> {
+    type QueryId = ExpireSweep<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for ExpireSweep<'_> {
+    type SqlType = diesel::dsl::AsSelect<EndedRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ExpireSweep<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql(
+            "WITH picked AS (\
+             SELECT id FROM outbox \
+             WHERE kind = 'expiring' \
+             AND dead_at IS NULL \
+             AND expired_at IS NULL \
+             AND available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND expires_at <= ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND address = ANY(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.addresses)?;
+        out.push_sql(") FOR UPDATE SKIP LOCKED LIMIT ");
+        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.limit)?;
+        out.push_sql(") UPDATE outbox SET expired_at = ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(", claim = NULL, last_error = CASE WHEN outbox.claim IS NOT NULL THEN ");
+        out.push_bind_param::<crate::schema::sql_types::OutboxError, OutboxError>(&self.lapsed)?;
+        out.push_sql(
+            " ELSE outbox.last_error END \
+             WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
+             RETURNING outbox.id, outbox.address",
+        );
+        Ok(())
+    }
+}
+
+struct LapsedSweep<'a> {
+    now: crate::TransactionAt,
+    addresses: &'a [Address],
+    buried_limit: i64,
+    released_limit: i64,
+    buried_error: OutboxError,
+    released_error: OutboxError,
+}
+
+impl diesel::query_builder::QueryId for LapsedSweep<'_> {
+    type QueryId = LapsedSweep<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for LapsedSweep<'_> {
+    type SqlType = (diesel::dsl::AsSelect<EndedRow, diesel::pg::Pg>, diesel::sql_types::Bool);
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for LapsedSweep<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql(
+            "WITH buried_ids AS (\
+             SELECT id FROM outbox \
+             WHERE dead_at IS NULL \
+             AND expired_at IS NULL \
+             AND claim IS NOT NULL \
+             AND available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND (kind = 'lasting' OR expires_at > ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(") AND attempts >= tries_max AND address = ANY(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.addresses)?;
+        out.push_sql(") FOR UPDATE SKIP LOCKED LIMIT ");
+        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.buried_limit)?;
+        out.push_sql(
+            "), released_ids AS (\
+             SELECT id FROM outbox \
+             WHERE dead_at IS NULL \
+             AND expired_at IS NULL \
+             AND claim IS NOT NULL \
+             AND available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND (kind = 'lasting' OR expires_at > ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(") AND attempts < tries_max AND address = ANY(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.addresses)?;
+        out.push_sql(") FOR UPDATE SKIP LOCKED LIMIT ");
+        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.released_limit)?;
+        out.push_sql(
+            "), picked AS (\
+             SELECT id, TRUE AS bury FROM buried_ids \
+             UNION ALL \
+             SELECT id, FALSE AS bury FROM released_ids\
+             ) UPDATE outbox \
+             SET dead_at = CASE WHEN picked.bury THEN ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(
+            " ELSE outbox.dead_at END, claim = NULL, last_error = CASE WHEN picked.bury THEN ",
+        );
+        out.push_bind_param::<crate::schema::sql_types::OutboxError, OutboxError>(
+            &self.buried_error,
+        )?;
+        out.push_sql(" ELSE ");
+        out.push_bind_param::<crate::schema::sql_types::OutboxError, OutboxError>(
+            &self.released_error,
+        )?;
+        out.push_sql(
+            " END FROM picked WHERE outbox.id = picked.id \
+             RETURNING outbox.id, outbox.address, picked.bury",
+        );
+        Ok(())
+    }
+}
+
+struct PurgeSweep {
+    cutoff: time::OffsetDateTime,
+    limit: i64,
+}
+
+impl diesel::query_builder::QueryId for PurgeSweep {
+    type QueryId = Self;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for PurgeSweep {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql("WITH picked AS (SELECT id FROM outbox WHERE expired_at <= ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(&self.cutoff)?;
+        out.push_sql(" FOR UPDATE SKIP LOCKED LIMIT ");
+        out.push_bind_param::<diesel::sql_types::BigInt, i64>(&self.limit)?;
+        out.push_sql(") DELETE FROM outbox WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked))");
+        Ok(())
+    }
+}
+
+struct ClaimOpenConcurrent<'a> {
+    addresses: &'a [Address],
+    limits: &'a [i32],
+    now: crate::TransactionAt,
+    available_at: time::OffsetDateTime,
+    token: crate::types::Uuidv7,
+}
+
+impl diesel::query_builder::QueryId for ClaimOpenConcurrent<'_> {
+    type QueryId = ClaimOpenConcurrent<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for ClaimOpenConcurrent<'_> {
+    type SqlType = diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenConcurrent<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql("WITH open_rooms AS (SELECT room.address, room.rows_max FROM unnest(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.addresses)?;
+        out.push_sql(", ");
+        out.push_bind_param::<diesel::sql_types::Array<diesel::sql_types::Integer>, [i32]>(
+            self.limits,
+        )?;
+        out.push_sql(
+            ") AS room(address, rows_max) \
+             WHERE NOT EXISTS (\
+             SELECT 1 FROM outbox AS serial_held \
+             WHERE serial_held.address = room.address \
+             AND serial_held.concurrency = 'serial' \
+             AND serial_held.claim IS NOT NULL \
+             AND serial_held.dead_at IS NULL \
+             AND serial_held.expired_at IS NULL\
+             )), picked AS (\
+             SELECT candidate.id \
+             FROM open_rooms AS room \
+             CROSS JOIN LATERAL (\
+             SELECT o.id FROM outbox AS o \
+             WHERE o.dead_at IS NULL \
+             AND o.expired_at IS NULL \
+             AND o.claim IS NULL \
+             AND o.available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND (o.kind = 'lasting' OR o.expires_at > ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(
+            ") AND o.attempts < o.tries_max \
+             AND o.address = room.address \
+             ORDER BY o.available_at, o.id \
+             FOR UPDATE SKIP LOCKED \
+             LIMIT room.rows_max\
+             ) AS candidate) \
+             UPDATE outbox \
+             SET attempts = attempts + 1, available_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(
+            &self.available_at,
+        )?;
+        out.push_sql(", claim = ");
+        out.push_bind_param::<crate::schema::sql_types::Uuidv7, crate::types::Uuidv7>(&self.token)?;
+        out.push_sql(
+            ", concurrency = 'concurrent' \
+             WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
+             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
+             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
+             outbox.kind",
+        );
+        Ok(())
+    }
+}
+
+struct ClaimOpenSerial<'a> {
+    addresses: &'a [Address],
+    now: crate::TransactionAt,
+    available_at: time::OffsetDateTime,
+    token: crate::types::Uuidv7,
+}
+
+impl diesel::query_builder::QueryId for ClaimOpenSerial<'_> {
+    type QueryId = ClaimOpenSerial<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for ClaimOpenSerial<'_> {
+    type SqlType = diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimOpenSerial<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql("WITH open_rooms AS (SELECT room.address FROM unnest(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.addresses)?;
+        out.push_sql(
+            ") AS room(address) \
+             WHERE NOT EXISTS (\
+             SELECT 1 FROM outbox AS held \
+             WHERE held.address = room.address \
+             AND held.claim IS NOT NULL \
+             AND held.dead_at IS NULL \
+             AND held.expired_at IS NULL\
+             )), picked AS (\
+             SELECT candidate.id \
+             FROM open_rooms AS room \
+             CROSS JOIN LATERAL (\
+             SELECT o.id FROM outbox AS o \
+             WHERE o.dead_at IS NULL \
+             AND o.expired_at IS NULL \
+             AND o.claim IS NULL \
+             AND o.available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND (o.kind = 'lasting' OR o.expires_at > ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(
+            ") AND o.attempts < o.tries_max \
+             AND o.address = room.address \
+             ORDER BY o.available_at, o.id \
+             FOR UPDATE \
+             LIMIT 1\
+             ) AS candidate) \
+             UPDATE outbox \
+             SET attempts = attempts + 1, available_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(
+            &self.available_at,
+        )?;
+        out.push_sql(", claim = ");
+        out.push_bind_param::<crate::schema::sql_types::Uuidv7, crate::types::Uuidv7>(&self.token)?;
+        out.push_sql(
+            ", concurrency = 'serial' \
+             WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
+             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
+             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
+             outbox.kind",
+        );
+        Ok(())
+    }
+}
+
+struct ClaimShared<'a> {
+    concurrent: &'a [Address],
+    serial: &'a [Address],
+    now: crate::TransactionAt,
+    available_at: time::OffsetDateTime,
+    token: crate::types::Uuidv7,
+}
+
+impl diesel::query_builder::QueryId for ClaimShared<'_> {
+    type QueryId = ClaimShared<'static>;
+
+    const HAS_STATIC_QUERY_ID: bool = true;
+}
+
+impl diesel::query_builder::Query for ClaimShared<'_> {
+    type SqlType = diesel::dsl::AsSelect<ClaimedRow, diesel::pg::Pg>;
+}
+
+impl diesel::query_builder::QueryFragment<diesel::pg::Pg> for ClaimShared<'_> {
+    fn walk_ast<'b>(
+        &'b self,
+        mut out: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        out.push_sql("WITH claimable AS (SELECT room.address FROM unnest(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.concurrent)?;
+        out.push_sql(
+            ") AS room(address) \
+             WHERE NOT EXISTS (\
+             SELECT 1 FROM outbox AS serial_held \
+             WHERE serial_held.address = room.address \
+             AND serial_held.concurrency = 'serial' \
+             AND serial_held.claim IS NOT NULL \
+             AND serial_held.dead_at IS NULL \
+             AND serial_held.expired_at IS NULL\
+             ) UNION ALL SELECT room.address FROM unnest(",
+        );
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.serial)?;
+        out.push_sql(
+            ") AS room(address) \
+             WHERE NOT EXISTS (\
+             SELECT 1 FROM outbox AS held \
+             WHERE held.address = room.address \
+             AND held.claim IS NOT NULL \
+             AND held.dead_at IS NULL \
+             AND held.expired_at IS NULL\
+             )), picked AS (\
+             SELECT o.id FROM outbox AS o \
+             WHERE o.dead_at IS NULL \
+             AND o.expired_at IS NULL \
+             AND o.claim IS NULL \
+             AND o.available_at <= ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(" AND (o.kind = 'lasting' OR o.expires_at > ");
+        out.push_bind_param::<diesel::sql_types::Timestamptz, crate::TransactionAt>(&self.now)?;
+        out.push_sql(
+            ") AND o.attempts < o.tries_max \
+             AND o.address IN (SELECT address FROM claimable) \
+             ORDER BY o.available_at, o.id \
+             FOR UPDATE SKIP LOCKED \
+             LIMIT 1) \
+             UPDATE outbox \
+             SET attempts = attempts + 1, available_at = ",
+        );
+        out.push_bind_param::<diesel::sql_types::Timestamptz, time::OffsetDateTime>(
+            &self.available_at,
+        )?;
+        out.push_sql(", claim = ");
+        out.push_bind_param::<crate::schema::sql_types::Uuidv7, crate::types::Uuidv7>(&self.token)?;
+        out.push_sql(", concurrency = CASE WHEN outbox.address = ANY(");
+        out.push_bind_param::<
+            diesel::sql_types::Array<crate::schema::sql_types::OutboxAddress>,
+            [Address],
+        >(self.serial)?;
+        out.push_sql(
+            ") THEN 'serial'::outbox_concurrency \
+             ELSE 'concurrent'::outbox_concurrency END \
+             WHERE outbox.id = ANY(ARRAY(SELECT id FROM picked)) \
+             RETURNING outbox.id, outbox.address, outbox.payload, outbox.attempts, \
+             outbox.expires_at, outbox.tries_max, outbox.pause_first_ms, outbox.pause_max_ms, \
+             outbox.kind",
+        );
+        Ok(())
+    }
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]

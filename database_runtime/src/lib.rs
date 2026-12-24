@@ -23,7 +23,10 @@ use diesel_async::SimpleAsyncConnection as _;
 pub use crate::budget::Budgeting;
 pub use crate::{
     budget::{Budget, within},
-    connection::{Page, ReadConnection, Run, TransactionAt, WriteConnection, sealed::Shape},
+    connection::{
+        Page, ReadConnection, Run, TransactionAt, WithDelete, WithUpdate, WriteConnection,
+        sealed::Shape,
+    },
     error::{BuildError, Error, Found, PoolError, PoolOptionsError},
     transaction::{ATTEMPTS_END_WITHIN, ATTEMPTS_MAX, Clock},
 };

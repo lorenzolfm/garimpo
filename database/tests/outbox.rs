@@ -3788,3 +3788,144 @@ fn sends_claims_finishes_fails_and_revives_in_any_order_leave_the_table_the_mode
 
     assert_eq!(seen.into_inner(), ALL_OBSERVED.into_iter().collect());
 }
+
+const SIXTY_FOUR_ADDRESSES: [database::queries::outbox::Address; 64] = [
+    database::queries::outbox::Address::new("addr-00"),
+    database::queries::outbox::Address::new("addr-01"),
+    database::queries::outbox::Address::new("addr-02"),
+    database::queries::outbox::Address::new("addr-03"),
+    database::queries::outbox::Address::new("addr-04"),
+    database::queries::outbox::Address::new("addr-05"),
+    database::queries::outbox::Address::new("addr-06"),
+    database::queries::outbox::Address::new("addr-07"),
+    database::queries::outbox::Address::new("addr-08"),
+    database::queries::outbox::Address::new("addr-09"),
+    database::queries::outbox::Address::new("addr-10"),
+    database::queries::outbox::Address::new("addr-11"),
+    database::queries::outbox::Address::new("addr-12"),
+    database::queries::outbox::Address::new("addr-13"),
+    database::queries::outbox::Address::new("addr-14"),
+    database::queries::outbox::Address::new("addr-15"),
+    database::queries::outbox::Address::new("addr-16"),
+    database::queries::outbox::Address::new("addr-17"),
+    database::queries::outbox::Address::new("addr-18"),
+    database::queries::outbox::Address::new("addr-19"),
+    database::queries::outbox::Address::new("addr-20"),
+    database::queries::outbox::Address::new("addr-21"),
+    database::queries::outbox::Address::new("addr-22"),
+    database::queries::outbox::Address::new("addr-23"),
+    database::queries::outbox::Address::new("addr-24"),
+    database::queries::outbox::Address::new("addr-25"),
+    database::queries::outbox::Address::new("addr-26"),
+    database::queries::outbox::Address::new("addr-27"),
+    database::queries::outbox::Address::new("addr-28"),
+    database::queries::outbox::Address::new("addr-29"),
+    database::queries::outbox::Address::new("addr-30"),
+    database::queries::outbox::Address::new("addr-31"),
+    database::queries::outbox::Address::new("addr-32"),
+    database::queries::outbox::Address::new("addr-33"),
+    database::queries::outbox::Address::new("addr-34"),
+    database::queries::outbox::Address::new("addr-35"),
+    database::queries::outbox::Address::new("addr-36"),
+    database::queries::outbox::Address::new("addr-37"),
+    database::queries::outbox::Address::new("addr-38"),
+    database::queries::outbox::Address::new("addr-39"),
+    database::queries::outbox::Address::new("addr-40"),
+    database::queries::outbox::Address::new("addr-41"),
+    database::queries::outbox::Address::new("addr-42"),
+    database::queries::outbox::Address::new("addr-43"),
+    database::queries::outbox::Address::new("addr-44"),
+    database::queries::outbox::Address::new("addr-45"),
+    database::queries::outbox::Address::new("addr-46"),
+    database::queries::outbox::Address::new("addr-47"),
+    database::queries::outbox::Address::new("addr-48"),
+    database::queries::outbox::Address::new("addr-49"),
+    database::queries::outbox::Address::new("addr-50"),
+    database::queries::outbox::Address::new("addr-51"),
+    database::queries::outbox::Address::new("addr-52"),
+    database::queries::outbox::Address::new("addr-53"),
+    database::queries::outbox::Address::new("addr-54"),
+    database::queries::outbox::Address::new("addr-55"),
+    database::queries::outbox::Address::new("addr-56"),
+    database::queries::outbox::Address::new("addr-57"),
+    database::queries::outbox::Address::new("addr-58"),
+    database::queries::outbox::Address::new("addr-59"),
+    database::queries::outbox::Address::new("addr-60"),
+    database::queries::outbox::Address::new("addr-61"),
+    database::queries::outbox::Address::new("addr-62"),
+    database::queries::outbox::Address::new("addr-63"),
+];
+
+#[tokio::test]
+async fn claiming_sixty_four_addresses_runs_at_most_seven_statements() {
+    use opentelemetry::trace::TracerProvider as _;
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    let spans = opentelemetry_sdk::trace::InMemorySpanExporter::default();
+    let traces = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+        .with_simple_exporter(spans.clone())
+        .build();
+    let layer = tracing_opentelemetry::layer().with_tracer(traces.tracer("outbox-test"));
+    let subscriber = tracing_subscriber::registry().with(layer);
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let setup = Setup::new().await.unwrap();
+    for &address in &SIXTY_FOUR_ADDRESSES {
+        let _ = setup.send(address, serde_json::json!({"ok": true})).await.unwrap();
+    }
+
+    let open_only: Vec<_> = SIXTY_FOUR_ADDRESSES
+        .iter()
+        .map(|&address| database::queries::outbox::AddressRoom {
+            address,
+            room: database::queries::outbox::Room::Open(
+                database::queries::outbox::OpenRoom::Concurrent(std::num::NonZeroU16::MIN),
+            ),
+        })
+        .collect();
+    spans.reset();
+    let claimed_open = setup.claim_of(&open_only).await.unwrap();
+    assert_eq!(claimed_open.messages.len(), 64);
+    let open_statements: usize =
+        spans.get_finished_spans().unwrap().iter().map(|span| span.events.len()).sum();
+    assert_eq!(open_statements, 5, "expected 5 statements for 64 open concurrent addresses");
+
+    for message in &claimed_open.messages {
+        assert!(setup.finish(message.hold()).await.unwrap());
+    }
+    for &address in &SIXTY_FOUR_ADDRESSES {
+        let _ = setup.send(address, serde_json::json!({"round": 2})).await.unwrap();
+    }
+    let mixed: Vec<_> = SIXTY_FOUR_ADDRESSES
+        .iter()
+        .enumerate()
+        .map(|(index, &address)| {
+            let room = if index < 32 {
+                database::queries::outbox::Room::Open(
+                    database::queries::outbox::OpenRoom::Concurrent(std::num::NonZeroU16::MIN),
+                )
+            } else if index < 48 {
+                database::queries::outbox::Room::Open(database::queries::outbox::OpenRoom::Serial)
+            } else if index < 56 {
+                database::queries::outbox::Room::Shared(
+                    database::queries::outbox::Concurrency::Concurrent,
+                )
+            } else {
+                database::queries::outbox::Room::Shared(
+                    database::queries::outbox::Concurrency::Serial,
+                )
+            };
+            database::queries::outbox::AddressRoom { address, room }
+        })
+        .collect();
+    spans.reset();
+    let claimed_mixed = setup.claim_of(&mixed).await.unwrap();
+    assert_eq!(claimed_mixed.messages.len(), 49);
+    let mixed_statements: usize =
+        spans.get_finished_spans().unwrap().iter().map(|span| span.events.len()).sum();
+    assert!(
+        mixed_statements <= 7,
+        "expected at most 7 statements for 64 mixed addresses, got {mixed_statements}"
+    );
+}

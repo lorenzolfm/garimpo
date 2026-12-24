@@ -342,6 +342,72 @@ impl<Table: diesel::query_source::QuerySource, Where, Returning>
     const OPERATION: crate::call::Operation = crate::call::Operation::Delete;
 }
 
+pub struct WithUpdate<Query>(Query);
+
+impl<Query> WithUpdate<Query> {
+    #[must_use]
+    pub const fn new(query: Query) -> Self {
+        Self(query)
+    }
+}
+
+impl<Query: diesel::query_builder::QueryId> diesel::query_builder::QueryId for WithUpdate<Query> {
+    type QueryId = WithUpdate<Query::QueryId>;
+
+    const HAS_STATIC_QUERY_ID: bool = Query::HAS_STATIC_QUERY_ID;
+}
+
+impl<Query: diesel::query_builder::QueryFragment<diesel::pg::Pg>>
+    diesel::query_builder::QueryFragment<diesel::pg::Pg> for WithUpdate<Query>
+{
+    fn walk_ast<'b>(
+        &'b self,
+        pass: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        self.0.walk_ast(pass)
+    }
+}
+
+impl<Query: diesel::query_builder::Query> diesel::query_builder::Query for WithUpdate<Query> {
+    type SqlType = Query::SqlType;
+}
+
+impl<Query> sealed::Runnable<WriteConnection<'_>> for WithUpdate<Query> {
+    const OPERATION: crate::call::Operation = crate::call::Operation::Update;
+}
+
+impl<Query> sealed::Returning for WithUpdate<Query> {}
+
+pub struct WithDelete<Query>(Query);
+
+impl<Query> WithDelete<Query> {
+    #[must_use]
+    pub const fn new(query: Query) -> Self {
+        Self(query)
+    }
+}
+
+impl<Query: diesel::query_builder::QueryId> diesel::query_builder::QueryId for WithDelete<Query> {
+    type QueryId = WithDelete<Query::QueryId>;
+
+    const HAS_STATIC_QUERY_ID: bool = Query::HAS_STATIC_QUERY_ID;
+}
+
+impl<Query: diesel::query_builder::QueryFragment<diesel::pg::Pg>>
+    diesel::query_builder::QueryFragment<diesel::pg::Pg> for WithDelete<Query>
+{
+    fn walk_ast<'b>(
+        &'b self,
+        pass: diesel::query_builder::AstPass<'_, 'b, diesel::pg::Pg>,
+    ) -> diesel::QueryResult<()> {
+        self.0.walk_ast(pass)
+    }
+}
+
+impl<Query> sealed::Runnable<WriteConnection<'_>> for WithDelete<Query> {
+    const OPERATION: crate::call::Operation = crate::call::Operation::Delete;
+}
+
 type RunResult<Value> = Result<Value, crate::Error>;
 
 pub trait Run<S>: sealed::Runnable<S> + Sized
