@@ -575,7 +575,7 @@ pub fn project_metric(
             spec.probe_name,
             spec.comparison.as_str(),
             crate::config::format_value(spec.threshold),
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, false),
         );
         findings.push(crate::finding::Finding::from_parts(
             fingerprint,
@@ -653,7 +653,7 @@ pub fn project_log_metric(
         let title = format!(
             "{} matched {} log events in {}m",
             spec.probe_name,
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, true),
             window_minutes,
         );
         findings.push(crate::finding::Finding::from_parts(
@@ -790,14 +790,14 @@ pub fn project_mimir_traces(
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
             None => format!(
                 "trace metric {} breached {} {} (observed {})",
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
         };
         findings.push(crate::finding::Finding::from_parts(

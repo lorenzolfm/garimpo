@@ -38,6 +38,7 @@ pub struct ProjectRow {
     pub enabled: bool,
     pub managed_in_git: Option<crate::types::Tautology>,
     pub mode: Option<crate::types::ProjectMode>,
+    pub hold_bot_pull_requests: Option<crate::types::Tautology>,
     pub created_at: time::OffsetDateTime,
     pub updated_at: time::OffsetDateTime,
 }

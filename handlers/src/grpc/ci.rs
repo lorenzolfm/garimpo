@@ -1197,6 +1197,7 @@ fn proto_project(
         default_branch: (*project.default_branch).to_owned(),
         config_sync_error: None,
         config_sync_error_at: None,
+        hold_bot_pull_requests: project.hold_bot_pull_requests,
     }
 }
 

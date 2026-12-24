@@ -78,7 +78,12 @@
 </script>
 
 <div class="space-y-6">
-  <PageHeader title="Sentinel inbox">
+  <PageHeader title="Sentinel">
+    Every finding, its state and the health of Sentinel. What to do first is in
+    <a
+      class="text-accent underline underline-offset-2 hover:text-accent-hover"
+      href="/inbox?kind=finding">the inbox</a
+    >.
     {#snippet status()}
       <form
         method="POST"

@@ -486,6 +486,177 @@ describe("runs list page", () => {
     assert.doesNotMatch(body, /#141/);
   });
 
+  it("renders held duration, Bot PRs held pill, inline Run now button, and release banner", () => {
+    const heldRun = {
+      id: "4821",
+      projectId: "1",
+      trigger: "pull_request",
+      priority: "low",
+      prSenderIsBot: true,
+      refName: "refs/heads/renovate/rust-1.88",
+      headSha: "a4f91c2000000000000000000000000000000000",
+      actor: "renovate[bot]",
+      state: "held",
+      cancelReason: null,
+      createdAt: "2026-12-13T10:00:00.000Z",
+      startedAt: null,
+      finishedAt: null,
+      activity: {
+        heldSeconds: 2530,
+        waitingSeconds: 0,
+        runningSeconds: 0,
+        stateSince: null,
+        releasedAt: null,
+      },
+    };
+    const { body } = render(runsPage, {
+      props: {
+        data: {
+          pageTitle: "Runs",
+          runs: [heldRun, sampleRuns[1]],
+          projectSummaries: {
+            1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
+            2: { slug: "elo", mode: "gate", holdBotPullRequests: false },
+          },
+          projects: [
+            { id: "2", slug: "elo" },
+            { id: "1", slug: "garimpo" },
+          ],
+          filters: {
+            projectId: null,
+            state: "held",
+            branch: null,
+            trigger: null,
+            actor: null,
+            sha: null,
+          },
+          show: 100,
+          paging: { state: "done" },
+          problem: null,
+        },
+        form: { release: { kind: "started_another", runId: "4820", startedRunId: "4822" } },
+      },
+    });
+    assert.match(body, />held</);
+    assert.match(body, />actions</);
+    assert.match(body, /42m 10s/);
+    assert.match(body, /Bot PRs held/);
+    assert.match(body, /action="\?\/release"/);
+    assert.match(body, /name="runId" value="4821"/);
+    assert.match(body, /Run now/);
+    assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
+    assert.match(body, /href="\/runs\/4822"/);
+    assert.equal((body.match(/Run now/g) ?? []).length, 1);
+  });
+
+  it("releases a held run inline on /runs and returns 409 on conflict", async (t) => {
+    const { actions } = await vite.ssrLoadModule("/src/routes/runs/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { RunState } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const run = {
+      id: 4820n,
+      projectId: 7n,
+      refName: "refs/pull/12/head",
+      headSha: "b".repeat(40),
+      state: RunState.HELD,
+    };
+    let startedRunId = run.id;
+    const respond =
+      (/** @type {() => unknown} */ make) =>
+      (/** @type {unknown[]} */ ...args) => {
+        const reply = args.at(-1);
+        assert.ok(typeof reply === "function");
+        reply(null, make());
+      };
+    t.mock.method(
+      control(),
+      "getRun",
+      respond(() => ({ run })),
+    );
+    t.mock.method(
+      control(),
+      "listProjects",
+      respond(() => ({ projects: [{ id: 7n, slug: "garimpo", defaultLabels: [] }] })),
+    );
+    const triggerRpc = t.mock.method(
+      control(),
+      "triggerRun",
+      respond(() => ({ run: { id: startedRunId } })),
+    );
+    const submit = (/** @type {string} */ body) =>
+      actions.release({
+        request: new Request("http://localhost/runs?/release", {
+          method: "POST",
+          body: new URLSearchParams(body),
+        }),
+      });
+
+    assert.equal((await submit("runId=bad")).status, 400);
+    assert.equal(triggerRpc.mock.callCount(), 0);
+
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "released", runId: "4820" },
+    });
+    startedRunId = 4822n;
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "started_another", runId: "4820", startedRunId: "4822" },
+    });
+    assert.equal(triggerRpc.mock.callCount(), 2);
+
+    run.state = RunState.RUNNING;
+    const conflict = await submit("runId=4820");
+    assert.equal(conflict.status, 409);
+    assert.equal(triggerRpc.mock.callCount(), 2);
+  });
+
+  it("counts held runs past the recent runs and keeps those when the count fails", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Run, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const makeRun = (/** @type {number} */ id, /** @type {number} */ state) =>
+      Run.create({
+        id: BigInt(id),
+        projectId: 7n,
+        version: 1n,
+        priority: RunPriority.LOW,
+        triggerEvent: RunTriggerEvent.PULL_REQUEST,
+        refName: "refs/pull/12/head",
+        headSha: "b".repeat(40),
+        actor: "renovate[bot]",
+        state,
+      });
+    let heldFails = false;
+    t.mock.method(control(), "listRuns", (/** @type {any[]} */ ...args) => {
+      const reply = args.at(-1);
+      if (args[0].state !== RunState.HELD) {
+        reply(null, { runs: [makeRun(100, RunState.SUCCEEDED)] });
+      } else if (heldFails) {
+        reply(new Error("held listing failed"));
+      } else {
+        const runs = Array.from({ length: 20 }, (_, index) => makeRun(50 - index, RunState.HELD));
+        reply(null, { runs });
+      }
+    });
+    const visit = () =>
+      load({
+        parent: async () => ({ project: { id: "7", publicId: "", slug: "garimpo" } }),
+        url: new URL("http://localhost/projects/garimpo"),
+      });
+
+    const counted = await visit();
+    assert.deepEqual(counted.heldRuns, { count: 20, hasMore: false });
+    assert.equal(counted.heldRunsProblem, null);
+
+    heldFails = true;
+    const failed = await visit();
+    assert.equal(failed.heldRuns, null);
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.equal(failed.recentRuns.length, 1);
+  });
+
   it("renders a clear empty state when active metadata filters match zero runs", () => {
     const { body } = render(runsPage, {
       props: {
@@ -596,7 +767,7 @@ describe("runs list page", () => {
     );
   });
 
-  it("renders held duration, release link, and em-dash ran time for held runs", () => {
+  it("renders held duration, em-dash waited/ran times, and inline release action", () => {
     const heldRun = {
       id: "1842",
       projectId: "1",
@@ -647,7 +818,7 @@ describe("runs list page", () => {
         data: {
           pageTitle: "Runs",
           runs: [heldRun, releasedRun],
-          projectSummaries: { 1: { slug: "acme/api", mode: "gate" } },
+          projectSummaries: { 1: { slug: "acme/api", mode: "gate", holdBotPullRequests: true } },
           projects: [{ id: "1", slug: "acme/api" }],
           filters: {
             projectId: null,
@@ -671,26 +842,22 @@ describe("runs list page", () => {
     assert.ok(releasedRow, "expected previously held row #1841");
 
     const heldCells = heldRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(heldCells.length, 10);
-    assert.match(heldCells[8], /held 14m/);
-    assert.match(
-      heldCells[8],
-      new RegExp(
-        '<a[^>]*href="/runs/1842"[^>]*' +
-          'title="A bot pushed this commit, so the run waits for a person to ask for it\\."[^>]*>' +
-          "[\\s\\S]*?Needs release →[\\s\\S]*?</a>",
-      ),
-    );
-    assert.doesNotMatch(heldCells[8], /\b0s\b/);
+    assert.equal(heldCells.length, 12);
+    assert.match(heldCells[8], /14m/);
     assert.match(heldCells[9], /—/);
     assert.doesNotMatch(heldCells[9], /\b0s\b/);
+    assert.match(heldCells[10], /—/);
+    assert.doesNotMatch(heldCells[10], /\b0s\b/);
+    assert.match(heldCells[11], /action="\?\/release"/);
+    assert.match(heldCells[11], /name="runId" value="1842"/);
+    assert.match(heldCells[11], /Run now/);
 
     const releasedCells = releasedRow.match(/<td\b[^>]*>[\s\S]*?<\/td>/g) ?? [];
-    assert.equal(releasedCells.length, 10);
-    assert.match(releasedCells[8], /12s/);
-    assert.match(releasedCells[8], /held 5m/);
-    assert.doesNotMatch(releasedCells[8], /Needs release/);
-    assert.match(releasedCells[9], /2m 51s/);
+    assert.equal(releasedCells.length, 12);
+    assert.match(releasedCells[8], /5m/);
+    assert.match(releasedCells[9], /12s/);
+    assert.match(releasedCells[10], /2m 51s/);
+    assert.doesNotMatch(releasedCells[11], /Run now/);
   });
 
   it("renders priority column badges, tooltips, bot indicator, and null fallback", () => {

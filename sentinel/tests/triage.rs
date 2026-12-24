@@ -97,22 +97,49 @@ fn holds_explain_themselves_in_one_line() {
             sentinel::triage::Hold::MutedByHuman { repo: "acme/ops".to_owned(), number: 7 },
             "muted: acme/ops#7 was closed as not planned",
         ),
-        (sentinel::triage::Hold::BelowSeverity, "below min_severity"),
+        (
+            sentinel::triage::Hold::BelowSeverity,
+            "its severity is below the lowest that Sentinel suggests",
+        ),
+        (sentinel::triage::Hold::WrongRepository, "its issue is outside the project's repository"),
         (sentinel::triage::Hold::Snoozed { until: now() }, "snoozed until 2026-12-13 00:40 UTC"),
-        (sentinel::triage::Hold::HourBudget, "max_suggestions_per_hour reached"),
-        (sentinel::triage::Hold::DayBudget, "max_suggestions_per_day reached"),
+        (sentinel::triage::Hold::HourBudget, "this hour's suggestions are used up"),
+        (sentinel::triage::Hold::DayBudget, "today's suggestions are used up"),
         (
             sentinel::triage::Hold::RepoHourBudget { repo: "acme/ops".to_owned() },
-            "max_suggestions_per_repo_per_hour reached for acme/ops",
+            "this hour's suggestions for acme/ops are used up",
         ),
         (
             sentinel::triage::Hold::RepoDayBudget { repo: "acme/ops".to_owned() },
-            "max_suggestions_per_repo_per_day reached for acme/ops",
+            "today's suggestions for acme/ops are used up",
         ),
-        (sentinel::triage::Hold::NoGithub, "no SENTINEL_CONFIG, so no GitHub to file it on"),
+        (
+            sentinel::triage::Hold::NoGithub,
+            "Sentinel has no sentinel.toml, so it can't file issues",
+        ),
+        (
+            sentinel::triage::Hold::MutedByChange { change: "mute web".to_owned() },
+            "muted by a change someone accepted: mute web",
+        ),
+        (sentinel::triage::Hold::MutedInLedger { reason: "known".to_owned() }, "muted: known"),
     ];
     for (hold, text) in cases {
         assert_eq!(hold.to_string(), text);
+        let muted = match hold {
+            sentinel::triage::Hold::Muted { .. }
+            | sentinel::triage::Hold::MutedByChange { .. }
+            | sentinel::triage::Hold::MutedInLedger { .. }
+            | sentinel::triage::Hold::MutedByHuman { .. } => true,
+            sentinel::triage::Hold::Snoozed { .. }
+            | sentinel::triage::Hold::WrongRepository
+            | sentinel::triage::Hold::BelowSeverity
+            | sentinel::triage::Hold::HourBudget
+            | sentinel::triage::Hold::DayBudget
+            | sentinel::triage::Hold::RepoHourBudget { .. }
+            | sentinel::triage::Hold::RepoDayBudget { .. }
+            | sentinel::triage::Hold::NoGithub => false,
+        };
+        assert_eq!(sentinel::triage::Hold::says_muted(text), muted, "{text}");
     }
 }
 

@@ -449,7 +449,7 @@ const fn suggestion_kind(
     }
 }
 
-fn reconstruct_finding(
+pub(crate) fn reconstruct_finding(
     row: &database::queries::sentinel::SentinelFinding,
 ) -> Result<sentinel::finding::Finding, String> {
     let fingerprint = sentinel::fingerprint::Fingerprint::parse(row.fingerprint.as_str())

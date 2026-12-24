@@ -386,12 +386,17 @@ fn proto_tallies(
     }
 }
 
+const fn proto_regrades(regrades: sentinel::learn::Regrades) -> crate::proto::SentinelRegrades {
+    crate::proto::SentinelRegrades { up: regrades.up, down: regrades.down }
+}
+
 fn proto_scorecard(scorecard: sentinel::learn::Scorecard) -> crate::proto::SentinelScorecard {
     let sentinel::learn::Fixes { gone, reduced, unchanged, too_early, unknown } = scorecard.fixes;
     crate::proto::SentinelScorecard {
         since: Some(proto_timestamp(scorecard.since)),
         until: Some(proto_timestamp(scorecard.until)),
         total: Some(proto_tallies(scorecard.total, scorecard.minutes_to_action)),
+        regrades: Some(proto_regrades(scorecard.regrades)),
         fixes: Some(crate::proto::SentinelFixes { gone, reduced, unchanged, too_early, unknown }),
         probes: scorecard
             .probes
@@ -401,6 +406,7 @@ fn proto_scorecard(scorecard: sentinel::learn::Scorecard) -> crate::proto::Senti
                 project: score.probe.project,
                 kind: proto_probe_kind(features::sentinel::to_db_kind(score.kind)),
                 tallies: Some(proto_tallies(score.tallies, score.minutes_to_action)),
+                regrades: Some(proto_regrades(score.regrades)),
             })
             .collect(),
     }

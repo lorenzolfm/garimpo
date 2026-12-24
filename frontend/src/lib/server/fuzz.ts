@@ -100,6 +100,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     enabled: project.enabled,
     appVisible: project.installationId !== undefined && project.githubRepoId !== undefined,
     managedInGit: project.managedInGit,
+    holdBotPullRequests: project.holdBotPullRequests,
     configSyncError: project.configSyncError ?? null,
     configSyncErrorAt: iso(project.configSyncErrorAt),
     badgeToken: null,

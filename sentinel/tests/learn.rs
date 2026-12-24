@@ -609,3 +609,26 @@ fn a_stored_limit_reads_back_as_the_same_number() {
     let read: sentinel::learn::Change = serde_json::from_str(&stored).expect("a change");
     assert_eq!(read, change);
 }
+
+#[test]
+fn a_scorecard_counts_the_grades_that_people_changed() {
+    let regrade = |name: &str, is_up| sentinel::learn::Regrade {
+        probe: key(name),
+        kind: sentinel::finding::ProbeKind::Metric,
+        is_up,
+    };
+    let records = [record(1, sentinel::learn::Place::Waiting, None)];
+    let card = sentinel::learn::Scorecard::measure(&records, &[], now()).with_regrades(&[
+        regrade("restarts", true),
+        regrade("quiet", false),
+        regrade("restarts", true),
+    ]);
+    assert_eq!(card.regrades, sentinel::learn::Regrades { up: 2, down: 1 });
+    let by_probe: Vec<_> = card
+        .probes
+        .iter()
+        .map(|score| (score.probe.to_string(), score.regrades.up, score.regrades.down))
+        .collect();
+    assert_eq!(by_probe, [("restarts".to_owned(), 2, 0), ("quiet".to_owned(), 0, 1)]);
+    assert_eq!(card.probes[1].tallies, sentinel::learn::Tallies::default());
+}
