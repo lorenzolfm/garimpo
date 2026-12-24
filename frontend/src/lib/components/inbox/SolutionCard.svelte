@@ -43,6 +43,7 @@
     onedit: (change: Partial<PromptDraft>) => void;
     onreset: () => void;
     onstart: SubmitFunction;
+    onselect?: () => void;
   }
 
   let {
@@ -60,6 +61,7 @@
     onedit,
     onreset,
     onstart,
+    onselect,
   }: Props = $props();
 
   const uid = $props.id();
@@ -93,6 +95,7 @@
   id={`solution-${index + 1}`}
   tabindex="-1"
   aria-labelledby={`${uid}-title`}
+  onfocusin={onselect}
   class={[
     "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
     index === 0 ? "border-accent/60" : "border-border-subtle",

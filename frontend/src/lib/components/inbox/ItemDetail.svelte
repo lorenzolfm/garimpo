@@ -99,6 +99,16 @@
     return picked?.option === option ? picked : pickable(design, option);
   }
 
+  function pickSolution(solution: SolutionView | undefined) {
+    if (solution === undefined) {
+      return;
+    }
+    const next = versionOf(solution);
+    if (next !== null) {
+      pickedId = next.publicId;
+    }
+  }
+
   function keyOf(solution: SolutionView): string {
     return `${solution.option}:${versionOf(solution)?.publicId ?? ""}`;
   }
@@ -211,6 +221,7 @@
     const solution = optionOfKey(event.key, item.solutions.length);
     if (solution !== null) {
       event.preventDefault();
+      pickSolution(item.solutions[solution]);
       tab = "solutions";
       await tick();
       document.getElementById(`solution-${solution + 1}`)?.focus();
@@ -362,6 +373,7 @@
           }}
           onreset={() => delete edits[keyOf(solution)]}
           onstart={submitting(solution)}
+          onselect={() => pickSolution(solution)}
         />
       {/each}
       {#if design}<DesignSystem system={design.system} />{/if}

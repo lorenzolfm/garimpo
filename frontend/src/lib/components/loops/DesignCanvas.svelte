@@ -26,6 +26,7 @@
     fit,
     moveBy,
     parseArrangement,
+    pinchCamera,
     regionBetween,
     revisionBlocker,
     revisionNews,
@@ -77,6 +78,7 @@
 
   let { suggestionId, design, isNew, picked, onpick }: Props = $props();
 
+  const commentInputId = $props.id();
   let tool = $state<Tool>("move");
   let selectedId = $state(untrack(() => picked ?? design.versions[0]?.publicId ?? PAGE_BOARD));
   let pair = $state<[string, string] | null>(null);
@@ -86,6 +88,8 @@
   let drag = $state.raw<Drag | null>(null);
   let viewport = $state<DesignViewportName>("desktop");
   let region = $state<DesignRegionView | null>(null);
+  let hoveredCommentId = $state<string | null>(null);
+  let activeCommentId = $state<string | null>(null);
   let comment = $state("");
   let commentBox = $state<HTMLTextAreaElement>();
   let pending = $state<"comment" | "uncomment" | "revise" | null>(null);
@@ -124,6 +128,34 @@
     return () => clearInterval(timer);
   });
 
+  let lastPicked = untrack(() => picked);
+  $effect(() => {
+    const next = picked;
+    if (next === lastPicked) {
+      return;
+    }
+    lastPicked = next;
+    if (next === null) {
+      return;
+    }
+    untrack(() => {
+      if (!boards.some((board) => board.id === next)) {
+        return;
+      }
+      if (pair !== null && !pair.includes(next)) {
+        pair = null;
+      }
+      selectedId = next;
+      region = null;
+      activeCommentId = null;
+      hoveredCommentId = null;
+      const board = placed.find((candidate) => candidate.id === next);
+      if (board !== undefined) {
+        revealFocused(board);
+      }
+    });
+  });
+
   function remember() {
     try {
       localStorage.setItem(storageKey, JSON.stringify(moved));
@@ -136,6 +168,8 @@
     if (id !== selected.id) {
       selectedId = id;
       region = null;
+      activeCommentId = null;
+      hoveredCommentId = null;
     }
   }
 
@@ -146,6 +180,29 @@
       placed.filter((board) => board.id === id),
       view,
     );
+  }
+
+  function focusBoard(id: string) {
+    if (pair !== null && !pair.includes(id)) {
+      pair = null;
+    }
+    select(id);
+    camera = fit(
+      placed.filter((board) => board.id === id),
+      view,
+    );
+  }
+
+  function isCommentHighlighted(id: string): boolean {
+    return hoveredCommentId === id || activeCommentId === id;
+  }
+
+  function focusComment(boardId: string, commentId: string) {
+    select(boardId);
+    activeCommentId = commentId;
+    void tick().then(() => {
+      document.getElementById(`comment-${commentId}`)?.scrollIntoView({ block: "nearest" });
+    });
   }
 
   function revealFocused(board: PlacedBoard) {
@@ -211,8 +268,33 @@
   }
 
   function gestures(canvas: HTMLElement) {
+    const touches = new Map<number, Point>();
+    let pinch: [Point, Point] | null = null;
+
+    const touchPair = (): [Point, Point] | null => {
+      const points = [...touches.values()];
+      return points.length >= 2 ? [points[0], points[1]] : null;
+    };
+
     const down = (event: PointerEvent) => {
-      if (drag !== null || !event.isPrimary || (event.button !== 0 && event.button !== 1)) {
+      if (event.pointerType === "touch") {
+        if (touches.size >= 2 && !touches.has(event.pointerId)) {
+          return;
+        }
+        touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (touches.size === 2) {
+          if (drag?.kind === "region") {
+            region = null;
+          }
+          drag = null;
+          pinch = touchPair();
+          canvas.setPointerCapture(event.pointerId);
+          return;
+        }
+      } else if (!event.isPrimary || (event.button !== 0 && event.button !== 1)) {
+        return;
+      }
+      if (drag !== null || pinch !== null) {
         return;
       }
       const target = event.target instanceof Element ? event.target : null;
@@ -239,6 +321,18 @@
       }
     };
     const moving = (event: PointerEvent) => {
+      if (event.pointerType === "touch" && touches.has(event.pointerId)) {
+        touches.set(event.pointerId, { x: event.clientX, y: event.clientY });
+        if (pinch !== null) {
+          const next = touchPair();
+          if (next !== null) {
+            const box = canvas.getBoundingClientRect();
+            camera = pinchCamera(camera, pinch, next, { x: box.left, y: box.top });
+            pinch = next;
+          }
+          return;
+        }
+      }
       if (drag === null || event.pointerId !== drag.pointer) {
         return;
       }
@@ -254,6 +348,12 @@
       }
     };
     const up = (event: PointerEvent) => {
+      if (event.pointerType === "touch") {
+        touches.delete(event.pointerId);
+        if (touches.size < 2) {
+          pinch = null;
+        }
+      }
       if (drag === null || event.pointerId !== drag.pointer) {
         return;
       }
@@ -262,18 +362,17 @@
       if (kind === "board") {
         remember();
       } else if (kind === "region" && event.type === "pointerup") {
-        void tick().then(() => commentBox?.focus());
+        void tick().then(() => commentBox?.focus({ preventScroll: true }));
       }
     };
     const wheel = (event: WheelEvent) => {
-      event.preventDefault();
-      if (event.ctrlKey || event.metaKey) {
-        const box = canvas.getBoundingClientRect();
-        const at = { x: event.clientX - box.left, y: event.clientY - box.top };
-        camera = zoomAt(camera, at, Math.exp(-event.deltaY / 200));
-      } else {
-        camera = { ...camera, x: camera.x - event.deltaX, y: camera.y - event.deltaY };
+      if (!event.ctrlKey && !event.metaKey) {
+        return;
       }
+      event.preventDefault();
+      const box = canvas.getBoundingClientRect();
+      const at = { x: event.clientX - box.left, y: event.clientY - box.top };
+      camera = zoomAt(camera, at, Math.exp(-event.deltaY / 200));
     };
     canvas.addEventListener("pointerdown", down);
     canvas.addEventListener("pointermove", moving);
@@ -320,18 +419,54 @@
   }
 </script>
 
-{#snippet regionBox(box: DesignRegionView, label: string, isDraft: boolean)}
+{#snippet regionBox(
+  box: DesignRegionView,
+  label: string,
+  isDraft: boolean,
+  commentId: string | null = null,
+  boardId: string | null = null,
+)}
+  {@const highlighted = commentId !== null && isCommentHighlighted(commentId)}
   <div
-    class={["absolute border-accent bg-accent/15", isDraft ? "border-dashed" : "border-solid"]}
+    class={[
+      "pointer-events-none absolute border-accent",
+      isDraft ? "border-dashed bg-accent/15" : "border-solid",
+      !isDraft && (highlighted ? "bg-accent/30" : "bg-accent/15"),
+    ]}
     style={boxStyle(box)}
-    style:border-width="calc(2px * var(--unit))"
+    style:border-width={highlighted ? "calc(3px * var(--unit))" : "calc(2px * var(--unit))"}
   >
-    {#if label !== ""}
-      <span
-        class="absolute top-0 left-0 origin-top-left rounded-sm bg-accent px-1.5 font-mono text-xs
-               font-semibold text-canvas"
-        style:transform="scale(var(--unit))">{label}</span
+    {#if label !== "" && commentId !== null && boardId !== null}
+      <Button
+        variant="plain"
+        data-pin={commentId}
+        aria-label={`Show comment ${label}`}
+        aria-pressed={activeCommentId === commentId}
+        class={[
+          "pointer-events-auto absolute top-0 left-0 origin-top-left rounded-sm px-1.5 font-mono",
+          "text-xs font-semibold text-canvas",
+          highlighted
+            ? "bg-accent-hover ring-2 ring-fg-primary"
+            : "bg-accent hover:bg-accent-hover",
+        ]}
+        style="transform: scale(var(--unit))"
+        onpointerdown={(event: PointerEvent) => event.stopPropagation()}
+        onclick={() => focusComment(boardId, commentId)}
+        onmouseenter={() => (hoveredCommentId = commentId)}
+        onmouseleave={() => {
+          if (hoveredCommentId === commentId) {
+            hoveredCommentId = null;
+          }
+        }}
+        onfocus={() => (hoveredCommentId = commentId)}
+        onblur={() => {
+          if (hoveredCommentId === commentId) {
+            hoveredCommentId = null;
+          }
+        }}
       >
+        {label}
+      </Button>
     {/if}
   </div>
 {/snippet}
@@ -379,6 +514,25 @@
     {#if isNew}
       <SegmentedToggle label="Tool" hideLabel options={TOOLS} bind:value={tool} />
     {/if}
+    <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Boards">
+      {#each boards as board (board.id)}
+        {@const isSelected = board.id === selected.id}
+        <Button
+          variant="plain"
+          aria-pressed={isSelected}
+          class={[
+            "rounded-control border px-2.5 py-1.5 text-xs font-medium",
+            isSelected
+              ? "border-accent/60 bg-accent/15 text-accent"
+              : "border-border-default bg-surface-subtle text-fg-secondary " +
+                "hover:border-border-strong hover:bg-surface-elevated hover:text-fg-primary",
+          ]}
+          onclick={() => focusBoard(board.id)}
+        >
+          {board.title}{board.id === picked ? " · picked" : ""}
+        </Button>
+      {/each}
+    </div>
     <div class="flex items-center gap-1" role="group" aria-label="Zoom">
       <Button variant="secondary" size="sm" aria-label="Zoom out" onclick={() => zoom(0.8)}>
         −
@@ -405,6 +559,17 @@
       {/each}
     </SelectInput>
   </div>
+
+  {#if compared.length === 2}
+    <AlertBanner tone="status">
+      Comparing <strong class="font-medium text-fg-primary">{compared[0].title}</strong> with
+      <strong class="font-medium text-fg-primary">{compared[1].title}</strong> · Frame dragging is
+      locked
+      {#snippet action()}
+        <Button variant="secondary" size="sm" onclick={() => compareWith("")}>Exit compare</Button>
+      {/snippet}
+    </AlertBanner>
+  {/if}
 
   <div class="grid gap-4 xl:grid-cols-[minmax(0,1fr)_22rem]">
     <div class="min-w-0 space-y-2">
@@ -499,7 +664,13 @@
                     {/if}
                     {#each board.comments as note, index (note.publicId)}
                       {#if note.region !== null && note.viewport === screen.viewport}
-                        {@render regionBox(note.region, String(index + 1), false)}
+                        {@render regionBox(
+                          note.region,
+                          String(index + 1),
+                          false,
+                          note.publicId,
+                          board.id,
+                        )}
                       {/if}
                     {/each}
                     {#if isSelected && region !== null && viewport === screen.viewport}
@@ -513,9 +684,9 @@
         </div>
       </div>
       <p id="canvas-help" class="text-xs text-fg-secondary">
-        Drag the background or scroll to pan, and hold Ctrl or ⌘ while you scroll to zoom. Drag a
-        frame to move it, or focus its title and use the arrow keys, + and −. With Comment, drag
-        over a part of a screen to mark it.
+        Scroll to move the page. Hold Ctrl or ⌘ while you scroll to zoom, or pinch with two fingers.
+        Drag the background to pan. Drag a frame to move it, or focus its title and use the arrow
+        keys, + and −. With Comment, drag over a part of a screen to mark it.
       </p>
     </div>
 
@@ -583,14 +754,43 @@
         {:else}
           <ol class="space-y-3">
             {#each selected.comments as note, index (note.publicId)}
-              <li class="space-y-1 rounded-control border border-border-subtle p-3">
-                <p class="text-xs text-fg-secondary">
-                  <span class="font-mono text-accent">{index + 1}</span>
-                  {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
-                    ? ", the whole screen"
-                    : ", the marked part"}
-                </p>
-                <p class="text-sm whitespace-pre-wrap wrap-anywhere">{note.body}</p>
+              {@const highlighted = isCommentHighlighted(note.publicId)}
+              <li
+                id={`comment-${note.publicId}`}
+                data-comment={note.publicId}
+                class={[
+                  "space-y-1 rounded-control border p-3 transition-colors",
+                  highlighted
+                    ? "border-accent bg-surface-elevated"
+                    : "border-border-subtle hover:border-border-strong",
+                ]}
+                onmouseenter={() => (hoveredCommentId = note.publicId)}
+                onmouseleave={() => {
+                  if (hoveredCommentId === note.publicId) {
+                    hoveredCommentId = null;
+                  }
+                }}
+              >
+                <Button
+                  variant="plain"
+                  aria-pressed={activeCommentId === note.publicId}
+                  class="block w-full space-y-1 text-left"
+                  onclick={() => (activeCommentId = note.publicId)}
+                  onfocus={() => (hoveredCommentId = note.publicId)}
+                  onblur={() => {
+                    if (hoveredCommentId === note.publicId) {
+                      hoveredCommentId = null;
+                    }
+                  }}
+                >
+                  <p class="text-xs text-fg-secondary">
+                    <span class="font-mono text-accent">{index + 1}</span>
+                    {labelOf(VIEWPORT_IDS, note.viewport)}{note.region === null
+                      ? ", the whole screen"
+                      : ", the marked part"}
+                  </p>
+                  <p class="text-sm whitespace-pre-wrap wrap-anywhere">{note.body}</p>
+                </Button>
                 {#if isNew}
                   <form method="POST" action="?/uncomment" use:enhance={submitting("uncomment")}>
                     <HiddenInput name="comment" value={note.publicId} />
@@ -630,15 +830,34 @@
               bind:value={viewport}
               onchange={() => (region = null)}
             />
-            <TextareaInput
-              name="comment"
-              label={region === null ? "Comment on the whole screen" : "Comment on the marked part"}
-              required
-              rows={3}
-              maxlength={PROSE_MAX_LENGTH}
-              bind:value={comment}
-              bind:element={commentBox}
-            />
+            <div class="space-y-1.5">
+              <div class="flex items-center justify-between gap-2">
+                <label
+                  for={commentInputId}
+                  class="block text-[11px] font-semibold tracking-wider text-fg-secondary uppercase"
+                >
+                  {region === null ? "Comment on the whole screen" : "Comment on the marked part"}
+                </label>
+                {#if region !== null}
+                  <Button
+                    variant="plain"
+                    class="text-xs font-medium text-accent hover:text-accent-hover hover:underline"
+                    onclick={() => (region = null)}
+                  >
+                    Clear selection
+                  </Button>
+                {/if}
+              </div>
+              <TextareaInput
+                id={commentInputId}
+                name="comment"
+                required
+                rows={3}
+                maxlength={PROSE_MAX_LENGTH}
+                bind:value={comment}
+                bind:element={commentBox}
+              />
+            </div>
             <Button type="submit" variant="secondary" size="sm" disabled={pending !== null}>
               {pending === "comment" ? "Adding…" : "Comment"}
             </Button>
