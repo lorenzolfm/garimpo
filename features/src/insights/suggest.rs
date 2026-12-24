@@ -1124,6 +1124,9 @@ fn duration_trend(daily: &[crate::performance::DailyDurationPoint]) -> String {
 }
 
 fn over_budget_seconds(series: &crate::performance::CheckDurationSeries) -> Option<f64> {
+    if series.kind.is_batch() {
+        return None;
+    }
     series.uncached_p50_seconds.filter(|p50| p50.is_finite() && *p50 > CHECK_BUDGET_SECONDS)
 }
 
@@ -2985,6 +2988,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_job_that_runs_for_its_whole_slot_is_not_over_the_check_budget() {
+        let runs = (1..=8).map(|id| completed_run(id, &[("fuzz:forwarded", 0, 430, false)]));
+        let mut inputs = inputs_for(runs.collect(), Vec::new());
+        let over_budget = |inputs: &super::SuggestionInputs| {
+            super::over_budget_seconds(&inputs.check_duration_series[0])
+        };
+        assert_eq!(over_budget(&inputs), Some(430.0));
+        for kind in [database::types::JobKind::Fuzz, database::types::JobKind::Mutation] {
+            inputs.check_duration_series[0].kind = kind;
+            assert_eq!(over_budget(&inputs), None);
+            let mut suggested = Vec::new();
+            let findings = super::derivations::BuildFindings::default();
+            super::suggest_metrics_and_ci(&inputs, &findings, &mut suggested);
+            assert_eq!(suggested, []);
+        }
+    }
+
     pub(super) fn inputs_for(
         completed_runs: Vec<super::holds::CompletedRun>,
         build_scans: Vec<super::derivations::BuildScan>,
@@ -3017,6 +3038,7 @@ mod tests {
                 .into_iter()
                 .map(|(check_name, (all, uncached))| crate::performance::CheckDurationSeries {
                     check_name,
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: count(&all),
                     p50_seconds: crate::performance::percentile(&all, 0.5),
                     p95_seconds: crate::performance::percentile(&all, 0.95),
@@ -3091,6 +3113,7 @@ mod tests {
             successful_runs: std::collections::BTreeMap::new(),
             check_duration_series: vec![crate::performance::CheckDurationSeries {
                 check_name: "nix-flake-check".to_owned(),
+                kind: database::types::JobKind::NixBuild,
                 sample_count: 12,
                 p50_seconds: Some(420.0),
                 p95_seconds: Some(910.0),
@@ -3265,6 +3288,7 @@ mod tests {
             check_duration_series: (0..=super::SUGGESTIONS_PER_PROJECT_MAX)
                 .map(|i| crate::performance::CheckDurationSeries {
                     check_name: format!("check-{i}"),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 5,
                     p50_seconds: Some(420.0),
                     p95_seconds: Some(420.0),
@@ -3393,6 +3417,7 @@ mod tests {
             check_duration_series: vec![
                 crate::performance::CheckDurationSeries {
                     check_name: "clippy".to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 12,
                     p50_seconds: Some(250.0),
                     p95_seconds: Some(850.0),
@@ -3406,6 +3431,7 @@ mod tests {
                 },
                 crate::performance::CheckDurationSeries {
                     check_name: "slow".to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: 10,
                     p50_seconds: Some(f64::NAN),
                     p95_seconds: Some(f64::INFINITY),

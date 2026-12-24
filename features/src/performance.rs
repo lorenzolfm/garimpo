@@ -218,6 +218,7 @@ pub struct DailyDurationPoint {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CheckDurationSeries {
     pub check_name: String,
+    pub kind: database::types::JobKind,
     pub sample_count: u32,
     pub p50_seconds: Option<f64>,
     pub p95_seconds: Option<f64>,
@@ -972,6 +973,8 @@ pub fn compute_project_performance(
         .map(|entry| (entry.check_name.as_str(), (entry.evaluated_commits, entry.flaky_commits)))
         .collect();
 
+    let mut check_kinds: std::collections::BTreeMap<&str, database::types::JobKind> =
+        std::collections::BTreeMap::new();
     let mut check_durations_all: std::collections::BTreeMap<&str, Vec<f64>> =
         std::collections::BTreeMap::new();
     let mut uncached_durations: std::collections::BTreeMap<&str, Vec<f64>> =
@@ -1002,6 +1005,7 @@ pub fn compute_project_performance(
             && let (Some(started_at), Some(finished_at)) = (job.started_at, job.finished_at)
         {
             let secs = non_negative_seconds(started_at, finished_at);
+            check_kinds.insert(name, job.kind);
             check_durations_all.entry(name).or_default().push(secs);
             if !is_cached(job) {
                 uncached_durations.entry(name).or_default().push(secs);
@@ -1058,6 +1062,7 @@ pub fn compute_project_performance(
             assert!(uncached.len() <= samples.len());
             CheckDurationSeries {
                 check_name: check_name.to_owned(),
+                kind: check_kinds[check_name],
                 sample_count: u32_count(samples.len()),
                 p50_seconds: percentile(&samples, 0.50),
                 p95_seconds: percentile(&samples, 0.95),
