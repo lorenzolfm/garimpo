@@ -19,6 +19,7 @@ pub struct Verified {
     pub revision: Option<database::queries::designs::NewVersion>,
     pub design_system: Option<DesignSystem>,
     pub fix: Option<database::queries::analyses::Fix>,
+    pub solutions: Option<Vec<sentinel::solution::Solution>>,
     pub rejected: Vec<database::queries::analyses::Rejected>,
 }
 
@@ -51,7 +52,7 @@ fn clipped(mut text: String, bytes_max: usize) -> String {
     text
 }
 
-pub(super) fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
+pub(crate) fn prose(text: &str) -> Option<database::types::analyses::AnalystProse> {
     let text = printable(text, true);
     clipped(text, database::types::analyses::ANALYST_PROSE_BYTES_MAX).try_into().ok()
 }
@@ -556,8 +557,15 @@ fn choice(
         scope: prose(&choice.scope)?,
         risk: prose(&choice.risk)?,
         risk_level: level(&choice.risk_level)?,
+        impact_level: optional_level(choice.impact_level.as_deref())?,
+        scope_level: optional_level(choice.scope_level.as_deref())?,
         brief: brief(&choice.brief)?,
     })
+}
+
+#[expect(clippy::option_option, reason = "an older analyst gives no level, which is no mistake")]
+fn optional_level(label: Option<&str>) -> Option<Option<database::types::loops::SuggestionLevel>> {
+    label.map_or(Some(None), |label| level(label).map(Some))
 }
 
 fn level(label: &str) -> Option<database::types::loops::SuggestionLevel> {
@@ -703,6 +711,23 @@ async fn verify_suggestion(
     Ok(Verdict::Accepted(new))
 }
 
+fn solutions(
+    answered: &[sentinel::solution::Solution],
+    proven: &std::collections::BTreeSet<&str>,
+) -> Option<Vec<sentinel::solution::Solution>> {
+    if answered.is_empty() {
+        return None;
+    }
+    let hosts = sentinel::explain::AllowedHosts::new(None, None);
+    match sentinel::solution::check(answered, &hosts, |id| proven.contains(id)) {
+        Ok(solutions) => Some(solutions),
+        Err(refusal) => {
+            tracing::warn!(%refusal, "garimpo refused the solutions of an investigation");
+            None
+        },
+    }
+}
+
 fn verify_design(
     url: &database::types::loops::ContextUrl,
     earlier: &Suggested,
@@ -793,6 +818,7 @@ pub(crate) async fn verify(
         revision: None,
         design_system: None,
         fix: None,
+        solutions: None,
         rejected: Vec::new(),
     };
     match answer {
@@ -822,6 +848,7 @@ pub(crate) async fn verify(
             }
         },
         crate::analyses::answer::Answer::Investigated(investigated) => {
+            let mut proven = std::collections::BTreeSet::new();
             for insight in &investigated.insights {
                 let verdict = if known.insights >= OPEN_INSIGHTS_MAX {
                     Verdict::Rejected(database::types::analyses::AnalysisRejection::TooMany)
@@ -834,6 +861,7 @@ pub(crate) async fn verify(
                         known.insight_titles.push(accepted.title.clone());
                         known.insight_fingerprints.push(accepted.fingerprint);
                         verified.insights.push(accepted);
+                        proven.extend(insight.cited_results());
                     },
                     Verdict::Rejected(reason) => {
                         verified.rejected.push(database::queries::analyses::Rejected {
@@ -852,6 +880,7 @@ pub(crate) async fn verify(
                         brief: prose(&fix.brief)?,
                     })
                 });
+                verified.solutions = solutions(&investigated.solutions, &proven);
             }
         },
         crate::analyses::answer::Answer::Designed(designed, page, versions) => {
@@ -977,11 +1006,16 @@ pub(crate) async fn store(
         .await?;
     }
     database::queries::analyses::insert_rejections(connection, analysis, &rejected).await?;
+    let solutions_json = verified.solutions.as_ref().map(|solutions| {
+        serde_json::to_value(solutions)
+            .unwrap_or_else(|error| unreachable!("a solution always serializes: {error}"))
+    });
     database::queries::analyses::complete(
         connection,
         analysis,
         &verified.summary,
-        verified.fix.as_ref(),
+        verified.fix.as_ref().filter(|_| solutions_json.is_none()),
+        solutions_json.as_ref(),
     )
     .await?;
     if let Some(fingerprint) = &analysis.finding_fingerprint {

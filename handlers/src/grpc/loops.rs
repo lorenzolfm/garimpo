@@ -800,6 +800,51 @@ fn parse_region(
         .ok_or_else(|| crate::grpc::analyses::invalid("region", "must be inside the screen"))
 }
 
+pub(super) fn started(
+    outcome: features::loops::StartOutcome,
+) -> Result<(database::types::PositiveInteger, String), tonic::Status> {
+    match outcome {
+        features::loops::StartOutcome::Started { issue_number, issue_url } => {
+            Ok((issue_number, issue_url))
+        },
+        features::loops::StartOutcome::FiledButNotRecorded { issue_url } => {
+            Err(tonic::Status::aborted(format!(
+                "GitHub has the issue, but garimpo couldn't record it: {issue_url}. \
+                 Close it before you start this suggestion again."
+            )))
+        },
+        features::loops::StartOutcome::NotFound => Err(suggestion_not_found()),
+        features::loops::StartOutcome::NoSuchOption => {
+            Err(crate::grpc::analyses::invalid("option", "the suggestion has no such one"))
+        },
+        features::loops::StartOutcome::NeedsVersion => Err(crate::grpc::analyses::invalid(
+            "design_version_public_id",
+            "pick a version of the design",
+        )),
+        features::loops::StartOutcome::NoSuchVersion => Err(crate::grpc::analyses::invalid(
+            "design_version_public_id",
+            "the option has no such version",
+        )),
+        features::loops::StartOutcome::NotAccessible => Err(tonic::Status::failed_precondition(
+            "this version fails its accessibility checks: ask for a revision first",
+        )),
+        features::loops::StartOutcome::NotNew(state) => Err(wrong_state(state)),
+        features::loops::StartOutcome::BeingStarted => Err(being_started()),
+        features::loops::StartOutcome::GithubNotConfigured => {
+            Err(tonic::Status::failed_precondition("garimpo needs its GitHub App to file an issue"))
+        },
+        features::loops::StartOutcome::GithubRefused(message) => {
+            Err(tonic::Status::aborted(format!("GitHub filed no issue: {message}")))
+        },
+        features::loops::StartOutcome::GithubUnconfirmed(message) => {
+            Err(tonic::Status::aborted(format!(
+                "GitHub didn't confirm the issue: {message}. \
+                 Look for it in the repository before you start again."
+            )))
+        },
+    }
+}
+
 impl Loops {
     async fn authorize(
         &self,
@@ -826,6 +871,116 @@ impl Loops {
             crate::grpc::audited::method(database::queries::admin_logs::LOOPS_SERVICE, rpc_name);
         crate::grpc::audited::write(&self.state, metadata, method, audit_body, action).await
     }
+
+    async fn write_as<R, F, Fut>(
+        &self,
+        metadata: &tonic::metadata::MetadataMap,
+        rpc_name: &'static str,
+        audit_body: &serde_json::Value,
+        action: F,
+    ) -> Result<tonic::Response<R>, tonic::Status>
+    where
+        F: FnOnce(database::types::Uuidv7) -> Fut,
+        Fut: std::future::Future<Output = Result<R, tonic::Status>>,
+    {
+        let method =
+            crate::grpc::audited::method(database::queries::admin_logs::LOOPS_SERVICE, rpc_name);
+        crate::grpc::audited::write_as(&self.state, metadata, method, audit_body, action).await
+    }
+
+    async fn start_item(
+        &self,
+        request: crate::grpc::whole::public::StartInboxItemRequest,
+        by: database::types::Uuidv7,
+    ) -> Result<crate::proto::StartInboxItemResponse, tonic::Status> {
+        let pool = &self.state.database;
+        let option = usize::try_from(request.option)
+            .map_err(|error| crate::grpc::analyses::invalid("option", error))?;
+        let solution = crate::grpc::inbox::detail::parse_note(&request.solution_title)?;
+        let draft = request
+            .text
+            .map(|text| features::loops::brief::Draft::parse(&text.title, &text.body))
+            .transpose()
+            .map_err(|error| crate::grpc::analyses::invalid("text", error))?;
+        let needs_text = || crate::grpc::analyses::invalid("text", "must be given");
+        let status = |error: database::Error| crate::grpc::database_status(&error);
+        let opener = self.state.issue_opener.as_deref();
+        let (issue_number, issue_url) = match crate::grpc::inbox::parse_ref(&request.item)? {
+            features::inbox::item::ItemId::Finding(fingerprint) => {
+                let config = self
+                    .state
+                    .sentinel_config
+                    .as_ref()
+                    .ok_or_else(crate::grpc::sentinel::not_configured)?;
+                let digest = request.digest.map(features::sentinel::suggestions::TextDigest::from);
+                let filing = match draft {
+                    Some(draft) => {
+                        let digest = digest.ok_or_else(|| {
+                            crate::grpc::analyses::invalid("digest", "must be given")
+                        })?;
+                        let written =
+                            features::sentinel::filing::Written { draft, digest, solution };
+                        features::sentinel::suggestions::FilingRequest::Written(Box::new(written))
+                    },
+                    None => features::sentinel::suggestions::FilingRequest::Shown(digest),
+                };
+                let config = std::sync::Arc::clone(config);
+                let outcome =
+                    features::sentinel::file_issue(pool, config, fingerprint, filing, Some(by))
+                        .await
+                        .map_err(status)?;
+                let (_, action) = crate::grpc::sentinel::queued(outcome)?;
+                let queued =
+                    crate::proto::start_inbox_item_response::Outcome::QueuedActionId(*action.id);
+                return Ok(crate::proto::StartInboxItemResponse { outcome: Some(queued) });
+            },
+            features::inbox::item::ItemId::Insight(id) => {
+                let draft = draft.ok_or_else(needs_text)?;
+                let found = features::insights::handoff(
+                    pool,
+                    opener,
+                    id,
+                    Some(option),
+                    Some(&draft),
+                    Some(by),
+                );
+                let (_, number, url) = crate::grpc::ci::handed_off(found.await.map_err(status)?)?;
+                (number, url)
+            },
+            features::inbox::item::ItemId::Suggestion(id) => {
+                let draft = draft.ok_or_else(needs_text)?;
+                let version = request
+                    .design_version_public_id
+                    .map(|raw| crate::grpc::domain::parse_uuid("design_version_public_id", &raw))
+                    .transpose()?;
+                let by = Some(by);
+                let outcome = features::loops::start(pool, opener, id, option, version, &draft, by)
+                    .await
+                    .map_err(status)?;
+                started(outcome)?
+            },
+        };
+        let filed =
+            crate::proto::InboxFiledIssue { number: positive(issue_number), url: issue_url };
+        let filed = crate::proto::start_inbox_item_response::Outcome::Filed(filed);
+        Ok(crate::proto::StartInboxItemResponse { outcome: Some(filed) })
+    }
+}
+
+fn audited_ref(raw: &crate::grpc::whole::public::InboxRef) -> serde_json::Value {
+    serde_json::json!({ "kind": raw.kind.as_str_name(), "id": raw.id })
+}
+
+fn did(outcome: features::inbox::deeds::DeedOutcome) -> Result<(), tonic::Status> {
+    match outcome {
+        features::inbox::deeds::DeedOutcome::Done => Ok(()),
+        features::inbox::deeds::DeedOutcome::NotFound => {
+            Err(tonic::Status::not_found("this item is gone"))
+        },
+        features::inbox::deeds::DeedOutcome::NotNow(why) => {
+            Err(tonic::Status::failed_precondition(why))
+        },
+    }
 }
 
 fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_json::Value {
@@ -848,6 +1003,11 @@ impl crate::grpc::whole::public::LoopsService for Loops {
     const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
     const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const GET_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const START_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const ARCHIVE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const SET_INBOX_HEART_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const SNOOZE_INBOX_ITEM_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_LOOPS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -901,10 +1061,10 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "id": body.item.id,
             "grade": body.grade.as_str_name(),
         });
-        self.write(&metadata, "SetInboxGrade", &audit_body, || async {
+        self.write_as(&metadata, "SetInboxGrade", &audit_body, |by| async move {
             let id = crate::grpc::inbox::parse_ref(&body.item)?;
             let grade = crate::grpc::inbox::parse_grade(body.grade);
-            let outcome = features::inbox::set_grade(&self.state.database, id, grade)
+            let outcome = features::inbox::set_grade(&self.state.database, id, grade, Some(by))
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
             match outcome {
@@ -918,6 +1078,124 @@ impl crate::grpc::whole::public::LoopsService for Loops {
                     Err(tonic::Status::not_found("this item is gone"))
                 },
             }
+        })
+        .await
+    }
+
+    async fn get_inbox_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::GetInboxItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::GetInboxItemResponse>, tonic::Status> {
+        self.authorize(request.metadata()).await?;
+        let id = crate::grpc::inbox::parse_ref(&request.into_inner().item)?;
+        let opener = self.state.issue_opener.as_deref();
+        let keys = features::inbox::detail::Keys {
+            cipher: &*self.state.cipher,
+            indexes: &self.state.indexes,
+        };
+        let around = features::inbox::detail::Around {
+            config: self.state.sentinel_config.as_ref(),
+            base_url: opener.and_then(features::insights::IssueOpener::details_base_url),
+            can_file: opener.is_some(),
+        };
+        let found = Box::pin(features::inbox::detail::get(&self.state.database, keys, around, id))
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        match found {
+            features::inbox::detail::GetOutcome::Found(detail) => {
+                Ok(tonic::Response::new(crate::grpc::inbox::detail::proto_detail(*detail)))
+            },
+            features::inbox::detail::GetOutcome::NotFound => {
+                Err(tonic::Status::not_found("this item is gone"))
+            },
+        }
+    }
+
+    async fn start_inbox_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::StartInboxItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::StartInboxItemResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "item": audited_ref(&body.item),
+            "option": body.option,
+            "solution_title": body.solution_title,
+            "issue_title": body.text.as_ref().map(|text| text.title.as_str()),
+            "issue_body": body.text.as_ref().map(|text| text.body.as_str()),
+            "digest": body.digest,
+            "design_version_public_id": body.design_version_public_id,
+        });
+        self.write_as(&metadata, "StartInboxItem", &audit_body, |by| self.start_item(body, by))
+            .await
+    }
+
+    async fn archive_inbox_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::ArchiveInboxItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::ArchiveInboxItemResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "item": audited_ref(&body.item),
+            "reason": body.reason.as_str_name(),
+            "note": body.note,
+        });
+        self.write_as(&metadata, "ArchiveInboxItem", &audit_body, |by| async move {
+            let id = crate::grpc::inbox::parse_ref(&body.item)?;
+            let reason = crate::grpc::inbox::detail::parse_reason(body.reason)?;
+            let note = crate::grpc::inbox::detail::parse_note(&body.note)?;
+            let pool = &self.state.database;
+            let outcome = features::inbox::deeds::archive(pool, id, reason, note, Some(by))
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            did(outcome)?;
+            Ok(crate::proto::ArchiveInboxItemResponse {})
+        })
+        .await
+    }
+
+    async fn set_inbox_heart(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SetInboxHeartRequest>,
+    ) -> Result<tonic::Response<crate::proto::SetInboxHeartResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "item": audited_ref(&body.item),
+            "is_hearted": body.is_hearted,
+        });
+        self.write_as(&metadata, "SetInboxHeart", &audit_body, |by| async move {
+            let id = crate::grpc::inbox::parse_ref(&body.item)?;
+            let pool = &self.state.database;
+            let outcome = features::inbox::deeds::set_heart(pool, id, body.is_hearted, Some(by))
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            did(outcome)?;
+            Ok(crate::proto::SetInboxHeartResponse {})
+        })
+        .await
+    }
+
+    async fn snooze_inbox_item(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SnoozeInboxItemRequest>,
+    ) -> Result<tonic::Response<crate::proto::SnoozeInboxItemResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "item": audited_ref(&body.item),
+            "hours": body.hours,
+        });
+        self.write_as(&metadata, "SnoozeInboxItem", &audit_body, |by| async move {
+            let features::inbox::item::ItemId::Finding(fingerprint) =
+                crate::grpc::inbox::parse_ref(&body.item)?
+            else {
+                return Err(crate::grpc::analyses::invalid("item", "only a finding can wait"));
+            };
+            let length = crate::grpc::sentinel::parse_snooze(body.hours)?;
+            let pool = &self.state.database;
+            let outcome = features::inbox::deeds::snooze(pool, fingerprint, length, Some(by))
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            did(outcome)?;
+            Ok(crate::proto::SnoozeInboxItemResponse {})
         })
         .await
     }
@@ -1145,7 +1423,7 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             "issue_body": req.issue_body,
             "design_version_public_id": req.design_version_public_id,
         });
-        self.write(&metadata, "StartSuggestion", &audit_body, || async {
+        self.write_as(&metadata, "StartSuggestion", &audit_body, |by| async move {
             let id =
                 crate::grpc::domain::parse_uuid("suggestion_public_id", &req.suggestion_public_id)?;
             let option = usize::try_from(req.option)
@@ -1157,59 +1435,22 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             let draft = features::loops::brief::Draft::parse(&req.issue_title, &req.issue_body)
                 .map_err(|error| crate::grpc::analyses::invalid("issue", error))?;
             let opener = self.state.issue_opener.as_deref();
-            let outcome =
-                features::loops::start(&self.state.database, opener, id, option, version, &draft)
-                    .await
-                    .map_err(|error| crate::grpc::database_status(&error))?;
-            match outcome {
-                features::loops::StartOutcome::Started { issue_number, issue_url } => {
-                    Ok(crate::proto::StartSuggestionResponse {
-                        issue_number: positive(issue_number),
-                        issue_url,
-                    })
-                },
-                features::loops::StartOutcome::FiledButNotRecorded { issue_url } => {
-                    Err(tonic::Status::aborted(format!(
-                        "GitHub has the issue, but garimpo couldn't record it: {issue_url}. \
-                         Close it before you start this suggestion again."
-                    )))
-                },
-                features::loops::StartOutcome::NotFound => Err(suggestion_not_found()),
-                features::loops::StartOutcome::NoSuchOption => {
-                    Err(crate::grpc::analyses::invalid("option", "the suggestion has no such one"))
-                },
-                features::loops::StartOutcome::NeedsVersion => Err(crate::grpc::analyses::invalid(
-                    "design_version_public_id",
-                    "pick a version of the design",
-                )),
-                features::loops::StartOutcome::NoSuchVersion => {
-                    Err(crate::grpc::analyses::invalid(
-                        "design_version_public_id",
-                        "the option has no such version",
-                    ))
-                },
-                features::loops::StartOutcome::NotAccessible => {
-                    Err(tonic::Status::failed_precondition(
-                        "this version fails its accessibility checks: ask for a revision first",
-                    ))
-                },
-                features::loops::StartOutcome::NotNew(state) => Err(wrong_state(state)),
-                features::loops::StartOutcome::BeingStarted => Err(being_started()),
-                features::loops::StartOutcome::GithubNotConfigured => {
-                    Err(tonic::Status::failed_precondition(
-                        "garimpo needs its GitHub App to file an issue",
-                    ))
-                },
-                features::loops::StartOutcome::GithubRefused(message) => {
-                    Err(tonic::Status::aborted(format!("GitHub filed no issue: {message}")))
-                },
-                features::loops::StartOutcome::GithubUnconfirmed(message) => {
-                    Err(tonic::Status::aborted(format!(
-                        "GitHub didn't confirm the issue: {message}. \
-                         Look for it in the repository before you start again."
-                    )))
-                },
-            }
+            let outcome = features::loops::start(
+                &self.state.database,
+                opener,
+                id,
+                option,
+                version,
+                &draft,
+                Some(by),
+            )
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+            let (issue_number, issue_url) = started(outcome)?;
+            Ok(crate::proto::StartSuggestionResponse {
+                issue_number: positive(issue_number),
+                issue_url,
+            })
         })
         .await
     }

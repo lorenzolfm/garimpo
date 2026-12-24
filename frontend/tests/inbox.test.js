@@ -233,12 +233,8 @@ describe("inbox page", () => {
     assert.equal(calls.length, 1);
     assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
     assert.equal(requestOf("ListInbox").grouping, proto.InboxGrouping.GOAL);
-    for (const href of [
-      `/sentinel/${fingerprint}`,
-      "/insights?focus=12",
-      `/suggestions/${suggestionId}`,
-    ]) {
-      assert.match(body, new RegExp(`<a[^>]*href="${href.replace("?", "\\?")}"`));
+    for (const page of [`finding/${fingerprint}`, "insight/12", `suggestion/${suggestionId}`]) {
+      assert.match(body, new RegExp(`<a[^>]*href="/inbox/${page}"`));
     }
     for (const kind of ["Finding", "CI insight", "Suggestion"]) {
       assert.match(body, new RegExp(`>\\s*${kind}\\s*<`));
@@ -263,7 +259,7 @@ describe("inbox page", () => {
 
   it("offers Start only where a person can file, and it leads to the text to check", async () => {
     const { body } = await visit("/inbox");
-    assert.match(body, new RegExp(`href="/sentinel/${fingerprint}#file-issue"[^>]*>\\s*Start`));
+    assert.match(body, new RegExp(`href="/inbox/finding/${fingerprint}#solutions"[^>]*>\\s*Start`));
     assert.match(body, /aria-label="Start: The lint check is slow"/);
     assert.doesNotMatch(body, /aria-label="Start: Fake the/);
   });

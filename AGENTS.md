@@ -70,7 +70,8 @@ Each flake check and each extra step in `ci.toml` maps to a local command (repla
 with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
 
 - `actionlint`: `dev lint` (`actionlint` on `.github/workflows/*.{yml,yaml}`)
-- `clippy`: `dev clippy` (workspace, fuzz, and isolated-crate clippy with `-D warnings`)
+- `clippy`, `clippyFuzz` and `clippyIsolated`: `dev clippy` runs all three (the workspace, the fuzz
+  targets, and each library crate on its own, with `-D warnings`)
 - `fmtRust`: `dev fmt --check` (`cargo fmt --all -- --check`)
 - `fmtNix`: `dev fmt --check` (`nixfmt --check` on `*.nix`)
 - `fmtProto`: `dev fmt --check` (`buf format --diff --exit-code`)
@@ -117,7 +118,9 @@ with your Nix system, for example `x86_64-linux` or `aarch64-darwin`):
   the real worker, its own Nix daemon and `scripts/fake-control-plane.py`: the owner's share of
   the CPU, build priority, memory limit and confinement; slower without `/dev/kvm`)
 - `nixosWorkstationSteps` (Linux): `nix build .#checks.<sys>.nixosWorkstationSteps` (the same VM:
-  the two budgets, shedding, a hard veto and `garimpo-worker-ctl`)
+  the two budgets and shedding)
+- `nixosWorkstationStops` (Linux): `nix build .#checks.<sys>.nixosWorkstationStops` (the same VM:
+  a hard veto and `garimpo-worker-ctl`)
 - `nixosWorkstationBatch` (Linux): `nix build .#checks.<sys>.nixosWorkstationBatch` (a VM with the
   real worker, its Podman and a private registry: confinement, limits and results of mutation runs)
 - `quickstart` (Linux): `nix build .#checks.<sys>.quickstart` (boots two VMs and follows

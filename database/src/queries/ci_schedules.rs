@@ -16,7 +16,7 @@ const _: () = assert!(CI_SCHEDULES_SCAN_MAX >= CI_SCHEDULES_PER_PROJECT_MAX);
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::ci_schedules)]
 pub struct CiScheduleRow {
     pub id: crate::types::CiScheduleId,
     pub public_id: crate::types::Uuidv7,
@@ -114,7 +114,7 @@ pub async fn list_for_project(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct CiScheduleProjectRow {
     pub public_id: crate::types::Uuidv7,
     pub slug: crate::types::ProjectSlug,
@@ -126,7 +126,7 @@ pub struct CiScheduleProjectRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::ci_schedules, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::ci_schedules)]
 pub struct CiScheduleWithProjectRow {
     #[diesel(embed)]
     pub schedule: CiScheduleRow,
@@ -163,6 +163,12 @@ pub async fn find_branch_head(
     Ok(head.flatten())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DueCiScheduleCandidate {
+    pub schedule: CiScheduleRow,
+    pub local_now: time::PrimitiveDateTime,
+}
+
 pub async fn local_timestamp_in_time_zone(
     connection: &mut crate::ReadConnection<'_>,
     at: time::OffsetDateTime,
@@ -176,17 +182,27 @@ pub async fn local_timestamp_in_time_zone(
 pub async fn list_due_candidates(
     connection: &mut crate::ReadConnection<'_>,
     current_minute: time::OffsetDateTime,
-) -> Result<Vec<CiScheduleRow>, crate::Error> {
-    crate::schema::ci_schedules::table
+) -> Result<Vec<DueCiScheduleCandidate>, crate::Error> {
+    let rows: Vec<(CiScheduleRow, time::PrimitiveDateTime)> = crate::schema::ci_schedules::table
         .filter(
             crate::schema::ci_schedules::last_fired_minute
                 .is_null()
                 .or(crate::schema::ci_schedules::last_fired_minute.lt(current_minute)),
         )
         .order(crate::schema::ci_schedules::id.asc())
-        .select(CiScheduleRow::as_select())
+        .select((
+            CiScheduleRow::as_select(),
+            crate::queries::sql_functions::local_timestamp_in_time_zone(
+                current_minute,
+                crate::schema::ci_schedules::time_zone,
+            ),
+        ))
         .load_at_most(connection, CI_SCHEDULES_SCAN_MAX)
-        .await
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(schedule, local_now)| DueCiScheduleCandidate { schedule, local_now })
+        .collect())
 }
 
 pub async fn mark_fired(

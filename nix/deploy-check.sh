@@ -444,10 +444,13 @@ for secret in $DEPLOY_SECRETS; do
   refuse "$secret" "$secret="
 done
 
-current="the last upload fails"
-homelab old old old
-deploy server FAIL_PUSH="/garimpo-worker:${commits[server]}$"
-expect_stop refused
+for image in "${deployed[@]}"; do
+  current="only the upload of $image fails"
+  homelab old old old
+  deploy server FAIL_PUSH="/$image:${commits[server]}$"
+  expect_stop refused
+  expect_stop "these images were not pushed: $image"
+done
 
 current="a main tag fails"
 homelab edited edited edited

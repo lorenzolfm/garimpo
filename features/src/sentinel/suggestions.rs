@@ -30,7 +30,7 @@ impl SentinelWrite {
         }
     }
 
-    pub(super) fn repo(&self) -> sentinel::config::Repo {
+    pub(crate) fn repo(&self) -> sentinel::config::Repo {
         sentinel::config::Repo::parse(self.target().0)
             .unwrap_or_else(|error| unreachable!("a planned write names a repository: {error}"))
     }
@@ -42,8 +42,7 @@ impl SentinelWrite {
 
     #[must_use]
     pub fn digest(&self) -> TextDigest {
-        let hash = <sha2::Sha256 as sha2::Digest>::digest(self.to_json().to_string());
-        TextDigest(crate::fuzz::format_sha256_hex(&hash))
+        TextDigest::of(&self.to_json())
     }
 
     pub(super) fn replaces(&self, stored: &Self) -> bool {
@@ -62,8 +61,49 @@ impl SentinelWrite {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Explained {
+    audience: sentinel::render::Audience,
+    explanation: sentinel::explain::Explanation,
+}
+
+impl Explained {
+    pub(super) const fn new(
+        audience: sentinel::render::Audience,
+        explanation: sentinel::explain::Explanation,
+    ) -> Self {
+        assert!(audience.explained(), "the model never sees a finding of someone else");
+        Self { audience, explanation }
+    }
+
+    pub(super) fn to_json(&self) -> serde_json::Value {
+        serde_json::to_value(self)
+            .unwrap_or_else(|error| unreachable!("Explained always serializes: {error}"))
+    }
+
+    pub(crate) fn for_audience(
+        stored: &serde_json::Value,
+        audience: sentinel::render::Audience,
+    ) -> Option<sentinel::explain::Explanation> {
+        match <Self as serde::Deserialize>::deserialize(stored) {
+            Ok(explained) => (explained.audience == audience).then_some(explained.explanation),
+            Err(error) => {
+                tracing::error!(%error, "a stored explanation of a finding is invalid");
+                None
+            },
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextDigest(String);
+
+impl TextDigest {
+    pub(super) fn of(json: &serde_json::Value) -> Self {
+        let hash = <sha2::Sha256 as sha2::Digest>::digest(json.to_string());
+        Self(crate::fuzz::format_sha256_hex(&hash))
+    }
+}
 
 impl From<String> for TextDigest {
     fn from(shown: String) -> Self {
@@ -81,12 +121,13 @@ impl std::fmt::Display for TextDigest {
 pub enum FilingRequest {
     WhateverWaits,
     Shown(Option<TextDigest>),
+    Written(Box<crate::sentinel::filing::Written>),
 }
 
 impl FilingRequest {
     pub(super) fn accepts(&self, waiting: Option<&Suggestion>) -> bool {
         match self {
-            Self::WhateverWaits => true,
+            Self::WhateverWaits | Self::Written(_) => true,
             Self::Shown(shown) => *shown == waiting.map(|found| found.write.digest()),
         }
     }
@@ -114,7 +155,7 @@ impl Suggestion {
     }
 }
 
-pub(super) async fn waiting_for(
+pub(crate) async fn waiting_for(
     connection: &mut database::ReadConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
 ) -> Result<Option<database::queries::sentinel::SentinelAction>, database::Error> {
@@ -337,7 +378,7 @@ pub enum SnoozeOutcome {
     NotFound,
 }
 
-pub(super) async fn snooze(
+pub(crate) async fn snooze(
     connection: &mut database::WriteConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
     until: time::OffsetDateTime,

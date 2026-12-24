@@ -23,7 +23,7 @@ async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
         .unwrap();
 }
 
-async fn add_insight(bench: &Bench, title: &str, fingerprint: &str) -> String {
+pub(super) async fn add_insight(bench: &Bench, title: &str, fingerprint: &str) -> String {
     let row = bench
         .client()
         .query_one(

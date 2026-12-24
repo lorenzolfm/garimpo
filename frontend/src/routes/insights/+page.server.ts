@@ -24,7 +24,7 @@ import {
   sweepInsights,
 } from "$lib/server/ci";
 import { status as GrpcStatus } from "@grpc/grpc-js";
-import { fail } from "@sveltejs/kit";
+import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
 
 export type InsightsPageData = {
@@ -81,6 +81,10 @@ function grpcHttpStatus(caught: unknown): number {
 export const load: PageServerLoad = async ({ locals, url, depends }): Promise<InsightsPageData> => {
   const session = requireAuthenticatedSession(locals);
   depends("garimpo:insights");
+  const onlyFocus = url.searchParams.size === 1 && parseId(url.searchParams.get("focus"));
+  if (onlyFocus) {
+    redirect(308, `/inbox/insight/${onlyFocus}`);
+  }
   const selectedSignal = parseSignalFilter(url.searchParams.get("signal"));
   const selectedStage = parseStageFilter(url.searchParams.get("stage"));
   const requestedSlug = url.searchParams.get("project")?.trim() || null;

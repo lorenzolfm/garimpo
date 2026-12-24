@@ -38,7 +38,7 @@ pub struct Finished {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::integration_reads, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::integration_reads)]
 pub struct Recorded {
     pub public_id: crate::types::Uuidv7,
     pub kind: crate::types::integrations::IntegrationKind,

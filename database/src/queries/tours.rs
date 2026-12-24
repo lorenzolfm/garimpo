@@ -35,7 +35,6 @@ pub struct CitedPage {
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct PageEvidence {
     #[diesel(select_expression = crate::schema::suggestion_pages::url)]
     pub url: crate::types::loops::ContextUrl,

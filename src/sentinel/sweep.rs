@@ -674,16 +674,21 @@ pub async fn sweep(
             },
             ClassifiedDecision::Write(planned) => {
                 let repo = planned.repo();
-                let audience = config.audience(item.finding, repo, tests.visibilities.of(repo));
+                let context = features::sentinel::suggestions::render_context(
+                    config,
+                    item.finding,
+                    repo,
+                    &tests.visibilities,
+                    now,
+                );
+                let audience = context.audience;
                 let triage = if clients.model.is_some() && audience.explained() {
                     if budget.try_reserve(now) {
                         model_calls += 1;
                         let packet = sentinel::explain::EvidencePacket::build(
                             item.finding,
                             planned.kind(),
-                            config.policy().grafana_url(),
-                            config.policy().garimpo_url(),
-                            now,
+                            context,
                             if audience == sentinel::render::Audience::Private {
                                 &mcp_context
                             } else {

@@ -252,6 +252,14 @@ message SentinelProbeScore {
   SentinelProbeKind kind = 3;
   SentinelTallies tallies = 4;
   SentinelRegrades regrades = 5;
+  SentinelOpinions opinions = 6;
+}
+
+message SentinelOpinions {
+  uint32 useful = 1;
+  uint32 not_worth_it = 2;
+  uint32 expected = 3;
+  uint32 wrong = 4;
 }
 
 message SentinelRegrades {
@@ -274,6 +282,7 @@ message SentinelScorecard {
   SentinelFixes fixes = 4;
   repeated SentinelProbeScore probes = 5;
   SentinelRegrades regrades = 6;
+  SentinelOpinions opinions = 7;
 }
 
 enum SentinelChangeStatus {

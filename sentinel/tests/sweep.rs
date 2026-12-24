@@ -625,7 +625,7 @@ title = "load is {value}"
     };
     let route = config.route_for(finding.subject());
     let draft = sentinel::render::issue(&finding, route, context);
-    let link = format!("https://garimpo.example/sentinel/{}", finding.fingerprint());
+    let link = format!("https://garimpo.example/inbox/finding/{}", finding.fingerprint());
     for text in [
         draft.title,
         draft.body.clone(),

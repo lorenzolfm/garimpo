@@ -532,7 +532,7 @@ pub struct Grant {
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_permissions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_permissions)]
 struct Row {
     id: crate::types::AdminPermissionId,
     method: PermissionMethod,
