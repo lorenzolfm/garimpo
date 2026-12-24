@@ -507,6 +507,13 @@ impl StartWatch {
         changed.then(|| block.clone())
     }
 
+    fn lose_sight(&mut self) {
+        match self {
+            Self::Unseen | Self::Waiting | Self::Blocked { .. } => *self = Self::Unseen,
+            Self::Started => {},
+        }
+    }
+
     fn grace_expired(&self, now: tokio::time::Instant) -> Option<runner::StartBlock> {
         match self {
             Self::Blocked { since, block } => {
@@ -610,6 +617,12 @@ impl PollOutage {
     }
 }
 
+enum PollEnd {
+    Finished(runner::JobState),
+    Stopped(crate::process::StopCause),
+    OutOfTime,
+}
+
 async fn unless_stopped<T>(
     leased: Option<&mut LeasedPollContext<'_>>,
     work: impl std::future::Future<Output = T>,
@@ -656,10 +669,9 @@ async fn poll_until_terminal<R: runner::Runner>(
     let budget = poll_budget(spec.deadline_seconds);
     let poll_deadline = tokio::time::Instant::now() + budget;
     let mut current_interval = schedule.initial;
-    let mut final_state = None;
+    let mut end = PollEnd::OutOfTime;
     let mut start = StartWatch::Unseen;
     let mut outage: Option<PollOutage> = None;
-    let mut stopped_by = None;
 
     for _ in 0..POLL_ITERATIONS_MAX {
         if outage.is_none()
@@ -670,17 +682,16 @@ async fn poll_until_terminal<R: runner::Runner>(
         {
             ctx.log_failures.record(error);
         }
-        let polled = if outage.is_some() {
-            unless_stopped(leased.as_mut(), backend.poll(handle)).await
+        let polled = if outage.is_none() {
+            backend.poll(handle).await
         } else {
-            Ok(backend.poll(handle).await)
-        };
-        let polled = match polled {
-            Ok(polled) => polled,
-            Err(cause) => {
-                stopped_by = Some(cause);
-                break;
-            },
+            match unless_stopped(leased.as_mut(), backend.poll(handle)).await {
+                Ok(polled) => polled,
+                Err(cause) => {
+                    end = PollEnd::Stopped(cause);
+                    break;
+                },
+            }
         };
         let now = tokio::time::Instant::now();
         let wait = match polled {
@@ -698,7 +709,7 @@ async fn poll_until_terminal<R: runner::Runner>(
                     }
                 }
                 if state.is_terminal() {
-                    final_state = Some(state);
+                    end = PollEnd::Finished(state);
                     break;
                 }
                 if let Some(block) = start.grace_expired(now) {
@@ -711,6 +722,7 @@ async fn poll_until_terminal<R: runner::Runner>(
             Err(error) if error.is_transient() => {
                 if outage.is_none() {
                     PollOutage::report_start(leased.as_ref(), handle, &error).await;
+                    start.lose_sight();
                 }
                 let Some(wait) = outage.get_or_insert(PollOutage::new(now)).next_wait(now) else {
                     return Err(BatchError::Runner(error));
@@ -728,20 +740,18 @@ async fn poll_until_terminal<R: runner::Runner>(
         let wake_at = now + wait.min(remaining);
         if let Err(cause) = unless_stopped(leased.as_mut(), tokio::time::sleep_until(wake_at)).await
         {
-            stopped_by = Some(cause);
+            end = PollEnd::Stopped(cause);
             break;
         }
     }
 
-    if let Some(cause) = stopped_by {
-        assert!(final_state.is_none());
-        final_state = Some(stop_job(backend, spec, handle, cause).await?);
-    }
-    let Some(state) = final_state else {
-        if let Err(cancel_error) = backend.cancel(handle).await {
-            return Err(BatchError::Runner(cancel_error));
-        }
-        return Err(BatchError::PollLimitExceeded);
+    let (state, stopped_by) = match end {
+        PollEnd::Finished(state) => (state, None),
+        PollEnd::Stopped(cause) => (stop_job(backend, spec, handle, cause).await?, Some(cause)),
+        PollEnd::OutOfTime => {
+            backend.cancel(handle).await.map_err(BatchError::Runner)?;
+            return Err(BatchError::PollLimitExceeded);
+        },
     };
     if let Some(block) = start.timed_out_before_start(&state) {
         return Err(abandon_unstarted(backend, handle, block).await);
@@ -2116,6 +2126,26 @@ mod tests {
             assert_eq!(run.elapsed, std::time::Duration::ZERO, "{expected}");
             assert_eq!(run.polled_after.len(), 1, "{expected}");
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failed_polls_leave_it_unknown_whether_the_job_started() {
+        let ended_unseen = vec![
+            ScriptedPoll::State(runner::JobState::Pending),
+            ScriptedPoll::Err(unanswered()),
+            ScriptedPoll::State(runner::JobState::TimedOut),
+        ];
+        let run = run_scripted_polls(ended_unseen, 400, test_stopper()).await;
+        assert_eq!(run.result.unwrap().state, runner::JobState::TimedOut);
+
+        let block = || ScriptedPoll::State(pull_block("ImagePullBackOff"));
+        let mut blocked_around_an_outage = vec![block()];
+        blocked_around_an_outage.extend(failing_polls().into_iter().take(8));
+        blocked_around_an_outage.extend([block(), ScriptedPoll::State(runner::JobState::Running)]);
+        let run = run_scripted_polls(blocked_around_an_outage, 400, test_stopper()).await;
+        assert_eq!(run.result.unwrap().state, runner::JobState::Succeeded);
+        assert!(run.elapsed > crate::batch::START_GRACE, "{:?}", run.elapsed);
+        assert!(!run.cancelled);
     }
 
     #[tokio::test(start_paused = true)]

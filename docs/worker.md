@@ -448,7 +448,10 @@ run itself may be fine.
   minutes after the first failure. The run's deadline, a cancellation and a lost lease still apply.
 - The job's log says when the status can't be read and when it can be read again. Output from the
   run in between arrives after that.
-- If nothing answers within the 5 minutes, the job ends as `worker_lost` with the last error.
+- If the status still can't be read after 5 minutes, the job ends as `worker_lost` with the last
+  error.
+- If the run was still waiting to start, its time to start begins again once the status can be read,
+  because the worker can't tell what happened in between.
 - Any other error, like a missing job, a refused permission or an invalid answer, ends the job at
   once.
 
