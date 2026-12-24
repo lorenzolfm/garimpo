@@ -173,8 +173,8 @@ the log line that gave it, `garimpo.jobs.completed` has it as the label `failure
 | `unknown` | No pattern matched. The line is the last one of the log that isn't from the worker. |
 
 A run counts once, under the cause of its root: `dependency` only when none of its jobs has another
-cause. When root jobs failed for different causes, the first one in the table counts. A failed run
-with no cause yet counts as `unknown`.
+cause. When root jobs failed for different causes, the first one in the table counts. A step with
+`allow_failure` never gives the run its cause. A failed run with no cause yet counts as `unknown`.
 
 The state of a job gives its cause when it says enough: lost, preempted, timed out, crashed, refused
 for a missing secret, or cancelled because of a job it needs. For a job that ended as `failed`,

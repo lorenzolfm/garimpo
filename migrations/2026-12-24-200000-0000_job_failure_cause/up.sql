@@ -13,9 +13,18 @@ ALTER TABLE jobs
   ADD COLUMN failure_line non_empty_text,
   ADD COLUMN failure_patterns positive_smallint,
   ADD CONSTRAINT jobs_failure_cause_state CHECK (
-    failure_cause IS NULL
-    OR state IN ('failed', 'timed_out', 'worker_lost', 'crashed', 'preempted')
-    OR (state = 'cancelled' AND failure_cause = 'dependency')
+    failure_cause IS NULL OR CASE state
+      WHEN 'failed' THEN TRUE
+      WHEN 'timed_out' THEN failure_cause = 'timeout'
+      WHEN 'crashed' THEN failure_cause = 'code'
+      WHEN 'preempted' THEN failure_cause = 'infrastructure'
+      WHEN 'worker_lost' THEN
+        failure_cause = 'infrastructure' AND network_failure IS NULL
+        OR failure_cause = 'network' AND network_failure IS NOT NULL
+      WHEN 'cancelled' THEN
+        failure_cause = 'dependency' AND worker_id IS NULL AND condition_skipped IS NULL
+      ELSE FALSE
+    END
   ),
   ADD CONSTRAINT jobs_failure_patterns_read_a_failed_job CHECK (
     failure_patterns IS NULL OR (state = 'failed' AND failure_cause IS NOT NULL)
@@ -67,7 +76,15 @@ LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT (at AT TIME ZONE 'UTC')::date
 $$;
 
-CREATE FUNCTION run_failure_cause(target_run_id BIGINT) RETURNS job_failure_cause
-LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
-  SELECT min(failure_cause) FROM jobs WHERE run_id = target_run_id
+CREATE FUNCTION run_failure_cause(target_run_id BIGINT, target_state run_state)
+RETURNS job_failure_cause LANGUAGE sql STABLE STRICT PARALLEL SAFE AS $$
+  SELECT CASE WHEN target_state = 'failed' THEN (
+    SELECT min(failure_cause)
+    FROM jobs
+    WHERE run_id = target_run_id
+      AND NOT (
+        state IN ('failed', 'timed_out')
+        AND coalesce(job_step_policy(kind, spec_json)->'allow_failure' = 'true', FALSE)
+      )
+  ) END
 $$;

@@ -178,7 +178,15 @@ pub(crate) mod sql_functions {
     diesel::define_sql_function! {
         fn run_failure_cause(
             target_run_id: diesel::sql_types::BigInt,
+            target_state: crate::schema::sql_types::RunState,
         ) -> diesel::sql_types::Nullable<crate::schema::sql_types::JobFailureCause>;
+    }
+
+    pub(crate) type RunCause =
+        run_failure_cause<crate::schema::runs::id, crate::schema::runs::state>;
+
+    pub(crate) fn run_cause() -> RunCause {
+        run_failure_cause(crate::schema::runs::id, crate::schema::runs::state)
     }
 
     diesel::define_sql_function! {

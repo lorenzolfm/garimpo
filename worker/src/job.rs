@@ -9802,8 +9802,6 @@ command = "touch {dir}/late-started"
         assert!(!log_text.contains("must-never-reach-step"), "{log_text}");
 
         let secret_job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 21,
             name: "wants-secret".to_owned(),
             spec_json: r#"{"ci_toml_step":"wants-secret","secrets":["SUPER_SECRET"]}"#.to_owned(),
@@ -10348,7 +10346,6 @@ when.paths = ["docs/**"]
     #[test]
     fn push_refs_select_tag_or_branch_steps() {
         let tag_run = crate::proto::Run {
-            failure_cause: 0,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
             ref_name: "refs/tags/v1.2.3".to_owned(),
             ..crate::proto::Run::default()
@@ -10358,7 +10355,6 @@ when.paths = ["docs/**"]
         assert_eq!(tag_context.ref_name, "refs/tags/v1.2.3");
 
         let release_run = crate::proto::Run {
-            failure_cause: 0,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
             ref_name: "refs/heads/release/1.2".to_owned(),
             ..crate::proto::Run::default()
@@ -10422,7 +10418,6 @@ command = \"true\"
         let mut non_manual_inputs = std::collections::HashMap::new();
         non_manual_inputs.insert("env".to_owned(), "staging".to_owned());
         let push_with_inputs = crate::proto::Run {
-            failure_cause: 0,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Push),
             inputs: non_manual_inputs,
             ..bad_run.clone()
@@ -10434,7 +10429,6 @@ command = \"true\"
             too_many_inputs.insert(format!("input_{index}"), "v".to_owned());
         }
         let manual_too_many = crate::proto::Run {
-            failure_cause: 0,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Manual),
             inputs: too_many_inputs,
             ..bad_run
@@ -11683,7 +11677,6 @@ command = \"true\"
             ..Default::default()
         };
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 11,
             project_id: 7,
             trigger_event: i32::from(crate::proto::RunTriggerEvent::Manual),
@@ -11707,8 +11700,6 @@ command = \"true\"
         })
         .to_string();
         let job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 42,
             public_id: Some(public_id.to_string()),
             run_id: 11,
@@ -11783,8 +11774,6 @@ command = \"true\"
     #[test]
     fn never_started_job_fails_with_the_kubernetes_reason_in_its_summary() {
         let job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 1,
             kind: i32::from(crate::proto::JobKind::Fuzz),
             spec_json: r#"{"target":"totp_codes","image":"ghcr.io/lorenzolfm/garimpo-fuzz:main",
@@ -11793,7 +11782,6 @@ command = \"true\"
             ..Default::default()
         };
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 1,
             project_id: 1,
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
@@ -11824,8 +11812,6 @@ command = \"true\"
     #[test]
     fn refused_batch_job_ends_as_failed_with_reason_not_infra_failed() {
         let job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 2,
             kind: i32::from(crate::proto::JobKind::Mutation),
             spec_json: concat!(
@@ -11837,7 +11823,6 @@ command = \"true\"
             ..Default::default()
         };
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 2,
             project_id: 1,
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
@@ -11914,15 +11899,12 @@ command = \"true\"
         let project =
             crate::proto::Project { id: 7, slug: "fuzzdemo".to_owned(), ..Default::default() };
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 11,
             project_id: 7,
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             ..Default::default()
         };
         let mut job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 2,
             public_id: None,
             run_id: 11,
@@ -11989,7 +11971,6 @@ command = \"true\"
             crate::proto::Project { id: 7, slug: "fuzzdemo".to_owned(), ..Default::default() };
         let base_sha = "1".repeat(40);
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 11,
             project_id: 7,
             head_sha: "2".repeat(40),
@@ -11997,8 +11978,6 @@ command = \"true\"
             ..Default::default()
         };
         let make_job = |kind: crate::proto::JobKind, spec: serde_json::Value| crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 5,
             run_id: 11,
             name: "mutation-diff".to_owned(),
@@ -12064,15 +12043,12 @@ command = \"true\"
         let project =
             crate::proto::Project { id: 7, slug: "mutdemo".to_owned(), ..Default::default() };
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 11,
             project_id: 7,
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
             ..Default::default()
         };
         let make_job = |spec: serde_json::Value| crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 42,
             public_id: None,
             run_id: 11,
@@ -12157,7 +12133,6 @@ command = \"true\"
             crate::proto::Project { id: 7, slug: "mutdemo".to_owned(), ..Default::default() };
         let base_sha = "1111111111111111111111111111111111111111";
         let run = crate::proto::Run {
-            failure_cause: 0,
             id: 11,
             project_id: 7,
             head_sha: "0123456789abcdef0123456789abcdef01234567".to_owned(),
@@ -12165,8 +12140,6 @@ command = \"true\"
             ..Default::default()
         };
         let make_job = |kind: crate::proto::JobKind, spec: serde_json::Value| crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 42,
             public_id: None,
             run_id: 11,
@@ -12234,8 +12207,6 @@ command = \"true\"
             crate::proto::LeasedJobAssignment {
                 expected_size: None,
                 job: Some(crate::proto::Job {
-                    failure_cause: 0,
-                    failure_line: None,
                     id: 1,
                     name: name.to_owned(),
                     kind: i32::from(kind),
@@ -12822,8 +12793,6 @@ image = "alpine:3.21"
             "nix-eval-jobs".to_owned(),
         );
         let job = crate::proto::Job {
-            failure_cause: 0,
-            failure_line: None,
             id: 20,
             run_id: 10,
             name: "no-event".to_owned(),
@@ -12834,7 +12803,6 @@ image = "alpine:3.21"
         let assignment = crate::proto::LeasedJobAssignment {
             job: Some(job.clone()),
             run: Some(crate::proto::Run {
-                failure_cause: 0,
                 id: 10,
                 ref_name: "refs/heads/main".to_owned(),
                 head_sha: "a".repeat(40),

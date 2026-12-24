@@ -80,6 +80,9 @@ pub struct RunRow {
     pub running_micros: crate::types::NonNegativeBigint,
     pub state_since: time::OffsetDateTime,
     pub released_at: Option<time::OffsetDateTime>,
+    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
+    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    pub failure_cause: Option<crate::types::FailureCause>,
 }
 
 impl RunRow {

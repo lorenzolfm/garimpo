@@ -1934,7 +1934,6 @@ fn map_run(
     project_public_id: database::types::Uuidv7,
     project_slug: &database::types::ProjectSlug,
     run: &database::queries::runs::RunRow,
-    failure_cause: Option<database::types::FailureCause>,
     now: time::OffsetDateTime,
 ) -> McpRunOutput {
     let activity = run.activity().measured_at(run.state, now);
@@ -1957,7 +1956,7 @@ fn map_run(
         priority_reason: run.priority_reason().as_str().to_owned(),
         state: run.state.as_str().to_owned(),
         cancel_reason: run.cancel_reason.map(|reason| reason.as_str().to_owned()),
-        failure_cause: failure_cause.map(|cause| cause.as_str().to_owned()),
+        failure_cause: run.failure_cause.map(|cause| cause.as_str().to_owned()),
         created_at: format_timestamp(run.created_at),
         started_at: run.started_at.map(format_timestamp),
         finished_at: run.finished_at.map(format_timestamp),
@@ -2145,13 +2144,7 @@ async fn execute_json(
                         runs: runs
                             .iter()
                             .map(|item| {
-                                map_run(
-                                    item.project_public_id,
-                                    &item.project_slug,
-                                    &item.run,
-                                    item.failure_cause,
-                                    now,
-                                )
+                                map_run(item.project_public_id, &item.project_slug, &item.run, now)
                             })
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
@@ -2185,14 +2178,8 @@ async fn execute_json(
                         jobs.iter()
                             .map(|item| (item.job.id, item.job.public_id.to_string()))
                             .collect();
-                    let failure_cause = if run.state == database::types::RunState::Failed {
-                        jobs.iter().filter_map(|item| item.job.failure_cause).min()
-                    } else {
-                        None
-                    };
-                    let now = pool.now().get();
                     let output = GetRunOutput {
-                        run: map_run(project_public_id, &project_slug, &run, failure_cause, now),
+                        run: map_run(project_public_id, &project_slug, &run, pool.now().get()),
                         jobs: jobs
                             .into_iter()
                             .map(|item| (item.job.skip_reason(), item))

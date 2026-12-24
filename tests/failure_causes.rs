@@ -175,9 +175,8 @@ impl Setup {
             .await
             .unwrap()
             .unwrap();
-        let runs = features::failures::run_causes(&self.pool, vec![run_id]).await.unwrap();
         Causes {
-            run: runs.get(&run_id).copied(),
+            run: run.run.lifecycle.failure_cause(),
             jobs: run
                 .jobs
                 .into_iter()
@@ -321,6 +320,14 @@ fn job(
     }
 }
 
+fn advisory(name: &str) -> database::queries::ci_runs::NewJobSpec {
+    let spec = serde_json::json!({ "ci_toml_step": name, "allow_failure": true }).to_string();
+    database::queries::ci_runs::NewJobSpec {
+        spec_json: database::types::ci::JobSpecJson::parse_str(&spec).unwrap(),
+        ..job(name, &[], 1)
+    }
+}
+
 fn failed(summary: Option<&str>) -> database::queries::ci_runs::JobCompletion {
     database::queries::ci_runs::JobCompletion::Failed {
         exit_code: std::num::NonZeroI32::new(1),
@@ -418,6 +425,76 @@ async fn a_finished_job_says_why_it_failed_and_its_dependents_say_dependency() {
             ending.completion,
             ending.log
         );
+    }
+}
+
+#[tokio::test]
+async fn a_failure_that_the_step_allows_is_not_why_the_run_failed() {
+    let setup = Setup::new().await;
+    let project_id = setup.project("elo", 42_001, None).await;
+    let code = Some(database::types::FailureCause::Code);
+    let network = Some(database::types::FailureCause::Network);
+    for build_fails in [true, false] {
+        let run = setup.run(project_id, vec![advisory("audit"), job("build", &[], 1)]).await;
+        for _ in 0..2 {
+            let leased = setup.start().await;
+            let completion = match leased.job.name.as_str() {
+                "audit" => failed(Some(COMPILE_FAILED)),
+                _ if build_fails => failed(Some(DOWNLOAD_FAILED)),
+                _ => {
+                    database::queries::ci_runs::JobCompletion::Succeeded { summary_markdown: None }
+                },
+            };
+            setup.complete(&leased, &completion).await;
+        }
+        let causes = setup.causes(run.run.id).await;
+        assert_eq!(causes.jobs["audit"].0, code);
+        assert_eq!(causes.jobs["build"].0, network.filter(|_| build_fails));
+        assert_eq!(causes.run, network.filter(|_| build_fails));
+    }
+}
+
+#[tokio::test]
+async fn a_job_keeps_only_a_cause_that_its_state_can_have() {
+    let setup = Setup::new().await;
+    let project_id = setup.project("elo", 42_001, None).await;
+    for ending in endings() {
+        setup.end(project_id, &ending).await;
+    }
+    let (client, connection) =
+        tokio_postgres::connect(setup.test_database.url(), tokio_postgres::NoTls).await.unwrap();
+    tokio::spawn(connection);
+    let jobs = client
+        .query("SELECT id, state::text, network_failure IS NOT NULL FROM jobs ORDER BY id", &[])
+        .await
+        .unwrap();
+    assert_eq!(jobs.len(), 2 * endings().len());
+    for job in &jobs {
+        let (id, state, on_the_network): (i64, String, bool) = (job.get(0), job.get(1), job.get(2));
+        let mut kept = Vec::new();
+        for &cause in database::types::FailureCause::ALL {
+            let update =
+                format!("UPDATE jobs SET failure_cause = '{}' WHERE id = {id}", cause.as_str());
+            match client.execute(&update, &[]).await {
+                Ok(updated) => {
+                    assert_eq!(updated, 1);
+                    kept.push(cause);
+                },
+                Err(error) => assert_eq!(
+                    error.as_db_error().and_then(tokio_postgres::error::DbError::constraint),
+                    Some("jobs_failure_cause_state")
+                ),
+            }
+        }
+        let expected = match (state.as_str(), on_the_network) {
+            ("failed", false) => database::types::FailureCause::ALL,
+            ("timed_out", false) => &[database::types::FailureCause::Timeout],
+            ("worker_lost", false) => &[database::types::FailureCause::Infrastructure],
+            ("worker_lost", true) => &[database::types::FailureCause::Network],
+            ("cancelled", false) => &[database::types::FailureCause::Dependency],
+            other => panic!("unexpected job: {other:?}"),
+        };
+        assert_eq!(kept, expected, "{state}");
     }
 }
 

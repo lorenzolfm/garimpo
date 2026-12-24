@@ -4465,6 +4465,7 @@ mod tests {
             lifecycle: database::queries::ci_runs::RunLifecycle::Failed {
                 started_at: now,
                 finished_at: now,
+                cause: None,
             },
             activity: database::queries::ci_runs::RunActivity::starting_at(now),
             version: database::types::PositiveBigint::try_from(2).unwrap(),

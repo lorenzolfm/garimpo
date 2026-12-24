@@ -184,6 +184,7 @@ pub enum RunLifecycle {
     Failed {
         started_at: time::OffsetDateTime,
         finished_at: time::OffsetDateTime,
+        cause: Option<crate::types::FailureCause>,
     },
     Cancelled {
         started_at: Option<time::OffsetDateTime>,
@@ -197,6 +198,14 @@ impl RunLifecycle {
     pub const fn superseded_by(self) -> Option<crate::types::RunId> {
         match self {
             Self::Cancelled { reason: RunCancellation::Superseded { by_run_id }, .. } => by_run_id,
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn failure_cause(self) -> Option<crate::types::FailureCause> {
+        match self {
+            Self::Failed { cause, .. } => cause,
             _ => None,
         }
     }
@@ -377,6 +386,9 @@ struct RunRow {
     running_micros: crate::types::NonNegativeBigint,
     state_since: time::OffsetDateTime,
     released_at: Option<time::OffsetDateTime>,
+    #[diesel(select_expression = crate::queries::sql_functions::run_cause())]
+    #[diesel(select_expression_type = crate::queries::sql_functions::RunCause)]
+    failure_cause: Option<crate::types::FailureCause>,
 }
 
 impl RunRecord {
@@ -410,6 +422,7 @@ impl RunRecord {
             running_micros,
             state_since,
             released_at,
+            failure_cause,
         } = row;
         let corrupt = |message: String| {
             crate::Error::Query(diesel::result::Error::DeserializationError(message.into()))
@@ -520,7 +533,7 @@ impl RunRecord {
                 RunLifecycle::Succeeded { started_at, finished_at }
             },
             (crate::types::RunState::Failed, Some(started_at), Some(finished_at), None) => {
-                RunLifecycle::Failed { started_at, finished_at }
+                RunLifecycle::Failed { started_at, finished_at, cause: failure_cause }
             },
             (crate::types::RunState::Cancelled, started_at, Some(finished_at), Some(reason)) => {
                 RunLifecycle::Cancelled { started_at, finished_at, reason }

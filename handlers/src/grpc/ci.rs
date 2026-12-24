@@ -1348,18 +1348,6 @@ const fn proto_failure_cause(
     }
 }
 
-fn proto_run_with_jobs(
-    run: &database::queries::ci_runs::RunRecord,
-    jobs: &[database::queries::ci_runs::JobRecord],
-) -> crate::proto::Run {
-    let cause = if run.lifecycle.state() == database::types::RunState::Failed {
-        jobs.iter().filter_map(|job| job.failure_cause).min()
-    } else {
-        None
-    };
-    crate::proto::Run { failure_cause: proto_failure_cause(cause).into(), ..proto_run(run) }
-}
-
 fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
     let trigger_event = match run.trigger.event() {
         database::types::RunTriggerEvent::Push => crate::proto::RunTriggerEvent::Push,
@@ -1397,7 +1385,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
             Some(crate::grpc::timestamp(started_at)),
             Some(crate::grpc::timestamp(finished_at)),
         ),
-        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at } => (
+        database::queries::ci_runs::RunLifecycle::Failed { started_at, finished_at, .. } => (
             crate::proto::RunState::Failed,
             None,
             None,
@@ -1429,7 +1417,7 @@ fn proto_run(run: &database::queries::ci_runs::RunRecord) -> crate::proto::Run {
         },
     };
     crate::proto::Run {
-        failure_cause: crate::proto::FailureCause::Unspecified.into(),
+        failure_cause: proto_failure_cause(run.lifecycle.failure_cause()).into(),
         id: *run.id,
         project_id: *run.project_id,
         trigger_event: trigger_event.into(),
@@ -3627,7 +3615,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
     const UPDATE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
     const DELETE_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const TEST_NOTIFY_CHANNEL_TRANSACTIONS: database::Budget = database::Budget::of(4);
-    const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(2);
+    const LIST_RUNS_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const GET_RUN_TRANSACTIONS: database::Budget = database::Budget::of(1);
     const TRIGGER_RUN_TRANSACTIONS: database::Budget = database::Budget::of(2);
     const GET_DISPATCH_INPUTS_TRANSACTIONS: database::Budget = database::Budget::of(1);
@@ -4398,19 +4386,8 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                 assert!(next < *cursor);
             }
         }
-        let run_ids = page.rows().iter().map(|run| run.id).collect();
-        let causes = features::failures::run_causes(&self.state.database, run_ids)
-            .await
-            .map_err(|error| crate::grpc::database_status(&error))?;
         Ok(tonic::Response::new(crate::proto::ListRunsResponse {
-            runs: page
-                .rows()
-                .iter()
-                .map(|run| crate::proto::Run {
-                    failure_cause: proto_failure_cause(causes.get(&run.id).copied()).into(),
-                    ..proto_run(run)
-                })
-                .collect(),
+            runs: page.rows().iter().map(proto_run).collect(),
             next_before_id,
         }))
     }
@@ -4430,7 +4407,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             {
                 features::ci_runs::GetRunOutcome::Found(found) => {
                     Ok(tonic::Response::new(crate::proto::GetRunResponse {
-                        run: Some(proto_run_with_jobs(&found.run, &found.jobs)),
+                        run: Some(proto_run(&found.run)),
                         jobs: proto_run_jobs(
                             &found.run,
                             &found.jobs,
@@ -4876,7 +4853,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             };
             let (sender, receiver) = tokio::sync::mpsc::channel(WATCH_BUFFER);
             let first_response = crate::proto::WatchRunResponse {
-                run: Some(proto_run_with_jobs(&first.run, &first.jobs)),
+                run: Some(proto_run(&first.run)),
                 jobs: proto_run_jobs(
                     &first.run,
                     &first.jobs,
@@ -4903,7 +4880,7 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
                                 Ok(next) => {
                                     let active = watcher.into_active();
                                     let response = crate::proto::WatchRunResponse {
-                                        run: Some(proto_run_with_jobs(&next.run, &next.jobs)),
+                                        run: Some(proto_run(&next.run)),
                                         jobs: proto_run_jobs(
                                             &next.run,
                                             &next.jobs,
@@ -6686,6 +6663,7 @@ mod tests {
         let failed_run = sample_run_record(database::queries::ci_runs::RunLifecycle::Failed {
             started_at: now,
             finished_at,
+            cause: None,
         });
         let cancelled_run =
             sample_run_record(database::queries::ci_runs::RunLifecycle::Cancelled {

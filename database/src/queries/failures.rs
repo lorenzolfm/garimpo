@@ -6,14 +6,13 @@ use diesel::expression_methods::NullableExpressionMethods as _;
 use diesel::query_dsl::JoinOnDsl as _;
 use diesel::query_dsl::QueryDsl as _;
 
-const RUNS_PER_LOOKUP_MAX: u16 = 1_000;
 pub const TREND_DAYS_MAX: u16 = 90;
 
-const ROWS_PER_DAY_MAX: u16 = 2 * (7 + 1);
+const ROWS_PER_DAY_MAX: u16 = 1 + (7 + 1);
 const TREND_ROWS_MAX: u16 = (TREND_DAYS_MAX + 1) * ROWS_PER_DAY_MAX;
 
 #[expect(clippy::as_conversions, reason = "a u16 widens to a usize, as `From` isn't const")]
-const _: () = assert!(ROWS_PER_DAY_MAX as usize == 2 * (crate::types::FailureCause::ALL.len() + 1));
+const _: () = assert!(ROWS_PER_DAY_MAX as usize == 1 + (crate::types::FailureCause::ALL.len() + 1));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reading {
@@ -73,36 +72,6 @@ pub async fn record_reading(
         .await
 }
 
-pub type RunCauses = std::collections::BTreeMap<crate::types::RunId, crate::types::FailureCause>;
-
-#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs)]
-struct RunCauseRow {
-    id: crate::types::RunId,
-    #[diesel(select_expression =
-        crate::queries::sql_functions::run_failure_cause(crate::schema::runs::id))]
-    #[diesel(select_expression_type =
-        crate::queries::sql_functions::run_failure_cause<crate::schema::runs::id>)]
-    cause: Option<crate::types::FailureCause>,
-}
-
-pub async fn run_causes(
-    connection: &mut crate::ReadConnection<'_>,
-    run_ids: &[crate::types::RunId],
-) -> Result<RunCauses, crate::Error> {
-    if run_ids.is_empty() {
-        return Ok(std::collections::BTreeMap::new());
-    }
-    assert!(run_ids.len() <= usize::from(RUNS_PER_LOOKUP_MAX));
-    let rows: Vec<RunCauseRow> = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq_any(run_ids))
-        .filter(crate::schema::runs::state.eq(crate::types::RunState::Failed))
-        .select(RunCauseRow::as_select())
-        .load_at_most(connection, RUNS_PER_LOOKUP_MAX)
-        .await?;
-    Ok(rows.into_iter().filter_map(|row| Some((row.id, row.cause?))).collect())
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrendRuns {
     All,
@@ -149,7 +118,7 @@ where
 
 type DayKey = GroupKey<crate::queries::sql_functions::utc_day<crate::schema::runs::created_at>>;
 type StateKey = GroupKey<crate::schema::runs::state>;
-type CauseKey = GroupKey<crate::queries::sql_functions::run_failure_cause<crate::schema::runs::id>>;
+type CauseKey = GroupKey<crate::queries::sql_functions::RunCause>;
 
 fn day_key() -> DayKey {
     GroupKey(crate::queries::sql_functions::utc_day(crate::schema::runs::created_at))
@@ -160,7 +129,7 @@ const fn state_key() -> StateKey {
 }
 
 fn cause_key() -> CauseKey {
-    GroupKey(crate::queries::sql_functions::run_failure_cause(crate::schema::runs::id))
+    GroupKey(crate::queries::sql_functions::run_cause())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

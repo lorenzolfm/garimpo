@@ -891,11 +891,11 @@ impl FailureCause {
     #[must_use]
     pub const fn fits(self, state: JobState) -> bool {
         match state {
-            JobState::Failed
-            | JobState::TimedOut
-            | JobState::WorkerLost
-            | JobState::Crashed
-            | JobState::Preempted => true,
+            JobState::Failed => true,
+            JobState::TimedOut => matches!(self, Self::Timeout),
+            JobState::Crashed => matches!(self, Self::Code),
+            JobState::Preempted => matches!(self, Self::Infrastructure),
+            JobState::WorkerLost => matches!(self, Self::Infrastructure | Self::Network),
             JobState::Cancelled => matches!(self, Self::Dependency),
             JobState::Queued
             | JobState::Leased

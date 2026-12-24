@@ -1,4 +1,4 @@
-DROP FUNCTION run_failure_cause(BIGINT);
+DROP FUNCTION run_failure_cause(BIGINT, run_state);
 DROP FUNCTION utc_day(TIMESTAMPTZ);
 DROP INDEX jobs_failed_by_patterns;
 

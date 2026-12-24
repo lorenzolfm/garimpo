@@ -1,5 +1,6 @@
 pub const PATTERNS_VERSION: i16 = 1;
-pub const TAIL_BYTES_MAX: usize = 64 * 1024;
+const TAIL_BYTES_MAX: usize = 64 * 1024;
+const TAIL_READ_BYTES: usize = TAIL_BYTES_MAX + 1;
 const LINE_BYTES_MAX: usize = 512;
 
 const SWEEP_BATCH_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(32).unwrap();
@@ -216,8 +217,7 @@ fn printed_by_a_machine(text: &str) -> bool {
 
 #[must_use]
 pub fn read(summary: Option<&str>, log_tail: &[u8]) -> database::queries::failures::Reading {
-    let skipped = log_tail.len().saturating_sub(TAIL_BYTES_MAX);
-    let mut text = String::from_utf8_lossy(&log_tail[skipped..]).into_owned();
+    let mut text = String::from_utf8_lossy(whole_lines(log_tail)).into_owned();
     if let Some(summary) = summary {
         text.push('\n');
         text.push_str(summary);
@@ -228,6 +228,15 @@ pub fn read(summary: Option<&str>, log_tail: &[u8]) -> database::queries::failur
         .or_else(|| fallback(&lines))
         .unwrap_or_else(|| (database::types::FailureCause::Unknown, last_words(&lines)));
     database::queries::failures::Reading { cause, line: kept(line), patterns: patterns_version() }
+}
+
+fn whole_lines(log_tail: &[u8]) -> &[u8] {
+    let Some(before) = log_tail.len().checked_sub(TAIL_READ_BYTES) else {
+        return log_tail;
+    };
+    let window = &log_tail[before..];
+    let cut = window.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+    cut.map_or(&[], |end| &window[end + 1..])
 }
 
 pub(crate) async fn read_completion(
@@ -241,7 +250,7 @@ pub(crate) async fn read_completion(
     };
     let tail = pool
         .read(async move |connection| {
-            database::queries::ci_runs::read_attempt_log_tail(connection, job_id, TAIL_BYTES_MAX)
+            database::queries::ci_runs::read_attempt_log_tail(connection, job_id, TAIL_READ_BYTES)
                 .await
         })
         .await?;
@@ -304,23 +313,13 @@ async fn read_batch(
             let tail = database::queries::ci_runs::read_attempt_log_tail(
                 connection,
                 failure.id,
-                TAIL_BYTES_MAX,
+                TAIL_READ_BYTES,
             )
             .await?;
             let reading = read(failure.summary_markdown.as_deref(), &tail.bytes);
             readings.push((failure, reading));
         }
         Ok(readings)
-    })
-    .await
-}
-
-pub async fn run_causes(
-    pool: &database::Pool,
-    run_ids: Vec<database::types::RunId>,
-) -> Result<database::queries::failures::RunCauses, database::Error> {
-    pool.read(async move |connection| {
-        database::queries::failures::run_causes(connection, &run_ids).await
     })
     .await
 }
@@ -695,5 +694,19 @@ mod tests {
         let mut log = b"error: test failed\n".to_vec();
         log.resize(log.len() + crate::failures::TAIL_BYTES_MAX, b'\n');
         assert_eq!(crate::failures::read(None, &log).cause, UNKNOWN);
+    }
+
+    #[test]
+    fn a_line_cut_by_the_tail_is_not_read_without_its_builder() {
+        let printed = "error: unable to download 'https://a.test': i/o timeout\n";
+        let end = "       Reason: builder failed with exit code 1.\n";
+        let filler = "\n".repeat(crate::failures::TAIL_BYTES_MAX - printed.len() - end.len());
+        let tail = |before: &str| format!("{before}{printed}{filler}{end}");
+        assert_eq!(cause(&tail("garimpo-tested> ")), CODE);
+        assert_eq!(cause(&tail("a whole line\n")), NETWORK);
+
+        let endless = "x".repeat(2 * crate::failures::TAIL_BYTES_MAX);
+        let reading = crate::failures::read(None, endless.as_bytes());
+        assert_eq!((reading.cause, reading.line), (UNKNOWN, None));
     }
 }
