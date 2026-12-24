@@ -31,6 +31,8 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
 
 const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
 const COPY_BUTTON_TAG_PATTERN = /<CopyButton\b([\s\S]*?)\/>/g;
+const SELECT_INPUT_TAG_PATTERN = /<SelectInput\b(?:=>|[^>])*>/g;
+const SELECT_INPUT_FORBIDDEN_CLASS_PATTERN = /[\s"'`:!]((?:font|p[xrlse]?)-[\w.[\]-]+)/g;
 const COPY_BUTTON_FORBIDDEN_CLASS_PATTERN = /(?:^|[\s:!])((?:min-h|border|px|py|bg)-[\w./[\]-]+)/g;
 
 /**
@@ -171,6 +173,24 @@ function findCopyButtonClassOverrides(relativePath, content) {
       if (token) {
         violations.push(`${relativePath}:${lineNumber}: ${token}`);
       }
+    }
+  }
+  return violations;
+}
+
+/**
+ * @param {string} relativePath
+ * @param {string} content
+ * @returns {string[]}
+ */
+function findSelectInputClassOverrides(relativePath, content) {
+  assert.ok(relativePath.length > 0, "relativePath must be non-empty");
+  /** @type {string[]} */
+  const violations = [];
+  for (const tagMatch of content.matchAll(SELECT_INPUT_TAG_PATTERN)) {
+    const lineNumber = content.slice(0, tagMatch.index).split(/\r?\n/).length;
+    for (const tokenMatch of tagMatch[0].matchAll(SELECT_INPUT_FORBIDDEN_CLASS_PATTERN)) {
+      violations.push(`${relativePath}:${lineNumber}: ${tokenMatch[1]}`);
     }
   }
   return violations;
@@ -391,6 +411,37 @@ describe("design system token and primitive guard", () => {
       [],
       "CopyButton callers must use variant/size props instead of custom sizing or border " +
         `classes:\n${violations.join("\n")}`,
+    );
+  });
+
+  it("blocks font and horizontal padding overrides on SelectInput callers", async () => {
+    const sample = [
+      '<SelectInput name="kind" size="sm" class="min-h-9 w-auto bg-surface">',
+      '<SelectInput onchange={(event) => pick(event)} class="min-h-9 font-mono">',
+      "<SelectInput",
+      '  class="sm:px-4 pr-2"',
+      ">",
+      '<TextInput class="font-mono px-3" />',
+    ].join("\n");
+    assert.deepEqual(findSelectInputClassOverrides("sample.svelte", sample), [
+      "sample.svelte:2: font-mono",
+      "sample.svelte:3: px-4",
+      "sample.svelte:3: pr-2",
+    ]);
+
+    /** @type {string[]} */
+    const violations = [];
+    for (const file of await listSourceFiles(SRC_DIR)) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      const content = await readFile(file, "utf8");
+      violations.push(...findSelectInputClassOverrides(relative, content));
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      "SelectInput sets one font for every dropdown, and its padding keeps the text clear of the " +
+        `chevron:\n${violations.join("\n")}`,
     );
   });
 });
