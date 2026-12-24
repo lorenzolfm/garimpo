@@ -1226,6 +1226,17 @@ async fn expected_size_batch_matches_edge_cases_in_one_query() -> TestResult {
         record(job_id, "partial", succeeded, Some(mem), None, ts).await?;
     }
 
+    for (name, samples) in [("one-sample", 1_u32), ("ten-samples", 10)] {
+        for idx in 0..samples {
+            seed += 1;
+            let run = fleet.run(seed, vec![build(name)?]).await?;
+            let job_id = fleet.first_job_id(run).await?;
+            let (mem, cores) = ((samples - idx) * 100, (samples - idx) * 10);
+            let ts = now - time::Duration::minutes(40 - i64::from(idx));
+            record(job_id, name, succeeded, Some(mem), Some(cores), ts).await?;
+        }
+    }
+
     for idx in 0..3_i64 {
         seed += 1;
         let run = fleet.run(seed, vec![build("outgrowth")?]).await?;
@@ -1264,6 +1275,8 @@ async fn expected_size_batch_matches_edge_cases_in_one_query() -> TestResult {
     let mut keys: Vec<(database::types::JobName, database::types::WorkerArch)> = vec![
         (database::types::JobName::try_from("empty")?, database::types::WorkerArch::X86_64),
         (database::types::JobName::try_from("partial")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("one-sample")?, database::types::WorkerArch::X86_64),
+        (database::types::JobName::try_from("ten-samples")?, database::types::WorkerArch::X86_64),
         (database::types::JobName::try_from("outgrowth")?, database::types::WorkerArch::X86_64),
         (database::types::JobName::try_from("failed-only")?, database::types::WorkerArch::X86_64),
         (database::types::JobName::try_from("windowed")?, database::types::WorkerArch::X86_64),
@@ -1321,6 +1334,14 @@ async fn expected_size_batch_matches_edge_cases_in_one_query() -> TestResult {
     assert_eq!(partial.memory_mib(), 4_096);
     assert_eq!(partial.memory_sample_count(), 2);
     assert_eq!(partial.cores, database::queries::job_resources::ExpectedDimension::Default);
+
+    let one_sample = single[&key("one-sample")];
+    assert_eq!((one_sample.memory_mib(), one_sample.memory_sample_count()), (100, 1));
+    assert_eq!((one_sample.cores_millicores(), one_sample.cores_sample_count()), (10, 1));
+
+    let ten_samples = single[&key("ten-samples")];
+    assert_eq!((ten_samples.memory_mib(), ten_samples.memory_sample_count()), (900, 10));
+    assert_eq!((ten_samples.cores_millicores(), ten_samples.cores_sample_count()), (90, 10));
 
     let outgrowth = single[&key("outgrowth")];
     assert_eq!(outgrowth.memory_mib(), 7_000);

@@ -84,44 +84,49 @@ pub(super) struct JobSizes {
 }
 
 impl JobSizes {
-    pub(super) async fn load(
-        &mut self,
+    async fn load(
         connection: &mut crate::ReadConnection<'_>,
         jobs: &[&PlacementJob],
-    ) -> Result<(), crate::Error> {
-        let missing: Vec<ProjectJobKey> = jobs
+    ) -> Result<Self, crate::Error> {
+        let mut sizes = Self::default();
+        let keys: Vec<ProjectJobKey> = jobs
             .iter()
             .map(|job| job.key())
-            .filter(|key| !self.expected.contains_key(key))
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
             .collect();
-        if !missing.is_empty() {
-            self.expected.extend(
-                crate::queries::job_resources::load_expected_sizes_multi_project(
-                    connection, &missing,
-                )
-                .await?,
+        for chunk in keys.chunks(crate::queries::job_resources::EXPECTED_SIZE_KEYS_BATCH_MAX) {
+            sizes.expected.extend(
+                crate::queries::job_resources::load_expected_sizes_multi_project(connection, chunk)
+                    .await?,
             );
         }
-        let retried: Vec<crate::types::JobId> = jobs
-            .iter()
-            .filter(|job| *job.attempt > 0 && !self.prior_peaks.contains_key(&job.id))
-            .map(|job| job.id)
-            .collect();
+        assert_eq!(sizes.expected.len(), keys.len());
+        let retried: Vec<crate::types::JobId> =
+            jobs.iter().filter(|job| *job.attempt > 0).map(|job| job.id).collect();
         for chunk in retried.chunks(crate::queries::job_resources::ATTEMPT_LOAD_CHUNK_MAX) {
             let loaded =
                 crate::queries::job_resources::load_prior_attempt_peaks(connection, chunk).await?;
             for &id in chunk {
-                self.prior_peaks.insert(id, loaded.get(&id).copied().unwrap_or((None, None)));
+                sizes.prior_peaks.insert(id, loaded.get(&id).copied().unwrap_or((None, None)));
             }
         }
-        Ok(())
+        Ok(sizes)
     }
 
     fn expected(&self, job: &PlacementJob) -> crate::queries::job_resources::JobExpectedSize {
-        self.expected
-            .get(&job.key())
-            .copied()
-            .unwrap_or_else(crate::queries::job_resources::JobExpectedSize::default_slot)
+        self.expected.get(&job.key()).copied().unwrap_or_else(|| {
+            unreachable!("job {} is sized, so its expected size is loaded", *job.id)
+        })
+    }
+
+    fn prior_peak(&self, job: &PlacementJob) -> (Option<u32>, Option<u32>) {
+        if *job.attempt == 0 {
+            return (None, None);
+        }
+        self.prior_peaks.get(&job.id).copied().unwrap_or_else(|| {
+            unreachable!("job {} is sized, so its earlier attempts are loaded", *job.id)
+        })
     }
 
     pub(super) fn on_budget(
@@ -133,14 +138,14 @@ impl JobSizes {
         let (memory_mib, cores_millicores) = self.expected(job).resolve_for_worker(
             budget,
             max_concurrency,
-            self.prior_peaks.get(&job.id).copied(),
+            Some(self.prior_peak(job)),
         );
         scheduler::PlacementHeadroom { memory_mib, cores_millicores }
     }
 
     fn on_fixed_slots(&self, job: &PlacementJob) -> scheduler::PlacementHeadroom {
         let expected = self.expected(job);
-        let (memory, cores) = self.prior_peaks.get(&job.id).copied().unwrap_or((None, None));
+        let (memory, cores) = self.prior_peak(job);
         scheduler::PlacementHeadroom {
             memory_mib: expected.memory_mib().max(memory.unwrap_or(0)),
             cores_millicores: expected.cores_millicores().max(cores.unwrap_or(0)),
@@ -738,7 +743,7 @@ impl Round {
         if by_budget
             || jobs.iter().any(|job| round.peers.iter().any(|seat| round.is_able_peer(seat, job)))
         {
-            round.sizes.load(connection, jobs).await?;
+            round.sizes = JobSizes::load(connection, jobs).await?;
         }
         Ok(round)
     }
@@ -775,16 +780,6 @@ impl Round {
         if !has_able_peer && !by_budget {
             return Verdict::Take(note("only able worker online".to_owned()));
         }
-        assert!(
-            self.sizes.expected.contains_key(&job.key()),
-            "expected size for job {} must be preloaded in Round::load",
-            *job.id,
-        );
-        assert!(
-            *job.attempt == 0 || self.sizes.prior_peaks.contains_key(&job.id),
-            "prior attempt peak for job {} must be preloaded in Round::load",
-            *job.id,
-        );
         self.decide(job, queued_at, position, has_able_peer)
     }
 
@@ -1134,10 +1129,7 @@ pub(super) async fn load_placement_waits(
     let seats = load_seats(connection, workers.to_vec(), has_evals).await?;
     let job_refs: Vec<&PlacementJob> = jobs.iter().map(|job| &job.placement).collect();
     let facts = JobFacts::load(connection, &job_refs).await?;
-    let mut sizes = JobSizes::default();
-    for chunk in job_refs.chunks(FACT_JOBS_MAX) {
-        sizes.load(connection, chunk).await?;
-    }
+    let sizes = JobSizes::load(connection, &job_refs).await?;
     let mut waits = PlacementWaits::default();
     for ReadyJob { placement: job, lane, batch_size } in jobs {
         let waiting = WaitingJob { job, lane: *lane, batch_size: *batch_size };
