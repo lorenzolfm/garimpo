@@ -1048,19 +1048,20 @@ async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expir
     setup
         .client
         .batch_execute(
-            "BEGIN;
-             SET LOCAL enable_seqscan = off;
-             INSERT INTO outbox (
+            "INSERT INTO outbox (
                address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
                pause_max_ms, revivals, kind, concurrency
              )
-             SELECT 'another-message', '{}', '2025-11-08 11:00:00+00', 0, '2025-11-08 11:00:00+00',
+             SELECT CASE WHEN n <= 50 THEN 'a-message' ELSE 'another-message' END,
+               '{}', '2025-11-08 11:00:00+00', 0, '2025-11-08 11:00:00+00',
                1, 1000, 10000, 0, 'lasting', 'concurrent'
-             FROM generate_series(1, 50);
-             ANALYZE outbox;",
+             FROM generate_series(1, 200) AS n;",
         )
         .await
         .unwrap();
+    setup.client.batch_execute("VACUUM (FREEZE, ANALYZE) outbox;").await.unwrap();
+    setup.client.batch_execute("VACUUM (ANALYZE) outbox;").await.unwrap();
+    setup.client.batch_execute("BEGIN; SET LOCAL enable_seqscan = off;").await.unwrap();
     let uses_index = async |query: &str, index: &str| {
         let plan = setup.client.query(query, &[]).await.unwrap();
         let text: Vec<String> = plan.iter().map(|row| row.get(0)).collect();
@@ -1108,7 +1109,18 @@ async fn the_partial_indexes_serve_each_sweep_each_claim_predicate_and_the_expir
          GROUP BY address
          ORDER BY count(*) DESC, address
          LIMIT 65",
-        "outbox_expired",
+        "Index Only Scan using outbox_expired",
+    )
+    .await;
+    uses_index(
+        "EXPLAIN SELECT address, count(*) FROM outbox
+         WHERE dead_at IS NULL
+           AND expired_at IS NULL
+         GROUP BY address
+         ORDER BY (address = ANY(ARRAY['a-message'::outbox_address])) DESC,
+           count(*) DESC, address
+         LIMIT 66",
+        "Index Only Scan using outbox_live_of_address",
     )
     .await;
     uses_index(
@@ -1652,6 +1664,54 @@ async fn a_state_of_more_addresses_than_a_count_gives_says_so_and_gives_the_most
     let last = counts.dead.last().unwrap();
     assert_eq!((last.address.as_str(), last.messages), ("dead-8", 1));
     assert_eq!((counts.waiting, counts.unhandled, counts.expired), (vec![], vec![], vec![]));
+}
+
+#[tokio::test]
+async fn high_volume_unhandled_addresses_never_evict_handled_waiting_counts() {
+    let setup = Setup::new().await.unwrap();
+    let unhandled_max = usize::from(database::queries::outbox::COUNTED_ADDRESSES_MAX.get());
+    let unhandled_addresses = unhandled_max + 1;
+    let live = format!(
+        "INSERT INTO outbox (
+           address, payload, created_at, attempts, available_at, tries_max, pause_first_ms,
+           pause_max_ms, revivals, kind, concurrency
+         ) SELECT 'unhandled-' || n, '{{}}', now(), 0, now(), 12, 1000, 600000, 0,
+             'lasting', 'concurrent'
+         FROM generate_series(1, {unhandled_addresses}) AS n,
+           generate_series(1, CASE n WHEN 1 THEN 4 ELSE 3 END)"
+    );
+    setup.client.batch_execute(&live).await.unwrap();
+    setup.send(ADDRESS, serde_json::json!({})).await.unwrap();
+
+    let first =
+        database::queries::outbox::AddressCount { address: "unhandled-1".to_owned(), messages: 4 };
+    let second =
+        database::queries::outbox::AddressCount { address: "unhandled-10".to_owned(), messages: 3 };
+
+    let partial_handled = setup.count(&[ADDRESS, OTHER]).await.unwrap();
+    assert!(partial_handled.more);
+    assert_eq!(partial_handled.waiting, [counted(ADDRESS, 1)]);
+    assert_eq!(partial_handled.unhandled.len(), unhandled_max);
+    assert_eq!(partial_handled.unhandled[..2], [first.clone(), second.clone()]);
+    assert_eq!(
+        (
+            partial_handled.unhandled.last().unwrap().address.as_str(),
+            partial_handled.unhandled.last().unwrap().messages
+        ),
+        ("unhandled-8", 3)
+    );
+    assert_eq!((partial_handled.dead, partial_handled.expired), (vec![], vec![]));
+
+    setup.send(OTHER, serde_json::json!({})).await.unwrap();
+
+    let all_handled = setup.count(&[ADDRESS, OTHER]).await.unwrap();
+    assert!(all_handled.more);
+    assert_eq!(all_handled.waiting, [counted(ADDRESS, 1), counted(OTHER, 1)]);
+    assert_eq!(all_handled.unhandled.len(), unhandled_max);
+    assert_eq!(all_handled.unhandled[..2], [first, second]);
+    let last = all_handled.unhandled.last().unwrap();
+    assert_eq!((last.address.as_str(), last.messages), ("unhandled-8", 3));
+    assert_eq!((all_handled.dead, all_handled.expired), (vec![], vec![]));
 }
 
 #[tokio::test]

@@ -1844,19 +1844,23 @@ pub async fn count_by_state(
     addresses: &[Address],
 ) -> Result<Counts, crate::Error> {
     assert!(addresses.len() <= ADDRESSES_MAX, "{} addresses", addresses.len());
-    let live_rows = || crate::schema::outbox::table.filter(live());
     let most_first = || (diesel::dsl::count_star().desc(), crate::schema::outbox::address);
-    let waiting = live_rows()
-        .filter(crate::schema::outbox::address.eq_any(addresses))
-        .group_by(crate::schema::outbox::address);
-    let waiting = waiting.select(AddressCountRow::as_select()).order(most_first());
-    let waiting = waiting.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
-    assert!(waiting.more_after().is_none(), "{} addresses waiting", waiting.rows().len());
-    let unhandled = live_rows()
-        .filter(crate::schema::outbox::address.ne_all(addresses))
-        .group_by(crate::schema::outbox::address);
-    let unhandled = unhandled.select(AddressCountRow::as_select()).order(most_first());
-    let unhandled = unhandled.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
+    let live_limit = u16::try_from(addresses.len())
+        .ok()
+        .and_then(|count| count.checked_add(COUNTED_ADDRESSES_MAX.get()))
+        .and_then(std::num::NonZeroU16::new)
+        .unwrap_or_else(|| unreachable!("{} addresses", addresses.len()));
+    let live_rows = crate::schema::outbox::table
+        .filter(live())
+        .group_by(crate::schema::outbox::address)
+        .select(AddressCountRow::as_select())
+        .order((
+            crate::schema::outbox::address.eq_any(addresses).desc(),
+            diesel::dsl::count_star().desc(),
+            crate::schema::outbox::address,
+        ))
+        .load_page(connection, live_limit)
+        .await?;
     let dead_rows =
         crate::schema::outbox::table.filter(dead()).group_by(crate::schema::outbox::address);
     let dead_rows = dead_rows.select(AddressCountRow::as_select()).order(most_first());
@@ -1867,25 +1871,24 @@ pub async fn count_by_state(
     let expired = expired.select(AddressCountRow::as_select()).order(most_first());
     let expired = expired.load_page(connection, COUNTED_ADDRESSES_MAX).await?;
 
-    let more = [&unhandled, &dead_rows, &expired].iter().any(|page| page.more_after().is_some());
-    let counted = |page: crate::Page<AddressCountRow>| {
-        page.into_rows()
-            .into_iter()
-            .map(|row| {
-                let AddressCountRow { address, messages } = row;
-                let messages =
-                    u64::try_from(messages).unwrap_or_else(|_| unreachable!("{messages}"));
-                AddressCount { address: address.0, messages }
-            })
-            .collect()
+    let live_more = live_rows.more_after().is_some();
+    let count_row = |AddressCountRow { address, messages }| {
+        let messages = u64::try_from(messages).unwrap_or_else(|_| unreachable!("{messages}"));
+        AddressCount { address: address.0, messages }
     };
-    Ok(Counts {
-        waiting: counted(waiting),
-        unhandled: counted(unhandled),
-        dead: counted(dead_rows),
-        expired: counted(expired),
-        more,
-    })
+    let (waiting, mut unhandled): (Vec<_>, Vec<_>) = live_rows
+        .into_rows()
+        .into_iter()
+        .map(count_row)
+        .partition(|row| addresses.iter().any(|handled| handled.get() == row.address));
+    let unhandled_max = usize::from(COUNTED_ADDRESSES_MAX.get());
+    let unhandled_more = unhandled.len() > unhandled_max || live_more;
+    unhandled.truncate(unhandled_max);
+    let more =
+        unhandled_more || [&dead_rows, &expired].iter().any(|page| page.more_after().is_some());
+    let counted =
+        |page: crate::Page<AddressCountRow>| page.into_rows().into_iter().map(count_row).collect();
+    Ok(Counts { waiting, unhandled, dead: counted(dead_rows), expired: counted(expired), more })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
