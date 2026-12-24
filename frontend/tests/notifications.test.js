@@ -123,6 +123,10 @@ describe("/projects/[slug]/notifications route", () => {
   let createError = null;
   /** @type {Error | null} */
   let updateError = null;
+  /** @type {any} */
+  let createRequest = null;
+  /** @type {any} */
+  let updateRequest = null;
   /** @type {typeof import("../src/routes/projects/[slug]/notifications/+page.server")} */
   let notificationsRoute;
 
@@ -240,16 +244,18 @@ describe("/projects/[slug]/notifications route", () => {
         }
         return { channels: storedChannels };
       },
-      CreateNotifyChannel: () => {
+      CreateNotifyChannel: ({ request }) => {
         if (createError !== null) {
           throw createError;
         }
+        createRequest = request;
         return { channel: storedChannels[0] };
       },
-      UpdateNotifyChannel: () => {
+      UpdateNotifyChannel: ({ request }) => {
         if (updateError !== null) {
           throw updateError;
         }
+        updateRequest = request;
         return { channel: storedChannels[0] };
       },
     });
@@ -269,6 +275,8 @@ describe("/projects/[slug]/notifications route", () => {
     listProblem = null;
     createError = null;
     updateError = null;
+    createRequest = null;
+    updateRequest = null;
     storedChannels = [
       {
         id: 21n,
@@ -494,6 +502,96 @@ describe("/projects/[slug]/notifications route", () => {
     assert.equal(/** @type {any} */ (noEventsUpdate).data.channelId, "21");
     assert.equal("telegramBotToken" in /** @type {any} */ (noEventsUpdate).data, false);
     assert.equal("signingSecret" in /** @type {any} */ (noEventsUpdate).data, false);
+  });
+
+  it("sends validated channel settings on create and update", async () => {
+    const { RunTriggerEvent } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts");
+    const { CreateNotifyChannelRequest, UpdateNotifyChannelRequest } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/control.ts",
+    );
+    const locals = {
+      session: {
+        status: "authenticated",
+        publicId: "0195a100-0000-7000-8000-000000000001",
+        totpEnabled: false,
+        token,
+      },
+    };
+    const settings = {
+      name: "ops-pager",
+      enabled: true,
+      notifyOnFailure: false,
+      notifyOnRecovery: true,
+      notifyOnFuzzCrash: false,
+      branchPattern: "refs/heads/main",
+      triggerEvents: [RunTriggerEvent.PUSH, RunTriggerEvent.MANUAL],
+    };
+
+    /** @param {Record<string, string>} fields */
+    function formRequest(fields) {
+      const body = new URLSearchParams({
+        projectId: "7",
+        name: "  ops-pager  ",
+        branchPattern: " refs/heads/main ",
+        enabled: "on",
+        notifyOnRecovery: "on",
+        ...fields,
+      });
+      body.append("triggerEvents", "push");
+      body.append("triggerEvents", "manual");
+      return new Request(`https://garimpo.local/projects/${slug}/notifications`, {
+        method: "POST",
+        body,
+      });
+    }
+
+    const created = await notificationsRoute.actions.create(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({
+          kind: "telegram",
+          telegramBotToken: "123456789:AAH1234567890_abcdef-12345",
+          telegramChatId: " -1001 ",
+        }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (created).saved, true);
+    assert.deepEqual(
+      createRequest,
+      CreateNotifyChannelRequest.create({
+        ...settings,
+        projectId: 7n,
+        target: {
+          oneofKind: "telegram",
+          telegram: { botToken: "123456789:AAH1234567890_abcdef-12345", chatId: "-1001" },
+        },
+      }),
+    );
+
+    const updated = await notificationsRoute.actions.update(
+      /** @type {any} */ ({
+        locals,
+        params: { slug },
+        request: formRequest({
+          channelId: "21",
+          kind: "webhook",
+          rotateTarget: " https://hooks.example.com/ci ",
+          clearSigningSecret: "on",
+        }),
+      }),
+    );
+    assert.equal(/** @type {any} */ (updated).saved, true);
+    assert.deepEqual(
+      updateRequest,
+      UpdateNotifyChannelRequest.create({
+        ...settings,
+        projectId: 7n,
+        channelId: 21n,
+        rotateTarget: "https://hooks.example.com/ci",
+        clearSigningSecret: true,
+      }),
+    );
   });
 
   it("preserves create and update gRPC error mapping and ALREADY_EXISTS copy", async () => {

@@ -46,37 +46,35 @@ function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentit
     };
   }
 
-  const name = readFormString(form, "name");
-  const branchPatternRaw = readFormString(form, "branchPattern");
-  const enabled = readCheckbox(form, "enabled");
-  const notifyOnFailure = readCheckbox(form, "notifyOnFailure");
-  const notifyOnRecovery = readCheckbox(form, "notifyOnRecovery");
-  const notifyOnFuzzCrash = readCheckbox(form, "notifyOnFuzzCrash");
-  const triggerEvents = parseTriggerEvents(form.getAll("triggerEvents"));
-  const telegramChatIdRaw = readFormString(form, "telegramChatId");
-
+  const subscription = {
+    enabled: readCheckbox(form, "enabled"),
+    notifyOnFailure: readCheckbox(form, "notifyOnFailure"),
+    notifyOnRecovery: readCheckbox(form, "notifyOnRecovery"),
+    notifyOnFuzzCrash: readCheckbox(form, "notifyOnFuzzCrash"),
+    triggerEvents: parseTriggerEvents(form.getAll("triggerEvents")),
+  };
   const draft = {
     ...identity,
     kind,
-    name,
-    branchPattern: branchPatternRaw,
-    telegramChatId: telegramChatIdRaw,
-    enabled,
-    notifyOnFailure,
-    notifyOnRecovery,
-    notifyOnFuzzCrash,
-    triggerEvents,
+    name: readFormString(form, "name"),
+    branchPattern: readFormString(form, "branchPattern"),
+    telegramChatId: readFormString(form, "telegramChatId"),
+    ...subscription,
   };
 
-  const nameCheck = validateChannelName(name);
+  const nameCheck = validateChannelName(draft.name);
   if (!nameCheck.ok) {
     return { ok: false as const, failure: fail(400, { ...draft, problem: nameCheck.error }) };
   }
-  const branchCheck = validateOptionalBranchPattern(branchPatternRaw);
+  const branchCheck = validateOptionalBranchPattern(draft.branchPattern);
   if (!branchCheck.ok) {
     return { ok: false as const, failure: fail(400, { ...draft, problem: branchCheck.error }) };
   }
-  if (!notifyOnFailure && !notifyOnRecovery && !notifyOnFuzzCrash) {
+  if (
+    !subscription.notifyOnFailure &&
+    !subscription.notifyOnRecovery &&
+    !subscription.notifyOnFuzzCrash
+  ) {
     return {
       ok: false as const,
       failure: fail(400, { ...draft, problem: "Select at least one notification event." }),
@@ -85,16 +83,8 @@ function parseNotificationChannelForm<TIdentity extends NotificationDraftIdentit
 
   return {
     ok: true as const,
-    kind,
-    name: nameCheck.value,
-    branchPattern: branchCheck.value,
-    telegramChatIdRaw,
-    enabled,
-    notifyOnFailure,
-    notifyOnRecovery,
-    notifyOnFuzzCrash,
-    triggerEvents,
     draft,
+    settings: { name: nameCheck.value, branchPattern: branchCheck.value, ...subscription },
   };
 }
 
@@ -167,29 +157,18 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const {
-      kind,
-      name,
-      branchPattern,
-      telegramChatIdRaw,
-      enabled,
-      notifyOnFailure,
-      notifyOnRecovery,
-      notifyOnFuzzCrash,
-      triggerEvents,
-      draft,
-    } = parsed;
+    const { draft, settings } = parsed;
 
     let target:
       | { kind: "telegram"; botToken: string; chatId: string }
       | { kind: "webhook"; url: string; signingSecret: Uint8Array | null };
 
-    if (kind === "telegram") {
+    if (draft.kind === "telegram") {
       const tokenCheck = validateTelegramBotToken(readFormString(form, "telegramBotToken"));
       if (!tokenCheck.ok) {
         return fail(400, { ...draft, problem: tokenCheck.error });
       }
-      const chatCheck = validateTelegramChatId(telegramChatIdRaw);
+      const chatCheck = validateTelegramChatId(draft.telegramChatId);
       if (!chatCheck.ok) {
         return fail(400, { ...draft, problem: chatCheck.error });
       }
@@ -213,15 +192,9 @@ export const actions: Actions = {
 
     try {
       const channel = await createProjectNotificationChannel(session.token, {
+        ...settings,
         projectId: resolved.projectId,
-        name,
         target,
-        enabled,
-        notifyOnFailure,
-        notifyOnRecovery,
-        notifyOnFuzzCrash,
-        branchPattern,
-        triggerEvents,
       });
       return { intent: "create" as const, saved: true as const, channel };
     } catch (caught) {
@@ -247,25 +220,14 @@ export const actions: Actions = {
     if (!parsed.ok) {
       return parsed.failure;
     }
-    const {
-      kind,
-      name,
-      branchPattern,
-      telegramChatIdRaw,
-      enabled,
-      notifyOnFailure,
-      notifyOnRecovery,
-      notifyOnFuzzCrash,
-      triggerEvents,
-      draft,
-    } = parsed;
+    const { draft, settings } = parsed;
     const clearSigningSecret = readCheckbox(form, "clearSigningSecret");
 
     let rotateTarget: string | undefined;
     let telegramChatId: string | undefined;
     let replaceSigningSecret: Uint8Array | undefined;
 
-    if (kind === "telegram") {
+    if (draft.kind === "telegram") {
       const rotateTokenRaw = readFormString(form, "rotateTarget");
       if (rotateTokenRaw.trim().length > 0) {
         const tokenCheck = validateTelegramBotToken(rotateTokenRaw);
@@ -274,8 +236,8 @@ export const actions: Actions = {
         }
         rotateTarget = tokenCheck.value;
       }
-      if (telegramChatIdRaw.trim().length > 0) {
-        const chatCheck = validateTelegramChatId(telegramChatIdRaw);
+      if (draft.telegramChatId.trim().length > 0) {
+        const chatCheck = validateTelegramChatId(draft.telegramChatId);
         if (!chatCheck.ok) {
           return fail(400, { ...draft, problem: chatCheck.error });
         }
@@ -307,19 +269,13 @@ export const actions: Actions = {
 
     try {
       const channel = await updateProjectNotificationChannel(session.token, {
+        ...settings,
         projectId: resolved.projectId,
         channelId,
-        name,
         rotateTarget,
         telegramChatId,
         replaceSigningSecret,
-        clearSigningSecret: kind === "webhook" && clearSigningSecret && !replaceSigningSecret,
-        enabled,
-        notifyOnFailure,
-        notifyOnRecovery,
-        notifyOnFuzzCrash,
-        branchPattern,
-        triggerEvents,
+        clearSigningSecret: draft.kind === "webhook" && clearSigningSecret && !replaceSigningSecret,
       });
       return { intent: "update" as const, saved: true as const, channel };
     } catch (caught) {

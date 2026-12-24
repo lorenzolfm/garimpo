@@ -682,6 +682,7 @@ describe("grant and revoke endpoint validation", () => {
     let captured = null;
     const customHandler = adminPermissionsServer.createPermissionMutationHandler({
       action: "revoke",
+      validatePayload: () => ({ ok: true, value: null }),
       execute: async (context) => {
         captured = context;
       },

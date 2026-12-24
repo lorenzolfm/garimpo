@@ -18,15 +18,15 @@ export interface PermissionMutationContext<TExtra> {
   extra: TExtra;
 }
 
-export interface PermissionMutationHandlerOptions<TExtra = undefined> {
+export interface PermissionMutationHandlerOptions<TExtra> {
   action: "grant" | "revoke";
-  validatePayload?: (
+  validatePayload: (
     body: Record<string, unknown>,
   ) => { ok: true; value: TExtra } | { ok: false; error: string };
   execute: (context: PermissionMutationContext<TExtra>) => Promise<void>;
 }
 
-export function createPermissionMutationHandler<TExtra = undefined>(
+export function createPermissionMutationHandler<TExtra>(
   options: PermissionMutationHandlerOptions<TExtra>,
 ): (event: { request: Request; locals: App.Locals }) => Promise<Response> {
   return async ({ request, locals }) => {
@@ -57,15 +57,9 @@ export function createPermissionMutationHandler<TExtra = undefined>(
       return json({ error: "Select a valid permissioned RPC method." }, { status: 400 });
     }
 
-    let extra: TExtra;
-    if (options.validatePayload) {
-      const parsedExtra = options.validatePayload(body);
-      if (!parsedExtra.ok) {
-        return json({ error: parsedExtra.error }, { status: 400 });
-      }
-      extra = parsedExtra.value;
-    } else {
-      extra = undefined as TExtra;
+    const parsedExtra = options.validatePayload(body);
+    if (!parsedExtra.ok) {
+      return json({ error: parsedExtra.error }, { status: 400 });
     }
 
     const parsedProof = parseStepUpProof(body.stepUp);
@@ -79,7 +73,7 @@ export function createPermissionMutationHandler<TExtra = undefined>(
         publicId,
         method: body.method,
         proof: parsedProof.proof,
-        extra,
+        extra: parsedExtra.value,
       });
       return json({ ok: true });
     } catch (caught) {
