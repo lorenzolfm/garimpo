@@ -38,6 +38,7 @@
     type RunStateFilter,
     type RunsFilters,
   } from "$lib/runs";
+  import { SvelteSet } from "svelte/reactivity";
   import type { ActionData, PageData } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -81,8 +82,8 @@
   let loadOlderError = $state<string | null>(null);
   let filterError = $state<string | null>(null);
   let applyingFilters = $state(false);
-  let releasingRunId = $state<string | null>(null);
-  let dismissedForm = $state<ActionData>(null);
+  const releasingRunIds = new SvelteSet<string>();
+  let dismissedForm = $state.raw<ActionData>(null);
   let sentinel: HTMLElement | undefined = $state();
 
   const activeForm = $derived(form === dismissedForm ? null : form);
@@ -265,6 +266,20 @@
     return () => clearInterval(timer);
   });
 </script>
+
+{#snippet dismissButton(label: string)}
+  <Button
+    type="button"
+    variant="secondary"
+    size="sm"
+    aria-label={label}
+    onclick={() => {
+      dismissedForm = form;
+    }}
+  >
+    Dismiss
+  </Button>
+{/snippet}
 
 <div class="space-y-6">
   <PageHeader title="Runs">
@@ -456,51 +471,32 @@
     <AlertBanner tone="error">{filterError}</AlertBanner>
   {/if}
 
-  {#if activeForm?.released}
+  {#if activeForm?.release}
+    {@const release = activeForm.release}
+    {@const startedRunId = release.kind === "released" ? release.runId : release.startedRunId}
     <AlertBanner tone="ok">
-      {#if activeForm.startedRunId !== activeForm.releasedRunId}
+      {#if release.kind === "released"}
         Released held run
-        <span class="font-mono tabular-nums">#{activeForm.releasedRunId}</span>. Started run
-        <span class="font-mono tabular-nums">#{activeForm.startedRunId}</span>.
+        <span class="font-mono tabular-nums">#{release.runId}</span>.
       {:else}
-        Released held run
-        <span class="font-mono tabular-nums">#{activeForm.releasedRunId}</span>.
+        A new run started for the same commit, because this run was no longer held:
+        <span class="font-mono tabular-nums">#{release.runId}</span>.
       {/if}
       <a
-        href={`/runs/${encodeURIComponent(activeForm.startedRunId)}`}
+        href={`/runs/${encodeURIComponent(startedRunId)}`}
         class="ml-1.5 font-medium text-accent underline underline-offset-4 hover:text-accent-hover"
       >
-        View run #{activeForm.startedRunId}
+        View run #{startedRunId}
       </a>
       {#snippet action()}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          aria-label="Dismiss release confirmation"
-          onclick={() => {
-            dismissedForm = form;
-          }}
-        >
-          Dismiss
-        </Button>
+        {@render dismissButton("Dismiss release confirmation")}
       {/snippet}
     </AlertBanner>
   {:else if activeForm?.problem}
     <AlertBanner tone="error">
       {activeForm.problem}
       {#snippet action()}
-        <Button
-          type="button"
-          variant="secondary"
-          size="sm"
-          aria-label="Dismiss release error"
-          onclick={() => {
-            dismissedForm = form;
-          }}
-        >
-          Dismiss
-        </Button>
+        {@render dismissButton("Dismiss release error")}
       {/snippet}
     </AlertBanner>
   {/if}
@@ -677,13 +673,13 @@
                 action="?/release"
                 class="inline-flex"
                 use:enhance={() => {
-                  releasingRunId = run.id;
-                  dismissedForm = null;
+                  releasingRunIds.add(run.id);
+                  dismissedForm = form;
                   return async ({ update }) => {
                     try {
                       await update();
                     } finally {
-                      releasingRunId = null;
+                      releasingRunIds.delete(run.id);
                     }
                   };
                 }}
@@ -693,9 +689,9 @@
                   type="submit"
                   variant="primary"
                   size="sm"
-                  disabled={releasingRunId === run.id}
+                  disabled={releasingRunIds.has(run.id)}
                 >
-                  {releasingRunId === run.id ? "Starting…" : "Run now"}
+                  {releasingRunIds.has(run.id) ? "Starting…" : "Run now"}
                 </Button>
               </form>
             {/if}

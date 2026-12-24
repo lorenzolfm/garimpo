@@ -34,6 +34,12 @@ export type RunActivityView = {
   releasedAt: string | null;
 };
 
+export type HeldRunCount = { readonly count: number; readonly hasMore: boolean };
+
+export function heldRunCountLabel(held: HeldRunCount): string {
+  return `${held.count}${held.hasMore ? "+" : ""}`;
+}
+
 export type RunTimes = { held: number; waiting: number; running: number };
 
 export const DISPATCH_INPUTS_MAX = 32;

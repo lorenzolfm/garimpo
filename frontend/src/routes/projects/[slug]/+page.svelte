@@ -10,7 +10,7 @@
   } from "$lib/components/ui";
   import type { DataTableColumns } from "$lib/components/ui";
   import { runStateLabel, runTriggerLabel } from "$lib/labels";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import { ciScheduleReadinessLabel, ciScheduleReadinessTone } from "$lib/schedule";
   import type { PageData } from "./$types";
 
@@ -18,9 +18,6 @@
 
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
-  const heldRunCount = $derived(
-    data.heldRunCount ?? data.recentRuns.filter((run) => run.state === "held").length,
-  );
   const fuzzTargetCount = $derived(data.fuzzTargetCount);
   const ciSchedules = $derived(data.ciSchedules);
   const ciSchedulesProblem = $derived(data.ciSchedulesProblem);
@@ -67,12 +64,15 @@
     </AlertBanner>
   {/if}
 
-  {#if heldRunCount > 0}
+  {#if data.heldRunsProblem}
+    <AlertBanner tone="warning">Could not count held runs: {data.heldRunsProblem}</AlertBanner>
+  {:else if data.heldRuns && data.heldRuns.count > 0}
+    {@const heldCount = heldRunCountLabel(data.heldRuns)}
     <AlertBanner tone="warning">
       <span>
-        {heldRunCount === 1
+        {heldCount === "1"
           ? "1 held bot PR run is waiting for manual release."
-          : `${heldRunCount} held bot PR runs are waiting for manual release.`}
+          : `${heldCount} held bot PR runs are waiting for manual release.`}
       </span>
       <a
         href={`/runs?project=${encodeURIComponent(slug)}&state=held`}

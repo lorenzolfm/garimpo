@@ -4,6 +4,7 @@ import {
   getDispatchInputs,
   grpcProblem,
   iso,
+  listHeldRuns,
   listProjects,
   listUndeclaredRepos,
   parseBranch,
@@ -21,8 +22,8 @@ import {
   normalizeDefaultBranch,
   type DefaultBranchRunSummary,
 } from "$lib/projects";
-import { ProjectMode, ProjectVisibility, RunState } from "$lib/proto/garimpo/v1/types";
-import { type DispatchInputSpecView, type RunView } from "$lib/runs";
+import { ProjectMode, ProjectVisibility } from "$lib/proto/garimpo/v1/types";
+import { type DispatchInputSpecView, type HeldRunCount, type RunView } from "$lib/runs";
 import { control, describeGrpcError, grpcStatusToHttp, invariant, unary } from "$lib/server/grpc";
 import { fail, redirect } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -125,25 +126,22 @@ async function loadRecentRuns(): Promise<RecentRunsResult> {
   }
 }
 
-async function loadHeldRunCounts(): Promise<Record<string, number> | null> {
+type HeldRunCountsResult =
+  | { readonly ok: true; readonly counts: ReadonlyMap<string, number>; readonly hasMore: boolean }
+  | { readonly ok: false; readonly problem: string };
+
+async function loadHeldRunCounts(): Promise<HeldRunCountsResult> {
   try {
-    const client = control();
-    const response = await unary(client, client.listRuns, {
-      state: RunState.HELD,
-      limit: RUNS_FETCH_MAX,
-    });
-    const counts: Record<string, number> = {};
-    for (const run of response.runs) {
-      if (run.state !== RunState.HELD) {
-        continue;
-      }
-      const key = run.projectId.toString();
-      counts[key] = (counts[key] ?? 0) + 1;
+    const { runs, hasMore } = await listHeldRuns(null);
+    const counts = new Map<string, number>();
+    for (const run of runs) {
+      const projectId = run.projectId.toString();
+      counts.set(projectId, (counts.get(projectId) ?? 0) + 1);
     }
-    return counts;
+    return { ok: true, counts, hasMore };
   } catch (caught) {
     console.error("ListRuns for held runs overview failed:", caught);
-    return null;
+    return { ok: false, problem: grpcProblem(caught) };
   }
 }
 
@@ -167,7 +165,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     enabled: boolean;
     managedInGit: boolean;
     holdBotPullRequests: boolean;
-    heldRunCount: number;
+    heldRuns: HeldRunCount | null;
     appInstalled: boolean;
     appVisible: boolean;
     lastRunHasX8664LinuxChecks: boolean | null;
@@ -205,7 +203,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
         enabled: project.enabled,
         managedInGit: project.managedInGit,
         holdBotPullRequests: project.holdBotPullRequests,
-        heldRunCount: 0,
+        heldRuns: null,
         appInstalled,
         appVisible: appInstalled && githubRepoId !== null,
         lastRunHasX8664LinuxChecks: project.lastRunHasX8664LinuxChecks ?? null,
@@ -259,19 +257,12 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     projects.length > 0 && recentRuns.ok && recentRuns.runs.length > 0
       ? matchDefaultBranchRuns(projects, recentRuns.runs)
       : {};
-  const fallbackHeldCounts: Record<string, number> = {};
-  if (heldRunCounts === null && recentRuns.ok) {
-    for (const run of recentRuns.runs) {
-      if (run.state === "held") {
-        fallbackHeldCounts[run.projectId] = (fallbackHeldCounts[run.projectId] ?? 0) + 1;
-      }
-    }
-  }
-  const effectiveHeldCounts = heldRunCounts ?? fallbackHeldCounts;
   if (projects.length > 0) {
     projects = projects.map((project, index) => ({
       ...project,
-      heldRunCount: effectiveHeldCounts[project.id] ?? 0,
+      heldRuns: heldRunCounts.ok
+        ? { count: heldRunCounts.counts.get(project.id) ?? 0, hasMore: heldRunCounts.hasMore }
+        : null,
       defaultBranchRun: matchedRuns[project.id] ?? null,
       dispatchInputs: resolvedDispatchInputs[index],
     }));
@@ -281,6 +272,7 @@ export const load: PageServerLoad = async ({ depends, url }) => {
     projects,
     problem,
     runsProblem,
+    heldRunsProblem: heldRunCounts.ok ? null : heldRunCounts.problem,
     undeclaredState:
       url.searchParams.get("discovery") === "wait" ? await undeclaredState : undeclaredState,
   };

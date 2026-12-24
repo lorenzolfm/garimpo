@@ -29,7 +29,7 @@
     starterCiTemplate,
     type StarterCiTemplateId,
   } from "$lib/projects";
-  import { shortSha, stateTone } from "$lib/runs";
+  import { heldRunCountLabel, shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -301,6 +301,10 @@
     </AlertBanner>
   {/if}
 
+  {#if !data.problem && data.heldRunsProblem}
+    <AlertBanner tone="warning">Could not count held runs: {data.heldRunsProblem}</AlertBanner>
+  {/if}
+
   {#if invisibleDeclared.length > 0}
     <AlertBanner
       tone="error"
@@ -429,11 +433,9 @@
                       <StatusBadge tone="warning" label="Bot PRs held" size="sm" live={false} />
                     </span>
                   {/if}
-                  {#if project.heldRunCount > 0}
-                    {@const heldLabel =
-                      project.heldRunCount === 1
-                        ? "1 held run"
-                        : `${project.heldRunCount} held runs`}
+                  {#if project.heldRuns && project.heldRuns.count > 0}
+                    {@const heldCount = heldRunCountLabel(project.heldRuns)}
+                    {@const heldLabel = `${heldCount} held ${heldCount === "1" ? "run" : "runs"}`}
                     <a
                       href={`/runs?project=${encodeURIComponent(project.slug)}&state=held`}
                       class="inline-flex rounded-full transition-opacity hover:opacity-85"

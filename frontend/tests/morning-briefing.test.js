@@ -170,6 +170,7 @@ function makeSources(overrides = {}) {
     workers: { status: "ok", data: [] },
     projects: { status: "ok", data: [] },
     runs: { status: "ok", data: [] },
+    heldRuns: { status: "ok", data: { runs: [], hasMore: false } },
     insights: { status: "ok", data: [] },
     findings: { status: "ok", data: { findings: [], hasMore: false } },
     slots: { status: "ok", data: [] },
@@ -602,6 +603,10 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
         makeRun({ id: "301", projectId: "1", state: "running" }),
         makeRun({ id: "300", projectId: "1", state: "failed", refName: "refs/heads/main" }),
       ],
+      listHeldRuns: async () => ({
+        runs: [makeRun({ id: "12", projectId: "1", state: "held" })],
+        hasMore: false,
+      }),
       listInsights: async () => [makeInsight({ id: "77", title: "Slow nix-eval job" })],
       listSlots: async () => {
         throw unavailable;
@@ -615,6 +620,7 @@ describe("loadMorningBriefing parallel partial-failure isolation and auth", () =
     assert.equal(result.capacity.data.totalSlots, 8);
     assert.equal(result.activeRuns.status, "ok");
     assert.equal(result.activeRuns.data.runningCount, 1);
+    assert.deepEqual(result.activeRuns.data.held, { count: 1, hasMore: false });
     assert.equal(result.defaultBranchFailures.status, "ok");
     assert.equal(result.defaultBranchFailures.data.failureCount, 1);
     assert.equal(result.alerts.insights.status, "ok");
@@ -841,29 +847,40 @@ describe("MorningBriefingCards SSR", () => {
         runs: {
           status: "ok",
           data: [
-            makeRun({ id: "704", state: "held", refName: "refs/pull/9/head" }),
+            makeRun({ id: "705", state: "running", refName: "refs/pull/10/head" }),
             makeRun({ id: "703", state: "pending", refName: "refs/heads/feat-p" }),
             makeRun({ id: "702", state: "waiting", refName: "refs/heads/feat-w" }),
             makeRun({ id: "701", state: "running", refName: "refs/heads/main" }),
             makeRun({ id: "700", state: "succeeded", refName: "refs/heads/main" }),
           ],
         },
+        heldRuns: {
+          status: "ok",
+          data: {
+            runs: [
+              makeRun({ id: "705", state: "held", refName: "refs/pull/10/head" }),
+              makeRun({ id: "4", state: "held", refName: "refs/pull/9/head" }),
+            ],
+            hasMore: true,
+          },
+        },
       }),
       NOW_ISO,
     );
 
     assert.equal(data.activeRuns.status, "ok");
-    assert.equal(data.activeRuns.data.runningCount, 1);
+    assert.equal(data.activeRuns.data.runningCount, 2);
     assert.equal(data.activeRuns.data.waitingCount, 1);
     assert.equal(data.activeRuns.data.pendingCount, 1);
-    assert.equal(data.activeRuns.data.heldCount, 1);
+    assert.deepEqual(data.activeRuns.data.held, { count: 1, hasMore: true });
     assert.deepEqual(
       data.activeRuns.data.items.map((item) => [item.id, item.state]),
       [
+        ["705", "running"],
         ["701", "running"],
         ["702", "waiting"],
         ["703", "pending"],
-        ["704", "held"],
+        ["4", "held"],
       ],
     );
   });
@@ -875,17 +892,20 @@ describe("MorningBriefingCards SSR", () => {
           status: "ok",
           data: [{ id: "1", slug: "garimpo", defaultBranch: "main", enabled: true }],
         },
-        runs: {
+        heldRuns: {
           status: "ok",
-          data: [
-            makeRun({
-              id: "801",
-              state: "held",
-              trigger: "pull_request",
-              refName: "refs/pull/42/head",
-              actor: "renovate[bot]",
-            }),
-          ],
+          data: {
+            runs: [
+              makeRun({
+                id: "801",
+                state: "held",
+                trigger: "pull_request",
+                refName: "refs/pull/42/head",
+                actor: "renovate[bot]",
+              }),
+            ],
+            hasMore: false,
+          },
         },
       }),
       NOW_ISO,

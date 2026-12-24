@@ -1,9 +1,8 @@
 import * as env from "$app/env/private";
 import { projectBadge } from "$lib/badges";
-import { RunState } from "$lib/proto/garimpo/v1/types";
-import type { RunView } from "$lib/runs";
+import type { HeldRunCount, RunView } from "$lib/runs";
 import type { CiScheduleView } from "$lib/schedule";
-import { grpcProblem, parseId, runView } from "$lib/server/ci";
+import { grpcProblem, listHeldRuns, parseId, runView } from "$lib/server/ci";
 import { handleManualRunAction } from "$lib/server/dispatch";
 import { control, unary } from "$lib/server/grpc";
 import { listCiSchedules, scheduleProblem } from "$lib/server/schedule";
@@ -15,7 +14,8 @@ export const load: PageServerLoad = async ({ parent, url }) => {
   const { project } = await parent();
   const projectId = parseId(project.id);
   let recentRuns: RunView[] = [];
-  let heldRunCount = 0;
+  let heldRuns = null as HeldRunCount | null;
+  let heldRunsProblem = null as string | null;
   let runsProblem: string | null = null;
   let ciSchedules: CiScheduleView[] = [];
   let ciSchedulesProblem: string | null = null;
@@ -27,25 +27,26 @@ export const load: PageServerLoad = async ({ parent, url }) => {
       }
       try {
         const client = control();
-        const [recentResponse, heldResponse] = await Promise.all([
-          unary(client, client.listRuns, {
-            projectId,
-            limit: RECENT_RUNS_LIMIT,
-          }),
-          unary(client, client.listRuns, {
-            projectId,
-            state: RunState.HELD,
-            limit: RECENT_RUNS_LIMIT,
-          }).catch(() => null),
-        ]);
-        recentRuns = recentResponse.runs.map(runView);
-        heldRunCount =
-          heldResponse !== null
-            ? heldResponse.runs.filter((run) => run.state === RunState.HELD).length
-            : recentRuns.filter((run) => run.state === "held").length;
+        const response = await unary(client, client.listRuns, {
+          projectId,
+          limit: RECENT_RUNS_LIMIT,
+        });
+        recentRuns = response.runs.map(runView);
       } catch (caught) {
         console.error("ListRuns for project overview failed:", caught);
         runsProblem = grpcProblem(caught);
+      }
+    })(),
+    (async () => {
+      if (projectId === null) {
+        return;
+      }
+      try {
+        const { runs, hasMore } = await listHeldRuns(projectId);
+        heldRuns = { count: runs.length, hasMore };
+      } catch (caught) {
+        console.error("ListRuns for held runs of a project failed:", caught);
+        heldRunsProblem = grpcProblem(caught);
       }
     })(),
     (async () => {
@@ -61,7 +62,8 @@ export const load: PageServerLoad = async ({ parent, url }) => {
   return {
     pageTitle: project.slug,
     recentRuns,
-    heldRunCount,
+    heldRuns,
+    heldRunsProblem,
     runsProblem,
     ciSchedules,
     ciSchedulesProblem,

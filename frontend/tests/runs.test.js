@@ -425,11 +425,7 @@ describe("runs list page", () => {
           paging: { state: "done" },
           problem: null,
         },
-        form: {
-          released: true,
-          releasedRunId: "4820",
-          startedRunId: "4822",
-        },
+        form: { release: { kind: "started_another", runId: "4820", startedRunId: "4822" } },
       },
     });
     assert.match(body, />held</);
@@ -439,7 +435,7 @@ describe("runs list page", () => {
     assert.match(body, /action="\?\/release"/);
     assert.match(body, /name="runId" value="4821"/);
     assert.match(body, /Run now/);
-    assert.match(body, /Released held run[\s\S]*?#4820[\s\S]*?Started run[\s\S]*?#4822/);
+    assert.match(body, /was no longer held:[\s\S]*?#4820[\s\S]*?View run #4822/);
     assert.match(body, /href="\/runs\/4822"/);
     assert.equal((body.match(/Run now/g) ?? []).length, 1);
   });
@@ -455,6 +451,7 @@ describe("runs list page", () => {
       headSha: "b".repeat(40),
       state: RunState.HELD,
     };
+    let startedRunId = run.id;
     const respond =
       (/** @type {() => unknown} */ make) =>
       (/** @type {unknown[]} */ ...args) => {
@@ -475,7 +472,7 @@ describe("runs list page", () => {
     const triggerRpc = t.mock.method(
       control(),
       "triggerRun",
-      respond(() => ({ run: { id: 4822n } })),
+      respond(() => ({ run: { id: startedRunId } })),
     );
     const submit = (/** @type {string} */ body) =>
       actions.release({
@@ -488,18 +485,67 @@ describe("runs list page", () => {
     assert.equal((await submit("runId=bad")).status, 400);
     assert.equal(triggerRpc.mock.callCount(), 0);
 
-    const released = await submit("runId=4820");
-    assert.deepEqual(released, {
-      released: true,
-      releasedRunId: "4820",
-      startedRunId: "4822",
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "released", runId: "4820" },
     });
-    assert.equal(triggerRpc.mock.callCount(), 1);
+    startedRunId = 4822n;
+    assert.deepEqual(await submit("runId=4820"), {
+      release: { kind: "started_another", runId: "4820", startedRunId: "4822" },
+    });
+    assert.equal(triggerRpc.mock.callCount(), 2);
 
     run.state = RunState.RUNNING;
     const conflict = await submit("runId=4820");
     assert.equal(conflict.status, 409);
-    assert.equal(triggerRpc.mock.callCount(), 1);
+    assert.equal(triggerRpc.mock.callCount(), 2);
+  });
+
+  it("counts held runs past the recent runs and keeps those when the count fails", async (t) => {
+    const { load } = await vite.ssrLoadModule("/src/routes/projects/[slug]/+page.server.ts");
+    const { control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts");
+    const { Run, RunPriority, RunState, RunTriggerEvent } = await vite.ssrLoadModule(
+      "/src/lib/proto/garimpo/v1/types.ts",
+    );
+    const makeRun = (/** @type {number} */ id, /** @type {number} */ state) =>
+      Run.create({
+        id: BigInt(id),
+        projectId: 7n,
+        version: 1n,
+        priority: RunPriority.LOW,
+        triggerEvent: RunTriggerEvent.PULL_REQUEST,
+        refName: "refs/pull/12/head",
+        headSha: "b".repeat(40),
+        actor: "renovate[bot]",
+        state,
+      });
+    let heldFails = false;
+    t.mock.method(control(), "listRuns", (/** @type {any[]} */ ...args) => {
+      const reply = args.at(-1);
+      if (args[0].state !== RunState.HELD) {
+        reply(null, { runs: [makeRun(100, RunState.SUCCEEDED)] });
+      } else if (heldFails) {
+        reply(new Error("held listing failed"));
+      } else {
+        const runs = Array.from({ length: 20 }, (_, index) => makeRun(50 - index, RunState.HELD));
+        reply(null, { runs });
+      }
+    });
+    const visit = () =>
+      load({
+        parent: async () => ({ project: { id: "7", publicId: "", slug: "garimpo" } }),
+        url: new URL("http://localhost/projects/garimpo"),
+      });
+
+    const counted = await visit();
+    assert.deepEqual(counted.heldRuns, { count: 20, hasMore: false });
+    assert.equal(counted.heldRunsProblem, null);
+
+    heldFails = true;
+    const failed = await visit();
+    assert.equal(failed.heldRuns, null);
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.equal(failed.recentRuns.length, 1);
   });
 
   it("renders a clear empty state when active metadata filters match zero runs", () => {

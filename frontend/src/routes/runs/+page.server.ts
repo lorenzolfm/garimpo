@@ -19,10 +19,9 @@ import {
   collectRunsPages,
   grpcProblem,
   listProjects,
-  manualRunJobs,
   mapProjectSummaries,
   parseId,
-  runActor,
+  releaseHeldRun,
   runView,
   type ProjectSummary,
 } from "$lib/server/ci";
@@ -231,46 +230,26 @@ export const actions: Actions = {
       return fail(400, { problem: "Invalid run ID." });
     }
     try {
-      const client = control();
-      const [current, projects] = await Promise.all([
-        unary(client, client.getRun, { runId }),
-        listProjects(),
-      ]);
-      const run = current.run;
-      invariant(run !== undefined, `GetRun returned no run for #${runId}`);
-      if (run.state !== RunState.HELD) {
-        return fail(409, {
-          problem: `Run #${runId} is no longer held.`,
-          releasedRunId: runId.toString(),
-        });
+      const outcome = await releaseHeldRun(runId);
+      switch (outcome.kind) {
+        case "released":
+          return { release: { kind: "released" as const, runId: runId.toString() } };
+        case "started_another":
+          return {
+            release: {
+              kind: "started_another" as const,
+              runId: runId.toString(),
+              startedRunId: outcome.startedRunId.toString(),
+            },
+          };
+        case "not_held":
+          return fail(409, { problem: `Run #${runId} is no longer held.` });
+        case "project_missing":
+          return fail(404, { problem: `Project not found for run #${runId}.` });
       }
-      const project = projects.find((candidate) => candidate.id === run.projectId);
-      if (project === undefined) {
-        return fail(404, {
-          problem: "Project not found for this run.",
-          releasedRunId: runId.toString(),
-        });
-      }
-      const response = await unary(client, client.triggerRun, {
-        projectId: run.projectId,
-        trigger: { oneofKind: "manual", manual: { inputs: {} } },
-        refName: run.refName,
-        headSha: run.headSha,
-        actor: runActor(),
-        jobs: manualRunJobs(project),
-      });
-      invariant(response.run !== undefined, `TriggerRun returned no run for #${runId}`);
-      return {
-        released: true,
-        releasedRunId: runId.toString(),
-        startedRunId: response.run.id.toString(),
-      };
     } catch (caught) {
       console.error("Releasing a held run failed:", caught);
-      return fail(502, {
-        problem: grpcProblem(caught),
-        releasedRunId: runId.toString(),
-      });
+      return fail(502, { problem: grpcProblem(caught) });
     }
   },
 };

@@ -287,7 +287,7 @@ describe("shadow mode on runs and projectSummaries", () => {
     const summaries = mapProjectSummaries([
       { id: 1n, slug: "garimpo", mode: ProjectMode.GATE, holdBotPullRequests: true },
       { id: 2n, slug: "nix-infra", mode: ProjectMode.SHADOW, holdBotPullRequests: false },
-      { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED },
+      { id: 3n, slug: "legacy", mode: ProjectMode.UNSPECIFIED, holdBotPullRequests: false },
     ]);
     assert.deepEqual(summaries, {
       1: { slug: "garimpo", mode: "gate", holdBotPullRequests: true },
@@ -297,7 +297,12 @@ describe("shadow mode on runs and projectSummaries", () => {
   });
 
   it("rejects duplicate project IDs and oversized summary lists", () => {
-    const project = { id: 1n, slug: "api", mode: ProjectMode.SHADOW };
+    const project = {
+      id: 1n,
+      slug: "api",
+      mode: ProjectMode.SHADOW,
+      holdBotPullRequests: false,
+    };
     assert.throws(() => mapProjectSummaries([project, project]), /repeated project/);
     assert.throws(() => mapProjectSummaries(Array(201).fill(project)), /requested limit/);
   });

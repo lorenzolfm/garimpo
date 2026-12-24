@@ -304,6 +304,8 @@ describe("projects page server loader with ListRuns", () => {
   let loadProjectsPage;
   /** @type {(req: { limit: number }, cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
   let handleListRuns = (_req, cb) => cb({ code: grpcStatus.UNIMPLEMENTED, details: "unset" });
+  /** @type {(cb: import("@grpc/grpc-js").sendUnaryData<Buffer>) => void} */
+  let handleListHeldRuns = (cb) => cb(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
   /** @type {typeof import("../src/lib/proto/garimpo/v1/control").ListRunsResponse} */
   let ListRunsResponse;
   /** @type {typeof import("../src/lib/proto/garimpo/v1/types").RunPriority} */
@@ -415,6 +417,10 @@ describe("projects page server loader with ListRuns", () => {
           /** @type {import("@grpc/grpc-js").sendUnaryData<Buffer>} */ callback,
         ) => {
           const decoded = ListRunsRequest.fromBinary(call.request);
+          if (decoded.state === RunState.HELD) {
+            handleListHeldRuns(callback);
+            return;
+          }
           handleListRuns({ limit: decoded.limit }, callback);
         },
       },
@@ -446,6 +452,57 @@ describe("projects page server loader with ListRuns", () => {
     }
     await loaderVite.close();
     controlService.forceShutdown();
+  });
+
+  it("counts held runs per project and reports a failed count instead of zero", async (t) => {
+    const initial = handleListHeldRuns;
+    t.after(() => {
+      handleListHeldRuns = initial;
+    });
+    handleListRuns = (_req, callback) =>
+      callback(null, Buffer.from(ListRunsResponse.toBinary({ runs: [] })));
+    const visit = () =>
+      loadProjectsPage({ depends() {}, url: new URL("http://localhost/projects") });
+
+    handleListHeldRuns = (callback) =>
+      callback(
+        null,
+        Buffer.from(
+          ListRunsResponse.toBinary({
+            runs: [9n, 8n].map((id) => ({
+              id,
+              projectId: 1n,
+              version: 1n,
+              priority: RunPriority.LOW,
+              triggerEvent: RunTriggerEvent.PULL_REQUEST,
+              refName: "refs/pull/88/head",
+              headSha: "1111111111111111111111111111111111111111",
+              actor: "renovate[bot]",
+              state: RunState.HELD,
+              inputs: {},
+            })),
+          }),
+        ),
+      );
+    const counted = await visit();
+    assert.equal(counted.heldRunsProblem, null);
+    assert.deepEqual(
+      counted.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [
+        { count: 2, hasMore: false },
+        { count: 0, hasMore: false },
+      ],
+    );
+
+    handleListHeldRuns = (callback) =>
+      callback({ code: grpcStatus.UNAVAILABLE, details: "upstream down" });
+    const failed = await visit();
+    assert.ok(failed.heldRunsProblem);
+    assert.equal(failed.runsProblem, null);
+    assert.deepEqual(
+      failed.projects.map((/** @type {{ heldRuns: unknown }} */ project) => project.heldRuns),
+      [null, null],
+    );
   });
 
   it("registers garimpo:projects dependency and matches newest default-branch runs", async () => {
@@ -942,7 +999,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
               enabled: true,
               managedInGit: true,
               holdBotPullRequests: true,
-              heldRunCount: 2,
+              heldRuns: { count: 2, hasMore: false },
               appInstalled: true,
               appVisible: true,
               lastRunHasX8664LinuxChecks: true,
@@ -999,7 +1056,8 @@ describe("projects page default-branch health and GitOps sync UI", () => {
           project: { slug: "garimpo", holdBotPullRequests: true },
           fuzzTargetCount: 0,
           unacknowledgedCrashCount: 0,
-          heldRunCount: 3,
+          heldRuns: { count: 250, hasMore: true },
+          heldRunsProblem: null,
           runsProblem: null,
           recentRuns: [],
           ciSchedulesProblem: null,
@@ -1007,7 +1065,7 @@ describe("projects page default-branch health and GitOps sync UI", () => {
         },
       },
     });
-    assert.match(overviewResult.body, /3 held bot PR runs are waiting for manual release\./);
+    assert.match(overviewResult.body, /250\+ held bot PR runs are waiting for manual release\./);
     assert.match(
       overviewResult.body,
       /href="\/runs\?project=garimpo&amp;state=held"[^>]*>[\s\S]*?Review held runs/,
