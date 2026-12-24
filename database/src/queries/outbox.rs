@@ -490,10 +490,16 @@ impl diesel::serialize::ToSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payl
 
 impl diesel::deserialize::FromSql<diesel::sql_types::Jsonb, diesel::pg::Pg> for Payload {
     fn from_sql(bytes: diesel::pg::PgValue<'_>) -> diesel::deserialize::Result<Self> {
-        let value =
-            diesel::deserialize::FromSql::<diesel::sql_types::Jsonb, diesel::pg::Pg>::from_sql(
-                bytes,
-            )?;
+        let Some((&version, json)) = bytes.as_bytes().split_first() else {
+            return Err("Received an empty response from the server".into());
+        };
+        if version != 1 {
+            return Err("Unsupported JSONB encoding version".into());
+        }
+        let value: serde_json::Value = serde_json::from_slice(json).map_err(|_| "Invalid Json")?;
+        if json.len() <= PAYLOAD_SIZE_MAX {
+            return Ok(Self(value));
+        }
         Self::new(value).map_err(Into::into)
     }
 }
@@ -795,6 +801,11 @@ impl Claimed {
     #[must_use]
     pub const fn payload(&self) -> &Payload {
         &self.payload
+    }
+
+    #[must_use]
+    pub fn into_payload(self) -> Payload {
+        self.payload
     }
 
     #[must_use]
@@ -2504,24 +2515,73 @@ mod tests {
     #[test]
     fn a_payload_from_sql_refuses_values_past_64_kib() {
         let lookup = || std::num::NonZeroU32::MIN;
-        let read = |json: &str| {
-            let mut bytes = Vec::with_capacity(1 + json.len());
-            bytes.push(1);
-            bytes.extend_from_slice(json.as_bytes());
-            let value = diesel::pg::PgValue::new(&bytes, &lookup);
+        let read_raw = |bytes: &[u8]| {
+            let value = diesel::pg::PgValue::new(bytes, &lookup);
             <crate::queries::outbox::Payload as diesel::deserialize::FromSql<
                 diesel::sql_types::Jsonb,
                 diesel::pg::Pg,
             >>::from_sql(value)
         };
+        let read = |json: &str| {
+            let mut bytes = Vec::with_capacity(1 + json.len());
+            bytes.push(1);
+            bytes.extend_from_slice(json.as_bytes());
+            read_raw(&bytes)
+        };
         let most = format!("\"{}\"", "x".repeat(65_534));
+        assert_eq!(most.len(), crate::queries::outbox::PAYLOAD_SIZE_MAX);
         assert_eq!(
             read(&most).unwrap().into_value(),
             serde_json::Value::String("x".repeat(65_534))
         );
+        let pad = "x".repeat(65_520);
+        let expanded = format!(r#"{{"a": "{pad}", "b": 1}}"#);
+        assert!(expanded.len() > crate::queries::outbox::PAYLOAD_SIZE_MAX);
+        assert_eq!(read(&expanded).unwrap().into_value(), serde_json::json!({ "a": pad, "b": 1 }));
         let past = format!("\"{}\"", "x".repeat(65_535));
         let error = read(&past).unwrap_err().to_string();
         assert_eq!(error, "a payload of 65537 bytes, past the 65536 at most");
+        assert_eq!(
+            read_raw(b"").unwrap_err().to_string(),
+            "Received an empty response from the server"
+        );
+        for version in [0_u8, 2_u8] {
+            let bytes = [version, b'{', b'}'];
+            assert_eq!(
+                read_raw(&bytes).unwrap_err().to_string(),
+                "Unsupported JSONB encoding version"
+            );
+        }
+        assert_eq!(read_raw(b"\x01").unwrap_err().to_string(), "Invalid Json");
+        assert_eq!(read_raw(b"\x01boom").unwrap_err().to_string(), "Invalid Json");
+    }
+
+    #[test]
+    fn a_claimed_message_moves_its_payload_out() {
+        let id =
+            crate::queries::outbox::MessageId(crate::types::PositiveBigint::try_from(1).unwrap());
+        let payload =
+            crate::queries::outbox::Payload::new(serde_json::json!({ "k": "v" })).unwrap();
+        let tries =
+            crate::queries::outbox::Try::new(1, crate::queries::outbox::Policy::DEFAULT).unwrap();
+        let token = crate::types::Uuidv7::try_from(uuid::Uuid::new_v7(
+            uuid::Timestamp::from_unix_time(1, 0, 0, 0),
+        ))
+        .unwrap();
+        let hold = crate::queries::outbox::Hold {
+            id,
+            token,
+            tries,
+            expiry: crate::queries::outbox::Expiry::Lasting,
+        };
+        let claimed = crate::queries::outbox::Claimed {
+            id,
+            address: crate::queries::outbox::Address::new("alpha"),
+            payload: payload.clone(),
+            hold,
+        };
+        assert_eq!(claimed.payload(), &payload);
+        assert_eq!(claimed.into_payload(), payload);
     }
 
     #[test]
