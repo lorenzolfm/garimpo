@@ -1,7 +1,9 @@
 pub mod deeds;
 pub mod detail;
 pub mod item;
-mod sources;
+pub(crate) mod past;
+pub mod problem;
+pub(crate) mod sources;
 pub mod view;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +12,7 @@ pub struct Inbox {
     pub missing: Vec<item::Kind>,
     pub is_cut: bool,
     pub paused: bool,
+    pub checks: Vec<crate::checks::SourceCheck>,
 }
 
 struct Everything {
@@ -48,45 +51,46 @@ fn put_together(
     }
 }
 
-async fn load(pool: &database::Pool) -> Result<(Everything, bool), database::Error> {
-    let findings = pool.read(async move |connection| {
-        let paused = database::queries::sentinel::control(connection).await?.paused();
-        Ok((sources::findings(connection).await?, paused))
-    });
+async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
+    let findings = pool.read(async move |connection| sources::findings(connection).await);
     let insights = pool.read(async move |connection| sources::insights(connection).await);
     let suggestions = pool.read(async move |connection| sources::suggestions(connection).await);
     let (findings, insights, suggestions) = tokio::join!(findings, insights, suggestions);
-    let paused = findings.as_ref().is_ok_and(|(_, paused)| *paused);
-    let everything = put_together([
-        (item::Kind::Finding, findings.map(|(loaded, _)| loaded)),
+    put_together([
+        (item::Kind::Finding, findings),
         (item::Kind::Insight, insights),
         (item::Kind::Suggestion, suggestions),
-    ])?;
-    Ok((everything, paused))
+    ])
 }
 
 pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, database::Error> {
-    let (everything, paused) = load(pool).await?;
+    let around = pool.read(async move |connection| {
+        let paused = database::queries::sentinel::control(connection).await?.paused();
+        Ok((paused, database::queries::source_checks::list(connection).await?))
+    });
+    let (everything, around) = tokio::join!(load(pool), around);
+    let (everything, (paused, checks)) = (everything?, around?);
     let rows = view::rows(everything.items);
     Ok(Inbox {
         view: view::view(&rows, query, everything.read_at),
         missing: everything.missing,
         is_cut: everything.is_cut,
         paused,
+        checks,
     })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActNow {
-    pub rows: u32,
+    pub problems: u32,
     pub is_partial: bool,
 }
 
 pub async fn count_act_now(pool: &database::Pool) -> Result<ActNow, database::Error> {
-    let (everything, _) = load(pool).await?;
+    let everything = load(pool).await?;
     let rows = view::rows(everything.items);
     Ok(ActNow {
-        rows: u32::try_from(view::act_now(&rows).len()).unwrap_or(u32::MAX),
+        problems: view::count_problems(view::act_now(&rows)),
         is_partial: !everything.missing.is_empty(),
     })
 }
@@ -105,10 +109,11 @@ async fn find(
     Ok(match id {
         item::ItemId::Finding(fingerprint) => {
             match database::queries::sentinel::get_finding(connection, fingerprint).await? {
-                Some(row) => Some((
-                    database::queries::inbox::Item::Finding(fingerprint.clone()),
-                    sources::finding_items(connection, vec![row]).await?,
-                )),
+                Some(row) => {
+                    let mut items = sources::finding_items(connection, vec![row]).await?;
+                    items.extend(sources::copies_of(connection, fingerprint).await?);
+                    Some((database::queries::inbox::Item::Finding(fingerprint.clone()), items))
+                },
                 None => None,
             }
         },
@@ -122,6 +127,10 @@ async fn find(
                     database::queries::sentinel::get_finding(connection, &fingerprint).await?
             {
                 items.extend(sources::finding_items(connection, vec![row]).await?);
+                let copies = sources::copies_of(connection, &fingerprint).await?;
+                items.extend(
+                    copies.into_iter().filter(|copy| copy.id != item::ItemId::Insight(*id)),
+                );
             }
             Some((database::queries::inbox::Item::Insight(*id), items))
         },

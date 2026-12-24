@@ -380,9 +380,9 @@ impl K8sClient {
             None => bytes::Bytes::new(),
         };
         builder.body(http_body_util::Full::new(body_bytes)).map_err(|error| {
-            crate::error::RunnerError::Http {
-                context: "build kubernetes http request",
-                message: error.to_string(),
+            crate::error::RunnerError::InvalidConfig {
+                field: "kubernetes http request",
+                reason: error.to_string(),
             }
         })
     }
@@ -802,6 +802,12 @@ async fn send_on_connection(
     request: http::Request<http_body_util::Full<bytes::Bytes>>,
 ) -> Result<(http::StatusCode, bytes::Bytes, Option<PooledConnection>), SendFailure> {
     let response = conn.sender.send_request(request).await.map_err(|error| {
+        if error.is_parse() {
+            return SendFailure::Fatal(crate::error::RunnerError::Parse {
+                context: "kubernetes api response",
+                message: error.to_string(),
+            });
+        }
         let runner_error = crate::error::RunnerError::Http {
             context: "send kubernetes api request",
             message: error.to_string(),
@@ -817,9 +823,14 @@ async fn send_on_connection(
         response.version() == http::Version::HTTP_11 && !has_connection_close(response.headers());
     let limited = http_body_util::Limited::new(response.into_body(), RESPONSE_BODY_MAX_BYTES);
     let collected = limited.collect().await.map_err(|error| {
-        SendFailure::Fatal(crate::error::RunnerError::Http {
-            context: "read kubernetes api response body",
-            message: error.to_string(),
+        let message = error.to_string();
+        SendFailure::Fatal(if error.is::<http_body_util::LengthLimitError>() {
+            crate::error::RunnerError::Parse { context: "kubernetes api response body", message }
+        } else {
+            crate::error::RunnerError::Http {
+                context: "read kubernetes api response body",
+                message,
+            }
         })
     })?;
     let body = collected.to_bytes();

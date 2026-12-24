@@ -78,6 +78,7 @@ fn proto_solution(offer: features::inbox::detail::Offer) -> crate::proto::InboxS
         scope: Some(proto_rating(offer.scope)),
         risk: Some(proto_rating(offer.risk)),
         text: Some(crate::proto::InboxText { title: offer.draft.title, body: offer.draft.body }),
+        checks: offer.checks.into_iter().map(crate::grpc::inbox::fix::proto_proposal).collect(),
     }
 }
 
@@ -144,6 +145,14 @@ fn proto_neighbour(neighbour: features::inbox::detail::Neighbour) -> crate::prot
     }
 }
 
+fn proto_same_problem(other: features::inbox::problem::Other) -> crate::proto::InboxSameProblem {
+    crate::proto::InboxSameProblem {
+        item: Some(crate::grpc::inbox::proto_ref(other.id)),
+        title: other.title,
+        is_under_way: other.is_under_way,
+    }
+}
+
 pub(in crate::grpc) fn proto_detail(
     detail: features::inbox::detail::Detail,
 ) -> crate::proto::GetInboxItemResponse {
@@ -179,5 +188,12 @@ pub(in crate::grpc) fn proto_detail(
         is_hearted: detail.is_hearted,
         previous: detail.previous.map(proto_neighbour),
         next: detail.next.map(proto_neighbour),
+        plan: detail.plan.map(crate::grpc::inbox::fix::proto_plan),
+        fix: detail.fix.map(crate::grpc::inbox::fix::proto_fix),
+        can_unmute: detail.can_unmute,
+        same_problem: detail.same_problem.into_iter().map(proto_same_problem).collect(),
+        covering_fingerprint: detail
+            .covered_by
+            .map(database::types::sentinel::SentinelFingerprint::into_string),
     }
 }

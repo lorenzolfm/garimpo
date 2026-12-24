@@ -50,14 +50,12 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "lib/components/insights/InsightCard.svelte": 3,
   "routes/+error.svelte": 1,
   "routes/+page.svelte": 1,
   "routes/MorningBriefingCards.svelte": 1,
   "routes/admin/+page.svelte": 2,
   "routes/admin/passkeys/+page.svelte": 1,
   "routes/admin/password/+page.svelte": 1,
-  "routes/insights/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
   "routes/projects/+page.svelte": 1,
 });

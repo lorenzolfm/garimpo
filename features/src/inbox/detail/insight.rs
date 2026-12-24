@@ -1,6 +1,7 @@
 const NO_GITHUB: &str = "garimpo needs its GitHub App to file issues.";
 const FILED: &str = "An issue already tracks it.";
 const DECIDED: &str = "It is dismissed or resolved.";
+const COPIED: &str = "The inbox shows its Sentinel finding instead. Start that one.";
 
 fn measured(
     insight: &database::queries::insights::Insight,
@@ -152,6 +153,7 @@ fn offers(
             scope: crate::inbox::detail::Rating::UNRATED,
             risk: crate::inbox::detail::Rating::UNRATED,
             draft: draft(None),
+            checks: Vec::new(),
         }];
     }
     let mut offers: Vec<_> = insight
@@ -167,6 +169,7 @@ fn offers(
             scope: crate::inbox::detail::Rating::of(effort(found.effort())),
             risk: crate::inbox::detail::Rating::UNRATED,
             draft: draft(Some(found)),
+            checks: Vec::new(),
         })
         .collect();
     let (recommended, chosen) = (recommended(insight), chosen(insight));
@@ -205,6 +208,9 @@ fn start(
             return crate::inbox::detail::Start::Blocked(FILED);
         },
         _ => return crate::inbox::detail::Start::Blocked(DECIDED),
+    }
+    if insight.is_copy() {
+        return crate::inbox::detail::Start::Blocked(COPIED);
     }
     if !can_file {
         return crate::inbox::detail::Start::Blocked(NO_GITHUB);
@@ -318,5 +324,6 @@ pub(super) async fn read(
         activity,
         events: events(insight),
         issue,
+        can_unmute: false,
     }))
 }

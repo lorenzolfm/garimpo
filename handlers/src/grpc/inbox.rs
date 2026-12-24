@@ -1,4 +1,5 @@
 pub(super) mod detail;
+pub(super) mod fix;
 
 const SEARCH_CHARS_MAX: usize = 200;
 const GROUP_CHARS_MAX: usize = 200;
@@ -36,6 +37,12 @@ const fn proto_state(state: features::inbox::item::State) -> crate::proto::Inbox
         features::inbox::item::State::Stopped => crate::proto::InboxState::Stopped,
         features::inbox::item::State::Resolved => crate::proto::InboxState::Resolved,
         features::inbox::item::State::Dismissed => crate::proto::InboxState::Dismissed,
+        features::inbox::item::State::GotWorse => crate::proto::InboxState::GotWorse,
+        features::inbox::item::State::NotFixed => crate::proto::InboxState::NotFixed,
+        features::inbox::item::State::CheckNow => crate::proto::InboxState::CheckNow,
+        features::inbox::item::State::CantTell => crate::proto::InboxState::CantTell,
+        features::inbox::item::State::Verifying => crate::proto::InboxState::Verifying,
+        features::inbox::item::State::Fixed => crate::proto::InboxState::Fixed,
     }
 }
 
@@ -58,6 +65,12 @@ const fn parse_state(state: crate::proto::InboxState) -> Option<features::inbox:
         crate::proto::InboxState::Stopped => Some(features::inbox::item::State::Stopped),
         crate::proto::InboxState::Resolved => Some(features::inbox::item::State::Resolved),
         crate::proto::InboxState::Dismissed => Some(features::inbox::item::State::Dismissed),
+        crate::proto::InboxState::GotWorse => Some(features::inbox::item::State::GotWorse),
+        crate::proto::InboxState::NotFixed => Some(features::inbox::item::State::NotFixed),
+        crate::proto::InboxState::CheckNow => Some(features::inbox::item::State::CheckNow),
+        crate::proto::InboxState::CantTell => Some(features::inbox::item::State::CantTell),
+        crate::proto::InboxState::Verifying => Some(features::inbox::item::State::Verifying),
+        crate::proto::InboxState::Fixed => Some(features::inbox::item::State::Fixed),
     }
 }
 
@@ -194,6 +207,22 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         reason: row.reason,
         started_at: Some(crate::grpc::timestamp(row.started_at)),
         members: row.members.into_iter().map(proto_member).collect(),
+        problems: row.problems,
+    }
+}
+
+fn proto_check(check: features::checks::SourceCheck) -> crate::proto::InboxCheck {
+    let source = match check.source {
+        database::types::inbox::CheckSource::Sentinel => crate::proto::InboxCheckSource::Sentinel,
+        database::types::inbox::CheckSource::Insights => crate::proto::InboxCheckSource::Insights,
+    };
+    crate::proto::InboxCheck {
+        source: source.into(),
+        checked_at: check.checked_at.map(crate::grpc::timestamp),
+        failure: check.failure.map(|failure| crate::proto::InboxCheckFailure {
+            since: Some(crate::grpc::timestamp(failure.since)),
+            error: failure.error.to_string(),
+        }),
     }
 }
 
@@ -227,5 +256,6 @@ pub(super) fn proto_inbox(inbox: features::inbox::Inbox) -> crate::proto::ListIn
         missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),
         is_cut: inbox.is_cut,
         sentinel_paused: inbox.paused,
+        checks: inbox.checks.into_iter().map(proto_check).collect(),
     }
 }

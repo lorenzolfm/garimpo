@@ -236,6 +236,10 @@ async fn serve(
             github_client.clone(),
         )),
     };
+    let cron_integrations = std::sync::Arc::new(features::integrations::Source {
+        configs: std::sync::Arc::clone(&integration_source.configs),
+        reader: std::sync::Arc::clone(&integration_source.reader),
+    });
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -356,6 +360,10 @@ async fn serve(
         let cloned = std::sync::Arc::clone(client);
         let lister: std::sync::Arc<dyn features::pull_request_sync::PullRequestLister> = cloned;
         lister
+    });
+    let cron_signals = Some(garimpo::cron::Signals {
+        cipher: std::sync::Arc::clone(&cipher),
+        reader: grafana_connector.clone(),
     });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
@@ -587,6 +595,8 @@ async fn serve(
                 database: databases.crons.clone(),
                 github: github_client.clone(),
                 sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
+                signals: cron_signals,
+                integrations: Some(cron_integrations),
             },
             draining.clone(),
         );

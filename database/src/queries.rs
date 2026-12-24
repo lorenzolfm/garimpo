@@ -25,11 +25,13 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod fixes;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod inbox;
 pub mod insights;
 pub mod integration_reads;
+pub mod job_log_reads;
 pub mod job_resources;
 pub mod key_checks;
 pub mod loops;
@@ -46,11 +48,13 @@ pub mod performance;
 pub mod placement;
 pub mod projects;
 pub mod pull_requests;
+pub mod reviews;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
 pub mod sentinel_learning;
 pub mod signal_queries;
+pub mod source_checks;
 pub mod suggestions;
 pub mod tours;
 
@@ -253,6 +257,16 @@ pub(crate) mod sql_functions {
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Timestamptz,
         ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "starts_with"]
+        fn insight_fingerprint_starts_with(
+            fingerprint: diesel::sql_types::Nullable<
+                crate::schema::sql_types::InsightFingerprint,
+            >,
+            prefix: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
     }
 
     diesel::define_sql_function! {

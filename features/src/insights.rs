@@ -95,6 +95,15 @@ impl std::fmt::Display for IssueOpenError {
 
 impl std::error::Error for IssueOpenError {}
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IssueAnswer<'a> {
+    Comment(&'a str),
+    Reopen,
+}
+
+pub type Answering<'a> =
+    std::pin::Pin<Box<dyn Future<Output = Result<(), IssueOpenError>> + Send + 'a>>;
+
 pub trait IssueOpener: Send + Sync + 'static {
     fn details_base_url(&self) -> Option<&str> {
         None
@@ -109,6 +118,15 @@ pub trait IssueOpener: Send + Sync + 'static {
         body: &'a str,
         labels: &'a [String],
     ) -> std::pin::Pin<Box<dyn Future<Output = Result<OpenedIssue, IssueOpenError>> + Send + 'a>>;
+
+    fn answer_issue<'a>(
+        &'a self,
+        owner: &'a database::types::GithubLogin,
+        repo: &'a database::types::GithubRepoName,
+        installation_id: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: IssueAnswer<'a>,
+    ) -> Answering<'a>;
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -755,6 +773,9 @@ pub async fn handoff(
                 loaded.insight.lifecycle,
                 database::types::insights::InsightLifecycle::Open { github_issue_number: None }
             ) {
+                return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
+            }
+            if loaded.insight.is_copy() {
                 return Ok(Err(HandoffInsightOutcome::NotOpenOrAlreadyFiled));
             }
             let options = loaded.insight.options.as_slice();

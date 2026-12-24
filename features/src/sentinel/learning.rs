@@ -280,10 +280,16 @@ async fn load_opinions(
     for row in rows {
         let Ok(finding) = crate::sentinel::reconstruct_finding(&row) else { continue };
         let Some(deeds) = given.get(&row.fingerprint) else { continue };
-        let archived = deeds.iter().find_map(|done| match done.deed {
-            database::queries::inbox::Deed::Archive(reason) => Some((view(reason), done.at)),
-            _ => None,
-        });
+        let archived = deeds
+            .iter()
+            .find_map(|done| match done.deed {
+                database::queries::inbox::Deed::Archive(reason) => {
+                    Some(Some((view(reason), done.at)))
+                },
+                database::queries::inbox::Deed::Unmute => Some(None),
+                _ => None,
+            })
+            .flatten();
         let liked =
             crate::inbox::deeds::hearted_at(deeds).map(|at| (sentinel::learn::View::Useful, at));
         opinions.extend(archived.into_iter().chain(liked).map(|(view, at)| {
@@ -341,7 +347,7 @@ fn to_records(
             let acted_at = since
                 .iter()
                 .filter(|step| {
-                    step.kind == mute
+                    (step.kind == mute && refused)
                         || step.status == database::types::sentinel::SentinelActionStatus::Succeeded
                 })
                 .filter_map(|step| step.completed_at)
@@ -404,6 +410,20 @@ async fn load_pasts(
             .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32"));
         daily.entry(row.fingerprint).or_default().push((row.day, count));
     }
+    let checked: std::collections::BTreeMap<_, _> =
+        database::queries::fixes::latest(connection, database::queries::inbox::Kind::Finding)
+            .await?
+            .into_iter()
+            .filter_map(|watch| {
+                let verdict = crate::fixes::verdict_from_db(watch.verdict()?);
+                let at = watch.merge.as_ref().map_or(watch.started_at, |merge| merge.at);
+                match watch.item {
+                    database::queries::inbox::Item::Finding(id) => Some((id, (at, verdict))),
+                    database::queries::inbox::Item::Insight(_)
+                    | database::queries::inbox::Item::Suggestion(_) => None,
+                }
+            })
+            .collect();
     let ended: std::collections::BTreeSet<_> =
         fixed_at.keys().chain(not_planned.keys()).copied().collect();
     Ok(ended
@@ -424,7 +444,12 @@ async fn load_pasts(
                     within((fixed + day).date(), (fixed + days).date()),
                 )
             });
+            let checked = checked.get(fingerprint).and_then(|(at, verdict)| {
+                completed_at.filter(|fixed| *at >= *fixed - time::Duration::DAY)?;
+                Some(*verdict)
+            });
             Some(sentinel::learn::Past {
+                checked,
                 fingerprint: finding.fingerprint(),
                 severity: finding.severity(),
                 title: finding.title().to_owned(),

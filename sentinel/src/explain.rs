@@ -58,6 +58,11 @@ much it helps, scope is how much changes, and risk is how likely it breaks somet
 - \"where_to_look\", \"what_to_change\", \"how_to_know_it_worked\" and \
 \"what_not_to_touch\": plain instructions, at most 1000 characters each.
 - \"evidence\": the ids of the evidence that the solution rests on.
+- \"checks\": at most three extra measurements that show after the deploy if it worked, or an \
+empty list. garimpo measures the finding itself again anyway. Each has \"title\", \"source\" \
+(\"metrics\", \"logs\" or \"database\"), \"query\" (one read-only PromQL, LogQL or SQL query \
+that gives one number), \"comparison\" (\">\", \">=\", \"<\" or \"<=\") and \
+\"threshold\": it is still a problem while the value compares so with the threshold.
 
 Every \"evidence\" list holds one to six ids from \"evidence_to_cite\". An answer that cites \
 anything else is thrown away whole.
@@ -616,7 +621,7 @@ fn strip_ascii_prefix<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
     head.eq_ignore_ascii_case(prefix).then(|| &text[prefix.len()..])
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Explanation {
     claims: Vec<crate::solution::Claim>,
     suspected_component: String,

@@ -2,6 +2,8 @@ mod finding;
 mod insight;
 mod suggestion;
 
+pub(crate) const PAUSED: &str = "Sentinel is paused. Resume it before you start.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Source {
     pub id: String,
@@ -32,7 +34,7 @@ impl Rating {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Offer {
     pub option: usize,
     pub title: String,
@@ -41,6 +43,7 @@ pub struct Offer {
     pub scope: Rating,
     pub risk: Rating,
     pub draft: crate::loops::brief::Draft,
+    pub checks: Vec<sentinel::check::Proposal>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,7 +114,7 @@ impl Actor {
 }
 
 impl Event {
-    fn new(at: time::OffsetDateTime, title: impl Into<String>) -> Self {
+    pub(crate) fn new(at: time::OffsetDateTime, title: impl Into<String>) -> Self {
         Self {
             at,
             title: title.into(),
@@ -127,7 +130,7 @@ impl Event {
         self
     }
 
-    fn url(mut self, url: Option<String>) -> Self {
+    pub(crate) fn url(mut self, url: Option<String>) -> Self {
         self.url = url;
         self
     }
@@ -146,6 +149,7 @@ struct Found {
     activity: String,
     events: Vec<Event>,
     issue: Option<Issue>,
+    can_unmute: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,11 +176,16 @@ pub struct Detail {
     pub chosen: Option<usize>,
     pub origin: Origin,
     pub start: Start,
+    pub plan: Option<sentinel::check::Plan>,
+    pub fix: Option<crate::fixes::view::Fix>,
     pub chart: Option<Chart>,
     pub activity: String,
     pub events: Vec<Event>,
     pub people: std::collections::BTreeMap<database::types::AdminUserId, String>,
     pub is_hearted: bool,
+    pub can_unmute: bool,
+    pub same_problem: Vec<crate::inbox::problem::Other>,
+    pub covered_by: Option<database::types::sentinel::SentinelFingerprint>,
     pub previous: Option<Neighbour>,
     pub next: Option<Neighbour>,
 }
@@ -203,7 +212,12 @@ pub enum GetOutcome {
 struct Read {
     item: crate::inbox::item::Item,
     found: Found,
+    plan: Option<sentinel::check::Plan>,
+    fix: Option<crate::fixes::view::Fix>,
+    is_again: bool,
     is_hearted: bool,
+    same_problem: Vec<crate::inbox::problem::Other>,
+    covered_by: Option<database::types::sentinel::SentinelFingerprint>,
     emails: Vec<(database::types::AdminUserId, database::queries::admin_users::StoredEmail)>,
 }
 
@@ -216,6 +230,7 @@ fn done(done: database::queries::inbox::Done) -> Event {
         database::queries::inbox::Deed::Heart => "Marked as useful".to_owned(),
         database::queries::inbox::Deed::Unheart => "No longer marked as useful".to_owned(),
         database::queries::inbox::Deed::Snooze => "Snoozed".to_owned(),
+        database::queries::inbox::Deed::Unmute => "Unmuted".to_owned(),
     };
     Event {
         text: done.note.map(|note| (*note).to_owned()),
@@ -233,6 +248,61 @@ fn regraded(regrade: &database::queries::inbox::Regrade) -> Event {
         None => format!("Graded by the rules again: {ruled}"),
     };
     Event { actor: Actor::Person(regrade.admin), ..Event::new(regrade.chosen_at, title) }
+}
+
+fn starts_again(
+    found: &Found,
+    fix: Option<&crate::fixes::view::Fix>,
+    around: Around<'_>,
+) -> Option<Start> {
+    let fix = fix.filter(|fix| fix.can_reopen && around.can_file)?;
+    if !matches!(found.start, Start::Blocked(_)) {
+        return None;
+    }
+    let (repository, issue_number) = (fix.repository.clone()?, fix.issue_number?);
+    Some(Start::Ready(Box::new(Ready {
+        verb: crate::sentinel::filing::Verb::Reopen,
+        repository,
+        issue_number: Some(u64::from(issue_number.unsigned_abs())),
+        labels: Vec::new(),
+        ending: String::new(),
+        digest: None,
+        fixed_text: None,
+        warning: None,
+    })))
+}
+
+fn leave_out(found: &mut Found, tried: &[crate::fixes::view::Tried]) {
+    let is_new = |offer: &Offer| {
+        !tried.iter().any(|tried| {
+            tried.verdict != sentinel::check::Verdict::CantTell
+                && tried.solution.as_deref() == Some(offer.title.as_str())
+        })
+    };
+    if found.offers.iter().any(is_new) {
+        found.offers.retain(is_new);
+    }
+    let is_offered = found.offers.iter().any(|offer| offer.option == found.recommended);
+    if let Some(first) = found.offers.first().filter(|_| !is_offered) {
+        found.recommended = first.option;
+    }
+}
+
+fn starts_work(start: &Start) -> bool {
+    matches!(
+        start,
+        Start::Ready(ready) if matches!(
+            ready.verb,
+            crate::sentinel::filing::Verb::Open | crate::sentinel::filing::Verb::Reopen
+        )
+    )
+}
+
+fn is_quiet(start: &Start) -> bool {
+    matches!(
+        start,
+        Start::Ready(ready) if matches!(ready.verb, crate::sentinel::filing::Verb::Quiet { .. })
+    )
 }
 
 fn pull_request(
@@ -261,6 +331,8 @@ async fn read(
     let Some((stored, items)) = crate::inbox::find(connection, id).await? else {
         return Ok(None);
     };
+    let same_problem = crate::inbox::problem::others_among(connection, &items, id).await?;
+    let covered_by = crate::inbox::problem::covered_by(&items, id);
     let Some(crate::inbox::Picked { item, .. }) = crate::inbox::pick(items, id) else {
         return Ok(None);
     };
@@ -287,6 +359,43 @@ async fn read(
                 .await?;
         found.events.extend(closing.iter().flat_map(|closing| pull_request(closing, repository)));
     }
+    let link = crate::fixes::view::link(around.base_url, id);
+    let history =
+        crate::fixes::view::history(connection, &stored, link.as_deref(), around.config).await?;
+    let merged: Vec<String> = history.events.iter().filter_map(|event| event.url.clone()).collect();
+    found.events.retain(|event| {
+        let is_merge = event.title.ends_with("was merged");
+        !(is_merge && event.url.as_ref().is_some_and(|url| merged.contains(url)))
+    });
+    found.events.extend(history.events);
+    leave_out(&mut found, &history.tried);
+    if let Some(tried) = &history.prompt {
+        for offer in &mut found.offers {
+            offer.draft.body = format!("{}\n\n{tried}", offer.draft.body);
+        }
+    }
+    let again = starts_again(&found, history.fix.as_ref(), around);
+    let is_paused = again.is_some() && crate::fixes::is_paused(connection, &stored).await?;
+    let again = again.map(|again| if is_paused { Start::Blocked(PAUSED) } else { again });
+    let mut is_again = again.is_some() && !is_paused;
+    if let Some(again) = again {
+        found.start = again;
+    }
+    let is_started_elsewhere = same_problem.iter().any(|other| other.is_under_way);
+    if starts_work(&found.start) && is_started_elsewhere {
+        found.start = Start::Blocked(crate::inbox::problem::STARTED);
+        is_again = false;
+    }
+    let fix = history.fix.map(|fix| crate::fixes::view::Fix {
+        can_reopen: fix.can_reopen && !is_started_elsewhere,
+        ..fix
+    });
+    let plan = if matches!(found.start, Start::Ready(_)) && !is_quiet(&found.start) {
+        let config = around.config.map(std::sync::Arc::as_ref);
+        crate::fixes::plan::default_plan(connection, config, &stored).await?
+    } else {
+        None
+    };
     found.events.sort_by_key(|event| event.at);
     let people: std::collections::BTreeSet<_> =
         found.events.iter().filter_map(|event| event.actor.admin()).collect();
@@ -294,7 +403,37 @@ async fn read(
     for id in people {
         emails.push((id, database::queries::admin_users::email(connection, id).await?));
     }
-    Ok(Some(Read { item, found, is_hearted, emails }))
+    Ok(Some(Read {
+        item,
+        found,
+        plan,
+        fix,
+        is_again,
+        is_hearted,
+        same_problem,
+        covered_by,
+        emails,
+    }))
+}
+
+pub(crate) async fn plan_of(
+    pool: &database::Pool,
+    around: Around<'_>,
+    id: crate::inbox::item::ItemId,
+) -> Result<Option<(Option<sentinel::check::Plan>, bool)>, database::Error> {
+    let shared = (around.config.cloned(), around.base_url.map(str::to_owned), around.can_file);
+    let read = pool
+        .read(async move |connection| {
+            let (config, base_url, can_file) = &shared;
+            let around = Around {
+                config: config.as_ref(),
+                base_url: base_url.as_deref(),
+                can_file: *can_file,
+            };
+            read(connection, &id, around).await
+        })
+        .await?;
+    Ok(read.map(|read| (read.plan, read.is_again)))
 }
 
 fn neighbours(
@@ -328,11 +467,13 @@ pub async fn get<C: seal::Open>(
         read(connection, &wanted, around).await
     });
     let (detail, inbox) = tokio::join!(detail, crate::inbox::load(pool));
-    let Some(Read { item, found, is_hearted, emails }) = detail? else {
+    let Some(read) = detail? else {
         return Ok(GetOutcome::NotFound);
     };
+    let Read { item, found, plan, fix, is_again: _, is_hearted, same_problem, covered_by, emails } =
+        read;
     let (previous, next) = match inbox {
-        Ok((everything, _)) => neighbours(&crate::inbox::view::rows(everything.items), &id),
+        Ok(everything) => neighbours(&crate::inbox::view::rows(everything.items), &id),
         Err(error) => {
             tracing::warn!(%error, "an inbox item is shown without its neighbours");
             (None, None)
@@ -360,11 +501,16 @@ pub async fn get<C: seal::Open>(
         chosen: found.chosen,
         origin: found.origin,
         start: found.start,
+        plan,
+        fix,
         chart: found.chart,
         activity: found.activity,
         events: found.events,
         people,
         is_hearted,
+        can_unmute: found.can_unmute,
+        same_problem,
+        covered_by,
         previous,
         next,
     })))

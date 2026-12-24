@@ -842,7 +842,7 @@ pub struct Claim {
     pub now: time::OffsetDateTime,
     pub messages: Vec<Claimed>,
     pub expired: Vec<Expired>,
-    pub buried: usize,
+    pub buried: Vec<Address>,
     pub released: usize,
     pub purged: usize,
     pub next_due: Option<time::OffsetDateTime>,
@@ -851,7 +851,7 @@ pub struct Claim {
 impl Claim {
     #[must_use]
     pub fn swept_a_full_batch(&self) -> bool {
-        self.buried == usize::from(BURIED_MAX.get())
+        self.buried.len() == usize::from(BURIED_MAX.get())
             || self.released == usize::from(RELEASED_MAX.get())
             || self.expired.len() == usize::from(EXPIRED_MAX.get())
             || self.purged == usize::from(PURGED_MAX.get())
@@ -1027,8 +1027,8 @@ pub async fn claim(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(last_error),
             ));
-            let expired_rows: Vec<ExpiredRow> = end
-                .returning(ExpiredRow::as_returning())
+            let expired_rows: Vec<EndedRow> = end
+                .returning(EndedRow::as_returning())
                 .get_at_most(connection, EXPIRED_MAX.get())
                 .await?;
             assert_eq!(
@@ -1038,14 +1038,14 @@ pub async fn claim(
                 expired_rows.len(),
                 ids.len()
             );
-            let expired = expired_rows.into_iter().map(|ExpiredRow { id, address }| Expired {
+            let expired = expired_rows.into_iter().map(|EndedRow { id, address }| Expired {
                 id,
                 address: named(id, &address, addresses),
             });
             expired.collect()
         }
     };
-    let buried = {
+    let buried: Vec<_> = {
         let ids: Vec<MessageId> = crate::schema::outbox::table
             .select(crate::schema::outbox::id)
             .filter(live())
@@ -1062,7 +1062,7 @@ pub async fn claim(
             .load_up_to(connection, BURIED_MAX)
             .await?;
         if ids.is_empty() {
-            0
+            Vec::new()
         } else {
             let error = OutboxError::cut(
                 "the claim of its last try lapsed, as its worker died or ran past it",
@@ -1075,9 +1075,21 @@ pub async fn claim(
                 crate::schema::outbox::claim.eq(None::<crate::types::Uuidv7>),
                 crate::schema::outbox::last_error.eq(Some(error)),
             ));
-            let updated = bury.execute_at_most(connection, usize::from(BURIED_MAX.get())).await?;
-            assert_eq!(updated, ids.len(), "buried {updated} of {} locked", ids.len());
-            updated
+            let buried_rows: Vec<EndedRow> = bury
+                .returning(EndedRow::as_returning())
+                .get_at_most(connection, BURIED_MAX.get())
+                .await?;
+            assert_eq!(
+                buried_rows.len(),
+                ids.len(),
+                "buried {} of {} locked",
+                buried_rows.len(),
+                ids.len()
+            );
+            let buried = buried_rows
+                .into_iter()
+                .map(|EndedRow { id, address }| named(id, &address, addresses));
+            buried.collect()
         }
     };
     let released = {
@@ -1375,7 +1387,7 @@ pub async fn claim(
     };
     assert!(messages.len() <= requested, "{} claimed of {requested} requested", messages.len());
     assert!(expired.len() <= usize::from(EXPIRED_MAX.get()), "{} expired", expired.len());
-    assert!(buried <= usize::from(BURIED_MAX.get()), "{buried} buried");
+    assert!(buried.len() <= usize::from(BURIED_MAX.get()), "{} buried", buried.len());
     assert!(released <= usize::from(RELEASED_MAX.get()), "{released} released");
     assert!(purged <= usize::from(PURGED_MAX.get()), "{purged} purged");
     if let Some(at) = next_due {
@@ -1435,7 +1447,7 @@ struct HeldAddress {
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
 #[diesel(table_name = crate::schema::outbox)]
-struct ExpiredRow {
+struct EndedRow {
     id: MessageId,
     address: AddressText,
 }

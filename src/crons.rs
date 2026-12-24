@@ -79,57 +79,98 @@ pub const ARTIFACT_RETENTION: crate::cron::Cron = crate::cron::Cron::new(
 pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     "reflect-insights",
     std::time::Duration::from_mins(5),
-    std::time::Duration::from_secs(60),
-    database::Budget::of(3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX),
+    std::time::Duration::from_mins(4),
+    database::Budget::of(
+        3 + features::insights::suggest::SWEEP_ALL_TRANSACTIONS_MAX
+            + features::analyses::reflect::TRANSACTIONS_MAX,
+    ),
     |context, _stop| {
         Box::pin(async move {
-            let fetcher: Option<&dyn features::insights::IssueStatusFetcher> =
-                match context.github.as_deref() {
-                    Some(client) => Some(client),
-                    None => None,
-                };
-            let summary =
-                features::insights::reflect_once(&context.database.pool(), fetcher).await?;
-            let swept = features::insights::suggest::sweep_all_projects(
-                &context.database.pool(),
-                features::insights::BaselineDays::DEFAULT,
-            )
-            .await?;
-            if summary.started_tracking > 0
-                || summary.evaluated > 0
-                || summary.rechecked > 0
-                || summary.fetch_errors > 0
-                || swept.created > 0
-                || swept.updated > 0
-            {
-                tracing::info!(
-                    started_tracking = summary.started_tracking,
-                    evaluated = summary.evaluated,
-                    rechecked = summary.rechecked,
-                    regressed = summary.regressed,
-                    fetch_errors = summary.fetch_errors,
-                    suggestions_created = swept.created,
-                    suggestions_updated = swept.updated,
-                    "reflected and swept insights"
-                );
-            }
+            let on_ci = reflect_on_ci(&context).await;
+            let on_analyst = reflect_on_analyst(&context).await;
+            on_ci?;
+            on_analyst?;
             Ok(crate::cron::JobEnd::Finished)
         })
     },
 );
 
+fn issue_fetcher(
+    context: &crate::cron::Context,
+) -> Option<&dyn features::insights::IssueStatusFetcher> {
+    match context.github.as_deref() {
+        Some(client) => Some(client),
+        None => None,
+    }
+}
+
+async fn reflect_on_ci(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
+    let pool = context.database.pool();
+    let reflected = features::insights::reflect_once(&pool, issue_fetcher(context)).await;
+    let swept = features::insights::suggest::sweep_all_projects(
+        &pool,
+        features::insights::BaselineDays::DEFAULT,
+    )
+    .await?;
+    let summary = reflected?;
+    if summary.started_tracking > 0
+        || summary.evaluated > 0
+        || summary.rechecked > 0
+        || summary.fetch_errors > 0
+        || swept.created > 0
+        || swept.updated > 0
+    {
+        tracing::info!(
+            started_tracking = summary.started_tracking,
+            evaluated = summary.evaluated,
+            rechecked = summary.rechecked,
+            regressed = summary.regressed,
+            fetch_errors = summary.fetch_errors,
+            suggestions_created = swept.created,
+            suggestions_updated = swept.updated,
+            "reflected and swept insights"
+        );
+    }
+    Ok(())
+}
+
+async fn reflect_on_analyst(context: &crate::cron::Context) -> Result<(), crate::cron::Error> {
+    let Some(crate::cron::Signals { cipher, reader }) = &context.signals else {
+        return Ok(());
+    };
+    let pool = context.database.pool();
+    let garimpo = features::signals::Garimpo { pool: &pool, cipher, reader: reader.as_ref() };
+    let reflected =
+        features::analyses::reflect::reflect_once(garimpo, issue_fetcher(context)).await?;
+    if reflected != features::analyses::reflect::Reflected::default() {
+        tracing::info!(
+            closed = reflected.closed,
+            measured = reflected.measured,
+            postponed = reflected.postponed,
+            errors = reflected.errors,
+            "reflected on the insights of the analyst"
+        );
+    }
+    Ok(())
+}
+
 const SENTINEL_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
 
+const SENTINEL_SWEEP_REMEMBERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(15);
+
+const SENTINEL_SWEEP_TIMEOUT: std::time::Duration =
+    crate::sentinel::service::SWEEP_TIMEOUT.checked_add(SENTINEL_SWEEP_REMEMBERED_WITHIN).unwrap();
+
 const _: () = assert!(
-    crate::sentinel::service::SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
+    SENTINEL_SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
     "a sweep ends before the next one is due"
 );
 
 pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
     SENTINEL_SWEEP_EVERY,
-    crate::sentinel::service::SWEEP_TIMEOUT,
-    database::Budget::of(6),
+    SENTINEL_SWEEP_TIMEOUT,
+    database::Budget::of(7),
     |context, _stop| {
         Box::pin(async move {
             let Some(runtime) = context.sentinel else {
@@ -264,7 +305,41 @@ pub const TRACK_SUGGESTIONS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
+pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
+    "check-fixes",
+    std::time::Duration::from_mins(1),
+    features::fixes::watch::LOOK_TIME_MAX,
+    database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX),
+    |context, stop| {
+        Box::pin(async move {
+            let pool = context.database.pool();
+            let runtime = context.sentinel.as_deref();
+            let sources = features::fixes::Sources {
+                pool: &pool,
+                config: runtime.and_then(crate::sentinel::service::SentinelRuntime::config),
+                eyes: runtime.map(|runtime| -> &dyn features::fixes::Eyes { runtime }),
+                github: context
+                    .github
+                    .as_deref()
+                    .map(|client| -> &dyn features::fixes::GitHub { client }),
+                signals: runtime.map(|runtime| runtime.signals(&pool)),
+                integrations: context.integrations.as_deref().map(|source| source.on(&pool)),
+            };
+            let looked = features::fixes::watch::look_at_due(sources, || stop.is_closed()).await?;
+            if looked.looked_at > 0 {
+                tracing::info!(
+                    looked_at = looked.looked_at,
+                    judged = looked.judged,
+                    errors = looked.errors,
+                    "checked the fixes that were due"
+                );
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -276,6 +351,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
         PRUNE_WEBHOOK_PAYLOADS,
         ENQUEUE_ANALYSES,
         TRACK_SUGGESTIONS,
+        CHECK_FIXES,
     ]
 }
 

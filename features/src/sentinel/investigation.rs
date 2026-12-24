@@ -1,4 +1,4 @@
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Investigation {
     pub analysis: database::types::Uuidv7,
     pub finished_at: time::OffsetDateTime,
@@ -137,13 +137,17 @@ fn measured(evidence: &database::queries::analyses::Evidence) -> String {
         .as_ref()
         .filter(|series| series.as_str() != "{}")
         .map_or_else(String::new, |series| format!(" of {}", series.as_str()));
+    let query = match evidence.kind {
+        database::types::observability::ProjectProbeKind::Logs => "a log query that is in garimpo",
+        database::types::observability::ProjectProbeKind::Metrics
+        | database::types::observability::ProjectProbeKind::Traces => evidence.query.as_str(),
+    };
     format!(
-        "{}{series} is {} between {} and {} in {}",
+        "{}{series} is {} between {} and {} in {query}",
         evidence.measure.label(),
         sentinel::config::format_value(evidence.observed_value),
         sentinel::render::when(evidence.window_start),
         sentinel::render::when(evidence.window_end),
-        evidence.query.as_str(),
     )
 }
 

@@ -2,6 +2,7 @@
   import { enhance, type SubmitFunction } from "$app/forms";
   import {
     Button,
+    CheckboxInput,
     CopyButton,
     HiddenInput,
     StatusBadge,
@@ -18,6 +19,8 @@
     type SolutionView,
     type TagName,
   } from "$lib/inbox-item";
+  import { CHECK_SOURCES, limitText, type PlanEdit } from "$lib/fix-check";
+  import { labelIn } from "$lib/inbox";
   import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
 
   export interface PromptDraft {
@@ -36,6 +39,7 @@
     isPending: boolean;
     version: string | null;
     problem: string | null;
+    plan: PlanEdit | null;
     onedit: (change: Partial<PromptDraft>) => void;
     onreset: () => void;
     onstart: SubmitFunction;
@@ -52,6 +56,7 @@
     isPending,
     version,
     problem,
+    plan,
     onedit,
     onreset,
     onstart,
@@ -59,7 +64,16 @@
 
   const uid = $props.id();
   let isEditing = $state(false);
+  let leftOut = $state<number[]>([]);
 
+  const sentPlan = $derived(
+    plan === null
+      ? null
+      : JSON.stringify({
+          ...plan,
+          added: [...plan.added, ...solution.checks.filter((_, at) => !leftOut.includes(at))],
+        }),
+  );
   const letter = $derived(solutionLetter(index));
   const fixed = $derived(ready?.fixedText ?? null);
   const withTitle = $derived(fixed === null && hasTitle(ready));
@@ -116,6 +130,7 @@
     <HiddenInput name="option" value={String(solution.option)} />
     <HiddenInput name="solution" value={solution.title} />
     {#if ready?.digest}<HiddenInput name="digest" value={ready.digest} />{/if}
+    {#if sentPlan !== null}<HiddenInput name="plan" value={sentPlan} />{/if}
     {#if version}<HiddenInput name="version" value={version} />{/if}
     {#if isEditing && fixed === null}
       {#if withTitle}
@@ -158,6 +173,22 @@
         <summary class="cursor-pointer py-1">garimpo adds this at the end</summary>
         <pre class="mt-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{ready.ending}</pre>
       </details>
+    {/if}
+    {#if plan !== null && solution.checks.length > 0}
+      <fieldset class="space-y-2">
+        <legend class="text-sm font-medium">This solution also wants to check</legend>
+        {#each solution.checks as check, at}
+          <CheckboxInput
+            label={`${check.title}: a problem while ${limitText(check)}`}
+            description={`${labelIn(CHECK_SOURCES, check.source)}: ${check.query}`}
+            checked={!leftOut.includes(at)}
+            onchange={() =>
+              (leftOut = leftOut.includes(at)
+                ? leftOut.filter((other) => other !== at)
+                : [...leftOut, at])}
+          />
+        {/each}
+      </fieldset>
     {/if}
     {#if problem}<p class="text-sm text-status-warning-text">{problem}</p>{/if}
     <div class="flex flex-wrap items-center gap-2">

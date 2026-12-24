@@ -145,6 +145,7 @@ pub struct TrackedFinding {
     pub mute_reason: Option<String>,
     pub snoozed_until: Option<time::OffsetDateTime>,
     pub waiting: Option<SuggestionKind>,
+    pub past: crate::grade::Past,
 }
 
 impl TrackedFinding {
@@ -186,11 +187,12 @@ pub struct QuietItem<'p> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlanItem<'p> {
     pub finding: &'p crate::finding::Finding,
+    pub grade: crate::grade::Grade,
     pub decision: Decision<'p>,
     pub waiting: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Tally {
     pub opened: u32,
     pub commented: u32,
@@ -271,18 +273,6 @@ pub fn plan_with_history<'p>(
     let History { tracked, unswept_probes, suggested } = history;
     let mut budget = crate::budget::Budget::new(config.policy().limits(), suggested, now);
     let suggested_last_day = budget.day_used();
-    let mut order: Vec<&crate::finding::Finding> = findings.iter().collect();
-    order.sort_by(|left, right| {
-        right.severity.cmp(&left.severity).then_with(|| left.fingerprint.cmp(&right.fingerprint))
-    });
-    let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
-        std::collections::BTreeSet::new();
-    order.retain(|finding| seen.insert(finding.fingerprint));
-    let ledger_index = if order.is_empty() && tracked.is_empty() {
-        std::collections::HashMap::new()
-    } else {
-        crate::ledger::index_best(ledger)
-    };
     let mut tracked_by_fingerprint: std::collections::HashMap<
         crate::fingerprint::Fingerprint,
         &'p TrackedFinding,
@@ -290,17 +280,38 @@ pub fn plan_with_history<'p>(
     for item in tracked {
         tracked_by_fingerprint.entry(item.fingerprint).or_insert(item);
     }
+    let mut order: Vec<(crate::grade::Grade, &crate::finding::Finding)> = findings
+        .iter()
+        .map(|finding| {
+            let known = tracked_by_fingerprint.get(&finding.fingerprint);
+            let past = known.map_or_else(crate::grade::Past::default, |item| item.past);
+            (past.grade_now(finding, now), finding)
+        })
+        .collect();
+    order.sort_by(|(left_grade, left), (right_grade, right)| {
+        (right_grade.cmp(left_grade))
+            .then_with(|| right.severity.cmp(&left.severity))
+            .then_with(|| left.fingerprint.cmp(&right.fingerprint))
+    });
+    let mut seen: std::collections::BTreeSet<crate::fingerprint::Fingerprint> =
+        std::collections::BTreeSet::new();
+    order.retain(|(_, finding)| seen.insert(finding.fingerprint));
+    let ledger_index = if order.is_empty() && tracked.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        crate::ledger::index_best(ledger)
+    };
     let mut items = Vec::with_capacity(order.len());
-    for finding in order {
+    for (grade, finding) in order {
         let known = tracked_by_fingerprint.get(&finding.fingerprint).copied();
         let entry = ledger_index.get(&finding.fingerprint).copied();
         let decision = decide(finding, known, entry, config, now);
         let Some(kind) = decision.suggestion() else {
-            items.push(PlanItem { finding, decision, waiting: false });
+            items.push(PlanItem { finding, grade, decision, waiting: false });
             continue;
         };
         if known.is_some_and(|item| item.waiting == Some(kind)) {
-            items.push(PlanItem { finding, decision, waiting: true });
+            items.push(PlanItem { finding, grade, decision, waiting: true });
             continue;
         }
         let repo = match &decision {
@@ -310,11 +321,11 @@ pub fn plan_with_history<'p>(
                 unreachable!("only an open, a comment or a reopen is a suggestion")
             },
         };
-        let decision = match budget.try_spend(repo) {
+        let decision = match budget.try_spend(repo, crate::budget::Urgency::of(Some(grade))) {
             Ok(()) => decision,
             Err(hold) => Decision::Held(hold),
         };
-        items.push(PlanItem { finding, decision, waiting: false });
+        items.push(PlanItem { finding, grade, decision, waiting: false });
     }
 
     let unswept: std::collections::BTreeSet<&crate::config::ProbeName> =
@@ -346,7 +357,11 @@ pub fn plan_with_history<'p>(
             continue;
         }
         let waiting = item.waiting == Some(SuggestionKind::Quiet);
-        let spent = if waiting { Ok(()) } else { budget.try_spend(&entry.repo) };
+        let spent = if waiting {
+            Ok(())
+        } else {
+            budget.try_spend(&entry.repo, crate::budget::Urgency::Normal)
+        };
         let decision = match spent {
             Ok(()) => QuietDecision::Quiet { entry, close: config.policy().close_on_quiet() },
             Err(hold) => QuietDecision::Held(hold),

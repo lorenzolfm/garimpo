@@ -41,6 +41,10 @@ impl Tray {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
+    GotWorse,
+    NotFixed,
+    CheckNow,
+    CantTell,
     ReadyForReview,
     Suggested,
     Held,
@@ -49,6 +53,8 @@ pub enum State {
     Filed,
     InProgress,
     Measuring,
+    Verifying,
+    Fixed,
     Snoozed,
     Muted,
     Closed,
@@ -61,31 +67,49 @@ impl State {
     #[must_use]
     pub const fn tray(self) -> Tray {
         match self {
-            Self::ReadyForReview | Self::Suggested | Self::Held | Self::Reflect => Tray::NeedsYou,
-            Self::Filing | Self::Filed | Self::InProgress | Self::Measuring => Tray::InFlight,
-            Self::Snoozed => Tray::Snoozed,
-            Self::Muted | Self::Closed | Self::Stopped | Self::Resolved | Self::Dismissed => {
-                Tray::Done
+            Self::GotWorse
+            | Self::NotFixed
+            | Self::CheckNow
+            | Self::CantTell
+            | Self::ReadyForReview
+            | Self::Suggested
+            | Self::Held
+            | Self::Reflect => Tray::NeedsYou,
+            Self::Filing | Self::Filed | Self::InProgress | Self::Measuring | Self::Verifying => {
+                Tray::InFlight
             },
+            Self::Snoozed => Tray::Snoozed,
+            Self::Fixed
+            | Self::Muted
+            | Self::Closed
+            | Self::Stopped
+            | Self::Resolved
+            | Self::Dismissed => Tray::Done,
         }
     }
 
     pub(super) const fn order(self) -> u8 {
         match self {
-            Self::ReadyForReview => 0,
-            Self::Suggested => 1,
-            Self::Held => 2,
-            Self::Reflect => 3,
+            Self::GotWorse => 0,
+            Self::NotFixed => 1,
+            Self::ReadyForReview => 2,
+            Self::CheckNow => 3,
+            Self::CantTell => 4,
+            Self::Suggested => 5,
+            Self::Held => 6,
+            Self::Reflect => 7,
             Self::Filing
             | Self::Filed
             | Self::InProgress
             | Self::Measuring
+            | Self::Verifying
+            | Self::Fixed
             | Self::Snoozed
             | Self::Muted
             | Self::Closed
             | Self::Stopped
             | Self::Resolved
-            | Self::Dismissed => 4,
+            | Self::Dismissed => 8,
         }
     }
 }
@@ -105,34 +129,21 @@ pub struct Signal {
     pub started_at: time::OffsetDateTime,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Choice {
-    pub grade: sentinel::grade::Grade,
-    pub ruled_then: sentinel::grade::Grade,
+#[must_use]
+pub(super) fn choice_of(
+    regrade: &database::queries::inbox::Regrade,
+) -> Option<sentinel::grade::Choice> {
+    Some(sentinel::grade::Choice {
+        grade: from_db(regrade.chosen?),
+        ruled_then: from_db(regrade.ruled),
+    })
 }
 
-impl Choice {
-    pub(super) fn of(
-        regrades: &[database::queries::inbox::Regrade],
-        item: &database::queries::inbox::Item,
-    ) -> Option<Self> {
-        let regrade = regrades.iter().find(|regrade| regrade.item == *item)?;
-        Some(Self { grade: from_db(regrade.chosen?), ruled_then: from_db(regrade.ruled) })
-    }
-
-    #[must_use]
-    pub fn apply(self, ruled: &sentinel::grade::Graded) -> sentinel::grade::Graded {
-        let Self { grade, ruled_then } = self;
-        if ruled.grade > ruled_then && ruled.grade > grade {
-            let reason = format!("{} It got worse after someone graded it {grade}.", ruled.reason);
-            sentinel::grade::Graded::new(ruled.grade, reason)
-        } else if grade == ruled.grade {
-            ruled.clone()
-        } else {
-            let reason = format!("Someone graded it {grade}. By the rules it's {}.", ruled.grade);
-            sentinel::grade::Graded::new(grade, reason)
-        }
-    }
+pub(super) fn choice_in(
+    regrades: &[database::queries::inbox::Regrade],
+    item: &database::queries::inbox::Item,
+) -> Option<sentinel::grade::Choice> {
+    choice_of(regrades.iter().find(|regrade| regrade.item == *item)?)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -148,7 +159,7 @@ pub struct Item {
     pub grade: sentinel::grade::Grade,
     pub reason: String,
     pub ruled: sentinel::grade::Graded,
-    pub choice: Option<Choice>,
+    pub choice: Option<sentinel::grade::Choice>,
     pub weight: f64,
     pub started_at: time::OffsetDateTime,
     pub raised_at: time::OffsetDateTime,
@@ -159,7 +170,18 @@ pub struct Item {
 }
 
 impl Item {
-    pub(super) fn grade_by(&mut self, ruled: sentinel::grade::Graded) {
+    #[must_use]
+    pub fn problem(&self) -> ItemId {
+        let finding = self.repeats.clone().map(ItemId::Finding);
+        finding.unwrap_or_else(|| self.id.clone())
+    }
+
+    #[must_use]
+    pub fn is_started_copy(&self) -> bool {
+        self.repeats.is_some() && self.issue_url.is_some() && self.state.tray() != Tray::Done
+    }
+
+    pub(crate) fn grade_by(&mut self, ruled: sentinel::grade::Graded) {
         let graded = self.choice.map_or_else(|| ruled.clone(), |choice| choice.apply(&ruled));
         self.grade = graded.grade;
         self.reason = graded.reason;
@@ -177,7 +199,7 @@ pub const fn from_db(grade: database::types::inbox::InboxGrade) -> sentinel::gra
     }
 }
 
-pub(super) const fn to_db(grade: sentinel::grade::Grade) -> database::types::inbox::InboxGrade {
+pub(crate) const fn to_db(grade: sentinel::grade::Grade) -> database::types::inbox::InboxGrade {
     match grade {
         sentinel::grade::Grade::Low => database::types::inbox::InboxGrade::Low,
         sentinel::grade::Grade::Medium => database::types::inbox::InboxGrade::Medium,

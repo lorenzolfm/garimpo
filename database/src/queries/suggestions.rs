@@ -106,6 +106,7 @@ pub struct SignalEvidence {
     pub cited_value: f64,
     pub observed_value: f64,
     pub points_json: serde_json::Value,
+    pub goal: Option<crate::types::fixes::MetricGoal>,
 }
 
 #[derive(
@@ -276,6 +277,7 @@ pub async fn insert(
                     crate::schema::suggestion_signals::cited_value.eq(cited.cited_value),
                     crate::schema::suggestion_signals::observed_value.eq(cited.observed_value),
                     crate::schema::suggestion_signals::points_json.eq(&cited.points_json),
+                    crate::schema::suggestion_signals::goal.eq(cited.goal),
                 )
             })
             .collect();
@@ -426,6 +428,25 @@ async fn listed(
                 .on(crate::schema::projects::id.eq(crate::schema::suggestions::project_id)),
         )
         .filter(crate::schema::suggestions::public_id.eq(public_id))
+        .select(Listed::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn listed_by_id(
+    connection: &mut crate::ReadConnection<'_>,
+    id: crate::types::SuggestionId,
+) -> Result<Option<Listed>, crate::Error> {
+    crate::schema::suggestions::table
+        .inner_join(
+            crate::schema::loops::table
+                .on(crate::schema::loops::id.eq(crate::schema::suggestions::loop_id)),
+        )
+        .inner_join(
+            crate::schema::projects::table
+                .on(crate::schema::projects::id.eq(crate::schema::suggestions::project_id)),
+        )
+        .filter(crate::schema::suggestions::id.eq(id))
         .select(Listed::as_select())
         .load_at_most_one(connection)
         .await

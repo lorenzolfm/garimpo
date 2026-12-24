@@ -12,6 +12,7 @@
     SurfaceCard,
     type DataTableColumns,
   } from "$lib/components/ui";
+  import { itemHref, kindHref } from "$lib/inbox";
   import { workerStatusTone } from "$lib/machines";
   import {
     buildAnnotations,
@@ -250,15 +251,6 @@
 
   function issueUrl(repository: string, issueNumber: number): string {
     return `https://github.com/${repository}/issues/${issueNumber}`;
-  }
-
-  function insightsUrl(projectSlug: string, focusId?: string): string {
-    const params = new URLSearchParams({ project: projectSlug });
-    if (focusId !== undefined) {
-      params.set("focus", focusId);
-      return `/insights?${params}#insight-card-${encodeURIComponent(focusId)}`;
-    }
-    return `/insights?${params.toString()}`;
   }
 
   function evaluationOf(insight: InsightView): InsightEvaluationView | null {
@@ -607,8 +599,13 @@
         </p>
       </div>
       <div class="flex flex-wrap items-center gap-2">
-        <Button href={insightsUrl(perf.project.slug)} variant="secondary" size="sm" class="gap-1">
-          <span>View all in Insights</span>
+        <Button
+          href={kindHref("insight", perf.project.slug)}
+          variant="secondary"
+          size="sm"
+          class="gap-1"
+        >
+          <span>View all in the inbox</span>
           <span aria-hidden="true">→</span>
         </Button>
         <Button
@@ -725,12 +722,12 @@
                 {/if}
               </div>
               <a
-                href={insightsUrl(perf.project.slug, insight.id)}
+                href={itemHref({ kind: "insight", id: insight.id })}
                 class="inline-flex items-center gap-1 text-xs font-medium text-accent
                        underline-offset-4 transition-colors hover:text-accent-hover
                        hover:underline"
               >
-                <span>Open in Insights</span>
+                <span>Open in the inbox</span>
                 <span aria-hidden="true">→</span>
               </a>
             </div>

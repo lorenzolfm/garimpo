@@ -577,10 +577,10 @@ describe("MutationReport and project mutants page SSR", () => {
       },
     });
 
-    assert.match(body, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
-    assert.match(body, /Mutation insights →/);
+    assert.match(body, /href="\/inbox\?project=garimpo&amp;kind=insight"/);
+    assert.match(body, /CI insights in the inbox →/);
     assert.match(body, /Insight added/);
-    assert.match(body, /Open mutation insights →/);
+    assert.match(body, /href="\/inbox\/insight\/501"[^>]*>[\s\S]*?Open the insight →/);
     assert.match(body, /Create insight/);
   });
 
@@ -705,7 +705,7 @@ describe("MutationReport and project mutants page SSR", () => {
     }).body;
     assert.match(withProject, /Create insight/);
     assert.match(withProject, /Insight added/);
-    assert.match(withProject, /href="\/insights\?project=garimpo&amp;signal=mutation"/);
+    assert.match(withProject, /href="\/inbox\/insight\/[1-9][0-9]*"/);
 
     const withoutProject = render(runDetailPage, {
       props: {
@@ -743,8 +743,7 @@ describe("MutationReport and project mutants page SSR", () => {
       },
     }).body;
     assert.match(createdWithoutProject, /Insight added/);
-    assert.doesNotMatch(createdWithoutProject, /Open mutation insights →/);
-    assert.doesNotMatch(createdWithoutProject, /shrink-0 self-start sm:self-auto/);
+    assert.match(createdWithoutProject, /href="\/inbox\/insight\/504"/);
   });
 
   it("pins /runs/[id] createInsight to run project and rejects invalid responses", async (t) => {

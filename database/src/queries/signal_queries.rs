@@ -8,6 +8,7 @@ pair_not_equal!(crate::schema::signal_queries::table, crate::schema::data_source
 diesel::joinable!(crate::schema::signal_queries -> crate::schema::data_source_feeds (feed_id));
 
 pub const KEPT: time::Duration = time::Duration::days(90);
+pub const LOGS_REREAD_MAX: u16 = 512;
 const PRUNED_PER_RECORD_MAX: u16 = 100;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,6 +86,41 @@ pub async fn list_of_token(
     crate::schema::signal_queries::table
         .inner_join(crate::schema::data_source_feeds::table)
         .filter(crate::schema::signal_queries::token_id.eq(token_id))
+        .filter(crate::schema::signal_queries::public_id.eq_any(wanted))
+        .select(Recorded::as_select())
+        .load_up_to(connection, limit)
+        .await
+}
+
+pub async fn logs_of_token(
+    connection: &mut crate::ReadConnection<'_>,
+    token_id: crate::types::McpTokenId,
+) -> Result<Vec<Recorded>, crate::Error> {
+    crate::schema::signal_queries::table
+        .inner_join(crate::schema::data_source_feeds::table)
+        .filter(crate::schema::signal_queries::token_id.eq(token_id))
+        .filter(
+            crate::schema::signal_queries::kind
+                .eq(crate::types::observability::ProjectProbeKind::Logs),
+        )
+        .order(crate::schema::signal_queries::id.asc())
+        .select(Recorded::as_select())
+        .load_up_to(connection, const { std::num::NonZeroU16::new(LOGS_REREAD_MAX).unwrap() })
+        .await
+}
+
+pub async fn by_public_ids(
+    connection: &mut crate::ReadConnection<'_>,
+    project_id: crate::types::ProjectId,
+    wanted: &[crate::types::Uuidv7],
+) -> Result<Vec<Recorded>, crate::Error> {
+    let Some(limit) = u16::try_from(wanted.len()).ok().and_then(std::num::NonZeroU16::new) else {
+        assert!(wanted.is_empty(), "{} results", wanted.len());
+        return Ok(Vec::new());
+    };
+    crate::schema::signal_queries::table
+        .inner_join(crate::schema::data_source_feeds::table)
+        .filter(crate::schema::signal_queries::project_id.eq(project_id))
         .filter(crate::schema::signal_queries::public_id.eq_any(wanted))
         .select(Recorded::as_select())
         .load_up_to(connection, limit)

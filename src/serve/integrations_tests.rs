@@ -203,6 +203,7 @@ async fn postgres_over_tcp(url: &str) -> (u16, tokio::task::AbortHandle) {
 struct Harness {
     _test_database: database::testing::TestDatabase,
     signals: crate::serve::signals_tests::Harness,
+    source: std::sync::Arc<features::integrations::Source>,
     router: axum::Router,
     analyst: String,
     role: String,
@@ -259,6 +260,10 @@ impl Harness {
             configs: std::sync::Arc::new(features::integrations::Configs::new([config]).unwrap()),
             reader: std::sync::Arc::new(connector),
         };
+        let kept = std::sync::Arc::new(features::integrations::Source {
+            configs: std::sync::Arc::clone(&source.configs),
+            reader: std::sync::Arc::clone(&source.reader),
+        });
         let grafana = std::sync::Arc::new(garimpo::data_sources::GrafanaConnector::new(
             garimpo::github::client::SharedTls::default(),
         ));
@@ -270,7 +275,16 @@ impl Harness {
         let analyst =
             crate::serve::signals_tests::mint_analyst(&signals.pool, "loop-1", "elo").await;
         let outside = Outside { files, serving: [web, proxy] };
-        Self { _test_database: test_database, signals, router, analyst, role, seen, outside }
+        Self {
+            _test_database: test_database,
+            signals,
+            source: kept,
+            router,
+            analyst,
+            role,
+            seen,
+            outside,
+        }
     }
 
     async fn call(&self, tool: &str, arguments: serde_json::Value) -> serde_json::Value {
@@ -719,5 +733,80 @@ async fn a_loop_sees_what_its_own_project_may_read_and_nobody_else_can_ask() {
         assert!(answer.to_string().contains("analyst scope required"), "{tool}: {answer}");
     }
     assert_eq!(harness.log().await, Vec::<String>::new());
+    harness.end().await;
+}
+
+#[tokio::test]
+async fn a_check_of_a_fix_reads_the_database_until_its_budget_is_spent() {
+    let harness = Harness::start(|config| {
+        config.replace("[postgres.budget]", "[postgres.budget]\nreads_per_day = 3")
+    })
+    .await;
+    harness
+        .signals
+        .client
+        .batch_execute(
+            "INSERT INTO sentinel_findings (fingerprint, probe, kind, subject, severity, title,
+                 state, issue_repo, issue_number, issue_url, issue_created_at, issue_updated_at,
+                 evidence_json, first_seen, last_seen, absent_sweeps, updated_at)
+             VALUES ('00000000000000f1', 'errors', 'metric', 'elo', 'warning', 'Errors', 'open',
+                 'lorenzolfm/elo', 7, 'https://github.com/lorenzolfm/elo/issues/7', now(), now(),
+                 '{\"kind\": \"metric\"}', now(), now(), 0, now())",
+        )
+        .await
+        .unwrap();
+    let check = |title: &str, query: &str| sentinel::check::Check {
+        title: title.to_owned(),
+        role: sentinel::check::Role::Problem,
+        place: sentinel::check::Place::Project { source: sentinel::check::Source::Database },
+        query: query.to_owned(),
+        labels: Vec::new(),
+        window_minutes: 60,
+        comparison: sentinel::config::Comparison::Above,
+        threshold: 1.0,
+        before: None,
+    };
+    let checks = vec![
+        check("Saved", "unfinished-games"),
+        check("Hidden", "SELECT count(card) FROM shop.games"),
+        check("Empty", "SELECT max(id) FROM shop.games WHERE id < 0"),
+        check("Too many", "SELECT count(id) FROM shop.games"),
+    ];
+    let plan = sentinel::check::Plan::new(checks, sentinel::check::Deploy::Merge);
+    let id = features::inbox::item::ItemId::Finding("00000000000000f1".parse().unwrap());
+    let pool = &harness.signals.pool;
+    let opening = features::fixes::acts::open(pool, id, &plan, None, None);
+    let opened = database::within(database::Budget::of(1), opening).await.unwrap();
+    assert_eq!(opened, features::fixes::acts::OpenOutcome::Opened);
+
+    let sources = features::fixes::Sources {
+        pool,
+        config: None,
+        eyes: None,
+        github: None,
+        signals: None,
+        integrations: Some(harness.source.on(pool)),
+    };
+    let budget = database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX);
+    let looking = features::fixes::watch::look_at_due(sources, || false);
+    let looked = Box::pin(database::within(budget, looking)).await.unwrap();
+    assert_eq!((looked.looked_at, looked.errors), (1, 0));
+
+    let stored = harness
+        .signals
+        .client
+        .query(
+            "SELECT concat_ws(' ', stage, position, outcome, value, note) FROM fix_readings
+              ORDER BY position",
+            &[],
+        )
+        .await
+        .unwrap();
+    let stored: Vec<String> = stored.iter().map(|row| row.get(0)).collect();
+    assert_eq!(stored[0], "before 0 found 2");
+    assert!(stored[1].contains("permission denied for table games"), "{stored:?}");
+    let spent = "the project's postgres budget of 3 reads in 24 hours is spent";
+    assert_eq!(stored[2], "before 2 unreadable the query gave no number");
+    assert_eq!(stored[3], format!("before 3 unreadable {spent}"));
     harness.end().await;
 }

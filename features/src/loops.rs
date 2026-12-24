@@ -6,7 +6,7 @@ pub const BUDGET_WINDOW: time::Duration = time::Duration::days(7);
 pub const TRACK_TRANSACTIONS_MAX: u16 = TRACK_PAGES_MAX * 2 + 2;
 
 const TRACK_PAGES_MAX: u16 = 4;
-const TRACKED_TOGETHER_MAX: usize = 8;
+pub(crate) const TRACKED_TOGETHER_MAX: usize = 8;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectRef {
@@ -704,10 +704,17 @@ pub enum PullRequestState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingPullRequest {
     pub number: database::types::PositiveInteger,
     pub state: PullRequestState,
+    pub merge: Option<Merge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    pub at: time::OffsetDateTime,
+    pub commit: Option<database::types::Commit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -750,7 +757,7 @@ pub fn progress(issue: &TrackedIssue) -> database::queries::suggestions::Progres
     }
 }
 
-async fn together<T>(
+pub(crate) async fn together<T>(
     mut running: Vec<std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>>>,
 ) -> Vec<T> {
     assert!(running.len() <= TRACKED_TOGETHER_MAX);
@@ -939,6 +946,7 @@ mod tests {
             .map(|(number, state)| super::ClosingPullRequest {
                 number: (*number).try_into().unwrap(),
                 state: *state,
+                merge: None,
             })
             .collect();
         super::TrackedIssue { is_open, closed_by }

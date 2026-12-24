@@ -176,6 +176,7 @@ pub(super) async fn read(
             scope: rating(found.scope_level, &found.scope),
             risk: rating(Some(found.risk_level), &found.risk),
             draft: crate::loops::brief::draft(&detail, option, base_url),
+            checks: Vec::new(),
         })
         .collect();
     offers.sort_by_key(|offer| (offer.option != recommended, offer.option));
@@ -200,5 +201,6 @@ pub(super) async fn read(
         ),
         events: events(&detail),
         issue: None,
+        can_unmute: false,
     }))
 }

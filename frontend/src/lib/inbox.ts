@@ -22,6 +22,10 @@ export const INBOX_GRADES = [
 export type InboxGradeName = (typeof INBOX_GRADES)[number]["id"];
 
 export const INBOX_STATES = [
+  { id: "got-worse", label: "Got worse", tray: "needs-you" },
+  { id: "not-fixed", label: "Not fixed", tray: "needs-you" },
+  { id: "check-now", label: "Check now", tray: "needs-you" },
+  { id: "cant-tell", label: "Can't tell if it's fixed", tray: "needs-you" },
   { id: "ready-for-review", label: "Ready for review", tray: "needs-you" },
   { id: "suggested", label: "Suggested", tray: "needs-you" },
   { id: "held", label: "Held", tray: "needs-you" },
@@ -30,8 +34,10 @@ export const INBOX_STATES = [
   { id: "filed", label: "Issue open", tray: "in-flight" },
   { id: "in-progress", label: "In progress", tray: "in-flight" },
   { id: "measuring", label: "Measuring the fix", tray: "in-flight" },
+  { id: "verifying", label: "Verifying", tray: "in-flight" },
   { id: "snoozed", label: "Snoozed", tray: "snoozed" },
   { id: "muted", label: "Muted", tray: "done" },
+  { id: "fixed", label: "Fixed", tray: "done" },
   { id: "closed", label: "Closed", tray: "done" },
   { id: "stopped", label: "Stopped by itself", tray: "done" },
   { id: "resolved", label: "Resolved", tray: "done" },
@@ -45,6 +51,13 @@ export const INBOX_GROUPINGS = [
 ] as const;
 export type InboxGroupingName = (typeof INBOX_GROUPINGS)[number]["id"];
 
+export const CHECKED_SOURCES = [
+  { id: "sentinel", label: "Sentinel" },
+  { id: "insights", label: "CI insights" },
+] as const;
+export type CheckedSourceName = (typeof CHECKED_SOURCES)[number]["id"];
+
+export const CHECKS_HREF = "/inbox/checks";
 export const GROUPING_COOKIE = "inbox-grouping";
 export const SEARCH_MAX_LENGTH = 200;
 export const ROWS_PER_PAGE = 50;
@@ -77,6 +90,7 @@ export interface InboxRowView {
   grade: InboxGradeName;
   reason: string;
   startedAt: string | null;
+  problems: number;
   members: InboxMemberView[];
 }
 
@@ -91,7 +105,20 @@ export interface InboxGroupView {
   rows: InboxRowView[];
 }
 
+export interface SourceCheckView {
+  source: CheckedSourceName;
+  checkedAt: string | null;
+  failure: { since: string | null; error: string } | null;
+}
+
+export interface CheckResultView {
+  source: CheckedSourceName;
+  outcome: "worked" | "skipped" | "failed";
+  text: string;
+}
+
 export interface InboxView {
+  checks: SourceCheckView[];
   counts: Record<InboxTrayName, number>;
   actNow: InboxRowView[];
   actNowTotal: number;
@@ -163,6 +190,10 @@ export function inboxHref(query: InboxQuery, change: Partial<InboxQuery> = {}): 
   put("skip", next.skip > 0 ? String(next.skip) : null);
   const text = params.toString();
   return text === "" ? "/inbox" : `/inbox?${text}`;
+}
+
+export function kindHref(kind: InboxKindName | null, project: string | null = null): string {
+  return inboxHref({ ...parseInboxQuery(new URLSearchParams()), kind, project });
 }
 
 export function isFiltered(query: InboxQuery): boolean {
@@ -295,12 +326,28 @@ export function rowKey(row: InboxRowView): string {
 }
 
 export interface ActNowView {
-  rows: number;
+  problems: number;
   isPartial: boolean;
 }
 
-export function actNowText({ rows, isPartial }: ActNowView): string {
-  return isPartial ? `at least ${rows} to act on now` : `${rows} to act on now`;
+export function actNowText({ problems, isPartial }: ActNowView): string {
+  return isPartial ? `at least ${problems} to act on now` : `${problems} to act on now`;
+}
+
+export function problemsIn(rows: readonly InboxRowView[]): number {
+  return rows.reduce((total, row) => total + row.problems, 0);
+}
+
+export function lastCheckedAt(checks: readonly SourceCheckView[]): string | null {
+  const times = checks.map(({ checkedAt }) => checkedAt).filter((time) => time !== null);
+  return times.sort()[0] ?? null;
+}
+
+export function neverChecked(checks: readonly SourceCheckView[]): string[] {
+  const checked = checks.filter(({ checkedAt }) => checkedAt !== null);
+  return CHECKED_SOURCES.filter(({ id }) => !checked.some(({ source }) => source === id)).map(
+    ({ label }) => label,
+  );
 }
 
 export function isAway(lastActiveAt: number, now: number): boolean {

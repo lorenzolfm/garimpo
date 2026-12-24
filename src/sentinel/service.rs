@@ -228,6 +228,7 @@ impl Planner<'_> {
             };
             active_items.push(features::sentinel::PlannedActiveItem {
                 finding: item.finding.clone(),
+                grade: item.grade,
                 decision,
                 explanation: explanation.map(Box::new),
             });
@@ -428,6 +429,7 @@ impl SentinelRuntime {
             Err(_) => Err(features::sentinel::SweepError::AlreadyRunning),
         };
         features::metrics::record_sentinel_sweep(trigger, &outcome);
+        remember_check(pool, &outcome).await;
         outcome
     }
 
@@ -506,6 +508,12 @@ impl SentinelRuntime {
 
         let findings_observed = u32::try_from(observed.findings.len()).unwrap_or(u32::MAX);
         let probe_failures = u32::try_from(observed.failures.len()).unwrap_or(u32::MAX);
+        let failed_probes = observed
+            .failures
+            .iter()
+            .take(features::checks::FAILED_PROBES_MAX)
+            .map(|(probe, error)| features::checks::FailedProbe::new(probe, error))
+            .collect();
         let mut unswept_probes = observed.skipped;
         unswept_probes.extend(loaded.skipped);
         unswept_probes.extend(observed.failures.into_iter().map(|(probe, _)| probe));
@@ -535,7 +543,7 @@ impl SentinelRuntime {
                     )
                     .await
             },
-            None => plan_without_github(now, observed.findings, coverage),
+            None => plan_without_github(now, observed.findings, &tracked, coverage),
         };
         input.study = study;
         let committed = pool
@@ -553,6 +561,7 @@ impl SentinelRuntime {
         Ok(features::sentinel::SweepSummary {
             findings_observed,
             probe_failures,
+            failed_probes,
             tally,
             refusals,
             slow,
@@ -566,23 +575,109 @@ impl SentinelRuntime {
     ) -> crate::sentinel::sweep::ConnectedGrafanas {
         connections
             .iter()
-            .map(|connection| {
-                let grafana = features::data_sources::open_token(&self.cipher, connection)
-                    .map_err(|_| "its saved token doesn't open: replace the token".to_owned())
-                    .and_then(|token| {
-                        self.connector
-                            .grafana(
-                                features::data_sources::Target {
-                                    base_url: &connection.base_url,
-                                    token: &token,
-                                },
-                                crate::sentinel::http::Limits::default(),
-                            )
-                            .map_err(|error| error.to_string())
-                    });
-                (connection.id, grafana)
-            })
+            .map(|connection| (connection.id, self.connected_grafana(connection)))
             .collect()
+    }
+
+    fn connected_grafana(
+        &self,
+        connection: &database::queries::data_sources::SealedConnection,
+    ) -> Result<crate::sentinel::grafana::Grafana, String> {
+        let token = features::data_sources::open_token(&self.cipher, connection)
+            .map_err(|_| "its saved token doesn't open: replace the token".to_owned())?;
+        let target =
+            features::data_sources::Target { base_url: &connection.base_url, token: &token };
+        self.connector
+            .grafana(target, crate::sentinel::http::Limits::default())
+            .map_err(|error| error.to_string())
+    }
+
+    #[must_use]
+    pub fn signals<'a>(&'a self, pool: &'a database::Pool) -> features::signals::Garimpo<'a> {
+        features::signals::Garimpo { pool, cipher: &self.cipher, reader: self.connector.as_ref() }
+    }
+
+    #[must_use]
+    pub fn config(&self) -> Option<&sentinel::config::Config> {
+        self.configured.as_ref().map(|configured| configured.config.as_ref())
+    }
+
+    async fn asked(
+        &self,
+        grafana: features::fixes::Grafana<'_>,
+        question: features::fixes::Question<'_>,
+    ) -> Result<Vec<features::fixes::Sample>, String> {
+        let connected;
+        let grafana = match grafana {
+            features::fixes::Grafana::Sentinel => {
+                let configured = self.configured.as_ref();
+                &configured.ok_or_else(|| "Sentinel isn't set up".to_owned())?.grafana
+            },
+            features::fixes::Grafana::Connected(connection) => {
+                connected = self.connected_grafana(connection)?;
+                &connected
+            },
+        };
+        let uid = sentinel::config::DatasourceUid::parse(question.datasource_uid)
+            .map_err(str::to_owned)?;
+        let answered = match question.language {
+            sentinel::check::Language::Promql => {
+                grafana.prometheus_instant(&uid, question.query, question.at).await
+            },
+            sentinel::check::Language::Logql => {
+                grafana.loki_instant(&uid, question.query, question.at).await
+            },
+            sentinel::check::Language::Traceql => {
+                let start =
+                    question.at - time::Duration::minutes(i64::from(question.window_minutes));
+                let limit = crate::sentinel::sweep::tempo_search_limit(question.threshold);
+                grafana.tempo_search(&uid, question.query, start, question.at, limit).await.map(
+                    |traces| {
+                        let count = u32::try_from(traces.len())
+                            .unwrap_or_else(|_| unreachable!("a search has a limit"));
+                        let labels = std::collections::BTreeMap::new();
+                        vec![sentinel::sources::Sample::new(labels, f64::from(count))]
+                    },
+                )
+            },
+        };
+        let samples = answered.map_err(|error| grafana.redact(&error.to_string()))?;
+        Ok(samples
+            .into_iter()
+            .map(|sample| features::fixes::Sample {
+                value: sample.value(),
+                labels: sample.labels().clone(),
+            })
+            .collect())
+    }
+}
+
+impl features::fixes::Eyes for SentinelRuntime {
+    fn look<'a>(
+        &'a self,
+        grafana: features::fixes::Grafana<'a>,
+        question: features::fixes::Question<'a>,
+    ) -> features::fixes::Looking<'a> {
+        Box::pin(self.asked(grafana, question))
+    }
+}
+
+async fn remember_check(
+    pool: &database::Pool,
+    outcome: &Result<features::sentinel::SweepSummary, features::sentinel::SweepError>,
+) {
+    match outcome {
+        Ok(summary) => {
+            let report = features::checks::SweepReport::of(summary).to_json();
+            features::checks::worked(pool, features::checks::Success::Sentinel { report }).await;
+        },
+        Err(
+            features::sentinel::SweepError::AlreadyRunning | features::sentinel::SweepError::Paused,
+        ) => {},
+        Err(error) => {
+            let source = database::types::inbox::CheckSource::Sentinel;
+            features::checks::failed(pool, source, &error.to_string()).await;
+        },
     }
 }
 
@@ -638,8 +733,11 @@ async fn find_flaky_tests(
 fn plan_without_github(
     now: time::OffsetDateTime,
     findings: Vec<sentinel::finding::Finding>,
+    tracked: &[sentinel::triage::TrackedFinding],
     coverage: features::sentinel::Coverage,
 ) -> features::sentinel::CommitSweepInput {
+    let pasts: std::collections::BTreeMap<_, _> =
+        tracked.iter().map(|row| (row.fingerprint, row.past)).collect();
     let mut seen = std::collections::BTreeSet::new();
     features::sentinel::CommitSweepInput {
         ledger: Vec::new(),
@@ -647,6 +745,11 @@ fn plan_without_github(
             .into_iter()
             .filter(|finding| seen.insert(finding.fingerprint()))
             .map(|finding| features::sentinel::PlannedActiveItem {
+                grade: pasts
+                    .get(&finding.fingerprint())
+                    .copied()
+                    .unwrap_or_default()
+                    .grade_now(&finding, now),
                 finding,
                 decision: features::sentinel::PlannedActiveDecision::Held {
                     hold: sentinel::triage::Hold::NoGithub,

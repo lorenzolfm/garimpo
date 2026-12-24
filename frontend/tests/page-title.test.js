@@ -36,7 +36,7 @@ describe("route page title registry", () => {
     assert.equal(resolvePageTitle("/runs/[id]", "   "), "Run Details | garimpo");
     assert.equal(resolvePageTitle("/runs/[id]"), "Run Details | garimpo");
     assert.equal(resolvePageTitle("/schedule"), "Schedule | garimpo");
-    assert.equal(resolvePageTitle("/sentinel"), "Sentinel | garimpo");
+    assert.equal(resolvePageTitle("/inbox/checks"), "Checks | garimpo");
     assert.equal(resolvePageTitle("/login"), "Sign in | garimpo");
     assert.equal(resolvePageTitle("/logout"), "Sign Out | garimpo");
     assert.equal(resolvePageTitle("/unknown-route"), APP_TITLE);

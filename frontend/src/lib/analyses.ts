@@ -1,3 +1,4 @@
+import type { ChartPointView, SuggestionLevelName, SuggestionOptionView } from "$lib/loops";
 import type {
   ProbeThresholdView,
   ProjectProbeKindName,
@@ -43,6 +44,26 @@ export interface AnalysisBudgetsView {
   spent: "day" | "project" | null;
 }
 
+export type ProposedProbeStateName = "open" | "accepted" | "rejected";
+
+export type AnalystInsightStateName =
+  | "open"
+  | "dismissed"
+  | "filed"
+  | "measuring"
+  | "closed"
+  | "improved"
+  | "no_change"
+  | "worse"
+  | "unclear";
+
+export const INSIGHT_DISMISSALS = [
+  { id: "wrong", label: "Wrong", description: "What it says isn't true" },
+  { id: "known", label: "Known", description: "Someone knows this already" },
+  { id: "not_worth_it", label: "Not worth it", description: "True, but not worth the time" },
+] as const;
+export type InsightDismissalName = (typeof INSIGHT_DISMISSALS)[number]["id"];
+
 export interface ProposedProbeView {
   publicId: string;
   name: string;
@@ -54,9 +75,31 @@ export interface ProposedProbeView {
   rationale: string;
   pointsEvaluated: number;
   pointsFired: number;
+  points: ChartPointView[];
+  feedName: string | null;
+  exploreUrl: string | null;
+  createdAt: string | null;
+  state: ProposedProbeStateName;
+  rejectReason: string | null;
+}
+
+export interface TriedProbeView {
+  query: string;
+  threshold: ProbeThresholdView | null;
+  windowSeconds: number;
+  pointsEvaluated: number;
+  pointsFired: number;
+  points: ChartPointView[];
+}
+
+export interface ProbeReviewView {
+  proposalPublicId: string;
+  problem: string | null;
+  tried: TriedProbeView | null;
 }
 
 export interface AnalystEvidenceView {
+  kind: ProjectProbeKindName;
   query: string;
   measure: string;
   series: string | null;
@@ -64,6 +107,8 @@ export interface AnalystEvidenceView {
   observedValue: number;
   windowStart: string | null;
   windowEnd: string | null;
+  points: ChartPointView[];
+  exploreUrl: string | null;
 }
 
 export interface AnalystDatabaseEvidenceView {
@@ -83,13 +128,47 @@ export interface AnalystInsightView {
   action: string;
   evidence: AnalystEvidenceView[];
   databaseEvidence: AnalystDatabaseEvidenceView[];
+  importance: string | null;
+  confidence: SuggestionLevelName | null;
+  state: AnalystInsightStateName;
+  dismissal: InsightDismissalName | null;
+  dismissNote: string | null;
+  dismissedAt: string | null;
+  issueNumber: number | null;
+  issueUrl: string | null;
+  filedAt: string | null;
+  issueClosedAt: string | null;
+  measureAfter: string | null;
+  harness: string | null;
+  model: string | null;
+  createdAt: string | null;
+  similarDismissed: number;
 }
 
-export interface AnalysisInsightDraft {
-  readonly metric: "failure_rate";
-  readonly scope: "project";
-  readonly title: string;
-  readonly action: string;
+export interface InsightMeasurementView {
+  evidence: AnalystEvidenceView;
+  better: "lower" | "higher";
+  value: number | null;
+  windowStart: string | null;
+  windowEnd: string | null;
+  measuredAt: string | null;
+  points: ChartPointView[];
+}
+
+export interface InsightDetailView {
+  insight: AnalystInsightView;
+  projectSlug: string;
+  options: SuggestionOptionView[];
+  recommended: number | null;
+  chosen: number | null;
+  issue: { title: string; body: string } | null;
+  issueFooter: string;
+  repository: string;
+  isPublic: boolean;
+  canFile: boolean;
+  beingFiled: boolean;
+  filingWasInterrupted: boolean;
+  measurement: InsightMeasurementView | null;
 }
 
 export interface AnalysisView {
@@ -117,6 +196,10 @@ export interface ProjectAnalysesView {
   enabled: boolean;
   budgets: AnalysisBudgetsView;
   analyses: AnalysisView[];
+  openProbes: ProposedProbeView[];
+  insights: AnalystInsightView[];
+  runnerLastSeenAt: string | null;
+  runnerOnline: boolean;
 }
 
 const FAILURES: Record<AnalysisFailureName, string> = {
@@ -213,75 +296,141 @@ export function parseAnalysisKind(raw: string): AnalysisKindName | null {
   return ANALYSIS_KINDS.find((kind) => kind === raw) ?? null;
 }
 
-const UTF8_ENCODER = new TextEncoder();
-const INSIGHT_TITLE_MAX_BYTES = 200;
-const INSIGHT_ACTION_MAX_BYTES = 1024;
-const ELLIPSIS = "…";
-const ELLIPSIS_BYTES = UTF8_ENCODER.encode(ELLIPSIS).length;
-const TITLE_DISALLOWED_CONTROL = /[\u0000-\u001f\u007f]/;
-const ACTION_DISALLOWED_CONTROL = /[\u0000-\u0008\u000b-\u001f\u007f]/;
+type Tone = "ok" | "error" | "warning" | "info" | "neutral";
 
-function utf8ByteLength(text: string): number {
-  return UTF8_ENCODER.encode(text).length;
+const INSIGHT_STATES: Record<
+  AnalystInsightStateName,
+  { tone: Tone; label: string; next: string; isFollowed: boolean }
+> = {
+  open: {
+    tone: "warning",
+    label: "Open",
+    next: "Hand it to GitHub, or dismiss it and say why.",
+    isFollowed: false,
+  },
+  dismissed: {
+    tone: "neutral",
+    label: "Dismissed",
+    next: "Done. The next analysis reads why.",
+    isFollowed: false,
+  },
+  filed: {
+    tone: "info",
+    label: "Issue filed",
+    next: "garimpo waits until the issue closes.",
+    isFollowed: true,
+  },
+  measuring: {
+    tone: "info",
+    label: "Measuring",
+    next: "The issue closed. garimpo reads the tracked number again once it had time to change.",
+    isFollowed: true,
+  },
+  closed: {
+    tone: "neutral",
+    label: "Closed",
+    next: "The issue closed. No number of this insight can show whether it helped.",
+    isFollowed: false,
+  },
+  improved: {
+    tone: "ok",
+    label: "Improved",
+    next: "The tracked number got better. The next analysis reads this.",
+    isFollowed: false,
+  },
+  no_change: {
+    tone: "warning",
+    label: "No change",
+    next: "The tracked number is about the same. The next analysis reads this.",
+    isFollowed: false,
+  },
+  worse: {
+    tone: "error",
+    label: "Worse",
+    next: "The tracked number got worse. The next analysis reads this.",
+    isFollowed: false,
+  },
+  unclear: {
+    tone: "neutral",
+    label: "Unclear",
+    next: "garimpo couldn't tell whether it helped.",
+    isFollowed: false,
+  },
+};
+
+export function insightBadge(state: AnalystInsightStateName): { tone: Tone; label: string } {
+  return INSIGHT_STATES[state];
 }
 
-function sanitizeSingleLine(raw: string): string {
-  return raw.replace(/[\u0000-\u001f\u007f]+/g, " ").trim();
+export function insightNextStep(state: AnalystInsightStateName): string {
+  return INSIGHT_STATES[state].next;
 }
 
-function sanitizeActionText(raw: string): string {
-  return raw
-    .replace(/\r\n?/g, "\n")
-    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")
-    .trim();
-}
-
-function truncateUtf8(text: string, maxBytes: number): string {
-  if (!Number.isInteger(maxBytes) || maxBytes < ELLIPSIS_BYTES) {
-    throw new Error(`Invariant violation: invalid maxBytes ${String(maxBytes)}`);
-  }
-  if (utf8ByteLength(text) <= maxBytes) {
-    return text;
-  }
-  const budget = maxBytes - ELLIPSIS_BYTES;
-  let used = 0;
-  let out = "";
-  for (const ch of text) {
-    const size = utf8ByteLength(ch);
-    if (used + size > budget) {
-      break;
-    }
-    out += ch;
-    used += size;
-  }
-  const result = `${out.trimEnd()}${ELLIPSIS}`;
-  if (utf8ByteLength(result) > maxBytes) {
-    throw new Error("Invariant violation: truncated UTF-8 text exceeded maxBytes");
-  }
-  return result;
-}
-
-export function buildAnalysisInsightDraft(
-  insight: Pick<AnalystInsightView, "title" | "action">,
-): AnalysisInsightDraft {
-  const title = truncateUtf8(sanitizeSingleLine(insight.title), INSIGHT_TITLE_MAX_BYTES);
-  const action = truncateUtf8(sanitizeActionText(insight.action), INSIGHT_ACTION_MAX_BYTES);
-  if (utf8ByteLength(title) > INSIGHT_TITLE_MAX_BYTES) {
-    throw new Error("Invariant violation: analysis insight draft title exceeded max bytes");
-  }
-  if (TITLE_DISALLOWED_CONTROL.test(title)) {
-    throw new Error("Invariant violation: analysis insight draft title contained control chars");
-  }
-  if (utf8ByteLength(action) > INSIGHT_ACTION_MAX_BYTES) {
-    throw new Error("Invariant violation: analysis insight draft action exceeded max bytes");
-  }
-  if (ACTION_DISALLOWED_CONTROL.test(action)) {
-    throw new Error("Invariant violation: analysis insight draft action contained control chars");
-  }
+export function insightsByProgress(insights: readonly AnalystInsightView[]) {
+  const isFollowed = ({ state }: AnalystInsightView) => INSIGHT_STATES[state].isFollowed;
+  const isOpenInsight = ({ state }: AnalystInsightView) => state === "open";
   return {
-    metric: "failure_rate",
-    scope: "project",
-    title,
-    action,
+    open: insights.filter(isOpenInsight),
+    followed: insights.filter(isFollowed),
+    done: insights.filter((insight) => !isOpenInsight(insight) && !isFollowed(insight)),
   };
+}
+
+export function insightHref(projectSlug: string, publicId: string): string {
+  return `/projects/${encodeURIComponent(projectSlug)}/observability/insights/${publicId}`;
+}
+
+export function parseDismissal(raw: string): InsightDismissalName | null {
+  return INSIGHT_DISMISSALS.find(({ id }) => id === raw)?.id ?? null;
+}
+
+export function authorText(author: { harness: string | null; model: string | null }): string {
+  if (author.harness === null) {
+    return "An agent";
+  }
+  return author.model === null ? author.harness : `${author.harness} with ${author.model}`;
+}
+
+function isBreached(threshold: ProbeThresholdView | null, value: number): boolean {
+  if (threshold === null) {
+    return value > 0;
+  }
+  switch (threshold.comparator) {
+    case "gt":
+      return value > threshold.value;
+    case "gte":
+      return value >= threshold.value;
+    case "lt":
+      return value < threshold.value;
+    case "lte":
+      return value <= threshold.value;
+  }
+}
+
+function looksForLow(threshold: ProbeThresholdView | null): boolean {
+  return threshold?.comparator === "lt" || threshold?.comparator === "lte";
+}
+
+export function firingOf(
+  tried: TriedProbeView,
+  edited: Pick<TriedProbeView, "query" | "threshold" | "windowSeconds">,
+): { evaluated: number; fired: number } | null {
+  const isSameRead =
+    tried.query.trim() === edited.query.trim() &&
+    tried.windowSeconds === edited.windowSeconds &&
+    looksForLow(tried.threshold) === looksForLow(edited.threshold);
+  if (!isSameRead) {
+    return null;
+  }
+  const isSameThreshold =
+    tried.threshold?.comparator === edited.threshold?.comparator &&
+    tried.threshold?.value === edited.threshold?.value;
+  if (isSameThreshold) {
+    return { evaluated: tried.pointsEvaluated, fired: tried.pointsFired };
+  }
+  if (tried.points.length !== tried.pointsEvaluated) {
+    return null;
+  }
+  const fired = tried.points.filter(({ value }) => isBreached(edited.threshold, value)).length;
+  return { evaluated: tried.pointsEvaluated, fired };
 }

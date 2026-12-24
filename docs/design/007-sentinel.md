@@ -257,7 +257,8 @@ For each finding the planner picks one action from the best ledger entry for its
 Before any suggestion, the policy is applied in this order, and everything it
 holds back is still reported in the sweep summary with its reason:
 
-1. **Mutes** from config (`[[mute]]` by fingerprint, or by probe and subject) and from the inbox.
+1. **Mutes** from config (`[[mute]]` by fingerprint, or by probe and subject) and from the inbox. A
+   person can take back a mute from the inbox with **Unmute**. The next sweep then decides again.
 2. **Snoozes.** A person can snooze a finding for up to 90 days. Its waiting suggestion is
    withdrawn, and the finding is held until the snooze ends.
 3. **Severity floor** (`min_severity`, default `warning`).
@@ -276,8 +277,19 @@ holds back is still reported in the sweep summary with its reason:
    changes. The inbox files with a digest of the text it showed, so a press on text that changed is
    refused. Filing isn't limited, because a person does it.
 
-   Findings compete for budget by severity (critical first), then by fingerprint, so a sweep is
-   deterministic for a given input.
+   Findings compete for budget by their [grade](#grades) (Critical first), then by severity, then by
+   fingerprint, so a sweep is deterministic for a given input. It is the grade that the inbox shows,
+   with a person's choice, a comeback and a failed fix. Closing notes for findings that stopped come
+   last.
+
+   **A Critical finding isn't held because less urgent ones used up the budget.** Its suggestion is
+   checked only against the Critical ones that were already made, with the same limits. So a storm of
+   Critical findings still stops at the limit, and both together can reach twice the limit. A Critical
+   suggestion also counts for the less urgent ones that come after it. `sentinel_actions` keeps the
+   grade that each suggestion was made with.
+
+   `max_model_calls_per_day` has no such exception. It is a hard limit, and the calls go to the
+   findings in the same order.
 
 A sweep withdraws a waiting suggestion when it no longer fits: the issue changed state, the finding
 was snoozed or muted, the finding stopped for `quiet_after_hours` before anyone acted, or a quiet
@@ -289,10 +301,11 @@ explicit `now`.
 ### Kill Switch
 
 `garimpo admin sentinel pause --reason <text>` stops everything at once, for each server that uses
-the database: scheduled sweeps, **Sweep now**, webhook triage, filing, and writes that were queued
-but not delivered. The inbox shows a banner with the reason. `garimpo admin sentinel resume` ends
-the pause. `status` prints the state, `list` prints the waiting suggestions, and
-`file <fingerprint>` files one.
+the database: scheduled sweeps, **Check now**, webhook triage, filing, and writes that were queued
+but not delivered. The inbox says that it is paused, and
+[the checks page](009-loops.md#check-now) shows the reason. `garimpo admin sentinel resume` ends the
+pause. `status` prints the state, `list` prints the waiting suggestions, and `file <fingerprint>`
+files one.
 
 ## 5. Act: Issues
 
@@ -341,8 +354,9 @@ bodies, and every held finding with its reason. It stores and files nothing.
 - **Edit labels or title freely** → only the marker identifies the issue.
 
 Once an hour, Sentinel also reads what people did with its findings, measures itself, and suggests
-changes to its own rules. The **Learning** page (`/sentinel/learning`) shows both. Like everything
-else, **a change applies only after a person accepts it**, and a person can revert it there.
+changes to its own rules. **Learning** on [the checks page](009-loops.md#check-now)
+(`/inbox/checks#learning`) shows both. Like everything else, **a change applies only after a person
+accepts it**, and a person can revert it there.
 
 ### Outcomes
 
@@ -351,7 +365,7 @@ Each finding raised in the last 28 days has one outcome:
 | Outcome | When |
 | --- | --- |
 | Acted on | A person filed it |
-| Dismissed | It was muted, or its issue was closed as not planned |
+| Dismissed | It is muted, or its issue was closed as not planned. **Unmute** takes the dismissal back |
 | Ignored | It waited 7 days or more, or it went away before anyone acted |
 | Undecided | It waits for less than 7 days, or is snoozed |
 
@@ -359,9 +373,11 @@ Each finding raised in the last 28 days has one outcome:
 - **Time to action** is the median time from when Sentinel last raised a finding to a person's
   action.
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
-  closed as completed with the 7 days after: gone, reduced by half or more, or unchanged.
+  closed as completed with the 7 days after: gone, reduced by half or more, or unchanged. When
+  garimpo [checked the fix](009-loops.md#did-the-fix-work) after its deploy, that verdict counts
+  instead: fixed is gone, and not fixed or worse is unchanged.
 
-The page also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
+Learning also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
 days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
 severity is wrong.
 
@@ -465,8 +481,10 @@ explanation that was written for a private repository isn't used when the issue 
 
 ## 7. The Inbox: What to Do First
 
-Findings show in [the one inbox](009-loops.md#the-inbox), with CI insights and the suggestions of
-loops. `/sentinel` keeps the full list, with **Sweep now**, mutes and snoozes, and links to the inbox.
+Findings show only in [the inbox](009-loops.md#the-inbox), with CI insights and the suggestions of
+loops. **Check now** there also runs a sweep. A finding is one problem and one item: garimpo
+[no longer makes a CI insight from it](009-loops.md#one-problem-one-item). `/sentinel` redirects to the
+inbox.
 
 ### Grades
 
@@ -566,14 +584,13 @@ check never reaches a public repository.
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can suggest a "quiet for 24 h" comment and closing the issue.
-- **Sentinel UI (#210, implemented).** The `/sentinel` list filters findings by state and minimum
-  severity, or to the waiting suggestions. Expand a finding’s evidence to see its observations and
-  Grafana links. A finding opens [its page in the inbox](009-loops.md#one-page-for-each-item), where
-  **Start** opens an issue, comments, reopens or closes with the text on the screen. It asks the
-  signed-in admin to verify with a passkey or their password and configured second factor. The page
-  shows the queued write, then links to the GitHub issue when the outbox delivers it. **Mute**
-  records a reason, and **Snooze** sets a time. **Sweep now** runs a sweep and displays its tally and
-  actions.
+- **Sentinel UI (#210, replaced by [the inbox](009-loops.md#the-inbox) in #650).** A finding opens
+  [its page in the inbox](009-loops.md#one-page-for-each-item), where **Start** opens an issue,
+  comments, reopens or closes with the text on the screen. It asks the signed-in admin to verify with a
+  passkey or their password and configured second factor. The page shows the queued write, then links
+  to the GitHub issue when the outbox delivers it. **Archive** mutes with a reason, **Unmute** takes it
+  back, and **Snooze** sets a time. **Check now** in the inbox runs a sweep, and
+  [the checks page](009-loops.md#check-now) shows its tally and actions.
   When rolling back the application after step-up verification has been used, keep the expanded
   `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
   the verification attempts and any recovery-code references to them.
@@ -615,6 +632,7 @@ max_suggestions_per_repo_per_day = 10
 default_visibility = "public"            # or "private"
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+cluster_datasource_uid = "mimir"         # optional; has the metrics of Kubernetes and Argo CD
 
 [[route]]
 subjects = ["elo", "elo-*"]
@@ -668,3 +686,7 @@ probe = "error-logs"
 subject = "litd"
 reason = "litd logs errors by design; tracked upstream"
 ```
+
+`cluster_datasource_uid` is where garimpo looks for the version that runs when it
+[checks a fix](009-loops.md#did-the-fix-work). Without it, garimpo uses the data source of the metric
+probes when they all have the same one. With several, it can't see a deploy and waits for a person.

@@ -185,6 +185,8 @@ For completeness, the server also exports these infrastructure instruments:
 | OTel Name | Meter | Type | Unit | Labels |
 | --- | --- | --- | --- | --- |
 | `garimpo.outbox` | `garimpo` | Gauge (`u64`) | `{message}` | `message.state`, `message.address` |
+| `garimpo.outbox.created` | `garimpo` | Counter (`u64`) | `{message}` | `message.address` |
+| `garimpo.outbox.processed` | `garimpo` | Counter (`u64`) | `{message}` | `message.outcome`, `message.address` |
 | `admin.logs.unanswered` | `garimpo` | Counter (`u64`) | `{request}` | *(none)* |
 | `http.server.request.duration` | `telemetry` | Histogram (`f64`) | `s` | `http.request.method`, `http.route` *(optional)*, `http.response.status_code`, `url.scheme`, `error.type` *(optional)* |
 | `rpc.server.call.duration` | `telemetry` | Histogram (`f64`) | `s` | `rpc.system.name`, `rpc.method`, `rpc.response.status_code`, `error.type` *(optional)* |
@@ -193,6 +195,15 @@ For completeness, the server also exports these infrastructure instruments:
 | `db.client.operation.duration` | `database` | Histogram (`f64`) | `s` | `db.system.name`, `db.operation.name`, `error.type` *(optional)* |
 | `db.transaction.serialization_failures` | `database` | Counter (`u64`) | `{attempt}` | `db.transaction.mode` |
 | `db.transaction.exhausted` | `database` | Counter (`u64`) | `{transaction}` | `db.transaction.mode` |
+
+`garimpo.outbox.created` counts a message once the transaction that sent it commits.
+`garimpo.outbox.processed` counts it once it is `handled`, `dead` or `expired`, not each failed try.
+A message that was handled but couldn't be deleted isn't counted yet: it is delivered again, and
+counts when it ends. A dead message that is revived counts again when it ends.
+
+Neither counts a message when the answer to its commit is lost, as the commit may have failed.
+`garimpo admin` commands export no metrics, so `garimpo.outbox.created` misses what
+`garimpo admin sentinel file` sends, and `garimpo.outbox.processed` still counts it.
 
 Every database transaction that fails with a serialization failure (`40001`) or a deadlock
 (`40P01`) is retried, up to 10 attempts, after a jittered pause that doubles from 10 ms to 500 ms
@@ -306,6 +317,9 @@ garimpo calls **feeds**.
    `elo-testnet4`). Nothing is saved until a person saves the scope.
 4. **Add a probe** and choose its feed. Metrics need a Prometheus feed, logs a Loki feed, and
    traces a Tempo or Prometheus feed. The next sweep runs it.
+5. **Or ask for probes.** With [analysis turned on](analyst.md#opt-in) and a runner paired,
+   **Propose probes** asks an agent for some, and you
+   [accept, edit or reject](analyst.md#proposed-probes) each one.
 
 Rules garimpo keeps:
 

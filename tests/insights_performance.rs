@@ -1435,6 +1435,17 @@ struct RecordingIssueOpener {
 }
 
 impl features::insights::IssueOpener for RecordingIssueOpener {
+    fn answer_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        _: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        unreachable!("nothing answers issue #{} here", *issue_number)
+    }
+
     fn open_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,
@@ -2672,7 +2683,7 @@ async fn sweep_expires_a_flaky_check_whose_runs_had_other_events_or_bases() {
 }
 
 #[tokio::test]
-async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
+async fn a_sweep_makes_one_insight_for_each_problem_and_never_copies_a_finding() {
     let test_db = database::testing::test_database().await;
     let base_now = time::OffsetDateTime::from_unix_timestamp(1_797_240_000).unwrap();
     let clock = std::sync::Arc::new(std::sync::Mutex::new(base_now - time::Duration::days(10)));
@@ -2942,7 +2953,7 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
             panic!("project exists")
         },
     };
-    assert!(first_sweep.created >= 5, "expected suggestions from all 5 signals: {first_sweep:?}");
+    assert_eq!(first_sweep.created, 3, "a crash, a mutant and a slow check: {first_sweep:?}");
     assert_eq!(first_sweep.updated, 0);
 
     let second_sweep = match database::within(
@@ -2976,11 +2987,12 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
     .unwrap();
     let kinds: std::collections::BTreeSet<_> =
         all_insights.iter().map(|insight| insight.signal_kind).collect();
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Fuzz));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Mutation));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Metrics));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Logs));
-    assert!(kinds.contains(&database::types::insights::InsightSignalKind::Traces));
+    let own = [
+        database::types::insights::InsightSignalKind::Fuzz,
+        database::types::insights::InsightSignalKind::Mutation,
+        database::types::insights::InsightSignalKind::Metrics,
+    ];
+    assert_eq!(kinds, own.into(), "the two Sentinel findings stay findings");
     for insight in &all_insights {
         assert!((2..=3).contains(&insight.options.as_slice().len()));
         assert_ne!(insight.evidence.summary(), "");
@@ -3066,8 +3078,8 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
 
     let to_dismiss = all_insights
         .iter()
-        .find(|i| i.signal_kind == database::types::insights::InsightSignalKind::Logs)
-        .expect("logs suggestion present");
+        .find(|i| i.signal_kind == database::types::insights::InsightSignalKind::Mutation)
+        .expect("mutation suggestion present");
     let dismissed = database::within(
         database::Budget::of(1),
         features::insights::dismiss_insight(&pool, to_dismiss.id),
@@ -3093,7 +3105,7 @@ async fn insights_five_signal_sweep_dedup_handoff_dismiss_and_reflect() {
         features::insights::list_insights_filtered(
             &pool,
             Some(project_id),
-            Some(database::types::insights::InsightSignalKind::Logs),
+            Some(database::types::insights::InsightSignalKind::Mutation),
             true,
             None,
             database::queries::insights::LIST_LIMIT_MAX_NZ,
@@ -4569,7 +4581,7 @@ fn multi_project_sweep_batches_queries_and_keeps_write_transactions_short() {
             }
 
             assert_eq!(read_txs, 5);
-            assert_eq!(write_txs, 4);
+            assert_eq!(write_txs, 5);
             assert_eq!(write_log_chunk_queries, 0);
             assert_eq!(write_mutation_queries, 0);
             assert_eq!(read_log_chunk_queries, 7);

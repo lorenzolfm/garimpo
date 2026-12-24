@@ -2270,6 +2270,14 @@ async fn execute_json(
                     Err(ToolCallError::NotFound("job not found".to_owned()))
                 },
                 features::mcp::JobLogOutcome::Found { job_id, job_public_id, page } => {
+                    let recorded = features::mcp::record_job_log_read(pool, token, job_id, &page);
+                    let recorded = recorded.await.map_err(ToolCallError::Database)?;
+                    if recorded == features::mcp::LogReadOutcome::TooMany {
+                        return Err(ToolCallError::InvalidArguments(format!(
+                            "an analysis reads at most {} pages of job logs",
+                            database::queries::job_log_reads::PER_TOKEN_MAX
+                        )));
+                    }
                     let output = map_job_log_output(*job_id, job_public_id.to_string(), page);
                     Ok(serde_json::to_value(output).unwrap_or_else(|error| {
                         unreachable!("typed MCP output serializes: {error}")

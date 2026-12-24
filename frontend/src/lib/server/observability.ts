@@ -125,7 +125,7 @@ export function severityFromProto(severity: ProjectProbeSeverity): ProjectProbeS
   }
 }
 
-function severityToProto(severity: ProjectProbeSeverityName): ProjectProbeSeverity {
+export function severityToProto(severity: ProjectProbeSeverityName): ProjectProbeSeverity {
   switch (severity) {
     case "info":
       return ProjectProbeSeverity.INFO;
@@ -151,6 +151,12 @@ export function thresholdFromProto(
     comparator: comparatorFromProto(threshold.comparator),
     value: threshold.value,
   };
+}
+
+export function thresholdToProto(threshold: ProbeThresholdView | null): ProbeThreshold | undefined {
+  return threshold === null
+    ? undefined
+    : { comparator: comparatorToProto(threshold.comparator), value: threshold.value };
 }
 
 export function observabilityView(raw: ProjectObservability): ProjectObservabilityView {
@@ -321,12 +327,7 @@ export async function upsertProjectProbe(
       kind: probeKindToProto(input.kind),
       feedPublicId: input.feedPublicId,
       query: input.query.trim(),
-      threshold: input.threshold
-        ? {
-            comparator: comparatorToProto(input.threshold.comparator),
-            value: input.threshold.value,
-          }
-        : undefined,
+      threshold: thresholdToProto(input.threshold),
       windowSeconds: input.windowSeconds,
       severity: severityToProto(input.severity),
       enabled: input.enabled,
