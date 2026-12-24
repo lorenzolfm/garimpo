@@ -319,7 +319,7 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             .await?;
             due.extend(findings.into_iter().map(|finding| (project.project_id, finding)));
         }
-        due.sort_by_key(|(_, finding)| finding.first_seen);
+        due.sort_by_key(|(_, finding)| (std::cmp::Reverse(finding.severity), finding.first_seen));
         for (project_id, finding) in due {
             let new = database::queries::analyses::NewAnalysis {
                 project_id,
@@ -635,40 +635,38 @@ async fn begin(
 }
 
 pub async fn complete(
-    garimpo: crate::signals::Garimpo<'_>,
+    sources: verify::Sources<'_>,
     claim: Claim,
     usage: database::queries::analyses::Usage,
     result_json: String,
     rendering: crate::designs::Rendering,
 ) -> Result<EndOutcome, database::Error> {
-    let begun = begin(garimpo.pool, claim, usage, result_json, rendering).await?;
+    let pool = sources.garimpo.pool;
+    let begun = begin(pool, claim, usage, result_json, rendering).await?;
     let (analysis, token_id, answer) = match begun {
         Begun::Ended(outcome) => return Ok(outcome),
         Begun::Verifying { analysis, token_id, answer } => (analysis, token_id, answer),
     };
-    let verifying = verify::verify(garimpo, &analysis, token_id, &answer);
+    let verifying = verify::verify(sources, &analysis, token_id, &answer);
     let verified = match tokio::time::timeout(VERIFY_MAX, verifying).await {
         Ok(verified) => verified?,
         Err(_) => Err(verify::Unavailable),
     };
-    garimpo
-        .pool
-        .write(async move |connection| {
-            let found =
-                database::queries::analyses::verifying(connection, analysis.id, claim.attempt)
-                    .await?;
-            let Some(held) = found else {
-                return Ok(EndOutcome::NotHeld);
-            };
-            let state = if let Ok(verified) = &verified {
-                verify::store(connection, &held, verified).await?;
-                database::types::analyses::AnalysisState::Completed
-            } else {
-                let failure = database::types::analyses::AnalysisFailure::VerificationUnavailable;
-                let why = database::queries::analyses::Return::Failed(failure);
-                database::queries::analyses::give_back(connection, &held, why).await?
-            };
-            Ok(EndOutcome::Ended(state))
-        })
-        .await
+    pool.write(async move |connection| {
+        let found =
+            database::queries::analyses::verifying(connection, analysis.id, claim.attempt).await?;
+        let Some(held) = found else {
+            return Ok(EndOutcome::NotHeld);
+        };
+        let state = if let Ok(verified) = &verified {
+            verify::store(connection, &held, verified).await?;
+            database::types::analyses::AnalysisState::Completed
+        } else {
+            let failure = database::types::analyses::AnalysisFailure::VerificationUnavailable;
+            let why = database::queries::analyses::Return::Failed(failure);
+            database::queries::analyses::give_back(connection, &held, why).await?
+        };
+        Ok(EndOutcome::Ended(state))
+    })
+    .await
 }

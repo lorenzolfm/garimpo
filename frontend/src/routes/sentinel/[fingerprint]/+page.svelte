@@ -160,6 +160,38 @@
     {/if}
   </SurfaceCard>
 
+  {#if data.investigation}
+    {@const found = data.investigation}
+    <SurfaceCard as="section" ariaLabelledby="investigation" class="space-y-3">
+      <h2 id="investigation" class="text-lg font-semibold">Investigation</h2>
+      <p class="text-sm text-fg-secondary">
+        An agent with read-only tools looked into this <Timestamp iso={found.finishedAt} />. garimpo
+        measured each piece of evidence again. The conclusions are the agent's.
+      </p>
+      <p class="whitespace-pre-wrap">{found.summary}</p>
+      {#each found.causes as cause}
+        <div class="space-y-2 border-t border-border-subtle pt-3">
+          <h3 class="font-medium">{cause.title}</h3>
+          <p class="whitespace-pre-wrap">{cause.summary}</p>
+          <p class="whitespace-pre-wrap">What to do: {cause.action}</p>
+          <ul class="list-disc space-y-1 pl-5 text-sm text-fg-secondary">
+            {#each cause.evidence as evidence}
+              <li class="font-mono wrap-anywhere">{evidence}</li>
+            {/each}
+          </ul>
+        </div>
+      {/each}
+      {#if found.fix}
+        <div class="space-y-2 border-t border-border-subtle pt-3">
+          <h3 class="font-medium">Small fix: {found.fix.title}</h3>
+          <pre
+            class="max-h-96 overflow-auto rounded-control bg-canvas p-4 text-sm whitespace-pre-wrap
+                   wrap-anywhere">{found.fix.brief}</pre>
+        </div>
+      {/if}
+    </SurfaceCard>
+  {/if}
+
   {#if canFile}
     <SurfaceCard as="section" ariaLabelledby="file-issue" class="space-y-4">
       <h2 id="file-issue" class="scroll-mt-20 text-lg font-semibold">

@@ -38,6 +38,11 @@ export type WorkerBudgetBadge = {
   label: string;
 };
 
+export type WorkerBatchLaneView = {
+  maxCpuMillicores: number;
+  maxMemoryMib: number;
+};
+
 export type OwnerBudgetName = "away" | "present" | "suspended";
 
 export const CODE_RULE_KINDS = ["any-run", "person-pushed", "named-projects"] as const;
@@ -66,6 +71,7 @@ export type WorkerView = {
   memoryMib: number;
   diskFreeMib: string;
   capabilities: string[];
+  batchLane?: WorkerBatchLaneView | null;
   labels: string[];
   maxConcurrency: number;
   blockedCiSlots?: number;
@@ -411,6 +417,26 @@ export function formatMillicores(millicores: number | null | undefined): string 
     return "unknown";
   }
   return `${(millicores / 1000).toFixed(1)}c`;
+}
+
+export function formatExactCores(millicores: number): string {
+  return (millicores / 1000).toLocaleString("en-US", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 3,
+    useGrouping: false,
+  });
+}
+
+export function formatWorkerBatchLane(
+  batchLane: WorkerBatchLaneView | null | undefined,
+): string | null {
+  if (batchLane === null || batchLane === undefined) {
+    return null;
+  }
+  return (
+    `Batch lane: ${formatExactCores(batchLane.maxCpuMillicores)}c · ` +
+    `${batchLane.maxMemoryMib} MiB`
+  );
 }
 
 export type WorkerHeadroomSummary = {

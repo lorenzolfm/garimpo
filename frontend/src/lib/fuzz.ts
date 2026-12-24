@@ -104,6 +104,7 @@ export type ProjectHeaderView = {
   visibility: "public" | "private";
   mode: "gate" | "shadow";
   enabled: boolean;
+  appVisible: boolean;
   managedInGit: boolean;
   configSyncError: string | null;
   configSyncErrorAt: string | null;

@@ -36,6 +36,8 @@ let runDetailPage;
 let machinesPage;
 /** @type {typeof import("../src/lib/server/ci").mapProjectSummaries} */
 let mapProjectSummaries;
+/** @type {typeof import("../src/lib/server/ci").workerView} */
+let workerView;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/types").ProjectMode} */
 let ProjectMode;
 
@@ -55,7 +57,7 @@ before(async () => {
   ({ formatMib, workerStatusTone } = machinesLib);
   ({ control } = await vite.ssrLoadModule("/src/lib/server/grpc.ts"));
   ({ actions: machinesActions } = await vite.ssrLoadModule("/src/routes/machines/+page.server.ts"));
-  ({ mapProjectSummaries } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
+  ({ mapProjectSummaries, workerView } = await vite.ssrLoadModule("/src/lib/server/ci.ts"));
   ({ ProjectMode } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/types.ts"));
   ({ projectStatus } = await vite.ssrLoadModule("/src/lib/projects.ts"));
   projectsPage = (await vite.ssrLoadModule("/src/routes/projects/+page.svelte")).default;
@@ -142,10 +144,11 @@ describe("projects page", () => {
       body,
       /Shadow mode: posts neutral GitHub checks immediately and yields worker priority/,
     );
-    assert.match(body, /value="trunk"/);
+    assert.match(body, /aria-label="Run elo"[^>]*>(?:<!--[^>]*-->)*Run…/);
+    assert.match(body, /disabled=""[^>]*aria-label="Run paused-repo"/);
     assert.doesNotMatch(body, /lorenzolfm\/homelab/);
-    assert.match(body, /trusted: lorenzolfm/);
-    assert.match(body, /labels: nix, homelab-2/);
+    assert.doesNotMatch(body, /trusted: lorenzolfm/);
+    assert.doesNotMatch(body, /labels: nix, homelab-2/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
     assert.match(body, /role="status"[^>]*>[\s\S]*Loading undeclared repositories…/);
     assert.doesNotMatch(body, /Install the GitHub App on/);
@@ -231,7 +234,7 @@ describe("projects page", () => {
     );
     assert.doesNotMatch(body, /Last run found no/);
     assert.equal((body.match(/role="alert"/g) ?? []).length, 1);
-    assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run now/);
+    assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run…/);
   });
 
   it("renders generic projects.toml guidance, labeled copy buttons, and live region", () => {
@@ -3275,5 +3278,70 @@ describe("machines page", () => {
     assert.equal(grpcRejected.status, 400);
     assert.match(grpcRejected.data.problem, /deploy workers cannot use budget leasing/i);
     assert.equal(grpcRejected.data.values.budgetCoresMillicores, "12000");
+  });
+
+  it("preserves fuzz capability and batchLane in workerView and renders them on /machines", () => {
+    assert.equal(machinesLib.formatWorkerBatchLane(null), null);
+    assert.equal(machinesLib.formatWorkerBatchLane(undefined), null);
+    assert.equal(
+      machinesLib.formatWorkerBatchLane({ maxCpuMillicores: 2000, maxMemoryMib: 4096 }),
+      "Batch lane: 2.0c · 4096 MiB",
+    );
+
+    const mapped = workerView(
+      /** @type {any} */ ({
+        id: 21n,
+        name: "worker-mini",
+        status: 1,
+        os: 1,
+        arch: 1,
+        hardware: { cpuCores: 4, memoryMib: 8192, diskFreeMib: 102400n },
+        capabilities: {
+          nix: true,
+          nixEvalJobs: false,
+          podman: true,
+          docker: false,
+          fuzz: true,
+          batchLane: { maxCpuMillicores: 2000, maxMemoryMib: 4096 },
+        },
+        labels: ["homelab"],
+        maxConcurrency: 2,
+        paused: false,
+        acceptingWork: true,
+      }),
+    );
+    assert.deepEqual(mapped.capabilities, ["nix", "podman", "fuzz"]);
+    assert.deepEqual(mapped.batchLane, { maxCpuMillicores: 2000, maxMemoryMib: 4096 });
+
+    const withoutLane = workerView(
+      /** @type {any} */ ({
+        id: 22n,
+        name: "worker-plain",
+        status: 1,
+        os: 1,
+        arch: 1,
+        hardware: { cpuCores: 4, memoryMib: 8192, diskFreeMib: 102400n },
+        capabilities: { nix: true, fuzz: false },
+        labels: [],
+        maxConcurrency: 2,
+        paused: false,
+        acceptingWork: true,
+      }),
+    );
+    assert.deepEqual(withoutLane.capabilities, ["nix"]);
+    assert.equal(withoutLane.batchLane, null);
+
+    const { body } = render(machinesPage, {
+      props: {
+        data: {
+          cacheMachinesState: NO_PUBLISHERS,
+          pageTitle: "Machines",
+          problem: null,
+          workers: [mapped, withoutLane],
+        },
+      },
+    });
+    assert.match(body, /Batch lane: 2\.0c · 4096 MiB/);
+    assert.match(body, /nix, podman, fuzz/);
   });
 });

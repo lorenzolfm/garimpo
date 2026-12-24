@@ -60,7 +60,7 @@ fn source_store_path(nar_sha256: &[u8; 32]) -> String {
     for (index, byte) in digest.iter().enumerate() {
         folded[index % STORE_HASH_BYTES] ^= byte;
     }
-    let path = format!("/nix/store/{}-source", crate::cache_push::encode_nixbase32(&folded));
+    let path = format!("/nix/store/{}-source", nix_cache_core::encode_nixbase32(&folded));
     assert!(crate::cache_push::is_valid_store_path(&path));
     path
 }
@@ -581,7 +581,7 @@ fn store_hash(store_path: &str) -> &str {
 }
 
 fn narinfo(input: &LockedInput, file: &str, nar_size: u64) -> String {
-    let hash = crate::cache_push::encode_nixbase32(&input.nar_sha256);
+    let hash = nix_cache_core::encode_nixbase32_sha256(&input.nar_sha256);
     format!(
         "StorePath: {}\nURL: {file}\nCompression: zstd\nNarHash: sha256:{hash}\n\
          NarSize: {nar_size}\nReferences: \nCA: fixed:r:sha256:{hash}\n",

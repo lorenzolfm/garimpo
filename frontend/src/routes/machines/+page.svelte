@@ -55,6 +55,7 @@
     formatMib,
     formatPublicKeyPreview,
     formatRelativeTime,
+    formatWorkerBatchLane,
     formatWorkerBudget,
     formatWorkerBudgetBadges,
     formatWorkerHeadroom,
@@ -1303,6 +1304,7 @@
         {@const isRefuseAll = !isRevoked && isRefuseAllCodeRule(worker.codeRule)}
         {@const heldSlots = formatBlockedCiSlots(worker)}
         {@const headroomSummary = formatWorkerHeadroom(worker.headroom)}
+        {@const batchLaneSummary = formatWorkerBatchLane(worker.batchLane)}
         {@const budgetSummary = formatWorkerBudget(worker)}
         {@const budgetBadges = formatWorkerBudgetBadges(worker)}
         <tr
@@ -1383,6 +1385,11 @@
               {worker.cpuCores}c · {formatMib(worker.memoryMib)} ·
               {formatMib(worker.diskFreeMib)} free
             </div>
+            {#if batchLaneSummary}
+              <div class="text-[11px] text-fg-muted">
+                {batchLaneSummary}
+              </div>
+            {/if}
             {#if worker.capabilities.length > 0}
               <div class="text-[11px] text-fg-muted">
                 {worker.capabilities.join(", ")}

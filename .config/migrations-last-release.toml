@@ -60,4 +60,5 @@ migrations = [
   "2026-12-23-060000-0000_design_canvas",
   "2026-12-23-120000-0000_loop_templates",
   "2026-12-23-160000-0000_sentinel_suggestions",
+  "2026-12-23-190000-0000_sentinel_learning",
 ]

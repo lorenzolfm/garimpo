@@ -46,6 +46,15 @@ pub struct Threshold {
 pub struct Investigated {
     pub summary: String,
     pub insights: Vec<Insight>,
+    #[serde(default)]
+    pub fix: Option<Fix>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fix {
+    pub title: String,
+    pub brief: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -56,6 +65,23 @@ pub struct Insight {
     pub summary: String,
     pub action: String,
     pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub database_evidence: Vec<DatabaseEvidence>,
+}
+
+impl Insight {
+    #[must_use]
+    pub const fn cited(&self) -> usize {
+        self.evidence.len() + self.database_evidence.len()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseEvidence {
+    pub result_id: String,
+    pub column: Option<String>,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -274,7 +300,7 @@ pub fn parse(
             if investigated.insights.len() > INSIGHTS_MAX {
                 return Err(InvalidAnswer("the result has more than 8 insights"));
             }
-            if investigated.insights.iter().any(|insight| insight.evidence.len() > EVIDENCE_MAX) {
+            if investigated.insights.iter().any(|insight| insight.cited() > EVIDENCE_MAX) {
                 return Err(InvalidAnswer("an insight has more than 8 pieces of evidence"));
             }
             Ok(Answer::Investigated(investigated))
@@ -538,6 +564,52 @@ fn data_schema() -> serde_json::Value {
     })
 }
 
+fn investigated_schema(severities: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "insights"],
+        "properties": {
+            "summary": { "type": "string" },
+            "insights": { "type": "array", "maxItems": INSIGHTS_MAX, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "severity", "title", "summary", "action", "evidence",
+                    "database_evidence"
+                ],
+                "properties": {
+                    "severity": { "type": "string", "enum": severities },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "action": { "type": "string" },
+                    "evidence": {
+                        "type": "array",
+                        "maxItems": EVIDENCE_MAX,
+                        "items": evidence_schema()
+                    },
+                    "database_evidence": {
+                        "type": "array",
+                        "maxItems": EVIDENCE_MAX,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["result_id", "column", "value"],
+                            "properties": {
+                                "result_id": { "type": "string" },
+                                "column": {
+                                    "anyOf": [{ "type": "null" }, { "type": "string" }]
+                                },
+                                "value": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            } }
+        }
+    })
+}
+
 #[must_use]
 pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
     let severities = labels(
@@ -596,31 +668,23 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
                 }
             })
         },
-        database::queries::analyses::Ask::Review | database::queries::analyses::Ask::Explain(_) => {
-            serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["summary", "insights"],
-                "properties": {
-                    "summary": { "type": "string" },
-                    "insights": { "type": "array", "maxItems": INSIGHTS_MAX, "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["severity", "title", "summary", "action", "evidence"],
-                        "properties": {
-                            "severity": { "type": "string", "enum": severities },
-                            "title": { "type": "string" },
-                            "summary": { "type": "string" },
-                            "action": { "type": "string" },
-                            "evidence": {
-                                "type": "array",
-                                "maxItems": EVIDENCE_MAX,
-                                "items": evidence_schema()
-                            }
-                        }
-                    } }
+        database::queries::analyses::Ask::Review => investigated_schema(&severities),
+        database::queries::analyses::Ask::Explain(_) => {
+            let mut schema = investigated_schema(&severities);
+            schema["required"] = serde_json::json!(["summary", "insights", "fix"]);
+            schema["properties"]["fix"] = serde_json::json!({ "anyOf": [
+                { "type": "null" },
+                {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": ["title", "brief"],
+                    "properties": {
+                        "title": { "type": "string" },
+                        "brief": { "type": "string" }
+                    }
                 }
-            })
+            ] });
+            schema
         },
         database::queries::analyses::Ask::Suggest { tour, .. } => suggested_schema(tour),
         database::queries::analyses::Ask::Design { .. } => designed_schema(),

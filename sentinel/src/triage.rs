@@ -4,6 +4,9 @@ pub enum Hold {
     Muted {
         reason: String,
     },
+    MutedByChange {
+        change: String,
+    },
     MutedInLedger {
         reason: String,
     },
@@ -37,6 +40,7 @@ impl Hold {
             Self::RepoHourBudget { .. } => Some("repository_hour"),
             Self::RepoDayBudget { .. } => Some("repository_day"),
             Self::Muted { .. }
+            | Self::MutedByChange { .. }
             | Self::MutedInLedger { .. }
             | Self::MutedByHuman { .. }
             | Self::Snoozed { .. }
@@ -51,6 +55,9 @@ impl std::fmt::Display for Hold {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Muted { reason } => write!(formatter, "muted in sentinel.toml: {reason}"),
+            Self::MutedByChange { change } => {
+                write!(formatter, "muted by a change someone accepted: {change}")
+            },
             Self::MutedInLedger { reason } => write!(formatter, "muted: {reason}"),
             Self::MutedByHuman { repo, number } => {
                 write!(formatter, "muted: {repo}#{number} was closed as not planned")
@@ -306,6 +313,7 @@ pub fn plan_with_history<'p>(
         .copied()
         .filter(|item| !seen.contains(&item.fingerprint))
         .filter(|item| !unswept.contains(&item.probe))
+        .filter(|item| item.probe.as_str() != crate::config::WEEKLY_DIGEST_PROBE)
         .filter(|item| item.quiet_notified_at.is_none())
         .filter(|item| item.mute_reason.is_none() && item.snooze(now).is_none())
         .filter(|item| now - item.last_seen >= config.policy().quiet_after())
@@ -350,7 +358,12 @@ fn decide<'p>(
 ) -> Decision<'p> {
     let policy = config.policy();
     if let Some(mute) = config.mutes().iter().find(|mute| mute.matches(finding)) {
-        return Decision::Held(Hold::Muted { reason: mute.reason().to_owned() });
+        let reason = mute.reason().to_owned();
+        return Decision::Held(if mute.is_accepted_change() {
+            Hold::MutedByChange { change: reason }
+        } else {
+            Hold::Muted { reason }
+        });
     }
     if let Some(reason) = known.and_then(|item| item.mute_reason.as_deref()) {
         return Decision::Held(Hold::MutedInLedger { reason: reason.to_owned() });
@@ -358,7 +371,8 @@ fn decide<'p>(
     if let Some(until) = known.and_then(|item| item.snooze(now)) {
         return Decision::Held(Hold::Snoozed { until });
     }
-    if finding.severity < policy.min_severity() {
+    let digest = finding.kind == crate::finding::ProbeKind::Digest;
+    if finding.severity < policy.min_severity() && !digest {
         return Decision::Held(Hold::BelowSeverity);
     }
     let route = config.route_finding(finding);
@@ -375,6 +389,9 @@ fn decide<'p>(
             repo: entry.repo.to_string(),
             number: entry.number,
         }),
+        crate::ledger::IssueState::Open | crate::ledger::IssueState::ClosedCompleted if digest => {
+            Decision::Keep { entry }
+        },
         crate::ledger::IssueState::ClosedCompleted => Decision::Reopen { entry, route },
         crate::ledger::IssueState::Open if now - entry.updated_at < policy.recurrence_after() => {
             Decision::Keep { entry }

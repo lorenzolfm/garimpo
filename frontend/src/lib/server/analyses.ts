@@ -132,6 +132,14 @@ function insightView(raw: AnalystInsight): AnalystInsightView {
       windowStart: iso(cited.windowStart),
       windowEnd: iso(cited.windowEnd),
     })),
+    databaseEvidence: raw.databaseEvidence.map((cited) => ({
+      savedQuery: cited.savedQuery ?? null,
+      query: cited.query,
+      askedAt: iso(cited.askedAt),
+      column: cited.column ?? null,
+      citedValue: cited.citedValue,
+      observedValue: cited.observedValue,
+    })),
   };
 }
 

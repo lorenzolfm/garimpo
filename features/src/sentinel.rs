@@ -1,3 +1,6 @@
+pub mod flaky;
+pub mod investigation;
+pub mod learning;
 pub mod observability;
 pub mod signals;
 pub mod suggestions;
@@ -118,6 +121,7 @@ pub struct ListedFindings {
 pub struct FindingDetail {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub suggestion: Option<suggestions::Suggestion>,
+    pub investigation: Option<investigation::Investigation>,
     pub sightings: Vec<database::queries::sentinel::SentinelSighting>,
     pub actions: Vec<database::queries::sentinel::SentinelAction>,
 }
@@ -216,6 +220,7 @@ pub struct CommitSweepInput {
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
     pub coverage: Coverage,
+    pub study: Option<learning::Study>,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +283,10 @@ pub const fn to_db_kind(
         sentinel::finding::ProbeKind::Traces => {
             database::types::sentinel::SentinelProbeKind::Traces
         },
+        sentinel::finding::ProbeKind::Flaky => database::types::sentinel::SentinelProbeKind::Flaky,
+        sentinel::finding::ProbeKind::Digest => {
+            database::types::sentinel::SentinelProbeKind::Digest
+        },
     }
 }
 
@@ -300,6 +309,10 @@ pub const fn from_db_kind(
         database::types::sentinel::SentinelProbeKind::Crash => sentinel::finding::ProbeKind::Crash,
         database::types::sentinel::SentinelProbeKind::Traces => {
             sentinel::finding::ProbeKind::Traces
+        },
+        database::types::sentinel::SentinelProbeKind::Flaky => sentinel::finding::ProbeKind::Flaky,
+        database::types::sentinel::SentinelProbeKind::Digest => {
+            sentinel::finding::ProbeKind::Digest
         },
     }
 }
@@ -610,6 +623,7 @@ pub struct SweepHistory {
     pub tracked: Vec<sentinel::triage::TrackedFinding>,
     pub suggested: Vec<sentinel::budget::Suggested>,
     pub explained_at: Vec<time::OffsetDateTime>,
+    pub changes: Vec<sentinel::learn::Change>,
 }
 
 pub async fn load_history(pool: &database::Pool) -> Result<SweepHistory, database::Error> {
@@ -629,7 +643,8 @@ pub async fn load_history(pool: &database::Pool) -> Result<SweepHistory, databas
             .iter()
             .map(|row| to_tracked(row, waiting.get(&row.fingerprint).copied()))
             .collect();
-        Ok(SweepHistory { now, control, tracked, suggested, explained_at })
+        let changes = learning::accepted(connection).await?;
+        Ok(SweepHistory { now, control, tracked, suggested, explained_at, changes })
     })
     .await
 }
@@ -671,9 +686,11 @@ pub async fn get_finding(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
+        let investigation = investigation::load(connection, &fingerprint).await?;
         Ok(GetFindingOutcome::Found(Box::new(FindingDetail {
             finding,
             suggestion,
+            investigation,
             sightings,
             actions,
         })))
@@ -692,6 +709,7 @@ pub struct FilingStatus {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub filing: Filing,
     pub suggestion: Option<suggestions::Suggestion>,
+    pub investigation: Option<investigation::Investigation>,
 }
 
 pub async fn filing_status(
@@ -736,7 +754,9 @@ pub async fn filing_status(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        Ok(GetFindingOutcome::Found(Box::new(FilingStatus { finding, filing, suggestion })))
+        let investigation = investigation::load(connection, &fingerprint).await?;
+        let status = FilingStatus { finding, filing, suggestion, investigation };
+        Ok(GetFindingOutcome::Found(Box::new(status)))
     })
     .await
 }
@@ -863,6 +883,7 @@ pub async fn file_issue(
             };
             (suggestions::SentinelWrite { audience: context.audience, write }, None)
         };
+        let write = investigation::enrich(connection, &fingerprint, &write).await?;
         let action =
             enqueue_github_action(connection, &finding.fingerprint, issue_ref, &write, now).await?;
         Ok(FileIssueOutcome::Queued { finding: Box::new(finding), action })
@@ -1220,6 +1241,9 @@ pub async fn commit_plan(
         let slow_swept_at = if *slow { Some(*started_at) } else { control.slow_swept_at };
         database::queries::sentinel::record_sweep(connection, swept_at, slow_swept_at).await?;
     }
+    if let Some(study) = &input.study {
+        learning::save(connection, study).await?;
+    }
     Ok(CommitPlanOutcome::Committed(CommittedPlan { tally, refusals, actions }))
 }
 
@@ -1319,6 +1343,7 @@ async fn carry_out(
     let hold = database::types::sentinel::SentinelActionKind::Hold;
     match step {
         Step::Suggest(planned) => {
+            let write = investigation::enrich(connection, fingerprint, planned.write).await?;
             database::queries::sentinel::insert_action(
                 connection,
                 &database::queries::sentinel::NewSentinelAction {
@@ -1327,7 +1352,7 @@ async fn carry_out(
                     status: database::types::sentinel::SentinelActionStatus::Suggested,
                     reason: None,
                     issue: planned.issue,
-                    payload_json: Some(planned.write.to_json()),
+                    payload_json: Some(write.to_json()),
                     explained: planned.explained,
                     created_at: now,
                     completed_at: None,
@@ -1362,10 +1387,11 @@ async fn refresh(
     if current {
         return Ok(waiting.clone());
     }
+    let write = investigation::enrich(connection, &waiting.fingerprint, planned.write).await?;
     let refreshed = database::queries::sentinel::refresh_suggestion(
         connection,
         waiting.id,
-        &planned.write.to_json(),
+        &write.to_json(),
         planned.issue.as_ref(),
     )
     .await?;

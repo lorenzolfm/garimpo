@@ -493,3 +493,43 @@ fn an_alert_summary_is_redacted_before_it_is_escaped() {
     assert!(public.contains("> \\[REDACTED\\] of \\<email\\> on \\<ip\\>"), "{public}");
     assert!(!public.contains("ana@") && !public.contains("hunter2"), "{public}");
 }
+
+fn investigation() -> sentinel::render::Investigation {
+    sentinel::render::Investigation {
+        summary: "The disk filled up.".to_owned(),
+        causes: vec![sentinel::render::Cause {
+            title: "Old quotes stay".to_owned(),
+            summary: "Nothing deletes them.".to_owned(),
+            action: "Delete them.".to_owned(),
+            evidence: vec!["max is 0.95 in disk_used_ratio".to_owned()],
+            database_evidence: vec!["stuck is 41 in SELECT count(*) FROM quotes".to_owned()],
+        }],
+        fix: None,
+    }
+}
+
+#[test]
+fn an_investigation_keeps_database_numbers_out_of_a_public_repository() {
+    let body = "Disk full.\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n";
+    let shown = |audience| sentinel::render::with_investigation(body, &investigation(), audience);
+    let private = shown(sentinel::render::Audience::Private);
+    assert!(private.contains("disk_used_ratio") && private.contains("stuck is 41"), "{private}");
+    let public = shown(sentinel::render::Audience::Public);
+    assert!(public.contains("Old quotes stay") && public.contains("disk_used_ratio"), "{public}");
+    assert!(!public.contains("SELECT"), "{public}");
+    assert!(!public.contains("41"), "{public}");
+    assert!(public.contains("numbers from the project's database"), "{public}");
+    assert_eq!(shown(sentinel::render::Audience::PublicUnclaimed), body);
+}
+
+#[test]
+fn a_runbook_with_its_own_investigation_heading_stays_whole() {
+    let runbook = "Start here.\n#### Investigation\nRun df -h.\n";
+    let body =
+        format!("```text\n{runbook}```\n\n<sub>Filed by garimpo sentinel. Fingerprint 0.</sub>\n");
+    let audience = sentinel::render::Audience::Private;
+    let once = sentinel::render::with_investigation(&body, &investigation(), audience);
+    assert!(once.contains(runbook), "{once}");
+    let twice = sentinel::render::with_investigation(&once, &investigation(), audience);
+    assert_eq!(once, twice, "a new investigation replaces the old one");
+}

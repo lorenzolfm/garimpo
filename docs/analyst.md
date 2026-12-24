@@ -21,7 +21,7 @@ Nothing installs or starts the runner for you.
 An analysis is queued by:
 
 - **Propose probes** or **Review project**, on the project's Observability page.
-- A new finding of the project, less than 24 hours old.
+- A new finding of the project, less than 24 hours old. The most severe ones go first.
 - Each new day (UTC), as one review.
 - **Run now** on a loop, or the loop's cadence.
 - **Ask for a revision**, on the canvas of a design.
@@ -37,8 +37,9 @@ tokens. A disabled project is never analyzed.
 Loops are apart from this switch. Creating a loop is its opt-in, it needs no enabled scope unless it
 reads signals, and pausing it cancels its open run and revokes the token.
 
-**What the agent reads goes to the harness's provider.** That includes job logs, log lines and span
-attributes. garimpo masks secrets of known shapes first. This catches accidents and isn't a boundary:
+**What the agent reads goes to the harness's provider.** That includes job logs, log lines, span
+attributes, and what the project's [integrations](integrations.md) allow. garimpo masks secrets of
+known shapes first. This catches accidents and isn't a boundary:
 a secret of an unknown shape passes.
 
 ### Budgets
@@ -64,6 +65,9 @@ expires one minute after the run's deadline. For a loop, garimpo also refuses th
 the loop may read. garimpo revokes it as soon as the attempt ends, so an old
 attempt can't keep reading.
 
+One tool call can take up to 3 minutes. The runner sets that limit because Claude Code drops a call
+to a remote server after one minute, and [a website audit](integrations.md) can take two.
+
 ## Verification
 
 The agent returns JSON that matches a schema. garimpo then checks each item, and lists what it
@@ -76,6 +80,11 @@ again, through the same scope, and rejects the insight when:
 - a cited value is more than 5% away from what the query returns now
 - an open insight has the same title
 - the project already has 100 open insights
+
+An explanation of a finding can hold a draft of an issue with the fix, when the change is small and
+the cause is clear. garimpo drops the draft when no insight survives. The explanation and the draft
+show on the finding's page and go into the text of its waiting suggestion. Nothing is filed until a
+person presses the button. See [Sentinel](design/007-sentinel.md#investigations).
 
 A proposed probe must run inside the project's scope and return data. It is rejected when it would have
 fired at more than half of the points of the last 7 days, when it repeats a probe, or when 32 proposals
@@ -249,7 +258,7 @@ The environment is cleared too. Only `HOME`,
 | --- | --- |
 | `--tools ""` | No shell, file or web tool |
 | `--strict-mcp-config`, `--mcp-config` | garimpo is the only MCP server |
-| `--allowedTools` | Only garimpo's read and signal tools |
+| `--allowedTools` | Only garimpo's read, signal and integration tools |
 | `--permission-mode dontAsk`, `--permission-prompts none` | Anything else is refused |
 | `--setting-sources ""`, `--restricted`, `--disable-slash-commands` | No settings, hooks or skills |
 | `--no-session-persistence` | The run isn't saved as a session |

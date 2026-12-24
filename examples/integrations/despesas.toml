@@ -1,0 +1,42 @@
+project = "despesas"
+reads = "How many imports run and fail. Never an account, an amount or a description."
+
+[postgres]
+host = "postgres"
+database = "despesas"
+user = "despesas_loop"
+password_file = "/etc/garimpo/integration-secrets/despesas/password"
+
+[[postgres.table]]
+name = "loops.imports"
+columns = ["source", "started_at", "outcome"]
+shown = ["source", "outcome"]
+
+[github]
+reads = ["issues", "pull_requests"]
+
+[[query]]
+name = "import-failures"
+owner = "lorenzolfm"
+asks = "Which sources failed to import in the last day?"
+sql = """
+SELECT source, count(*) AS imports, count(*) FILTER (WHERE outcome = 'failed') AS failed
+  FROM loops.imports
+ WHERE started_at > now() - INTERVAL '1 day'
+ GROUP BY source
+ ORDER BY failed DESC"""
+value = "failed"
+op = ">"
+threshold = 0
+
+[[query]]
+name = "import-silence"
+owner = "lorenzolfm"
+asks = "How many hours ago did the last import succeed?"
+sql = """
+SELECT round(extract(epoch FROM now() - max(started_at)) / 3600) AS hours
+  FROM loops.imports
+ WHERE outcome = 'succeeded'"""
+value = "hours"
+op = ">"
+threshold = 48
