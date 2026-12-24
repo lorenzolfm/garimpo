@@ -85,13 +85,6 @@ enum SuggestionState {
   SUGGESTION_STATE_DISMISSED = 8;
 }
 
-enum SuggestionLevel {
-  SUGGESTION_LEVEL_UNSPECIFIED = 0;
-  SUGGESTION_LEVEL_LOW = 1;
-  SUGGESTION_LEVEL_MEDIUM = 2;
-  SUGGESTION_LEVEL_HIGH = 3;
-}
-
 enum SuggestionOutcome {
   SUGGESTION_OUTCOME_UNSPECIFIED = 0;
   SUGGESTION_OUTCOME_WORKED = 1;
@@ -278,17 +271,6 @@ message InboxItem {
   string project_slug = 4;
 }
 
-message SuggestionOption {
-  string title = 1;
-  string summary = 2;
-  string impact = 3;
-  string scope = 4;
-  string risk = 5;
-  SuggestionLevel risk_level = 6;
-  string issue_title = 7;
-  string issue_body = 8;
-}
-
 message SuggestionSignal {
   string note = 1;
   ProjectProbeKind kind = 2;
@@ -300,11 +282,6 @@ message SuggestionSignal {
   double cited_value = 8;
   double observed_value = 9;
   repeated ChartPoint points = 10;
-}
-
-message ChartPoint {
-  int64 unix_seconds = 1;
-  double value = 2;
 }
 
 message PageItem {

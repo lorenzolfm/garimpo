@@ -258,6 +258,25 @@ pub enum Refusal {
     TooLarge,
 }
 
+impl Refusal {
+    #[must_use]
+    pub const fn may_pass(&self) -> bool {
+        match self {
+            Self::NoMapping
+            | Self::MappingDisabled
+            | Self::DataSourceDisabled
+            | Self::TokenUnreadable
+            | Self::DataSource(_) => true,
+            Self::NoMappedService
+            | Self::Feed(_)
+            | Self::FeedOfAnotherType(_)
+            | Self::Query(_)
+            | Self::Rejected(_)
+            | Self::TooLarge => false,
+        }
+    }
+}
+
 impl std::fmt::Display for Refusal {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -989,20 +1008,71 @@ fn cited_series<'a>(
     matching.next().is_none().then_some(only)
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Measurement {
     pub value: Option<f64>,
     pub points: Vec<(i64, f64)>,
+    pub is_capped: bool,
+    pub feed_id: database::types::DataSourceFeedId,
+    pub scoped_query: String,
 }
 
-fn thinned(series: &sentinel::sources::Series) -> Vec<(i64, f64)> {
+fn thinned(points: impl IntoIterator<Item = (i64, f64)>) -> Vec<(i64, f64)> {
     let points: Vec<(i64, f64)> =
-        series.points.iter().copied().filter(|(_, value)| value.is_finite()).collect();
+        points.into_iter().filter(|(_, value)| value.is_finite()).collect();
     let every = points.len().div_ceil(CHART_POINTS_MAX).max(1);
     let skipped = points.len().saturating_sub(1) % every;
     let thinned: Vec<(i64, f64)> = points.into_iter().skip(skipped).step_by(every).collect();
     assert!(thinned.len() <= CHART_POINTS_MAX);
     thinned
+}
+
+fn on_grid(
+    found: &[sentinel::sources::Series],
+    window: Window,
+    step: std::num::NonZeroU32,
+) -> Vec<(i64, f64)> {
+    let (start, step) = (window.start.unix_timestamp(), i64::from(step.get()));
+    let mut grid: std::collections::BTreeMap<i64, f64> =
+        (0..=i64::from(window.seconds()) / step).map(|index| (start + index * step, 0.0)).collect();
+    for (at, value) in found.iter().flat_map(|series| &series.points) {
+        let nearest = start + (at - start + step / 2).div_euclid(step) * step;
+        if let Some(count) = grid.get_mut(&nearest).filter(|_| value.is_finite()) {
+            *count = count.max(*value);
+        }
+    }
+    grid.into_iter().collect()
+}
+
+fn chart_step(window: Window) -> std::num::NonZeroU32 {
+    let points = u32::try_from(CHART_POINTS_MAX)
+        .unwrap_or_else(|_| unreachable!("a chart has {CHART_POINTS_MAX} points"));
+    std::num::NonZeroU32::new(window.seconds().div_ceil(points))
+        .unwrap_or(std::num::NonZeroU32::MIN)
+}
+
+async fn charted_lines(
+    garimpo: Garimpo<'_>,
+    grounds: &Grounds,
+    scoped: &sentinel::scope::ScopedLogql,
+    window: Window,
+) -> Vec<(i64, f64)> {
+    let step = chart_step(window);
+    let start = window.start + time::Duration::seconds(i64::from(step.get()));
+    if start >= window.end {
+        return Vec::new();
+    }
+    let charted = Window { start, end: window.end };
+    let counted = std::time::Duration::from_secs(step.get().into());
+    let counting = garimpo.reader.log_counts(grounds.place(charted), scoped, counted, step).await;
+    match counting {
+        Ok(found) => thinned(on_grid(&found, charted, step)),
+        Err(unread) => {
+            let refusal = Refusal::from(unread);
+            tracing::info!(%refusal, "the lines of a cited query have no chart");
+            Vec::new()
+        },
+    }
 }
 
 fn count_of(items: usize) -> f64 {
@@ -1036,9 +1106,7 @@ pub async fn measure_again(
     citation: Citation<'_>,
 ) -> Result<Outcome<Measurement>, database::Error> {
     let Citation { result, measure, series } = citation;
-    if !measure.measures(result.kind) {
-        return Ok(Outcome::Read(Measurement::default()));
-    }
+    assert!(measure.measures(result.kind));
     let window = Window {
         start: result.window_start.to_offset(time::UtcOffset::UTC),
         end: result.window_end.to_offset(time::UtcOffset::UTC),
@@ -1048,8 +1116,8 @@ pub async fn measure_again(
     let kind = SignalKind::of(result.kind);
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, kind, feed).await?);
     let place = grounds.place(window);
-    let mut points = Vec::new();
-    let value = match kind {
+    let feed_id = grounds.feed.feed.id;
+    let measurement = match kind {
         SignalKind::Metrics => {
             let step = result
                 .step_seconds
@@ -1061,14 +1129,26 @@ pub async fn measure_again(
             let limit = u32::from(SERIES_MAX) + 1;
             let found = or_refuse!(garimpo.reader.metrics(place, &scoped, step, limit).await);
             let cited = cited_series(&found, series);
-            points = cited.map_or_default(thinned);
-            cited.and_then(|series| measured(series, measure))
+            Measurement {
+                value: cited.and_then(|series| measured(series, measure)),
+                points: cited.map_or_default(|series| thinned(series.points.iter().copied())),
+                is_capped: false,
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
+            }
         },
         SignalKind::Logs => {
             let scoped = or_refuse!(grounds.logs().and_then(|scope| scope.scope(&result.query)));
             let limit = u32::from(LINES_MAX);
             let found = or_refuse!(garimpo.reader.log_lines(place, &scoped, limit).await);
-            Some(count_of(found.len().min(usize::from(LINES_MAX))))
+            let lines = found.len().min(usize::from(LINES_MAX));
+            Measurement {
+                value: Some(count_of(lines)),
+                points: charted_lines(garimpo, &grounds, &scoped, window).await,
+                is_capped: lines == usize::from(LINES_MAX),
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
+            }
         },
         SignalKind::Traces => {
             let scope = or_refuse!(grounds.traces());
@@ -1076,18 +1156,53 @@ pub async fn measure_again(
             let traces = u32::from(TRACES_MAX);
             let spans = u32::from(SPANS_PER_TRACE_MAX);
             let found = or_refuse!(garimpo.reader.spans(place, &scoped, traces, spans).await);
+            let is_capped = found.traces >= usize::from(TRACES_MAX);
             let page = spans_page(found, &scope, usize::from(TRACES_MAX));
-            if measure == database::types::analyses::EvidenceMeasure::Spans {
+            let value = if measure == database::types::analyses::EvidenceMeasure::Spans {
                 Some(count_of(page.items.len()))
             } else {
                 let longest = page.items.iter().map(|span| span.duration_ns).max();
                 longest.map(|nanoseconds| {
                     std::time::Duration::from_nanos(nanoseconds).as_secs_f64() * 1_000.0
                 })
+            };
+            Measurement {
+                value,
+                points: Vec::new(),
+                is_capped,
+                feed_id,
+                scoped_query: scoped.as_str().to_owned(),
             }
         },
     };
-    Ok(Outcome::Read(Measurement { value, points }))
+    Ok(Outcome::Read(measurement))
+}
+
+pub async fn read_logs_again(
+    garimpo: Garimpo<'_>,
+    project_id: database::types::ProjectId,
+    feed: database::types::Uuidv7,
+    results: &[database::queries::signal_queries::Recorded],
+    read: &mut (dyn FnMut(&str) + Send),
+) -> Result<Outcome<()>, database::Error> {
+    let choice = crate::observability::FeedChoice::PublicId(feed);
+    let grounds = or_refuse!(Grounds::of(garimpo, project_id, SignalKind::Logs, choice).await?);
+    let scope = or_refuse!(grounds.logs());
+    for result in results {
+        assert_eq!((result.feed, SignalKind::of(result.kind)), (feed, SignalKind::Logs));
+        let window = Window {
+            start: result.window_start.to_offset(time::UtcOffset::UTC),
+            end: result.window_end.to_offset(time::UtcOffset::UTC),
+        };
+        let scoped = or_refuse!(scope.scope(&result.query));
+        let limit = u32::from(LINES_MAX);
+        let found =
+            or_refuse!(garimpo.reader.log_lines(grounds.place(window), &scoped, limit).await);
+        for found in logs_page(found, usize::from(LINES_MAX)).items {
+            read(&found.line);
+        }
+    }
+    Ok(Outcome::Read(()))
 }
 
 impl SignalKind {
@@ -1122,18 +1237,31 @@ impl Trial {
         comparison.breaches(value, threshold)
     }
 
+    const fn worse(&self, one: f64, other: f64) -> f64 {
+        let low_is_bad = match self.threshold {
+            None => false,
+            Some(threshold) => matches!(
+                threshold.comparator(),
+                database::types::observability::ProbeThresholdComparator::Lt
+                    | database::types::observability::ProbeThresholdComparator::Lte
+            ),
+        };
+        if low_is_bad { one.min(other) } else { one.max(other) }
+    }
+
     fn window_seconds(&self) -> u32 {
         u32::try_from(self.window_seconds.get())
             .unwrap_or_else(|_| unreachable!("a probe's window is 60..=86400 seconds"))
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Tried {
     pub feed_id: database::types::DataSourceFeedId,
     pub scoped_query: String,
     pub points_evaluated: u32,
     pub points_fired: u32,
+    pub points: Vec<(i64, f64)>,
 }
 
 impl Tried {
@@ -1148,22 +1276,19 @@ impl Tried {
     }
 }
 
-fn points_of(
-    found: &[sentinel::sources::Series],
-    trial: &Trial,
-) -> std::collections::BTreeMap<i64, bool> {
+fn worst_points(found: &[sentinel::sources::Series], trial: &Trial) -> Vec<(i64, f64)> {
     let mut points = std::collections::BTreeMap::new();
     for (at, value) in found.iter().flat_map(|series| &series.points) {
-        let fired = points.entry(*at).or_insert(false);
-        *fired = *fired || trial.fires(*value);
+        let worst = points.entry(*at).or_insert(*value);
+        *worst = trial.worse(*worst, *value);
     }
-    points
+    points.into_iter().collect()
 }
 
-fn tally(outcomes: impl IntoIterator<Item = bool>) -> (u32, u32) {
-    outcomes
-        .into_iter()
-        .fold((0, 0), |(evaluated, fired), outcome| (evaluated + 1, fired + u32::from(outcome)))
+fn tally(points: &[(i64, f64)], trial: &Trial) -> (u32, u32) {
+    points.iter().fold((0, 0), |(evaluated, fired), (_, value)| {
+        (evaluated + 1, fired + u32::from(trial.fires(*value)))
+    })
 }
 
 pub async fn backtest(
@@ -1176,38 +1301,35 @@ pub async fn backtest(
         .unwrap_or_else(|error| unreachable!("the last seven days: {error}"));
     let grounds = or_refuse!(Grounds::of(garimpo, project_id, trial.kind, trial.feed).await?);
     let place = grounds.place(window);
-    let (scoped_query, (points_evaluated, points_fired)) = match trial.kind {
+    let (scoped_query, points) = match trial.kind {
         SignalKind::Metrics => {
             let scope = or_refuse!(grounds.metrics());
             let scoped = or_refuse!(scope.scope(&trial.query, window.seconds()));
             let reading =
                 garimpo.reader.metrics(place, &scoped, BACKTEST_STEP, BACKTEST_SERIES_MAX);
             let found = or_refuse!(reading.await);
-            (scoped.as_str().to_owned(), tally(points_of(&found, trial).into_values()))
+            (scoped.as_str().to_owned(), worst_points(&found, trial))
         },
         SignalKind::Logs => {
             let scope = or_refuse!(grounds.logs());
-            let scoped = or_refuse!(scope.scope(&trial.query));
+            let scoped = or_refuse!(scope.scope(scope.pipeline_of(&trial.query)));
             let everything = or_refuse!(scope.everything());
             let any = or_refuse!(garimpo.reader.log_lines(place, &everything, 1).await);
             let points = if any.is_empty() {
-                (0, 0)
+                Vec::new()
             } else {
                 let counted = std::time::Duration::from_secs(trial.window_seconds().into());
                 let reading = garimpo.reader.log_counts(place, &scoped, counted, BACKTEST_STEP);
-                let fired = points_of(&or_refuse!(reading.await), trial);
-                let evaluated = BACKTEST_SECONDS / BACKTEST_STEP + 1;
-                let (_, fired) = tally(fired.into_values());
-                (evaluated, fired.min(evaluated))
+                on_grid(&or_refuse!(reading.await), window, BACKTEST_STEP)
             };
             (scoped.as_str().to_owned(), points)
         },
         SignalKind::Traces => {
             let scope = or_refuse!(grounds.traces());
-            let scoped = or_refuse!(scope.scope(&trial.query));
+            let scoped = or_refuse!(scope.scope(scope.filter_of(&trial.query)));
             let everything = or_refuse!(scope.scope(""));
             let any = or_refuse!(garimpo.reader.spans(place, &everything, 1, 1).await);
-            let mut outcomes = Vec::new();
+            let mut points = Vec::new();
             if any.traces > 0 {
                 let seconds = time::Duration::seconds(trial.window_seconds().into());
                 let apart =
@@ -1217,14 +1339,21 @@ pub async fn backtest(
                     let place = grounds.place(Window { start: end - seconds, end });
                     let limit = u32::from(TRACES_SAMPLED_MAX);
                     let found = or_refuse!(garimpo.reader.spans(place, &scoped, limit, 1).await);
-                    outcomes.push(trial.fires(count_of(found.traces)));
+                    points.push((end.unix_timestamp(), count_of(found.traces)));
                     end -= apart;
                 }
             }
-            (scoped.as_str().to_owned(), tally(outcomes))
+            points.reverse();
+            (scoped.as_str().to_owned(), points)
         },
     };
+    let (points_evaluated, points_fired) = tally(&points, trial);
     assert!(points_fired <= points_evaluated);
-    let feed_id = grounds.feed.feed.id;
-    Ok(Outcome::Read(Tried { feed_id, scoped_query, points_evaluated, points_fired }))
+    Ok(Outcome::Read(Tried {
+        feed_id: grounds.feed.feed.id,
+        scoped_query,
+        points_evaluated,
+        points_fired,
+        points: points.into_iter().filter(|(_, value)| value.is_finite()).collect(),
+    }))
 }

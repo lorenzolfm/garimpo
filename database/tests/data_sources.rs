@@ -3,6 +3,8 @@ const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_so
 
 const ITEM_DETAIL_DOWN: &str =
     include_str!("../../migrations/2026-12-24-100000-0000_item_detail/down.sql");
+const REVIEW_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-060000-0000_review_analyst_output/down.sql");
 const INBOX_GRADES_DOWN: &str =
     include_str!("../../migrations/2026-12-24-030000-0000_inbox_grades/down.sql");
 const INTEGRATION_READS_DOWN: &str =
@@ -36,6 +38,7 @@ async fn the_migration_refuses_probes_that_name_no_data_source_and_keeps_them() 
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
     client.batch_execute(ITEM_DETAIL_DOWN).await.unwrap();
+    client.batch_execute(REVIEW_DOWN).await.unwrap();
     client.batch_execute(INBOX_GRADES_DOWN).await.unwrap();
     client.batch_execute(INTEGRATION_READS_DOWN).await.unwrap();
     client.batch_execute(LOOP_TEMPLATES_DOWN).await.unwrap();
