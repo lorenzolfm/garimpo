@@ -236,6 +236,10 @@ async fn serve(
             github_client.clone(),
         )),
     };
+    let cron_integrations = std::sync::Arc::new(features::integrations::Source {
+        configs: std::sync::Arc::clone(&integration_source.configs),
+        reader: std::sync::Arc::clone(&integration_source.reader),
+    });
     let crons = garimpo::crons::CRONS;
     #[cfg(feature = "testing")]
     let crons = if fast_enrolments { garimpo::crons::FAST_ENROLMENTS } else { crons };
@@ -593,6 +597,7 @@ async fn serve(
                 github: github_client.clone(),
                 sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
                 signals: cron_signals,
+                integrations: Some(cron_integrations),
             },
             draining.clone(),
         );

@@ -1,5 +1,6 @@
 import { DESIGN_VIEWPORTS, type DesignRegionView } from "$lib/design-canvas";
-import { parseKind } from "$lib/inbox";
+import { VERDICTS, parsePlanEdit } from "$lib/fix-check";
+import { itemHref, parseKind } from "$lib/inbox";
 import { ARCHIVE_NOTE_MAX_LENGTH, ARCHIVE_REASONS } from "$lib/inbox-item";
 import { SUGGESTION_OUTCOMES } from "$lib/loops";
 import { isValidUuid } from "$lib/observability";
@@ -12,8 +13,11 @@ import {
   verifyStepUp,
 } from "$lib/server/auth";
 import {
+  answerFixIssue,
   archiveInboxItem,
+  checkFixNow,
   getInboxItem,
+  overruleFix,
   setInboxHeart,
   snoozeInboxItem,
   startInboxItem,
@@ -133,7 +137,13 @@ function readStart(form: FormData) {
   if (hasText && (title.trim() === "" || body.trim() === "")) {
     return "The issue needs a title and a text.";
   }
+  const planText = readFormString(form, "plan");
+  const plan = planText === "" ? null : parsePlanEdit(planText);
+  if (planText !== "" && plan === null) {
+    return "The checks can't be read. Each one needs a name, a query and a number.";
+  }
   return {
+    plan,
     option: Number(option),
     solutionTitle: readFormString(form, "solution"),
     text: hasText ? { title, body } : null,
@@ -159,7 +169,45 @@ function readStepUp(form: FormData) {
   }
 }
 
+const ANSWERED = { comment: "The result is on the issue.", reopen: "The issue is open again." };
+
 export const actions = {
+  checkNow: (event) =>
+    act(event, "garimpo checks it in a minute or two.", (token, item) => checkFixNow(token, item)),
+  overrule: async (event) => {
+    const form = await event.request.formData();
+    const verdict = VERDICTS.find(({ id }) => id === readFormString(form, "verdict"));
+    if (verdict === undefined) {
+      return fail(400, { problem: "Choose a verdict." });
+    }
+    return act(event, `The verdict is now: ${verdict.label}.`, (token, item) =>
+      overruleFix(token, item, verdict.id),
+    );
+  },
+  answerFix: async (event) => {
+    const form = await event.request.formData();
+    const answer = readFormString(form, "answer");
+    if (answer !== "comment" && answer !== "reopen") {
+      return fail(400, { problem: "Choose what to do on GitHub." });
+    }
+    const item = readItem(event.params);
+    if (item.kind !== "finding") {
+      return act(event, ANSWERED[answer], (token) => answerFixIssue(token, item, answer));
+    }
+    const { token } = requireAuthenticatedSession(event.locals);
+    const stepUp = readStepUp(form);
+    if (!stepUp.ok) {
+      return fail(400, { problem: stepUp.error });
+    }
+    try {
+      await verifyStepUp(token, stepUp.proof);
+      await answerFixIssue(token, item, answer);
+    } catch (caught) {
+      const { status, message } = sentinelProblem(caught);
+      return fail(status, { problem: message });
+    }
+    redirect(303, itemHref(item));
+  },
   start: async (event) => {
     const form = await event.request.formData();
     const start = readStart(form);

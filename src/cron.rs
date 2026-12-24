@@ -8,6 +8,7 @@ pub struct Context {
     pub github: Option<std::sync::Arc<crate::github::Client>>,
     pub sentinel: Option<std::sync::Arc<crate::sentinel::service::SentinelRuntime>>,
     pub signals: Option<Signals>,
+    pub integrations: Option<std::sync::Arc<features::integrations::Source>>,
 }
 
 #[derive(Clone)]

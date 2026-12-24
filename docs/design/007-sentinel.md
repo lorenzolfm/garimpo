@@ -359,7 +359,9 @@ Each finding raised in the last 28 days has one outcome:
 - **Time to action** is the median time from when Sentinel last raised a finding to a person's
   action.
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
-  closed as completed with the 7 days after: gone, reduced by half or more, or unchanged.
+  closed as completed with the 7 days after: gone, reduced by half or more, or unchanged. When
+  garimpo [checked the fix](009-loops.md#did-the-fix-work) after its deploy, that verdict counts
+  instead: fixed is gone, and not fixed or worse is unchanged.
 
 The page also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
 days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
@@ -615,6 +617,7 @@ max_suggestions_per_repo_per_day = 10
 default_visibility = "public"            # or "private"
 max_model_calls_per_day = 20
 recurrence_after_hours = 24
+cluster_datasource_uid = "mimir"         # optional; has the metrics of Kubernetes and Argo CD
 
 [[route]]
 subjects = ["elo", "elo-*"]
@@ -668,3 +671,7 @@ probe = "error-logs"
 subject = "litd"
 reason = "litd logs errors by design; tracked upstream"
 ```
+
+`cluster_datasource_uid` is where garimpo looks for the version that runs when it
+[checks a fix](009-loops.md#did-the-fix-work). Without it, garimpo uses the data source of the metric
+probes when they all have the same one. With several, it can't see a deploy and waits for a person.

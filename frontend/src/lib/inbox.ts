@@ -22,6 +22,10 @@ export const INBOX_GRADES = [
 export type InboxGradeName = (typeof INBOX_GRADES)[number]["id"];
 
 export const INBOX_STATES = [
+  { id: "got-worse", label: "Got worse", tray: "needs-you" },
+  { id: "not-fixed", label: "Not fixed", tray: "needs-you" },
+  { id: "check-now", label: "Check now", tray: "needs-you" },
+  { id: "cant-tell", label: "Can't tell if it's fixed", tray: "needs-you" },
   { id: "ready-for-review", label: "Ready for review", tray: "needs-you" },
   { id: "suggested", label: "Suggested", tray: "needs-you" },
   { id: "held", label: "Held", tray: "needs-you" },
@@ -30,8 +34,10 @@ export const INBOX_STATES = [
   { id: "filed", label: "Issue open", tray: "in-flight" },
   { id: "in-progress", label: "In progress", tray: "in-flight" },
   { id: "measuring", label: "Measuring the fix", tray: "in-flight" },
+  { id: "verifying", label: "Verifying", tray: "in-flight" },
   { id: "snoozed", label: "Snoozed", tray: "snoozed" },
   { id: "muted", label: "Muted", tray: "done" },
+  { id: "fixed", label: "Fixed", tray: "done" },
   { id: "closed", label: "Closed", tray: "done" },
   { id: "stopped", label: "Stopped by itself", tray: "done" },
   { id: "resolved", label: "Resolved", tray: "done" },

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { deserialize, type SubmitFunction } from "$app/forms";
+  import { deserialize, enhance, type SubmitFunction } from "$app/forms";
   import { goto, invalidate } from "$app/navigation";
   import StepUpModal, {
     StepUpActionError,
@@ -9,8 +9,9 @@
   import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
   import SuggestionEvidence from "$lib/components/loops/SuggestionEvidence.svelte";
   import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
-  import { AlertBanner, SurfaceCard, TabList } from "$lib/components/ui";
+  import { AlertBanner, Button, SurfaceCard, TabList } from "$lib/components/ui";
   import { pickable, type DesignVersionView } from "$lib/design-canvas";
+  import { canCheckNow, planEdit, type PlanEdit } from "$lib/fix-check";
   import { itemHref } from "$lib/inbox";
   import {
     ITEM_TABS,
@@ -29,6 +30,8 @@
   import { readFilingOutcome } from "$lib/sentinel";
   import type { PasskeyEnrollment } from "$lib/step-up";
   import { tick, untrack } from "svelte";
+  import FixPlan from "./FixPlan.svelte";
+  import FixResult from "./FixResult.svelte";
   import ItemActivity from "./ItemActivity.svelte";
   import ItemEvidence from "./ItemEvidence.svelte";
   import ItemHeader from "./ItemHeader.svelte";
@@ -61,12 +64,22 @@
   const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
   const isQueued = $derived(item.start.kind === "queued");
   const issue = $derived(suggestion === null ? item.member.issueUrl : null);
+  const hasIssue = $derived(item.member.issueUrl !== null);
+  const plan = $derived.by(() => {
+    if (item.plan === null) {
+      return null;
+    }
+    return planEdits?.digest === item.plan.digest ? planEdits : planEdit(item.plan);
+  });
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
 
   let tab = $state<ItemTabName>("solutions");
   let edits = $state<Record<string, Partial<PromptDraft>>>({});
   let startingOption = $state<number | null>(null);
-  let toConfirm = $state<{ form: FormData; title: string } | null>(null);
+  let planEdits = $state<PlanEdit | null>(null);
+  let toConfirm = $state<{ action: "start" | "answerFix"; form: FormData; title: string } | null>(
+    null,
+  );
   let isPollingPaused = $state(false);
   let pickedId = $state(
     untrack(() => {
@@ -105,7 +118,7 @@
     return ({ formData, cancel }) => {
       if (needsStepUp(item.member.kind)) {
         cancel();
-        toConfirm = { form: formData, title: solution.title };
+        toConfirm = { action: "start", form: formData, title: solution.title };
         return;
       }
       startingOption = solution.option;
@@ -119,11 +132,21 @@
     };
   }
 
+  const answering: SubmitFunction = ({ formData, cancel }) => {
+    if (needsStepUp(item.member.kind)) {
+      cancel();
+      const title = formData.get("answer") === "reopen" ? "Reopen the issue" : "Add the comment";
+      toConfirm = { action: "answerFix", form: formData, title };
+      return;
+    }
+    return ({ update }) => update({ reset: false });
+  };
+
   async function confirmStart(stepUp: StepUpPayload) {
     if (toConfirm === null) {
       return;
     }
-    const body = toConfirm.form;
+    const { action, form: body } = toConfirm;
     for (const name of ["assertion", "password", "secondFactorKind", "secondFactorCode"]) {
       body.delete(name);
     }
@@ -138,7 +161,7 @@
     }
     let responseText: string;
     try {
-      const response = await fetch(`${itemHref(item.member)}?/start`, {
+      const response = await fetch(`${itemHref(item.member)}?/${action}`, {
         method: "POST",
         headers: { accept: "application/json", "x-sveltekit-action": "true" },
         body,
@@ -260,6 +283,19 @@
     <SuggestionProgress suggestion={suggestion.item.suggestion} />
   {/if}
 
+  {#if item.fix}
+    <FixResult fix={item.fix} canCheck={canCheckNow(item.fix, hasIssue)} onanswer={answering} />
+  {:else if canCheckNow(null, hasIssue)}
+    <form method="POST" action="?/checkNow" use:enhance class="space-y-2">
+      <p class="max-w-3xl text-sm text-fg-secondary">
+        Is its fix deployed already? garimpo can check it, but it didn't read the values before.
+      </p>
+      <Button type="submit" variant="secondary" size="sm" class="min-h-11 sm:min-h-9">
+        Check now
+      </Button>
+    </form>
+  {/if}
+
   <div class="space-y-5">
     <TabList
       label="About this item"
@@ -298,6 +334,9 @@
           onpick={(version) => (pickedId = version.publicId)}
         />
       {/if}
+      {#if item.plan && plan}
+        <FixPlan plan={item.plan} edit={plan} onedit={(edit) => (planEdits = edit)} />
+      {/if}
       {#each item.solutions as solution, index (solution.option)}
         <SolutionCard
           {solution}
@@ -310,6 +349,7 @@
           isPending={startingOption === solution.option}
           version={versionOf(solution)?.publicId ?? null}
           problem={problemOf(solution)}
+          {plan}
           onedit={(change) => {
             const key = keyOf(solution);
             edits[key] = { ...edits[key], ...change };
@@ -351,13 +391,16 @@
 {#if passkeyEnrollment}
   <StepUpModal
     open={toConfirm !== null}
-    title="Start"
+    title={toConfirm?.action === "answerFix" ? "Answer on GitHub" : "Start"}
     description="Verify your identity to authorize this write to GitHub."
     summaryItems={[
       { label: "Finding", value: item.member.title },
-      { label: "Solution", value: toConfirm?.title ?? "" },
+      {
+        label: toConfirm?.action === "answerFix" ? "Action" : "Solution",
+        value: toConfirm?.title ?? "",
+      },
     ]}
-    confirmLabel="Start"
+    confirmLabel={toConfirm?.action === "answerFix" ? "Send" : "Start"}
     confirmTone="primary"
     {passkeyEnrollment}
     {totpEnabled}

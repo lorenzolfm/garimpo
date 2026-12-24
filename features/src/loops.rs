@@ -704,10 +704,17 @@ pub enum PullRequestState {
     Closed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClosingPullRequest {
     pub number: database::types::PositiveInteger,
     pub state: PullRequestState,
+    pub merge: Option<Merge>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Merge {
+    pub at: time::OffsetDateTime,
+    pub commit: Option<database::types::Commit>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -939,6 +946,7 @@ mod tests {
             .map(|(number, state)| super::ClosingPullRequest {
                 number: (*number).try_into().unwrap(),
                 state: *state,
+                merge: None,
             })
             .collect();
         super::TrackedIssue { is_open, closed_by }

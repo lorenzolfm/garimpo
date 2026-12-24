@@ -196,7 +196,7 @@ impl Item {
         }
     }
 
-    fn from_columns(
+    pub(crate) fn from_columns(
         fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
         insight: Option<crate::types::InsightId>,
         suggestion: Option<crate::types::SuggestionId>,
@@ -209,7 +209,7 @@ impl Item {
         }
     }
 
-    const fn columns(
+    pub(crate) const fn columns(
         &self,
     ) -> (
         Option<&crate::types::sentinel::SentinelFingerprint>,
@@ -470,6 +470,37 @@ pub async fn deeds_of(
             deeds
                 .filter(crate::schema::inbox_deeds::suggestion_id.eq(id))
                 .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+    };
+    Ok(rows.into_iter().map(Done::from_row).collect())
+}
+
+pub async fn archives(
+    connection: &mut crate::ReadConnection<'_>,
+    kind: Kind,
+) -> Result<Vec<Done>, crate::Error> {
+    let deeds = crate::schema::inbox_deeds::table
+        .filter(crate::schema::inbox_deeds::deed.eq(crate::types::inbox::InboxDeed::Archive))
+        .select(DeedRow::as_select())
+        .order(crate::schema::inbox_deeds::id.desc());
+    let rows = match kind {
+        Kind::Finding => {
+            deeds
+                .filter(crate::schema::inbox_deeds::finding_fingerprint.is_not_null())
+                .load_up_to(connection, REGRADES_MAX)
+                .await?
+        },
+        Kind::Insight => {
+            deeds
+                .filter(crate::schema::inbox_deeds::insight_id.is_not_null())
+                .load_up_to(connection, REGRADES_MAX)
+                .await?
+        },
+        Kind::Suggestion => {
+            deeds
+                .filter(crate::schema::inbox_deeds::suggestion_id.is_not_null())
+                .load_up_to(connection, REGRADES_MAX)
                 .await?
         },
     };

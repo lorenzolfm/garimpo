@@ -152,6 +152,7 @@ fn offers(
             scope: crate::inbox::detail::Rating::UNRATED,
             risk: crate::inbox::detail::Rating::UNRATED,
             draft: draft(None),
+            checks: Vec::new(),
         }];
     }
     let mut offers: Vec<_> = insight
@@ -167,6 +168,7 @@ fn offers(
             scope: crate::inbox::detail::Rating::of(effort(found.effort())),
             risk: crate::inbox::detail::Rating::UNRATED,
             draft: draft(Some(found)),
+            checks: Vec::new(),
         })
         .collect();
     let (recommended, chosen) = (recommended(insight), chosen(insight));

@@ -724,6 +724,7 @@ async fn verify_suggestion(
             window_end: evidence.window_end,
             measure: evidence.measure,
             series: evidence.series,
+            goal: cited.goal.map(Into::into),
             cited_value: evidence.cited_value,
             observed_value: evidence.observed_value,
             points_json: evidence.points_json,

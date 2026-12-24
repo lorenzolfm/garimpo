@@ -299,7 +299,41 @@ pub const TRACK_SUGGESTIONS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
-const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
+pub const CHECK_FIXES: crate::cron::Cron = crate::cron::Cron::new(
+    "check-fixes",
+    std::time::Duration::from_mins(1),
+    features::fixes::watch::LOOK_TIME_MAX,
+    database::Budget::of(features::fixes::watch::LOOK_TRANSACTIONS_MAX),
+    |context, stop| {
+        Box::pin(async move {
+            let pool = context.database.pool();
+            let runtime = context.sentinel.as_deref();
+            let sources = features::fixes::Sources {
+                pool: &pool,
+                config: runtime.and_then(crate::sentinel::service::SentinelRuntime::config),
+                eyes: runtime.map(|runtime| -> &dyn features::fixes::Eyes { runtime }),
+                github: context
+                    .github
+                    .as_deref()
+                    .map(|client| -> &dyn features::fixes::GitHub { client }),
+                signals: runtime.map(|runtime| runtime.signals(&pool)),
+                integrations: context.integrations.as_deref().map(|source| source.on(&pool)),
+            };
+            let looked = features::fixes::watch::look_at_due(sources, || stop.is_closed()).await?;
+            if looked.looked_at > 0 {
+                tracing::info!(
+                    looked_at = looked.looked_at,
+                    judged = looked.judged,
+                    errors = looked.errors,
+                    "checked the fixes that were due"
+                );
+            }
+            Ok(crate::cron::JobEnd::Finished)
+        })
+    },
+);
+
+const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 11] {
     [
         enrolments,
         EXPIRE_CHALLENGES,
@@ -311,6 +345,7 @@ const fn crons(enrolments: crate::cron::Cron) -> [crate::cron::Cron; 10] {
         PRUNE_WEBHOOK_PAYLOADS,
         ENQUEUE_ANALYSES,
         TRACK_SUGGESTIONS,
+        CHECK_FIXES,
     ]
 }
 

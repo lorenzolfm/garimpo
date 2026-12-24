@@ -1,5 +1,6 @@
 import type { StatusTone } from "$lib/components/ui";
-import type { InboxKindName, InboxMemberView } from "$lib/inbox";
+import type { FixView, PlanView, ProposalView } from "$lib/fix-check";
+import type { InboxKindName, InboxMemberView, InboxStateName } from "$lib/inbox";
 import type { ChartPointView } from "$lib/loops";
 
 export const ARCHIVE_REASONS = [
@@ -56,6 +57,7 @@ export interface SolutionView {
   risk: RatingView;
   issueTitle: string;
   issueBody: string;
+  checks: ProposalView[];
 }
 
 export interface ReadyView {
@@ -104,6 +106,8 @@ export interface ItemView {
   chosen: number | null;
   origin: OriginName;
   start: StartView;
+  plan: PlanView | null;
+  fix: FixView | null;
   chart: ItemChartView | null;
   activity: string;
   events: EventView[];
@@ -188,7 +192,12 @@ export function needsStepUp(kind: InboxKindName): boolean {
   return kind === "finding";
 }
 
+const CHECKED: readonly InboxStateName[] = ["got-worse", "not-fixed", "cant-tell"];
+
 export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "state">): boolean {
+  if (CHECKED.includes(state)) {
+    return true;
+  }
   switch (kind) {
     case "finding":
       return state !== "muted" && state !== "closed" && state !== "filing";

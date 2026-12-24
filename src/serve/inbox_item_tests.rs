@@ -60,6 +60,15 @@ impl Item {
         text: (&str, &str),
         digest: Option<String>,
     ) -> Result<crate::proto::StartInboxItemResponse, tonic::Status> {
+        self.start_with_plan(text, digest, None).await
+    }
+
+    async fn start_with_plan(
+        &self,
+        text: (&str, &str),
+        digest: Option<String>,
+        plan: Option<crate::proto::FixPlanEdit>,
+    ) -> Result<crate::proto::StartInboxItemResponse, tonic::Status> {
         let request = self.signed(crate::proto::StartInboxItemRequest {
             item: Some(self.item()),
             option: 0,
@@ -70,6 +79,7 @@ impl Item {
             digest,
             design_version_public_id: None,
             solution_title: "Raise the pool size".to_owned(),
+            plan,
         });
         let started = self.harness.loops_client.clone().start_inbox_item(request).await?;
         Ok(started.into_inner())
@@ -329,12 +339,135 @@ async fn archiving_a_finding_needs_a_reason_and_the_scorecard_counts_it() {
     item.harness.stop().await;
 }
 
+#[tokio::test]
+async fn a_finding_starts_with_the_plan_on_screen_and_a_person_decides_the_rest() {
+    let mut item = Item::start(PRIVATE, "PoolEmpty").await;
+    let shown = item.get().await;
+    assert_eq!(shown.fix, None);
+    let plan = shown.plan.unwrap();
+    assert_eq!(plan.checks[0].role(), crate::proto::FixRole::Problem);
+    assert_ne!(plan.starts, "");
+
+    let kept = |position| crate::proto::FixCheckEdit {
+        check: Some(crate::proto::fix_check_edit::Check::Kept(crate::proto::FixKeptCheck {
+            position,
+            comparison: plan.checks[0].comparison,
+            threshold: plan.checks[0].threshold,
+        })),
+    };
+    let edit = |digest: &str, checks| crate::proto::FixPlanEdit {
+        digest: digest.to_owned(),
+        checks,
+        watch_hours: 48,
+    };
+    let digest = ready(shown.start).digest;
+    let mine = ("Mine", "My own words.");
+    for wrong in [
+        edit("0123456789abcdef", vec![kept(0)]),
+        edit(&plan.digest, vec![kept(90)]),
+        edit(&plan.digest, Vec::new()),
+        edit(&plan.digest, vec![crate::proto::FixCheckEdit { check: None }]),
+    ] {
+        assert!(item.start_with_plan(mine, digest.clone(), Some(wrong)).await.is_err());
+    }
+    assert_eq!(item.harness.mocks.github_writes(), []);
+    assert_eq!(item.get().await.fix, None);
+
+    let edited = edit(&plan.digest, vec![kept(0)]);
+    item.start_with_plan(mine, digest, Some(edited)).await.unwrap();
+    let fingerprint = item.fingerprint.clone();
+    let open = crate::proto::SentinelFindingState::Open;
+    item.harness.wait_for_state(&fingerprint, open).await;
+    let shown = item.get().await;
+    assert_eq!(shown.plan, None);
+    let fix = shown.fix.unwrap();
+    assert_eq!(fix.stage(), crate::proto::FixStage::Started);
+    assert_eq!(fix.solution, "Raise the pool size");
+    assert_eq!(fix.plan.as_ref().unwrap().watch_hours, 48);
+    assert_eq!(fix.rows.len(), 1);
+
+    let mut client = item.harness.loops_client.clone();
+    let overrule = |verdict: crate::proto::FixVerdict| crate::proto::OverruleFixRequest {
+        item: Some(item.item()),
+        verdict: verdict.into(),
+    };
+    let answer = |answer: crate::proto::FixAnswer| crate::proto::AnswerFixIssueRequest {
+        item: Some(item.item()),
+        answer: answer.into(),
+    };
+    let check = crate::proto::CheckFixNowRequest { item: Some(item.item()) };
+    let fixed = crate::proto::FixVerdict::Fixed;
+    let comment = crate::proto::FixAnswer::Comment;
+    for refused in [
+        client.check_fix_now(check.clone()).await.map(drop),
+        client.overrule_fix(overrule(fixed)).await.map(drop),
+        client.answer_fix_issue(answer(comment)).await.map(drop),
+    ] {
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::Unauthenticated);
+    }
+    let unspecified = item.signed(overrule(crate::proto::FixVerdict::Unspecified));
+    let refused = client.overrule_fix(unspecified).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let unspecified = item.signed(answer(crate::proto::FixAnswer::Unspecified));
+    let refused = client.answer_fix_issue(unspecified).await.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+    let early = client.overrule_fix(item.signed(overrule(fixed))).await.unwrap_err();
+    assert_eq!(early.code(), tonic::Code::FailedPrecondition);
+    client.check_fix_now(item.signed(check)).await.unwrap();
+    assert!(item.get().await.fix.unwrap().is_asked);
+
+    let fingerprint: database::types::sentinel::SentinelFingerprint = fingerprint.parse().unwrap();
+    let judging = item.harness.pool.write(async move |connection| {
+        let of = database::queries::inbox::Item::Finding(fingerprint.clone());
+        let watch = database::queries::fixes::watches_of(connection, &of).await?.remove(0);
+        let reason = "Still reported.".to_owned().try_into().unwrap();
+        let verdict = database::types::fixes::FixVerdict::NotFixed;
+        database::queries::fixes::judge(connection, watch.id, verdict, &reason).await
+    });
+    assert!(database::within(database::Budget::of(1), judging).await.unwrap());
+    let shown = item.get().await;
+    assert_eq!(shown.member.unwrap().state(), crate::proto::InboxState::NotFixed);
+    assert!(shown.fix.unwrap().comment.contains("Still reported."));
+    let without_github = client.answer_fix_issue(item.signed(answer(comment))).await.unwrap_err();
+    assert_ne!(without_github.code(), tonic::Code::Internal, "{without_github:?}");
+
+    client.overrule_fix(item.signed(overrule(fixed))).await.unwrap();
+    let shown = item.get().await;
+    assert_eq!(shown.member.unwrap().state(), crate::proto::InboxState::Fixed);
+    let decision = shown.fix.unwrap().decision.unwrap();
+    assert_eq!(decision.verdict_of_garimpo(), crate::proto::FixVerdict::NotFixed);
+    assert!(decision.is_overruled);
+    let changed = "Someone changed the verdict to: Fixed";
+    let event = shown.events.iter().find(|event| event.title == changed).unwrap();
+    assert_eq!((event.is_by_person, event.email.as_str()), (true, "obs-admin@example.com"));
+    item.harness.stop().await;
+}
+
 #[derive(Default)]
 struct Opener(std::sync::Mutex<Vec<(String, String)>>);
 
 impl features::insights::IssueOpener for Opener {
     fn details_base_url(&self) -> Option<&str> {
         Some("https://garimpo.test/")
+    }
+
+    fn answer_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        answer: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        assert_eq!(*issue_number, 7);
+        let said = match answer {
+            features::insights::IssueAnswer::Comment(text) => {
+                ("comment".to_owned(), text.to_owned())
+            },
+            features::insights::IssueAnswer::Reopen => ("reopen".to_owned(), String::new()),
+        };
+        self.0.lock().unwrap().push(said);
+        Box::pin(std::future::ready(Ok(())))
     }
 
     fn open_issue<'a>(
@@ -399,6 +532,15 @@ async fn an_insight_is_started_with_the_text_on_screen_and_follows_its_pull_requ
         panic!("{:?}", shown.start);
     };
     assert_eq!(ready.repository, "lorenzolfm/elo");
+    let plan = shown.plan.as_ref().unwrap();
+    let problems: Vec<_> = plan
+        .checks
+        .iter()
+        .filter(|check| check.role == sentinel::check::Role::Problem)
+        .map(|check| (&check.place, check.before.is_some()))
+        .collect();
+    assert_eq!(problems, [(&sentinel::check::Place::Insight, true)]);
+    assert_eq!(plan.deploy, sentinel::check::Deploy::Merge, "a CI change needs no deploy");
 
     let opener = Opener::default();
     let draft = features::loops::brief::Draft::parse("Mine", "My own words.").unwrap();
@@ -490,4 +632,94 @@ async fn the_option_that_was_started_stays_on_the_page_of_an_insight() {
     assert_eq!(titles, ["Way 1", "Way 4", "Way 0"]);
     assert_eq!(shown.chosen, Some(4));
     bench.analyses.signals.closer.close();
+}
+
+#[tokio::test]
+async fn github_says_if_a_version_has_the_fix_and_takes_a_comment_or_a_reopen() {
+    use axum::response::IntoResponse as _;
+
+    let written = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = std::sync::Arc::clone(&written);
+    let fix = "a".repeat(40);
+    let base = format!("/repos/acme/shop/compare/{fix}...");
+    let app = axum::Router::new().fallback(
+        async move |method: axum::http::Method, uri: axum::http::Uri, body: axum::body::Bytes| {
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+            let path = uri.path();
+            if path == "/app/installations/202/access_tokens" {
+                let created = axum::http::StatusCode::CREATED;
+                seen.lock().unwrap().push(body["permissions"].to_string());
+                return (created, axum::Json(serde_json::json!({ "token": "ghs_x" })))
+                    .into_response();
+            }
+            if path == "/repos/acme/shop/installation" {
+                return axum::Json(serde_json::json!({ "id": 202 })).into_response();
+            }
+            if let Some(version) = path.strip_prefix(&base) {
+                let status = match version {
+                    "bbbbbbb" => "ahead",
+                    "aaaaaaa" => "identical",
+                    "ccccccc" => "behind",
+                    "ddddddd" => "diverged",
+                    "eeeeeee" => "sideways",
+                    _ => return axum::http::StatusCode::NOT_FOUND.into_response(),
+                };
+                return axum::Json(serde_json::json!({ "status": status })).into_response();
+            }
+            seen.lock().unwrap().push(format!("{method} {path} {body}"));
+            axum::Json(serde_json::json!({ "id": 1 })).into_response()
+        },
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let github = crate::serve::github_tests::mock_client(address);
+    let owner = "acme".to_owned().try_into().unwrap();
+    let repo = "shop".to_owned().try_into().unwrap();
+    let installation = Some(202.try_into().unwrap());
+    let commit = fix.parse().unwrap();
+    for (version, expected) in [
+        ("bbbbbbb", Some(features::fixes::Holds::Yes)),
+        ("aaaaaaa", Some(features::fixes::Holds::Yes)),
+        ("ccccccc", Some(features::fixes::Holds::No)),
+        ("ddddddd", Some(features::fixes::Holds::No)),
+        ("fffffff", Some(features::fixes::Holds::UnknownVersion)),
+        ("eeeeeee", None),
+    ] {
+        let running = version.try_into().unwrap();
+        let comparing = features::fixes::Releases::contains_commit(
+            &*github,
+            &owner,
+            &repo,
+            installation,
+            &commit,
+            &running,
+        );
+        assert_eq!(comparing.await.ok(), expected, "{version}");
+    }
+    let number = 7.try_into().unwrap();
+    for answer in [
+        features::insights::IssueAnswer::Comment("It **works**."),
+        features::insights::IssueAnswer::Reopen,
+    ] {
+        features::insights::IssueOpener::answer_issue(
+            &*github,
+            &owner,
+            &repo,
+            installation,
+            number,
+            answer,
+        )
+        .await
+        .unwrap();
+    }
+    let written = written.lock().unwrap().clone();
+    let expected = [
+        r#"{"contents":"read"}"#,
+        r#"{"issues":"write"}"#,
+        r#"POST /repos/acme/shop/issues/7/comments {"body":"It **works**."}"#,
+        r#"PATCH /repos/acme/shop/issues/7 {"state":"open"}"#,
+    ];
+    assert_eq!(written, expected);
+    serving.abort();
 }

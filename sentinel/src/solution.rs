@@ -59,7 +59,21 @@ pub struct Plan {
     pub what_not_to_touch: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+fn readable<'de, D>(deserializer: D) -> Result<Vec<crate::check::Proposal>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    let found = raw.as_array().into_iter().flatten();
+    Ok(found
+        .filter_map(|proposal| {
+            <crate::check::Proposal as serde::Deserialize>::deserialize(proposal).ok()
+        })
+        .take(crate::check::PROPOSALS_MAX)
+        .collect())
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Solution {
     pub title: String,
     pub summary: String,
@@ -69,6 +83,8 @@ pub struct Solution {
     #[serde(flatten)]
     pub plan: Plan,
     pub evidence: Vec<String>,
+    #[serde(default, deserialize_with = "readable", skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<crate::check::Proposal>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -161,6 +177,7 @@ impl Solution {
                 )?,
             },
             evidence: self.evidence.clone(),
+            checks: self.checks.iter().filter_map(|check| check.checked().ok()).collect(),
         })
     }
 }

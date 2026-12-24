@@ -1,4 +1,18 @@
 import type {
+  CheckRoleName,
+  CheckSourceName,
+  CheckView,
+  ComparisonName,
+  FixStageName,
+  FixView,
+  OutcomeView,
+  PlanEdit,
+  PlanView,
+  ProposalView,
+  ReadingView,
+  VerdictName,
+} from "$lib/fix-check";
+import type {
   ActNowView,
   InboxGradeName,
   InboxGroupingName,
@@ -22,6 +36,12 @@ import type {
 } from "$lib/inbox-item";
 import { SuggestionLevel } from "$lib/proto/garimpo/v1/analyses";
 import {
+  FixAnswer,
+  FixComparison,
+  FixRole,
+  FixSource,
+  FixStage,
+  FixVerdict,
   InboxArchiveReason,
   InboxGrade,
   InboxGrouping,
@@ -30,7 +50,12 @@ import {
   InboxState,
   InboxTray,
   InboxVerb,
+  type FixCheck,
+  type FixPlan,
+  type FixProposal,
+  type FixReading,
   type GetInboxItemResponse,
+  type InboxFix,
   type InboxMember,
   type InboxNeighbour,
   type InboxRating,
@@ -79,6 +104,12 @@ const STATES: Record<InboxStateName, InboxState> = {
   stopped: InboxState.STOPPED,
   resolved: InboxState.RESOLVED,
   dismissed: InboxState.DISMISSED,
+  verifying: InboxState.VERIFYING,
+  fixed: InboxState.FIXED,
+  "not-fixed": InboxState.NOT_FIXED,
+  "got-worse": InboxState.GOT_WORSE,
+  "cant-tell": InboxState.CANT_TELL,
+  "check-now": InboxState.CHECK_NOW,
 };
 
 const GROUPINGS: Record<InboxGroupingName, InboxGrouping> = {
@@ -113,6 +144,43 @@ const REASONS: Record<ArchiveReasonName, InboxArchiveReason> = {
   expected: InboxArchiveReason.EXPECTED,
   wrong: InboxArchiveReason.WRONG,
 };
+
+const VERDICTS: Record<VerdictName, FixVerdict> = {
+  fixed: FixVerdict.FIXED,
+  "not-fixed": FixVerdict.NOT_FIXED,
+  worse: FixVerdict.WORSE,
+  "cant-tell": FixVerdict.CANT_TELL,
+};
+
+const STAGES: Record<FixStageName, FixStage> = {
+  started: FixStage.STARTED,
+  merged: FixStage.MERGED,
+  stuck: FixStage.STUCK,
+  watching: FixStage.WATCHING,
+  judged: FixStage.JUDGED,
+};
+
+const ROLES: Record<CheckRoleName, FixRole> = {
+  problem: FixRole.PROBLEM,
+  guard: FixRole.GUARD,
+  traffic: FixRole.TRAFFIC,
+};
+
+const COMPARISONS: Record<ComparisonName, FixComparison> = {
+  above: FixComparison.ABOVE,
+  "at-least": FixComparison.AT_LEAST,
+  below: FixComparison.BELOW,
+  "at-most": FixComparison.AT_MOST,
+};
+
+const CHECK_SOURCES: Record<CheckSourceName, FixSource> = {
+  metrics: FixSource.METRICS,
+  logs: FixSource.LOGS,
+  database: FixSource.DATABASE,
+};
+
+const ANSWERS = { comment: FixAnswer.COMMENT, reopen: FixAnswer.REOPEN } as const;
+export type FixAnswerName = keyof typeof ANSWERS;
 
 function nameOf<Name extends string>(names: Record<Name, number>, value: number): Name {
   const found = (Object.keys(names) as Name[]).find((name) => names[name] === value);
@@ -298,6 +366,126 @@ function startView(start: GetInboxItemResponse["start"]): StartView {
   }
 }
 
+function proposalView(proposal: FixProposal): ProposalView {
+  return {
+    title: proposal.title,
+    source: nameOf(CHECK_SOURCES, proposal.source),
+    query: proposal.query,
+    comparison: nameOf(COMPARISONS, proposal.comparison),
+    threshold: proposal.threshold,
+  };
+}
+
+function checkView(check: FixCheck | undefined): CheckView {
+  if (!check) {
+    throw new InvalidResponseError("A row of a check has no check");
+  }
+  return {
+    title: check.title,
+    role: nameOf(ROLES, check.role),
+    source: check.source,
+    query: check.query,
+    comparison: nameOf(COMPARISONS, check.comparison),
+    threshold: check.threshold,
+    windowMinutes: check.windowMinutes,
+    before: check.before ?? null,
+  };
+}
+
+function planView(plan: FixPlan): PlanView {
+  return { ...plan, checks: plan.checks.map(checkView) };
+}
+
+function outcomeView({ outcome }: FixReading): OutcomeView {
+  switch (outcome.oneofKind) {
+    case "value":
+      return { kind: "value", value: outcome.value };
+    case "quiet":
+      return { kind: "quiet" };
+    case "unreadable":
+      return { kind: "unreadable", why: outcome.unreadable };
+    default:
+      throw new InvalidResponseError("A reading of a check has no outcome");
+  }
+}
+
+function readingView(reading: FixReading): ReadingView {
+  return { label: reading.label, at: timestampToIso(reading.at), outcome: outcomeView(reading) };
+}
+
+function fixView(fix: InboxFix): FixView {
+  if (!fix.plan) {
+    throw new InvalidResponseError("A fix has no plan");
+  }
+  const url = webUrl(fix.pullRequestUrl);
+  const number = fix.pullRequestNumber;
+  const { decision } = fix;
+  return {
+    stage: nameOf(STAGES, fix.stage),
+    plan: planView(fix.plan),
+    solution: fix.solution || null,
+    startedAt: timestampToIso(fix.startedAt),
+    pullRequest: url !== null && number !== undefined ? { url, number } : null,
+    mergedAt: timestampToIso(fix.mergedAt),
+    deployedAt: timestampToIso(fix.deployedAt),
+    version: fix.version ?? null,
+    nextLookAt: timestampToIso(fix.nextLookAt),
+    isAsked: fix.isAsked,
+    stuckReason: fix.stuckReason || null,
+    decision: decision
+      ? {
+          verdict: nameOf(VERDICTS, decision.verdict),
+          verdictOfGarimpo: nameOf(VERDICTS, decision.verdictOfGarimpo),
+          reason: decision.reason,
+          at: timestampToIso(decision.at),
+          isOverruled: decision.isOverruled,
+        }
+      : null,
+    rows: fix.rows.map((row) => ({
+      check: checkView(row.check),
+      before: row.before ? readingView(row.before) : null,
+      readings: row.readings.map(readingView),
+      verdict: row.verdict === FixVerdict.UNSPECIFIED ? null : nameOf(VERDICTS, row.verdict),
+    })),
+    rollBack: fix.rollBack || null,
+    comment: fix.comment || null,
+    canReopen: fix.canReopen,
+    tried: fix.tried.map((tried) => ({
+      solution: tried.solution || null,
+      verdict: nameOf(VERDICTS, tried.verdict),
+      reason: tried.reason,
+      at: timestampToIso(tried.at),
+    })),
+  };
+}
+
+function toPlanEdit({ digest, watchHours, kept, added }: PlanEdit) {
+  return {
+    digest,
+    watchHours,
+    checks: [
+      ...kept.map(({ position, comparison, threshold }) => ({
+        check: {
+          oneofKind: "kept" as const,
+          kept: { position, comparison: COMPARISONS[comparison], threshold },
+        },
+      })),
+      ...added.map(({ title, source, query, comparison, threshold }) => ({
+        check: {
+          oneofKind: "added" as const,
+          added: {
+            title,
+            source: CHECK_SOURCES[source],
+            query,
+            comparison: COMPARISONS[comparison],
+            threshold,
+          },
+        },
+      })),
+    ],
+  };
+}
+
 function neighbourView(neighbour: InboxNeighbour | undefined) {
   if (!neighbour?.item) {
     return null;
@@ -331,11 +519,14 @@ export async function getInboxItem(token: string, item: ItemRef): Promise<ItemVi
       risk: ratingView(solution.risk),
       issueTitle: solution.text?.title ?? "",
       issueBody: solution.text?.body ?? "",
+      checks: solution.checks.map(proposalView),
     })),
     recommended: found.recommendedOption,
     chosen: found.chosenOption ?? null,
     origin: nameOf(ORIGINS, found.origin),
     start: startView(found.start),
+    plan: found.plan ? planView(found.plan) : null,
+    fix: found.fix ? fixView(found.fix) : null,
     chart: found.chart
       ? {
           label: found.chart.label,
@@ -368,6 +559,7 @@ export interface ItemStart {
   text: { title: string; body: string } | null;
   digest: string | null;
   designVersion: string | null;
+  plan: PlanEdit | null;
 }
 
 export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
@@ -382,6 +574,7 @@ export async function startInboxItem(token: string, item: ItemRef, start: ItemSt
       text: start.text ?? undefined,
       digest: start.digest ?? undefined,
       designVersionPublicId: start.designVersion ?? undefined,
+      plan: start.plan === null ? undefined : toPlanEdit(start.plan),
     },
     { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
@@ -422,5 +615,30 @@ export async function snoozeInboxItem(token: string, item: ItemRef, hours: numbe
     client.snoozeInboxItem,
     { item: toRef(item), hours },
     { metadata: authMetadata(token) },
+  );
+}
+
+export async function checkFixNow(token: string, item: ItemRef) {
+  const client = loops();
+  await unary(client, client.checkFixNow, { item: toRef(item) }, { metadata: authMetadata(token) });
+}
+
+export async function overruleFix(token: string, item: ItemRef, verdict: VerdictName) {
+  const client = loops();
+  await unary(
+    client,
+    client.overruleFix,
+    { item: toRef(item), verdict: VERDICTS[verdict] },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function answerFixIssue(token: string, item: ItemRef, answer: FixAnswerName) {
+  const client = loops();
+  await unary(
+    client,
+    client.answerFixIssue,
+    { item: toRef(item), answer: ANSWERS[answer] },
+    { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
   );
 }

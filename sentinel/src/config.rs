@@ -343,6 +343,20 @@ impl Config {
     }
 
     #[must_use]
+    pub fn cluster_datasource(&self) -> Option<&DatasourceUid> {
+        if let Some(uid) = &self.policy.cluster_datasource_uid {
+            return Some(uid);
+        }
+        let mut uids = self
+            .metric_probes
+            .iter()
+            .filter(|probe| probe.language() == QueryLanguage::Promql)
+            .map(MetricProbe::datasource_uid);
+        let first = uids.next()?;
+        uids.all(|uid| uid == first).then_some(first)
+    }
+
+    #[must_use]
     pub fn metric_probes(&self) -> &[MetricProbe] {
         &self.metric_probes
     }
@@ -482,6 +496,7 @@ pub struct Policy {
     pub(crate) recurrence_after_hours: u32,
     pub(crate) quiet_after_hours: u32,
     pub(crate) close_on_quiet: bool,
+    pub(crate) cluster_datasource_uid: Option<DatasourceUid>,
 }
 
 impl Policy {
@@ -1627,6 +1642,7 @@ struct RawPolicy {
     recurrence_after_hours: Option<u32>,
     quiet_after_hours: Option<u32>,
     close_on_quiet: Option<bool>,
+    cluster_datasource_uid: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1993,6 +2009,9 @@ impl Errors {
             QUIET_HOURS_MAX,
         );
         let close_on_quiet = raw.close_on_quiet.unwrap_or(false);
+        let cluster_datasource_uid = raw.cluster_datasource_uid.as_deref().and_then(|uid| {
+            self.check(|| "sentinel.cluster_datasource_uid".to_owned(), DatasourceUid::parse(uid))
+        });
         Some(Policy {
             default_repo: default_repo?,
             default_evidence: raw.default_evidence.unwrap_or(EvidencePolicy::Templates),
@@ -2005,6 +2024,7 @@ impl Errors {
             recurrence_after_hours,
             quiet_after_hours,
             close_on_quiet,
+            cluster_datasource_uid,
         })
     }
 
