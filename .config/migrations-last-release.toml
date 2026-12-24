@@ -66,4 +66,5 @@ migrations = [
   "2026-12-24-100000-0000_item_detail",
   "2026-12-24-120000-0000_review_analyst_output",
   "2026-12-24-130000-0000_fix_checks",
+  "2026-12-24-150000-0000_one_inbox",
 ]

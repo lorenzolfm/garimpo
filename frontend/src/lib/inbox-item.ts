@@ -96,6 +96,10 @@ export interface NeighbourView {
   title: string;
 }
 
+export interface SameProblemView extends NeighbourView {
+  isUnderWay: boolean;
+}
+
 export interface ItemView {
   member: InboxMemberView;
   goal: string;
@@ -112,6 +116,9 @@ export interface ItemView {
   activity: string;
   events: EventView[];
   isHearted: boolean;
+  canUnmute: boolean;
+  sameProblem: SameProblemView[];
+  coveringFinding: string | null;
   previous: NeighbourView | null;
   next: NeighbourView | null;
 }
@@ -200,7 +207,7 @@ export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "stat
   }
   switch (kind) {
     case "finding":
-      return state !== "muted" && state !== "closed" && state !== "filing";
+      return state !== "muted";
     case "insight":
       return state === "suggested" || state === "filed";
     case "suggestion":
@@ -209,7 +216,7 @@ export function canArchive({ kind, state }: Pick<InboxMemberView, "kind" | "stat
 }
 
 export function canSnooze({ kind, state }: Pick<InboxMemberView, "kind" | "state">): boolean {
-  return kind === "finding" && (state === "suggested" || state === "held");
+  return kind === "finding" && state !== "muted";
 }
 
 export function promptText(title: string, body: string, withTitle: boolean): string {

@@ -65,7 +65,8 @@ pub fn hearted_at(newest_first: &[database::queries::inbox::Done]) -> Option<tim
             database::queries::inbox::Deed::Unheart => Some(None),
             database::queries::inbox::Deed::Start
             | database::queries::inbox::Deed::Archive(_)
-            | database::queries::inbox::Deed::Snooze => None,
+            | database::queries::inbox::Deed::Snooze
+            | database::queries::inbox::Deed::Unmute => None,
         })
         .flatten()
 }
@@ -193,6 +194,27 @@ pub async fn snooze(
         }
         let item = database::queries::inbox::Item::Finding(fingerprint.clone());
         let deed = database::queries::inbox::Deed::Snooze;
+        record(connection, &item, &deed, None, by).await?;
+        Ok(DeedOutcome::Done)
+    })
+    .await
+}
+
+pub async fn unmute(
+    pool: &database::Pool,
+    fingerprint: database::types::sentinel::SentinelFingerprint,
+    by: By,
+) -> Result<DeedOutcome, database::Error> {
+    pool.write(async move |connection| {
+        match crate::sentinel::unmute(connection, &fingerprint).await? {
+            crate::sentinel::UnmuteOutcome::Unmuted => {},
+            crate::sentinel::UnmuteOutcome::NotMuted => {
+                return Ok(DeedOutcome::NotNow("this finding isn't muted"));
+            },
+            crate::sentinel::UnmuteOutcome::NotFound => return Ok(DeedOutcome::NotFound),
+        }
+        let item = database::queries::inbox::Item::Finding(fingerprint.clone());
+        let deed = database::queries::inbox::Deed::Unmute;
         record(connection, &item, &deed, None, by).await?;
         Ok(DeedOutcome::Done)
     })

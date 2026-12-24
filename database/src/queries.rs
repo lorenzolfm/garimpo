@@ -54,6 +54,7 @@ pub mod schedules;
 pub mod sentinel;
 pub mod sentinel_learning;
 pub mod signal_queries;
+pub mod source_checks;
 pub mod suggestions;
 pub mod tours;
 
@@ -256,6 +257,16 @@ pub(crate) mod sql_functions {
             left: diesel::sql_types::Timestamptz,
             right: diesel::sql_types::Timestamptz,
         ) -> diesel::sql_types::Timestamptz;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "starts_with"]
+        fn insight_fingerprint_starts_with(
+            fingerprint: diesel::sql_types::Nullable<
+                crate::schema::sql_types::InsightFingerprint,
+            >,
+            prefix: diesel::sql_types::Text,
+        ) -> diesel::sql_types::Nullable<diesel::sql_types::Bool>;
     }
 
     diesel::define_sql_function! {

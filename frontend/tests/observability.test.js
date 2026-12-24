@@ -389,6 +389,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
       {
         action: "createInsight",
         created: {
+          id: "77",
           title: "Elevated 5xx responses",
         },
       },
@@ -398,8 +399,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     assert.equal(enabledCheckboxes.length, 2, "expected 2 enabled checkboxes via CheckboxInput");
     assert.match(body, /id="delete-probe-trigger-01900000-0000-7000-8000-000000000091"/);
     assert.match(body, /Insight added/);
-    assert.match(body, /Open project insights →/);
-    assert.match(body, /href="\/insights\?project=garimpo"/);
+    assert.match(body, /Open the insight →/);
+    assert.match(body, /href="\/inbox\/insight\/77"/);
     assert.match(body, /http-5xx-rate<\/span>:\s+waits for you/);
     assert.match(body, /href="\/projects\/garimpo\/observability\/insights\/[^"]*"/);
   });

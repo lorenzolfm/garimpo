@@ -727,7 +727,6 @@ mod tests {
                 .collect(),
             build_scans: Vec::new(),
             cargo_scans,
-            sentinel_findings: Vec::new(),
             trace_anomalies: Vec::new(),
             outcome_history: std::collections::BTreeMap::new(),
         }

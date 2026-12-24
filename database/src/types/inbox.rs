@@ -14,6 +14,14 @@ crate::types::ci::sql_enum! {
         Heart => "heart",
         Unheart => "unheart",
         Snooze => "snooze",
+        Unmute => "unmute",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub CheckSource as crate::schema::sql_types::CheckSource, "a", "check_source" {
+        Sentinel => "sentinel",
+        Insights => "insights",
     }
 }
 
