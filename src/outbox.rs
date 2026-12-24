@@ -804,6 +804,9 @@ pub async fn run(
         stop.closed().await;
         return Ok(());
     }
+    for address in outbox.addresses() {
+        features::outbox::count_from_zero(address);
+    }
     let writes = Writes {
         database: context.database.clone(),
         turn: std::sync::Arc::new(tokio::sync::Mutex::new(())),
@@ -911,6 +914,13 @@ pub async fn run(
                 let buried_max = usize::from(database::queries::outbox::BURIED_MAX.get());
                 assert!(claim.buried <= buried_max, "{} buried", claim.buried);
                 if claim.buried > 0 {
+                    let messages = u64::try_from(claim.buried)
+                        .unwrap_or_else(|_| unreachable!("{}", claim.buried));
+                    features::outbox::count_processed(
+                        None,
+                        features::outbox::Outcome::Dead,
+                        messages,
+                    );
                     tracing::error!(
                         buried = claim.buried,
                         "outbox messages are dead, their last try lost"
@@ -927,6 +937,11 @@ pub async fn run(
                 let expired_max = usize::from(database::queries::outbox::EXPIRED_MAX.get());
                 assert!(claim.expired.len() <= expired_max, "{} expired", claim.expired.len());
                 for database::queries::outbox::Expired { id, address } in &claim.expired {
+                    features::outbox::count_processed(
+                        Some(*address),
+                        features::outbox::Outcome::Expired,
+                        1,
+                    );
                     let (id, address) = (**id, address.get());
                     tracing::warn!(
                         message.id = id,
@@ -972,11 +987,16 @@ pub async fn run(
                     );
                     let (context, writes) = (context.clone(), writes.clone());
                     let delivery = async move {
-                        let hold = message.hold();
+                        let (hold, address) = (message.hold(), message.address());
                         let delivery =
                             (handler.deliver)(context, writes.clone(), message, deadline);
                         let due_again = match Caught(Some(delivery)).await {
                             Delivered::Handled => {
+                                features::outbox::count_processed(
+                                    Some(address),
+                                    features::outbox::Outcome::Handled,
+                                    1,
+                                );
                                 tracing::debug!("outbox message handled");
                                 None
                             },
@@ -987,16 +1007,16 @@ pub async fn run(
                                 None
                             },
                             Delivered::Deferred(deferred) => {
-                                put_back(&writes, hold, Cause::Deferred(deferred)).await
+                                put_back(&writes, address, hold, Cause::Deferred(deferred)).await
                             },
                             Delivered::Failed(error) => {
                                 let cause = Cause::Failed { recorded: &error, logged: &error };
-                                put_back(&writes, hold, cause).await
+                                put_back(&writes, address, hold, cause).await
                             },
                             Delivered::Undecoded { type_name, error } => {
                                 let (recorded, logged) = undecoded(type_name, &error);
                                 let cause = Cause::Failed { recorded: &recorded, logged: &logged };
-                                put_back(&writes, hold, cause).await
+                                put_back(&writes, address, hold, cause).await
                             },
                         };
                         (slot, due_again.map(|at| at_instant(answered, claim_now, at)))
@@ -1228,6 +1248,7 @@ enum Cause<'a> {
 
 async fn put_back(
     writes: &Writes,
+    address: database::queries::outbox::Address,
     hold: database::queries::outbox::Hold,
     cause: Cause<'_>,
 ) -> Option<time::OffsetDateTime> {
@@ -1252,10 +1273,12 @@ async fn put_back(
             Some(at)
         },
         Ok(database::queries::outbox::PutBack::Dead) => {
+            features::outbox::count_processed(Some(address), features::outbox::Outcome::Dead, 1);
             tracing::error!(error, "an outbox message failed its last try, and is dead");
             None
         },
         Ok(database::queries::outbox::PutBack::Expired) => {
+            features::outbox::count_processed(Some(address), features::outbox::Outcome::Expired, 1);
             tracing::warn!(error, "an outbox message failed, and expired");
             None
         },
