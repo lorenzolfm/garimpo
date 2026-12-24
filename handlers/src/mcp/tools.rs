@@ -267,6 +267,37 @@ fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
     })
 }
 
+fn required_project_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "Project slug or public_id (UUIDv7)."
+    })
+}
+
+fn filter_project_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "string",
+        "description": "Filter by project slug or public_id (UUIDv7)."
+    })
+}
+
+fn cursor_schema(next_field: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "integer",
+        "minimum": 1,
+        "description": format!("Cursor from a previous page's {next_field}.")
+    })
+}
+
+fn page_limit_schema(description: &str) -> serde_json::Value {
+    serde_json::json!({
+        "type": "integer",
+        "minimum": 1,
+        "maximum": features::mcp::PAGE_LIMIT_MAX,
+        "description": description
+    })
+}
+
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
         ToolKind::Inbox(tool) => crate::mcp::inbox::tool_input_schema(tool),
@@ -278,10 +309,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "additionalProperties": false,
                 "required": ["project", "ref"],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "ref": {
                         "type": "string",
                         "description": "Branch name or full 40-character commit SHA."
@@ -310,10 +338,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "duration_seconds"
                 ],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "kind": {
                         "type": "string",
                         "enum": ["fuzz", "mutation"],
@@ -358,10 +383,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "additionalProperties": false,
                 "required": ["project", "kind", "capacity_unit", "starts_at", "ends_at"],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "kind": {
                         "type": "string",
                         "enum": ["fuzz", "mutation"],
@@ -398,10 +420,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "additionalProperties": false,
                 "required": ["project", "namespace"],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "namespace": {
                         "type": "string",
                         "description": "Kubernetes namespace (lowercase letters, digits, '-', \
@@ -433,10 +452,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "additionalProperties": false,
                 "required": ["project", "name", "kind", "query"],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "probe_id": {
                         "type": "string",
                         "description": "Optional existing probe public_id (UUIDv7) to update."
@@ -497,10 +513,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                 "additionalProperties": false,
                 "required": ["project"],
                 "properties": {
-                    "project": {
-                        "type": "string",
-                        "description": "Project slug or public_id (UUIDv7)."
-                    },
+                    "project": required_project_schema(),
                     "probe_id": {
                         "type": "string",
                         "description": "Probe public_id (UUIDv7). Provide probe_id or name."
@@ -520,27 +533,15 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "type": "boolean",
                     "description": "Include disabled projects (default false)."
                 },
-                "after": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_after."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum projects to return (default 25, max 50)."
-                }
+                "after": cursor_schema("next_after"),
+                "limit": page_limit_schema("Maximum projects to return (default 25, max 50).")
             }
         }),
         ToolKind::ListRuns => serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
+                "project": filter_project_schema(),
                 "branch": {
                     "type": "string",
                     "description": "Filter by branch name (e.g. 'main') or full git ref \
@@ -554,17 +555,8 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "description": "Filter by run state. A held run waits for a person to start \
                                     it. A waiting run has started, but only has queued jobs."
                 },
-                "before_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_before_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum runs to return (default 25, max 50)."
-                }
+                "before_id": cursor_schema("next_before_id"),
+                "limit": page_limit_schema("Maximum runs to return (default 25, max 50).")
             }
         }),
         ToolKind::GetRun => serde_json::json!({
@@ -625,48 +617,24 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "description": "Include revoked workers when online_only is false \
                                     (default false)."
                 },
-                "after_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_after_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum workers to return (default 25, max 50)."
-                }
+                "after_id": cursor_schema("next_after_id"),
+                "limit": page_limit_schema("Maximum workers to return (default 25, max 50).")
             }
         }),
         ToolKind::ListCrashes => serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
-                "before_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_before_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum crashes to return (default 25, max 50)."
-                }
+                "project": filter_project_schema(),
+                "before_id": cursor_schema("next_before_id"),
+                "limit": page_limit_schema("Maximum crashes to return (default 25, max 50).")
             }
         }),
         ToolKind::ListSchedules => serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
+                "project": filter_project_schema(),
                 "capacity_unit": {
                     "type": "string",
                     "description": "Filter by capacity unit identifier."
@@ -685,58 +653,31 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
                     "type": "boolean",
                     "description": "Include cancelled agenda slots (default false)."
                 },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum schedules and slots per list (default 25, max 50)."
-                }
+                "limit": page_limit_schema(
+                    "Maximum schedules and slots per list (default 25, max 50)."
+                )
             }
         }),
         ToolKind::ListFuzzTargetsAndRuns => serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
+                "project": filter_project_schema(),
                 "include_disabled_targets": {
                     "type": "boolean",
                     "description": "Include disabled fuzz targets (default false)."
                 },
-                "before_job_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_before_job_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum items per section (default 25, max 50)."
-                }
+                "before_job_id": cursor_schema("next_before_job_id"),
+                "limit": page_limit_schema("Maximum items per section (default 25, max 50).")
             }
         }),
         ToolKind::ListMutationRuns => serde_json::json!({
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
-                "before_job_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_before_job_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum mutation runs to return (default 25, max 50)."
-                },
+                "project": filter_project_schema(),
+                "before_job_id": cursor_schema("next_before_job_id"),
+                "limit": page_limit_schema("Maximum mutation runs to return (default 25, max 50)."),
                 "survivors_per_run": {
                     "type": "integer",
                     "minimum": 1,
@@ -749,26 +690,14 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
             "type": "object",
             "additionalProperties": false,
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Filter by project slug or public_id (UUIDv7)."
-                },
+                "project": filter_project_schema(),
                 "state": {
                     "type": "string",
                     "enum": ["open", "tracking", "improved", "no_change", "worse"],
                     "description": "Filter by insight lifecycle state."
                 },
-                "before_id": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "description": "Cursor from a previous page's next_before_id."
-                },
-                "limit": {
-                    "type": "integer",
-                    "minimum": 1,
-                    "maximum": features::mcp::PAGE_LIMIT_MAX,
-                    "description": "Maximum insights to return (default 25, max 50)."
-                }
+                "before_id": cursor_schema("next_before_id"),
+                "limit": page_limit_schema("Maximum insights to return (default 25, max 50).")
             }
         }),
         ToolKind::GetProjectObservability => serde_json::json!({
@@ -776,10 +705,7 @@ pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
             "additionalProperties": false,
             "required": ["project"],
             "properties": {
-                "project": {
-                    "type": "string",
-                    "description": "Project slug or public_id (UUIDv7)."
-                }
+                "project": required_project_schema()
             }
         }),
     }
@@ -1735,6 +1661,16 @@ fn map_slot_row(
     }
 }
 
+fn map_slot_view(view: &features::schedules::SlotView) -> McpSlotOutput {
+    map_slot_row(
+        &view.slot,
+        view.project_public_id,
+        &view.project_slug,
+        view.schedule_public_id,
+        view.run_public_id,
+    )
+}
+
 fn map_crash_output(crash: database::queries::mcp_read::UnacknowledgedCrashRow) -> McpCrashOutput {
     McpCrashOutput {
         id: *crash.artifact.id,
@@ -1926,32 +1862,77 @@ fn parse_branch_ref(raw: &str) -> Result<database::types::GitRefName, ToolCallEr
         .map_err(|error| ToolCallError::InvalidArguments(format!("branch: {error}")))
 }
 
-fn parse_run_lookup(raw: &str) -> Result<features::mcp::RunLookup, ToolCallError> {
+fn parse_args<T: serde::de::DeserializeOwned>(
+    arguments: serde_json::Value,
+) -> Result<T, ToolCallError> {
+    serde_json::from_value(arguments)
+        .map_err(|error| ToolCallError::InvalidArguments(format!("invalid arguments: {error}")))
+}
+
+fn parse_write_args<T: serde::de::DeserializeOwned>(
+    arguments: &serde_json::Value,
+) -> Result<T, Option<String>> {
+    serde_json::from_value(arguments.clone()).map_err(|error| Some(error.to_string()))
+}
+
+fn parse_write_project(raw: &str) -> Result<features::mcp::ProjectFilter, Option<String>> {
+    parse_project_filter(raw).map_err(|error| match error {
+        ToolCallError::InvalidArguments(message) => Some(message),
+        _ => None,
+    })
+}
+
+fn parse_optional_positive_id<T: TryFrom<i64>>(
+    raw: Option<i64>,
+    field: &str,
+) -> Result<Option<T>, ToolCallError> {
+    raw.map(|value| {
+        T::try_from(value)
+            .map_err(|_| ToolCallError::InvalidArguments(format!("{field} must be positive")))
+    })
+    .transpose()
+}
+
+fn encode_output<T: serde::Serialize>(output: T) -> serde_json::Value {
+    serde_json::to_value(output)
+        .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}"))
+}
+
+fn parse_uuid_or_id<Id: TryFrom<i64>, Out>(
+    raw: &str,
+    field: &str,
+    from_uuid: fn(database::types::Uuidv7) -> Out,
+    from_id: fn(Id) -> Out,
+) -> Result<Out, ToolCallError> {
     if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Ok(features::mcp::RunLookup::PublicId(public_id));
+        return Ok(from_uuid(public_id));
     }
     if let Ok(id_num) = raw.parse::<i64>()
-        && let Ok(run_id) = database::types::RunId::try_from(id_num)
+        && let Ok(id) = Id::try_from(id_num)
     {
-        return Ok(features::mcp::RunLookup::Id(run_id));
+        return Ok(from_id(id));
     }
-    Err(ToolCallError::InvalidArguments(
-        "run_id must be a UUIDv7 public_id or a positive integer id".to_owned(),
-    ))
+    Err(ToolCallError::InvalidArguments(format!(
+        "{field} must be a UUIDv7 public_id or a positive integer id"
+    )))
+}
+
+fn parse_run_lookup(raw: &str) -> Result<features::mcp::RunLookup, ToolCallError> {
+    parse_uuid_or_id(
+        raw,
+        "run_id",
+        features::mcp::RunLookup::PublicId,
+        features::mcp::RunLookup::Id,
+    )
 }
 
 fn parse_job_lookup(raw: &str) -> Result<features::mcp::JobLookup, ToolCallError> {
-    if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
-        return Ok(features::mcp::JobLookup::PublicId(public_id));
-    }
-    if let Ok(id_num) = raw.parse::<i64>()
-        && let Ok(job_id) = database::types::JobId::try_from(id_num)
-    {
-        return Ok(features::mcp::JobLookup::Id(job_id));
-    }
-    Err(ToolCallError::InvalidArguments(
-        "job_id must be a UUIDv7 public_id or a positive integer id".to_owned(),
-    ))
+    parse_uuid_or_id(
+        raw,
+        "job_id",
+        features::mcp::JobLookup::PublicId,
+        features::mcp::JobLookup::Id,
+    )
 }
 
 fn parse_positive_bytes(
@@ -2131,17 +2112,8 @@ async fn execute_json(
         },
         ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
         ToolKind::ListProjects => {
-            let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
-            let after = args
-                .after
-                .map(|raw| {
-                    database::types::ProjectId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("after must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let args: ListProjectsArgs = parse_args(arguments)?;
+            let after = parse_optional_positive_id(args.after, "after")?;
             let limit = parse_page_limit(args.limit)?;
             let page = features::mcp::list_projects(
                 pool,
@@ -2182,13 +2154,10 @@ async fn execute_json(
                     .collect(),
                 next_after: page.next_after,
             };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         ToolKind::ListRuns => {
-            let args: ListRunsArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: ListRunsArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let ref_name = args.branch.as_deref().map(parse_branch_ref).transpose()?;
             let state = args
@@ -2199,14 +2168,7 @@ async fn execute_json(
                         .map_err(|error| ToolCallError::InvalidArguments(format!("state: {error}")))
                 })
                 .transpose()?;
-            let before_id = args
-                .before_id
-                .map(|raw| {
-                    database::types::RunId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("before_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_runs(pool, project, ref_name, state, before_id, limit)
                 .await
@@ -2226,16 +2188,12 @@ async fn execute_json(
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::GetRun => {
-            let args: GetRunArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: GetRunArgs = parse_args(arguments)?;
             let lookup = parse_run_lookup(&args.run_id)?;
             match features::mcp::get_run(pool, token.reach(), lookup)
                 .await
@@ -2373,16 +2331,12 @@ async fn execute_json(
                             })
                             .collect(),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::JobLog => {
-            let args: JobLogArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: JobLogArgs = parse_args(arguments)?;
             let lookup = parse_job_lookup(&args.job_id)?;
             let request = parse_job_log_request(&args)?;
             match features::mcp::job_log(pool, token.reach(), lookup, request, args.timestamps)
@@ -2402,16 +2356,12 @@ async fn execute_json(
                         )));
                     }
                     let output = map_job_log_output(*job_id, job_public_id.to_string(), page);
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::ListWorkers => {
-            let args: ListWorkersArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: ListWorkersArgs = parse_args(arguments)?;
             let visibility = match (args.online_only, args.include_revoked) {
                 (true, true) => {
                     return Err(ToolCallError::InvalidArguments(
@@ -2422,14 +2372,7 @@ async fn execute_json(
                 (false, false) => features::mcp::WorkerVisibility::NonRevoked,
                 (false, true) => features::mcp::WorkerVisibility::All,
             };
-            let after_id = args
-                .after_id
-                .map(|raw| {
-                    database::types::WorkerId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("after_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let after_id = parse_optional_positive_id(args.after_id, "after_id")?;
             let limit = parse_page_limit(args.limit)?;
             let page = features::mcp::list_workers(pool, visibility, after_id, limit)
                 .await
@@ -2563,22 +2506,12 @@ async fn execute_json(
                 .collect::<Result<Vec<_>, ToolCallError>>()?;
             let output =
                 ListWorkersOutput { workers, next_after_id: page.next_after_id.map(|id| *id) };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         ToolKind::ListCrashes => {
-            let args: ListCrashesArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: ListCrashesArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
-            let before_id = args
-                .before_id
-                .map(|raw| {
-                    database::types::JobArtifactId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("before_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_crashes(pool, project, before_id, limit)
                 .await
@@ -2592,16 +2525,12 @@ async fn execute_json(
                         crashes: crashes.into_iter().map(map_crash_output).collect(),
                         next_before_id: next_before_id.map(|id| *id),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::ListSchedules => {
-            let args: ListSchedulesArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: ListSchedulesArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let capacity_unit = args
                 .capacity_unit
@@ -2670,26 +2599,14 @@ async fn execute_json(
                         slots_truncated,
                         ci_schedules_truncated,
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::ListFuzzTargetsAndRuns => {
-            let args: ListFuzzTargetsAndRunsArgs =
-                serde_json::from_value(arguments).map_err(|error| {
-                    ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-                })?;
+            let args: ListFuzzTargetsAndRunsArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
-            let before_job_id = args
-                .before_job_id
-                .map(|raw| {
-                    database::types::JobId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("before_job_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_fuzz_targets_and_runs(
                 pool,
@@ -2755,26 +2672,14 @@ async fn execute_json(
                         crashes: crashes.into_iter().map(map_crash_output).collect(),
                         next_before_job_id: next_before_job_id.map(|id| *id),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::ListMutationRuns => {
-            let args: ListMutationRunsArgs =
-                serde_json::from_value(arguments).map_err(|error| {
-                    ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-                })?;
+            let args: ListMutationRunsArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
-            let before_job_id = args
-                .before_job_id
-                .map(|raw| {
-                    database::types::JobId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("before_job_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let before_job_id = parse_optional_positive_id(args.before_job_id, "before_job_id")?;
             let limit = parse_page_limit(args.limit)?;
             let survivors_per_run = parse_survivors_per_run(args.survivors_per_run)?;
             match features::mcp::list_mutation_runs(
@@ -2837,16 +2742,12 @@ async fn execute_json(
                             .collect(),
                         next_before_job_id: next_before_job_id.map(|id| *id),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::ListInsights => {
-            let args: ListInsightsArgs = serde_json::from_value(arguments).map_err(|error| {
-                ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-            })?;
+            let args: ListInsightsArgs = parse_args(arguments)?;
             let project = project_within_reach(pool, token, args.project.as_deref()).await?;
             let state = args
                 .state
@@ -2856,14 +2757,7 @@ async fn execute_json(
                         .map_err(|error| ToolCallError::InvalidArguments(format!("state: {error}")))
                 })
                 .transpose()?;
-            let before_id = args
-                .before_id
-                .map(|raw| {
-                    database::types::InsightId::try_from(raw).map_err(|_| {
-                        ToolCallError::InvalidArguments("before_id must be positive".to_owned())
-                    })
-                })
-                .transpose()?;
+            let before_id = parse_optional_positive_id(args.before_id, "before_id")?;
             let limit = parse_page_limit(args.limit)?;
             match features::mcp::list_insights(
                 pool,
@@ -2939,17 +2833,12 @@ async fn execute_json(
                             .collect(),
                         next_before_id: next_before_id.map(|id| *id),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
         ToolKind::GetProjectObservability => {
-            let args: GetProjectObservabilityArgs =
-                serde_json::from_value(arguments).map_err(|error| {
-                    ToolCallError::InvalidArguments(format!("invalid arguments: {error}"))
-                })?;
+            let args: GetProjectObservabilityArgs = parse_args(arguments)?;
             let Some(project) = project_within_reach(pool, token, Some(&args.project)).await?
             else {
                 unreachable!("a named project stays named within reach");
@@ -2976,9 +2865,7 @@ async fn execute_json(
                         probes,
                         feeds: view.feeds.iter().map(map_feed).collect(),
                     };
-                    Ok(serde_json::to_value(output).unwrap_or_else(|error| {
-                        unreachable!("typed MCP output serializes: {error}")
-                    }))
+                    Ok(encode_output(output))
                 },
             }
         },
@@ -2996,12 +2883,8 @@ fn parse_write(
 ) -> Result<features::mcp::WriteRequest, Option<String>> {
     match tool {
         features::mcp::WriteTool::CreateSchedule => {
-            let args: CreateScheduleArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
-            let project = parse_project_filter(&args.project).map_err(|error| match error {
-                ToolCallError::InvalidArguments(message) => Some(message),
-                _ => None,
-            })?;
+            let args: CreateScheduleArgs = parse_write_args(arguments)?;
+            let project = parse_write_project(&args.project)?;
             let kind = args
                 .kind
                 .parse::<database::types::BatchKind>()
@@ -3036,12 +2919,8 @@ fn parse_write(
             )))
         },
         features::mcp::WriteTool::BookSlot => {
-            let args: BookSlotArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
-            let project = parse_project_filter(&args.project).map_err(|error| match error {
-                ToolCallError::InvalidArguments(message) => Some(message),
-                _ => None,
-            })?;
+            let args: BookSlotArgs = parse_write_args(arguments)?;
+            let project = parse_write_project(&args.project)?;
             let kind = args
                 .kind
                 .parse::<database::types::BatchKind>()
@@ -3062,8 +2941,7 @@ fn parse_write(
             })))
         },
         features::mcp::WriteTool::CancelSlot => {
-            let args: CancelSlotArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
+            let args: CancelSlotArgs = parse_write_args(arguments)?;
             let slot_public_id = args
                 .slot_id
                 .parse::<database::types::Uuidv7>()
@@ -3073,12 +2951,8 @@ fn parse_write(
             }))
         },
         features::mcp::WriteTool::SetProjectObservability => {
-            let args: SetProjectObservabilityArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
-            let project = parse_project_filter(&args.project).map_err(|error| match error {
-                ToolCallError::InvalidArguments(message) => Some(message),
-                _ => None,
-            })?;
+            let args: SetProjectObservabilityArgs = parse_write_args(arguments)?;
+            let project = parse_write_project(&args.project)?;
             let namespace = args
                 .namespace
                 .trim()
@@ -3117,12 +2991,8 @@ fn parse_write(
             )))
         },
         features::mcp::WriteTool::UpsertProjectProbe => {
-            let args: UpsertProjectProbeArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
-            let project = parse_project_filter(&args.project).map_err(|error| match error {
-                ToolCallError::InvalidArguments(message) => Some(message),
-                _ => None,
-            })?;
+            let args: UpsertProjectProbeArgs = parse_write_args(arguments)?;
+            let project = parse_write_project(&args.project)?;
             let probe_public_id = args
                 .probe_id
                 .as_deref()
@@ -3197,12 +3067,8 @@ fn parse_write(
             )))
         },
         features::mcp::WriteTool::DeleteProjectProbe => {
-            let args: DeleteProjectProbeArgs = serde_json::from_value(arguments.clone())
-                .map_err(|error| Some(error.to_string()))?;
-            let project = parse_project_filter(&args.project).map_err(|error| match error {
-                ToolCallError::InvalidArguments(message) => Some(message),
-                _ => None,
-            })?;
+            let args: DeleteProjectProbeArgs = parse_write_args(arguments)?;
+            let project = parse_write_project(&args.project)?;
             let probe = match (args.probe_id.as_deref(), args.name.as_deref()) {
                 (Some(raw_id), None) => features::observability::ProbeLookup::PublicId(
                     raw_id
@@ -3342,15 +3208,7 @@ async fn execute_write(
             let slots: Vec<McpSlotOutput> = materialized_slots
                 .iter()
                 .take(usize::from(features::mcp::PAGE_LIMIT_MAX))
-                .map(|view| {
-                    map_slot_row(
-                        &view.slot,
-                        view.project_public_id,
-                        &view.project_slug,
-                        view.schedule_public_id,
-                        view.run_public_id,
-                    )
-                })
+                .map(map_slot_view)
                 .collect();
             assert_eq!(slots.len(), materialized_slots_count);
             let output = CreateScheduleOutput {
@@ -3364,36 +3222,15 @@ async fn execute_write(
                 materialized_slots: slots,
                 actor,
             };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::SlotBooked { slot, actor }) => {
-            let output = BookSlotOutput {
-                slot: map_slot_row(
-                    &slot.slot,
-                    slot.project_public_id,
-                    &slot.project_slug,
-                    slot.schedule_public_id,
-                    slot.run_public_id,
-                ),
-                actor,
-            };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            let output = BookSlotOutput { slot: map_slot_view(&slot), actor };
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::SlotCancelled { slot, actor }) => {
-            let output = CancelSlotOutput {
-                slot: map_slot_row(
-                    &slot.slot,
-                    slot.project_public_id,
-                    &slot.project_slug,
-                    slot.schedule_public_id,
-                    slot.run_public_id,
-                ),
-                actor,
-            };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            let output = CancelSlotOutput { slot: map_slot_view(&slot), actor };
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::ObservabilitySaved {
             project_public_id,
@@ -3408,8 +3245,7 @@ async fn execute_write(
                 observability: map_observability_row(&observability, effective_loki_selector),
                 actor,
             };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::ProbeUpserted {
             project_public_id,
@@ -3425,8 +3261,7 @@ async fn execute_write(
                 created,
                 actor,
             };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::ProbeDeleted {
             project_public_id,
@@ -3440,8 +3275,7 @@ async fn execute_write(
                 deleted_probe: map_probe(&probe),
                 actor,
             };
-            Ok(serde_json::to_value(output)
-                .unwrap_or_else(|error| unreachable!("typed MCP output serializes: {error}")))
+            Ok(encode_output(output))
         },
         Ok(features::mcp::WriteOutcome::Conflict(conflict)) => {
             let output = map_slot_conflict(&conflict);
@@ -3538,5 +3372,224 @@ mod tests {
             "inputs": too_many_map
         });
         assert!(super::parse_write(features::mcp::WriteTool::TriggerRun, &too_many).is_err());
+    }
+
+    #[test]
+    fn refactored_tool_schemas_emit_exact_project_cursor_and_limit_properties() {
+        let required_project = serde_json::json!({
+            "type": "string",
+            "description": "Project slug or public_id (UUIDv7)."
+        });
+        let filter_project = serde_json::json!({
+            "type": "string",
+            "description": "Filter by project slug or public_id (UUIDv7)."
+        });
+
+        for kind in [
+            super::ToolKind::Write(features::mcp::WriteTool::TriggerRun),
+            super::ToolKind::Write(features::mcp::WriteTool::CreateSchedule),
+            super::ToolKind::Write(features::mcp::WriteTool::BookSlot),
+            super::ToolKind::Write(features::mcp::WriteTool::SetProjectObservability),
+            super::ToolKind::Write(features::mcp::WriteTool::UpsertProjectProbe),
+            super::ToolKind::Write(features::mcp::WriteTool::DeleteProjectProbe),
+            super::ToolKind::GetProjectObservability,
+        ] {
+            let schema = super::tool_input_schema(kind);
+            assert_eq!(schema["properties"]["project"], required_project);
+        }
+
+        for kind in [
+            super::ToolKind::ListRuns,
+            super::ToolKind::ListCrashes,
+            super::ToolKind::ListSchedules,
+            super::ToolKind::ListFuzzTargetsAndRuns,
+            super::ToolKind::ListMutationRuns,
+            super::ToolKind::ListInsights,
+        ] {
+            let schema = super::tool_input_schema(kind);
+            assert_eq!(schema["properties"]["project"], filter_project);
+        }
+
+        assert_eq!(
+            super::tool_input_schema(super::ToolKind::ListProjects),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "include_disabled": {
+                        "type": "boolean",
+                        "description": "Include disabled projects (default false)."
+                    },
+                    "after": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Cursor from a previous page's next_after."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": features::mcp::PAGE_LIMIT_MAX,
+                        "description": "Maximum projects to return (default 25, max 50)."
+                    }
+                }
+            })
+        );
+
+        assert_eq!(
+            super::tool_input_schema(super::ToolKind::ListCrashes),
+            serde_json::json!({
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                    "project": {
+                        "type": "string",
+                        "description": "Filter by project slug or public_id (UUIDv7)."
+                    },
+                    "before_id": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Cursor from a previous page's next_before_id."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": features::mcp::PAGE_LIMIT_MAX,
+                        "description": "Maximum crashes to return (default 25, max 50)."
+                    }
+                }
+            })
+        );
+
+        let workers_schema = super::tool_input_schema(super::ToolKind::ListWorkers);
+        assert_eq!(
+            workers_schema["properties"]["after_id"],
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Cursor from a previous page's next_after_id."
+            })
+        );
+        assert_eq!(
+            workers_schema["properties"]["limit"],
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": features::mcp::PAGE_LIMIT_MAX,
+                "description": "Maximum workers to return (default 25, max 50)."
+            })
+        );
+
+        let fuzz_schema = super::tool_input_schema(super::ToolKind::ListFuzzTargetsAndRuns);
+        assert_eq!(
+            fuzz_schema["properties"]["before_job_id"],
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "description": "Cursor from a previous page's next_before_job_id."
+            })
+        );
+        assert_eq!(
+            fuzz_schema["properties"]["limit"],
+            serde_json::json!({
+                "type": "integer",
+                "minimum": 1,
+                "maximum": features::mcp::PAGE_LIMIT_MAX,
+                "description": "Maximum items per section (default 25, max 50)."
+            })
+        );
+    }
+
+    #[test]
+    fn parse_optional_positive_id_preserves_cursor_error_messages() {
+        assert_eq!(
+            super::parse_optional_positive_id::<database::types::ProjectId>(None, "after").ok(),
+            Some(None)
+        );
+        assert_eq!(
+            super::parse_optional_positive_id::<database::types::ProjectId>(Some(42), "after")
+                .ok()
+                .flatten()
+                .map(|id| *id),
+            Some(42)
+        );
+
+        for (field, raw) in
+            [("after", 0), ("after", -1), ("before_id", 0), ("after_id", -5), ("before_job_id", 0)]
+        {
+            let err = super::parse_optional_positive_id::<database::types::JobId>(Some(raw), field)
+                .unwrap_err();
+            match err {
+                super::ToolCallError::InvalidArguments(message) => {
+                    assert_eq!(message, format!("{field} must be positive"));
+                },
+                _ => panic!("expected InvalidArguments for {field}"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_run_and_job_lookups_preserve_error_messages_and_parse_ids() {
+        let uuidv7 = "0194f020-0000-7000-8000-000000000001";
+        assert!(matches!(
+            super::parse_run_lookup(uuidv7),
+            Ok(features::mcp::RunLookup::PublicId(_))
+        ));
+        assert!(matches!(
+            super::parse_run_lookup("7"),
+            Ok(features::mcp::RunLookup::Id(id)) if *id == 7
+        ));
+        assert!(matches!(
+            super::parse_job_lookup(uuidv7),
+            Ok(features::mcp::JobLookup::PublicId(_))
+        ));
+        assert!(matches!(
+            super::parse_job_lookup("9"),
+            Ok(features::mcp::JobLookup::Id(id)) if *id == 9
+        ));
+
+        for invalid in ["0", "-3", "not-an-id"] {
+            match super::parse_run_lookup(invalid) {
+                Err(super::ToolCallError::InvalidArguments(message)) => {
+                    assert_eq!(
+                        message,
+                        "run_id must be a UUIDv7 public_id or a positive integer id"
+                    );
+                },
+                _ => panic!("expected InvalidArguments for run_id"),
+            }
+            match super::parse_job_lookup(invalid) {
+                Err(super::ToolCallError::InvalidArguments(message)) => {
+                    assert_eq!(
+                        message,
+                        "job_id must be a UUIDv7 public_id or a positive integer id"
+                    );
+                },
+                _ => panic!("expected InvalidArguments for job_id"),
+            }
+        }
+    }
+
+    #[test]
+    fn parse_args_and_parse_write_args_preserve_error_prefix_difference() {
+        let bad = serde_json::json!({ "unknown": true });
+        match super::parse_args::<super::ListProjectsArgs>(bad.clone()) {
+            Err(super::ToolCallError::InvalidArguments(message)) => {
+                assert!(message.starts_with("invalid arguments: "), "got {message}");
+            },
+            _ => panic!("expected InvalidArguments"),
+        }
+
+        let write_err = super::parse_write_args::<super::CancelSlotArgs>(&bad)
+            .expect_err("unknown field should fail");
+        let write_message = write_err.expect("write error should include detail");
+        assert!(
+            !write_message.starts_with("invalid arguments: "),
+            "write error should not include read prefix: {write_message}"
+        );
+
+        let project_err = super::parse_write_project("INVALID SLUG!")
+            .expect_err("invalid project should fail")
+            .expect("invalid project should include detail");
+        assert!(project_err.starts_with("project must be a slug or UUIDv7: "), "got {project_err}");
     }
 }
