@@ -2238,6 +2238,46 @@ where
     }
 }
 
+type JobLeaseReset = (
+    diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
+    diesel::dsl::Eq<crate::schema::jobs::worker_id, Option<crate::types::WorkerId>>,
+    diesel::dsl::Eq<crate::schema::jobs::lease_lane, Option<crate::types::JobLeaseLane>>,
+    diesel::dsl::Eq<
+        crate::schema::jobs::leased_expected_memory_mib,
+        Option<crate::types::PositiveInteger>,
+    >,
+    diesel::dsl::Eq<crate::schema::jobs::placement, Option<crate::types::NonEmptyText>>,
+    diesel::dsl::Eq<
+        crate::schema::jobs::leased_expected_cores_millicores,
+        Option<crate::types::PositiveInteger>,
+    >,
+    diesel::dsl::Eq<
+        crate::schema::jobs::aged_lease_priority,
+        Option<crate::types::ci::RunPriority>,
+    >,
+    diesel::dsl::Eq<crate::schema::jobs::lease_expires_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::started_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::stopping_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::updated_at, crate::TransactionAt>,
+);
+
+fn requeue_lease_reset(now: crate::TransactionAt) -> JobLeaseReset {
+    (
+        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+        crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
+        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
+        crate::schema::jobs::leased_expected_cores_millicores
+            .eq(None::<crate::types::PositiveInteger>),
+        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
+        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::updated_at.eq(now),
+    )
+}
+
 struct LeaseRequeue {
     max_attempts: crate::types::ci::MaxAttempts,
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
@@ -2302,48 +2342,6 @@ fn decide_lease_release(lease: ActiveJobLease) -> LeaseRelease {
     LeaseRelease::Lose(LeaseLoss { lost_on_workers: Some(next_lost), summary_markdown })
 }
 
-type JobLeaseReset = (
-    diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
-    diesel::dsl::Eq<crate::schema::jobs::worker_id, Option<crate::types::WorkerId>>,
-    diesel::dsl::Eq<crate::schema::jobs::lease_lane, Option<crate::types::JobLeaseLane>>,
-    diesel::dsl::Eq<
-        crate::schema::jobs::leased_expected_memory_mib,
-        Option<crate::types::PositiveInteger>,
-    >,
-    diesel::dsl::Eq<crate::schema::jobs::placement, Option<crate::types::NonEmptyText>>,
-    diesel::dsl::Eq<
-        crate::schema::jobs::leased_expected_cores_millicores,
-        Option<crate::types::PositiveInteger>,
-    >,
-    diesel::dsl::Eq<
-        crate::schema::jobs::aged_lease_priority,
-        Option<crate::types::ci::RunPriority>,
-    >,
-    diesel::dsl::Eq<crate::schema::jobs::lease_expires_at, Option<time::OffsetDateTime>>,
-    Option<diesel::dsl::Eq<crate::schema::jobs::started_at, Option<time::OffsetDateTime>>>,
-    Option<diesel::dsl::Eq<crate::schema::jobs::stopping_at, Option<time::OffsetDateTime>>>,
-    diesel::dsl::Eq<crate::schema::jobs::updated_at, crate::TransactionAt>,
-);
-
-fn requeue_lease_reset(now: crate::TransactionAt, clear_run_timestamps: bool) -> JobLeaseReset {
-    (
-        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
-        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
-        crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
-        crate::schema::jobs::leased_expected_cores_millicores
-            .eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
-        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-        clear_run_timestamps
-            .then_some(crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>)),
-        clear_run_timestamps
-            .then_some(crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>)),
-        crate::schema::jobs::updated_at.eq(now),
-    )
-}
-
 async fn requeue_run_job_leases(
     connection: &mut crate::WriteConnection<'_>,
     run_id: crate::types::RunId,
@@ -2368,7 +2366,7 @@ async fn requeue_run_job_leases(
             .filter(crate::schema::jobs::state.eq_any(LEASED_JOB_STATES)),
     )
     .set((
-        requeue_lease_reset(now, true),
+        requeue_lease_reset(now),
         crate::schema::jobs::max_attempts.eq(max_attempts),
         crate::schema::jobs::lost_on_workers.eq(lost_on_workers),
     ))
@@ -6123,7 +6121,7 @@ async fn try_requeue_job(
                     .or(job_step_policy().ne(serde_json::json!({}))),
             ),
     )
-    .set((requeue_lease_reset(now, true), crate::schema::jobs::retry_at.eq(retry_at)))
+    .set((requeue_lease_reset(now), crate::schema::jobs::retry_at.eq(retry_at)))
     .returning(JobRow::as_select())
     .get_at_most_one(connection)
     .await?;
@@ -6759,7 +6757,7 @@ pub async fn release_lease_with_gate(
             );
         let requeued: JobRow = diesel::update(requeue_target)
             .set((
-                requeue_lease_reset(now, true),
+                requeue_lease_reset(now),
                 crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::max_attempts.eq(next_max_attempts),
                 crate::schema::jobs::require_build_slot.eq(next_require_build_slot),
@@ -6872,10 +6870,7 @@ pub async fn release_unstarted_lease(
                 .filter(crate::schema::jobs::lease_id.eq(lease_id))
                 .filter(crate::schema::jobs::state.eq(crate::types::JobState::Leased)),
         )
-        .set((
-            requeue_lease_reset(now, false),
-            crate::schema::jobs::max_attempts.eq(next_max_attempts),
-        ))
+        .set((requeue_lease_reset(now), crate::schema::jobs::max_attempts.eq(next_max_attempts)))
         .execute_one(connection)
         .await?;
         clear_job_annotations(connection, &[job_id]).await?;
@@ -8245,8 +8240,6 @@ async fn reconcile_run_state_locked(
     let now = connection.now();
     let run_id = run_row.id;
     let trigger_event = run_row.trigger_event;
-    let next_version = next_run_version(run_row.version)?;
-    let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
     if !run_row.state.is_started() {
         assert_ne!(
             run_row.state,
@@ -8254,15 +8247,8 @@ async fn reconcile_run_state_locked(
             "cannot reconcile succeeded run {}",
             *run_id,
         );
-        let run = update_reconciled_run_locked(
-            connection,
-            &run_row,
-            next_version,
-            next_flake_checks,
-            false,
-            None,
-        )
-        .await?;
+        let run =
+            update_reconciled_run_locked(connection, &run_row, observed_flake_checks, None).await?;
         return Ok((run, Vec::new()));
     }
     let mut jobs: Vec<JobReconcileRow> = crate::schema::jobs::table
@@ -8343,48 +8329,45 @@ async fn reconcile_run_state_locked(
         .await?;
     }
     let final_state = terminal_run_state(trigger_event, &jobs);
-    let run = update_reconciled_run_locked(
-        connection,
-        &run_row,
-        next_version,
-        next_flake_checks,
-        true,
-        final_state,
-    )
-    .await?;
+    let run =
+        update_reconciled_run_locked(connection, &run_row, observed_flake_checks, final_state)
+            .await?;
     Ok((run, cascade_cancelled))
 }
 
 async fn update_reconciled_run_locked(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
-    next_version: crate::types::PositiveBigint,
-    next_flake_checks: Option<bool>,
-    require_started: bool,
+    observed_flake_checks: Option<bool>,
     final_state: Option<crate::types::RunState>,
 ) -> Result<RunRecord, crate::Error> {
+    if let Some(final_state) = final_state {
+        assert!(run_row.state.is_started(), "only a started run can finish");
+        assert!(final_state.is_terminal(), "a run finishes in a terminal state");
+    }
     let now = connection.now();
-    let changes = (
-        final_state.map(|state| crate::schema::runs::state.eq(state)),
-        final_state.map(|_| crate::schema::runs::finished_at.eq(Some(now.get()))),
+    let next_version = next_run_version(run_row.version)?;
+    let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
+    let updated: RunRow = diesel::update(
+        crate::schema::runs::table
+            .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::state.eq(run_row.state))
+            .filter(crate::schema::runs::version.eq(run_row.version)),
+    )
+    .set((
+        final_state.map(|state| {
+            (
+                crate::schema::runs::state.eq(state),
+                crate::schema::runs::finished_at.eq(Some(now.get())),
+            )
+        }),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
         crate::schema::runs::updated_at.eq(now),
-    );
-    let base = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_row.id))
-        .filter(crate::schema::runs::version.eq(run_row.version));
-    let updated: RunRow = if require_started {
-        diesel::update(
-            base.filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED)),
-        )
-        .set(changes)
-        .returning(RunRow::as_select())
-        .get_one(connection)
-        .await?
-    } else {
-        diesel::update(base).set(changes).returning(RunRow::as_select()).get_one(connection).await?
-    };
+    ))
+    .returning(RunRow::as_select())
+    .get_one(connection)
+    .await?;
     assert_eq!(updated.id, run_row.id);
     assert_eq!(updated.version, next_version);
     notify_run_changed(connection, run_row.id).await?;
@@ -8917,17 +8900,17 @@ macro_rules! set_github_check_run_id_body {
             .for_update()
             .load_at_most_one($connection)
             .await?;
-        let Some(current) = existing else {
-            return Ok(SetCheckRunIdOutcome::NotFound);
-        };
-        if let Some(existing_id) = current {
-            return Ok(SetCheckRunIdOutcome::AlreadySet(existing_id));
+        match existing {
+            None => Ok(SetCheckRunIdOutcome::NotFound),
+            Some(Some(existing_id)) => Ok(SetCheckRunIdOutcome::AlreadySet(existing_id)),
+            Some(None) => {
+                diesel::update($table.filter($id_col.eq($id)).filter($check_run_col.is_null()))
+                    .set(($check_run_col.eq(Some($check_run_id)), $updated_at_col.eq(now)))
+                    .execute_one($connection)
+                    .await?;
+                Ok(SetCheckRunIdOutcome::Updated)
+            },
         }
-        diesel::update($table.filter($id_col.eq($id)).filter($check_run_col.is_null()))
-            .set(($check_run_col.eq(Some($check_run_id)), $updated_at_col.eq(now)))
-            .execute_one($connection)
-            .await?;
-        Ok(SetCheckRunIdOutcome::Updated)
     }};
 }
 
@@ -9723,7 +9706,10 @@ mod budget_selector_tests {
             }
         );
     }
+}
 
+#[cfg(test)]
+mod run_trigger_tests {
     #[test]
     fn run_trigger_and_recorded_run_trigger_accessors_cover_all_variants() {
         let sha: crate::types::Commit = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
