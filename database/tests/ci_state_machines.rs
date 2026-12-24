@@ -9128,6 +9128,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9150,6 +9151,7 @@ async fn stopped_mutation_flush_grace_fences_and_records_partial_once()
                 &database::queries::ci_runs::JobCompletion::Incomplete {
                     summary_markdown: Some(summary_md.clone()),
                 },
+                None,
                 Some(&summary_json),
                 None,
                 None,
@@ -9807,6 +9809,13 @@ async fn a_pull_request_that_asks_for_the_deploy_label_and_secrets_fails_without
     assert_eq!(
         failure_summary(&ended.jobs[0]).unwrap(),
         "Step `steal` needs secrets, which a pull request run never gets."
+    );
+    assert_eq!(
+        ended.jobs.iter().map(|job| job.failure_cause).collect::<Vec<_>>(),
+        [
+            Some(database::types::FailureCause::Code),
+            Some(database::types::FailureCause::Dependency),
+        ]
     );
     assert_eq!(ended.jobs[1].lifecycle.state(), database::types::JobState::Cancelled);
     assert_eq!(

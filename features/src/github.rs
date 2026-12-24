@@ -4095,6 +4095,8 @@ mod tests {
                     updated_at: now,
                 };
                 let job = database::queries::ci_runs::JobRecord {
+                    failure_cause: None,
+                    failure_line: None,
                     id: database::types::JobId::try_from(9).unwrap(),
                     public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
                     run_id: run.id,
@@ -4473,6 +4475,8 @@ mod tests {
         };
         let run_id = run.id;
         let make_job = |id: i64, name: &str, lifecycle| database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(id).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000009".parse().unwrap(),
             run_id,
@@ -4644,6 +4648,8 @@ mod tests {
         let worker_id = database::types::WorkerId::try_from(1).unwrap();
         let lease_id = database::types::LeaseId::try_from(1).unwrap();
         let make_job = |spec: serde_json::Value, lifecycle| database::queries::ci_runs::JobRecord {
+            failure_cause: None,
+            failure_line: None,
             id: database::types::JobId::try_from(10).unwrap(),
             public_id: "01950000-0000-7000-8000-000000000010".parse().unwrap(),
             run_id: database::types::RunId::try_from(1).unwrap(),

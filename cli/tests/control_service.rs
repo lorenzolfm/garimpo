@@ -31,6 +31,7 @@ fn ts(seconds: i64) -> prost_types::Timestamp {
 
 fn sample_run(id: i64, state: garimpo_cli::proto::RunState) -> garimpo_cli::proto::Run {
     garimpo_cli::proto::Run {
+        failure_cause: 0,
         id,
         project_id: 7,
         trigger_event: i32::from(garimpo_cli::proto::RunTriggerEvent::Push),
@@ -71,6 +72,8 @@ fn sample_job(
     exit_code: Option<i32>,
 ) -> garimpo_cli::proto::Job {
     garimpo_cli::proto::Job {
+        failure_cause: 0,
+        failure_line: None,
         id,
         run_id,
         name: "checks.x86_64-linux.test".to_owned(),
@@ -559,6 +562,13 @@ impl garimpo_cli::proto::control_service_server::ControlService for MockState {
         _request: tonic::Request<garimpo_cli::proto::GetProjectPerformanceRequest>,
     ) -> Result<tonic::Response<garimpo_cli::proto::GetProjectPerformanceResponse>, tonic::Status>
     {
+        Err(tonic::Status::unimplemented("unused"))
+    }
+
+    async fn get_failure_trend(
+        &self,
+        _request: tonic::Request<garimpo_cli::proto::GetFailureTrendRequest>,
+    ) -> Result<tonic::Response<garimpo_cli::proto::GetFailureTrendResponse>, tonic::Status> {
         Err(tonic::Status::unimplemented("unused"))
     }
 

@@ -156,6 +156,54 @@ only when it ran before the rebuild, because a later one can reuse what the rebu
 When a run has several causes, aligning is recommended only when it accounts for more rebuilt
 crates than the others together.
 
+## Why jobs failed
+
+Each job that failed keeps one cause. The run page and `get_run` in [MCP](mcp.md#get_run) show it with
+the log line that gave it, `garimpo.jobs.completed` has it as the label `failure.cause`, and
+`/performance` shows the failed runs of each day by cause.
+
+| Cause | What it means |
+| --- | --- |
+| `code` | The build, test, lint or check itself failed. |
+| `deploy` | The hand-off of a deploy failed, such as a pull request that didn't merge in time. |
+| `infrastructure` | The worker, its Nix daemon or its machine failed: a lost lease, a preempted slot, no memory or no disk. |
+| `network` | GitHub, a registry, a binary cache or a flake input didn't answer, answered HTTP 5xx, or refused for a rate limit. |
+| `timeout` | The job reached its time limit. |
+| `dependency` | A job, or a derivation in the same build, failed because one that it needs failed. |
+| `unknown` | No pattern matched. The line is the last one of the log that isn't from the worker. |
+
+A run counts once, under the cause of its root: `dependency` only when none of its jobs has another
+cause. When root jobs failed for different causes, the first one in the table counts. A failed run
+with no cause yet counts as `unknown`.
+
+The state of a job gives its cause when it says enough: lost, preempted, timed out, crashed, refused
+for a missing secret, or cancelled because of a job it needs. For a job that ended as `failed`,
+garimpo reads the summary and the last 64 KiB of the log of that attempt when the job completes. The
+last line that matches a pattern of `ROOTS` decides, then the first pattern of `FALLBACKS` that
+matches any line. The stored line is redacted.
+
+To add a pattern, in `features/src/failures.rs`:
+
+1. Add it to `ROOTS`, or to `FALLBACKS` if the line only says that something failed. Write its parts in
+   lowercase. Use `by_the_job` for lines that the step or Nix prints itself, and `anywhere` for lines
+   that a build prints too. Tests print network errors of their own, so a network pattern is rarely
+   `anywhere`.
+2. Add a real log line to `LINES` in the tests, without names, tokens or addresses. A test fails while
+   a pattern has no line.
+3. Raise `PATTERNS_VERSION`. The `reflect-insights` cron then reads the failures of the last 90 days
+   again, 512 every 5 minutes, newest first. The counter keeps the causes it already counted.
+
+This lists what to add next:
+
+```sql
+SELECT failure_line, count(*)
+FROM jobs
+WHERE failure_cause = 'unknown' AND finished_at >= now() - interval '14 days'
+GROUP BY failure_line
+ORDER BY count(*) DESC
+LIMIT 20;
+```
+
 ## Fuzz targets
 
 Each sweep reads the latest ten finished runs of every fuzz target. A finished run succeeded,

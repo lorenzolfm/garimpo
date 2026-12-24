@@ -118,6 +118,7 @@ pub struct RunSummary {
     pub project_public_id: database::types::Uuidv7,
     pub project_slug: database::types::ProjectSlug,
     pub run: database::queries::runs::RunRow,
+    pub failure_cause: Option<database::types::FailureCause>,
 }
 
 #[must_use]
@@ -558,6 +559,8 @@ pub async fn list_runs(
                 .map(|row| (row.id, (row.public_id, row.slug)))
                 .collect()
         };
+        let run_ids: Vec<database::types::RunId> = rows.iter().map(|run| run.id).collect();
+        let causes = database::queries::failures::run_causes(connection, &run_ids).await?;
         let mut runs = Vec::with_capacity(rows.len());
         for run in rows {
             let Some((project_public_id, project_slug)) = project_refs.get(&run.project_id) else {
@@ -566,6 +569,7 @@ pub async fn list_runs(
             runs.push(RunSummary {
                 project_public_id: *project_public_id,
                 project_slug: project_slug.clone(),
+                failure_cause: causes.get(&run.id).copied(),
                 run,
             });
         }

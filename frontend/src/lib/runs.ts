@@ -1,5 +1,6 @@
 import type { ActionResult } from "$app/forms";
 import type { StatusTone } from "$lib/components/ui";
+import type { FailureCauseName } from "$lib/failures";
 import { formatDuration as formatDurationSeconds } from "$lib/format";
 import { assertInvariant } from "$lib/invariant";
 import { jobStateLabel } from "$lib/labels";
@@ -19,6 +20,7 @@ export type RunView = {
   actor: string;
   state: string;
   cancelReason: string | null;
+  failureCause?: FailureCauseName | null;
   supersededByRunId: string | null;
   createdAt: string | null;
   startedAt: string | null;
@@ -284,6 +286,8 @@ export type JobView = {
   exitCode: number | null;
   summary: string | null;
   networkFailure?: boolean;
+  failureCause?: FailureCauseName | null;
+  failureLine?: string | null;
   replacedByRunId?: string;
   leaseExpiresAt: string | null;
   createdAt: string | null;

@@ -853,6 +853,74 @@ impl_pg_enum!(JobState as "job_state" over JobState);
     diesel::expression::AsExpression,
     diesel::deserialize::FromSqlRow,
 )]
+#[diesel(sql_type = crate::schema::sql_types::JobFailureCause)]
+pub enum FailureCause {
+    Code,
+    Deploy,
+    Infrastructure,
+    Network,
+    Timeout,
+    Unknown,
+    Dependency,
+}
+
+impl FailureCause {
+    pub const ALL: &[Self] = &[
+        Self::Code,
+        Self::Deploy,
+        Self::Infrastructure,
+        Self::Network,
+        Self::Timeout,
+        Self::Unknown,
+        Self::Dependency,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Code => "code",
+            Self::Deploy => "deploy",
+            Self::Infrastructure => "infrastructure",
+            Self::Network => "network",
+            Self::Timeout => "timeout",
+            Self::Unknown => "unknown",
+            Self::Dependency => "dependency",
+        }
+    }
+
+    #[must_use]
+    pub const fn fits(self, state: JobState) -> bool {
+        match state {
+            JobState::Failed
+            | JobState::TimedOut
+            | JobState::WorkerLost
+            | JobState::Crashed
+            | JobState::Preempted => true,
+            JobState::Cancelled => matches!(self, Self::Dependency),
+            JobState::Queued
+            | JobState::Leased
+            | JobState::Running
+            | JobState::Stopping
+            | JobState::Succeeded
+            | JobState::Incomplete => false,
+        }
+    }
+}
+
+impl_pg_enum!(FailureCause as "job_failure_cause" over JobFailureCause);
+
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    diesel::expression::AsExpression,
+    diesel::deserialize::FromSqlRow,
+)]
 #[diesel(sql_type = crate::schema::sql_types::JobLogStream)]
 pub enum JobLogStream {
     Stdout,

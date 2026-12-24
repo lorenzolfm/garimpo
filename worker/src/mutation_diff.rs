@@ -1155,6 +1155,8 @@ fail_on_survivor = true
 "#;
         let config = project_config::parse(config_str).unwrap();
         let eval_job = crate::proto::Job {
+            failure_cause: 0,
+            failure_line: None,
             id: 1,
             name: "nix-eval".to_owned(),
             required_arch: crate::proto::WorkerArch::X8664.into(),
@@ -1170,6 +1172,7 @@ fail_on_survivor = true
         let head = "2".repeat(40);
 
         let pr_run = crate::proto::Run {
+            failure_cause: 0,
             trigger_event: crate::proto::RunTriggerEvent::PullRequest.into(),
             ref_name: "refs/pull/42/head".to_owned(),
             head_sha: head.clone(),
@@ -1193,6 +1196,7 @@ fail_on_survivor = true
         assert_eq!(spec["base_sha"], base);
 
         let main_push = crate::proto::Run {
+            failure_cause: 0,
             trigger_event: crate::proto::RunTriggerEvent::Push.into(),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: head.clone(),
@@ -1492,6 +1496,7 @@ fail_on_survivor = true
             ..Default::default()
         };
         let run = crate::proto::Run {
+            failure_cause: 0,
             trigger_event: crate::proto::RunTriggerEvent::Push.into(),
             ref_name: "refs/heads/main".to_owned(),
             head_sha: "2".repeat(40),

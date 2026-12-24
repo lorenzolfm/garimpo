@@ -231,6 +231,7 @@ mod tests {
         let base = "a".repeat(40);
         let run =
             |event: crate::proto::RunTriggerEvent, base_sha: Option<&str>| crate::proto::Run {
+                failure_cause: 0,
                 trigger_event: event.into(),
                 base_sha: base_sha.map(str::to_owned),
                 ..crate::proto::Run::default()

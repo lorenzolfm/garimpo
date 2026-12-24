@@ -111,12 +111,14 @@ List CI runs newest-first with optional filters.
 | `before_id` | integer (`>= 1`) | no | — | Cursor from a previous `next_before_id`. |
 | `limit` | integer (`1..=50`) | no | `25` | Maximum runs to return. |
 
-**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, cancel_reason, created_at, started_at, finished_at, updated_at, held_ms, waiting_ms, running_ms, state_since, released_at }], next_before_id }`.
+**Returns:** `{ runs: [{ id, public_id, project_public_id, project_slug, trigger_event, ref_name, head_sha, base_sha, pr_number, actor, state, failure_cause, cancel_reason, created_at, started_at, finished_at, updated_at, held_ms, waiting_ms, running_ms, state_since, released_at }], next_before_id }`.
 
 `held` waits for a person. `pending` has not started. `waiting` has started, but its jobs are all
 queued or finished. `running` has at least one job on a worker. `waiting_ms` covers `pending` and
 `waiting`. The times include the current state up to now. For a run that was never rerun after it
 finished, they add up to its wall time.
+
+`failure_cause` says [why a failed run failed](ci-insights.md#why-jobs-failed), or is `null`.
 
 ### `get_run`
 
@@ -126,9 +128,13 @@ Fetch one CI run with its jobs, assigned worker names, and artifact metadata.
 | --- | --- | --- | --- |
 | `run_id` | string | yes | Run `public_id` (UUIDv7) or numeric run `id`. |
 
-**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
+**Returns:** `{ run, jobs: [{ id, public_id, name, kind, depends_on, required_arch, required_labels, state, attempt, max_attempts, worker_name, placement, wait_reason, measured_size: { peak_memory_mib, cpu_time_ms, cpu_cores_millicores, wall_time_ms } | null, expected_size: { memory_mib, cores_millicores, memory_sample_count, cores_sample_count, memory_source, cores_source }, exit_code, network_failure, failure_cause, failure_line, summary_markdown, created_at, started_at, stopping_at, finished_at, updated_at }], artifacts: [{ public_id, job_public_id, kind, relative_path, size_bytes, sha256, acknowledged_at, created_at }] }`.
 
 `network_failure` is `true` if the job [failed only on a network fetch](worker.md#network-failures).
+
+`failure_cause` says [why the job failed](ci-insights.md#why-jobs-failed), and `failure_line` is the
+redacted log line that gave the cause. Both are `null` for a job that didn't fail, and the line also
+for a cause that comes from the job's state.
 
 ### `job_log`
 
