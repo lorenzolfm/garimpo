@@ -158,6 +158,7 @@ fn follow(finding: &mut crate::inbox::item::Item, started: &crate::inbox::item::
     finding.state = started.state;
     finding.note.clone_from(&started.note);
     finding.issue_url.clone_from(&started.issue_url);
+    finding.pull_request_url.clone_from(&started.pull_request_url);
     finding.changed_at = finding.changed_at.max(started.changed_at);
 }
 
@@ -415,32 +416,43 @@ fn new_by_day(rows: &[&Row], now: time::OffsetDateTime) -> [u32; DAYS] {
     days
 }
 
-fn card(group: Group, all: &[&Row], query: &Query, now: time::OffsetDateTime) -> Option<Card> {
-    let is_open = query.group.is_some();
-    let shown: Vec<&Row> =
-        all.iter().copied().filter(|row| row.tray() == query.tray && !row.is_act_now()).collect();
-    if shown.is_empty() && !is_open {
-        return None;
-    }
-    let (skip, take) = if is_open { (query.skip, ROWS_PER_PAGE) } else { (0, ROWS_PER_CARD) };
-    let states = |wanted: &dyn Fn(crate::inbox::item::State) -> bool| {
-        count(all.iter().flat_map(|row| row.heads()).filter(|item| wanted(item.state)).count())
-    };
-    Some(Card {
-        suggested: states(&|state| state == crate::inbox::item::State::Suggested),
-        in_progress: states(&|state| state.tray() == crate::inbox::item::Tray::InFlight),
-        ready_for_review: states(&|state| state == crate::inbox::item::State::ReadyForReview),
-        new_by_day: new_by_day(all, now),
-        rows_total: count(shown.len()),
-        rows: shown.into_iter().skip(skip).take(take).cloned().collect(),
-        group,
-    })
+struct Part<'a> {
+    group: Group,
+    all: Vec<&'a Row>,
+    shown: Vec<&'a Row>,
 }
 
-#[must_use]
-pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
-    let pinned = act_now(rows);
-    let matching: Vec<&Row> = rows.iter().filter(|row| row.matches(&query.filter)).collect();
+impl Part<'_> {
+    fn count(&self, wanted: impl Fn(crate::inbox::item::State) -> bool) -> u32 {
+        let heads = self.all.iter().flat_map(|row| row.heads());
+        count(heads.filter(|item| wanted(item.state)).count())
+    }
+
+    fn suggested(&self) -> u32 {
+        self.count(|state| state == crate::inbox::item::State::Suggested)
+    }
+
+    fn in_progress(&self) -> u32 {
+        self.count(|state| state.tray() == crate::inbox::item::Tray::InFlight)
+    }
+
+    fn ready_for_review(&self) -> u32 {
+        self.count(|state| state == crate::inbox::item::State::ReadyForReview)
+    }
+}
+
+struct Sorted<'a> {
+    counts: [(crate::inbox::item::Tray, u32); 4],
+    parts: Vec<Part<'a>>,
+}
+
+fn sort_out<'a>(
+    rows: &'a [Row],
+    filter: &Filter,
+    tray: crate::inbox::item::Tray,
+    grouping: Grouping,
+) -> Sorted<'a> {
+    let matching: Vec<&Row> = rows.iter().filter(|row| row.matches(filter)).collect();
     let counts = crate::inbox::item::Tray::ALL.map(|tray| {
         let rows = matching.iter().copied().filter(|row| row.tray() == tray);
         (tray, count_problems(rows))
@@ -448,20 +460,113 @@ pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
     let mut groups: std::collections::BTreeMap<Group, Vec<&Row>> =
         std::collections::BTreeMap::new();
     for row in matching {
-        groups.entry(Group::of(row, query.grouping)).or_default().push(row);
+        groups.entry(Group::of(row, grouping)).or_default().push(row);
     }
-    let cards = groups
+    let parts = groups
         .into_iter()
-        .filter(|(group, _)| query.group.as_ref().is_none_or(|key| group.key() == *key))
-        .filter_map(|(group, all)| card(group, &all, query, now))
+        .map(|(group, all)| {
+            let is_shown = |row: &&Row| row.tray() == tray && !row.is_act_now();
+            Part { group, shown: all.iter().copied().filter(is_shown).collect(), all }
+        })
         .collect();
-    let projects: std::collections::BTreeSet<&String> =
-        rows.iter().flat_map(|row| &row.members).filter_map(|item| item.project.as_ref()).collect();
+    Sorted { counts, parts }
+}
+
+fn card(part: Part<'_>, query: &Query, now: time::OffsetDateTime) -> Option<Card> {
+    let is_open = query.group.is_some();
+    if part.shown.is_empty() && !is_open {
+        return None;
+    }
+    let (skip, take) = if is_open { (query.skip, ROWS_PER_PAGE) } else { (0, ROWS_PER_CARD) };
+    Some(Card {
+        suggested: part.suggested(),
+        in_progress: part.in_progress(),
+        ready_for_review: part.ready_for_review(),
+        new_by_day: new_by_day(&part.all, now),
+        rows_total: count(part.shown.len()),
+        rows: part.shown.into_iter().skip(skip).take(take).cloned().collect(),
+        group: part.group,
+    })
+}
+
+#[must_use]
+pub fn view(rows: &[Row], query: &Query, now: time::OffsetDateTime) -> View {
+    let pinned = act_now(rows);
+    let Sorted { counts, parts } = sort_out(rows, &query.filter, query.tray, query.grouping);
+    let cards = parts
+        .into_iter()
+        .filter(|part| query.group.as_ref().is_none_or(|key| part.group.key() == *key))
+        .filter_map(|part| card(part, query, now))
+        .collect();
     View {
         counts,
         act_now_total: count_problems(pinned.iter().copied()),
         act_now: pinned.into_iter().take(ACT_NOW_MAX).cloned().collect(),
         cards,
-        projects: projects.into_iter().cloned().collect(),
+        projects: projects(rows).into_iter().cloned().collect(),
+    }
+}
+
+pub(super) fn projects(rows: &[Row]) -> std::collections::BTreeSet<&String> {
+    rows.iter().flat_map(|row| &row.members).filter_map(|item| item.project.as_ref()).collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listing {
+    pub tray: crate::inbox::item::Tray,
+    pub filter: Filter,
+    pub skip: usize,
+    pub take: std::num::NonZeroUsize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedGroup {
+    pub group: Group,
+    pub suggested: u32,
+    pub in_progress: u32,
+    pub ready_for_review: u32,
+    pub rows_total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed {
+    pub counts: [(crate::inbox::item::Tray, u32); 4],
+    pub act_now: Vec<Row>,
+    pub act_now_total: u32,
+    pub groups: Vec<ListedGroup>,
+    pub rows: Vec<(Group, Row)>,
+    pub next_skip: Option<usize>,
+}
+
+#[must_use]
+pub fn list(rows: &[Row], listing: &Listing) -> Listed {
+    let pinned = act_now(rows);
+    let act_now_total = count_problems(pinned.iter().copied());
+    let act_now_max = if listing.skip == 0 { ACT_NOW_MAX } else { 0 };
+    let Sorted { counts, parts } = sort_out(rows, &listing.filter, listing.tray, Grouping::Goal);
+    let shown: Vec<&Part<'_>> = parts.iter().filter(|part| !part.shown.is_empty()).collect();
+    let rows_total: usize = shown.iter().map(|part| part.shown.len()).sum();
+    let end = listing.skip.saturating_add(listing.take.get());
+    Listed {
+        counts,
+        act_now: pinned.into_iter().take(act_now_max).cloned().collect(),
+        act_now_total,
+        groups: shown
+            .iter()
+            .map(|part| ListedGroup {
+                group: part.group.clone(),
+                suggested: part.suggested(),
+                in_progress: part.in_progress(),
+                ready_for_review: part.ready_for_review(),
+                rows_total: count(part.shown.len()),
+            })
+            .collect(),
+        rows: shown
+            .iter()
+            .flat_map(|part| part.shown.iter().map(|row| (part.group.clone(), Row::clone(row))))
+            .skip(listing.skip)
+            .take(listing.take.get())
+            .collect(),
+        next_skip: (end < rows_total).then_some(end),
     }
 }

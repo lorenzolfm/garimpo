@@ -1,11 +1,11 @@
 type Bench = crate::serve::loops_tests::Bench;
 
-const DOWN: &str = "00000000000000d1";
-const SLOW: &str = "00000000000000d2";
+pub(super) const DOWN: &str = "00000000000000d1";
+pub(super) const SLOW: &str = "00000000000000d2";
 
 const FILE: &str = "UPDATE insights SET github_issue_number = 7";
 
-async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
+pub(super) async fn add_alert(bench: &Bench, fingerprint: &str, alertname: &str) {
     let evidence = serde_json::json!({
         "kind": "alert", "alertname": alertname, "labels": [], "summary": null,
         "description": null, "generator_url": null, "starts_at": "2026-12-01T08:00:00Z",
@@ -46,11 +46,11 @@ pub(super) async fn add_insight(bench: &Bench, title: &str, fingerprint: &str) -
     row.get::<_, i64>(0).to_string()
 }
 
-fn asks(tray: crate::proto::InboxTray) -> crate::proto::ListInboxRequest {
+pub(super) fn asks(tray: crate::proto::InboxTray) -> crate::proto::ListInboxRequest {
     crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() }
 }
 
-async fn list(
+pub(super) async fn list(
     bench: &Bench,
     request: crate::proto::ListInboxRequest,
 ) -> Result<crate::proto::ListInboxResponse, tonic::Status> {

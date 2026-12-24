@@ -1143,8 +1143,8 @@ impl crate::grpc::whole::public::LoopsService for Loops {
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
         match found {
-            features::inbox::detail::GetOutcome::Found(detail) => {
-                Ok(tonic::Response::new(crate::grpc::inbox::detail::proto_detail(*detail)))
+            features::inbox::detail::GetOutcome::Found(page) => {
+                Ok(tonic::Response::new(crate::grpc::inbox::detail::proto_detail(*page)))
             },
             features::inbox::detail::GetOutcome::NotFound => {
                 Err(tonic::Status::not_found("this item is gone"))
