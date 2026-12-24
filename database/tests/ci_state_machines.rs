@@ -2404,6 +2404,8 @@ struct RecordedSpans {
 
 struct StatementSummary {
     select_count: usize,
+    update_count: usize,
+    delete_count: usize,
     total_count: usize,
     total_duration_seconds: f64,
 }
@@ -2431,12 +2433,18 @@ impl RecordedSpans {
             .find(|span| span.name == "write transaction")
             .ok_or("no write transaction span recorded")?;
         let mut select_count = 0usize;
+        let mut update_count = 0usize;
+        let mut delete_count = 0usize;
         let mut total_count = 0usize;
         let mut total_duration_seconds = 0.0f64;
         for event in write_span.events.iter() {
             total_count += 1;
             if event.name == "SELECT" {
                 select_count += 1;
+            } else if event.name == "UPDATE" {
+                update_count += 1;
+            } else if event.name == "DELETE" {
+                delete_count += 1;
             }
             for attr in &event.attributes {
                 if attr.key.as_str() == "db.client.operation.duration"
@@ -2446,7 +2454,13 @@ impl RecordedSpans {
                 }
             }
         }
-        Ok(StatementSummary { select_count, total_count, total_duration_seconds })
+        Ok(StatementSummary {
+            select_count,
+            update_count,
+            delete_count,
+            total_count,
+            total_duration_seconds,
+        })
     }
 }
 
@@ -13214,5 +13228,378 @@ async fn a_run_waits_while_its_jobs_are_queued_and_its_times_add_up_to_wall_time
     assert_eq!(activity.waiting, seconds(10 + 40 + 100));
     assert_eq!(activity.running, seconds(20 + 80 + 200));
     assert_eq!(activity.waiting + activity.running, finished_at - finished.created_at);
+    Ok(())
+}
+
+async fn add_job_annotation(
+    pool: &database::Pool,
+    worker_id: database::types::WorkerId,
+    job_id: database::types::JobId,
+    lease_id: database::types::LeaseId,
+    context: &str,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let input = database::queries::ci_runs::UpsertRunAnnotationInput {
+        context: database::types::AnnotationContext::try_from(context)?,
+        style: database::types::AnnotationStyle::Info,
+        markdown: database::types::AnnotationMarkdown::try_from(format!("note for {context}"))?,
+    };
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_runs::upsert_run_annotations(
+                connection,
+                worker_id,
+                job_id,
+                lease_id,
+                std::slice::from_ref(&input),
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(outcome, database::queries::ci_runs::UpsertRunAnnotationsOutcome::Stored(_)));
+    Ok(())
+}
+
+async fn enable_worker_fuzz(
+    pool: &database::Pool,
+    worker: &database::queries::ci_workers::Worker,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let fuzz_caps = worker.capabilities.with_fuzz(true);
+    let hb = pool
+        .write(async |connection| {
+            database::queries::ci_workers::heartbeat(
+                connection,
+                worker.id,
+                worker.hardware,
+                fuzz_caps,
+                true,
+                None,
+            )
+            .await
+        })
+        .await?;
+    assert!(matches!(hb, database::queries::ci_workers::HeartbeatOutcome::Recorded(_)));
+    Ok(())
+}
+
+#[tokio::test]
+async fn expire_stale_leases_detailed_uses_bounded_queries_for_mixed_32_job_reap()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let mut workers = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let (worker, _) =
+            pair_named_worker(pool, &format!("reap-worker-{idx}"), vec!["nix".into()], 32).await?;
+        enable_worker_fuzz(pool, &worker).await?;
+        workers.push(worker);
+    }
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(30))?;
+
+    let mut jobs = Vec::with_capacity(32);
+    for idx in 0..2usize {
+        jobs.push(job_spec(
+            &format!("batch-requeue-{idx}"),
+            database::types::JobKind::Fuzz,
+            vec![],
+            2,
+        )?);
+    }
+    for idx in 0..2usize {
+        jobs.push(job_spec(
+            &format!("batch-lost-{idx}"),
+            database::types::JobKind::Mutation,
+            vec![],
+            1,
+        )?);
+    }
+    for idx in 0..14usize {
+        let max_attempts = i16::try_from(1 + (idx % 3)).unwrap();
+        jobs.push(job_spec(
+            &format!("step-requeue-{idx}"),
+            database::types::JobKind::Step,
+            vec![],
+            max_attempts,
+        )?);
+    }
+    for idx in 0..14usize {
+        jobs.push(job_spec(
+            &format!("step-lost-{idx}"),
+            database::types::JobKind::Step,
+            vec![],
+            1,
+        )?);
+    }
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "a".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs,
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        return Err("expected Created".into());
+    };
+    let run_id = created.run.id;
+
+    let mut active_by_name: std::collections::BTreeMap<
+        String,
+        (database::types::JobId, database::types::LeaseId, database::types::WorkerId),
+    > = std::collections::BTreeMap::new();
+    for idx in 0..32usize {
+        let picker = workers[idx % workers.len()].id;
+        let leased = lease_ready_job(pool, picker, ttl).await?;
+        let name = leased.job.name.as_str().to_owned();
+        if name.starts_with("batch-requeue-")
+            || (name.starts_with("step-requeue-")
+                && name != "step-requeue-0"
+                && name != "step-requeue-1")
+        {
+            add_job_annotation(pool, picker, leased.job.id, leased.lease_id, &name).await?;
+        }
+        active_by_name.insert(name, (leased.job.id, leased.lease_id, picker));
+    }
+
+    for round in 0..2usize {
+        setup.advance(std::time::Duration::from_secs(31));
+        let mut expired_count = 0usize;
+        for (name, &(job_id, lease_id, _)) in &active_by_name {
+            let expire_now = name.starts_with("step-lost-")
+                || (round == 0 && (name == "step-requeue-0" || name == "step-requeue-1"));
+            if expire_now {
+                let expired = pool
+                    .write(async |connection| {
+                        database::queries::ci_runs::expire_lease(connection, job_id, lease_id).await
+                    })
+                    .await?;
+                assert!(matches!(
+                    expired,
+                    database::queries::ci_runs::ExpireLeaseOutcome::Requeued(_)
+                ));
+                expired_count += 1;
+            }
+        }
+        for idx in 0..expired_count {
+            let picker = workers[(idx + round) % workers.len()].id;
+            let leased = lease_ready_job(pool, picker, ttl).await?;
+            let name = leased.job.name.as_str().to_owned();
+            if (round == 0 && (name == "step-requeue-0" || name == "step-requeue-1"))
+                || (round == 1 && name == "step-lost-0")
+            {
+                add_job_annotation(pool, picker, leased.job.id, leased.lease_id, &name).await?;
+            }
+            active_by_name.insert(name, (leased.job.id, leased.lease_id, picker));
+        }
+    }
+
+    setup.advance(std::time::Duration::from_secs(31));
+    let recorded = RecordedSpans::start();
+    recorded.reset();
+    let batch = std::num::NonZeroU16::new(32).unwrap();
+    let expired = pool
+        .write(async |connection| {
+            database::queries::ci_runs::expire_stale_leases_detailed(connection, batch).await
+        })
+        .await?;
+    let summary = recorded.last_write_transaction()?;
+
+    assert_eq!(expired.total(), 32);
+    assert_eq!(expired.terminated.len(), 16);
+    assert!(
+        summary.update_count <= 3,
+        "expected <= 3 UPDATE statements (requeued, lost, run), got {} (total={})",
+        summary.update_count,
+        summary.total_count,
+    );
+    assert_eq!(
+        summary.delete_count, 1,
+        "expected exactly 1 batched DELETE FROM run_annotations, got {}",
+        summary.delete_count,
+    );
+
+    let after = read_run(pool, run_id).await?;
+    for job in &after.jobs {
+        let name = job.name.as_str();
+        if name.starts_with("batch-requeue-") {
+            assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+            assert!(job.lost_on_workers.is_none());
+        } else if name.starts_with("batch-lost-") {
+            assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
+            assert!(job.ended_by_lost_lease());
+            assert!(job.lost_on_workers.is_none());
+            let database::queries::ci_runs::JobLifecycle::WorkerLost { reason, .. } =
+                &job.lifecycle
+            else {
+                return Err(format!("expected LeaseLost for {name}").into());
+            };
+            let database::queries::ci_runs::WorkerLostReason::LeaseLost { summary_markdown } =
+                reason
+            else {
+                return Err(format!("expected LeaseLost reason for {name}").into());
+            };
+            assert!(
+                summary_markdown.as_ref().is_some_and(|text| text
+                    .as_str()
+                    .contains("did not report this run's results"))
+            );
+        } else if name.starts_with("step-requeue-") {
+            assert_eq!(job.lifecycle.state(), database::types::JobState::Queued);
+            let lost = job.lost_on_workers.as_ref().expect("step requeue records lost_on_workers");
+            let expected_len =
+                if name == "step-requeue-0" || name == "step-requeue-1" { 2 } else { 1 };
+            assert_eq!(lost.len(), expected_len, "unexpected lost_on_workers for {name}");
+        } else if name.starts_with("step-lost-") {
+            assert_eq!(job.lifecycle.state(), database::types::JobState::WorkerLost);
+            assert!(job.ended_by_lost_lease());
+            let lost = job.lost_on_workers.as_ref().expect("step lost records lost_on_workers");
+            assert_eq!(lost.len(), 3, "unexpected lost_on_workers for {name}");
+        } else {
+            return Err(format!("unexpected job {name}").into());
+        }
+    }
+    let watch = pool
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await?;
+    assert_eq!(watch[0].annotations.len(), 1);
+    assert_eq!(watch[0].annotations[0].context.as_str(), "step-lost-0");
+    Ok(())
+}
+
+#[tokio::test]
+async fn revoke_worker_detailed_uses_bounded_queries_for_mixed_multi_job_run()
+-> Result<(), Box<dyn std::error::Error>> {
+    let setup = Setup::new().await;
+    let pool = &setup.database;
+    let project = create_sample_project(pool).await?;
+    let (worker, _) =
+        pair_named_worker(pool, "revoke-mixed-worker", vec!["nix".into()], 32).await?;
+    enable_worker_fuzz(pool, &worker).await?;
+    let ttl = database::queries::ci_runs::LeaseTtl::try_new(std::time::Duration::from_secs(300))?;
+
+    let mut jobs = Vec::with_capacity(16);
+    jobs.push(job_spec("rev-batch-lost-0", database::types::JobKind::Mutation, vec![], 1)?);
+    for idx in 0..8usize {
+        let max_attempts = i16::try_from(1 + (idx % 3)).unwrap();
+        jobs.push(job_spec(
+            &format!("rev-step-rq-{idx}"),
+            database::types::JobKind::Step,
+            vec![],
+            max_attempts,
+        )?);
+    }
+    for idx in 0..7usize {
+        jobs.push(job_spec(
+            &format!("rev-step-lost-{idx}"),
+            database::types::JobKind::Step,
+            vec![],
+            1,
+        )?);
+    }
+
+    let run_input = database::queries::ci_runs::CreateRunInput {
+        project_id: project.id,
+        trigger: database::queries::ci_runs::RunTrigger::Manual {
+            base_sha: None,
+            inputs: database::types::ci::RunInputs::empty(),
+        },
+        ref_name: database::types::GitRefName::try_from("refs/heads/main")?,
+        head_sha: "b".repeat(40).parse()?,
+        actor: database::types::GithubActor::try_from("lorenzolfm")?,
+        jobs,
+    };
+    let database::queries::ci_runs::CreateRunOutcome::Created(created) = pool
+        .write(async |connection| {
+            database::queries::ci_runs::create_run(connection, &run_input).await
+        })
+        .await?
+    else {
+        return Err("expected Created".into());
+    };
+    let run_id = created.run.id;
+
+    let mut active_by_name: std::collections::BTreeMap<
+        String,
+        (database::types::JobId, database::types::LeaseId),
+    > = std::collections::BTreeMap::new();
+    for _ in 0..16usize {
+        let leased = lease_ready_job(pool, worker.id, ttl).await?;
+        let name = leased.job.name.as_str().to_owned();
+        if name.starts_with("rev-step-rq-") {
+            add_job_annotation(pool, worker.id, leased.job.id, leased.lease_id, &name).await?;
+        }
+        active_by_name.insert(name, (leased.job.id, leased.lease_id));
+    }
+
+    for _ in 0..2usize {
+        setup.advance(std::time::Duration::from_secs(301));
+        for (name, &(job_id, lease_id)) in &active_by_name {
+            if name.starts_with("rev-step-lost-") {
+                let expired = pool
+                    .write(async |connection| {
+                        database::queries::ci_runs::expire_lease(connection, job_id, lease_id).await
+                    })
+                    .await?;
+                assert!(matches!(
+                    expired,
+                    database::queries::ci_runs::ExpireLeaseOutcome::Requeued(_)
+                ));
+            }
+        }
+        for _ in 0..7usize {
+            let leased = lease_ready_job(pool, worker.id, ttl).await?;
+            active_by_name
+                .insert(leased.job.name.as_str().to_owned(), (leased.job.id, leased.lease_id));
+        }
+    }
+
+    let recorded = RecordedSpans::start();
+    recorded.reset();
+    let outcome = pool
+        .write(async |connection| {
+            database::queries::ci_workers::revoke_worker_detailed(connection, worker.id).await
+        })
+        .await?;
+    let summary = recorded.last_write_transaction()?;
+
+    let database::queries::ci_workers::RevokeWorkerDetailedOutcome::Revoked {
+        requeued_jobs,
+        terminated_jobs,
+        ..
+    } = outcome
+    else {
+        return Err("expected Revoked".into());
+    };
+    assert_eq!(requeued_jobs.len(), 8);
+    assert_eq!(terminated_jobs.len(), 8);
+    assert!(
+        summary.update_count <= 4,
+        "expected <= 4 UPDATE statements (worker, requeued, lost, run), got {} (total={})",
+        summary.update_count,
+        summary.total_count,
+    );
+    assert!(
+        summary.delete_count <= 2,
+        "expected <= 2 DELETE statements (1 gate releases + 1 annotations), got {}",
+        summary.delete_count,
+    );
+
+    let watch = pool
+        .read(async |connection| {
+            database::queries::ci_runs::read_runs_for_watch(connection, &[run_id]).await
+        })
+        .await?;
+    assert_eq!(watch[0].annotations, Vec::new());
     Ok(())
 }
