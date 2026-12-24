@@ -3025,6 +3025,7 @@ describe("machines page", () => {
     const { body } = render(machinesPage, {
       props: {
         data: {
+          cacheMachinesState: NO_PUBLISHERS,
           pageTitle: "Machines",
           problem: null,
           workers: [mapped, withoutLane],
