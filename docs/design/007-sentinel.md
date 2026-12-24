@@ -29,8 +29,8 @@ filed, commented, reopened or closed on GitHub until a person presses the button
    holds the exact text for GitHub. A finding has one waiting suggestion at most.
 5. **Act.** A person reads the text in the inbox and files it, or runs `garimpo admin sentinel
    file <fingerprint>`. The outbox then delivers it.
-6. **Learn.** Humans answer through GitHub itself. How an issue is closed changes what Sentinel
-   does next time, so the loop tunes itself without a second UI.
+6. **Learn.** How an issue is closed changes what Sentinel does next time. Sentinel also measures
+   what people do with its suggestions, and suggests changes to its own rules (§6).
 
 ## 2. Observe: Probes
 
@@ -49,7 +49,8 @@ adding a datasource never adds a credential.
 
 The server sweeps every 5 minutes. A sweep reads the metrics, the alerts, and the logs with a
 window under an hour. Signals that move slowly wait for one sweep an hour: logs with a window of an
-hour or more, crashes, mutants and repeated failures. A sweep started by a person reads everything.
+hour or more, crashes, mutants, repeated failures, flaky tests and the weekly digest. A sweep started
+by a person reads everything.
 A finding of a probe that the sweep skipped keeps its state, and doesn't count as absent.
 
 ### Metric Probes
@@ -263,13 +264,98 @@ Bodies are capped below GitHub's 65,536-character limit with evidence truncated 
 **The CLI only previews.** `garimpo sentinel sweep` prints the plan, the rendered titles and
 bodies, and every held finding with its reason. It stores and files nothing.
 
-## 6. Learn: How Closing an Issue Teaches Sentinel
+## 6. Learn: How Your Answers Teach Sentinel
 
 - **Close as "not planned"** → that fingerprint is muted until someone reopens the issue.
 - **Close as "completed"** → if the finding comes back, Sentinel suggests reopening it as a
   regression, so a fix that did not hold is never silently re-filed as new.
 - **Edit labels or title freely** → only the marker identifies the issue.
-- **Tune the probe** → `garimpo.toml`-style review: `sentinel.toml` is plain text in git.
+
+Once an hour, Sentinel also reads what people did with its findings, measures itself, and suggests
+changes to its own rules. The **Learning** page (`/sentinel/learning`) shows both. Like everything
+else, **a change applies only after a person accepts it**, and a person can revert it there.
+
+### Outcomes
+
+Each finding raised in the last 28 days has one outcome:
+
+| Outcome | When |
+| --- | --- |
+| Acted on | A person filed it |
+| Dismissed | It was muted, or its issue was closed as not planned |
+| Ignored | It waited 7 days or more, or it went away before anyone acted |
+| Undecided | It waits for less than 7 days, or is snoozed |
+
+- **Precision** is acted on / (acted on + dismissed + ignored).
+- **Time to action** is the median time from when Sentinel last raised a finding to a person's
+  action.
+- **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
+  closed as completed with the 7 days after: gone, reduced by half or more, or unchanged.
+
+The same numbers are [metrics](../observability.md), and
+[`sentinel.json`](../dashboards/sentinel.json) plots them.
+
+### Suggested Changes
+
+A probe is noisy when 5 or more of its findings are decided and its precision is under 30%, or when
+3 or more were dismissed and nobody acted on any.
+
+| Sentinel sees | It suggests |
+| --- | --- |
+| An issue closed as not planned twice or more | Mute the finding |
+| A noisy probe, with 3 or more dropped findings about one subject | Mute the probe for that subject |
+| A noisy probe, and a limit that drops half of the noise and keeps all that people acted on | That exact limit |
+| A noisy probe, and no such limit | One severity lower, or a mute when it is already `info` |
+| A finding seen again more than an hour after its fix | One severity higher |
+| Suggestions that waited 14 days or more | One summary for each probe, and a snooze of 30 days |
+| A project whose fuzz or mutation target fails 3 times in a row with no probe | A `[[test_probe]]` |
+
+Each suggested change lists its evidence and, where `sentinel.toml` can express it, the text to
+paste there. Its reason is checked again every hour, and the change goes away when the reason does.
+
+A mute of a probe covers only probes in `sentinel.toml`, so for a project's own probe Sentinel
+suggests a new limit or a lower severity instead.
+
+An accepted change is stored in Postgres and applies on top of `sentinel.toml` from the next sweep,
+and to the alerts that Grafana pushes. A suggested `[[test_probe]]` stops when its project is gone.
+A snooze covers only the suggestions that still wait when a person accepts it. A new limit applies
+only while the configured value is the one it replaced, so an edit of the file wins. **Revert**
+removes the change, and ends the snooze that it made. A rejected or reverted change isn't suggested
+again for 90 days.
+
+`garimpo sentinel sweep` reads only the file, so its preview leaves accepted changes out.
+
+### Weekly Digest
+
+After each full week (Monday to Sunday, UTC), Sentinel suggests one issue in `default_repo` with the
+numbers and the three changes that would quiet the most findings. In a public repository the text
+names no probe and no finding.
+
+### Flaky Tests
+
+Sentinel compares the CI results of the last 14 days for each project. A failure with 1 to 5 named
+tests counts against those tests, and any other failure counts against the check. The names come
+from the JUnit report, or from the nextest log.
+
+| Proof | Rule |
+| --- | --- |
+| Same commit | A test fails, and its check then passes on the same commit. A whole check needs this on 2 commits |
+| Unrelated changes | A test fails on 3 or more branches, with 3 or more passes in between |
+
+Each flaky test or check gets one finding, with its failure rate and its runs, for the project's own
+repository. Closing the issue as completed starts a new count one day later, so branches without the
+fix don't reopen it. A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest
+for the next hour. Once an issue is filed, each sweep also reads the issues of that repository, so
+the GitHub token needs access to it.
+
+### Investigations
+
+For projects that [turned analysis on](../analyst.md#opt-in), an agent with a read-only token
+investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
+explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
+the waiting suggestion. When the fix is small and clear, the text also holds a draft that an agent
+can build from. In a public repository the text leaves out the numbers that came from the project's
+database; the finding's page still shows them. Findings without a project aren't investigated.
 
 ## 7. Phasing
 

@@ -239,6 +239,13 @@
 
 <svelte:window onkeydown={handleKeydown} />
 
+{#snippet fieldLabel(text: string, required: boolean)}
+  {text}
+  {#if required}
+    <span aria-hidden="true" class="text-accent">*</span>
+  {/if}
+{/snippet}
+
 {#if open && project}
   <div
     class="fixed inset-0 z-50 flex items-center justify-center bg-surface-overlay p-4
@@ -253,10 +260,13 @@
       aria-labelledby={titleId}
       aria-describedby={subtitleId}
       tabindex="-1"
-      class="surface-card w-full max-w-[480px] overflow-hidden rounded-card border
-             border-border-default shadow-2xl"
+      class="surface-card flex max-h-[calc(100dvh-2rem)] w-full max-w-[480px] flex-col
+             overflow-hidden rounded-card border border-border-default shadow-2xl"
     >
-      <div class="flex items-start justify-between gap-4 px-6 pt-5 pb-4">
+      <div
+        class="flex shrink-0 items-start justify-between gap-4 border-b border-border-subtle px-6
+               pt-5 pb-4"
+      >
         <div class="min-w-0">
           <h2 id={titleId} class="text-base font-semibold tracking-tight text-fg-primary">
             Run {project.slug}
@@ -279,6 +289,7 @@
       <form
         method="POST"
         {action}
+        class="flex min-h-0 flex-1 flex-col"
         use:enhance={({ formData, cancel }) => {
           if (submitDisabled) {
             cancel();
@@ -314,7 +325,7 @@
       >
         <HiddenInput name="projectId" value={project.id} />
 
-        <div class="max-h-[70vh] space-y-5 overflow-y-auto px-6 pb-6">
+        <div class="min-h-0 flex-1 space-y-5 overflow-y-auto px-6 py-5">
           {#if submitProblem}
             <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{submitProblem}</AlertBanner>
           {/if}
@@ -322,12 +333,7 @@
             <AlertBanner tone="warning" class="px-3.5 py-2.5 text-xs">
               {loadError}
               {#snippet action()}
-                <Button
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onclick={reloadInputsIfUnsynced}
-                >
+                <Button type="button" variant="warning" size="sm" onclick={reloadInputsIfUnsynced}>
                   Retry
                 </Button>
               {/snippet}
@@ -338,7 +344,6 @@
             <TextInput
               id={branchId}
               name="branch"
-              label="Branch"
               bind:value={branch}
               required
               size="sm"
@@ -346,7 +351,11 @@
               class="w-full"
               oninput={scheduleBranchReload}
               onchange={reloadInputsIfUnsynced}
-            />
+            >
+              {#snippet label()}
+                {@render fieldLabel("Branch", true)}
+              {/snippet}
+            </TextInput>
             <TextInput
               id={shaId}
               name="sha"
@@ -363,8 +372,9 @@
           <div class="border-t border-border-subtle"></div>
 
           <div class="space-y-4">
-            <div class="flex items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
               <p
+                aria-hidden="true"
                 class="font-mono text-[11px] font-semibold uppercase tracking-wider
                        text-fg-secondary"
               >
@@ -374,121 +384,144 @@
                 role="status"
                 aria-live="polite"
                 class={[
-                  "inline-flex items-center gap-1.5 font-mono text-[11px]",
+                  "inline-flex min-w-0 items-center gap-1.5 font-mono text-[11px] break-all",
                   !loadingInputs && branchSynced ? "text-status-ok-text" : "text-fg-muted",
                 ]}
               >
                 {#if loadingInputs}
                   Loading…
                 {:else if branchSynced && loadedBranch}
-                  <span aria-hidden="true" class="h-1.5 w-1.5 rounded-full bg-status-ok-dot"></span>
+                  <span
+                    aria-hidden="true"
+                    class="h-1.5 w-1.5 shrink-0 rounded-full bg-status-ok-dot"
+                  ></span>
                   Synced for {loadedBranch}
                 {:else if trimmedBranch.length > 0 && !loadError}
                   Loading inputs for {trimmedBranch}…
                 {/if}
               </span>
+              <span class="text-[11px] text-fg-muted">
+                <span aria-hidden="true" class="text-accent">*</span> Required
+              </span>
             </div>
-
-            {#if specs.length === 0 && branchSynced}
-              <p class="text-xs text-fg-muted">
-                No dispatch inputs declared in
-                <code class="font-mono text-fg-secondary">ci.toml</code>
-                on this branch.
-              </p>
-            {:else}
-              {#each specs as spec (spec.name)}
-                {@const fieldId = `${uid}-input-${spec.name}`}
-                {@const descriptionId = spec.description ? `${fieldId}-description` : undefined}
-                {@const label = formatDispatchInputLabel(spec.name)}
-                {@const fieldLabel = spec.required ? `${label} *` : label}
-                {#if spec.inputType === "choice"}
-                  <div class="space-y-1">
-                    <SelectInput
-                      id={fieldId}
-                      name={`input:${spec.name}`}
-                      label={fieldLabel}
-                      aria-describedby={descriptionId}
-                      bind:value={values[spec.name]}
-                      required={spec.required}
-                      size="sm"
-                      class="w-full"
-                    >
-                      {#if !spec.required && !spec.defaultValue}
-                        <option value="">Select…</option>
+            <fieldset
+              disabled={loadingInputs || submitting}
+              aria-busy={loadingInputs}
+              class="min-w-0 space-y-4 border-0 p-0"
+            >
+              <legend class="sr-only">Dispatch inputs</legend>
+              {#if loadError}
+                <p class="text-xs text-fg-muted">
+                  Retry loading branch inputs above before queuing a run.
+                </p>
+              {:else if specs.length === 0 && branchSynced}
+                <p class="text-xs text-fg-muted">
+                  No dispatch inputs declared in
+                  <code class="font-mono text-fg-secondary">ci.toml</code>
+                  on this branch.
+                </p>
+              {:else}
+                {#each specs as spec (spec.name)}
+                  {@const fieldId = `${uid}-input-${spec.name}`}
+                  {@const descriptionId = spec.description ? `${fieldId}-description` : undefined}
+                  {@const labelText = formatDispatchInputLabel(spec.name)}
+                  {#if spec.inputType === "choice"}
+                    <div class="space-y-1">
+                      <SelectInput
+                        id={fieldId}
+                        name={`input:${spec.name}`}
+                        aria-describedby={descriptionId}
+                        bind:value={values[spec.name]}
+                        required={spec.required}
+                        size="sm"
+                        class="w-full"
+                      >
+                        {#snippet label()}
+                          {@render fieldLabel(labelText, spec.required)}
+                        {/snippet}
+                        {#if !spec.required && !spec.defaultValue}
+                          <option value="">Select…</option>
+                        {/if}
+                        {#each spec.options as option (option)}
+                          <option value={option}>{option}</option>
+                        {/each}
+                      </SelectInput>
+                      {#if spec.description}
+                        <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
                       {/if}
-                      {#each spec.options as option (option)}
-                        <option value={option}>{option}</option>
-                      {/each}
-                    </SelectInput>
-                    {#if spec.description}
-                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
-                    {/if}
-                  </div>
-                {:else if spec.inputType === "boolean"}
-                  <div class="pt-0.5">
-                    <HiddenInput
-                      name={`input:${spec.name}`}
-                      value={values[spec.name] === "true" ? "true" : "false"}
-                    />
-                    <CheckboxInput
-                      id={fieldId}
-                      {label}
-                      description={spec.description}
-                      checked={values[spec.name] === "true"}
-                      onchange={(event) => {
-                        values[spec.name] = event.currentTarget.checked ? "true" : "false";
-                      }}
-                    />
-                  </div>
-                {:else if spec.inputType === "number"}
-                  <div class="space-y-1">
-                    <TextInput
-                      id={fieldId}
-                      type="number"
-                      step="any"
-                      name={`input:${spec.name}`}
-                      label={fieldLabel}
-                      aria-describedby={descriptionId}
-                      value={parseNumericInput(values[spec.name])}
-                      oninput={(event) => {
-                        values[spec.name] = event.currentTarget.value;
-                      }}
-                      required={spec.required}
-                      size="sm"
-                      mono
-                      wrapperClass="w-28"
-                    />
-                    {#if spec.description}
-                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
-                    {/if}
-                  </div>
-                {:else}
-                  <div class="space-y-1">
-                    <TextInput
-                      id={fieldId}
-                      type="text"
-                      name={`input:${spec.name}`}
-                      label={fieldLabel}
-                      aria-describedby={descriptionId}
-                      bind:value={values[spec.name]}
-                      required={spec.required}
-                      placeholder={spec.defaultValue ?? ""}
-                      size="sm"
-                      mono
-                      class="w-full"
-                    />
-                    {#if spec.description}
-                      <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
-                    {/if}
-                  </div>
-                {/if}
-              {/each}
-            {/if}
+                    </div>
+                  {:else if spec.inputType === "boolean"}
+                    <div class="pt-0.5">
+                      <HiddenInput
+                        name={`input:${spec.name}`}
+                        value={values[spec.name] === "true" ? "true" : "false"}
+                      />
+                      <CheckboxInput
+                        id={fieldId}
+                        label={labelText}
+                        description={spec.description}
+                        checked={values[spec.name] === "true"}
+                        onchange={(event) => {
+                          values[spec.name] = event.currentTarget.checked ? "true" : "false";
+                        }}
+                      />
+                    </div>
+                  {:else if spec.inputType === "number"}
+                    <div class="space-y-1">
+                      <TextInput
+                        id={fieldId}
+                        type="number"
+                        step="any"
+                        name={`input:${spec.name}`}
+                        aria-describedby={descriptionId}
+                        value={parseNumericInput(values[spec.name])}
+                        oninput={(event) => {
+                          values[spec.name] = event.currentTarget.value;
+                        }}
+                        required={spec.required}
+                        size="sm"
+                        mono
+                        class="w-full"
+                      >
+                        {#snippet label()}
+                          {@render fieldLabel(labelText, spec.required)}
+                        {/snippet}
+                      </TextInput>
+                      {#if spec.description}
+                        <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
+                      {/if}
+                    </div>
+                  {:else}
+                    <div class="space-y-1">
+                      <TextInput
+                        id={fieldId}
+                        type="text"
+                        name={`input:${spec.name}`}
+                        aria-describedby={descriptionId}
+                        bind:value={values[spec.name]}
+                        required={spec.required}
+                        placeholder={spec.defaultValue ?? ""}
+                        size="sm"
+                        mono
+                        class="w-full"
+                      >
+                        {#snippet label()}
+                          {@render fieldLabel(labelText, spec.required)}
+                        {/snippet}
+                      </TextInput>
+                      {#if spec.description}
+                        <p id={descriptionId} class="text-xs text-fg-muted">{spec.description}</p>
+                      {/if}
+                    </div>
+                  {/if}
+                {/each}
+              {/if}
+            </fieldset>
           </div>
         </div>
 
         <div
-          class="flex items-center justify-between border-t border-border-subtle
+          class="flex shrink-0 items-center justify-between border-t border-border-subtle
                  bg-surface-subtle/60 px-6 py-4"
         >
           <Button

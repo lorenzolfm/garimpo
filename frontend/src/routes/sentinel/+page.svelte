@@ -118,6 +118,7 @@
       · {status.budget.lastHour} of {status.budget.perHour} suggestions this hour ·
       {status.budget.lastDay} of {status.budget.perDay} today
     {/if}
+    · <a class={link} href="/sentinel/learning">What Sentinel learned</a>
   </p>
 
   {#if form?.problem}

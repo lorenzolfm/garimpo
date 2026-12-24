@@ -212,15 +212,9 @@ describe("accessible form controls", () => {
     });
 
     assert.doesNotMatch(body, /outline-none/);
-    assert.match(body, /<label for="run-branch-1"/);
-    const branch = findControl(body, "input", "run-branch-1");
-    assert.match(branch, /name="branch"/);
-    assert.match(branch, /value="main"/);
-    assert.match(branch, /font-mono/);
-    assert.match(body, /<label for="run-sha-1"/);
-    const sha = findControl(body, "input", "run-sha-1");
-    assert.match(sha, /name="sha"/);
-    assert.match(sha, /pattern="\[0-9a-fA-F\]\{40\}"/);
+    assert.doesNotMatch(body, /id="run-branch-1"/);
+    assert.doesNotMatch(body, /id="run-sha-1"/);
+    assert.match(body, /aria-label="Run garimpo"[^>]*>[\s\S]*Run…/);
     assert.match(body, /<label for="project-slug"/);
     assert.match(findControl(body, "input", "project-slug"), /name="slug"/);
     assert.match(body, /<label for="project-owner"/);

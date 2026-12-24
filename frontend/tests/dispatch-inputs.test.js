@@ -168,6 +168,19 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /type="checkbox"/);
     assert.match(body, /Cancel/);
     assert.match(body, /Run now/);
+    assert.match(body, /max-h-\[calc\(100dvh-2rem\)\]/);
+    assert.match(body, /min-h-0 flex-1 space-y-5 overflow-y-auto/);
+    const busyFieldset = /<fieldset[^>]*aria-busy="false"[^>]*>[\s\S]*<\/fieldset>/.exec(body);
+    assert.ok(busyFieldset, "expected the dispatch inputs fieldset");
+    assert.match(busyFieldset[0], /name="input:environment"/);
+    assert.doesNotMatch(busyFieldset[0], /aria-live=/, "a busy subtree can mute its live region");
+    assert.match(body, /\*<\/span>\s*Required/);
+    assert.match(
+      body,
+      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-accent">\*<\/span>/,
+    );
+    assert.doesNotMatch(body, /\bw-28\b/);
+    assert.doesNotMatch(body, /<button[^>]*type="submit"[^>]*\sdisabled=""/);
   });
 
   it("leaves optional choice without default unset and prunes empty unset fields on submit", () => {
@@ -312,28 +325,7 @@ describe("dispatch inputs helpers and modal", () => {
     );
   });
 
-  it("enforces branch-dirty modal open and submission sync guards", () => {
-    const emptySpecs = /** @type {import("../src/lib/runs").DispatchInputSpecView[]} */ ([]);
-    const nonEmptySpecs = [
-      {
-        name: "environment",
-        inputType: /** @type {const} */ ("choice"),
-        description: null,
-        defaultValue: "staging",
-        required: true,
-        options: ["staging", "production"],
-      },
-    ];
-
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", "main"), false);
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", "  main  "), false);
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", ""), false);
-    assert.equal(
-      runsLib.shouldOpenDispatchModal(emptySpecs, "main", "feat/release-pipeline"),
-      true,
-    );
-    assert.equal(runsLib.shouldOpenDispatchModal(nonEmptySpecs, "main", "main"), true);
-
+  it("reports a branch as synced only when its inputs are loaded", () => {
     assert.equal(runsLib.isDispatchBranchSynced("main", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("  main  ", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("feat/new", "main"), false);

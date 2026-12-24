@@ -17,6 +17,7 @@ ed25519-dalek = { workspace = true }
 getrandom = { workspace = true }
 indexmap = { workspace = true }
 integrations = { workspace = true }
+nix_cache_core = { workspace = true }
 opentelemetry = { workspace = true, features = ["metrics"] }
 password = { workspace = true }
 project_config = { workspace = true }

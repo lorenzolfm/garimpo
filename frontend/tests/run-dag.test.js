@@ -90,6 +90,14 @@ function makeJob(overrides) {
 }
 
 describe("run-dag graph analysis", () => {
+  /**
+   * @param {import("../src/lib/run-dag").RunDag} dag
+   * @param {string} id
+   * @param {string} key
+   */
+  const nextFocus = (dag, id, key) =>
+    runDag.nextDagFocusId(runDag.buildVisibleDagFocusColumns(dag, new Set()), id, key);
+
   it("computes topological columns, transitive lineage, and critical path", () => {
     const jobs = [
       makeJob({
@@ -227,8 +235,8 @@ describe("run-dag graph analysis", () => {
     for (const edge of dag.edges) {
       assert.ok(edge.fromColumn < edge.toColumn);
     }
-    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowLeft"), "3");
-    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowRight"), "4");
+    assert.equal(nextFocus(dag, "3", "ArrowLeft"), "3");
+    assert.equal(nextFocus(dag, "3", "ArrowRight"), "4");
   });
 
   it("distinguishes blocked cancellations from jobs cancelled after starting", () => {
@@ -269,13 +277,131 @@ describe("run-dag graph analysis", () => {
       makeJob({ id: "3", name: "c", dependsOn: ["a"] }),
     ];
     const dag = runDag.buildRunDag(sampleRun, jobs, new Date());
-    assert.equal(runDag.nextDagNodeId(dag, "1", "ArrowDown"), "2");
-    assert.equal(runDag.nextDagNodeId(dag, "2", "ArrowUp"), "1");
-    assert.equal(runDag.nextDagNodeId(dag, "1", "ArrowRight"), "3");
-    assert.equal(runDag.nextDagNodeId(dag, "3", "ArrowLeft"), "1");
-    assert.equal(runDag.nextDagNodeId(dag, "3", "Home"), "1");
-    assert.equal(runDag.nextDagNodeId(dag, "1", "End"), "3");
-    assert.equal(runDag.nextDagNodeId(dag, "1", "Tab"), null);
+    assert.equal(nextFocus(dag, "1", "ArrowDown"), "2");
+    assert.equal(nextFocus(dag, "2", "ArrowUp"), "1");
+    assert.equal(nextFocus(dag, "1", "ArrowRight"), "3");
+    assert.equal(nextFocus(dag, "3", "ArrowLeft"), "1");
+    assert.equal(nextFocus(dag, "3", "Home"), "1");
+    assert.equal(nextFocus(dag, "1", "End"), "3");
+    assert.equal(nextFocus(dag, "1", "Tab"), null);
+  });
+
+  it("groups matrix jobs per column, resolves collapsed edges, and navigates focus items", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "lint", state: "succeeded" }),
+      makeJob({ id: "2", name: "build/linux", state: "succeeded", dependsOn: ["lint"] }),
+      makeJob({ id: "3", name: "build/darwin", state: "succeeded", dependsOn: ["lint"] }),
+      makeJob({ id: "4", name: "test/linux", state: "failed", exitCode: 1, dependsOn: ["lint"] }),
+      makeJob({ id: "5", name: "test/darwin", state: "succeeded", dependsOn: ["lint"] }),
+      makeJob({
+        id: "6",
+        name: "deploy",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        startedAt: null,
+        dependsOn: ["build/linux", "build/darwin", "test/linux", "test/darwin"],
+      }),
+    ];
+
+    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    assert.equal(dag.columns.length, 3);
+    assert.equal(dag.columns[0].entries.length, 1);
+    assert.equal(dag.columns[0].entries[0].kind, "single");
+    assert.equal(dag.columns[1].entries.length, 2);
+    assert.equal(dag.columns[1].entries[0].kind, "group");
+    assert.equal(dag.columns[1].entries[1].kind, "group");
+
+    const buildGroup = dag.columns[1].entries[0];
+    const testGroup = dag.columns[1].entries[1];
+    assert.equal(buildGroup.kind, "group");
+    assert.equal(testGroup.kind, "group");
+    if (buildGroup.kind === "group" && testGroup.kind === "group") {
+      assert.equal(buildGroup.id, "group:1:build");
+      assert.equal(buildGroup.rollup.shortLabel, "2 passed");
+      assert.equal(testGroup.id, "group:1:test");
+      assert.equal(testGroup.rollup.shortLabel, "1 failed");
+
+      const collapsed = new Set([buildGroup.id]);
+      const resolved = runDag.resolveDagEdges(dag, collapsed);
+      assert.equal(
+        resolved.some((e) => e.fromAnchorId === "1" && e.toAnchorId === "group:1:build"),
+        true,
+      );
+      assert.equal(
+        resolved.some((e) => e.fromAnchorId === "group:1:build" && e.toAnchorId === "6"),
+        true,
+      );
+      assert.equal(resolved.filter((e) => e.toAnchorId === "group:1:build").length, 1);
+      assert.equal(
+        resolved.some((e) => e.fromAnchorId === "1" && e.toAnchorId === "4"),
+        true,
+      );
+      assert.equal(
+        resolved.some(
+          (e) => e.fromAnchorId === "4" && e.toAnchorId === "6" && e.isFailurePropagation,
+        ),
+        true,
+      );
+
+      const expandedAll = runDag.resolveDagEdges(dag, new Set());
+      assert.equal(expandedAll.length, dag.edges.length);
+      assert.equal(
+        expandedAll.some((e) => e.toAnchorId === "2"),
+        true,
+      );
+      assert.equal(
+        expandedAll.some((e) => e.toAnchorId === "3"),
+        true,
+      );
+
+      const focusCols = runDag.buildVisibleDagFocusColumns(dag, collapsed);
+      assert.deepEqual(
+        focusCols.map((col) => col.map((item) => item.id)),
+        [["1"], ["group:1:build", "group:1:test", "4", "5"], ["6"]],
+      );
+      assert.equal(runDag.nextDagFocusId(focusCols, "1", "ArrowRight"), "group:1:build");
+      assert.equal(runDag.nextDagFocusId(focusCols, "group:1:build", "ArrowDown"), "group:1:test");
+      assert.equal(runDag.nextDagFocusId(focusCols, "group:1:test", "ArrowDown"), "4");
+      assert.equal(runDag.nextDagFocusId(focusCols, "4", "ArrowRight"), "6");
+      assert.equal(runDag.nextDagFocusId(focusCols, "6", "Home"), "1");
+      assert.equal(runDag.nextDagFocusId(focusCols, "1", "End"), "6");
+    }
+  });
+
+  it("bundles every edge between two collapsed groups into one that keeps their flags", () => {
+    const targets = ["linux", "darwin", "windows"];
+    const jobs = [
+      ...targets.map((target, i) =>
+        makeJob({
+          id: String(1 + i),
+          name: `build/${target}`,
+          state: i === 2 ? "failed" : "succeeded",
+        }),
+      ),
+      ...targets.map((target, i) =>
+        makeJob({
+          id: String(4 + i),
+          name: `test/${target}`,
+          state: "skipped",
+          startedAt: null,
+          dependsOn: targets.map((dependency) => `build/${dependency}`),
+        }),
+      ),
+    ];
+    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const collapsed = new Set(["group:0:build", "group:1:test"]);
+    const bundles = runDag.resolveDagEdges(dag, collapsed);
+    assert.equal(bundles.length, 1);
+    assert.equal(bundles[0].id, "group:0:build->group:1:test");
+    assert.deepEqual(bundles[0].edges, dag.edges);
+    assert.equal(bundles[0].edges.length, 9);
+    assert.equal(bundles[0].isFailurePropagation, true);
+    assert.deepEqual(
+      runDag.resolveDagEdges(dag, new Set()).map((edge) => edge.id),
+      dag.edges.map((edge) => edge.id),
+    );
   });
 
   it("exposes Skipped label and neutral status tone", () => {
@@ -287,7 +413,7 @@ describe("run-dag graph analysis", () => {
 });
 
 describe("RunPipelineSplitView and /runs/[id] SSR", () => {
-  it("renders split view with critical path, Skipped badges, and single mounted DAG", () => {
+  it("renders split view with critical path, Skipped badges, and shared rerun footer bar", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
       makeJob({ id: "2", name: "lint", state: "succeeded" }),
@@ -332,9 +458,13 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /Dependency graph/);
     assert.match(body, /Execution timeline/);
     assert.match(body, /Skipped/);
+    assert.match(body, /Jump to logs/);
+    assert.match(body, /Rerun job/);
     assert.match(body, /Rerun with downstream/);
     assert.doesNotMatch(body, /data-dag-rerun-toolbar/);
-    assert.equal(body.match(/data-docked-rerun-bar/g)?.length, 1);
+    assert.equal(body.match(/data-split-view-action-bar/g)?.length, 1);
+    assert.match(body, />\s*exit 1\s*</);
+    assert.match(body, /1 upstream, 1 downstream\s*</);
     assert.equal(body.match(/name="includeDownstream" value="true"/g)?.length, 1);
     assert.equal(body.match(/name="includeDownstream" value="false"/g)?.length, 1);
     assert.match(body, /data-dag-scroll-container[^>]*max-h-\[50vh\]/);
@@ -343,7 +473,88 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /data-waterfall-dimmed="true"/);
   });
 
-  it("marks only the submitted docked rerun action as rerunning and disables both", () => {
+  it("renders bounded 50vh DAG with collapsed passing and expanded failing matrix groups", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "lint", state: "succeeded" }),
+      ...Array.from({ length: 6 }, (_, i) =>
+        makeJob({ id: String(2 + i), name: `build/target-${i + 1}`, dependsOn: ["lint"] }),
+      ),
+      ...Array.from({ length: 12 }, (_, i) =>
+        makeJob({
+          id: String(8 + i),
+          name: `test/target-${i + 1}`,
+          state: i === 0 ? "failed" : "succeeded",
+          exitCode: i === 0 ? 1 : 0,
+          dependsOn: ["lint"],
+        }),
+      ),
+      makeJob({
+        id: "20",
+        name: "deploy",
+        state: "skipped",
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+        startedAt: null,
+        dependsOn: ["build/target-1", "test/target-1"],
+      }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
+    const { body } = render(splitViewComponent, {
+      props: {
+        run: sampleRun,
+        jobs,
+        now,
+        timeline,
+        failedJob: jobs[7],
+        selectedJobId: "8",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
+        onJumpToJob: () => {},
+      },
+    });
+
+    assert.match(body, /data-dag-scroll-container[^>]*max-h-\[50vh\]/);
+    assert.match(body, /data-dag-group="build"/);
+    assert.match(body, /data-dag-node-card="group:1:build"/);
+    assert.match(body, /data-dag-edge-to="group:1:build"/);
+    assert.match(body, /data-dag-group="test"/);
+    assert.match(body, /data-dag-node-card="8"/);
+    assert.match(body, /data-dag-edge-to="8"/);
+    assert.match(body, /build \(6\)/);
+    assert.match(body, /test \(12\)/);
+  });
+
+  it("dims an unrelated expanded matrix group once, not once more per job", () => {
+    const jobs = [
+      makeJob({ id: "1", name: "lint", state: "succeeded" }),
+      makeJob({ id: "2", name: "test/linux", state: "failed", exitCode: 1 }),
+      makeJob({ id: "3", name: "test/darwin", state: "succeeded" }),
+      makeJob({ id: "4", name: "deploy", dependsOn: ["lint"] }),
+    ];
+    const now = new Date("2026-12-15T10:05:00.000Z");
+    const { body } = render(splitViewComponent, {
+      props: {
+        run: sampleRun,
+        jobs,
+        now,
+        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, now),
+        failedJob: jobs[1],
+        selectedJobId: "1",
+        rerunning: null,
+        submitRerun: () => () => {},
+        onSelectJob: () => {},
+        onJumpToJob: () => {},
+      },
+    });
+    assert.match(body, /data-dag-group="test"[^>]*data-dag-dimmed="true"/);
+    assert.match(body, /data-dag-node-card="2"/);
+    assert.equal(body.match(/data-dag-dimmed="true"/g)?.length, 1);
+  });
+
+  it("marks only the submitted shared rerun action as rerunning and disables both", () => {
     const jobs = [
       makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
       makeJob({ id: "2", name: "publish", state: "cancelled", dependsOn: ["build-worker"] }),
@@ -375,7 +586,7 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     }
   });
 
-  it("omits docked rerun bar on succeeded runs and non-rerunnable skipped jobs", () => {
+  it("omits rerun actions on succeeded runs and non-rerunnable skipped jobs", () => {
     const jobs = [
       makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
       makeJob({
@@ -405,7 +616,8 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
         onJumpToJob: () => {},
       },
     }).body;
-    assert.doesNotMatch(skippedSelected, /data-docked-rerun-bar/);
+    assert.match(skippedSelected, /data-split-view-action-bar/);
+    assert.doesNotMatch(skippedSelected, /action="\?\/rerun"/);
 
     const succeededRun = { ...sampleRun, state: "succeeded" };
     const succeededSelected = render(splitViewComponent, {
@@ -422,10 +634,11 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
         onJumpToJob: () => {},
       },
     }).body;
-    assert.doesNotMatch(succeededSelected, /data-docked-rerun-bar/);
+    assert.match(succeededSelected, /data-split-view-action-bar/);
+    assert.doesNotMatch(succeededSelected, /action="\?\/rerun"/);
   });
 
-  it("renders Skipped badge across DAG, waterfall, and sidebar on /runs/[id]", () => {
+  it("renders Skipped badge and dual rerun forms in split view and header on /runs/[id]", () => {
     const jobs = [
       makeJob({ id: "1", name: "build-worker", state: "failed", exitCode: 1 }),
       makeJob({
@@ -456,6 +669,8 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.match(body, /Pipeline and timeline \(2\)/);
     assert.match(body, /Skipped/);
     assert.doesNotMatch(body, />Cancelled</);
+    assert.equal(body.match(/name="includeDownstream" value="false"/g)?.length, 2);
+    assert.equal(body.match(/name="includeDownstream" value="true"/g)?.length, 2);
   });
 
   it("labels a replaced deploy job Replaced in both the DAG and the waterfall", () => {

@@ -817,14 +817,14 @@ describe("run detail page", () => {
     assert.match(body, /homelab-nix-01/);
     assert.match(body, /worker #99/);
     assert.match(body, /Rerun job/);
-    for (const label of ["Rerun job", "Rerun failed jobs"]) {
-      const button = body
-        .match(/<button\b[^>]*>[\s\S]*?<\/button>/g)
-        ?.find((markup) => markup.includes(label));
-      assert.ok(button, `missing button ${label}`);
-      assert.match(button, /\bbg-status-warning-bg\b/);
-      assert.doesNotMatch(button, /\bbg-surface-subtle\b/);
-    }
+    const buttons = body.match(/<button\b[^>]*>[\s\S]*?<\/button>/g) ?? [];
+    const rerunJobButton = buttons.find((markup) => markup.includes("Rerun job"));
+    assert.ok(rerunJobButton, "missing button Rerun job");
+    assert.match(rerunJobButton, /\bbg-surface-subtle\b/);
+    const rerunFailedButton = buttons.find((markup) => markup.includes("Rerun failed jobs"));
+    assert.ok(rerunFailedButton, "missing button Rerun failed jobs");
+    assert.match(rerunFailedButton, /\bbg-status-warning-bg\b/);
+    assert.doesNotMatch(rerunFailedButton, /\bbg-surface-subtle\b/);
     assert.match(body, /value="501"/);
     assert.doesNotMatch(body, /value="502"/);
     assert.match(body, /cannot rerun job while a dependency is failed or cancelled/);
