@@ -27,6 +27,7 @@ pub mod delivery;
 pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
+pub mod inbox;
 pub mod insights;
 pub mod integration_reads;
 pub mod job_resources;

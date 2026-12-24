@@ -1298,6 +1298,31 @@ pub async fn list_insights_filtered(
     Ok(insights)
 }
 
+pub async fn list_for_inbox(
+    connection: &mut crate::ReadConnection<'_>,
+    part: crate::queries::inbox::Part,
+) -> Result<crate::Page<Insight>, crate::Error> {
+    let active = [
+        crate::types::insights::InsightState::Open,
+        crate::types::insights::InsightState::Tracking,
+    ];
+    let is_active = crate::schema::insights::state
+        .eq_any(active)
+        .and(crate::schema::insights::resolved_at.is_null());
+    let query = crate::schema::insights::table
+        .select(InsightRow::as_select())
+        .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
+    let rows = match part {
+        crate::queries::inbox::Part::Active => {
+            query.filter(is_active).load_page(connection, part.rows_max()).await?
+        },
+        crate::queries::inbox::Part::Finished => {
+            query.filter(diesel::dsl::not(is_active)).load_page(connection, part.rows_max()).await?
+        },
+    };
+    rows.try_map(Insight::from_row)
+}
+
 pub async fn list_signal_outcome_counts(
     connection: &mut crate::ReadConnection<'_>,
     project_id: crate::types::ProjectId,

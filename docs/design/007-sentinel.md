@@ -361,7 +361,11 @@ Each finding raised in the last 28 days has one outcome:
 - **Fix effectiveness** compares how often a finding was seen in the 7 days before its issue was
   closed as completed with the 7 days after: gone, reduced by half or more, or unchanged.
 
-The same numbers are [metrics](../observability.md), and
+The page also counts the grades that people changed in [the inbox](009-loops.md#grades) in the same 28
+days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
+severity is wrong.
+
+The other numbers are [metrics](../observability.md), and
 [`sentinel.json`](../dashboards/sentinel.json) plots them.
 
 ### Suggested Changes
@@ -426,7 +430,72 @@ the waiting suggestion. When the fix is small and clear, the text also holds a d
 can build from. In a public repository the text leaves out the numbers that came from the project's
 database; the finding's page still shows them. Findings without a project aren't investigated.
 
-## 7. Phasing
+## 7. The Inbox: What to Do First
+
+Findings show in [the one inbox](009-loops.md#the-inbox), with CI insights and the suggestions of
+loops. `/sentinel` keeps the full list, with **Sweep now**, mutes and snoozes, and links to the inbox.
+
+### Grades
+
+A probe's **severity** says how loud the signal is. The **grade** says what a person should do first.
+Garimpo works it out each time it shows the finding, from the first rule that matches. The rules read
+the probe, the alert name, the labels and the value, and never the text of a log line, because anyone
+can write that.
+
+| # | The finding | Now | Stopped |
+| --- | --- | --- | --- |
+| 1 | A fuzz crash | High | High |
+| 2 | A flaky test, or a target that keeps failing | Medium | Medium |
+| 3 | Surviving mutants, the weekly digest, or any other with severity `info` | Low | Low |
+| 4 | About a backup, in production | Critical | High |
+| 5 | A crash loop, or 5 or more restarts, in production | Critical | High |
+| 6 | A public site that is down, in production | Critical | High |
+| 7 | Any other with severity `critical` | Critical | High |
+| 8 | It came back after its issue was closed as completed | High | High |
+| 9 | Restarts, a container that can't start, or one killed for its memory | High | Medium |
+| 10 | A disk that runs low, or something that is down, not ready or not healthy | High | Medium |
+| 11 | Any other with severity `warning` | Medium | Medium |
+
+- **Now** means that the probe saw it in one of its last 3 sweeps, and that Grafana didn't say that the
+  alert ended. A finding that stopped is never Critical.
+- **About a backup**, **a disk**, **down** and so on are matched by whole words in the names of the
+  probe and the alert, and by known Kubernetes metrics in the query. `CrashLoopBackOff` in the
+  `reason` label is a crash loop.
+- **A public site** has a word such as `public`, `site`, `website`, `tunnel` or `https` in those names,
+  or its probe queries `probe_success` of the blackbox exporter.
+- **Production** is every namespace, except the ones with the words `dev`, `test`, `staging`,
+  `preview` or `sandbox` in their names.
+- **Came back** means that Sentinel saw it a day or more after its issue was closed.
+- A disk that is close to eviction is Critical through rule 7: its alert has severity `critical`.
+
+A person can change a grade. [The inbox](009-loops.md#grades) says how long the change lasts.
+
+### One Cause, One Row
+
+Metric, log, trace and alert findings that are happening now, and are in the same tray, become one row
+when one of these rules holds. The rules run in this order, and each finding joins one row at most:
+
+| Rule | Same | Starts within | At least |
+| --- | --- | --- | --- |
+| Node | `node` label | 30 minutes | 2 findings |
+| Probe | Probe, and alert name for alerts | 15 minutes | 3 subjects |
+| Deploy | `namespace` and `workload` or `deployment` labels | 30 minutes | 2 findings |
+
+The time runs from the first member, and rows don't chain: a finding that shares a node with one row
+and a workload with another joins only the first. Two subjects of one probe aren't enough, because a
+slow probe sweeps once an hour and unrelated problems often start in the same sweep.
+
+A finding starts when Sentinel first saw it, or saw it again after it was gone for 3 sweeps or a day.
+An alert starts when Grafana says that it did. Garimpo can't tell apart problems that began before the
+first sweep of a probe, so on a new installation they can share a row.
+
+### Plain Words
+
+- Counts in titles are whole: "restarted 5 times" and not "restarted 5.009 times". Other numbers keep
+  one decimal, or two digits when they are under 1. The evidence keeps the exact value.
+- **Held** says what the finding is held for, such as "this hour's suggestions are used up".
+
+## 8. Phasing
 
 **v1:** pure `sentinel` crate; Grafana and GitHub clients and the
 `garimpo sentinel sweep` command in the root crate (reusing the HTTP/TLS transport in
@@ -462,7 +531,7 @@ check never reaches a public repository.
   sweeps) and actions in Postgres; the sweep becomes a `garimpo::cron::Cron` and each GitHub write
   an outbox `Outside` message, so a crash mid-sweep never half-files an issue. With `last_seen`
   Sentinel can suggest a "quiet for 24 h" comment and closing the issue.
-- **Sentinel UI (#210, implemented).** The `/sentinel` inbox filters findings by state and minimum
+- **Sentinel UI (#210, implemented).** The `/sentinel` list filters findings by state and minimum
   severity, or to the waiting suggestions. Expand a finding’s evidence to see its observations and
   Grafana links. The finding shows the suggested text, and **▶ File issue** (or **Comment**,
   **Reopen**, **Close**) asks the signed-in admin to verify with a passkey or their password and
@@ -492,7 +561,7 @@ check never reaches a public repository.
 - **Test signals (#212, implemented).** [Project test probes](#project-test-probes) bring fuzz
   crashes, surviving mutants and repeated failures into the same planner, ledger and budgets.
 
-## 8. `sentinel.toml` Reference
+## 9. `sentinel.toml` Reference
 
 All tables deny unknown fields; `sentinel::config::parse(&str)` collects every validation error in
 one pass, as `project_config` does.

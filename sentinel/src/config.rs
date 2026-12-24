@@ -1532,7 +1532,10 @@ impl TitleTemplate {
                 break;
             };
             match &after[1..close] {
-                "value" => filled.push_str(&format_value(value)),
+                "value" => {
+                    let counts = after[close + 1..].starts_with(" time");
+                    filled.push_str(&rounded(value, counts));
+                },
                 "subject" => filled.push_str(subject.as_str()),
                 name => filled.push_str(labels.get(name).map_or("", String::as_str)),
             }
@@ -1558,6 +1561,25 @@ pub fn format_value(value: f64) -> String {
         return value.to_string();
     }
     let shown = format!("{value:.3}");
+    let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
+    if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
+}
+
+#[must_use]
+pub fn rounded(value: f64, counts: bool) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    let size = value.abs();
+    let shown = if size >= 100.0 || (counts && size >= 1.0) {
+        return format!("{value:.0}");
+    } else if size >= 1.0 {
+        format!("{value:.1}")
+    } else if size >= 0.1 {
+        format!("{value:.2}")
+    } else {
+        format!("{value:.3}")
+    };
     let trimmed = shown.trim_end_matches('0').trim_end_matches('.');
     if trimmed == "-0" { "0".to_owned() } else { trimmed.to_owned() }
 }

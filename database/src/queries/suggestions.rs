@@ -353,7 +353,7 @@ pub async fn list_in(
     states: &[crate::types::loops::SuggestionState],
     limit: std::num::NonZeroU16,
 ) -> Result<crate::Page<Listed>, crate::Error> {
-    assert!(limit.get() <= LISTED_MAX);
+    assert!(limit <= crate::queries::inbox::ACTIVE_MAX);
     crate::schema::suggestions::table
         .inner_join(
             crate::schema::loops::table
@@ -396,23 +396,6 @@ pub async fn list_tracked(
         query = query.filter(crate::schema::suggestions::id.gt(after));
     }
     query.load_page(connection, const { nonzero(TRACKED_AT_ONCE_MAX) }).await
-}
-
-pub async fn count_by_state(
-    connection: &mut crate::ReadConnection<'_>,
-) -> Result<Vec<(crate::types::loops::SuggestionState, u32)>, crate::Error> {
-    let mut counts = Vec::with_capacity(crate::types::loops::SuggestionState::ALL.len());
-    for state in crate::types::loops::SuggestionState::ALL {
-        let count: i64 = crate::schema::suggestions::table
-            .filter(crate::schema::suggestions::state.eq(*state))
-            .count()
-            .load_one(connection)
-            .await?;
-        let count =
-            u32::try_from(count).unwrap_or_else(|_| unreachable!("a count of {count} suggestions"));
-        counts.push((*state, count));
-    }
-    Ok(counts)
 }
 
 pub async fn get_by_id(

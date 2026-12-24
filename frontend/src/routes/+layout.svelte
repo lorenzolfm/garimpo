@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { afterNavigate, goto } from "$app/navigation";
+  import { afterNavigate, goto, invalidate } from "$app/navigation";
   import { page } from "$app/state";
   import { Button, TextInput } from "$lib/components/ui";
+  import { ACT_NOW_KEY, ACT_NOW_REFRESH_MS, actNowText } from "$lib/inbox";
   import { assertNever } from "$lib/invariant";
   import {
     createKeyboardShortcutRouter,
@@ -16,7 +17,7 @@
     type NavSectionHref,
     type NavSectionIcon,
   } from "$lib/keyboard-shortcuts";
-  import { SUGGESTION_SHORTCUTS } from "$lib/loops";
+  import { INBOX_SHORTCUTS } from "$lib/loops";
   import { formatErrorPageTitle, resolvePageTitle } from "$lib/page-title";
   import { onDestroy, tick } from "svelte";
   import "../app.css";
@@ -375,6 +376,21 @@
     };
   });
 
+  $effect(() => {
+    if (!isAuthenticated) {
+      return;
+    }
+    const refresh = () => {
+      if (document.visibilityState === "visible") {
+        void invalidate(ACT_NOW_KEY).catch((caught) => {
+          console.error("Refreshing the Act now count failed:", caught);
+        });
+      }
+    };
+    const timer = setInterval(refresh, ACT_NOW_REFRESH_MS);
+    return () => clearInterval(timer);
+  });
+
   function handleWindowKeydown(event: KeyboardEvent) {
     if (isDialogOpen) {
       if (event.key === "Tab") {
@@ -457,6 +473,20 @@
       Sign out
     </Button>
   </form>
+{/snippet}
+
+{#snippet actNowBadge()}
+  {#if data.actNow && data.actNow.rows > 0}
+    <span
+      data-act-now
+      class="ml-1.5 inline-flex min-w-5 items-center justify-center rounded-full border
+             border-status-error-border bg-status-error-bg px-1.5 font-mono text-[11px]
+             leading-5 font-semibold text-status-error-text"
+    >
+      <span aria-hidden="true">{data.actNow.rows}{data.actNow.isPartial ? "+" : ""}</span>
+      <span class="sr-only">({actNowText(data.actNow)})</span>
+    </span>
+  {/if}
 {/snippet}
 
 {#snippet sectionIcon(icon: NavSectionIcon, active: boolean)}
@@ -571,6 +601,9 @@
                        xl:-mx-2.5 xl:px-2.5"
               >
                 {section.label}
+                {#if section.href === "/inbox"}
+                  {@render actNowBadge()}
+                {/if}
               </a>
             {/each}
 
@@ -699,6 +732,17 @@
         </div>
 
         <div class="flex items-center gap-2 lg:hidden">
+          {#if data.actNow && data.actNow.rows > 0}
+            <a
+              href="/inbox"
+              onclick={() => closeMobileMenu(false)}
+              class="inline-flex min-h-11 items-center rounded-control px-1 text-xs font-medium
+                     text-fg-secondary hover:text-fg-primary"
+            >
+              <span aria-hidden="true">Act now</span>
+              {@render actNowBadge()}
+            </a>
+          {/if}
           <Button
             variant="secondary"
             size="sm"
@@ -793,6 +837,9 @@
               >
                 {@render sectionIcon(section.icon, active)}
                 <span>{section.label}</span>
+                {#if section.href === "/inbox"}
+                  {@render actNowBadge()}
+                {/if}
               </a>
             {/each}
           </div>
@@ -1057,10 +1104,10 @@
 
           <div class="space-y-2 border-t border-border-subtle pt-4">
             <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-fg-muted">
-              Suggestions
+              Inbox and suggestions
             </h3>
             <dl class="space-y-1.5 text-sm">
-              {#each SUGGESTION_SHORTCUTS as shortcut (shortcut.keys)}
+              {#each INBOX_SHORTCUTS as shortcut (shortcut.keys)}
                 <div class="flex items-center justify-between gap-4">
                   <dt class="text-fg-secondary">{shortcut.label}</dt>
                   <dd class="font-mono text-xs text-fg-primary">

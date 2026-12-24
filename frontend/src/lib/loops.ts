@@ -45,13 +45,6 @@ export const WRITABLE_CONTEXT_KINDS = CONTEXT_KINDS.filter(
     kind.id !== "design_system",
 );
 
-export const INBOX_TRAYS = [
-  { id: "needs-you", label: "Needs you" },
-  { id: "in-flight", label: "In flight" },
-  { id: "done", label: "Done" },
-] as const;
-export type InboxTrayName = (typeof INBOX_TRAYS)[number]["id"];
-
 export const SUGGESTION_OUTCOMES = [
   { id: "worked", label: "It worked" },
   { id: "did_not_work", label: "It didn't work" },
@@ -59,10 +52,11 @@ export const SUGGESTION_OUTCOMES = [
 ] as const;
 export type SuggestionOutcomeName = (typeof SUGGESTION_OUTCOMES)[number]["id"];
 
-export const SUGGESTION_SHORTCUTS = [
-  { keys: "j", label: "Next suggestion in the inbox" },
-  { keys: "k", label: "Previous suggestion in the inbox" },
-  { keys: "Enter", label: "Open the focused suggestion" },
+export const INBOX_SHORTCUTS = [
+  { keys: "j", label: "Next row of the inbox" },
+  { keys: "k", label: "Previous row of the inbox" },
+  { keys: "Enter", label: "Open the focused row" },
+  { keys: "/", label: "Search the inbox" },
   { keys: "1 2 3", label: "Choose an option of a suggestion" },
 ] as const;
 
@@ -507,10 +501,6 @@ export function impactText(impact: SuggestionLevelName): string {
   return IMPACTS[impact];
 }
 
-export function parseTray(raw: string | null): InboxTrayName {
-  return INBOX_TRAYS.find((tray) => tray.id === raw)?.id ?? "needs-you";
-}
-
 export function labelOf<Id extends string>(
   choices: readonly { id: Id; label: string }[],
   id: Id,
@@ -565,16 +555,6 @@ export function shipCommand(issueUrl: string): string {
     throw new Error("Invariant violation: an issue address has only plain characters");
   }
   return `lune start --ship ${issueUrl}`;
-}
-
-export function nextRowIndex(key: string, current: number, count: number): number | null {
-  if (count === 0 || (key !== "j" && key !== "k")) {
-    return null;
-  }
-  if (current < 0) {
-    return key === "j" ? 0 : count - 1;
-  }
-  return Math.min(count - 1, Math.max(0, current + (key === "j" ? 1 : -1)));
 }
 
 export function optionOfKey(key: string, count: number): number | null {

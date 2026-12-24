@@ -3692,6 +3692,7 @@ mod tests {
             }),
             first_seen: now,
             last_seen: now,
+            active_since: now,
             absent_sweeps: database::types::NonNegativeInteger::try_from(0).unwrap(),
             snoozed_until: None,
             quiet_notified_at: None,

@@ -266,6 +266,10 @@ pub mod sql_types {
     pub struct IanaTimeZone;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "inbox_grade"))]
+    pub struct InboxGrade;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_action"))]
     pub struct InsightAction;
 
@@ -1322,6 +1326,22 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::InboxGrade;
+
+    inbox_regrades (id) {
+        id -> Int8,
+        finding_fingerprint -> Nullable<SentinelFingerprint>,
+        insight_id -> Nullable<Int8>,
+        suggestion_id -> Nullable<Int8>,
+        ruled -> InboxGrade,
+        chosen -> Nullable<InboxGrade>,
+        chosen_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::Uuidv7;
     use super::sql_types::InsightMetric;
     use super::sql_types::InsightScopeKind;
@@ -2354,6 +2374,7 @@ diesel::table! {
         quiet_notified_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
         snoozed_until -> Nullable<Timestamptz>,
+        active_since -> Timestamptz,
     }
 }
 
@@ -2726,6 +2747,9 @@ diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(github_webhook_deliveries -> jobs (job_id));
 diesel::joinable!(github_webhook_deliveries -> projects (project_id));
+diesel::joinable!(inbox_regrades -> insights (insight_id));
+diesel::joinable!(inbox_regrades -> sentinel_findings (finding_fingerprint));
+diesel::joinable!(inbox_regrades -> suggestions (suggestion_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(integration_read_outcomes -> integration_reads (read_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
