@@ -4,19 +4,21 @@
     buildVisibleDagFocusColumns,
     nextDagFocusId,
     resolveDagEdges,
+    type DagLiveOverlay,
+    type DagTopology,
     type DagColumnEntry,
     type DagFocusItem,
     type DagGroupEntry,
     type DagNode,
     type ResolvedDagEdge,
-    type RunDag,
   } from "$lib/run-dag";
   import { jobStatusBadge, type JobView } from "$lib/runs";
   import { horizontalScrollFades, NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
   import { STATUS_DOT_CLASSES, STATUS_TEXT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
-    dag: RunDag;
+    topology: DagTopology;
+    overlay: DagLiveOverlay;
     selectedJobId: string | null;
     relatedJobIds: ReadonlySet<string> | null;
     criticalPathActive: boolean;
@@ -26,7 +28,8 @@
   }
 
   let {
-    dag,
+    topology,
+    overlay,
     selectedJobId,
     relatedJobIds,
     criticalPathActive,
@@ -47,6 +50,8 @@
     {},
   );
   const instanceId = $props.id();
+
+  const columnCount = $derived(Math.max(1, topology.columns.length));
 
   function entryKey(entry: DagColumnEntry): string {
     return entry.kind === "single" ? entry.node.job.id : entry.id;
@@ -78,7 +83,7 @@
     if (selectedJobId === null) {
       return;
     }
-    for (const column of dag.columns) {
+    for (const column of topology.columns) {
       for (const entry of column.entries) {
         if (
           entry.kind === "group" &&
@@ -93,7 +98,7 @@
 
   const collapsedGroupIds = $derived.by(() => {
     const collapsed = new Set<string>();
-    for (const column of dag.columns) {
+    for (const column of topology.columns) {
       for (const entry of column.entries) {
         if (entry.kind === "group" && !isGroupExpanded(entry)) {
           collapsed.add(entry.id);
@@ -103,8 +108,8 @@
     return collapsed;
   });
 
-  const resolvedEdges = $derived(resolveDagEdges(dag, collapsedGroupIds));
-  const focusColumns = $derived(buildVisibleDagFocusColumns(dag, collapsedGroupIds));
+  const resolvedEdges = $derived(resolveDagEdges(topology, collapsedGroupIds));
+  const focusColumns = $derived(buildVisibleDagFocusColumns(topology, collapsedGroupIds));
   const focusItemById = $derived.by(() => {
     const map = new Map<string, DagFocusItem>();
     for (const col of focusColumns) {
@@ -204,11 +209,14 @@
     rightX: number;
     centerY: number;
   } {
-    const colCount = Math.max(1, dag.columns.length);
-    const colNodes = dag.columns[column]?.nodes.length ?? 1;
-    const maxGap = colCount > 1 ? Math.floor((measuredSize.width - colCount) / (colCount - 1)) : 0;
+    const colNodes = topology.columns[column]?.nodes.length ?? 1;
+    const maxGap =
+      columnCount > 1 ? Math.floor((measuredSize.width - columnCount) / (columnCount - 1)) : 0;
     const gap = Math.max(0, Math.min(24, maxGap));
-    const colWidth = Math.max(1, (measuredSize.width - gap * Math.max(0, colCount - 1)) / colCount);
+    const colWidth = Math.max(
+      1,
+      (measuredSize.width - gap * Math.max(0, columnCount - 1)) / columnCount,
+    );
     const leftX = column * (colWidth + gap);
     const rightX = leftX + colWidth;
     const stepY = measuredSize.height / (colNodes + 1);
@@ -233,14 +241,20 @@
     );
   }
 
-  function edgeVisuals(edge: ResolvedDagEdge): {
+  function isEdgeOnCriticalPath(edge: ResolvedDagEdge): boolean {
+    return edge.edges.some((item) => overlay.criticalPathEdgeIds.has(item.id));
+  }
+
+  function edgeVisuals(
+    edge: ResolvedDagEdge,
+    isCritical: boolean,
+  ): {
     stroke: string;
     strokeWidth: number;
     dasharray: string | undefined;
     opacity: number;
     className: string;
   } {
-    const isCritical = criticalPathActive && edge.onCriticalPath;
     const isRelated =
       relatedJobIds === null ||
       edge.edges.some(
@@ -332,9 +346,10 @@
 {#snippet jobCard(node: DagNode, matrixLabel: string | null, groupDimmed: boolean)}
   {@const compact = matrixLabel !== null}
   {@const { tone, label } = jobStatusBadge(node.job)}
+  {@const durationLabel = overlay.durationLabelByJobId.get(node.job.id) ?? "—"}
   {@const isSelected = selectedJobId === node.job.id}
   {@const isDimmed = !groupDimmed && relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
-  {@const isCritical = criticalPathActive && node.onCriticalPath}
+  {@const isCritical = criticalPathActive && overlay.criticalPathJobSet.has(node.job.id)}
   <div
     class={[
       "flex flex-col transition-opacity duration-150",
@@ -352,7 +367,7 @@
         data-critical-node={isCritical ? "true" : undefined}
         aria-current={isSelected ? "true" : undefined}
         tabindex={activeFocusId === node.job.id ? 0 : -1}
-        aria-label={`${node.job.name}, ${label}, ${node.durationLabel}, ` +
+        aria-label={`${node.job.name}, ${label}, ${durationLabel}, ` +
           `${node.upstreamIds.size} upstream, ${node.downstreamIds.size} downstream`}
         onmouseenter={() => onHoverJob(node.job.id)}
         onmouseleave={() => onHoverJob(null)}
@@ -397,7 +412,7 @@
           </span>
           {#if node.job.state !== "skipped"}
             <span class="shrink-0 font-mono text-[11px] text-fg-muted">
-              {node.durationLabel}
+              {durationLabel}
             </span>
           {/if}
         </span>
@@ -416,9 +431,9 @@
       Dependency graph
     </span>
     <span class="font-mono text-[11px] text-fg-muted">
-      {dag.columns.length}
-      {dag.columns.length === 1 ? "stage" : "stages"} · {dag.nodes.length}
-      {dag.nodes.length === 1 ? "job" : "jobs"}
+      {topology.columns.length}
+      {topology.columns.length === 1 ? "stage" : "stages"} · {topology.nodes.length}
+      {topology.nodes.length === 1 ? "job" : "jobs"}
     </span>
   </div>
 
@@ -434,7 +449,7 @@
         role="group"
         aria-label="Job dependency graph"
         class="relative flex min-h-[15.5rem] items-start"
-        style={`min-width: ${Math.max(1, dag.columns.length) * 12.5}rem;`}
+        style={`min-width: ${columnCount * 12.5}rem;`}
       >
         <svg
           aria-hidden="true"
@@ -443,7 +458,8 @@
           preserveAspectRatio="none"
         >
           {#each resolvedEdges as edge (edge.id)}
-            {@const style = edgeVisuals(edge)}
+            {@const edgeCritical = criticalPathActive && isEdgeOnCriticalPath(edge)}
+            {@const style = edgeVisuals(edge, edgeCritical)}
             <path
               d={edgePath(edge)}
               fill="none"
@@ -455,7 +471,7 @@
               data-dag-edge={edge.id}
               data-dag-edge-from={edge.fromAnchorId}
               data-dag-edge-to={edge.toAnchorId}
-              data-critical-path={criticalPathActive && edge.onCriticalPath ? "true" : undefined}
+              data-critical-path={edgeCritical ? "true" : undefined}
               data-failure-edge={edge.isFailurePropagation ? "true" : undefined}
             />
           {/each}
@@ -463,10 +479,9 @@
 
         <div
           class="relative z-10 grid w-full items-start gap-6"
-          style={`grid-template-columns: repeat(${Math.max(1, dag.columns.length)}, ` +
-            "minmax(0, 1fr));"}
+          style={`grid-template-columns: repeat(${columnCount}, minmax(0, 1fr));`}
         >
-          {#each dag.columns as column (column.index)}
+          {#each topology.columns as column (column.index)}
             <div class="flex flex-col gap-2.5 py-1" data-dag-column={column.index}>
               <span class="px-1 font-mono text-[10px] tracking-wider text-fg-muted uppercase">
                 Stage {column.index + 1}
@@ -480,7 +495,9 @@
                   {@const groupDimmed =
                     relatedJobIds !== null &&
                     !entry.nodes.some((child) => relatedJobIds.has(child.node.job.id))}
-                  {@const groupCritical = criticalPathActive && entry.onCriticalPath}
+                  {@const groupCritical =
+                    criticalPathActive &&
+                    entry.nodes.some((child) => overlay.criticalPathJobSet.has(child.node.job.id))}
                   <div
                     data-dag-group={entry.family}
                     data-dag-node-card={!expanded ? entry.id : undefined}

@@ -2394,6 +2394,61 @@ fn f64_gauge_points(
         .collect()
 }
 
+#[test]
+fn delivery_gauges_export_the_last_readings_and_nothing_once_the_leader_is_gone() {
+    let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+    let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(exporter.clone()).build();
+    let meters =
+        opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+    opentelemetry::global::set_meter_provider(meters.clone());
+
+    let queued = |slug: &str, lane: &str, value: f64| features::delivery::Reading {
+        metric: features::delivery::JOB_QUEUED_OLDEST,
+        labels: vec![
+            (features::metrics::ATTR_PROJECT_SLUG, slug.to_owned()),
+            (features::delivery::ATTR_JOB_LANE, lane.to_owned()),
+        ],
+        value,
+    };
+    let failures = features::delivery::Reading {
+        metric: features::delivery::JOB_NETWORK_FAILURES,
+        labels: vec![(features::metrics::ATTR_PROJECT_SLUG, "despesas".to_owned())],
+        value: 2.0,
+    };
+    let point = |slug: &str, lane: &str, value: f64| {
+        let labels = [
+            (features::metrics::ATTR_PROJECT_SLUG, slug),
+            (features::delivery::ATTR_JOB_LANE, lane),
+        ];
+        (bt(&labels), value)
+    };
+
+    let gauges = features::delivery::Gauges::new();
+    gauges.record(vec![queued("lune", "build", 8_700.0), queued("elo", "deploy", 780.0), failures]);
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    let mut waits = f64_gauge_points(&snapshot, features::delivery::JOB_QUEUED_OLDEST);
+    waits.sort_by(|left, right| left.1.total_cmp(&right.1));
+    assert_eq!(waits, [point("elo", "deploy", 780.0), point("lune", "build", 8_700.0)]);
+    assert_eq!(
+        f64_gauge_points(&snapshot, features::delivery::JOB_NETWORK_FAILURES),
+        [(bt(&[(features::metrics::ATTR_PROJECT_SLUG, "despesas")]), 2.0)]
+    );
+
+    gauges.record(vec![queued("lune", "build", 60.0)]);
+    let snapshot = latest_resource_metrics(&meters, &exporter);
+    assert_eq!(
+        f64_gauge_points(&snapshot, features::delivery::JOB_QUEUED_OLDEST),
+        [point("lune", "build", 60.0)]
+    );
+
+    drop(gauges);
+    exporter.reset();
+    meters.force_flush().unwrap();
+    for exported in exporter.get_finished_metrics().unwrap() {
+        assert_eq!(f64_gauge_points(&exported, features::delivery::JOB_QUEUED_OLDEST), []);
+    }
+}
+
 #[tokio::test]
 async fn worker_headroom_and_job_size_metrics_use_bounded_labels_and_omit_stale() {
     let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();

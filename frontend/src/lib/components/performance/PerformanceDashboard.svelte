@@ -7,7 +7,7 @@
     Button,
     DataTable,
     SectionHeading,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     type DataTableColumns,
@@ -392,7 +392,7 @@
       {#if activeCheck !== null}
         <label class="flex items-center gap-2 text-xs text-fg-secondary">
           <span class="font-mono uppercase tracking-wider text-fg-muted">check</span>
-          <SelectField
+          <SelectInput
             aria-label="Check"
             size="sm"
             class="font-mono"
@@ -404,7 +404,7 @@
                 {check.checkName} ({index + 1} of {perf.checkDurationSeries.length})
               </option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
       {/if}
     </div>

@@ -135,6 +135,115 @@ describe("runs helpers", () => {
     assert.throws(() => runsLib.formatWorkerLabel("", names), /Invariant violation/);
   });
 
+  it("formats plain-language measured and expected sizing and omits unknown fields", () => {
+    assert.equal(runsLib.formatJobMeasuredSize(null), null);
+    assert.equal(
+      runsLib.formatJobMeasuredSize({
+        peakMemoryMib: 2048,
+        cpuTimeMs: null,
+        cpuCoresMillicores: 1000,
+        wallTimeMs: "35000",
+      }),
+      "2.0 GiB peak memory, 1.0 core, 35.0s wall time",
+    );
+    assert.equal(
+      runsLib.formatJobMeasuredSummary({
+        peakMemoryMib: 1536,
+        cpuTimeMs: "70000",
+        cpuCoresMillicores: 2000,
+        wallTimeMs: "35000",
+      }),
+      "1.5 GiB peak memory, 2.0 cores",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 2048,
+        coresMillicores: 2500,
+        memorySampleCount: 12,
+        coresSampleCount: 12,
+        memorySource: "measured",
+        coresSource: "measured",
+      }),
+      "2.0 GiB memory, 2.5 cores (90th percentile from 12 runs)",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 1024,
+        coresMillicores: 1000,
+        memorySampleCount: 1,
+        coresSampleCount: 0,
+        memorySource: "measured",
+        coresSource: "default",
+      }),
+      "1.0 GiB memory (90th percentile from 1 run), 1.0 core (default estimate)",
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSize({
+        memoryMib: 0,
+        coresMillicores: 0,
+        memorySampleCount: 0,
+        coresSampleCount: 0,
+        memorySource: "unknown",
+        coresSource: "unknown",
+      }),
+      null,
+    );
+    assert.equal(
+      runsLib.formatJobExpectedSummary({
+        memoryMib: 2048,
+        coresMillicores: 2500,
+        memorySampleCount: 12,
+        coresSampleCount: 12,
+        memorySource: "measured",
+        coresSource: "measured",
+      }),
+      "2.0 GiB memory, 2.5 cores",
+    );
+  });
+
+  it("classifies held, released, and gated wait reasons for banners and indicators", () => {
+    const baseJob = {
+      id: "1",
+      name: "clippy",
+      kind: "step",
+      state: "queued",
+      attempt: 1,
+      maxAttempts: 1,
+      workerId: null,
+      exitCode: null,
+      summary: null,
+      leaseExpiresAt: null,
+      createdAt: null,
+      updatedAt: null,
+      startedAt: null,
+      finishedAt: null,
+      dependsOn: [],
+    };
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "held from macbook for 2 more min" }]),
+      "Job clippy is held from a worker",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "released by macbook: owner active" }]),
+      "Job clippy was released back to the queue",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([{ ...baseJob, waitReason: "waiting for macbook: disk full" }]),
+      "Job clippy is waiting for a gated worker",
+    );
+    assert.equal(
+      runsLib.waitBannerTitle([
+        { ...baseJob, waitReason: "held from macbook for 2 more min" },
+        { ...baseJob, id: "2", name: "test", waitReason: "released by macbook: owner active" },
+      ]),
+      "2 queued jobs are waiting for a worker",
+    );
+    assert.throws(() => runsLib.waitBannerTitle([]), /Invariant violation/);
+    assert.equal(runsLib.jobWaitLabel("held from macbook"), "Held from worker");
+    assert.equal(runsLib.jobWaitLabel("released by macbook: busy"), "Released back to queue");
+    assert.equal(runsLib.jobWaitLabel("waiting for macbook: idle"), "Waiting for gated worker");
+  });
+
   it("formats compact priority badges and ranks", () => {
     const badge = (/** @type {import("../src/lib/runs").RunPriority | null} */ priority) =>
       runsLib.runPriorityBadge({ priority, trigger: "manual" });

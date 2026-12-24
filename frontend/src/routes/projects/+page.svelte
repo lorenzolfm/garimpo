@@ -9,6 +9,8 @@
   import {
     AlertBanner,
     Button,
+    CheckboxInput,
+    ChoiceInput,
     CopyButton,
     LiveRefreshControl,
     PageHeader,
@@ -782,68 +784,58 @@
             size="sm"
             mono
           />
-          <label class="flex items-center gap-2 text-xs text-fg-secondary sm:col-span-2">
-            <input
-              type="checkbox"
-              name="private"
-              bind:checked={isPrivateValue}
-              class="accent-accent"
-            />
-            Private repository
-          </label>
+          <CheckboxInput
+            id="project-private"
+            name="private"
+            label="Private repository"
+            description="Require manual repository ID lookup for private GitHub repositories."
+            bind:checked={isPrivateValue}
+            class="sm:col-span-2"
+          />
         </div>
 
         <fieldset class="space-y-2">
           <legend class="text-xs text-fg-secondary">Mode</legend>
           <div class="grid gap-3 sm:grid-cols-2">
-            <label
-              class={`cursor-pointer rounded-card border p-3 transition-colors
-                      focus-within:outline-2 focus-within:outline-accent ${
-                        modeValue === "gate"
-                          ? "border-accent/70 bg-accent/10"
-                          : "border-border-subtle bg-canvas hover:border-border-default " +
-                            "hover:bg-surface-subtle"
-                      }`}
+            <ChoiceInput
+              layout="card"
+              name="mode"
+              value="gate"
+              checked={modeValue === "gate"}
+              onchange={() => (modeValue = "gate")}
             >
-              <input type="radio" name="mode" value="gate" bind:group={modeValue} class="sr-only" />
               <span
-                class={`block font-mono text-xs font-semibold ${
-                  modeValue === "gate" ? "text-accent" : "text-fg-primary"
-                }`}
+                class={[
+                  "block font-mono text-xs font-semibold",
+                  modeValue === "gate" ? "text-accent" : "text-fg-primary",
+                ]}
               >
                 Gate (default)
               </span>
               <span class="mt-1 block text-xs text-fg-secondary">
                 Blocks PR checks and gets priority worker leases.
               </span>
-            </label>
-            <label
-              class={`cursor-pointer rounded-card border p-3 transition-colors
-                      focus-within:outline-2 focus-within:outline-accent ${
-                        modeValue === "shadow"
-                          ? "border-status-info-border bg-status-info-bg"
-                          : "border-border-subtle bg-canvas hover:border-border-default " +
-                            "hover:bg-surface-subtle"
-                      }`}
+            </ChoiceInput>
+            <ChoiceInput
+              layout="card"
+              tone="info"
+              name="mode"
+              value="shadow"
+              checked={modeValue === "shadow"}
+              onchange={() => (modeValue = "shadow")}
             >
-              <input
-                type="radio"
-                name="mode"
-                value="shadow"
-                bind:group={modeValue}
-                class="sr-only"
-              />
               <span
-                class={`block font-mono text-xs font-semibold ${
-                  modeValue === "shadow" ? "text-status-info-text" : "text-fg-primary"
-                }`}
+                class={[
+                  "block font-mono text-xs font-semibold",
+                  modeValue === "shadow" ? "text-status-info-text" : "text-fg-primary",
+                ]}
               >
                 Shadow
               </span>
               <span class="mt-1 block text-xs text-fg-secondary">
                 Posts neutral checks immediately and yields worker priority.
               </span>
-            </label>
+            </ChoiceInput>
           </div>
         </fieldset>
 

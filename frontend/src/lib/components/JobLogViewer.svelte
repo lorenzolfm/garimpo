@@ -599,9 +599,6 @@
     if (shown.state !== "queued") {
       return "No output yet.";
     }
-    if (shown.waitReason && shown.waitReason.trim().length > 0) {
-      return shown.waitReason;
-    }
     return shown.waitsForDeployWorker ? "Waiting for a deploy worker…" : "Waiting for a worker…";
   }
 

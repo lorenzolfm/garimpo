@@ -258,21 +258,31 @@ describe("AlertBanner", () => {
 });
 
 describe("CopyButton", () => {
-  it("renders an accessible button and persistent sr-only polite live region", () => {
+  it("composes Button with additive classes, variant/size props, and aria-label", () => {
     const { body } = render(CopyButton, {
       props: {
         value: "SECRET",
         label: "Copy secret",
+        ariaLabels: {
+          idle: "Copy TOTP secret",
+          copied: "Copied TOTP secret",
+          failed: "Copy failed for TOTP secret",
+        },
         statusMessage: "Secret key copied",
-        class: "text-xs text-amber-400",
+        variant: "primary",
+        size: "md",
+        class: "font-mono",
       },
     });
     assertCopyButtonMarkup(body, "Copy secret");
-    assert.match(body, /<button type="button" class="text-xs text-amber-400">/);
-    assert.doesNotMatch(body, /bg-surface-subtle/);
+    assert.match(body, /aria-label="Copy TOTP secret"/);
+    assert.match(body, /bg-accent/);
+    assert.match(body, /px-4 py-2\.5 text-sm/);
+    assert.match(body, /font-mono/);
+    assert.match(body, /rounded-control/);
   });
 
-  it("applies compact secondary default button styles when class is omitted", () => {
+  it("applies secondary sm Button defaults when optional props are omitted", () => {
     const { body } = render(CopyButton, {
       props: {
         value: "del_123",
@@ -283,7 +293,39 @@ describe("CopyButton", () => {
     assert.match(body, /border-border-default/);
     assert.match(body, /bg-surface-subtle/);
     assert.match(body, /hover:bg-surface-elevated/);
+    assert.match(body, /px-3\.5 py-1\.5 text-xs/);
     assert.match(body, /rounded-control/);
+  });
+
+  it("supports lazy value functions on CopyButtonController", async () => {
+    /** @type {string[]} */
+    const writes = [];
+    /** @type {import("../src/lib/copy-button").CopyButtonState[]} */
+    const states = [];
+    /** @type {unknown[]} */
+    const errors = [];
+    const controller = copyButton.createCopyButtonController({
+      writeText: async (text) => {
+        writes.push(text);
+      },
+      flushTick: async () => {},
+      scheduleTimeout: () => 1,
+      clearScheduledTimeout: () => {},
+      onStateChange: (next) => states.push(next),
+      onError: (err) => errors.push(err),
+    });
+
+    await controller.copy(() => "line-1\nline-2");
+    assert.deepEqual(writes, ["line-1\nline-2"]);
+    assert.deepEqual(states, ["copied"]);
+    assert.deepEqual(errors, []);
+
+    await controller.copy(() => {
+      throw new Error("getter boom");
+    });
+    assert.equal(controller.getState(), "failed");
+    assert.equal(errors.length, 1);
+    controller.dispose();
   });
 
   it("rejects blank accessible labels and live-region messages", () => {
@@ -526,6 +568,12 @@ describe("CopyButton state machine and async controller", () => {
       {
         name: "empty value",
         value: "",
+        writeText: () => Promise.resolve(),
+        error: /Cannot copy an empty value/,
+      },
+      {
+        name: "empty lazy value",
+        value: () => "",
         writeText: () => Promise.resolve(),
         error: /Cannot copy an empty value/,
       },

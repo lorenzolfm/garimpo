@@ -306,6 +306,8 @@ pub enum TestSignal {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MetricEvidence {
     pub(crate) datasource_uid: String,
+    #[serde(default, skip_serializing_if = "crate::config::QueryLanguage::is_promql")]
+    pub(crate) language: crate::config::QueryLanguage,
     pub(crate) query: String,
     pub(crate) value: f64,
     pub(crate) comparison: crate::config::Comparison,
@@ -321,6 +323,11 @@ impl MetricEvidence {
     #[must_use]
     pub fn datasource_uid(&self) -> &str {
         &self.datasource_uid
+    }
+
+    #[must_use]
+    pub const fn language(&self) -> crate::config::QueryLanguage {
+        self.language
     }
 
     #[must_use]

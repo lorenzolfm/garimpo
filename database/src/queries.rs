@@ -23,6 +23,7 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;
+pub mod delivery;
 pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
@@ -195,6 +196,14 @@ pub(crate) mod sql_functions {
             owner: crate::schema::sql_types::GithubLogin,
             repo: crate::schema::sql_types::GithubRepoName,
         ) -> diesel::sql_types::Text;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "concat"]
+        fn branch_ref_name(
+            prefix: diesel::sql_types::Text,
+            branch: crate::schema::sql_types::NonEmptyText,
+        ) -> crate::schema::sql_types::GitRefName;
     }
 
     diesel::define_sql_function! {

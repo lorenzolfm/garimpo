@@ -5,7 +5,10 @@ export const COPY_FEEDBACK_DURATION_MS = 2_000;
 
 export type CopyButtonState = "idle" | "copied" | "failed";
 
-export type CopyButtonIdleVariant = Extract<ButtonVariant, "primary" | "secondary">;
+export type CopyButtonIdleVariant = Extract<
+  ButtonVariant,
+  "primary" | "secondary" | "success" | "warning"
+>;
 
 export type CopyButtonAriaLabels = Readonly<Record<CopyButtonState, string>>;
 
@@ -38,7 +41,7 @@ export interface CopyButtonControllerOptions<TTimer> {
 }
 
 export interface CopyButtonController {
-  readonly copy: (value: string) => Promise<void>;
+  readonly copy: (value: string | (() => string)) => Promise<void>;
   readonly reset: () => void;
   readonly dispose: () => void;
   readonly getState: () => CopyButtonState;
@@ -100,7 +103,7 @@ export function resolveCopyButtonVariant(
 
 function startClipboardWrite(
   writeText: ((text: string) => Promise<void>) | undefined,
-  text: string,
+  value: string | (() => string),
 ): Promise<ClipboardWriteOutcome> {
   if (writeText === undefined) {
     return Promise.resolve({
@@ -108,13 +111,14 @@ function startClipboardWrite(
       error: new Error("Clipboard API is unavailable in this browser context."),
     });
   }
-  if (text.length === 0) {
-    return Promise.resolve({
-      ok: false,
-      error: new Error("Cannot copy an empty value."),
-    });
-  }
   try {
+    const text = typeof value === "function" ? value() : value;
+    if (text.length === 0) {
+      return Promise.resolve({
+        ok: false,
+        error: new Error("Cannot copy an empty value."),
+      });
+    }
     return Promise.resolve(writeText(text)).then(
       () => ({ ok: true as const }),
       (error: unknown) => ({ ok: false as const, error }),
@@ -173,7 +177,7 @@ export function createCopyButtonController<TTimer>(
     state = "idle";
   }
 
-  async function copy(value: string): Promise<void> {
+  async function copy(value: string | (() => string)): Promise<void> {
     if (disposed) {
       return;
     }
