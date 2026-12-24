@@ -12,6 +12,7 @@
   import { trapDialogTabKey } from "$lib/focus-trap";
   import {
     defaultDispatchInputValues,
+    dispatchFailureMessage,
     formatDispatchInputLabel,
     isDispatchBranchSynced,
     mergeDispatchInputValues,
@@ -306,11 +307,8 @@
           pruneUnsetDispatchInputFormData(formData, specs);
           return async ({ result, update }) => {
             try {
-              if (result.type === "failure") {
-                submitProblem =
-                  typeof result.data?.problem === "string"
-                    ? result.data.problem
-                    : "The run could not be started. Please try again.";
+              if (result.type === "failure" || result.type === "error") {
+                submitProblem = dispatchFailureMessage(result);
                 return;
               }
               await update({ navigate: false });

@@ -98,6 +98,7 @@ export function domainProjectHeaderView(project: DomainProject): ProjectHeaderVi
     visibility: projectVisibility(project.visibility),
     mode: requireProjectMode(project.mode),
     enabled: project.enabled,
+    appVisible: project.installationId !== undefined && project.githubRepoId !== undefined,
     managedInGit: project.managedInGit,
     configSyncError: project.configSyncError ?? null,
     configSyncErrorAt: iso(project.configSyncErrorAt),

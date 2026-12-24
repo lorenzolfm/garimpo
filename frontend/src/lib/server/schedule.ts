@@ -67,7 +67,13 @@ import {
   schedules,
   unary,
 } from "$lib/server/grpc";
-import { enumName, iso, requireIso, workerStatusName } from "$lib/server/proto";
+import {
+  enumName,
+  iso,
+  requireIso,
+  workerBatchLaneView,
+  workerStatusName,
+} from "$lib/server/proto";
 
 const PROJECTS_PAGE_LIMIT = 100;
 const PROJECTS_MAX_PAGES = 20;
@@ -225,6 +231,7 @@ function workerOption(worker: Worker): WorkerOption {
     arch: enumName(WorkerArch, worker.arch),
     fuzzCapable: worker.capabilities?.fuzz ?? false,
     paused: worker.paused,
+    batchLane: workerBatchLaneView(worker),
   };
 }
 
@@ -624,12 +631,13 @@ export async function listCiSchedules(projectPublicId?: string): Promise<CiSched
   return response.schedules.map(ciScheduleView);
 }
 
-export async function listProjectMutationSchedules(
+export async function listProjectSchedulesByKind(
   projectPublicId: string,
+  kind: BatchKindName,
 ): Promise<ScheduleView[]> {
   invariant(
     isValidUuid(projectPublicId),
-    "listProjectMutationSchedules requires a valid project UUID",
+    "listProjectSchedulesByKind requires a valid project UUID",
   );
   const client = schedules();
   const response = await unary(client, client.listSchedules, {
@@ -642,7 +650,7 @@ export async function listProjectMutationSchedules(
       `ListSchedules returned ${response.schedules.length} schedules for limit ${SCHEDULES_LIMIT}`,
     );
   }
-  return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === "mutation");
+  return response.schedules.map(scheduleView).filter((schedule) => schedule.kind === kind);
 }
 
 async function listSlotsRange(

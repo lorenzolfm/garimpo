@@ -126,6 +126,7 @@ import {
   iso,
   projectMode,
   requireIso,
+  workerBatchLaneView,
   workerStatusName,
   type ProjectModeName,
 } from "$lib/server/proto";
@@ -815,6 +816,9 @@ function workerCapabilities(worker: Worker): string[] {
   if (worker.capabilities?.docker) {
     caps.push("docker");
   }
+  if (worker.capabilities?.fuzz) {
+    caps.push("fuzz");
+  }
   return caps;
 }
 
@@ -881,6 +885,7 @@ export function workerView(worker: Worker): WorkerView {
     memoryMib: worker.hardware?.memoryMib ?? 0,
     diskFreeMib: (worker.hardware?.diskFreeMib ?? 0n).toString(),
     capabilities: workerCapabilities(worker),
+    batchLane: workerBatchLaneView(worker),
     labels: worker.labels,
     maxConcurrency: worker.maxConcurrency,
     blockedCiSlots: worker.blockedCiSlots,
