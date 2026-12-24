@@ -578,7 +578,7 @@ describe("collapsible log groups", () => {
     const pages = new logPages.LogPages([{ stream: "stdout", text }]);
     pages.update();
     const limit = runLog.LOG_GROUP_DEPTH_MAX;
-    assert.equal([...pages.groupIds()].length, limit);
+    assert.equal([...pages.groups()].length, limit);
     assert.equal(pages.startGroups(1).length, limit);
     assert.equal(pages.enclosingGroupsForLine(depth + 1).length, limit);
     assert.equal(pages.group("group-1")?.hasError, true);
@@ -613,7 +613,7 @@ describe("collapsible log groups", () => {
     ];
     const pages = new logPages.LogPages(segments);
     assert.equal(pages.update().lastPage, 0);
-    assert.equal(pages.hasGroups(), true);
+    assert.deepEqual([...pages.groups()], [pages.group("group-1")]);
     assert.equal(pages.group("group-1")?.hasError, false);
     assert.equal(pages.group("group-1")?.lineCount, size - 1);
 

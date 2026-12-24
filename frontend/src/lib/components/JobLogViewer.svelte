@@ -85,6 +85,7 @@
     readonly depth: number;
     readonly children: PageNode[];
   };
+  type GroupExpansion = "none" | "expanded" | "collapsed" | "mixed";
   type PageNode = PageLineNode | PageGroupNode | { readonly kind: "end"; readonly line: LogLine };
 
   let pane = $state<HTMLElement | undefined>(undefined);
@@ -100,11 +101,7 @@
   const firstTimedAt = $derived(
     log?.segments.find((segment) => segment.receivedAt)?.receivedAt ?? null,
   );
-  const hasTimes = $derived(firstTimedAt !== null);
-  const showTimesColumn = $derived(showTimes && hasTimes);
-  const timeZoneSuffix = $derived(
-    formatTimeZoneSuffix(firstTimedAt ?? job.startedAt ?? new Date().toISOString(), $viewerZone),
-  );
+  const showTimesColumn = $derived(showTimes && firstTimedAt !== null);
   const pages = $derived(new LogPages(log?.segments ?? []));
   const summary = $derived.by(() => {
     const index = pages;
@@ -117,37 +114,18 @@
     void summary;
     return pages.read(pageIndex);
   });
-  const hasGroups = $derived.by(() => {
+  const groupExpansion = $derived.by<GroupExpansion>(() => {
     void summary;
-    return pages.hasGroups();
-  });
-  const groupExpansionState = $derived.by(() => {
-    void summary;
-    void overrideJobId;
-    void groupOverrides;
-    void selectedLines;
-    let allExpanded = true;
-    let allCollapsed = true;
-    let count = 0;
-    for (const id of pages.groupIds()) {
-      const group = pages.group(id);
-      if (group === undefined) {
-        continue;
+    let expansion: GroupExpansion = "none";
+    for (const group of pages.groups()) {
+      const current = isGroupExpanded(group) ? "expanded" : "collapsed";
+      if (expansion !== "none" && expansion !== current) {
+        return "mixed";
       }
-      count += 1;
-      if (isGroupExpanded(group)) {
-        allCollapsed = false;
-      } else {
-        allExpanded = false;
-      }
+      expansion = current;
     }
-    return {
-      allExpanded: count > 0 && allExpanded,
-      allCollapsed: count > 0 && allCollapsed,
-    };
+    return expansion;
   });
-  const allGroupsExpanded = $derived(groupExpansionState.allExpanded);
-  const allGroupsCollapsed = $derived(groupExpansionState.allCollapsed);
   const pageNodes = $derived.by<PageNode[]>(() => {
     void summary;
     const roots: PageNode[] = [];
@@ -350,8 +328,8 @@
 
   function setAllGroupsExpanded(expanded: boolean) {
     const next: Record<string, boolean> = {};
-    for (const id of pages.groupIds()) {
-      next[id] = expanded;
+    for (const group of pages.groups()) {
+      next[group.id] = expanded;
     }
     overrideJobId = job.id;
     groupOverrides = next;
@@ -644,10 +622,6 @@
     }
   }
 
-  function toggleShowTimes() {
-    showTimes = !showTimes;
-  }
-
   function rowGridClass(): string {
     return showTimesColumn
       ? "grid grid-cols-[var(--log-line-col)_minmax(0,1fr)] " +
@@ -668,7 +642,7 @@
 
   function lineLabel(line: LogLine): string {
     const label = `Line ${line.number} of ${job.name}`;
-    return showTimesColumn && line.receivedAt
+    return showTimesColumn && line.receivedAt !== undefined
       ? `${label}, ${logTimeLabel(line.receivedAt, job.startedAt, $viewerZone)}`
       : label;
   }
@@ -789,25 +763,28 @@
     </span>
   </div>
   <div class="flex flex-wrap items-center gap-2">
-    {#if hasTimes}
+    {#if firstTimedAt !== null}
       <Button
         type="button"
         variant="secondary"
         size="sm"
-        class={["min-h-9", showTimes && "border-accent/60 bg-surface-elevated text-accent"]}
+        class="min-h-9 aria-pressed:border-accent/60 aria-pressed:bg-surface-elevated
+               aria-pressed:text-accent"
         aria-pressed={showTimes}
-        onclick={toggleShowTimes}
+        onclick={() => (showTimes = !showTimes)}
       >
-        {showTimes ? `Hide times (${timeZoneSuffix})` : "Show times"}
+        {showTimes
+          ? `Hide times (${formatTimeZoneSuffix(firstTimedAt, $viewerZone)})`
+          : "Show times"}
       </Button>
     {/if}
-    {#if hasGroups}
+    {#if groupExpansion !== "none"}
       <Button
         type="button"
         variant="secondary"
         size="sm"
         class="min-h-9"
-        disabled={allGroupsExpanded}
+        disabled={groupExpansion === "expanded"}
         onclick={() => setAllGroupsExpanded(true)}
         aria-label={`Expand all log groups in ${job.name}`}
       >
@@ -818,7 +795,7 @@
         variant="secondary"
         size="sm"
         class="min-h-9"
-        disabled={allGroupsCollapsed}
+        disabled={groupExpansion === "collapsed"}
         onclick={() => setAllGroupsExpanded(false)}
         aria-label={`Collapse all log groups in ${job.name}`}
       >
@@ -854,20 +831,19 @@
 {#snippet lineTimeCell(
   receivedAt: string | undefined,
   isGroupHeader: boolean,
-)}{#if showTimesColumn}{#if receivedAt}{@const fullUtc = utcFullTitle(receivedAt)}<time
-        datetime={receivedAt}
-        title={fullUtc}
-        aria-label={fullUtc}
-        class={isGroupHeader
-          ? "col-start-2 row-start-1 pt-1 text-[11px] leading-tight text-fg-muted " +
-            "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
-            "sm:pt-0 sm:text-left sm:text-xs sm:leading-relaxed"
-          : "col-start-2 row-start-1 mb-0.5 text-[11px] leading-tight text-fg-muted " +
-            "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
-            "sm:mb-0 sm:text-left sm:text-xs sm:leading-relaxed"}
-        >{compactLogTimeLabel(receivedAt, job.startedAt, $viewerZone)}</time
-      >{:else}<span aria-hidden="true" class="hidden sm:col-start-1 sm:row-start-1 sm:block"
-      ></span>{/if}{/if}{/snippet}
+)}{#if showTimesColumn && receivedAt !== undefined}<time
+      datetime={receivedAt}
+      title={utcFullTitle(receivedAt)}
+      aria-hidden="true"
+      class={isGroupHeader
+        ? "col-start-2 row-start-1 pt-1 text-[11px] leading-tight text-fg-muted " +
+          "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
+          "sm:pt-0 sm:text-left sm:text-xs sm:leading-relaxed"
+        : "col-start-2 row-start-1 mb-0.5 text-[11px] leading-tight text-fg-muted " +
+          "tabular-nums whitespace-nowrap select-none sm:col-start-1 sm:row-start-1 " +
+          "sm:mb-0 sm:text-left sm:text-xs sm:leading-relaxed"}
+      >{compactLogTimeLabel(receivedAt, job.startedAt, $viewerZone)}</time
+    >{/if}{/snippet}
 
 {#snippet lineRuns(runs: readonly StyledRun[], matches: readonly LineMatch[] | undefined)}
   {#if matches === undefined || matches.length === 0}
@@ -902,7 +878,9 @@
       ></span>{:else if node.kind === "line"}{@const line = node.line}{@const key =
         nodeKey(node)}{@const badge = segmentStreamBadge(lines, node.index)}{@const isActive =
         isLineSelected(selectedLines, job.id, line.number)}{@const runs =
-        pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(node.index)}<span
+        pageRuns[node.index]}{@const lineMatches = highlights?.matchesByLine.get(
+        node.index,
+      )}{@const hasTime = line.receivedAt !== undefined}<span
         id={`job-${job.id}-L${line.number}`}
         data-line-number={line.number}
         data-error-line={line.isError ? "true" : undefined}
@@ -917,13 +895,14 @@
           data-log-nav="true"
           onfocus={() => setFocusedNavKey(key)}
           onkeydown={onLineKeydown}
-          class={gutterClass(isActive, Boolean(line.receivedAt))}>{line.number}</a
+          class={gutterClass(isActive, hasTime)}>{line.number}</a
         ><span
           style={groupDepthStyle(node.depth > 1 ? node.depth - 1 : 0)}
-          class={node.depth > 0
-            ? `${contentPlacementClass(Boolean(line.receivedAt))} ${streamClass(line.stream)} ` +
-              "border-l border-border-default pl-3"
-            : `${contentPlacementClass(Boolean(line.receivedAt))} ${streamClass(line.stream)}`}
+          class={[
+            contentPlacementClass(hasTime),
+            streamClass(line.stream),
+            node.depth > 0 && "border-l border-border-default pl-3",
+          ]}
           >{#if badge}<span class={streamBadgeClass(badge.stream)}>{badge.label}</span
             >{" "}{/if}{#if runs.length === 0}&nbsp;{:else}{@render lineRuns(
               runs,

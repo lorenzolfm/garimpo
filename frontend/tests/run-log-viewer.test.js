@@ -653,10 +653,10 @@ cargo check -p worker -pshared
     assert.match(body, /sm:grid-cols-\[17ch_var\(--log-line-col\)_minmax\(0,1fr\)\]/);
     assert.match(body, />19:05:16 \+12\.3s<\/time>/);
     assert.match(body, /title="2026-12-13 19:05:16\.345 UTC"/);
-    assert.match(body, /aria-label="2026-12-13 19:05:16\.345 UTC"/);
+    assert.match(body, /<time\b[^>]*aria-hidden="true"/);
+    assert.doesNotMatch(body, /<time\b[^>]*aria-label=/);
     assert.match(body, /col-start-2 row-start-1/);
     assert.match(body, /data-group-continuation="true"/);
-    assert.match(body, /hidden sm:col-start-1 sm:row-start-1 sm:block/);
     assert.equal((body.match(/tabindex="0"/g) ?? []).length, 2);
   });
 
@@ -828,8 +828,6 @@ describe("log keyboard navigation", () => {
     const t1 = "2026-12-13T19:05:06.000Z";
     const t2 = "2026-12-13T19:05:07.500Z";
     const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
-    const spacer =
-      /<span aria-hidden="true" class="hidden sm:col-start-1 sm:row-start-1 sm:block"><\/span>/;
 
     const mixed = stripComments(
       render(viewer, {
@@ -855,7 +853,7 @@ describe("log keyboard navigation", () => {
     assert.match(mixed, />19:05:06 \+2\.0s<\/time>/);
     assert.match(mixed, /aria-label="Line 1 of build-and-test, 19:05:06\.000 UTC \+2\.000s"/);
     assert.match(mixed, /aria-label="Line 2 of build-and-test"/);
-    assert.match(mixed, new RegExp(`${spacer.source}<a\\b[^>]*>2<\\/a>`));
+    assert.match(mixed, /<a\b[^>]*\bsm:col-start-2 sm:row-start-1\b[^>]*>2<\/a>/);
 
     const continuedText = `::group::Compile workspace\n${"compiling crate\n".repeat(999)}`;
     const continued = stripComments(
@@ -882,7 +880,7 @@ describe("log keyboard navigation", () => {
       }).body,
     );
     assert.match(continued, /data-group-continuation="true"/);
-    assert.match(continued, new RegExp(`${spacer.source}<span\\b[^>]*>…<\\/span>`));
+    assert.match(continued, /<span\b[^>]*\bsm:col-start-2 sm:row-start-1\b[^>]*>…<\/span>/);
     assert.match(continued, />19:05:07 \+3\.5s<\/time>/);
 
     const untimed = render(viewer, {

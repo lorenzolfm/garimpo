@@ -311,11 +311,16 @@ export function indexLogLines(segments: readonly LogSegment[], lineOffset = 0): 
   return lines;
 }
 
-export function logTimeLabel(receivedAt: string, startedAt: string | null, zone: string): string {
-  const clock = formatTimestamp(receivedAt, zone, "log");
-  if (startedAt === null) return clock;
+function elapsedSuffix(receivedAt: string, startedAt: string | null, digits: 1 | 3): string {
+  if (startedAt === null) {
+    return "";
+  }
   const elapsed = Date.parse(receivedAt) - Date.parse(startedAt);
-  return elapsed < 0 ? clock : `${clock} +${(elapsed / 1000).toFixed(3)}s`;
+  return elapsed >= 0 ? ` +${(elapsed / 1000).toFixed(digits)}s` : "";
+}
+
+export function logTimeLabel(receivedAt: string, startedAt: string | null, zone: string): string {
+  return formatTimestamp(receivedAt, zone, "log") + elapsedSuffix(receivedAt, startedAt, 3);
 }
 
 export function compactLogTimeLabel(
@@ -323,15 +328,7 @@ export function compactLogTimeLabel(
   startedAt: string | null,
   zone: string,
 ): string {
-  const clock = formatTimestamp(receivedAt, zone, "clock");
-  if (startedAt === null) {
-    return clock;
-  }
-  const elapsed = Date.parse(receivedAt) - Date.parse(startedAt);
-  if (!Number.isFinite(elapsed) || elapsed < 0) {
-    return clock;
-  }
-  return `${clock} +${(elapsed / 1000).toFixed(1)}s`;
+  return formatTimestamp(receivedAt, zone, "clock") + elapsedSuffix(receivedAt, startedAt, 1);
 }
 
 export function findFirstErrorLine(lines: readonly LogLine[]): LogLine | null {
