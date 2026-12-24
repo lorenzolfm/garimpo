@@ -331,7 +331,7 @@ describe("learning", () => {
     const body = await read();
     assert.match(body, /25%/);
     assert.match(body, />2 h</);
-    assert.match(body, /metric[^<]*· shop/);
+    assert.match(body, /metric · <a[^>]*href="\/projects\/shop"[^>]*>shop<\/a>/);
     assert.match(body, /Grade raised by a person<\/dt> <dd[^>]*>6</);
     assert.match(body, /Grade lowered by a person<\/dt> <dd[^>]*>7</);
     assert.match(body, /2 up, 1 down/);
