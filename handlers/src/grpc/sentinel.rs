@@ -338,7 +338,47 @@ fn parse_mute_reason(raw: &str) -> Result<database::types::NonEmptyText, tonic::
         .map_err(|error| tonic::Status::invalid_argument(format!("reason: {error}")))
 }
 
-fn parse_snooze(hours: u32) -> Result<time::Duration, tonic::Status> {
+pub(super) fn not_configured() -> tonic::Status {
+    tonic::Status::failed_precondition("sentinel is not configured")
+}
+
+pub(super) fn queued(
+    outcome: features::sentinel::FileIssueOutcome,
+) -> Result<
+    (
+        Box<database::queries::sentinel::SentinelFinding>,
+        database::queries::sentinel::SentinelAction,
+    ),
+    tonic::Status,
+> {
+    match outcome {
+        features::sentinel::FileIssueOutcome::Queued { finding, action }
+        | features::sentinel::FileIssueOutcome::AlreadyQueued { finding, action } => {
+            Ok((finding, action))
+        },
+        features::sentinel::FileIssueOutcome::AlreadyOpen(_) => {
+            Err(tonic::Status::already_exists("finding already has an open issue"))
+        },
+        features::sentinel::FileIssueOutcome::Muted(_) => {
+            Err(tonic::Status::failed_precondition("finding is muted"))
+        },
+        features::sentinel::FileIssueOutcome::Paused => {
+            Err(tonic::Status::failed_precondition("sentinel is paused"))
+        },
+        features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
+            Err(tonic::Status::aborted("the suggestion changed: read it again"))
+        },
+        features::sentinel::FileIssueOutcome::CorruptEvidence(error) => {
+            tracing::error!(%error, "stored sentinel evidence could not be decoded");
+            Err(tonic::Status::internal("stored finding evidence is invalid"))
+        },
+        features::sentinel::FileIssueOutcome::NotFound => {
+            Err(tonic::Status::not_found("finding not found"))
+        },
+    }
+}
+
+pub(super) fn parse_snooze(hours: u32) -> Result<time::Duration, tonic::Status> {
     let max = features::sentinel::suggestions::SNOOZE_MAX;
     let length = time::Duration::hours(i64::from(hours));
     if !length.is_positive() || length > max {
@@ -390,6 +430,11 @@ const fn proto_regrades(regrades: sentinel::learn::Regrades) -> crate::proto::Se
     crate::proto::SentinelRegrades { up: regrades.up, down: regrades.down }
 }
 
+const fn proto_opinions(opinions: sentinel::learn::Opinions) -> crate::proto::SentinelOpinions {
+    let sentinel::learn::Opinions { useful, not_worth_it, expected, wrong } = opinions;
+    crate::proto::SentinelOpinions { useful, not_worth_it, expected, wrong }
+}
+
 fn proto_scorecard(scorecard: sentinel::learn::Scorecard) -> crate::proto::SentinelScorecard {
     let sentinel::learn::Fixes { gone, reduced, unchanged, too_early, unknown } = scorecard.fixes;
     crate::proto::SentinelScorecard {
@@ -397,6 +442,7 @@ fn proto_scorecard(scorecard: sentinel::learn::Scorecard) -> crate::proto::Senti
         until: Some(proto_timestamp(scorecard.until)),
         total: Some(proto_tallies(scorecard.total, scorecard.minutes_to_action)),
         regrades: Some(proto_regrades(scorecard.regrades)),
+        opinions: Some(proto_opinions(scorecard.opinions)),
         fixes: Some(crate::proto::SentinelFixes { gone, reduced, unchanged, too_early, unknown }),
         probes: scorecard
             .probes
@@ -407,6 +453,7 @@ fn proto_scorecard(scorecard: sentinel::learn::Scorecard) -> crate::proto::Senti
                 kind: proto_probe_kind(features::sentinel::to_db_kind(score.kind)),
                 tallies: Some(proto_tallies(score.tallies, score.minutes_to_action)),
                 regrades: Some(proto_regrades(score.regrades)),
+                opinions: Some(proto_opinions(score.opinions)),
             })
             .collect(),
     }
@@ -667,7 +714,7 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
         request: tonic::Request<crate::grpc::whole::public::FileIssueRequest>,
     ) -> Result<tonic::Response<crate::proto::FileIssueResponse>, tonic::Status> {
         let Some(config) = self.state.sentinel_config.as_ref() else {
-            return Err(tonic::Status::failed_precondition("sentinel is not configured"));
+            return Err(not_configured());
         };
         let request = request.into_inner();
         let fingerprint = parse_fingerprint(request.fingerprint)?;
@@ -677,38 +724,16 @@ impl crate::grpc::whole::public::SentinelService for Sentinel {
             std::sync::Arc::clone(config),
             fingerprint,
             features::sentinel::suggestions::FilingRequest::Shown(shown),
+            None,
         )
         .await
         .map_err(|error| crate::grpc::database_status(&error))?;
         let grafana_url = config.policy().grafana_url();
-        match outcome {
-            features::sentinel::FileIssueOutcome::Queued { finding, action }
-            | features::sentinel::FileIssueOutcome::AlreadyQueued { finding, action } => {
-                Ok(tonic::Response::new(crate::proto::FileIssueResponse {
-                    finding: Some(proto_finding(&finding, grafana_url)),
-                    action: Some(proto_action(&action)),
-                }))
-            },
-            features::sentinel::FileIssueOutcome::AlreadyOpen(_) => {
-                Err(tonic::Status::already_exists("finding already has an open issue"))
-            },
-            features::sentinel::FileIssueOutcome::Muted(_) => {
-                Err(tonic::Status::failed_precondition("finding is muted"))
-            },
-            features::sentinel::FileIssueOutcome::Paused => {
-                Err(tonic::Status::failed_precondition("sentinel is paused"))
-            },
-            features::sentinel::FileIssueOutcome::SuggestionChanged(_) => {
-                Err(tonic::Status::aborted("the suggestion changed: read it again"))
-            },
-            features::sentinel::FileIssueOutcome::CorruptEvidence(error) => {
-                tracing::error!(%error, "stored sentinel evidence could not be decoded");
-                Err(tonic::Status::internal("stored finding evidence is invalid"))
-            },
-            features::sentinel::FileIssueOutcome::NotFound => {
-                Err(tonic::Status::not_found("finding not found"))
-            },
-        }
+        let (finding, action) = queued(outcome)?;
+        Ok(tonic::Response::new(crate::proto::FileIssueResponse {
+            finding: Some(proto_finding(&finding, grafana_url)),
+            action: Some(proto_action(&action)),
+        }))
     }
 
     async fn mute(

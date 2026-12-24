@@ -1138,10 +1138,12 @@ default_labels = [\"nix\", \"homelab-2\"]
         assert!(!elo_after.enabled);
         assert!(elo_after.managed_in_git);
 
-        let got_run =
-            database::within(database::Budget::of(1), features::ci_runs::get_run(&pool, run_id))
-                .await
-                .unwrap();
+        let got_run = Box::pin(database::within(
+            database::Budget::of(1),
+            features::ci_runs::get_run(&pool, run_id),
+        ))
+        .await
+        .unwrap();
         assert!(matches!(got_run, features::ci_runs::GetRunOutcome::Found(_)));
 
         let _ = std::fs::remove_file(&path);

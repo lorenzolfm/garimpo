@@ -1,4 +1,5 @@
 const NEXT_RUN_STEPS_MAX: u8 = 16;
+pub const TICK_TRANSACTIONS_MAX: u16 = 1 + database::queries::ci_schedules::CI_SCHEDULES_SCAN_MAX;
 
 type LocalTimes = std::collections::BTreeMap<
     (database::types::IanaTimeZone, time::OffsetDateTime),
@@ -215,14 +216,24 @@ pub struct CiScheduleTickSummary {
     pub skipped_invalid: usize,
 }
 
+enum DispatchOutcome {
+    NotClaimed,
+    ProjectDisabled {
+        project_slug: database::types::ProjectSlug,
+    },
+    NoHeadSha {
+        project_slug: database::types::ProjectSlug,
+    },
+    Answered {
+        project_slug: database::types::ProjectSlug,
+        answer: database::queries::ci_runs::CreateRunOutcome,
+    },
+}
+
 pub async fn tick_ci_schedules(
     pool: &database::Pool,
 ) -> Result<CiScheduleTickSummary, database::Error> {
-    pool.write(async move |connection| {
-        let now = connection.now().get();
-        tick_ci_schedules_at_in_tx(connection, now).await
-    })
-    .await
+    tick_ci_schedules_at(pool, pool.now().get()).await
 }
 
 fn truncate_to_utc_minute(at: time::OffsetDateTime) -> time::OffsetDateTime {
@@ -232,20 +243,22 @@ fn truncate_to_utc_minute(at: time::OffsetDateTime) -> time::OffsetDateTime {
         .unwrap_or_else(|_| unreachable!("0 seconds and 0 nanoseconds are always valid"))
 }
 
-pub(crate) async fn tick_ci_schedules_at_in_tx(
-    connection: &mut database::WriteConnection<'_>,
+async fn tick_ci_schedules_at(
+    pool: &database::Pool,
     at: time::OffsetDateTime,
 ) -> Result<CiScheduleTickSummary, database::Error> {
     let current_minute = truncate_to_utc_minute(at);
-    let candidates =
-        database::queries::ci_schedules::list_due_candidates(connection, current_minute).await?;
-    let mut summary = CiScheduleTickSummary::default();
-    let actor = crate::schedules::SCHEDULED_ACTOR
-        .parse::<database::types::GithubActor>()
-        .unwrap_or_else(|_| unreachable!("SCHEDULED_ACTOR is a valid GithubActor"));
-    let mut local_times = LocalTimes::new();
+    let candidates = pool
+        .read(async move |connection| {
+            database::queries::ci_schedules::list_due_candidates(connection, current_minute).await
+        })
+        .await?;
 
-    for schedule in candidates {
+    let mut summary = CiScheduleTickSummary::default();
+    let mut due_schedules = Vec::new();
+    for database::queries::ci_schedules::DueCiScheduleCandidate { schedule, local_now } in
+        candidates
+    {
         summary.checked += 1;
         let Ok(parsed_cron) = project_config::CronExpression::parse(&schedule.cron_expression)
         else {
@@ -259,8 +272,6 @@ pub(crate) async fn tick_ci_schedules_at_in_tx(
             continue;
         };
 
-        let local_now =
-            local_time(connection, &schedule.time_zone, current_minute, &mut local_times).await?;
         let due = parsed_cron.matches(
             local_now.minute(),
             local_now.hour(),
@@ -268,76 +279,129 @@ pub(crate) async fn tick_ci_schedules_at_in_tx(
             u8::from(local_now.month()),
             local_now.weekday().number_days_from_sunday(),
         );
-        if !due {
-            continue;
+        if due {
+            due_schedules.push(schedule);
         }
+    }
+    assert!(due_schedules.len() < usize::from(TICK_TRANSACTIONS_MAX));
 
-        let project =
-            database::queries::ci_projects::get_project(connection, schedule.project_id).await?;
+    let actor = crate::schedules::SCHEDULED_ACTOR
+        .parse::<database::types::GithubActor>()
+        .unwrap_or_else(|_| unreachable!("SCHEDULED_ACTOR is a valid GithubActor"));
+
+    let mut first_error = None;
+    for schedule in due_schedules {
+        match Box::pin(dispatch_due_schedule(pool, &schedule, current_minute, &actor)).await {
+            Ok(outcome) => record_dispatch_outcome(&mut summary, &schedule, &outcome),
+            Err(error) => {
+                tracing::warn!(
+                    schedule_id = *schedule.id,
+                    project_id = *schedule.project_id,
+                    %error,
+                    "failed to dispatch due CI schedule"
+                );
+                first_error.get_or_insert(error);
+            },
+        }
+    }
+
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(summary),
+    }
+}
+
+async fn dispatch_due_schedule(
+    pool: &database::Pool,
+    schedule: &database::queries::ci_schedules::CiScheduleRow,
+    current_minute: time::OffsetDateTime,
+    actor: &database::types::GithubActor,
+) -> Result<DispatchOutcome, database::Error> {
+    let schedule_id = schedule.id;
+    let project_id = schedule.project_id;
+    let ref_name = schedule.ref_name.clone();
+    let actor = actor.clone();
+    pool.write(async move |connection| {
+        let project = database::queries::ci_projects::get_project(connection, project_id).await?;
         if !project.enabled {
-            tracing::warn!(
-                schedule_id = *schedule.id,
-                project_id = *project.id,
-                project = project.slug.as_str(),
-                "skipping due CI schedule for disabled project"
-            );
-            summary.skipped_disabled += 1;
-            continue;
+            return Ok(DispatchOutcome::ProjectDisabled { project_slug: project.slug });
         }
 
-        let ref_name = schedule.ref_name;
         let Some(head_sha) =
             database::queries::ci_schedules::find_branch_head(connection, project.id, &ref_name)
                 .await?
         else {
-            tracing::warn!(
-                schedule_id = *schedule.id,
-                project_id = *project.id,
-                project = project.slug.as_str(),
-                ref_name = ref_name.as_str(),
-                "skipping due CI schedule without a resolved commit SHA"
-            );
-            summary.skipped_no_head_sha += 1;
-            continue;
+            return Ok(DispatchOutcome::NoHeadSha { project_slug: project.slug });
         };
 
         let claimed =
-            database::queries::ci_schedules::mark_fired(connection, schedule.id, current_minute)
+            database::queries::ci_schedules::mark_fired(connection, schedule_id, current_minute)
                 .await?;
         if !claimed {
-            continue;
+            return Ok(DispatchOutcome::NotClaimed);
         }
 
         let input = crate::github::ci_input(
             &project,
             database::queries::ci_runs::RunTrigger::Schedule { base_sha: None },
-            ref_name,
+            ref_name.clone(),
             head_sha,
             actor.clone(),
         );
-        let outcome = database::queries::ci_runs::create_run(connection, &input).await?;
-        match outcome {
+        let answer = database::queries::ci_runs::create_run(connection, &input).await?;
+        Ok(DispatchOutcome::Answered { project_slug: project.slug, answer })
+    })
+    .await
+}
+
+fn record_dispatch_outcome(
+    summary: &mut CiScheduleTickSummary,
+    schedule: &database::queries::ci_schedules::CiScheduleRow,
+    outcome: &DispatchOutcome,
+) {
+    match outcome {
+        DispatchOutcome::NotClaimed => {},
+        DispatchOutcome::ProjectDisabled { project_slug } => {
+            tracing::warn!(
+                schedule_id = *schedule.id,
+                project_id = *schedule.project_id,
+                project = project_slug.as_str(),
+                "skipping due CI schedule for disabled project"
+            );
+            summary.skipped_disabled += 1;
+        },
+        DispatchOutcome::NoHeadSha { project_slug } => {
+            tracing::warn!(
+                schedule_id = *schedule.id,
+                project_id = *schedule.project_id,
+                project = project_slug.as_str(),
+                ref_name = schedule.ref_name.as_str(),
+                "skipping due CI schedule without a resolved commit SHA"
+            );
+            summary.skipped_no_head_sha += 1;
+        },
+        DispatchOutcome::Answered { project_slug, answer } => match answer {
             database::queries::ci_runs::CreateRunOutcome::Created(created) => {
-                summary.triggered += 1;
                 tracing::info!(
                     schedule_id = *schedule.id,
                     schedule_name = schedule.name.as_deref().unwrap_or(""),
-                    project_id = *project.id,
-                    project = project.slug.as_str(),
+                    project_id = *schedule.project_id,
+                    project = project_slug.as_str(),
                     run_id = *created.run.id,
                     ref_name = created.run.ref_name.as_str(),
                     head_sha = created.run.head_sha.as_str(),
                     "dispatched scheduled CI run"
                 );
+                summary.triggered += 1;
             },
             database::queries::ci_runs::CreateRunOutcome::ProjectNotFound
             | database::queries::ci_runs::CreateRunOutcome::ProjectDisabled
             | database::queries::ci_runs::CreateRunOutcome::AppNotInstalled => {
                 tracing::warn!(
                     schedule_id = *schedule.id,
-                    project_id = *project.id,
-                    project = project.slug.as_str(),
-                    ?outcome,
+                    project_id = *schedule.project_id,
+                    project = project_slug.as_str(),
+                    outcome = ?answer,
                     "skipping due CI schedule because project cannot accept runs"
                 );
                 summary.skipped_disabled += 1;
@@ -346,17 +410,15 @@ pub(crate) async fn tick_ci_schedules_at_in_tx(
             | database::queries::ci_runs::CreateRunOutcome::InvalidDag => {
                 tracing::warn!(
                     schedule_id = *schedule.id,
-                    project_id = *project.id,
-                    project = project.slug.as_str(),
-                    ?outcome,
+                    project_id = *schedule.project_id,
+                    project = project_slug.as_str(),
+                    outcome = ?answer,
                     "skipping due CI schedule due to invalid run input"
                 );
                 summary.skipped_invalid += 1;
             },
-        }
+        },
     }
-
-    Ok(summary)
 }
 
 #[cfg(test)]
@@ -676,13 +738,8 @@ cron = "0 6 * * 1"
                 time::Date::from_calendar_date(2026, time::Month::December, 21).unwrap(),
                 time::Time::from_hms(6, 0, 17).unwrap(),
             );
-            let first_tick = pool
-                .write(async move |connection| {
-                    crate::ci_schedules::tick_ci_schedules_at_in_tx(connection, monday_0600_utc)
-                        .await
-                })
-                .await
-                .unwrap();
+            let first_tick =
+                crate::ci_schedules::tick_ci_schedules_at(&pool, monday_0600_utc).await.unwrap();
             assert_eq!(first_tick.triggered, 2);
             assert_eq!(first_tick.skipped_disabled, 1);
             assert_eq!(first_tick.skipped_no_head_sha, 1);
@@ -691,16 +748,10 @@ cron = "0 6 * * 1"
                 time::Date::from_calendar_date(2026, time::Month::December, 21).unwrap(),
                 time::Time::from_hms(6, 0, 49).unwrap(),
             );
-            let second_tick = pool
-                .write(async move |connection| {
-                    crate::ci_schedules::tick_ci_schedules_at_in_tx(
-                        connection,
-                        same_minute_second_tick,
-                    )
+            let second_tick =
+                crate::ci_schedules::tick_ci_schedules_at(&pool, same_minute_second_tick)
                     .await
-                })
-                .await
-                .unwrap();
+                    .unwrap();
             assert_eq!(second_tick.triggered, 0);
 
             let filters = database::queries::ci_runs::RunListFilters {
@@ -972,6 +1023,225 @@ cron = "0 5 * * *"
                     views.iter().find(|view| &*view.schedule.cron_expression == cron).unwrap();
                 assert_eq!(view.next_run_at, Some(expected), "{cron} after {at}");
             }
+        }))
+        .await;
+    }
+
+    #[derive(Clone, Default)]
+    struct TransactionCounts {
+        read: std::sync::Arc<std::sync::atomic::AtomicU32>,
+        write: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    }
+
+    impl TransactionCounts {
+        fn take(&self) -> (u32, u32) {
+            let order = std::sync::atomic::Ordering::Relaxed;
+            (self.read.swap(0, order), self.write.swap(0, order))
+        }
+    }
+
+    impl tracing::field::Visit for TransactionCounts {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "db.transaction.mode" {
+                let count = match value {
+                    "read" => &self.read,
+                    "write" => &self.write,
+                    other => panic!("a transaction of mode {other}"),
+                };
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+
+        fn record_debug(&mut self, _: &tracing::field::Field, _: &dyn std::fmt::Debug) {}
+    }
+
+    impl tracing::Subscriber for TransactionCounts {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.name() == "transaction"
+        }
+
+        fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            span.record(&mut self.clone());
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+        fn event(&self, _: &tracing::Event<'_>) {}
+
+        fn enter(&self, _: &tracing::span::Id) {}
+
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn an_idle_tick_runs_one_statement_in_one_read_transaction() {
+        let metrics = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
+        let reader = opentelemetry_sdk::metrics::PeriodicReader::builder(metrics.clone()).build();
+        let meters =
+            opentelemetry_sdk::metrics::SdkMeterProvider::builder().with_reader(reader).build();
+        opentelemetry::global::set_meter_provider(meters.clone());
+        let count_statements = || -> u64 {
+            meters.force_flush().unwrap();
+            let exported = metrics.get_finished_metrics().unwrap();
+            let last = exported.last().unwrap();
+            last.scope_metrics()
+                .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
+                .filter(|metric| metric.name() == "db.client.operation.duration")
+                .map(|metric| {
+                    let opentelemetry_sdk::metrics::data::AggregatedMetrics::F64(
+                        opentelemetry_sdk::metrics::data::MetricData::Histogram(histogram),
+                    ) = metric.data()
+                    else {
+                        panic!("db.client.operation.duration is a histogram");
+                    };
+                    histogram
+                        .data_points()
+                        .map(opentelemetry_sdk::metrics::data::HistogramDataPoint::count)
+                        .sum::<u64>()
+                })
+                .sum()
+        };
+
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        Box::pin(database::within(database::Budget::of(8), async {
+            let project = insert_project(&pool, "cron-idle", 9401, true).await;
+            let config = sample_config(
+                "cron-idle",
+                r#"
+[[triggers.schedules]]
+cron = "0 0 * * *"
+time_zone = "America/New_York"
+
+[[triggers.schedules]]
+cron = "0 12 * * *"
+time_zone = "Asia/Tokyo"
+
+[[triggers.schedules]]
+cron = "0 5 * * *"
+time_zone = "Europe/Berlin"
+"#,
+            );
+            assert!(matches!(
+                crate::projects::sync_config(&pool, project.slug.clone(), &config).await.unwrap(),
+                crate::projects::SyncProjectConfigOutcome::Synced { .. }
+            ));
+        }))
+        .await;
+
+        let transactions = TransactionCounts::default();
+        let _subscriber = tracing::subscriber::set_default(transactions.clone());
+        let statements_before = count_statements();
+        let summary = database::within(
+            database::Budget::of(1),
+            crate::ci_schedules::tick_ci_schedules_at(&pool, utc(2026, 12, 21, 6, 15)),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(count_statements() - statements_before, 1);
+        assert_eq!(transactions.take(), (1, 0));
+        assert_eq!(
+            summary,
+            crate::ci_schedules::CiScheduleTickSummary {
+                checked: 3,
+                ..crate::ci_schedules::CiScheduleTickSummary::default()
+            }
+        );
+    }
+
+    async fn scheduled_runs(
+        pool: &database::Pool,
+        project_id: database::types::ProjectId,
+    ) -> usize {
+        let filters = database::queries::ci_runs::RunListFilters {
+            project_id: Some(project_id),
+            trigger_event: Some(database::types::RunTriggerEvent::Schedule),
+            ..database::queries::ci_runs::RunListFilters::default()
+        };
+        let rows_max = std::num::NonZeroU16::new(10).unwrap();
+        crate::ci_runs::list_runs(pool, filters, None, rows_max).await.unwrap().rows().len()
+    }
+
+    #[tokio::test]
+    async fn a_conflict_or_an_error_on_one_schedule_leaves_the_others_dispatched() {
+        let test_db = database::testing::test_database().await;
+        let pool = test_pool(&test_db);
+        let (client, connection) =
+            tokio_postgres::connect(test_db.url(), tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+
+        Box::pin(database::within(database::Budget::of(64), async {
+            let first = insert_project(&pool, "iso-first", 9501, true).await.id;
+            let middle = insert_project(&pool, "iso-middle", 9502, true).await.id;
+            let last = insert_project(&pool, "iso-last", 9503, true).await.id;
+            let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+            for (project_id, slug) in
+                [(first, "iso-first"), (middle, "iso-middle"), (last, "iso-last")]
+            {
+                seed_branch_head(&pool, &client, project_id, "refs/heads/main", sha).await;
+                let config = sample_config(slug, "[[triggers.schedules]]\ncron = \"0 * * * *\"\n");
+                assert!(matches!(
+                    crate::projects::sync_config(&pool, slug.parse().unwrap(), &config)
+                        .await
+                        .unwrap(),
+                    crate::projects::SyncProjectConfigOutcome::Synced { .. }
+                ));
+            }
+
+            client
+                .batch_execute(&format!(
+                    "CREATE SEQUENCE middle_attempts;
+                     CREATE FUNCTION refuse_middle() RETURNS TRIGGER LANGUAGE plpgsql AS $$
+                     BEGIN
+                       IF nextval('middle_attempts') = 1 THEN
+                         RAISE EXCEPTION 'a conflict' USING ERRCODE = '40001';
+                       END IF;
+                       RETURN NEW;
+                     END
+                     $$;
+                     CREATE TRIGGER refuse_middle BEFORE INSERT ON runs FOR EACH ROW
+                       WHEN (NEW.project_id = {} AND NEW.trigger_event = 'schedule')
+                       EXECUTE FUNCTION refuse_middle();",
+                    *middle,
+                ))
+                .await
+                .unwrap();
+
+            let transactions = TransactionCounts::default();
+            let subscriber = tracing::subscriber::set_default(transactions.clone());
+            let conflicted =
+                crate::ci_schedules::tick_ci_schedules_at(&pool, utc(2026, 12, 21, 7, 0))
+                    .await
+                    .unwrap();
+            drop(subscriber);
+            assert_eq!(conflicted.triggered, 3);
+            assert_eq!(transactions.take(), (1, 4), "only the refused schedule runs again");
+            for project_id in [first, middle, last] {
+                assert_eq!(scheduled_runs(&pool, project_id).await, 1);
+            }
+
+            client
+                .batch_execute(
+                    "CREATE OR REPLACE FUNCTION refuse_middle() RETURNS TRIGGER
+                     LANGUAGE plpgsql AS $$
+                     BEGIN
+                       RAISE EXCEPTION 'an error';
+                     END
+                     $$;",
+                )
+                .await
+                .unwrap();
+
+            let failed =
+                crate::ci_schedules::tick_ci_schedules_at(&pool, utc(2026, 12, 21, 8, 0)).await;
+            assert!(failed.is_err(), "{failed:?}");
+            assert_eq!(scheduled_runs(&pool, first).await, 2);
+            assert_eq!(scheduled_runs(&pool, middle).await, 1);
+            assert_eq!(scheduled_runs(&pool, last).await, 2);
         }))
         .await;
     }

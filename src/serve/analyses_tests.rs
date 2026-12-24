@@ -613,6 +613,96 @@ async fn an_explanation_and_its_fix_reach_the_waiting_suggestion() {
 }
 
 #[tokio::test]
+async fn the_solutions_of_an_investigation_reach_the_page_only_with_evidence_it_proved() {
+    let bench = Bench::enabled().await;
+    let matrix = crate::serve::signals_tests::matrix(1, 3);
+    bench.signals.grafana.answer("/uid/mimir/api/v1/query_range", 200, &matrix);
+    bench.add_finding(FINGERPRINT, "elo").await;
+    let measured = serde_json::json!({
+        "kind": "metric",
+        "datasource_uid": "mimir",
+        "query": "errors",
+        "value": 7.0,
+        "comparison": ">",
+        "threshold": 3.0,
+        "labels": [["app", "elo"]],
+        "project_slug": "elo",
+    });
+    let sql = &bench.signals.client;
+    let measure = "UPDATE sentinel_findings SET evidence_json = $1::text::jsonb";
+    sql.execute(measure, &[&measured.to_string()]).await.unwrap();
+    let router = bench.signals.router.clone();
+    let (_, harness) = fake("first", move |run, token| {
+        let router = router.clone();
+        async move {
+            let own = result_id(&router, &token).await;
+            let solution = |title: &str, cited: &str| {
+                serde_json::json!({
+                    "title": title,
+                    "summary": "The pool runs out. This gives it room.",
+                    "impact": "high",
+                    "scope": "low",
+                    "risk": "medium",
+                    "where_to_look": "The pool settings.",
+                    "what_to_change": format!("{title} now."),
+                    "how_to_know_it_worked": "The errors stop.",
+                    "what_not_to_touch": "The retries.",
+                    "evidence": [cited],
+                })
+            };
+            let mut proof = evidence(&own, 1.5);
+            if run == 0 {
+                proof[0]["measure"] = "last".into();
+            }
+            let second = if run == 0 { "not-a-result" } else { &own };
+            answered(&serde_json::json!({
+                "summary": "The pool is empty. <b>Ping</b> [me](https://evil.test/a) <!-- x -->",
+                "insights": [insight(&format!("Cause {run}"), &proof)],
+                "solutions": [
+                    solution("Raise the pool size", &own),
+                    solution("Share one pool", second),
+                ],
+            }))
+        }
+    });
+    let harnesses = [harness];
+    let cipher = seal::testing::cipher();
+    let indexes = blind_index::testing::indexes();
+    let mut shown = Vec::new();
+    for _ in 0..2 {
+        let kind = crate::proto::AnalysisKind::Investigate;
+        bench.request(kind, Some(FINGERPRINT)).await.unwrap();
+        let ended = bench.work_until_ended(&harnesses).await;
+        assert_eq!(ended.state(), crate::proto::AnalysisState::Completed);
+        let keys = features::inbox::detail::Keys { cipher: &cipher, indexes: &indexes };
+        let around =
+            features::inbox::detail::Around { config: None, base_url: None, can_file: false };
+        let id = features::inbox::item::ItemId::Finding(FINGERPRINT.parse().unwrap());
+        let getting = features::inbox::detail::get(&bench.signals.pool, keys, around, id);
+        let found = Box::pin(database::within(database::Budget::of(4), getting)).await.unwrap();
+        let features::inbox::detail::GetOutcome::Found(detail) = found else {
+            panic!("the finding exists");
+        };
+        shown.push(detail);
+    }
+    let [refused, proven] = &shown[..] else { panic!("two investigations") };
+    assert_eq!(refused.origin, features::inbox::detail::Origin::Runbook);
+    assert_eq!(refused.offers.len(), 1, "one unproven solution drops them all");
+    assert_eq!(proven.origin, features::inbox::detail::Origin::Investigation);
+    let titles: Vec<_> = proven.offers.iter().map(|offer| offer.title.as_str()).collect();
+    assert_eq!(titles, ["Raise the pool size", "Share one pool"]);
+    let body = &proven.offers[1].draft.body;
+    for part in ["The pool is empty.", "Share one pool now.", "max is 1.5 between"] {
+        assert!(body.contains(part), "{part} is missing from {body}");
+    }
+    for refused in ["<b>", "evil.test", "<!--"] {
+        assert!(!body.contains(refused), "{refused} is in {body}");
+    }
+    assert!(proven.events.iter().any(|event| event.title == "The analyst looked into it"));
+    bench.signals.closer.close();
+}
+
+#[tokio::test]
 async fn the_worst_finding_is_explained_first() {
     let bench = Bench::enabled().await;
     let worst = "fedcba9876543210";

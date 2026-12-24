@@ -266,8 +266,15 @@ impl Bench {
         let body = picked.map_or("Text.", |picked| picked.issue_body.as_str());
         let draft = features::loops::brief::Draft::parse("Price first", body).unwrap();
         let (id, version) = (id.parse().unwrap(), version.map(|id| id.parse().unwrap()));
-        let starting =
-            features::loops::start(self.loops.pool(), Some(opener), id, option, version, &draft);
+        let starting = features::loops::start(
+            self.loops.pool(),
+            Some(opener),
+            id,
+            option,
+            version,
+            &draft,
+            None,
+        );
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 }

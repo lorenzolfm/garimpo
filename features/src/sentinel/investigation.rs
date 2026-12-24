@@ -3,9 +3,87 @@ pub struct Investigation {
     pub analysis: database::types::Uuidv7,
     pub finished_at: time::OffsetDateTime,
     pub text: sentinel::render::Investigation,
+    pub solutions: Vec<sentinel::solution::Solution>,
+    pub claims: Vec<sentinel::solution::Claim>,
+    pub sources: Vec<Cited>,
 }
 
-pub(super) async fn load(
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cited {
+    pub source: sentinel::solution::Source,
+    pub is_from_database: bool,
+}
+
+const CAUSES_CLAIMED: usize = sentinel::solution::CLAIMS_MAX - 1;
+const CLAIM_CHARS_MAX: usize = database::types::insights::INSIGHT_TITLE_BYTES_MAX
+    + database::types::analyses::ANALYST_PROSE_BYTES_MAX
+    + 2;
+
+pub(crate) fn claim(text: &str, sources: Vec<String>) -> Option<sentinel::solution::Claim> {
+    let hosts = sentinel::explain::AllowedHosts::new(None, None);
+    let text = sentinel::explain::sanitize_text(text, &hosts, CLAIM_CHARS_MAX);
+    (!text.is_empty()).then_some(sentinel::solution::Claim { text, sources })
+}
+
+fn claims(
+    summary: &str,
+    insights: &[database::queries::analyses::CitedInsight],
+) -> Vec<sentinel::solution::Claim> {
+    let summary = claim(summary, Vec::new());
+    let causes = insights.iter().take(CAUSES_CLAIMED).map(|cited| {
+        let from_databases = cited.database_evidence.iter().map(|evidence| evidence.result_id);
+        let sources: std::collections::BTreeSet<String> = cited
+            .evidence
+            .iter()
+            .map(|evidence| evidence.result_id)
+            .chain(from_databases)
+            .map(|id| id.to_string())
+            .collect();
+        let (title, summary) = (cited.insight.title.as_str(), cited.insight.summary.as_str());
+        claim(&format!("{title}. {summary}"), sources.into_iter().collect())
+    });
+    std::iter::once(summary).chain(causes).flatten().collect()
+}
+
+fn sources(insights: &[database::queries::analyses::CitedInsight]) -> Vec<Cited> {
+    let mut found: Vec<Cited> = Vec::new();
+    let mut add = |id: String, label: &str, text: &str, is_from_database: bool| {
+        let text = sentinel::render::code(text);
+        if let Some(known) = found.iter_mut().find(|cited| cited.source.id == id) {
+            known.source.text.push_str("; ");
+            known.source.text.push_str(&text);
+            return;
+        }
+        let source = sentinel::solution::Source { id, label: label.to_owned(), text, url: None };
+        found.push(Cited { source, is_from_database });
+    };
+    for cited in insights {
+        for evidence in &cited.evidence {
+            let label = match evidence.kind {
+                database::types::observability::ProjectProbeKind::Metrics => "Metric",
+                database::types::observability::ProjectProbeKind::Logs => "Logs",
+                database::types::observability::ProjectProbeKind::Traces => "Traces",
+            };
+            add(evidence.result_id.to_string(), label, &measured(evidence), false);
+        }
+        for evidence in &cited.database_evidence {
+            add(evidence.result_id.to_string(), "Database", &counted(evidence), true);
+        }
+    }
+    found
+}
+
+fn stored_solutions(json: Option<serde_json::Value>) -> Vec<sentinel::solution::Solution> {
+    let Some(json) = json else {
+        return Vec::new();
+    };
+    serde_json::from_value(json).unwrap_or_else(|error| {
+        tracing::error!(%error, "the stored solutions of an investigation are invalid");
+        Vec::new()
+    })
+}
+
+pub(crate) async fn load(
     connection: &mut database::ReadConnection<'_>,
     fingerprint: &database::types::sentinel::SentinelFingerprint,
 ) -> Result<Option<Investigation>, database::Error> {
@@ -17,6 +95,9 @@ pub(super) async fn load(
     let (Some(summary), Some(finished_at)) = (analysis.summary, analysis.finished_at) else {
         unreachable!("a completed analysis has a summary and an end")
     };
+    let solutions = stored_solutions(analysis.solutions_json);
+    let claims = claims(summary.as_str(), &results.insights);
+    let sources = sources(&results.insights);
     let causes = results
         .insights
         .into_iter()
@@ -28,12 +109,26 @@ pub(super) async fn load(
             database_evidence: cited.database_evidence.iter().map(counted).collect(),
         })
         .collect();
-    let fix = analysis.fix_title.zip(analysis.fix_brief).map(|(title, brief)| {
-        sentinel::render::Fix { title: title.as_str().to_owned(), brief: brief.as_str().to_owned() }
+    let recommended = solutions.first().map(|solution| sentinel::render::Fix {
+        title: solution.title.clone(),
+        brief: solution.plan.what_to_change.clone(),
+    });
+    let fix = recommended.or_else(|| {
+        analysis.fix_title.zip(analysis.fix_brief).map(|(title, brief)| sentinel::render::Fix {
+            title: title.as_str().to_owned(),
+            brief: brief.as_str().to_owned(),
+        })
     });
     let text =
         sentinel::render::Investigation { summary: summary.as_str().to_owned(), causes, fix };
-    Ok(Some(Investigation { analysis: analysis.public_id, finished_at, text }))
+    Ok(Some(Investigation {
+        analysis: analysis.public_id,
+        finished_at,
+        text,
+        solutions,
+        claims,
+        sources,
+    }))
 }
 
 fn measured(evidence: &database::queries::analyses::Evidence) -> String {

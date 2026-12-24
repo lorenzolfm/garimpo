@@ -56,7 +56,6 @@ pub struct NewSignalQuery {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 pub struct Recorded {
     #[diesel(select_expression = crate::schema::signal_queries::public_id)]
     pub public_id: crate::types::Uuidv7,

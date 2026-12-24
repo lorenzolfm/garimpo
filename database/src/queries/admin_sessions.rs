@@ -95,7 +95,7 @@ impl From<Timeout> for End {
 }
 
 #[derive(Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_sessions)]
 struct Row {
     id: crate::types::AdminSessionId,
     admin_user_id: crate::types::AdminUserId,
@@ -227,7 +227,7 @@ pub async fn find_by_token(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_sessions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_sessions)]
 struct ActiveSessionRow {
     #[diesel(embed)]
     session: Row,

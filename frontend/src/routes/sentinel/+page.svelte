@@ -154,7 +154,7 @@
       <ul class="divide-y divide-border-subtle text-sm">
         {#each plan.actions as action (action.id)}
           <li class="flex flex-wrap items-baseline gap-3 py-2">
-            <a href={`/sentinel/${action.fingerprint}`} class={[link, "font-mono"]}>
+            <a href={`/inbox/finding/${action.fingerprint}`} class={[link, "font-mono"]}>
               {action.fingerprint}
             </a>
             <span class="capitalize">{action.kind} · {action.status}</span>
@@ -246,7 +246,7 @@
             </td>
             <td class="px-4 py-3 font-mono">{finding.subject}</td>
             <td class="min-w-52 px-4 py-3">
-              <a class={link} href={`/sentinel/${finding.fingerprint}`}>{finding.title}</a>
+              <a class={link} href={`/inbox/finding/${finding.fingerprint}`}>{finding.title}</a>
               <details class="mt-2 text-sm text-fg-secondary">
                 <summary class="cursor-pointer">Evidence</summary>
                 <pre class="my-2 whitespace-pre-wrap wrap-anywhere">{finding.evidence}</pre>
@@ -279,7 +279,7 @@
                 {@const verb = finding.suggested ? "Review suggestion" : "File issue"}
                 <a
                   class={[link, "whitespace-nowrap"]}
-                  href={`/sentinel/${finding.fingerprint}#file-issue`}
+                  href={`/inbox/finding/${finding.fingerprint}#solutions`}
                   aria-label={`${verb} for ${finding.title}`}
                   ><span aria-hidden="true">▶</span> {verb}</a
                 >

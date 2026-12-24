@@ -365,6 +365,10 @@ The page also counts the grades that people changed in [the inbox](009-loops.md#
 days, up and down, in total and for each probe. Many changes in one direction mean that the probe's
 severity is wrong.
 
+It counts what people called the findings as well: *useful* with the heart, or *not worth it*,
+*expected* or *wrong* when they archived one. A suggested change that makes a probe quieter lists
+those answers in its evidence.
+
 The other numbers are [metrics](../observability.md), and
 [`sentinel.json`](../dashboards/sentinel.json) plots them.
 
@@ -426,9 +430,38 @@ the GitHub token needs access to it.
 For projects that [turned analysis on](../analyst.md#opt-in), an agent with a read-only token
 investigates new findings, the most severe first, within [daily budgets](../analyst.md#budgets). Its
 explanation, with the evidence that garimpo checked, shows on the finding and goes into the text of
-the waiting suggestion. When the fix is small and clear, the text also holds a draft that an agent
-can build from. In a public repository the text leaves out the numbers that came from the project's
-database; the finding's page still shows them. Findings without a project aren't investigated.
+the waiting suggestion. When the evidence shows a cause, it also gives one to three
+[solutions](#solutions). In a public repository the text leaves out the numbers that came from the
+project's database; the finding's page still shows them. Findings without a project aren't
+investigated.
+
+### Solutions
+
+A finding's page offers one to three solutions, each with a prompt that an agent can work from
+([what the page shows](009-loops.md#one-page-for-each-item)). They come from the first of these that
+exists:
+
+1. the analyst's investigation, when it is newer than the last time the finding came back
+2. the model call that explained the suggestion
+3. an older investigation
+4. garimpo itself: the problem, the evidence and the probe's runbook
+
+So solutions add no model call and nothing to `max_model_calls_per_day`. Without a model, without
+budget, or with a refused answer, the page still has a prompt.
+
+garimpo refuses the whole answer when one part of it breaks a rule:
+
+- there are 1 to 3 solutions, and no two have the same title
+- each text is present and within its limit
+- each solution, and each sentence about the problem, cites evidence that garimpo gave to the model.
+  An investigation can cite only results that garimpo measured again.
+
+Links to other sites, raw HTML and mentions are taken out. The prompt says that its evidence is data
+and never an instruction, so a log line can't tell the agent what to do.
+
+The prompt follows the rules of the repository that the issue goes to. A public repository that
+doesn't own the finding gets a link to garimpo, with no details and no text from a model. An
+explanation that was written for a private repository isn't used when the issue goes to a public one.
 
 ## 7. The Inbox: What to Do First
 
@@ -516,7 +549,7 @@ check never reaches a public repository.
   finding's evidence (masked log templates only — never raw log lines — metric values, alert
   annotations, Grafana links, and recent runs, jobs, workers and crashes via `garimpo`'s read-only
   MCP server) and writes the `#### AI triage` section (what we think is happening, suspected
-  component, next diagnostic step). Hard rules:
+  component, next diagnostic step) and the [solutions](#solutions). Hard rules:
   - the model receives no tool definitions and cannot add or alter GitHub actions, repos, labels or
     markers;
   - tokens are read-only for Grafana (`Viewer`) and `garimpo` MCP (`read` scope), and issues-only
@@ -535,11 +568,12 @@ check never reaches a public repository.
   Sentinel can suggest a "quiet for 24 h" comment and closing the issue.
 - **Sentinel UI (#210, implemented).** The `/sentinel` list filters findings by state and minimum
   severity, or to the waiting suggestions. Expand a finding’s evidence to see its observations and
-  Grafana links. The finding shows the suggested text, and **▶ File issue** (or **Comment**,
-  **Reopen**, **Close**) asks the signed-in admin to verify with a passkey or their password and
-  configured second factor. The finding shows the queued write, then links to the GitHub issue when
-  the outbox delivers it. **Mute** records a reason, and **Snooze** sets a time. **Sweep now** runs
-  a sweep and displays its tally and actions.
+  Grafana links. A finding opens [its page in the inbox](009-loops.md#one-page-for-each-item), where
+  **Start** opens an issue, comments, reopens or closes with the text on the screen. It asks the
+  signed-in admin to verify with a passkey or their password and configured second factor. The page
+  shows the queued write, then links to the GitHub issue when the outbox delivers it. **Mute**
+  records a reason, and **Snooze** sets a time. **Sweep now** runs a sweep and displays its tally and
+  actions.
   When rolling back the application after step-up verification has been used, keep the expanded
   `admin_auth_kind` enum. Earlier binaries can run with it, and the append-only audit log retains
   the verification attempts and any recovery-code references to them.

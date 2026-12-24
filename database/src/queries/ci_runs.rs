@@ -67,77 +67,94 @@ impl LeaseTtl {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RunTrigger {
-    Push {
-        base_sha: Option<crate::types::Commit>,
-    },
-    PullRequest {
-        sender_is_bot: Option<bool>,
-        pr_number: crate::types::PositiveInteger,
-        base_sha: crate::types::Commit,
-    },
-    Manual {
-        base_sha: Option<crate::types::Commit>,
-        inputs: crate::types::ci::RunInputs,
-    },
-    Schedule {
-        base_sha: Option<crate::types::Commit>,
-    },
-    Idle {
-        base_sha: Option<crate::types::Commit>,
-    },
+macro_rules! run_trigger_enum {
+    (
+        pub enum $name:ident {
+            PullRequest { $sender_field:ident: $sender_type:ty } $(,)?
+        }
+    ) => {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        pub enum $name {
+            Push {
+                base_sha: Option<crate::types::Commit>,
+            },
+            PullRequest {
+                $sender_field: $sender_type,
+                pr_number: crate::types::PositiveInteger,
+                base_sha: crate::types::Commit,
+            },
+            Manual {
+                base_sha: Option<crate::types::Commit>,
+                inputs: crate::types::ci::RunInputs,
+            },
+            Schedule {
+                base_sha: Option<crate::types::Commit>,
+            },
+            Idle {
+                base_sha: Option<crate::types::Commit>,
+            },
+        }
+
+        impl $name {
+            #[must_use]
+            pub const fn event(&self) -> crate::types::RunTriggerEvent {
+                match self {
+                    Self::Push { .. } => crate::types::RunTriggerEvent::Push,
+                    Self::PullRequest { .. } => crate::types::RunTriggerEvent::PullRequest,
+                    Self::Manual { .. } => crate::types::RunTriggerEvent::Manual,
+                    Self::Schedule { .. } => crate::types::RunTriggerEvent::Schedule,
+                    Self::Idle { .. } => crate::types::RunTriggerEvent::Idle,
+                }
+            }
+
+            #[must_use]
+            pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
+                match self {
+                    Self::Push { base_sha }
+                    | Self::Manual { base_sha, .. }
+                    | Self::Schedule { base_sha }
+                    | Self::Idle { base_sha } => base_sha.as_ref(),
+                    Self::PullRequest { base_sha, .. } => Some(base_sha),
+                }
+            }
+
+            #[must_use]
+            pub const fn pr_number(&self) -> Option<crate::types::PositiveInteger> {
+                match self {
+                    Self::PullRequest { pr_number, .. } => Some(*pr_number),
+                    Self::Push { .. }
+                    | Self::Manual { .. }
+                    | Self::Schedule { .. }
+                    | Self::Idle { .. } => None,
+                }
+            }
+
+            #[must_use]
+            pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
+                match self {
+                    Self::Manual { inputs, .. } => Some(inputs),
+                    Self::Push { .. }
+                    | Self::PullRequest { .. }
+                    | Self::Schedule { .. }
+                    | Self::Idle { .. } => None,
+                }
+            }
+        }
+    };
 }
 
+run_trigger_enum!(
+    pub enum RunTrigger {
+        PullRequest { sender_is_bot: Option<bool> },
+    }
+);
+
 impl RunTrigger {
-    #[must_use]
-    pub const fn event(&self) -> crate::types::RunTriggerEvent {
-        match self {
-            Self::Push { .. } => crate::types::RunTriggerEvent::Push,
-            Self::PullRequest { .. } => crate::types::RunTriggerEvent::PullRequest,
-            Self::Manual { .. } => crate::types::RunTriggerEvent::Manual,
-            Self::Schedule { .. } => crate::types::RunTriggerEvent::Schedule,
-            Self::Idle { .. } => crate::types::RunTriggerEvent::Idle,
-        }
-    }
-
-    #[must_use]
-    pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
-        match self {
-            Self::Push { base_sha }
-            | Self::Manual { base_sha, .. }
-            | Self::Schedule { base_sha }
-            | Self::Idle { base_sha } => base_sha.as_ref(),
-            Self::PullRequest { base_sha, .. } => Some(base_sha),
-        }
-    }
-
     #[must_use]
     pub const fn pr_sender_is_bot(&self) -> Option<bool> {
         match self {
             Self::PullRequest { sender_is_bot, .. } => *sender_is_bot,
             _ => None,
-        }
-    }
-
-    #[must_use]
-    pub const fn pr_number(&self) -> Option<crate::types::PositiveInteger> {
-        match self {
-            Self::PullRequest { pr_number, .. } => Some(*pr_number),
-            Self::Push { .. } | Self::Manual { .. } | Self::Schedule { .. } | Self::Idle { .. } => {
-                None
-            },
-        }
-    }
-
-    #[must_use]
-    pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
-        match self {
-            Self::Manual { inputs, .. } => Some(inputs),
-            Self::Push { .. }
-            | Self::PullRequest { .. }
-            | Self::Schedule { .. }
-            | Self::Idle { .. } => None,
         }
     }
 }
@@ -210,51 +227,13 @@ pub enum RecordedPullRequestSender {
     Unknown { prior_human_push: bool },
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RecordedRunTrigger {
-    Push {
-        base_sha: Option<crate::types::Commit>,
-    },
-    PullRequest {
-        sender: RecordedPullRequestSender,
-        pr_number: crate::types::PositiveInteger,
-        base_sha: crate::types::Commit,
-    },
-    Manual {
-        base_sha: Option<crate::types::Commit>,
-        inputs: crate::types::ci::RunInputs,
-    },
-    Schedule {
-        base_sha: Option<crate::types::Commit>,
-    },
-    Idle {
-        base_sha: Option<crate::types::Commit>,
-    },
-}
+run_trigger_enum!(
+    pub enum RecordedRunTrigger {
+        PullRequest { sender: RecordedPullRequestSender },
+    }
+);
 
 impl RecordedRunTrigger {
-    #[must_use]
-    pub const fn event(&self) -> crate::types::RunTriggerEvent {
-        match self {
-            Self::Push { .. } => crate::types::RunTriggerEvent::Push,
-            Self::PullRequest { .. } => crate::types::RunTriggerEvent::PullRequest,
-            Self::Manual { .. } => crate::types::RunTriggerEvent::Manual,
-            Self::Schedule { .. } => crate::types::RunTriggerEvent::Schedule,
-            Self::Idle { .. } => crate::types::RunTriggerEvent::Idle,
-        }
-    }
-
-    #[must_use]
-    pub const fn base_sha(&self) -> Option<&crate::types::Commit> {
-        match self {
-            Self::Push { base_sha }
-            | Self::Manual { base_sha, .. }
-            | Self::Schedule { base_sha }
-            | Self::Idle { base_sha } => base_sha.as_ref(),
-            Self::PullRequest { base_sha, .. } => Some(base_sha),
-        }
-    }
-
     #[must_use]
     pub const fn pr_sender_is_bot(&self) -> Option<bool> {
         match self {
@@ -282,27 +261,6 @@ impl RecordedRunTrigger {
             | Self::Manual { .. }
             | Self::Schedule { .. }
             | Self::Idle { .. } => false,
-        }
-    }
-
-    #[must_use]
-    pub const fn pr_number(&self) -> Option<crate::types::PositiveInteger> {
-        match self {
-            Self::PullRequest { pr_number, .. } => Some(*pr_number),
-            Self::Push { .. } | Self::Manual { .. } | Self::Schedule { .. } | Self::Idle { .. } => {
-                None
-            },
-        }
-    }
-
-    #[must_use]
-    pub const fn inputs(&self) -> Option<&crate::types::ci::RunInputs> {
-        match self {
-            Self::Manual { inputs, .. } => Some(inputs),
-            Self::Push { .. }
-            | Self::PullRequest { .. }
-            | Self::Schedule { .. }
-            | Self::Idle { .. } => None,
         }
     }
 }
@@ -389,7 +347,7 @@ pub struct RunRecord {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunRow {
     id: crate::types::RunId,
     public_id: crate::types::Uuidv7,
@@ -864,7 +822,7 @@ impl JobRecord {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobRow {
     id: crate::types::JobId,
     public_id: crate::types::Uuidv7,
@@ -1496,7 +1454,7 @@ pub(crate) fn is_ci_toml_deploy_step(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::job_worker_gate_releases, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_worker_gate_releases)]
 pub struct JobWorkerGateRelease {
     pub job_id: crate::types::JobId,
     pub worker_id: crate::types::WorkerId,
@@ -1780,7 +1738,7 @@ pub async fn load_job_wait_reasons(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct ReadyJobRow {
     #[diesel(embed)]
     job: crate::queries::placement::PlacementJob,
@@ -1875,7 +1833,7 @@ async fn load_job_sizes_for_records(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectDefaultBranchRow {
     default_branch: crate::types::NonEmptyText,
 }
@@ -2181,7 +2139,7 @@ fn lost_lease_summary(lost: &crate::types::ci::LostWorkers) -> crate::types::Sum
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerLastSeenRow {
     name: crate::types::WorkerName,
     last_heartbeat_at: time::OffsetDateTime,
@@ -2312,6 +2270,46 @@ where
     }
 }
 
+type JobLeaseReset = (
+    diesel::dsl::Eq<crate::schema::jobs::state, crate::types::JobState>,
+    diesel::dsl::Eq<crate::schema::jobs::worker_id, Option<crate::types::WorkerId>>,
+    diesel::dsl::Eq<crate::schema::jobs::lease_lane, Option<crate::types::JobLeaseLane>>,
+    diesel::dsl::Eq<
+        crate::schema::jobs::leased_expected_memory_mib,
+        Option<crate::types::PositiveInteger>,
+    >,
+    diesel::dsl::Eq<crate::schema::jobs::placement, Option<crate::types::NonEmptyText>>,
+    diesel::dsl::Eq<
+        crate::schema::jobs::leased_expected_cores_millicores,
+        Option<crate::types::PositiveInteger>,
+    >,
+    diesel::dsl::Eq<
+        crate::schema::jobs::aged_lease_priority,
+        Option<crate::types::ci::RunPriority>,
+    >,
+    diesel::dsl::Eq<crate::schema::jobs::lease_expires_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::started_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::stopping_at, Option<time::OffsetDateTime>>,
+    diesel::dsl::Eq<crate::schema::jobs::updated_at, crate::TransactionAt>,
+);
+
+fn requeue_lease_reset(now: crate::TransactionAt) -> JobLeaseReset {
+    (
+        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
+        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
+        crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
+        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
+        crate::schema::jobs::leased_expected_cores_millicores
+            .eq(None::<crate::types::PositiveInteger>),
+        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
+        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
+        crate::schema::jobs::updated_at.eq(now),
+    )
+}
+
 struct LeaseRequeue {
     max_attempts: crate::types::ci::MaxAttempts,
     lost_on_workers: Option<crate::types::ci::LostWorkers>,
@@ -2400,20 +2398,9 @@ async fn requeue_run_job_leases(
             .filter(crate::schema::jobs::state.eq_any(LEASED_JOB_STATES)),
     )
     .set((
-        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+        requeue_lease_reset(now),
         crate::schema::jobs::max_attempts.eq(max_attempts),
         crate::schema::jobs::lost_on_workers.eq(lost_on_workers),
-        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
-        crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
-        crate::schema::jobs::leased_expected_cores_millicores
-            .eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
-        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::updated_at.eq(now),
     ))
     .returning(JobRow::as_select())
     .get_exact(connection, expected_count)
@@ -2552,7 +2539,7 @@ async fn update_run_version_locked(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 struct ProjectRunEligibilityRow {
     enabled: bool,
     github_repo_id: Option<crate::types::PositiveBigint>,
@@ -2737,7 +2724,7 @@ pub enum HeldRunLookup {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 pub struct HeldRun {
     pub id: crate::types::RunId,
     pub created_at: time::OffsetDateTime,
@@ -3306,7 +3293,7 @@ pub struct SupersededRun {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct WebhookRunRef {
     id: crate::types::RunId,
     project_id: crate::types::ProjectId,
@@ -3317,7 +3304,7 @@ struct WebhookRunRef {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::github_ref_heads, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::github_ref_heads)]
 struct WebhookHead {
     head_sha: Option<crate::types::Commit>,
     previous_sha: Option<crate::types::Commit>,
@@ -3783,7 +3770,7 @@ async fn steps_waiting_for_deploy_worker(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct DeployWait {
     pub id: crate::types::JobId,
     pub github_check_run_id: Option<crate::types::PositiveBigint>,
@@ -3826,7 +3813,7 @@ fn fuzz_lease_grace_period() -> scheduler::GracePeriod {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct EligibleJob {
     id: crate::types::JobId,
     kind: crate::types::JobKind,
@@ -3846,14 +3833,14 @@ struct EligibleJob {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 struct ActiveFuzzSlotWindow {
     starts_at: time::OffsetDateTime,
     ends_at: time::OffsetDateTime,
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobSpecRow {
     spec_json: serde_json::Value,
     target_id: Option<crate::types::TargetId>,
@@ -3864,7 +3851,7 @@ struct JobSpecRow {
     reason = "Diesel projection of workers table capability and control columns"
 )]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerLeaseEligibilityRow {
     name: crate::types::WorkerName,
     status: crate::types::WorkerStatus,
@@ -3899,7 +3886,7 @@ struct WorkerLeaseEligibilityRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub(super) struct ActiveJobRow {
     pub(super) worker_id: Option<crate::types::WorkerId>,
     kind: crate::types::JobKind,
@@ -4848,7 +4835,7 @@ async fn place_in_lane(
     let mut chosen = None;
     for (index, candidate) in candidates.into_iter().enumerate() {
         let position = crate::queries::placement::QueuePosition::at(index);
-        match round.judge(connection, &candidate.placement, candidate.queued_at, position).await? {
+        match round.judge(&candidate.placement, candidate.queued_at, position) {
             crate::queries::placement::Verdict::Offer => {},
             crate::queries::placement::Verdict::NoRoom
             | crate::queries::placement::Verdict::OverOwnersBudget => {
@@ -4948,10 +4935,7 @@ async fn lease_budget_build_candidate(
         while let Some(candidate) = candidates.get(judged) {
             let position = crate::queries::placement::QueuePosition::at(judged);
             let is_head = position == crate::queries::placement::QueuePosition::Head;
-            match round
-                .judge(connection, &candidate.placement, candidate.queued_at, position)
-                .await?
-            {
+            match round.judge(&candidate.placement, candidate.queued_at, position) {
                 crate::queries::placement::Verdict::Offer
                 | crate::queries::placement::Verdict::OverOwnersBudget => {
                     candidates.remove(judged);
@@ -4985,7 +4969,6 @@ async fn lease_budget_build_candidate(
                 batch_yield_to_ready_ci: true,
             });
         }
-        round.sizes.load(connection, &[&candidates[0].placement]).await?;
         let head_meta = build_budget_candidate(
             &candidates[0],
             ctx.budget,
@@ -5020,39 +5003,31 @@ async fn lease_budget_build_candidate(
                     .is_some_and(|r| r.job_id == head_meta.id && is_hard_reservation(Some(r)));
                 if head_hard_reserved || candidates.len() == 1 {
                     (head_decision, head_only_probe)
-                } else {
-                    let backfill_slice: Vec<_> = candidates[1..]
+                } else if candidates[1..].iter().any(|c| !is_promoted_by_aging(c, aged_cutoff)) {
+                    let full_candidates: Vec<BudgetCandidate> = candidates
                         .iter()
-                        .filter(|c| !is_promoted_by_aging(c, aged_cutoff))
-                        .map(|c| &c.placement)
+                        .map(|c| {
+                            build_budget_candidate(
+                                c,
+                                ctx.budget,
+                                worker.max_concurrency,
+                                aged_cutoff,
+                                &round.sizes,
+                            )
+                        })
                         .collect();
-                    if backfill_slice.is_empty() {
-                        (head_decision, head_only_probe)
-                    } else {
-                        round.sizes.load(connection, &backfill_slice).await?;
-                        let full_candidates: Vec<BudgetCandidate> = candidates
-                            .iter()
-                            .map(|c| {
-                                build_budget_candidate(
-                                    c,
-                                    ctx.budget,
-                                    worker.max_concurrency,
-                                    aged_cutoff,
-                                    &round.sizes,
-                                )
-                            })
-                            .collect();
-                        let full_decision = select_budget_candidate(
-                            ctx.budget,
-                            ctx.live_cores,
-                            ctx.live_mem,
-                            &active_builds,
-                            ctx.max_jobs_cap,
-                            ctx.current_reservation,
-                            &full_candidates,
-                        );
-                        (full_decision, full_candidates)
-                    }
+                    let full_decision = select_budget_candidate(
+                        ctx.budget,
+                        ctx.live_cores,
+                        ctx.live_mem,
+                        &active_builds,
+                        ctx.max_jobs_cap,
+                        ctx.current_reservation,
+                        &full_candidates,
+                    );
+                    (full_decision, full_candidates)
+                } else {
+                    (head_decision, head_only_probe)
                 }
             },
         };
@@ -5612,50 +5587,27 @@ async fn lease_job_inner(
         .filter(crate::schema::jobs::id.eq(candidate.id))
         .filter(crate::schema::jobs::lease_id.eq(candidate.lease_id))
         .filter(crate::schema::jobs::state.eq(crate::types::JobState::Queued));
-    let leased_row: Option<JobRow> = if let Some(ref spec_json) = leased_spec {
-        diesel::update(update_target)
-            .set((
-                crate::schema::jobs::state.eq(crate::types::JobState::Leased),
-                crate::schema::jobs::attempt.eq(next_attempt),
-                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::worker_id.eq(Some(worker_id)),
-                crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
-                crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
-                crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
-                crate::schema::jobs::placement.eq(Some(&placement)),
-                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
-                crate::schema::jobs::lease_id.eq(next_lease_stored),
-                crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
-                crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
-                crate::schema::jobs::spec_json.eq(spec_json),
-                crate::schema::jobs::updated_at.eq(now),
-            ))
-            .returning(JobRow::as_select())
-            .get_at_most_one(connection)
-            .await?
-    } else {
-        diesel::update(update_target)
-            .set((
-                crate::schema::jobs::state.eq(crate::types::JobState::Leased),
-                crate::schema::jobs::attempt.eq(next_attempt),
-                crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::worker_id.eq(Some(worker_id)),
-                crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
-                crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
-                crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
-                crate::schema::jobs::placement.eq(Some(&placement)),
-                crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
-                crate::schema::jobs::lease_id.eq(next_lease_stored),
-                crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
-                crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
-                crate::schema::jobs::updated_at.eq(now),
-            ))
-            .returning(JobRow::as_select())
-            .get_at_most_one(connection)
-            .await?
-    };
+    let leased_row: Option<JobRow> = diesel::update(update_target)
+        .set((
+            crate::schema::jobs::state.eq(crate::types::JobState::Leased),
+            crate::schema::jobs::attempt.eq(next_attempt),
+            crate::schema::jobs::retry_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::jobs::worker_id.eq(Some(worker_id)),
+            crate::schema::jobs::lease_lane.eq(Some(assigned_lane)),
+            crate::schema::jobs::leased_expected_memory_mib.eq(leased_expected_mem),
+            crate::schema::jobs::leased_expected_cores_millicores.eq(leased_expected_cores),
+            crate::schema::jobs::placement.eq(Some(&placement)),
+            crate::schema::jobs::offered_at.eq(None::<time::OffsetDateTime>),
+            crate::schema::jobs::offered_to_worker_id.eq(None::<crate::types::WorkerId>),
+            crate::schema::jobs::lease_id.eq(next_lease_stored),
+            crate::schema::jobs::lease_expires_at.eq(Some(lease_expires_at)),
+            crate::schema::jobs::aged_lease_priority.eq(aged_lease_priority),
+            leased_spec.as_ref().map(|spec_json| crate::schema::jobs::spec_json.eq(spec_json)),
+            crate::schema::jobs::updated_at.eq(now),
+        ))
+        .returning(JobRow::as_select())
+        .get_at_most_one(connection)
+        .await?;
 
     let Some(leased_row) = leased_row else {
         return Ok(LeaseJobOutcome::NoEligibleJob);
@@ -5850,7 +5802,7 @@ fn match_idempotent_eval_jobs(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub(super) struct JobReconcileRow {
     kind: crate::types::JobKind,
     id: crate::types::JobId,
@@ -5872,7 +5824,7 @@ pub(super) struct JobReconcileRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct ExpiredLeaseRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
@@ -5880,7 +5832,7 @@ struct ExpiredLeaseRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct LockedExpiredLeaseRow {
     id: crate::types::JobId,
     name: crate::types::JobName,
@@ -5896,7 +5848,7 @@ struct LockedExpiredLeaseRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct WorkerActiveJobRow {
     id: crate::types::JobId,
     name: crate::types::JobName,
@@ -5909,7 +5861,7 @@ struct WorkerActiveJobRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct LeaseWorkerRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,
@@ -5917,7 +5869,7 @@ struct LeaseWorkerRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobIdRunStateRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
@@ -5925,7 +5877,7 @@ struct JobIdRunStateRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::runs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::runs)]
 struct RunIdVersionRow {
     id: crate::types::RunId,
     version: crate::types::PositiveBigint,
@@ -6153,6 +6105,46 @@ async fn keep_attempt_outcomes(
         .await
 }
 
+struct AttemptResourceRecord<'a> {
+    run_row: &'a RunRow,
+    job: &'a JobRecord,
+    attempt: crate::types::PositiveSmallint,
+    worker_id: crate::types::WorkerId,
+    outcome: crate::queries::job_resources::RecordableAttemptOutcome,
+    started_at: Option<time::OffsetDateTime>,
+    resources: Option<&'a JobAttemptResourceReport>,
+    now: crate::TransactionAt,
+}
+
+async fn record_completed_attempt_resources(
+    connection: &mut crate::WriteConnection<'_>,
+    record: AttemptResourceRecord<'_>,
+) -> Result<(), crate::Error> {
+    let report = record.resources.copied().unwrap_or_default();
+    let wall_time_ms =
+        resolve_wall_time_ms(report.usage.wall_time_ms(), record.started_at, record.now.get());
+    let usage = report.usage.with_wall_time_ms(wall_time_ms);
+    let is_default_branch = run_is_default_branch(connection, record.run_row).await?;
+    crate::queries::job_resources::record_job_attempt_resources(
+        connection,
+        &crate::queries::job_resources::RecordJobAttemptResourcesInput {
+            job_id: record.job.id,
+            attempt: record.attempt,
+            project_id: record.run_row.project_id,
+            job_name: &record.job.name,
+            required_arch: record.job.required_arch,
+            job_kind: record.job.kind,
+            worker_id: record.worker_id,
+            outcome: record.outcome,
+            is_default_branch,
+            from_cache: report.from_cache,
+            usage,
+            recorded_at: record.now.get(),
+        },
+    )
+    .await
+}
+
 async fn try_requeue_job(
     connection: &mut crate::WriteConnection<'_>,
     run_row: &RunRow,
@@ -6211,21 +6203,7 @@ async fn try_requeue_job(
                     .or(job_step_policy().ne(serde_json::json!({}))),
             ),
     )
-    .set((
-        crate::schema::jobs::state.eq(crate::types::JobState::Queued),
-        crate::schema::jobs::retry_at.eq(retry_at),
-        crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-        crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
-        crate::schema::jobs::leased_expected_memory_mib.eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
-        crate::schema::jobs::leased_expected_cores_millicores
-            .eq(None::<crate::types::PositiveInteger>),
-        crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
-        crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-        crate::schema::jobs::updated_at.eq(now),
-    ))
+    .set((requeue_lease_reset(now), crate::schema::jobs::retry_at.eq(retry_at)))
     .returning(JobRow::as_select())
     .get_at_most_one(connection)
     .await?;
@@ -6261,26 +6239,17 @@ async fn try_requeue_job(
             },
             _ => unreachable!("non-infra try_requeue_job only handles Failed and TimedOut"),
         };
-        let report = resources.copied().unwrap_or_default();
-        let wall_time_ms =
-            resolve_wall_time_ms(report.usage.wall_time_ms(), prior_started_at, now.get());
-        let usage = report.usage.with_wall_time_ms(wall_time_ms);
-        let is_default_branch = run_is_default_branch(connection, run_row).await?;
-        crate::queries::job_resources::record_job_attempt_resources(
+        record_completed_attempt_resources(
             connection,
-            &crate::queries::job_resources::RecordJobAttemptResourcesInput {
-                job_id,
+            AttemptResourceRecord {
+                run_row,
+                job: &job,
                 attempt,
-                project_id: run_row.project_id,
-                job_name: &job.name,
-                required_arch: job.required_arch,
-                job_kind: job.kind,
                 worker_id,
                 outcome,
-                is_default_branch,
-                from_cache: report.from_cache,
-                usage,
-                recorded_at: now.get(),
+                started_at: prior_started_at,
+                resources,
+                now,
             },
         )
         .await?;
@@ -6499,26 +6468,17 @@ pub async fn complete_job_with_summary(
         crate::queries::job_resources::RecordableAttemptOutcome::try_from_job_state(target_state)
         && let Ok(attempt) = crate::types::PositiveSmallint::try_from(*job.attempt)
     {
-        let report = resources.copied().unwrap_or_default();
-        let wall_time_ms =
-            resolve_wall_time_ms(report.usage.wall_time_ms(), job_started_at, now.get());
-        let usage = report.usage.with_wall_time_ms(wall_time_ms);
-        let is_default_branch = run_is_default_branch(connection, &run_row).await?;
-        crate::queries::job_resources::record_job_attempt_resources(
+        record_completed_attempt_resources(
             connection,
-            &crate::queries::job_resources::RecordJobAttemptResourcesInput {
-                job_id,
+            AttemptResourceRecord {
+                run_row: &run_row,
+                job: &job,
                 attempt,
-                project_id: run_row.project_id,
-                job_name: &job.name,
-                required_arch: job.required_arch,
-                job_kind: job.kind,
                 worker_id,
                 outcome,
-                is_default_branch,
-                from_cache: report.from_cache,
-                usage,
-                recorded_at: now.get(),
+                started_at: job_started_at,
+                resources,
+                now,
             },
         )
         .await?;
@@ -6879,22 +6839,10 @@ pub async fn release_lease_with_gate(
             );
         let requeued: JobRow = diesel::update(requeue_target)
             .set((
-                crate::schema::jobs::state.eq(crate::types::JobState::Queued),
+                requeue_lease_reset(now),
                 crate::schema::jobs::attempt.eq(next_attempt),
                 crate::schema::jobs::max_attempts.eq(next_max_attempts),
-                crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-                crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
-                crate::schema::jobs::leased_expected_memory_mib
-                    .eq(None::<crate::types::PositiveInteger>),
-                crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
-                crate::schema::jobs::leased_expected_cores_millicores
-                    .eq(None::<crate::types::PositiveInteger>),
                 crate::schema::jobs::require_build_slot.eq(next_require_build_slot),
-                crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::started_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::stopping_at.eq(None::<time::OffsetDateTime>),
-                crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
-                crate::schema::jobs::updated_at.eq(now),
             ))
             .returning(JobRow::as_select())
             .get_one(connection)
@@ -7004,20 +6952,7 @@ pub async fn release_unstarted_lease(
                 .filter(crate::schema::jobs::lease_id.eq(lease_id))
                 .filter(crate::schema::jobs::state.eq(crate::types::JobState::Leased)),
         )
-        .set((
-            crate::schema::jobs::state.eq(crate::types::JobState::Queued),
-            crate::schema::jobs::max_attempts.eq(next_max_attempts),
-            crate::schema::jobs::worker_id.eq(None::<crate::types::WorkerId>),
-            crate::schema::jobs::lease_lane.eq(None::<crate::types::JobLeaseLane>),
-            crate::schema::jobs::leased_expected_memory_mib
-                .eq(None::<crate::types::PositiveInteger>),
-            crate::schema::jobs::placement.eq(None::<crate::types::NonEmptyText>),
-            crate::schema::jobs::leased_expected_cores_millicores
-                .eq(None::<crate::types::PositiveInteger>),
-            crate::schema::jobs::aged_lease_priority.eq(None::<crate::types::ci::RunPriority>),
-            crate::schema::jobs::lease_expires_at.eq(None::<time::OffsetDateTime>),
-            crate::schema::jobs::updated_at.eq(now),
-        ))
+        .set((requeue_lease_reset(now), crate::schema::jobs::max_attempts.eq(next_max_attempts)))
         .execute_one(connection)
         .await?;
         clear_job_annotations(connection, &[job_id]).await?;
@@ -7350,7 +7285,7 @@ pub struct RefusedSteps {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct RefusedStepRow {
     id: crate::types::JobId,
     run_id: crate::types::RunId,
@@ -8387,8 +8322,6 @@ async fn reconcile_run_state_locked(
     let now = connection.now();
     let run_id = run_row.id;
     let trigger_event = run_row.trigger_event;
-    let next_version = next_run_version(run_row.version)?;
-    let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
     if !run_row.state.is_started() {
         assert_ne!(
             run_row.state,
@@ -8396,23 +8329,9 @@ async fn reconcile_run_state_locked(
             "cannot reconcile succeeded run {}",
             *run_id,
         );
-        let updated: RunRow = diesel::update(
-            crate::schema::runs::table
-                .filter(crate::schema::runs::id.eq(run_id))
-                .filter(crate::schema::runs::version.eq(run_row.version)),
-        )
-        .set((
-            crate::schema::runs::version.eq(next_version),
-            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
-            crate::schema::runs::updated_at.eq(now),
-        ))
-        .returning(RunRow::as_select())
-        .get_one(connection)
-        .await?;
-        assert_eq!(updated.id, run_id);
-        assert_eq!(updated.version, next_version);
-        notify_run_changed(connection, run_id).await?;
-        return Ok((RunRecord::from_row(updated)?, Vec::new()));
+        let run =
+            update_reconciled_run_locked(connection, &run_row, observed_flake_checks, None).await?;
+        return Ok((run, Vec::new()));
     }
     let mut jobs: Vec<JobReconcileRow> = crate::schema::jobs::table
         .filter(crate::schema::jobs::run_id.eq(run_id))
@@ -8578,35 +8497,39 @@ async fn reconcile_run_state_locked(
         .execute_exact(connection, ids.len())
         .await?;
     }
-    let Some(final_state) = terminal_run_state(trigger_event, &jobs) else {
-        let updated: RunRow = diesel::update(
-            crate::schema::runs::table
-                .filter(crate::schema::runs::id.eq(run_id))
-                .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
-                .filter(crate::schema::runs::version.eq(run_row.version)),
-        )
-        .set((
-            crate::schema::runs::version.eq(next_version),
-            crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
-            crate::schema::runs::updated_at.eq(now),
-        ))
-        .returning(RunRow::as_select())
-        .get_one(connection)
-        .await?;
-        assert_eq!(updated.id, run_id);
-        assert_eq!(updated.version, next_version);
-        notify_run_changed(connection, run_id).await?;
-        return Ok((RunRecord::from_row(updated)?, cascade_cancelled));
-    };
+    let final_state = terminal_run_state(trigger_event, &jobs);
+    let run =
+        update_reconciled_run_locked(connection, &run_row, observed_flake_checks, final_state)
+            .await?;
+    Ok((run, cascade_cancelled))
+}
+
+async fn update_reconciled_run_locked(
+    connection: &mut crate::WriteConnection<'_>,
+    run_row: &RunRow,
+    observed_flake_checks: Option<bool>,
+    final_state: Option<crate::types::RunState>,
+) -> Result<RunRecord, crate::Error> {
+    if let Some(final_state) = final_state {
+        assert!(run_row.state.is_started(), "only a started run can finish");
+        assert!(final_state.is_terminal(), "a run finishes in a terminal state");
+    }
+    let now = connection.now();
+    let next_version = next_run_version(run_row.version)?;
+    let next_flake_checks = run_row.root_flake_has_x86_64_linux_checks.or(observed_flake_checks);
     let updated: RunRow = diesel::update(
         crate::schema::runs::table
-            .filter(crate::schema::runs::id.eq(run_id))
-            .filter(crate::schema::runs::state.eq_any(crate::types::RunState::STARTED))
+            .filter(crate::schema::runs::id.eq(run_row.id))
+            .filter(crate::schema::runs::state.eq(run_row.state))
             .filter(crate::schema::runs::version.eq(run_row.version)),
     )
     .set((
-        crate::schema::runs::state.eq(final_state),
-        crate::schema::runs::finished_at.eq(Some(now.get())),
+        final_state.map(|state| {
+            (
+                crate::schema::runs::state.eq(state),
+                crate::schema::runs::finished_at.eq(Some(now.get())),
+            )
+        }),
         crate::schema::runs::version.eq(next_version),
         crate::schema::runs::root_flake_has_x86_64_linux_checks.eq(next_flake_checks),
         crate::schema::runs::updated_at.eq(now),
@@ -8614,10 +8537,10 @@ async fn reconcile_run_state_locked(
     .returning(RunRow::as_select())
     .get_one(connection)
     .await?;
-    assert_eq!(updated.id, run_id);
+    assert_eq!(updated.id, run_row.id);
     assert_eq!(updated.version, next_version);
-    notify_run_changed(connection, run_id).await?;
-    Ok((RunRecord::from_row(updated)?, cascade_cancelled))
+    notify_run_changed(connection, run_row.id).await?;
+    RunRecord::from_row(updated)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8632,7 +8555,7 @@ pub struct JobLogChunk {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogChunkRow {
     received_at: Option<time::OffsetDateTime>,
     job_id: crate::types::JobId,
@@ -8663,7 +8586,7 @@ type JobLogMaxSeq =
     crate::queries::sql_functions::max_non_negative_bigint<crate::schema::job_log_chunks::seq>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogTailMetaRow {
     seq: crate::types::NonNegativeBigint,
     byte_offset: crate::types::NonNegativeInteger,
@@ -8679,7 +8602,7 @@ struct JobLogTailMetaRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct JobLogLatestSeqRow {
     job_id: crate::types::JobId,
     #[diesel(
@@ -8692,7 +8615,7 @@ struct JobLogLatestSeqRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_log_chunks, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_log_chunks)]
 struct PositionedLogChunkRow {
     lease_offset: Option<crate::types::NonNegativeBigint>,
     stream: crate::types::JobLogStream,
@@ -8700,7 +8623,7 @@ struct PositionedLogChunkRow {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct LogLeaseRow {
     state: crate::types::JobState,
     lease_expires_at: Option<time::OffsetDateTime>,
@@ -9129,36 +9052,51 @@ pub enum SetCheckRunIdOutcome {
     NotFound,
 }
 
+macro_rules! set_github_check_run_id_body {
+    (
+        $connection:expr,
+        $id:expr,
+        $check_run_id:expr,
+        $table:expr,
+        $id_col:expr,
+        $check_run_col:expr,
+        $updated_at_col:expr $(,)?
+    ) => {{
+        let now = $connection.now();
+        let existing: Option<Option<crate::types::PositiveBigint>> = $table
+            .filter($id_col.eq($id))
+            .select($check_run_col)
+            .for_update()
+            .load_at_most_one($connection)
+            .await?;
+        match existing {
+            None => Ok(SetCheckRunIdOutcome::NotFound),
+            Some(Some(existing_id)) => Ok(SetCheckRunIdOutcome::AlreadySet(existing_id)),
+            Some(None) => {
+                diesel::update($table.filter($id_col.eq($id)).filter($check_run_col.is_null()))
+                    .set(($check_run_col.eq(Some($check_run_id)), $updated_at_col.eq(now)))
+                    .execute_one($connection)
+                    .await?;
+                Ok(SetCheckRunIdOutcome::Updated)
+            },
+        }
+    }};
+}
+
 pub async fn set_job_github_check_run_id(
     connection: &mut crate::WriteConnection<'_>,
     job_id: crate::types::JobId,
     check_run_id: crate::types::PositiveBigint,
 ) -> Result<SetCheckRunIdOutcome, crate::Error> {
-    let now = connection.now();
-    let existing: Option<Option<crate::types::PositiveBigint>> = crate::schema::jobs::table
-        .filter(crate::schema::jobs::id.eq(job_id))
-        .select(crate::schema::jobs::github_check_run_id)
-        .for_update()
-        .load_at_most_one(connection)
-        .await?;
-    let Some(current) = existing else {
-        return Ok(SetCheckRunIdOutcome::NotFound);
-    };
-    if let Some(existing_id) = current {
-        return Ok(SetCheckRunIdOutcome::AlreadySet(existing_id));
-    }
-    diesel::update(
-        crate::schema::jobs::table
-            .filter(crate::schema::jobs::id.eq(job_id))
-            .filter(crate::schema::jobs::github_check_run_id.is_null()),
+    set_github_check_run_id_body!(
+        connection,
+        job_id,
+        check_run_id,
+        crate::schema::jobs::table,
+        crate::schema::jobs::id,
+        crate::schema::jobs::github_check_run_id,
+        crate::schema::jobs::updated_at,
     )
-    .set((
-        crate::schema::jobs::github_check_run_id.eq(Some(check_run_id)),
-        crate::schema::jobs::updated_at.eq(now),
-    ))
-    .execute_one(connection)
-    .await?;
-    Ok(SetCheckRunIdOutcome::Updated)
 }
 
 pub async fn set_run_github_check_run_id(
@@ -9166,31 +9104,15 @@ pub async fn set_run_github_check_run_id(
     run_id: crate::types::RunId,
     check_run_id: crate::types::PositiveBigint,
 ) -> Result<SetCheckRunIdOutcome, crate::Error> {
-    let now = connection.now();
-    let existing: Option<Option<crate::types::PositiveBigint>> = crate::schema::runs::table
-        .filter(crate::schema::runs::id.eq(run_id))
-        .select(crate::schema::runs::github_check_run_id)
-        .for_update()
-        .load_at_most_one(connection)
-        .await?;
-    let Some(current) = existing else {
-        return Ok(SetCheckRunIdOutcome::NotFound);
-    };
-    if let Some(existing_id) = current {
-        return Ok(SetCheckRunIdOutcome::AlreadySet(existing_id));
-    }
-    diesel::update(
-        crate::schema::runs::table
-            .filter(crate::schema::runs::id.eq(run_id))
-            .filter(crate::schema::runs::github_check_run_id.is_null()),
+    set_github_check_run_id_body!(
+        connection,
+        run_id,
+        check_run_id,
+        crate::schema::runs::table,
+        crate::schema::runs::id,
+        crate::schema::runs::github_check_run_id,
+        crate::schema::runs::updated_at,
     )
-    .set((
-        crate::schema::runs::github_check_run_id.eq(Some(check_run_id)),
-        crate::schema::runs::updated_at.eq(now),
-    ))
-    .execute_one(connection)
-    .await?;
-    Ok(SetCheckRunIdOutcome::Updated)
 }
 
 pub async fn is_job_terminal(
@@ -9254,7 +9176,7 @@ pub struct JobCheckContext {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct JobCheckRow {
     #[diesel(embed)]
     job: JobRow,
@@ -9381,7 +9303,7 @@ pub async fn read_log_tail(
 }
 
 #[derive(Clone, Debug, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct FinishedTestJob {
     id: crate::types::JobId,
     attempt: crate::types::NonNegativeSmallint,
@@ -9456,7 +9378,7 @@ pub async fn earlier_main_test_jobs(
 }
 
 #[derive(diesel::Queryable, diesel::Selectable)]
-#[diesel(table_name = crate::schema::job_test_reports, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_test_reports)]
 struct JobTestReportRow {
     report_json: serde_json::Value,
 }
@@ -9544,7 +9466,7 @@ const _: () = assert!(RUN_ANNOTATIONS_PER_JOB_MAX <= RUN_ANNOTATIONS_PER_RUN_MAX
 const _: () = assert!(RUN_ANNOTATION_BYTES_MAX >= crate::types::ANNOTATION_MARKDOWN_BYTES_MAX);
 
 #[derive(diesel::Queryable, diesel::Selectable)]
-#[diesel(table_name = crate::schema::run_annotations, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::run_annotations)]
 struct RunAnnotationRow {
     id: crate::types::RunAnnotationId,
     job_id: crate::types::JobId,
@@ -9556,7 +9478,7 @@ struct RunAnnotationRow {
 }
 
 #[derive(diesel::Queryable, diesel::Selectable)]
-#[diesel(table_name = crate::schema::run_annotations, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::run_annotations)]
 struct RunAnnotationSizeRow {
     job_id: crate::types::JobId,
     context: crate::types::AnnotationContext,
@@ -9572,7 +9494,6 @@ type AnnotationOctetLength = crate::queries::sql_functions::annotation_octet_len
 >;
 
 #[derive(diesel::Queryable, diesel::Selectable)]
-#[diesel(check_for_backend(diesel::pg::Pg))]
 struct WatchedAnnotationRow {
     #[diesel(select_expression = crate::schema::jobs::run_id)]
     run_id: crate::types::RunId,
@@ -9953,5 +9874,123 @@ mod budget_selector_tests {
                 next_reservation: None,
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod run_trigger_tests {
+    #[test]
+    fn run_trigger_and_recorded_run_trigger_accessors_cover_all_variants() {
+        let sha: crate::types::Commit = "0123456789abcdef0123456789abcdef01234567".parse().unwrap();
+        let pr = crate::types::PositiveInteger::try_from(42).unwrap();
+        let inputs = crate::types::ci::RunInputs::empty();
+
+        let push = crate::queries::ci_runs::RunTrigger::Push { base_sha: Some(sha) };
+        assert_eq!(push.event(), crate::types::RunTriggerEvent::Push);
+        assert_eq!(push.base_sha(), Some(&sha));
+        assert_eq!(push.pr_number(), None);
+        assert_eq!(push.inputs(), None);
+        assert_eq!(push.pr_sender_is_bot(), None);
+
+        let pull_request = crate::queries::ci_runs::RunTrigger::PullRequest {
+            sender_is_bot: Some(true),
+            pr_number: pr,
+            base_sha: sha,
+        };
+        assert_eq!(pull_request.event(), crate::types::RunTriggerEvent::PullRequest);
+        assert_eq!(pull_request.base_sha(), Some(&sha));
+        assert_eq!(pull_request.pr_number(), Some(pr));
+        assert_eq!(pull_request.inputs(), None);
+        assert_eq!(pull_request.pr_sender_is_bot(), Some(true));
+
+        let manual =
+            crate::queries::ci_runs::RunTrigger::Manual { base_sha: None, inputs: inputs.clone() };
+        assert_eq!(manual.event(), crate::types::RunTriggerEvent::Manual);
+        assert_eq!(manual.base_sha(), None);
+        assert_eq!(manual.pr_number(), None);
+        assert_eq!(manual.inputs(), Some(&inputs));
+        assert_eq!(manual.pr_sender_is_bot(), None);
+
+        let schedule = crate::queries::ci_runs::RunTrigger::Schedule { base_sha: Some(sha) };
+        assert_eq!(schedule.event(), crate::types::RunTriggerEvent::Schedule);
+        assert_eq!(schedule.base_sha(), Some(&sha));
+        assert_eq!(schedule.pr_number(), None);
+        assert_eq!(schedule.inputs(), None);
+        assert_eq!(schedule.pr_sender_is_bot(), None);
+
+        let idle = crate::queries::ci_runs::RunTrigger::Idle { base_sha: None };
+        assert_eq!(idle.event(), crate::types::RunTriggerEvent::Idle);
+        assert_eq!(idle.base_sha(), None);
+        assert_eq!(idle.pr_number(), None);
+        assert_eq!(idle.inputs(), None);
+        assert_eq!(idle.pr_sender_is_bot(), None);
+
+        let rec_push = crate::queries::ci_runs::RecordedRunTrigger::Push { base_sha: Some(sha) };
+        assert_eq!(rec_push.event(), crate::types::RunTriggerEvent::Push);
+        assert_eq!(rec_push.base_sha(), Some(&sha));
+        assert_eq!(rec_push.pr_number(), None);
+        assert_eq!(rec_push.inputs(), None);
+        assert_eq!(rec_push.pr_sender_is_bot(), None);
+        assert!(!rec_push.pr_prior_human_push());
+
+        let rec_pr_bot = crate::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: crate::queries::ci_runs::RecordedPullRequestSender::Bot {
+                prior_human_push: true,
+            },
+            pr_number: pr,
+            base_sha: sha,
+        };
+        assert_eq!(rec_pr_bot.event(), crate::types::RunTriggerEvent::PullRequest);
+        assert_eq!(rec_pr_bot.base_sha(), Some(&sha));
+        assert_eq!(rec_pr_bot.pr_number(), Some(pr));
+        assert_eq!(rec_pr_bot.inputs(), None);
+        assert_eq!(rec_pr_bot.pr_sender_is_bot(), Some(true));
+        assert!(rec_pr_bot.pr_prior_human_push());
+
+        let rec_pr_human = crate::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: crate::queries::ci_runs::RecordedPullRequestSender::Human,
+            pr_number: pr,
+            base_sha: sha,
+        };
+        assert_eq!(rec_pr_human.pr_sender_is_bot(), Some(false));
+        assert!(!rec_pr_human.pr_prior_human_push());
+
+        let rec_pr_unknown = crate::queries::ci_runs::RecordedRunTrigger::PullRequest {
+            sender: crate::queries::ci_runs::RecordedPullRequestSender::Unknown {
+                prior_human_push: true,
+            },
+            pr_number: pr,
+            base_sha: sha,
+        };
+        assert_eq!(rec_pr_unknown.pr_sender_is_bot(), None);
+        assert!(rec_pr_unknown.pr_prior_human_push());
+
+        let rec_manual = crate::queries::ci_runs::RecordedRunTrigger::Manual {
+            base_sha: None,
+            inputs: inputs.clone(),
+        };
+        assert_eq!(rec_manual.event(), crate::types::RunTriggerEvent::Manual);
+        assert_eq!(rec_manual.base_sha(), None);
+        assert_eq!(rec_manual.pr_number(), None);
+        assert_eq!(rec_manual.inputs(), Some(&inputs));
+        assert_eq!(rec_manual.pr_sender_is_bot(), None);
+        assert!(!rec_manual.pr_prior_human_push());
+
+        let rec_schedule =
+            crate::queries::ci_runs::RecordedRunTrigger::Schedule { base_sha: Some(sha) };
+        assert_eq!(rec_schedule.event(), crate::types::RunTriggerEvent::Schedule);
+        assert_eq!(rec_schedule.base_sha(), Some(&sha));
+        assert_eq!(rec_schedule.pr_number(), None);
+        assert_eq!(rec_schedule.inputs(), None);
+        assert_eq!(rec_schedule.pr_sender_is_bot(), None);
+        assert!(!rec_schedule.pr_prior_human_push());
+
+        let rec_idle = crate::queries::ci_runs::RecordedRunTrigger::Idle { base_sha: None };
+        assert_eq!(rec_idle.event(), crate::types::RunTriggerEvent::Idle);
+        assert_eq!(rec_idle.base_sha(), None);
+        assert_eq!(rec_idle.pr_number(), None);
+        assert_eq!(rec_idle.inputs(), None);
+        assert_eq!(rec_idle.pr_sender_is_bot(), None);
+        assert!(!rec_idle.pr_prior_human_push());
     }
 }

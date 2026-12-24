@@ -8,6 +8,7 @@ pub const ACTIVE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(2_000).un
 pub const FINISHED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_000).unwrap();
 pub const REGRADES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const PROJECTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
+pub const HISTORY_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 const TRACKED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 const ITEMS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3_000).unwrap();
 
@@ -68,7 +69,7 @@ pub async fn findings(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct Waiting {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub target_repo: Option<crate::types::sentinel::SentinelRepo>,
@@ -92,7 +93,7 @@ pub async fn waiting(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_outcomes, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_outcomes)]
 pub struct Completed {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub happened_at: time::OffsetDateTime,
@@ -160,7 +161,7 @@ pub async fn improved_insights(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct ProjectName {
     pub id: crate::types::ProjectId,
     pub slug: crate::types::ProjectSlug,
@@ -194,6 +195,33 @@ impl Item {
             Self::Suggestion(_) => Kind::Suggestion,
         }
     }
+
+    fn from_columns(
+        fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
+        insight: Option<crate::types::InsightId>,
+        suggestion: Option<crate::types::SuggestionId>,
+    ) -> Self {
+        match (fingerprint, insight, suggestion) {
+            (Some(fingerprint), None, None) => Self::Finding(fingerprint),
+            (None, Some(id), None) => Self::Insight(id),
+            (None, None, Some(id)) => Self::Suggestion(id),
+            _ => unreachable!("a CHECK keeps exactly one item in each row"),
+        }
+    }
+
+    const fn columns(
+        &self,
+    ) -> (
+        Option<&crate::types::sentinel::SentinelFingerprint>,
+        Option<crate::types::InsightId>,
+        Option<crate::types::SuggestionId>,
+    ) {
+        match self {
+            Self::Finding(fingerprint) => (Some(fingerprint), None, None),
+            Self::Insight(id) => (None, Some(*id), None),
+            Self::Suggestion(id) => (None, None, Some(*id)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +232,7 @@ pub enum Kind {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::inbox_regrades, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::inbox_regrades)]
 struct RegradeRow {
     finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
     insight_id: Option<crate::types::InsightId>,
@@ -212,6 +240,7 @@ struct RegradeRow {
     ruled: crate::types::inbox::InboxGrade,
     chosen: Option<crate::types::inbox::InboxGrade>,
     chosen_at: time::OffsetDateTime,
+    admin_user_id: Option<crate::types::AdminUserId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -220,17 +249,19 @@ pub struct Regrade {
     pub ruled: crate::types::inbox::InboxGrade,
     pub chosen: Option<crate::types::inbox::InboxGrade>,
     pub chosen_at: time::OffsetDateTime,
+    pub admin: Option<crate::types::AdminUserId>,
 }
 
 impl Regrade {
     fn from_row(row: RegradeRow) -> Self {
-        let item = match (row.finding_fingerprint, row.insight_id, row.suggestion_id) {
-            (Some(fingerprint), None, None) => Item::Finding(fingerprint),
-            (None, Some(id), None) => Item::Insight(id),
-            (None, None, Some(id)) => Item::Suggestion(id),
-            _ => unreachable!("inbox_regrades_one_item"),
-        };
-        Self { item, ruled: row.ruled, chosen: row.chosen, chosen_at: row.chosen_at }
+        let item = Item::from_columns(row.finding_fingerprint, row.insight_id, row.suggestion_id);
+        Self {
+            item,
+            ruled: row.ruled,
+            chosen: row.chosen,
+            chosen_at: row.chosen_at,
+            admin: row.admin_user_id,
+        }
     }
 }
 
@@ -276,12 +307,9 @@ pub async fn insert_regrade(
     item: &Item,
     ruled: crate::types::inbox::InboxGrade,
     chosen: Option<crate::types::inbox::InboxGrade>,
+    admin: Option<crate::types::AdminUserId>,
 ) -> Result<(), crate::Error> {
-    let (fingerprint, insight, suggestion) = match item {
-        Item::Finding(fingerprint) => (Some(fingerprint), None, None),
-        Item::Insight(id) => (None, Some(*id), None),
-        Item::Suggestion(id) => (None, None, Some(*id)),
-    };
+    let (fingerprint, insight, suggestion) = item.columns();
     let chosen_at = connection.now().get();
     diesel::insert_into(crate::schema::inbox_regrades::table)
         .values((
@@ -291,8 +319,179 @@ pub async fn insert_regrade(
             crate::schema::inbox_regrades::ruled.eq(ruled),
             crate::schema::inbox_regrades::chosen.eq(chosen),
             crate::schema::inbox_regrades::chosen_at.eq(chosen_at),
+            crate::schema::inbox_regrades::admin_user_id.eq(admin),
         ))
         .execute_one(connection)
         .await?;
     Ok(())
+}
+
+pub async fn regrades_of(
+    connection: &mut crate::ReadConnection<'_>,
+    item: &Item,
+) -> Result<Vec<Regrade>, crate::Error> {
+    let regrades = crate::schema::inbox_regrades::table
+        .select(RegradeRow::as_select())
+        .order(crate::schema::inbox_regrades::id.desc());
+    let rows = match item {
+        Item::Finding(fingerprint) => {
+            regrades
+                .filter(crate::schema::inbox_regrades::finding_fingerprint.eq(fingerprint))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+        Item::Insight(id) => {
+            regrades
+                .filter(crate::schema::inbox_regrades::insight_id.eq(id))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+        Item::Suggestion(id) => {
+            regrades
+                .filter(crate::schema::inbox_regrades::suggestion_id.eq(id))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+    };
+    Ok(rows.into_iter().map(Regrade::from_row).collect())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Deed {
+    Start,
+    Archive(crate::types::inbox::ArchiveReason),
+    Heart,
+    Unheart,
+    Snooze,
+}
+
+impl Deed {
+    const fn columns(
+        &self,
+    ) -> (crate::types::inbox::InboxDeed, Option<crate::types::inbox::ArchiveReason>) {
+        match self {
+            Self::Start => (crate::types::inbox::InboxDeed::Start, None),
+            Self::Archive(reason) => (crate::types::inbox::InboxDeed::Archive, Some(*reason)),
+            Self::Heart => (crate::types::inbox::InboxDeed::Heart, None),
+            Self::Unheart => (crate::types::inbox::InboxDeed::Unheart, None),
+            Self::Snooze => (crate::types::inbox::InboxDeed::Snooze, None),
+        }
+    }
+}
+
+#[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+#[diesel(table_name = crate::schema::inbox_deeds)]
+struct DeedRow {
+    finding_fingerprint: Option<crate::types::sentinel::SentinelFingerprint>,
+    insight_id: Option<crate::types::InsightId>,
+    suggestion_id: Option<crate::types::SuggestionId>,
+    deed: crate::types::inbox::InboxDeed,
+    archive_reason: Option<crate::types::inbox::ArchiveReason>,
+    note: Option<crate::types::NonEmptyText>,
+    admin_user_id: Option<crate::types::AdminUserId>,
+    at: time::OffsetDateTime,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Done {
+    pub item: Item,
+    pub deed: Deed,
+    pub note: Option<crate::types::NonEmptyText>,
+    pub admin: Option<crate::types::AdminUserId>,
+    pub at: time::OffsetDateTime,
+}
+
+impl Done {
+    fn from_row(row: DeedRow) -> Self {
+        let deed = match (row.deed, row.archive_reason) {
+            (crate::types::inbox::InboxDeed::Archive, Some(reason)) => Deed::Archive(reason),
+            (crate::types::inbox::InboxDeed::Start, None) => Deed::Start,
+            (crate::types::inbox::InboxDeed::Heart, None) => Deed::Heart,
+            (crate::types::inbox::InboxDeed::Unheart, None) => Deed::Unheart,
+            (crate::types::inbox::InboxDeed::Snooze, None) => Deed::Snooze,
+            _ => unreachable!("inbox_deeds_reason_of_archive"),
+        };
+        Self {
+            item: Item::from_columns(row.finding_fingerprint, row.insight_id, row.suggestion_id),
+            deed,
+            note: row.note,
+            admin: row.admin_user_id,
+            at: row.at,
+        }
+    }
+}
+
+pub async fn insert_deed(
+    connection: &mut crate::WriteConnection<'_>,
+    item: &Item,
+    deed: &Deed,
+    note: Option<&crate::types::NonEmptyText>,
+    admin: Option<crate::types::AdminUserId>,
+) -> Result<(), crate::Error> {
+    let (fingerprint, insight, suggestion) = item.columns();
+    let (deed, reason) = deed.columns();
+    let at = connection.now().get();
+    diesel::insert_into(crate::schema::inbox_deeds::table)
+        .values((
+            crate::schema::inbox_deeds::finding_fingerprint.eq(fingerprint),
+            crate::schema::inbox_deeds::insight_id.eq(insight),
+            crate::schema::inbox_deeds::suggestion_id.eq(suggestion),
+            crate::schema::inbox_deeds::deed.eq(deed),
+            crate::schema::inbox_deeds::archive_reason.eq(reason),
+            crate::schema::inbox_deeds::note.eq(note),
+            crate::schema::inbox_deeds::admin_user_id.eq(admin),
+            crate::schema::inbox_deeds::at.eq(at),
+        ))
+        .execute_one(connection)
+        .await
+}
+
+pub async fn deeds_of(
+    connection: &mut crate::ReadConnection<'_>,
+    item: &Item,
+) -> Result<Vec<Done>, crate::Error> {
+    let deeds = crate::schema::inbox_deeds::table
+        .select(DeedRow::as_select())
+        .order(crate::schema::inbox_deeds::id.desc());
+    let rows = match item {
+        Item::Finding(fingerprint) => {
+            deeds
+                .filter(crate::schema::inbox_deeds::finding_fingerprint.eq(fingerprint))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+        Item::Insight(id) => {
+            deeds
+                .filter(crate::schema::inbox_deeds::insight_id.eq(id))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+        Item::Suggestion(id) => {
+            deeds
+                .filter(crate::schema::inbox_deeds::suggestion_id.eq(id))
+                .load_up_to(connection, HISTORY_MAX)
+                .await?
+        },
+    };
+    Ok(rows.into_iter().map(Done::from_row).collect())
+}
+
+pub async fn finding_opinions_since(
+    connection: &mut crate::ReadConnection<'_>,
+    since: time::OffsetDateTime,
+) -> Result<Vec<Done>, crate::Error> {
+    let opinions = [
+        crate::types::inbox::InboxDeed::Archive,
+        crate::types::inbox::InboxDeed::Heart,
+        crate::types::inbox::InboxDeed::Unheart,
+    ];
+    let rows = crate::schema::inbox_deeds::table
+        .filter(crate::schema::inbox_deeds::finding_fingerprint.is_not_null())
+        .filter(crate::schema::inbox_deeds::deed.eq_any(opinions))
+        .filter(crate::schema::inbox_deeds::at.ge(since))
+        .select(DeedRow::as_select())
+        .order(crate::schema::inbox_deeds::id.desc())
+        .load_up_to(connection, REGRADES_MAX)
+        .await?;
+    Ok(rows.into_iter().map(Done::from_row).collect())
 }

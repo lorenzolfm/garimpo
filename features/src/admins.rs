@@ -3188,7 +3188,8 @@ mod lifecycle {
           mcp_observability_actions, admin_passkey_challenges, admin_sessions,
           admin_user_auth_attempts, admin_user_passkeys, admin_user_passwords,
           admin_user_permissions, admin_user_recovery_codes, admin_user_totp_enrolments,
-          admin_user_totps, admin_users, cron_runs, crons RESTART IDENTITY;
+          admin_user_totps, admin_users, cron_runs, crons, inbox_deeds, inbox_regrades
+          RESTART IDENTITY;
         ALTER TABLE admin_logs ENABLE TRIGGER admin_logs_kept_truncate;
         ALTER TABLE mcp_run_actions ENABLE TRIGGER mcp_run_actions_kept_truncate;
         ALTER TABLE mcp_schedule_actions ENABLE TRIGGER mcp_schedule_actions_kept_truncate;

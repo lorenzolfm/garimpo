@@ -719,7 +719,7 @@ pub struct Worker {
     reason = "Diesel projection of workers table capability and control columns"
 )]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,
@@ -1068,7 +1068,7 @@ pub enum PairWorkerOutcome {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::pairing_tokens, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::pairing_tokens)]
 struct PairingTokenRow {
     id: crate::types::PairingTokenId,
     labels: crate::types::ci::Labels,
@@ -1234,7 +1234,7 @@ pub enum HeartbeatOutcome {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerHeartbeatRow {
     status: crate::types::WorkerStatus,
     max_concurrency: crate::types::ci::MaxConcurrency,
@@ -1552,7 +1552,7 @@ pub struct ActiveBatchFleet {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct ActiveBatchLaneWorkerRow {
     name: crate::types::WorkerName,
     batch_max_cpu_millicores: Option<crate::types::PositiveInteger>,
@@ -2010,7 +2010,7 @@ pub struct DiskGatedWorkerAlert {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct DiskGatedWorkerRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,

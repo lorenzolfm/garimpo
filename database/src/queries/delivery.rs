@@ -39,7 +39,7 @@ const _: () = assert!(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct LongRunningJob {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -76,7 +76,7 @@ pub async fn list_long_running_jobs(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::job_attempt_resources, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::job_attempt_resources)]
 struct AttemptDurationRow {
     wall_time_ms: Option<crate::types::PositiveBigint>,
 }
@@ -134,7 +134,7 @@ impl QueueLane {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct OldestQueuedJob {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -190,7 +190,7 @@ pub async fn list_oldest_queued_jobs(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 pub struct FinishedDeploy {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -245,7 +245,7 @@ pub async fn list_latest_deploys(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct NetworkFailures {
     #[diesel(select_expression = crate::schema::projects::slug)]
     #[diesel(select_expression_type = crate::schema::projects::slug)]
@@ -302,7 +302,7 @@ pub struct EndedSlot {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::slots, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::slots)]
 struct EndedSlotRow {
     #[diesel(select_expression = crate::schema::schedules::id)]
     #[diesel(select_expression_type = crate::schema::schedules::id)]
@@ -395,7 +395,7 @@ pub async fn list_ended_scheduled_slots(
 type FailedRunResults = std::collections::BTreeMap<crate::types::RunId, SlotResult>;
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::jobs, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::jobs)]
 struct SlotJobEnd {
     run_id: crate::types::RunId,
     kind: crate::types::JobKind,
@@ -472,7 +472,7 @@ pub struct WorkerStanding {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::workers, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::workers)]
 struct WorkerStandingRow {
     id: crate::types::WorkerId,
     name: crate::types::WorkerName,

@@ -207,7 +207,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::Hostname, diesel::pg::Pg
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 pub struct Created {
     pub id: crate::types::AdminUserId,
     pub public_id: crate::types::Uuidv7,
@@ -215,7 +215,7 @@ pub struct Created {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 struct Made {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
@@ -255,7 +255,7 @@ pub async fn exists_by_email_blind_index(
 }
 
 #[derive(Debug, Clone, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 struct Row {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
@@ -266,7 +266,7 @@ struct Row {
 }
 
 #[derive(Debug, Clone, Copy, diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 pub(crate) struct ActiveRow {
     id: crate::types::AdminUserId,
     public_id: crate::types::Uuidv7,
@@ -367,7 +367,7 @@ pub async fn find(
 
 #[cfg(feature = "testing")]
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 struct ActiveWithPasswordRow {
     #[diesel(embed)]
     admin: ActiveRow,
@@ -393,7 +393,7 @@ pub async fn find_active(
 #[derive(
     Debug, Clone, PartialEq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 pub struct StoredEmail {
     pub email: crate::types::SealedBytea<EmailClass>,
     pub email_blind_index: crate::types::BlindIndex<EmailBlindIndex>,
@@ -471,7 +471,7 @@ pub async fn find_by_public_id(
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::admin_users, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_users)]
 pub struct Named {
     pub id: crate::types::AdminUserId,
     pub public_id: crate::types::Uuidv7,

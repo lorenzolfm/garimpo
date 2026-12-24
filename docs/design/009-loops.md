@@ -166,8 +166,8 @@ text before it is filed.
 
 ## Start
 
-1. The suggestion page shows the full issue text of the selected option: the problem, the evidence,
-   the brief and the options not taken. The title and the text can be edited.
+1. [The item's page](#one-page-for-each-item) shows the full issue text of each option: the problem,
+   the evidence, the brief and the options not taken. The title and the text can be edited.
 2. **Start** files exactly that text in the project's repository, plus a footer with a link back and a
    hidden marker.
 3. The page then shows the issue, and `lune start --ship <issue>` to copy. garimpo can't reach lune
@@ -188,8 +188,8 @@ Start needs an admin session and is written to the audit log, like handing off a
 
 `/inbox` is the one list of what garimpo found: Sentinel findings, CI insights and the suggestions of
 loops. Each kind keeps its own table, its own actions and its own policy for filing issues. The inbox
-only reads them, grades them and groups them. A row opens the page of its own kind, and nothing is
-filed from the inbox.
+only reads them, grades them and groups them. A row opens [the item's page](#one-page-for-each-item),
+and nothing is filed from the list.
 
 ### Trays
 
@@ -289,6 +289,47 @@ Findings that share a probable cause are one row, such as "4 services restarting
 opens to its members. [The rules](007-sentinel.md#one-cause-one-row) are fixed, and when they are
 unsure they don't merge. A row has the highest grade of its members.
 
+### One Page for Each Item
+
+A finding, an insight and a suggestion open the same page, at `/inbox/<kind>/<id>`. The old addresses
+of the three redirect to it. From top to bottom:
+
+1. The goal and the kind, with arrows to the previous and the next item of the same tray.
+2. The grade, the goal, the state and the date issued.
+3. A title, then two or three sentences. Each ends with a chip that opens its source.
+4. **Archive**, **Useful** (a heart) and, for a finding, **Snooze**.
+5. Three tabs:
+
+| Tab | Shows |
+| --- | --- |
+| **Solutions** | One to three solutions, the recommended one first |
+| **Activity** | Each sweep that changed the item, its grade changes, what an investigation checked, who acted, the issue and the pull request |
+| **Evidence** | The chart with its threshold, then one line for each source, with its link and age |
+
+A **solution** has a title, a summary, three tags and a prompt. The color of a tag says whether it is
+good or bad for the person: a high impact is green, and a high risk is red. The tag always says it in
+words too. A second or third solution is there only when it is a real alternative.
+
+The **prompt** is the text of the issue, written so that an agent that has seen nothing of this can
+work from it: the problem, the evidence, where to look, what to change, how to know that it worked,
+and what not to touch. A person can edit it and copy it. **Start** files exactly the text on the
+screen, with the ending that the page shows. Nothing is filed or run before that click. When Start
+isn't possible, the page says why and the prompt can still be copied.
+
+| Item | Where its solutions come from |
+| --- | --- |
+| Finding | [An investigation, the model call that explains it, or its runbook](007-sentinel.md#solutions) |
+| Insight | The options that garimpo's rules or the analyst gave it |
+| Suggestion | The options of the loop's agent |
+
+**Archive** asks why: *not worth it*, *expected* or *wrong*, with an optional note. It mutes a
+finding and dismisses an insight or a suggestion. The reason, the heart and the start are kept in
+`inbox_deeds` with who did it, and are written to the audit log. Sentinel
+[learns from them](007-sentinel.md#outcomes).
+
+After an insight or a finding has an issue in a repository that is a project, the `track-suggestions`
+cron also looks for the pull request that closes it, and Activity shows it.
+
 ### Limits and Failures
 
 - Each source loads by itself. When one fails, the others still show, and the page names the one that
@@ -304,7 +345,7 @@ unsure they don't merge. A row has the highest grade of its members.
 | `/inbox?group=<key>` | One group with all its rows |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
 | `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
-| `/suggestions/<id>` | Evidence, options side by side, the editable issue, and the history. A design suggestion also has [a canvas](010-design-canvas.md) |
+| `/inbox/<kind>/<id>` | [The page of one item](#one-page-for-each-item). A design suggestion also has [a canvas](010-design-canvas.md) |
 
 - A row is one line: a state icon, the title, the age and, on hover or focus, **Start**. **Start**
   opens the item where its issue text is read and filed. The details of a row hold the reason of its
@@ -312,7 +353,8 @@ unsure they don't merge. A row has the highest grade of its members.
 - One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
   kind, grade and state. They are in the address, so a filtered inbox can be linked.
 - The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?` lists the
-  shortcuts. Each row is also a plain link. On a suggestion, `1` to `3` choose an option.
+  shortcuts. Each row is also a plain link. On an item's page, `j` and `k` open the next and the
+  previous item, and `1` to `3` go to a solution.
 - Times are relative, with the exact time on hover. Numbers in titles are rounded for people.
 - A grade has an icon and a word, and never only a color. Text meets WCAG AA in the light and the dark
   theme, which follow the system setting.
@@ -323,12 +365,11 @@ unsure they don't merge. A row has the highest grade of its members.
 
 The first slice shipped the whole path with one template, "Trustworthy tests": model, runs, inbox, Start,
 tracking and a Reflect that a person fills in. The next one put Sentinel findings and CI insights in
-the inbox ([#637](https://github.com/lorenzolfm/garimpo/issues/637)).
+the inbox ([#637](https://github.com/lorenzolfm/garimpo/issues/637)), and then gave the three kinds one
+page with solutions and a ready prompt ([#638](https://github.com/lorenzolfm/garimpo/issues/638)).
 
 Later slices, each an issue of its own:
 
-- One detail page for the three kinds, with solutions and a ready prompt
-  ([#638](https://github.com/lorenzolfm/garimpo/issues/638))
 - A check after the deploy ([#639](https://github.com/lorenzolfm/garimpo/issues/639))
 - Reflect by measuring the cited signals again
   ([#600](https://github.com/lorenzolfm/garimpo/issues/600))

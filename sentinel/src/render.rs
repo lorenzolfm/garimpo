@@ -48,7 +48,8 @@ impl Audience {
         }
     }
 
-    fn clean(self, text: &str) -> String {
+    #[must_use]
+    pub fn clean(self, text: &str) -> String {
         let without_secrets = crate::redact::redact_lines(text);
         match self {
             Self::Private => without_secrets,
@@ -143,7 +144,7 @@ pub fn regression_comment_with_explanation(
     finish(body, "")
 }
 
-fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
+pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     let at = when(context.now);
     if context.audience == Audience::PublicUnclaimed {
         return format!(
@@ -223,7 +224,7 @@ fn details(
     out
 }
 
-const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Something changed at about the time the value crossed the threshold: a deploy, a \
@@ -273,7 +274,7 @@ const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
     }
 }
 
-const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Find when the value crossed the threshold and undo or fix what changed then. If the \
@@ -310,7 +311,8 @@ const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
     }
 }
 
-fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
+#[must_use]
+pub fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
     match audience {
         Audience::Private | Audience::Public => {
             crate::finding::one_line(&audience.clean(&title(finding)), TITLE_MAX_CHARS)
@@ -540,6 +542,23 @@ fn table_code(text: &str) -> String {
     format!("{fence}{pad}{escaped}{pad}{fence}")
 }
 
+#[must_use]
+pub fn ending(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+    has_marker: bool,
+) -> String {
+    let link = link_to(finding, garimpo_url)
+        .map_or_else(String::new, |link| format!("[{}]({}).", link.label, link.url));
+    let marker = if has_marker {
+        format!("\n{}\n", crate::ledger::marker(finding.fingerprint, &finding.probe))
+    } else {
+        String::new()
+    };
+    let link = if link.is_empty() { link } else { format!("\n{link}\n") };
+    format!("{link}{}{marker}", footer(finding))
+}
+
 fn footer(finding: &crate::finding::Finding) -> String {
     format!("{FOOTER} Fingerprint {}.</sub>\n", code(&finding.fingerprint.to_string()))
 }
@@ -738,18 +757,24 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         },
         Audience::PublicUnclaimed => Vec::new(),
     };
-    if let Some(garimpo) = context.garimpo_url {
-        items.push(Link {
-            label: "Open the finding in garimpo".to_owned(),
-            url: format!("{}/sentinel/{}", garimpo.as_str(), finding.fingerprint),
-        });
-    }
+    items.extend(link_to(finding, context.garimpo_url));
     if items.is_empty() {
         return String::new();
     }
     let lines: Vec<String> =
         items.into_iter().map(|link| format!("- [{}]({})", link.label, link.url)).collect();
     format!("\n#### Look closer\n\n{}\n", lines.join("\n"))
+}
+
+pub(crate) fn link_to(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+) -> Option<Link> {
+    let garimpo = garimpo_url?;
+    Some(Link {
+        label: "Open the finding in garimpo".to_owned(),
+        url: format!("{}/inbox/finding/{}", garimpo.as_str(), finding.fingerprint),
+    })
 }
 
 pub(crate) fn is_safe_url(url: &str) -> bool {
@@ -945,7 +970,7 @@ pub fn percent(ratio: f64) -> String {
     format!("{:.0}%", ratio * 100.0)
 }
 
-fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
+pub(crate) fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
     let card = &digest.scorecard;
     let total = &card.total;
     let precision = total.precision().map_or_else(

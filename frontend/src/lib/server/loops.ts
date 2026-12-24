@@ -71,8 +71,6 @@ import {
   unary,
 } from "$lib/server/grpc";
 
-const START_TIMEOUT_MS = 20_000;
-
 const CADENCES: Partial<Record<LoopCadence, LoopCadenceName>> = {
   [LoopCadence.MANUAL]: "manual",
   [LoopCadence.DAILY]: "daily",
@@ -568,33 +566,6 @@ export async function removeContextItem(token: string, itemPublicId: string) {
     client,
     client.removeContextItem,
     { itemPublicId },
-    { metadata: authMetadata(token) },
-  );
-}
-
-export async function startSuggestion(
-  token: string,
-  start: {
-    suggestionPublicId: string;
-    option: number;
-    issueTitle: string;
-    issueBody: string;
-    designVersionPublicId?: string;
-  },
-) {
-  const client = loops();
-  await unary(client, client.startSuggestion, start, {
-    metadata: authMetadata(token),
-    timeoutMs: START_TIMEOUT_MS,
-  });
-}
-
-export async function dismissSuggestion(token: string, suggestionPublicId: string, reason: string) {
-  const client = loops();
-  await unary(
-    client,
-    client.dismissSuggestion,
-    { suggestionPublicId, reason },
     { metadata: authMetadata(token) },
   );
 }

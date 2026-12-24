@@ -202,6 +202,10 @@ attempt, or when a statement times out on a lock, the client gets `503` or `ABOR
 during the `COMMIT` leaves its outcome unknown, so the client gets `500` or `UNKNOWN`. The sweep for
 missed webhooks delivers a GitHub webhook again after either answer.
 
+`garimpo admin worker update` and `garimpo admin worker revoke` have no client that tries again, so
+they try up to 5 times when the worker's row stays locked. Each `LeaseJob` locks that row, and a busy
+worker has many of them in line.
+
 ### UploadNar
 
 The existing `rpc.server.call.duration` histogram keeps its labels and finite buckets through

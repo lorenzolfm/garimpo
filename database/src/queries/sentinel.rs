@@ -37,7 +37,7 @@ diesel::infix_operator!(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct SentinelFinding {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub probe: crate::types::sentinel::SentinelProbeName,
@@ -87,7 +87,7 @@ impl SentinelFinding {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct TrackedFindingRow {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub probe: crate::types::sentinel::SentinelProbeName,
@@ -105,7 +105,7 @@ pub struct TrackedFindingRow {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_sightings)]
 pub struct SentinelSighting {
     pub id: crate::types::SentinelSightingId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -118,7 +118,7 @@ pub struct SentinelSighting {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct SentinelAction {
     pub id: crate::types::SentinelActionId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -212,7 +212,7 @@ pub struct FindingsPage {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 struct FingerprintRow {
     fingerprint: crate::types::sentinel::SentinelFingerprint,
 }
@@ -333,7 +333,7 @@ pub async fn get_finding_for_update(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::sentinel_sightings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_sightings)]
 pub struct LatestSighting {
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
     pub id: crate::types::SentinelSightingId,
@@ -386,6 +386,57 @@ pub async fn list_sightings_for_finding(
         .await
 }
 
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_explanations)]
+pub struct StoredExplanation {
+    pub explanation_json: serde_json::Value,
+    pub explained_at: time::OffsetDateTime,
+}
+
+pub async fn explanation_of(
+    connection: &mut crate::ReadConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+) -> Result<Option<StoredExplanation>, crate::Error> {
+    crate::schema::sentinel_explanations::table
+        .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint))
+        .select(StoredExplanation::as_select())
+        .load_at_most_one(connection)
+        .await
+}
+
+pub async fn replace_explanation(
+    connection: &mut crate::WriteConnection<'_>,
+    fingerprint: &crate::types::sentinel::SentinelFingerprint,
+    explanation: Option<&serde_json::Value>,
+) -> Result<(), crate::Error> {
+    let Some(explanation) = explanation else {
+        diesel::delete(
+            crate::schema::sentinel_explanations::table
+                .filter(crate::schema::sentinel_explanations::fingerprint.eq(fingerprint)),
+        )
+        .execute_at_most_one(connection)
+        .await?;
+        return Ok(());
+    };
+    let now = connection.now().get();
+    diesel::insert_into(crate::schema::sentinel_explanations::table)
+        .values((
+            crate::schema::sentinel_explanations::fingerprint.eq(fingerprint),
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .on_conflict(crate::schema::sentinel_explanations::fingerprint)
+        .do_update()
+        .set((
+            crate::schema::sentinel_explanations::explanation_json.eq(explanation),
+            crate::schema::sentinel_explanations::explained_at.eq(now),
+        ))
+        .execute_one(connection)
+        .await
+}
+
 pub async fn list_actions_for_finding(
     connection: &mut crate::ReadConnection<'_>,
     fingerprint: &crate::types::sentinel::SentinelFingerprint,
@@ -406,7 +457,7 @@ pub async fn list_actions_for_finding(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct SuggestionMade {
     pub target_repo: Option<crate::types::sentinel::SentinelRepo>,
     pub created_at: time::OffsetDateTime,
@@ -454,7 +505,7 @@ pub async fn list_waiting_suggestions(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_actions, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_actions)]
 pub struct WaitingKind {
     pub id: crate::types::SentinelActionId,
     pub fingerprint: crate::types::sentinel::SentinelFingerprint,
@@ -517,6 +568,7 @@ pub async fn latest_action(
 pub async fn queue_suggestion(
     connection: &mut crate::WriteConnection<'_>,
     id: crate::types::SentinelActionId,
+    payload: &serde_json::Value,
 ) -> Result<Option<SentinelAction>, crate::Error> {
     diesel::update(
         crate::schema::sentinel_actions::table.filter(
@@ -526,10 +578,11 @@ pub async fn queue_suggestion(
             ),
         ),
     )
-    .set(
+    .set((
         crate::schema::sentinel_actions::status
             .eq(crate::types::sentinel::SentinelActionStatus::Enqueued),
-    )
+        crate::schema::sentinel_actions::payload_json.eq(Some(payload)),
+    ))
     .returning(SentinelAction::as_returning())
     .get_at_most_one(connection)
     .await
@@ -592,7 +645,7 @@ pub async fn withdraw_suggestion(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::projects, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::projects)]
 pub struct RepoVisibilityRow {
     pub github_owner: crate::types::GithubLogin,
     pub github_repo: crate::types::GithubRepoName,
@@ -612,7 +665,7 @@ pub async fn project_visibilities(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_control, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_control)]
 pub struct SentinelControl {
     paused_at: Option<time::OffsetDateTime>,
     pause_reason: Option<crate::types::NonEmptyText>,
@@ -702,7 +755,7 @@ pub async fn record_sweep(
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::sentinel_findings, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::sentinel_findings)]
 pub struct FindingStateCount {
     pub state: crate::types::sentinel::SentinelFindingState,
     #[diesel(select_expression = diesel::dsl::count_star())]
