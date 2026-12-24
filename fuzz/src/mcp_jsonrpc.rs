@@ -289,6 +289,42 @@ fn parse_tool_arguments(tool_name: &str, raw_arguments: &serde_json::Value, raw_
             }
             observe(parse_optional_page_limit(arguments));
         },
+        "list_inbox" => {
+            let filters = ["project", "kind", "grade", "tray", "state", "offset", "limit"];
+            if !check_allowed_keys(arguments, &filters) {
+                return;
+            }
+            let Ok(project) = parse_optional_str(arguments, "project") else {
+                return;
+            };
+            if let Some(project) = project {
+                observe(parse_project_filter(project));
+            }
+            let Ok(offset) = parse_optional_u64(arguments, "offset") else {
+                return;
+            };
+            observe(offset.map(usize::try_from));
+            observe(parse_optional_page_limit(arguments));
+        },
+        "get_inbox_item" => {
+            if !check_allowed_keys(arguments, &["kind", "id"]) {
+                return;
+            }
+            let Some(id) = arguments.get("id").and_then(serde_json::Value::as_str) else {
+                return;
+            };
+            for kind in features::inbox::item::Kind::ALL {
+                let Some(parsed) = features::inbox::item::ItemId::parse(kind, id) else {
+                    continue;
+                };
+                assert_eq!(parsed.kind(), kind);
+                assert!(parsed.path().ends_with(&parsed.text()));
+                assert_eq!(
+                    features::inbox::item::ItemId::parse(kind, &parsed.text()),
+                    Some(parsed)
+                );
+            }
+        },
         "get_run" => {
             if !check_allowed_keys(arguments, &["run_id"]) {
                 return;

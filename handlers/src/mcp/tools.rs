@@ -13,6 +13,7 @@ pub(crate) enum ToolKind {
     ListFuzzTargetsAndRuns,
     ListMutationRuns,
     ListInsights,
+    Inbox(crate::mcp::inbox::InboxTool),
     GetProjectObservability,
     Signal(crate::mcp::signals::SignalTool),
     Integration(crate::mcp::integrations::IntegrationTool),
@@ -32,7 +33,11 @@ impl ToolKind {
                 Some(database::types::loops::LoopRead::Signals)
             },
             Self::ListInsights => Some(database::types::loops::LoopRead::Insights),
-            Self::ListProjects | Self::ListWorkers | Self::Integration(_) | Self::Write(_) => None,
+            Self::ListProjects
+            | Self::ListWorkers
+            | Self::Inbox(_)
+            | Self::Integration(_)
+            | Self::Write(_) => None,
         }
     }
 
@@ -57,6 +62,7 @@ impl ToolKind {
             Self::Write(_) if !scope.writes() => Some("active write scope required"),
             Self::Signal(_) | Self::Integration(_) if !analyst => Some("analyst scope required"),
             Self::ListWorkers if analyst => Some("an analyst token reads only its own project"),
+            Self::Inbox(_) if analyst => Some("an analyst token may not read the inbox"),
             _ => None,
         }
     }
@@ -83,6 +89,10 @@ pub(crate) struct ToolSpec {
 
 const fn write_tool(tool: features::mcp::WriteTool, summary: &'static str) -> ToolSpec {
     ToolSpec { kind: ToolKind::Write(tool), name: tool.name(), summary }
+}
+
+const fn inbox_tool(tool: crate::mcp::inbox::InboxTool, name: &'static str) -> ToolSpec {
+    ToolSpec { kind: ToolKind::Inbox(tool), name, summary: crate::mcp::inbox::summary(tool) }
 }
 
 const fn signal_tool(tool: crate::mcp::signals::SignalTool, name: &'static str) -> ToolSpec {
@@ -164,6 +174,8 @@ pub(crate) const TOOLS: &[ToolSpec] = &[
                   current metric values, and linked GitHub issues, optionally filtered by \
                   project (slug or public_id) and state. Bounded to 50 insights per page.",
     },
+    inbox_tool(crate::mcp::inbox::InboxTool::List, "list_inbox"),
+    inbox_tool(crate::mcp::inbox::InboxTool::Get, "get_inbox_item"),
     ToolSpec {
         kind: ToolKind::GetProjectObservability,
         name: "get_project_observability",
@@ -230,8 +242,16 @@ pub(crate) fn find_tool(name: &str) -> Option<ToolSpec> {
     TOOLS.iter().copied().find(|spec| spec.name == name)
 }
 
-pub(crate) fn tool_description(spec: ToolSpec) -> String {
-    format!("{} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
+const INBOX_POINTER: &str = " For what needs a person now, with grades and solutions, use \
+                             list_inbox: it holds the insights too.";
+
+fn tool_description(spec: ToolSpec, caller: Caller) -> String {
+    let inbox = ToolKind::Inbox(crate::mcp::inbox::InboxTool::List);
+    let pointer = match spec.kind {
+        ToolKind::ListInsights if inbox.refusal(caller).is_none() => INBOX_POINTER,
+        _ => "",
+    };
+    format!("{}{pointer} {UNTRUSTED_TEXT_NOTICE}", spec.summary)
 }
 
 fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
@@ -247,6 +267,7 @@ fn simple_write_schema(keys: &[&str]) -> serde_json::Value {
 
 pub(crate) fn tool_input_schema(kind: ToolKind) -> serde_json::Value {
     match kind {
+        ToolKind::Inbox(tool) => crate::mcp::inbox::tool_input_schema(tool),
         ToolKind::Signal(tool) => crate::mcp::signals::tool_input_schema(tool),
         ToolKind::Integration(tool) => crate::mcp::integrations::tool_input_schema(tool),
         ToolKind::Write(tool) => match tool {
@@ -771,7 +792,7 @@ pub(crate) fn tools_list_json(caller: Caller) -> serde_json::Value {
             let write = matches!(spec.kind, ToolKind::Write(_));
             serde_json::json!({
                 "name": spec.name,
-                "description": tool_description(spec),
+                "description": tool_description(spec, caller),
                 "inputSchema": tool_input_schema(spec.kind),
                 "annotations": {
                     "readOnlyHint": !write,
@@ -1787,7 +1808,9 @@ fn format_sha256_hex(digest: &database::types::Sha256Digest) -> String {
     hex
 }
 
-fn parse_page_limit(raw: Option<u32>) -> Result<features::mcp::PageLimit, ToolCallError> {
+pub(crate) fn parse_page_limit(
+    raw: Option<u32>,
+) -> Result<features::mcp::PageLimit, ToolCallError> {
     let max = features::mcp::PAGE_LIMIT_MAX;
     let Some(n) = raw else {
         return Ok(features::mcp::PageLimit::DEFAULT);
@@ -1798,7 +1821,9 @@ fn parse_page_limit(raw: Option<u32>) -> Result<features::mcp::PageLimit, ToolCa
         .ok_or_else(|| ToolCallError::InvalidArguments(format!("limit must be in 1..={max}")))
 }
 
-fn parse_project_filter(raw: &str) -> Result<features::mcp::ProjectFilter, ToolCallError> {
+pub(crate) fn parse_project_filter(
+    raw: &str,
+) -> Result<features::mcp::ProjectFilter, ToolCallError> {
     if let Ok(public_id) = raw.parse::<database::types::Uuidv7>() {
         return Ok(features::mcp::ProjectFilter::PublicId(public_id));
     }
@@ -1981,12 +2006,17 @@ pub(crate) async fn execute(
     kind: ToolKind,
     raw_arguments: serde_json::Value,
 ) -> Result<crate::mcp::integrations::Output, ToolCallError> {
+    if let ToolKind::Integration(_) | ToolKind::Inbox(_) = kind
+        && kind.refusal(Caller::of(token)).is_some()
+    {
+        return Err(ToolCallError::Forbidden);
+    }
     if let ToolKind::Integration(tool) = kind {
-        if kind.refusal(Caller::of(token)).is_some() {
-            return Err(ToolCallError::Forbidden);
-        }
         let arguments = object_arguments(raw_arguments)?;
         return crate::mcp::integrations::execute(state, token, tool, arguments).await;
+    }
+    if let ToolKind::Inbox(tool) = kind {
+        return crate::mcp::inbox::execute(state, tool, object_arguments(raw_arguments)?).await;
     }
     execute_json(state, token, kind, raw_arguments).await.map(Into::into)
 }
@@ -2015,7 +2045,9 @@ async fn execute_json(
     let arguments = object_arguments(raw_arguments)?;
     match kind {
         ToolKind::Write(_) => unreachable!("write tools dispatched before reads"),
-        ToolKind::Integration(_) => unreachable!("integrations dispatched before reads"),
+        ToolKind::Integration(_) | ToolKind::Inbox(_) => {
+            unreachable!("integrations and the inbox are dispatched before reads")
+        },
         ToolKind::Signal(tool) => crate::mcp::signals::execute(state, token, tool, arguments).await,
         ToolKind::ListProjects => {
             let args: ListProjectsArgs = serde_json::from_value(arguments).map_err(|error| {

@@ -7,8 +7,8 @@ pub(crate) mod sources;
 pub mod view;
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct Inbox {
-    pub view: view::View,
+pub struct Inbox<V> {
+    pub view: V,
     pub missing: Vec<item::Kind>,
     pub is_cut: bool,
     pub paused: bool,
@@ -63,13 +63,23 @@ async fn load(pool: &database::Pool) -> Result<Everything, database::Error> {
     ])
 }
 
-pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, database::Error> {
+async fn load_with_checks(
+    pool: &database::Pool,
+) -> Result<(Everything, bool, Vec<crate::checks::SourceCheck>), database::Error> {
     let around = pool.read(async move |connection| {
         let paused = database::queries::sentinel::control(connection).await?.paused();
         Ok((paused, database::queries::source_checks::list(connection).await?))
     });
     let (everything, around) = tokio::join!(load(pool), around);
     let (everything, (paused, checks)) = (everything?, around?);
+    Ok((everything, paused, checks))
+}
+
+pub async fn inbox(
+    pool: &database::Pool,
+    query: &view::Query,
+) -> Result<Inbox<view::View>, database::Error> {
+    let (everything, paused, checks) = load_with_checks(pool).await?;
     let rows = view::rows(everything.items);
     Ok(Inbox {
         view: view::view(&rows, query, everything.read_at),
@@ -78,6 +88,61 @@ pub async fn inbox(pool: &database::Pool, query: &view::Query) -> Result<Inbox, 
         paused,
         checks,
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asked {
+    pub tray: item::Tray,
+    pub project: Option<crate::mcp::ProjectFilter>,
+    pub kind: Option<item::Kind>,
+    pub grade: Option<sentinel::grade::Grade>,
+    pub state: Option<item::State>,
+    pub skip: usize,
+    pub take: std::num::NonZeroUsize,
+}
+
+#[must_use]
+#[derive(Debug, Clone, PartialEq)]
+pub enum ListOutcome {
+    Listed(Box<Inbox<view::Listed>>),
+    ProjectNotFound,
+}
+
+async fn slug_of(
+    pool: &database::Pool,
+    rows: &[view::Row],
+    asked: crate::mcp::ProjectFilter,
+) -> Result<Option<String>, database::Error> {
+    if let crate::mcp::ProjectFilter::Slug(slug) = &asked
+        && let Some(shown) = view::projects(rows).into_iter().find(|shown| *shown == slug.as_str())
+    {
+        return Ok(Some(shown.clone()));
+    }
+    let project = pool
+        .read(async move |connection| crate::mcp::resolve_project_filter(connection, &asked).await)
+        .await?;
+    Ok(project.map(|project| project.slug.into_string()))
+}
+
+pub async fn list(pool: &database::Pool, asked: Asked) -> Result<ListOutcome, database::Error> {
+    let Asked { tray, project, kind, grade, state, skip, take } = asked;
+    let (everything, paused, checks) = load_with_checks(pool).await?;
+    let rows = view::rows(everything.items);
+    let project = match project {
+        Some(project) => match slug_of(pool, &rows, project).await? {
+            Some(slug) => Some(slug),
+            None => return Ok(ListOutcome::ProjectNotFound),
+        },
+        None => None,
+    };
+    let filter = view::Filter { search: String::new(), project, kind, grade, state };
+    Ok(ListOutcome::Listed(Box::new(Inbox {
+        view: view::list(&rows, &view::Listing { tray, filter, skip, take }),
+        missing: everything.missing,
+        is_cut: everything.is_cut,
+        paused,
+        checks,
+    })))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

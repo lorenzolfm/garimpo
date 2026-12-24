@@ -284,6 +284,8 @@ mod github_tests;
 #[cfg(test)]
 mod inbox_item_tests;
 #[cfg(test)]
+mod inbox_mcp_tests;
+#[cfg(test)]
 mod inbox_tests;
 #[cfg(test)]
 mod integrations_tests;
