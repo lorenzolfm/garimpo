@@ -6,8 +6,14 @@ import {
   whoAmI,
 } from "$lib/server/auth";
 import { describeGrpcError } from "$lib/server/grpc";
+import {
+  foreignRequest,
+  isLoginOff,
+  requireFixedOrigin,
+  sharedSession,
+} from "$lib/server/no-login";
 import { error, json, redirect } from "@sveltejs/kit";
-import type { Handle, HandleServerError } from "@sveltejs/kit/hooks";
+import type { Handle, HandleServerError, ServerInit } from "@sveltejs/kit/hooks";
 import { randomBytes } from "node:crypto";
 
 // Every check below reads the route that SvelteKit's router matched, not the raw pathname.
@@ -16,15 +22,17 @@ import { randomBytes } from "node:crypto";
 // null when no route matched.
 type RouteId = string | null;
 
-function isPublicRoute(routeId: RouteId): boolean {
+function isLoginRoute(routeId: RouteId): boolean {
   return (
-    routeId === "/healthz" ||
-    routeId === "/badges/[slug]" ||
     routeId === "/login" ||
     routeId === "/login/passkey/begin" ||
     routeId === "/login/passkey/finish" ||
     routeId === "/logout"
   );
+}
+
+function isPublicRoute(routeId: RouteId): boolean {
+  return routeId === "/healthz" || routeId === "/badges/[slug]" || isLoginRoute(routeId);
 }
 
 function isAllowedDuringPasswordChange(routeId: RouteId): boolean {
@@ -68,6 +76,39 @@ function isCrossSiteRequest(request: Request, url: URL): boolean {
   return false;
 }
 
+export const init: ServerInit = () => {
+  requireFixedOrigin();
+};
+
+const handleWithoutLogin: Handle = async ({ event, resolve }) => {
+  const routeId = event.route.id;
+  const foreign = foreignRequest(event.request, event.url);
+  if (foreign !== null) {
+    error(403, foreign);
+  }
+  if (isLoginRoute(routeId)) {
+    redirect(303, safeRedirectTarget(event.url.searchParams.get("next")));
+  }
+  try {
+    event.locals.session = await sharedSession();
+  } catch (caught) {
+    console.error("Opening the session without a login failed:", caught);
+    const status = describeGrpcError(caught).isUnavailable ? 503 : 500;
+    const message =
+      status === 503
+        ? "Admin service is currently unreachable."
+        : "The server opened no session without a login.";
+    if (isAdminApiRoute(routeId)) {
+      return withNoStore(json({ error: message }, { status }));
+    }
+    error(status, message);
+  }
+  const response = withNoStore(await resolve(event));
+  // Inside another website's frame, a click there would come from this origin.
+  response.headers.set("x-frame-options", "DENY");
+  return response;
+};
+
 export const handle: Handle = async ({ event, resolve }) => {
   const routeId = event.route.id;
   event.locals.session = null;
@@ -79,6 +120,10 @@ export const handle: Handle = async ({ event, resolve }) => {
 
   if (routeId === "/healthz") {
     return resolve(event);
+  }
+
+  if (isLoginOff()) {
+    return handleWithoutLogin({ event, resolve });
   }
 
   if (
@@ -104,6 +149,7 @@ export const handle: Handle = async ({ event, resolve }) => {
           status: "authenticated",
           publicId: identity.publicId,
           totpEnabled: identity.totpEnabled,
+          withoutLogin: false,
           token: cookie.token,
         };
       } else if (identity.status === "must_change_password") {

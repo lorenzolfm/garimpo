@@ -7,6 +7,7 @@ declare global {
           status: "authenticated";
           publicId: string;
           totpEnabled: boolean;
+          withoutLogin: boolean;
           token: string;
         }
       | {
@@ -19,6 +20,7 @@ declare global {
           status: "authenticated";
           publicId: string;
           totpEnabled: boolean;
+          withoutLogin: boolean;
         }
       | {
           status: "must_change_password";

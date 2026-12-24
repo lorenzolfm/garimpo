@@ -809,7 +809,7 @@ diesel::table! {
         last_seen_at -> Timestamptz,
         ended_at -> Nullable<Timestamptz>,
         ended_by -> Nullable<AdminSessionEnd>,
-        sign_in_attempt_id -> Int8,
+        sign_in_attempt_id -> Nullable<Int8>,
         open -> Nullable<Tautology>,
         sign_in_succeeded -> Tautology,
     }

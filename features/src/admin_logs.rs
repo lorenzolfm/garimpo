@@ -188,11 +188,9 @@ pub async fn open_authenticated(
                 Ok((Some(session_id), crate::admin_sessions::AuthenticateOutcome::NoSession))
             },
             crate::admin_sessions::Seen::Open(open) => {
-                let outcome = crate::admin_sessions::AuthenticateOutcome::from_admin(
-                    connection,
-                    open.admin(),
-                )
-                .await?;
+                let outcome =
+                    crate::admin_sessions::AuthenticateOutcome::from_open(connection, &open)
+                        .await?;
                 Ok((Some(open.id()), outcome))
             },
         }
