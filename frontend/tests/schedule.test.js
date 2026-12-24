@@ -37,6 +37,8 @@ let schedulePage;
 let bookingFormComponent;
 /** @type {import("svelte").Component<any>} */
 let slotDetailPanelComponent;
+/** @type {any} */
+let weekCalendarModule;
 
 /** @type {Array<any>} */
 let mockSchedules = [];
@@ -139,6 +141,7 @@ before(async () => {
   slotDetailPanelComponent = (
     await vite.ssrLoadModule("/src/lib/components/schedule/SlotDetailPanel.svelte")
   ).default;
+  weekCalendarModule = await vite.ssrLoadModule("/src/lib/components/schedule/WeekCalendar.svelte");
 
   const { AdminService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/admin/v1/admin.ts");
   const { ControlService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/control.ts");
@@ -2024,9 +2027,10 @@ describe("schedule SSR and accessibility", () => {
 
     assert.match(body, /<dialog[^>]*aria-labelledby="booking-form-heading"/);
     assert.doesNotMatch(body, /<dialog[^>]*aria-labelledby="slot-detail-heading"/);
-    assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="0"/);
-    assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-14"[^>]*data-hour="1"/);
-    assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 00:00"/);
+    assert.match(body, /00:00 – 04:00 · 4 quiet hours/);
+    assert.match(body, /tabindex="0"[^>]*data-date="2026-12-14"[^>]*data-hour="4"/);
+    assert.match(body, /tabindex="-1"[^>]*data-date="2026-12-15"[^>]*data-hour="4"/);
+    assert.match(body, /aria-label="Book slot on Monday, Dec 14 at 04:00"/);
     assert.match(
       body,
       /aria-label="Book slot on Monday, Dec 14"[^>]*>\s*(?:<!--[^>]*-->\s*)*\+ Book/,
@@ -2263,6 +2267,208 @@ describe("schedule SSR and accessibility", () => {
     assert.match(emptyFiltered.body, /No slots match the current filters/);
     assert.match(emptyFiltered.body, /No recurring schedules match the current filters/);
     assert.match(emptyFiltered.body, /Clear filters/);
+  });
+
+  it("collapses idle hours, caps lanes, keeps keyboard focus, and unifies badges", () => {
+    const {
+      buildCalendarBands,
+      formatBandRangeLabel,
+      partitionDaySegments,
+      resolveFocusedHour,
+      slotDisplayStateTone,
+      default: WeekCalendar,
+    } = weekCalendarModule;
+
+    assert.equal(formatBandRangeLabel(0, 6), "00:00 – 06:00");
+    assert.equal(formatBandRangeLabel(18, 24), "18:00 – 24:00");
+
+    assert.equal(slotDisplayStateTone("booked"), "warning");
+    assert.equal(slotDisplayStateTone("running"), "info");
+    assert.equal(slotDisplayStateTone("done"), "ok");
+    assert.equal(slotDisplayStateTone("crashed"), "error");
+    assert.equal(slotDisplayStateTone("missed"), "warning");
+    assert.equal(slotDisplayStateTone("cancelled"), "neutral");
+
+    const baseSlot = {
+      projectPublicId: ELO_PROJECT_ID,
+      schedulePublicId: null,
+      scheduleDate: null,
+      scheduleTimeZone: "UTC",
+      capacityUnit: "homelab-1",
+      runId: null,
+      runPublicId: null,
+      runState: null,
+      hasCrashedJob: false,
+      createdAt: null,
+      updatedAt: null,
+      shardIndex: null,
+      shardCount: null,
+    };
+
+    const weekSlots = [
+      {
+        ...baseSlot,
+        publicId: "slot-mon-running",
+        projectSlug: "garimpo",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        startsAt: "2026-12-21T09:00:00.000Z",
+        endsAt: "2026-12-21T13:00:00.000Z",
+        status: /** @type {"active"} */ ("active"),
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-thu-1",
+        projectSlug: "lune",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T18:00:00.000Z",
+        status: /** @type {"scheduled"} */ ("scheduled"),
+        shardIndex: 2,
+        shardCount: 7,
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-thu-2",
+        projectSlug: "garimpo",
+        kind: /** @type {"fuzz"} */ ("fuzz"),
+        capacityUnit: "homelab-2",
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T18:00:00.000Z",
+        status: /** @type {"active"} */ ("active"),
+      },
+      {
+        ...baseSlot,
+        publicId: "slot-thu-3",
+        projectSlug: "hohoyou",
+        kind: /** @type {"mutation"} */ ("mutation"),
+        capacityUnit: "homelab-3",
+        startsAt: "2026-12-24T14:00:00.000Z",
+        endsAt: "2026-12-24T17:00:00.000Z",
+        status: /** @type {"completed"} */ ("completed"),
+        shardIndex: 3,
+        shardCount: 7,
+      },
+    ];
+
+    const days = scheduleLib.weekDateKeys("2026-12-21");
+    const segmentsByDay = scheduleLib.segmentSlotsForWeek(weekSlots, "2026-12-21", "UTC");
+
+    const collapsed = buildCalendarBands(segmentsByDay, days, "2026-12-24", 15 * 60 + 20);
+    assert.ok(collapsed.totalHeightPx < 864);
+    assert.equal(collapsed.bands[0].kind, "idle");
+    assert.equal(collapsed.bands[0].startHour, 0);
+    assert.equal(collapsed.bands[0].endHour, 9);
+    assert.equal(collapsed.bands[0].expanded, false);
+    assert.equal(collapsed.visibleHours[0], 9);
+
+    const expanded = buildCalendarBands(
+      segmentsByDay,
+      days,
+      "2026-12-24",
+      15 * 60 + 20,
+      new Set(["idle-0-9"]),
+    );
+    assert.equal(expanded.bands[0].expanded, true);
+    assert.equal(expanded.visibleHours[0], 0);
+    assert.ok(expanded.visibleHours.includes(5));
+
+    const nowInOvernight = buildCalendarBands(segmentsByDay, days, "2026-12-24", 3 * 60 + 30);
+    assert.ok(nowInOvernight.visibleHours.includes(3));
+
+    assert.equal(resolveFocusedHour(2, collapsed.visibleHours), 9);
+    assert.equal(resolveFocusedHour(10, collapsed.visibleHours), 10);
+    const nextDown = scheduleLib.nextGridCell(
+      0,
+      collapsed.visibleHours.indexOf(9),
+      "ArrowDown",
+      days.length,
+      collapsed.visibleHours.length,
+    );
+    assert.deepEqual(nextDown, { dayIndex: 0, hourIndex: 1 });
+    assert.equal(collapsed.visibleHours[nextDown.hourIndex], 10);
+
+    const thuPartition = partitionDaySegments(segmentsByDay["2026-12-24"]);
+    assert.equal(thuPartition.visible.length, 2);
+    assert.equal(thuPartition.visible[0].visibleLaneCount, 2);
+    assert.equal(thuPartition.visible[1].visibleLaneCount, 2);
+    assert.equal(thuPartition.overflowGroups.length, 1);
+    assert.equal(thuPartition.overflowGroups[0].hiddenCount, 1);
+    assert.equal(thuPartition.overflowGroups[0].allSegments.length, 3);
+    assert.equal(thuPartition.overflowGroups[0].hiddenSegments[0].slot.projectSlug, "hohoyou");
+
+    const renderedCal = render(WeekCalendar, {
+      props: {
+        slots: weekSlots,
+        ciSchedules: [],
+        ciScheduleRuns: [],
+        weekStart: "2026-12-21",
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-24T15:20:00.000Z"),
+        selectedSlotId: "slot-thu-2",
+        slotHref: (/** @type {string} */ id) => `/schedule?slot=${id}`,
+        onSelectOpenSlot: () => {},
+      },
+    });
+
+    assert.match(renderedCal.body, /\blg:block\b/);
+    assert.match(renderedCal.body, /\blg:hidden\b/);
+    assert.doesNotMatch(renderedCal.body, /\bmd:block\b/);
+    assert.doesNotMatch(renderedCal.body, /\bmd:hidden\b/);
+    assert.match(renderedCal.body, /00:00 – 09:00 · 9 quiet hours/);
+    assert.match(renderedCal.body, /18:00 – 24:00 · 6 quiet hours/);
+    assert.match(renderedCal.body, /\+1 more/);
+    assert.match(renderedCal.body, /aria-haspopup="dialog"/);
+    assert.match(renderedCal.body, /data-grid-height="(\d+)"/);
+    const heightMatch = renderedCal.body.match(/data-grid-height="(\d+)"/);
+    assert.ok(heightMatch && Number(heightMatch[1]) < 864);
+    assert.match(renderedCal.body, /tracking-tight">Today<\/span>/);
+    assert.match(renderedCal.body, /tracking-tight">shard 2\/7<\/span>/);
+    assert.match(renderedCal.body, /tracking-tight">running<\/span>/);
+    assert.doesNotMatch(renderedCal.body, /border-category-border/);
+
+    const renderedDetail = render(slotDetailPanelComponent, {
+      props: {
+        detail: {
+          slot: {
+            ...weekSlots[1],
+            status: "active",
+            hasCrashedJob: true,
+          },
+          schedule: null,
+          run: null,
+          jobs: [
+            {
+              id: "1",
+              publicId: JOB_A_PUBLIC_ID,
+              name: "mutation:core",
+              targetName: "core",
+              kind: "mutation",
+              state: "running",
+              attempt: 1,
+              maxAttempts: 1,
+              exitCode: null,
+              budgetSeconds: 3600,
+              shard: { index: 2, count: 7 },
+              startedAt: "2026-12-24T14:00:00.000Z",
+              stoppingAt: null,
+              finishedAt: null,
+            },
+          ],
+        },
+        projects: [],
+        browserTimeZone: "UTC",
+        now: new Date("2026-12-24T15:20:00.000Z"),
+        closeHref: "/schedule",
+        onEditSchedule: () => {},
+        onEditSlot: () => {},
+        onActionCompleted: () => {},
+      },
+    });
+
+    assert.match(renderedDetail.body, /tracking-tight">running<\/span>/);
+    assert.match(renderedDetail.body, /tracking-tight">shard 2\/7<\/span>/);
+    assert.match(renderedDetail.body, /tracking-tight">crash found<\/span>/);
+    assert.doesNotMatch(renderedDetail.body, /border-category-border/);
   });
 });
 
