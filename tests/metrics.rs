@@ -499,6 +499,7 @@ async fn in_memory_exporter_sees_all_domain_instruments_from_queued_to_done() {
     let refused = features::sentinel::SweepSummary {
         findings_observed: 4,
         probe_failures: 2,
+        failed_probes: Vec::new(),
         tally: sentinel::triage::Tally::default(),
         refusals: std::collections::BTreeMap::from([("hour", 3)]),
         slow: false,

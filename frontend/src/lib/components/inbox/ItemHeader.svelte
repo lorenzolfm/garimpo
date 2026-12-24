@@ -47,7 +47,7 @@
 
   const member = $derived(item.member);
   const place = $derived(
-    placeText({ ...member, sharesCause: false, startedAt: null, members: [member] }),
+    placeText({ ...member, sharesCause: false, startedAt: null, problems: 1, members: [member] }),
   );
   const sources = $derived(new Map(item.sources.map((source) => [source.id, source])));
   const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
@@ -174,6 +174,19 @@
         Useful
       </Button>
     </form>
+    {#if item.canUnmute}
+      <form method="POST" action="?/unmute" use:enhance={submitting}>
+        <Button
+          type="submit"
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          disabled={isPending}
+        >
+          Unmute
+        </Button>
+      </form>
+    {/if}
     {#if canSnooze(member)}
       <form
         method="POST"

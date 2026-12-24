@@ -18,6 +18,7 @@ pub const CARGO_LOG_SCAN_BYTES_MAX: i32 = 512 * 1024;
 const CARGO_LOG_SCAN_CHUNK_JOBS: usize = 32;
 const CARGO_LOG_CHUNKS_PER_CHUNK_MAX: u16 = 2048;
 
+pub const COPIES_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(100).unwrap();
 pub const LIST_LIMIT_MAX_NZ: std::num::NonZeroU16 = match std::num::NonZeroU16::new(LIST_LIMIT_MAX)
 {
     Some(value) => value,
@@ -483,6 +484,20 @@ fn unclaimed_handoff(at: time::OffsetDateTime) -> UnclaimedHandoff {
         .or(crate::schema::insights::handoff_until.le(at))
 }
 
+type Answered = diesel::dsl::Or<
+    diesel::dsl::IsNotNull<crate::schema::insights::github_issue_number>,
+    diesel::dsl::And<
+        diesel::dsl::Eq<crate::schema::insights::state, crate::types::insights::InsightState>,
+        diesel::dsl::IsNull<crate::schema::insights::expiry_reason>,
+    >,
+>;
+
+fn is_answered() -> Answered {
+    crate::schema::insights::github_issue_number.is_not_null().or(crate::schema::insights::state
+        .eq(crate::types::insights::InsightState::Dismissed)
+        .and(crate::schema::insights::expiry_reason.is_null()))
+}
+
 fn corrupt_insight(id: crate::types::InsightId, message: &str) -> crate::Error {
     crate::Error::Query(diesel::result::Error::DeserializationError(
         format!("insight {}: {message}", *id).into(),
@@ -490,6 +505,11 @@ fn corrupt_insight(id: crate::types::InsightId, message: &str) -> crate::Error {
 }
 
 impl Insight {
+    #[must_use]
+    pub fn is_copy(&self) -> bool {
+        self.fingerprint.as_ref().is_some_and(|found| found.copied_finding().is_some())
+    }
+
     fn from_row(row: InsightRow) -> Result<Self, crate::Error> {
         let InsightRow {
             id,
@@ -1298,7 +1318,20 @@ pub async fn list_for_inbox(
     let is_active = crate::schema::insights::state
         .eq_any(active)
         .and(crate::schema::insights::resolved_at.is_null());
+    let [logs, metrics, traces] = crate::types::insights::FINDING_COPY_PREFIXES;
+    let starts_with = |prefix| {
+        crate::queries::sql_functions::insight_fingerprint_starts_with(
+            crate::schema::insights::fingerprint,
+            prefix,
+        )
+    };
+    let is_copy = starts_with(logs).or(starts_with(metrics)).or(starts_with(traces));
+    let is_shown = crate::schema::insights::fingerprint
+        .is_null()
+        .or(diesel::dsl::not(is_copy))
+        .or(is_answered());
     let query = crate::schema::insights::table
+        .filter(is_shown)
         .select(InsightRow::as_select())
         .order((crate::schema::insights::updated_at.desc(), crate::schema::insights::id.desc()));
     let rows = match part {
@@ -1310,6 +1343,23 @@ pub async fn list_for_inbox(
         },
     };
     rows.try_map(Insight::from_row)
+}
+
+pub async fn shown_copies_of(
+    connection: &mut crate::ReadConnection<'_>,
+    finding: &crate::types::sentinel::SentinelFingerprint,
+) -> Result<Vec<Insight>, crate::Error> {
+    let copies = crate::types::insights::InsightFingerprint::copies_of(finding);
+    crate::schema::insights::table
+        .filter(crate::schema::insights::fingerprint.eq_any(copies))
+        .filter(is_answered())
+        .order(crate::schema::insights::id.desc())
+        .select(InsightRow::as_select())
+        .load_up_to(connection, COPIES_MAX)
+        .await?
+        .into_iter()
+        .map(Insight::from_row)
+        .collect()
 }
 
 pub async fn list_signal_outcome_counts(

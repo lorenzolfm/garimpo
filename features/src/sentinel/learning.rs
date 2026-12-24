@@ -280,10 +280,16 @@ async fn load_opinions(
     for row in rows {
         let Ok(finding) = crate::sentinel::reconstruct_finding(&row) else { continue };
         let Some(deeds) = given.get(&row.fingerprint) else { continue };
-        let archived = deeds.iter().find_map(|done| match done.deed {
-            database::queries::inbox::Deed::Archive(reason) => Some((view(reason), done.at)),
-            _ => None,
-        });
+        let archived = deeds
+            .iter()
+            .find_map(|done| match done.deed {
+                database::queries::inbox::Deed::Archive(reason) => {
+                    Some(Some((view(reason), done.at)))
+                },
+                database::queries::inbox::Deed::Unmute => Some(None),
+                _ => None,
+            })
+            .flatten();
         let liked =
             crate::inbox::deeds::hearted_at(deeds).map(|at| (sentinel::learn::View::Useful, at));
         opinions.extend(archived.into_iter().chain(liked).map(|(view, at)| {
@@ -341,7 +347,7 @@ fn to_records(
             let acted_at = since
                 .iter()
                 .filter(|step| {
-                    step.kind == mute
+                    (step.kind == mute && refused)
                         || step.status == database::types::sentinel::SentinelActionStatus::Succeeded
                 })
                 .filter_map(|step| step.completed_at)

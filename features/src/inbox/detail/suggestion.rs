@@ -201,5 +201,6 @@ pub(super) async fn read(
         ),
         events: events(&detail),
         issue: None,
+        can_unmute: false,
     }))
 }

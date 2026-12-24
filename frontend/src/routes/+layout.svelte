@@ -494,14 +494,14 @@
 {/snippet}
 
 {#snippet actNowBadge()}
-  {#if data.actNow && data.actNow.rows > 0}
+  {#if data.actNow && data.actNow.problems > 0}
     <span
       data-act-now
       class="ml-1.5 inline-flex min-w-5 items-center justify-center rounded-full border
              border-status-error-border bg-status-error-bg px-1.5 font-mono text-[11px]
              leading-5 font-semibold text-status-error-text"
     >
-      <span aria-hidden="true">{data.actNow.rows}{data.actNow.isPartial ? "+" : ""}</span>
+      <span aria-hidden="true">{data.actNow.problems}{data.actNow.isPartial ? "+" : ""}</span>
       <span class="sr-only">({actNowText(data.actNow)})</span>
     </span>
   {/if}
@@ -544,13 +544,6 @@
       <line x1="3" x2="21" y1="10" y2="10" />
     {:else if icon === "performance"}
       <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
-    {:else if icon === "insights"}
-      <path d="M9 18h6" />
-      <path d="M10 22h4" />
-      <path d="M12 2a7 7 0 0 0-4 12.7V16a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1v-1.3A7 7 0 0 0 12 2z" />
-    {:else if icon === "sentinel"}
-      <path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z" />
-      <circle cx="12" cy="12" r="3" />
     {:else if icon === "data-sources"}
       <ellipse cx="12" cy="5" rx="9" ry="3" />
       <path d="M3 5v14c0 1.7 4 3 9 3s9-1.3 9-3V5" />
@@ -750,7 +743,7 @@
         </div>
 
         <div class="flex items-center gap-2 lg:hidden">
-          {#if data.actNow && data.actNow.rows > 0}
+          {#if data.actNow && data.actNow.problems > 0}
             <a
               href="/inbox"
               onclick={() => closeMobileMenu(false)}

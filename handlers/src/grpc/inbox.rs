@@ -207,6 +207,22 @@ fn proto_row(row: features::inbox::view::Row) -> crate::proto::InboxRow {
         reason: row.reason,
         started_at: Some(crate::grpc::timestamp(row.started_at)),
         members: row.members.into_iter().map(proto_member).collect(),
+        problems: row.problems,
+    }
+}
+
+fn proto_check(check: features::checks::SourceCheck) -> crate::proto::InboxCheck {
+    let source = match check.source {
+        database::types::inbox::CheckSource::Sentinel => crate::proto::InboxCheckSource::Sentinel,
+        database::types::inbox::CheckSource::Insights => crate::proto::InboxCheckSource::Insights,
+    };
+    crate::proto::InboxCheck {
+        source: source.into(),
+        checked_at: check.checked_at.map(crate::grpc::timestamp),
+        failure: check.failure.map(|failure| crate::proto::InboxCheckFailure {
+            since: Some(crate::grpc::timestamp(failure.since)),
+            error: failure.error.to_string(),
+        }),
     }
 }
 
@@ -240,5 +256,6 @@ pub(super) fn proto_inbox(inbox: features::inbox::Inbox) -> crate::proto::ListIn
         missing: inbox.missing.into_iter().map(|kind| proto_kind(kind).into()).collect(),
         is_cut: inbox.is_cut,
         sentinel_paused: inbox.paused,
+        checks: inbox.checks.into_iter().map(proto_check).collect(),
     }
 }

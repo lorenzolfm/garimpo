@@ -13,6 +13,8 @@ const TRACKED_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwra
 const ITEMS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(3_000).unwrap();
 
 const _: () = assert!(ACTIVE_MAX.get() + FINISHED_MAX.get() == ITEMS_MAX.get());
+const _: () = assert!(TRACKED_MAX.get() >= ITEMS_MAX.get());
+const _: () = assert!(TRACKED_MAX.get() >= crate::queries::sentinel::TRACKED_FINDINGS_MAX);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Part {
@@ -103,7 +105,7 @@ pub async fn last_completed(
     connection: &mut crate::ReadConnection<'_>,
     fingerprints: &[crate::types::sentinel::SentinelFingerprint],
 ) -> Result<Vec<Completed>, crate::Error> {
-    assert!(fingerprints.len() <= usize::from(ITEMS_MAX.get()));
+    assert!(fingerprints.len() <= usize::from(TRACKED_MAX.get()));
     crate::schema::sentinel_outcomes::table
         .filter(crate::schema::sentinel_outcomes::fingerprint.eq_any(fingerprints))
         .filter(
@@ -117,7 +119,7 @@ pub async fn last_completed(
             crate::schema::sentinel_outcomes::id.desc(),
         ))
         .select(Completed::as_select())
-        .load_up_to(connection, ITEMS_MAX)
+        .load_up_to(connection, TRACKED_MAX)
         .await
 }
 
@@ -363,6 +365,7 @@ pub enum Deed {
     Heart,
     Unheart,
     Snooze,
+    Unmute,
 }
 
 impl Deed {
@@ -375,6 +378,7 @@ impl Deed {
             Self::Heart => (crate::types::inbox::InboxDeed::Heart, None),
             Self::Unheart => (crate::types::inbox::InboxDeed::Unheart, None),
             Self::Snooze => (crate::types::inbox::InboxDeed::Snooze, None),
+            Self::Unmute => (crate::types::inbox::InboxDeed::Unmute, None),
         }
     }
 }
@@ -409,6 +413,7 @@ impl Done {
             (crate::types::inbox::InboxDeed::Heart, None) => Deed::Heart,
             (crate::types::inbox::InboxDeed::Unheart, None) => Deed::Unheart,
             (crate::types::inbox::InboxDeed::Snooze, None) => Deed::Snooze,
+            (crate::types::inbox::InboxDeed::Unmute, None) => Deed::Unmute,
             _ => unreachable!("inbox_deeds_reason_of_archive"),
         };
         Self {
@@ -515,6 +520,7 @@ pub async fn finding_opinions_since(
         crate::types::inbox::InboxDeed::Archive,
         crate::types::inbox::InboxDeed::Heart,
         crate::types::inbox::InboxDeed::Unheart,
+        crate::types::inbox::InboxDeed::Unmute,
     ];
     let rows = crate::schema::inbox_deeds::table
         .filter(crate::schema::inbox_deeds::finding_fingerprint.is_not_null())

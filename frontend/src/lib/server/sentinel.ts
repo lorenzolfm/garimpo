@@ -1,20 +1,17 @@
 import {
-  SentinelActionKind,
-  SentinelActionStatus,
   SentinelChangeDecision,
   SentinelChangeStatus,
+  SentinelDecided,
   SentinelFindingState,
   SentinelProbeKind,
   SentinelSeverity,
-  type SentinelAction,
   type SentinelChange,
-  type SentinelFinding,
-  type SentinelFindingStateChoice,
   type SentinelOpinions,
   type SentinelRegrades,
   type SentinelScorecard,
-  type SentinelSeverityChoice,
+  type SentinelSweepReport,
   type SentinelTallies,
+  type SentinelTally,
 } from "$lib/proto/garimpo/v1/sentinel";
 import { parseId } from "$lib/server/ci";
 import { timestampToIso } from "$lib/server/auth";
@@ -27,26 +24,7 @@ import {
   unary,
 } from "$lib/server/grpc";
 
-const FINDINGS_PAGE_SIZE = 16;
-
-const STATES = {
-  held: { oneofKind: "held", held: {} },
-  open: { oneofKind: "open", open: {} },
-  quiet: { oneofKind: "quiet", quiet: {} },
-  closedCompleted: { oneofKind: "closedCompleted", closedCompleted: {} },
-  closedNotPlanned: { oneofKind: "closedNotPlanned", closedNotPlanned: {} },
-  muted: { oneofKind: "muted", muted: {} },
-} as const satisfies Record<string, SentinelFindingStateChoice["state"]>;
-
-const SEVERITIES = {
-  info: { oneofKind: "info", info: {} },
-  warning: { oneofKind: "warning", warning: {} },
-  critical: { oneofKind: "critical", critical: {} },
-} as const satisfies Record<string, SentinelSeverityChoice["severity"]>;
-
-function choice<T extends object>(options: T, key: string | null) {
-  return key && Object.hasOwn(options, key) ? options[key as keyof T] : undefined;
-}
+const FINDINGS_MAX = 16;
 
 function httpUrl(raw?: string) {
   const url = raw && URL.parse(raw);
@@ -59,96 +37,77 @@ function label(name?: string) {
   return name?.toLowerCase().replaceAll("_", " ") ?? "unknown";
 }
 
-function issueLink(source: Pick<SentinelFinding, "issueUrl" | "issueRepo" | "issueNumber">) {
-  const href = httpUrl(source.issueUrl);
-  if (!href) return null;
-  const label =
-    source.issueNumber && source.issueRepo
-      ? `${source.issueRepo}#${source.issueNumber}`
-      : "View issue";
-  return { href, label };
+function changedIn(tally: SentinelTally | undefined) {
+  return tally ? tally.opened + tally.commented + tally.reopened + tally.quieted : 0;
 }
 
-function inboxEvidence(finding: SentinelFinding) {
-  if (finding.kind !== SentinelProbeKind.LOGS) return finding.evidenceJson;
-  try {
-    const evidence: unknown = JSON.parse(finding.evidenceJson);
-    return JSON.stringify(evidence, (key, value) => (key === "example" ? undefined : value));
-  } catch {
-    return "Log evidence unavailable.";
-  }
+function tallyView(tally: SentinelTally | undefined) {
+  return [
+    { name: "New", count: tally?.opened ?? 0 },
+    { name: "Still happening", count: tally?.commented ?? 0 },
+    { name: "Came back", count: tally?.reopened ?? 0 },
+    { name: "Stopped", count: tally?.quieted ?? 0 },
+    { name: "Kept", count: tally?.kept ?? 0 },
+    { name: "Held", count: tally?.held ?? 0 },
+    { name: "Already waiting", count: tally?.waiting ?? 0 },
+  ];
 }
 
-function findingView(finding: SentinelFinding) {
+function sweepReportView(report: SentinelSweepReport) {
   return {
-    fingerprint: finding.fingerprint,
-    title: finding.title,
-    subject: finding.subject,
-    probe: finding.probe,
-    severity: label(SentinelSeverity[finding.severity]),
-    state: label(SentinelFindingState[finding.state]),
-    lastSeen: timestampToIso(finding.lastSeen),
-    holdReason: finding.holdReason,
-    muteReason: finding.muteReason,
-    runbook: finding.runbook,
-    evidence: inboxEvidence(finding),
-    links: finding.links.flatMap(({ label, url }) => {
-      const href = httpUrl(url);
-      return href ? [{ label, href }] : [];
-    }),
-    issue: issueLink(finding),
-    suggested:
-      finding.suggested === undefined ? null : label(SentinelActionKind[finding.suggested]),
-    snoozedUntil: finding.snoozedUntil ? timestampToIso(finding.snoozedUntil) : null,
+    observed: report.findingsObserved,
+    failures: report.probeFailures,
+    failedProbes: report.failedProbes.map(({ probe, error }) => ({ probe, error })),
+    tally: tallyView(report.tally),
+    stepsTotal: report.stepsTotal,
+    steps: report.steps.map(({ fingerprint, title, decided, reason, issueUrl }) => ({
+      fingerprint,
+      title,
+      decided: label(SentinelDecided[decided]),
+      reason: reason ?? null,
+      issueUrl: httpUrl(issueUrl),
+    })),
   };
 }
 
-function actionView(action: SentinelAction) {
-  return {
-    id: String(action.id),
-    fingerprint: action.fingerprint,
-    kind: label(SentinelActionKind[action.kind]),
-    status: label(SentinelActionStatus[action.status]),
-    reason: action.reason,
-  };
-}
+export type SweepReportView = ReturnType<typeof sweepReportView>;
 
-export async function listFindings(params: URLSearchParams) {
-  const suggestedOnly = params.get("state") === "suggested";
-  const state = choice(STATES, params.get("state"));
-  const severity = choice(SEVERITIES, params.get("severity"));
+export async function listOpenFindings() {
   const client = sentinel();
-  const result = await unary(client, client.listFindings, {
-    state: state && { state },
-    minSeverity: severity && { severity },
-    limit: FINDINGS_PAGE_SIZE,
-    pageToken: params.get("after") ?? undefined,
-    suggestedOnly,
+  const { findings, nextPageToken } = await unary(client, client.listFindings, {
+    state: { state: { oneofKind: "open", open: {} } },
+    limit: FINDINGS_MAX,
+    suggestedOnly: false,
   });
   return {
-    state: suggestedOnly ? "suggested" : (state?.oneofKind ?? ""),
-    severity: severity?.oneofKind ?? "",
-    findings: result.findings.map(findingView),
-    after: params.get("after"),
-    next: result.nextPageToken,
+    findings: findings.map((finding) => ({
+      fingerprint: finding.fingerprint,
+      title: finding.title,
+      subject: finding.subject,
+      severity: label(SentinelSeverity[finding.severity]),
+      state: label(SentinelFindingState[finding.state]),
+      lastSeen: timestampToIso(finding.lastSeen),
+    })),
+    hasMore: Boolean(nextPageToken),
   };
 }
 
 export async function getSentinelStatus() {
   const client = sentinel();
-  const { pause, sweptAt, waiting, budget } = await unary(client, client.getSentinelStatus, {});
+  const { pause, budget, lastSweep } = await unary(client, client.getSentinelStatus, {});
   return {
     pause: pause ? { at: timestampToIso(pause.pausedAt), reason: pause.reason } : null,
-    sweptAt: sweptAt ? timestampToIso(sweptAt) : null,
-    waiting,
     budget: budget
       ? {
           lastHour: budget.suggestedLastHour,
+          criticalLastHour: budget.criticalLastHour,
           perHour: budget.maxPerHour,
           lastDay: budget.suggestedLastDay,
+          criticalLastDay: budget.criticalLastDay,
           perDay: budget.maxPerDay,
         }
       : null,
+    lastSweep: lastSweep ? sweepReportView(lastSweep) : null,
   };
 }
 
@@ -162,16 +121,6 @@ export async function hasFilingFailed(fingerprint: string, actionId: string) {
     throw new InvalidResponseError("GetFilingStatus returned the wrong finding");
   }
   return filing.oneofKind === "failed";
-}
-
-export async function muteFinding(fingerprint: string, reason: string) {
-  const client = sentinel();
-  await unary(client, client.mute, { fingerprint, reason });
-}
-
-export async function snoozeFinding(fingerprint: string, hours: number) {
-  const client = sentinel();
-  await unary(client, client.snooze, { fingerprint, hours });
 }
 
 function talliesView(tallies?: SentinelTallies) {
@@ -242,8 +191,6 @@ function changeView(change: SentinelChange) {
   };
 }
 
-export type SentinelChangeView = ReturnType<typeof changeView>;
-
 export async function getLearning() {
   const client = sentinel();
   const { scorecard, changes } = await unary(client, client.getLearning, {});
@@ -255,6 +202,8 @@ export async function getLearning() {
     past: views.filter((change) => change.status === "rejected" || change.status === "reverted"),
   };
 }
+
+export type LearningView = Awaited<ReturnType<typeof getLearning>>;
 
 const DECISIONS = {
   accept: SentinelChangeDecision.ACCEPT,
@@ -280,20 +229,10 @@ export async function decideChange(id: bigint, decision: SentinelDecision, diges
 export async function sweepNow() {
   const client = sentinel();
   const result = await unary(client, client.sweepNow, {}, { timeoutMs: SWEEP_TIMEOUT_MS });
-  const tally = result.tally;
   return {
     observed: result.findingsObserved,
     failures: result.probeFailures,
-    tally: tally && {
-      opened: tally.opened,
-      commented: tally.commented,
-      reopened: tally.reopened,
-      quieted: tally.quieted,
-      kept: tally.kept,
-      held: tally.held,
-      waiting: tally.waiting,
-    },
-    actions: result.actions.map(actionView),
+    changed: changedIn(result.tally),
   };
 }
 

@@ -21,6 +21,7 @@ import {
   setInboxHeart,
   snoozeInboxItem,
   startInboxItem,
+  unmuteInboxItem,
   type ItemRef,
 } from "$lib/server/inbox";
 import {
@@ -61,25 +62,30 @@ async function hasFailedFiling({ kind, id }: ItemRef, action: string | null): Pr
   }
 }
 
-export const load: PageServerLoad = async ({ depends, locals, params, url }) => {
-  const { token, totpEnabled } = requireAuthenticatedSession(locals);
-  const ref = readItem(params);
-  depends("garimpo:inbox-item", "garimpo:suggestion");
-  const isFinding = ref.kind === "finding";
+async function loadItem(token: string, ref: ItemRef, action: string | null) {
   try {
     const [item, suggestion, hasFailed, passkeyEnrollment] = await Promise.all([
       getInboxItem(token, ref),
       ref.kind === "suggestion" ? getSuggestion(token, ref.id) : null,
-      hasFailedFiling(ref, url.searchParams.get("action")),
-      isFinding ? checkPasskeyEnrollment(token) : null,
+      hasFailedFiling(ref, action),
+      ref.kind === "finding" ? checkPasskeyEnrollment(token) : null,
     ]);
-    const pageTitle = item.member.title;
-    const now = Date.now();
-    return { item, suggestion, hasFailed, passkeyEnrollment, totpEnabled, pageTitle, now };
+    return { item, suggestion, hasFailed, passkeyEnrollment };
   } catch (caught) {
     const { status, message } = loopsProblem(caught);
     error(status, message);
   }
+}
+
+export const load: PageServerLoad = async ({ depends, locals, params, url }) => {
+  const { token, totpEnabled } = requireAuthenticatedSession(locals);
+  const ref = readItem(params);
+  depends("garimpo:inbox-item", "garimpo:suggestion");
+  const loaded = await loadItem(token, ref, url.searchParams.get("action"));
+  if (loaded.item.coveringFinding !== null) {
+    redirect(307, itemHref({ kind: "finding", id: loaded.item.coveringFinding }));
+  }
+  return { ...loaded, totpEnabled, pageTitle: loaded.item.member.title, now: Date.now() };
 };
 
 async function act(
@@ -267,6 +273,10 @@ export const actions = {
       snoozeInboxItem(token, item, length[0]),
     );
   },
+  unmute: (event) =>
+    act(event, "Unmuted. It is held until the next sweep decides.", (token, item) =>
+      unmuteInboxItem(token, item),
+    ),
   reflect: async (event) => {
     const form = await event.request.formData();
     const outcome = SUGGESTION_OUTCOMES.find(({ id }) => id === readFormString(form, "outcome"));

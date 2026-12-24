@@ -266,6 +266,8 @@ mod loops_tests;
 #[cfg(test)]
 mod mcp_tests;
 #[cfg(test)]
+mod one_problem_tests;
+#[cfg(test)]
 mod rest_tests;
 #[cfg(test)]
 mod reviews_tests;
