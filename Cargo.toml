@@ -280,6 +280,34 @@ zstd = { version = "0.14.5", default-features = false }
 
 [profile.release]
 overflow-checks = true
+lto = "off"
+
+[profile.release.package."*"]
+codegen-units = 1
+
+[profile.release.package.artifacts]
+codegen-units = 1
+
+[profile.release.package.blind_index]
+codegen-units = 1
+
+[profile.release.package.keytext]
+codegen-units = 1
+
+[profile.release.package.nix_cache_core]
+codegen-units = 1
+
+[profile.release.package.password]
+codegen-units = 1
+
+[profile.release.package.seal]
+codegen-units = 1
+
+[profile.release.package.totp]
+codegen-units = 1
+
+[profile.release.package.webauthn]
+codegen-units = 1
 
 [profile.mutants]
 inherits = "test"
