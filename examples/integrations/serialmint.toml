@@ -1,0 +1,50 @@
+project = "serialmint"
+reads = "How many quotes are stuck and for how long. Never a quote's id, request or signature."
+
+[postgres]
+host = "postgres"
+database = "serialmint"
+user = "serialmint_loop"
+password_file = "/etc/garimpo/integration-secrets/serialmint/password"
+
+[[postgres.table]]
+name = "melt_quotes"
+columns = ["unit", "pending_at", "paid_at"]
+shown = ["unit"]
+
+[[postgres.table]]
+name = "mint_quotes"
+columns = ["unit", "paid_at", "issued_at"]
+shown = ["unit"]
+
+[github]
+reads = ["issues", "pull_requests", "discussions", "releases", "files"]
+files = ["README.md", "docs/"]
+
+[[query]]
+name = "stuck-melt-quotes"
+owner = "lorenzolfm"
+asks = "Which units have payments that are pending for more than 15 minutes?"
+sql = """
+SELECT unit,
+       count(*) AS stuck,
+       round(extract(epoch FROM now() - min(pending_at)) / 60) AS oldest_minutes
+  FROM melt_quotes
+ WHERE paid_at IS NULL AND pending_at < now() - INTERVAL '15 minutes'
+ GROUP BY unit"""
+value = "stuck"
+op = ">"
+threshold = 0
+
+[[query]]
+name = "paid-but-not-issued"
+owner = "lorenzolfm"
+asks = "How many mint quotes were paid over an hour ago and never issued?"
+sql = """
+SELECT unit, count(*) AS stuck
+  FROM mint_quotes
+ WHERE issued_at IS NULL AND paid_at < now() - INTERVAL '1 hour'
+ GROUP BY unit"""
+value = "stuck"
+op = ">"
+threshold = 0

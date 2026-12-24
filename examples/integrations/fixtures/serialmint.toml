@@ -1,0 +1,36 @@
+project = "serialmint"
+schema = """
+SET LOCAL search_path = public;
+CREATE TABLE melt_quotes (id uuid, unit text NOT NULL, pending_at timestamptz, paid_at timestamptz);
+CREATE TABLE mint_quotes (id uuid, unit text NOT NULL, paid_at timestamptz, issued_at timestamptz);
+"""
+
+[[case]]
+query = "stuck-melt-quotes"
+when = "a payment is pending for an hour"
+rows = "INSERT INTO melt_quotes VALUES (NULL, 'sat', now() - INTERVAL '1 hour', NULL)"
+fires = true
+
+[[case]]
+query = "stuck-melt-quotes"
+when = "one is paid, one is recent and one never started"
+rows = """
+INSERT INTO melt_quotes VALUES
+  (NULL, 'sat', now() - INTERVAL '1 hour', now()),
+  (NULL, 'sat', now() - INTERVAL '1 minute', NULL),
+  (NULL, 'sat', NULL, NULL)"""
+fires = false
+
+[[case]]
+query = "paid-but-not-issued"
+when = "a quote was paid two hours ago"
+rows = "INSERT INTO mint_quotes VALUES (NULL, 'sat', now() - INTERVAL '2 hours', NULL)"
+fires = true
+
+[[case]]
+query = "paid-but-not-issued"
+when = "each paid quote was issued, or was just paid"
+rows = """
+INSERT INTO mint_quotes VALUES
+  (NULL, 'sat', now() - INTERVAL '2 hours', now()), (NULL, 'sat', now(), NULL)"""
+fires = false

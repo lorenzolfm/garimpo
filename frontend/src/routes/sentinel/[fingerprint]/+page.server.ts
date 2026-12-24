@@ -28,12 +28,13 @@ export const load: PageServerLoad = async ({ params, url, locals, depends }) => 
     const { status, message } = sentinelProblem(statusResult.caught);
     error(status, message);
   }
-  const { finding, filing, suggestion } = statusResult.value;
+  const { finding, filing, suggestion, investigation } = statusResult.value;
   return {
     pageTitle: finding.title,
     finding,
     filing,
     suggestion,
+    investigation,
     passkeyEnrollment,
     totpEnabled: session.totpEnabled,
   };

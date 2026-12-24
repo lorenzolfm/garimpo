@@ -43,8 +43,12 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `garimpo.sentinel.suggestions.waiting` | `garimpo_sentinel_suggestions_waiting` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions that wait for a person. |
 | `garimpo.sentinel.suggestions.last_day` | `garimpo_sentinel_suggestions_last_day` | Gauge (`u64`) | `{suggestion}` | *(none)* | Leader-only periodic DB query (`10s`); suggestions made in the last 24 hours, which the daily budget counts. |
 | `garimpo.sentinel.paused` | `garimpo_sentinel_paused` | Gauge (`u64`) | `{state}` | *(none)* | Leader-only periodic DB query (`10s`); `1` while Sentinel is paused, else `0`. |
+| `garimpo.sentinel.outcomes` | `garimpo_sentinel_outcomes` | Gauge (`u64`) | `{finding}` | `sentinel.outcome` | Leader-only periodic DB query (`10s`) of the scorecard that the last hourly sweep stored; findings raised in the last 28 days. Absent until the first scorecard. |
+| `garimpo.sentinel.precision` | `garimpo_sentinel_precision` | Gauge (`f64`) | `1` | *(none)* | Same scorecard; acted on / (acted on + dismissed + ignored). Absent while nothing is decided. |
+| `garimpo.sentinel.time_to_action` | `garimpo_sentinel_time_to_action` | Gauge (`f64`) | `s` | *(none)* | Same scorecard; median time from raising a finding to acting on it. Absent while nobody acted. |
+| `garimpo.sentinel.fixes` | `garimpo_sentinel_fixes` | Gauge (`u64`) | `{fix}` | `sentinel.fix` | Same scorecard; issues closed as completed in the last 28 days, by what happened to their signal. |
 
-> Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters and `_seconds` to duration histograms.
+> Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters, `_seconds` to durations and `_ratio` to gauges with the unit `1`.
 
 #### Label Reference
 
@@ -71,6 +75,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `sentinel.budget` | The spent budget: `hour`, `day`, `repository_hour`, `repository_day`. | `garimpo.sentinel.budget.refusals` |
 | `sentinel.write` | `open`, `comment`, `reopen`, `quiet`. | `garimpo.sentinel.github.writes` |
 | `sentinel.state` | Finding state: `held`, `open`, `quiet`, `closed_completed`, `closed_not_planned`, `muted`. | `garimpo.sentinel.findings` |
+| `sentinel.outcome` | What people did with a finding: `acted`, `dismissed`, `ignored`, `undecided`. | `garimpo.sentinel.outcomes` |
+| `sentinel.fix` | The signal after a fix: `gone`, `reduced`, `unchanged`, `too_early`, `unknown`. | `garimpo.sentinel.fixes` |
 
 [`dashboards/sentinel.json`](dashboards/sentinel.json) is a Grafana dashboard of the Sentinel
 metrics. Import it and choose the Mimir data source.

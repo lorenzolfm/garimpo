@@ -281,6 +281,8 @@ scope = [
   "--package",
   "keytext",
   "--package",
+  "nix_cache_core",
+  "--package",
   "password",
   "--package",
   "project_config",

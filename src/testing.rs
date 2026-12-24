@@ -33,18 +33,26 @@ impl Served {
     pub(crate) async fn start_behind(
         trusted_proxies: features::forwarded::TrustedProxies,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(trusted_proxies, "1".parse()?).await
+        Self::start_with(trusted_proxies, "1".parse()?, None).await
     }
 
     pub(crate) async fn start_held(
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        Self::start_with(features::forwarded::TrustedProxies::none(), error_floor).await
+        Self::start_with(features::forwarded::TrustedProxies::none(), error_floor, None).await
+    }
+
+    pub(crate) async fn start_reading(
+        integrations: features::integrations::Source,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let trusted_proxies = features::forwarded::TrustedProxies::none();
+        Self::start_with(trusted_proxies, "1".parse()?, Some(integrations)).await
     }
 
     async fn start_with(
         trusted_proxies: features::forwarded::TrustedProxies,
         error_floor: handlers::grpc::admin::floor::ErrorFloor,
+        integrations: Option<features::integrations::Source>,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         let test_database = database::testing::test_database().await;
         let wait = database::WaitTimeout::new(WAIT_MAX).ok_or("a wait of zero")?;
@@ -91,6 +99,7 @@ impl Served {
                 &connector,
             ),
             signal_reader: Some(connector),
+            integrations,
             cache_url: None,
             nar_writer: None,
             nar_reader: None,

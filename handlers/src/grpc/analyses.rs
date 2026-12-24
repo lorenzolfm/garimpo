@@ -1,7 +1,9 @@
 pub(crate) const MESSAGE_BYTES_MAX: usize = 8 * 1024 * 1024;
 
+const TRANSACTIONS_PER_EVIDENCE: u16 = 3;
 const VERIFY_READS_MAX: u16 = database::queries::analyses::INSIGHTS_PER_ANALYSIS_MAX
-    * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX;
+    * database::queries::analyses::EVIDENCE_PER_INSIGHT_MAX
+    * TRANSACTIONS_PER_EVIDENCE;
 
 const _: () = assert!(database::queries::analyses::PROPOSALS_PER_ANALYSIS_MAX <= VERIFY_READS_MAX);
 
@@ -161,9 +163,9 @@ fn proto_proposal(proposal: &database::queries::analyses::Proposal) -> crate::pr
 }
 
 fn proto_insight(
-    insight: &database::queries::analyses::Insight,
-    evidence: &[database::queries::analyses::Evidence],
+    cited: &database::queries::analyses::CitedInsight,
 ) -> crate::proto::AnalystInsight {
+    let database::queries::analyses::CitedInsight { insight, evidence, database_evidence } = cited;
     crate::proto::AnalystInsight {
         public_id: insight.public_id.to_string(),
         severity: crate::grpc::observability::proto_severity(insight.severity),
@@ -185,6 +187,18 @@ fn proto_insight(
             })
             .collect(),
         created_at: Some(crate::grpc::timestamp(insight.created_at)),
+        database_evidence: database_evidence
+            .iter()
+            .map(|cited| crate::proto::AnalystDatabaseEvidence {
+                result_id: cited.result_id.to_string(),
+                saved_query: cited.saved_query.as_ref().map(|name| name.as_str().to_owned()),
+                query: cited.query.as_str().to_owned(),
+                asked_at: Some(crate::grpc::timestamp(cited.asked_at)),
+                column: cited.column_name.as_ref().map(|name| name.as_str().to_owned()),
+                cited_value: cited.cited_value,
+                observed_value: cited.observed_value,
+            })
+            .collect(),
     }
 }
 
@@ -241,8 +255,8 @@ fn proto_analysis(
         insights: results
             .insights
             .iter()
-            .filter(|(insight, _)| insight.analysis_id == id)
-            .map(|(insight, evidence)| proto_insight(insight, evidence))
+            .filter(|cited| cited.insight.analysis_id == id)
+            .map(proto_insight)
             .collect(),
         rejections: results
             .rejections
@@ -557,8 +571,11 @@ impl crate::grpc::whole::public::AnalystService for Analyst {
             cipher: &self.state.cipher,
             reader,
         };
+        let integrations =
+            self.state.integrations.as_ref().map(|source| source.on(&self.state.database));
+        let sources = features::analyses::verify::Sources { garimpo, integrations };
         let outcome =
-            features::analyses::complete(garimpo, claim, usage, req.result_json, rendering)
+            features::analyses::complete(sources, claim, usage, req.result_json, rendering)
                 .await
                 .map_err(|error| crate::grpc::database_status(&error))?;
         let (held, state) = ended(outcome);

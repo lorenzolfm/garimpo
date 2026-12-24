@@ -23,6 +23,7 @@ pub mod forwarded;
 pub mod fuzz;
 pub mod github;
 pub mod insights;
+pub mod integrations;
 pub mod junit;
 pub mod loops;
 pub mod mcp;

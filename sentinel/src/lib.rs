@@ -4,6 +4,8 @@ pub mod detect;
 pub mod explain;
 pub mod finding;
 pub mod fingerprint;
+pub mod flaky;
+pub mod learn;
 pub mod ledger;
 pub mod redact;
 pub mod render;

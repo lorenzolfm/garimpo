@@ -206,6 +206,10 @@ pub mod sql_types {
     pub struct DataSourceTokenAccess;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "database_column_name"))]
+    pub struct DatabaseColumnName;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "days_of_week_mask"))]
     pub struct DaysOfWeekMask;
 
@@ -296,6 +300,18 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "insight_title"))]
     pub struct InsightTitle;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "integration_kind"))]
+    pub struct IntegrationKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "integration_read_outcome"))]
+    pub struct IntegrationReadOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "integration_request"))]
+    pub struct IntegrationRequest;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "job_kind"))]
@@ -546,12 +562,20 @@ pub mod sql_types {
     pub struct SentinelActionStatus;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_change_status"))]
+    pub struct SentinelChangeStatus;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sentinel_finding_state"))]
     pub struct SentinelFindingState;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sentinel_fingerprint"))]
     pub struct SentinelFingerprint;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "sentinel_outcome"))]
+    pub struct SentinelOutcome;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "sentinel_probe_kind"))]
@@ -887,6 +911,7 @@ diesel::table! {
     use super::sql_types::AnalysisFailure;
     use super::sql_types::AnalystProse;
     use super::sql_types::ContextUrl;
+    use super::sql_types::InsightTitle;
 
     analyses (id) {
         id -> Int8,
@@ -913,6 +938,8 @@ diesel::table! {
         page_url -> Nullable<ContextUrl>,
         revises_version_id -> Nullable<Int8>,
         tour_json -> Jsonb,
+        fix_title -> Nullable<InsightTitle>,
+        fix_brief -> Nullable<AnalystProse>,
     }
 }
 
@@ -929,6 +956,27 @@ diesel::table! {
         item -> AnalysisItem,
         title -> InsightTitle,
         reason -> AnalysisRejection,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::SentinelProbeName;
+    use super::sql_types::IntegrationRequest;
+    use super::sql_types::DatabaseColumnName;
+
+    analyst_insight_database_evidence (insight_id, position) {
+        insight_id -> Int8,
+        position -> NonNegativeSmallint,
+        result_id -> Uuidv7,
+        saved_query -> Nullable<SentinelProbeName>,
+        query -> IntegrationRequest,
+        asked_at -> Timestamptz,
+        column_name -> Nullable<DatabaseColumnName>,
+        cited_value -> Float8,
+        observed_value -> Float8,
     }
 }
 
@@ -1330,6 +1378,41 @@ diesel::table! {
 }
 
 diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::IntegrationReadOutcome;
+    use super::sql_types::NonNegativeInteger;
+
+    integration_read_outcomes (read_id) {
+        read_id -> Int8,
+        outcome -> IntegrationReadOutcome,
+        items -> NonNegativeInteger,
+        bytes -> NonNegativeInteger,
+        elapsed_ms -> NonNegativeInteger,
+        cost -> Nullable<Float8>,
+        finished_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::IntegrationKind;
+    use super::sql_types::SentinelProbeName;
+    use super::sql_types::IntegrationRequest;
+
+    integration_reads (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        token_id -> Int8,
+        project_id -> Int8,
+        kind -> IntegrationKind,
+        saved_query -> Nullable<SentinelProbeName>,
+        request -> IntegrationRequest,
+        asked_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
     job_artifact_payloads (artifact_id) {
         artifact_id -> Int8,
         content -> Bytea,
@@ -1399,6 +1482,17 @@ diesel::table! {
         cpu_cores_millicores -> Nullable<PositiveInteger>,
         wall_time_ms -> Nullable<PositiveBigint>,
         recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+
+    job_failed_tests (job_id, attempt) {
+        job_id -> Int8,
+        attempt -> NonNegativeSmallint,
+        tests_json -> Jsonb,
     }
 }
 
@@ -2183,6 +2277,22 @@ diesel::table! {
 diesel::table! {
     use diesel::sql_types::*;
     use super::sql_types::NonEmptyText;
+    use super::sql_types::SentinelChangeStatus;
+
+    sentinel_changes (id) {
+        id -> Int8,
+        key -> NonEmptyText,
+        proposal_json -> Jsonb,
+        status -> SentinelChangeStatus,
+        suggested_at -> Timestamptz,
+        decided_at -> Nullable<Timestamptz>,
+        reverted_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonEmptyText;
 
     sentinel_control (only_row) {
         only_row -> Bool,
@@ -2190,6 +2300,19 @@ diesel::table! {
         pause_reason -> Nullable<NonEmptyText>,
         swept_at -> Nullable<Timestamptz>,
         slow_swept_at -> Nullable<Timestamptz>,
+        scorecard_json -> Nullable<Jsonb>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::PositiveInteger;
+
+    sentinel_daily_sightings (fingerprint, day) {
+        fingerprint -> SentinelFingerprint,
+        day -> Date,
+        sightings -> PositiveInteger,
     }
 }
 
@@ -2230,6 +2353,19 @@ diesel::table! {
         quiet_notified_at -> Nullable<Timestamptz>,
         updated_at -> Timestamptz,
         snoozed_until -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::SentinelOutcome;
+
+    sentinel_outcomes (id) {
+        id -> Int8,
+        fingerprint -> SentinelFingerprint,
+        outcome -> SentinelOutcome,
+        happened_at -> Timestamptz,
     }
 }
 
@@ -2570,6 +2706,7 @@ diesel::joinable!(analyses -> analysts (analyst_id));
 diesel::joinable!(analyses -> projects (project_id));
 diesel::joinable!(analyses -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(analysis_rejections -> analyses (analysis_id));
+diesel::joinable!(analyst_insight_database_evidence -> analyst_insights (insight_id));
 diesel::joinable!(analyst_insight_evidence -> analyst_insights (insight_id));
 diesel::joinable!(ci_schedules -> projects (project_id));
 diesel::joinable!(commit_pushes -> projects (project_id));
@@ -2586,12 +2723,14 @@ diesel::joinable!(github_run_refs -> runs (run_id));
 diesel::joinable!(github_webhook_deliveries -> jobs (job_id));
 diesel::joinable!(github_webhook_deliveries -> projects (project_id));
 diesel::joinable!(insights -> projects (project_id));
+diesel::joinable!(integration_read_outcomes -> integration_reads (read_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));
 diesel::joinable!(job_attempt_outcomes -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> jobs (job_id));
 diesel::joinable!(job_attempt_resources -> projects (project_id));
 diesel::joinable!(job_attempt_resources -> workers (worker_id));
+diesel::joinable!(job_failed_tests -> jobs (job_id));
 diesel::joinable!(job_log_chunks -> jobs (job_id));
 diesel::joinable!(job_test_reports -> jobs (job_id));
 diesel::joinable!(job_worker_gate_releases -> jobs (job_id));
@@ -2631,6 +2770,8 @@ diesel::joinable!(run_annotations -> jobs (job_id));
 diesel::joinable!(runs -> projects (project_id));
 diesel::joinable!(schedules -> projects (project_id));
 diesel::joinable!(sentinel_actions -> sentinel_findings (fingerprint));
+diesel::joinable!(sentinel_daily_sightings -> sentinel_findings (fingerprint));
+diesel::joinable!(sentinel_outcomes -> sentinel_findings (fingerprint));
 diesel::joinable!(sentinel_sightings -> sentinel_findings (fingerprint));
 diesel::joinable!(slots -> projects (project_id));
 diesel::joinable!(slots -> runs (run_id));

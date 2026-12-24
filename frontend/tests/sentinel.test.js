@@ -39,6 +39,15 @@ let pause;
 let filedSuggestion;
 /** @type {number | undefined} */
 let snoozedHours;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelInvestigation | undefined} */
+let investigation;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelScorecard | undefined} */
+let scorecard;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelChange} */
+let change;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").DecideChangeRequest | undefined} */
+let decided;
+const lastDecided = () => decided;
 
 /** @typedef {import("@grpc/grpc-js").ServerUnaryCall<any, any>} UnaryCall */
 
@@ -142,7 +151,9 @@ before(async () => {
     GetFilingStatus: ({ request }) => {
       assert.equal(request.fingerprint, fingerprint);
       if (request.actionId !== undefined) assert.equal(request.actionId, action.id);
-      if (!filed) return { finding, suggestion, filing: { oneofKind: "idle", idle: {} } };
+      if (!filed) {
+        return { finding, suggestion, investigation, filing: { oneofKind: "idle", idle: {} } };
+      }
       if (action.status === 2) {
         return { finding, filing: { oneofKind: "queuedActionId", queuedActionId: action.id } };
       }
@@ -174,6 +185,17 @@ before(async () => {
       waiting: suggestion ? 1 : 0,
       budget: { suggestedLastHour: 2, maxPerHour: 5, suggestedLastDay: 4, maxPerDay: 20 },
     }),
+    GetLearning: () => ({ scorecard, changes: [change] }),
+    DecideChange: ({ request }) => {
+      if (request.digest !== change.digest) {
+        throw Object.assign(new Error("the suggested change is different now: read it again"), {
+          code: status.ABORTED,
+        });
+      }
+      decided = request;
+      change = { ...change, status: [0, 2, 3, 4][request.decision] };
+      return { change };
+    },
     SweepNow: () => {
       const tally = {
         held: 1,
@@ -211,6 +233,18 @@ beforeEach(() => {
   passkeyListMode = "empty";
   verified = filed = 0;
   suggestion = pause = filedSuggestion = snoozedHours = undefined;
+  investigation = scorecard = decided = undefined;
+  change = {
+    id: 5n,
+    title: "Change threshold of api-errors from 5 to 9",
+    status: 1,
+    evidence: ["Nobody acted on api: <b>errors</b> (measured 7)"],
+    affected: 6,
+    fileText: '[[metric_probe]]\nname = "api-errors"\nthreshold = 9\n',
+    fingerprints: [fingerprint],
+    digest: "ab".repeat(32),
+    suggestedAt: { seconds: 1_700_000_000n, nanos: 0 },
+  };
   finding = {
     fingerprint,
     subject: "scheduler",
@@ -434,6 +468,27 @@ describe("Sentinel inbox", () => {
     assert.match(inbox, /aria-label="Review suggestion for Missed jobs"/);
   });
 
+  it("shows what an agent found out, as text", async () => {
+    investigation = {
+      analysisId: "a",
+      finishedAt: { seconds: 1_700_000_000n, nanos: 0 },
+      summary: "The worker <i>ran out</i> of memory.",
+      causes: [
+        {
+          title: "Memory limit",
+          summary: "It grew after the deploy.",
+          action: "Raise the limit.",
+          evidence: ["max is 512 in container_memory"],
+        },
+      ],
+      fix: { title: "Raise the memory limit", brief: "Set it to 1 GiB." },
+    };
+    const detail = await (await visit(findingPath)).text();
+    assert.match(detail, /The worker &lt;i>ran out/);
+    assert.match(detail, /max is 512 in container_memory/);
+    assert.match(detail, /Small fix: Raise the memory limit/);
+  });
+
   it("names what each suggestion does to the issue", async () => {
     const { suggestionLabel } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
     const issueNumber = "42";
@@ -537,5 +592,88 @@ describe("Sentinel inbox", () => {
     const summary = html.match(/<p>([^<]*findings observed[^<]*)<\/p>/)?.[1];
     assert.equal(summary?.replace(/\s+/g, " "), "2 findings observed · 1 probe failure");
     assert.match(html, /Daily budget reached/);
+  });
+});
+
+describe("Sentinel learning", () => {
+  const path = "/sentinel/learning";
+  const digest = "ab".repeat(32);
+
+  it("requires a signed-in admin", async () => {
+    const anonymous = await fetch(origin + path, { redirect: "manual" });
+    assert.equal(anonymous.status, 303);
+    assert.match(anonymous.headers.get("location") ?? "", /^\/login/);
+  });
+
+  it("shows how useful the findings were", async () => {
+    assert.match(await (await visit(path)).text(), /No numbers yet/);
+    const tallies = { raised: 9, acted: 2, dismissed: 3, ignored: 3, undecided: 1 };
+    scorecard = {
+      since: { seconds: 1_697_580_800n, nanos: 0 },
+      until: { seconds: 1_700_000_000n, nanos: 0 },
+      total: { ...tallies, precision: 0.25, minutesToAction: 90 },
+      fixes: { gone: 4, reduced: 0, unchanged: 1, tooEarly: 0, unknown: 0 },
+      probes: [{ probe: "api-errors", project: "shop", kind: 1, tallies }],
+    };
+    const html = await (await visit(path)).text();
+    assert.match(html, /25%/);
+    assert.match(html, />2 h</);
+    assert.match(html, /api-errors/);
+    assert.match(html, /metric[^<]*· shop/);
+  });
+
+  it("offers a suggested change with its evidence and applies nothing by itself", async () => {
+    const html = await (await visit(path)).text();
+    assert.match(html, /Change threshold of api-errors from 5 to 9/);
+    assert.match(html, /Nobody acted on api: &lt;b/);
+    assert.match(html, /threshold = 9/);
+    assert.ok(html.includes(`href="${findingPath}"`));
+    assert.match(html, /aria-label="Accept: Change threshold/);
+    assert.match(html, /aria-label="Reject: Change threshold/);
+    assert.doesNotMatch(html, /aria-label="Revert:/);
+    assert.equal(decided, undefined);
+  });
+
+  it("accepts the change that was shown, and reverts it", async () => {
+    for (const form of [
+      { id: "x", digest },
+      { id: "5", digest: "" },
+    ]) {
+      assert.equal((await visit(`${path}?/accept`, form)).status, 400);
+    }
+    assert.equal(decided, undefined);
+    const stale = await visit(`${path}?/accept`, { id: "5", digest: "cd".repeat(32) });
+    assert.equal(stale.status, 409);
+    assert.match(await stale.text(), /read it again/);
+
+    const accepted = await visit(`${path}?/accept`, { id: "5", digest });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual([lastDecided()?.id, lastDecided()?.decision], [5n, 1]);
+    const html = await accepted.text();
+    assert.match(html, /It counts from the next sweep/);
+    assert.match(html, /aria-label="Revert: Change threshold/);
+    assert.doesNotMatch(html, /aria-label="Accept:/);
+
+    assert.equal((await visit(`${path}?/revert`, { id: "5", digest })).status, 200);
+    assert.equal(lastDecided()?.decision, 3);
+    assert.match(await (await visit(path)).text(), /Rejected and reverted/);
+  });
+
+  it("rejects a change", async () => {
+    assert.equal((await visit(`${path}?/reject`, { id: "5", digest })).status, 200);
+    assert.equal(lastDecided()?.decision, 2);
+  });
+
+  it("reads ratios and times aloud", async () => {
+    const { percent, timeToAction } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    assert.deepEqual([percent(null), percent(0), percent(0.257)], ["—", "0%", "26%"]);
+    assert.deepEqual([null, 0, 59, 60, 2_879, 4_320].map(timeToAction), [
+      "—",
+      "0 min",
+      "59 min",
+      "1 h",
+      "2 days",
+      "3 days",
+    ]);
   });
 });

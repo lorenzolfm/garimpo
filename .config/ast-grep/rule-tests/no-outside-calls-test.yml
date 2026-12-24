@@ -14,6 +14,7 @@ valid:
   - 'fn layer<S: tower::Service<R>, R>(_: S) {}'
   - fn meter() { telemetry::meter(); }
   - 'doctest_macros::doctests! { sample: runs, }'
+  - 'fn hash(text: &str) -> bool { nix_cache_core::is_store_hash(text) }'
   - fn listed() { features::samples::list(); }
   - fn routed() { crate::grpc::whole::request(); }
   - fn sized() { assert!(size_of::<u64>() == 8); }
