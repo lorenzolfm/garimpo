@@ -1420,7 +1420,6 @@
     <RunPipelineSplitView
       {run}
       {jobs}
-      {now}
       {waterfallStatic}
       {liveTimings}
       {waterfallOverlay}
@@ -1824,7 +1823,7 @@
       data.stepArtifacts ?? [],
       selectedJob.id,
     )}
-    {@const row = waterfallOverlay.rowOverlays[selectedJobEntry.index]}
+    {@const row = waterfallOverlay.rowByJobId.get(selectedJob.id)}
     {@const selectedJobBadge = jobStatusBadge(selectedJob)}
 
     <div class="lg:hidden">
@@ -1930,7 +1929,7 @@
               <div class="font-mono text-xs text-fg-muted">
                 attempt {selectedJob.attempt}/{selectedJob.maxAttempts}
                 {#if workerLabel !== null}· {workerLabel}{/if}
-                · wait {row.wait?.label ?? "—"} · exec {row.exec?.label ?? "—"}
+                · wait {row?.wait?.label ?? "—"} · exec {row?.exec?.label ?? "—"}
                 {#if log}· {(log.bytes / 1024).toFixed(1)} KiB{/if}
               </div>
               {#if selectedJobArtifactCount > 0}

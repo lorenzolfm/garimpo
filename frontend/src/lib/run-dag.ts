@@ -5,101 +5,21 @@ import {
   type MatrixGroupRollup,
   type MatrixJobItem,
 } from "$lib/run-matrix-groups";
-import { computeJobTimings, type JobTiming, type RunJobTimings } from "$lib/run-waterfall";
-import type { JobView, RunView } from "$lib/runs";
+import {
+  requireJobTiming,
+  spanDurationMs,
+  spanLabel,
+  type JobTiming,
+  type LiveRunTimings,
+} from "$lib/run-waterfall";
+import type { JobView } from "$lib/runs";
 
-export type StaticDagNode = {
+export type DagNode = {
   readonly job: JobView;
-  readonly index: number;
   readonly column: number;
   readonly row: number;
   readonly upstreamIds: ReadonlySet<string>;
   readonly downstreamIds: ReadonlySet<string>;
-};
-
-export type StaticDagGroupChild = {
-  readonly node: StaticDagNode;
-  readonly displayName: string;
-};
-
-export type StaticDagGroupEntry = {
-  readonly kind: "group";
-  readonly id: string;
-  readonly family: string;
-  readonly nodes: readonly [StaticDagGroupChild, ...StaticDagGroupChild[]];
-  readonly rollup: MatrixGroupRollup;
-};
-
-export type StaticDagColumnEntry =
-  { readonly kind: "single"; readonly node: StaticDagNode } | StaticDagGroupEntry;
-
-export type StaticDagColumn = {
-  readonly index: number;
-  readonly nodes: readonly StaticDagNode[];
-  readonly entries: readonly StaticDagColumnEntry[];
-};
-
-export type StaticDagEdge = {
-  readonly id: string;
-  readonly fromJobId: string;
-  readonly toJobId: string;
-  readonly fromColumn: number;
-  readonly fromRow: number;
-  readonly toColumn: number;
-  readonly toRow: number;
-  readonly isFailurePropagation: boolean;
-};
-
-export type StaticResolvedDagEdge = {
-  readonly id: string;
-  readonly fromAnchorId: string;
-  readonly toAnchorId: string;
-  readonly fromColumn: number;
-  readonly fromRow: number;
-  readonly toColumn: number;
-  readonly toRow: number;
-  readonly isFailurePropagation: boolean;
-  readonly edges: readonly StaticDagEdge[];
-};
-
-export type StaticDagFocusItem =
-  | { readonly kind: "group"; readonly id: string; readonly entry: StaticDagGroupEntry }
-  | { readonly kind: "node"; readonly id: string; readonly node: StaticDagNode };
-
-export type DagTopology = {
-  readonly columns: readonly StaticDagColumn[];
-  readonly nodes: readonly StaticDagNode[];
-  readonly edges: readonly StaticDagEdge[];
-  readonly nodeById: ReadonlyMap<string, StaticDagNode>;
-  readonly ordered: readonly JobView[];
-  readonly parentsById: ReadonlyMap<string, readonly string[]>;
-};
-
-export type DagNodeTimingOverlay = {
-  readonly timing: JobTiming;
-  readonly durationMs: number;
-  readonly durationLabel: string;
-};
-
-export type DagLiveOverlay = {
-  readonly criticalPathJobIds: readonly string[];
-  readonly criticalPathJobSet: ReadonlySet<string>;
-  readonly criticalPathEdgeIds: ReadonlySet<string>;
-  readonly criticalPathDurationMs: number;
-  readonly criticalPathLabel: string;
-  readonly nodeDurations: readonly DagNodeTimingOverlay[];
-};
-
-export type DagNode = {
-  job: JobView;
-  column: number;
-  row: number;
-  timing: JobTiming;
-  durationMs: number;
-  durationLabel: string;
-  onCriticalPath: boolean;
-  upstreamIds: ReadonlySet<string>;
-  downstreamIds: ReadonlySet<string>;
 };
 
 export type DagGroupChild = {
@@ -113,27 +33,25 @@ export type DagGroupEntry = {
   readonly family: string;
   readonly nodes: readonly [DagGroupChild, ...DagGroupChild[]];
   readonly rollup: MatrixGroupRollup;
-  readonly onCriticalPath: boolean;
 };
 
 export type DagColumnEntry = { readonly kind: "single"; readonly node: DagNode } | DagGroupEntry;
 
 export type DagColumn = {
-  index: number;
-  nodes: DagNode[];
-  entries: DagColumnEntry[];
+  readonly index: number;
+  readonly nodes: readonly DagNode[];
+  readonly entries: readonly DagColumnEntry[];
 };
 
 export type DagEdge = {
-  id: string;
-  fromJobId: string;
-  toJobId: string;
-  fromColumn: number;
-  fromRow: number;
-  toColumn: number;
-  toRow: number;
-  onCriticalPath: boolean;
-  isFailurePropagation: boolean;
+  readonly id: string;
+  readonly fromJobId: string;
+  readonly toJobId: string;
+  readonly fromColumn: number;
+  readonly fromRow: number;
+  readonly toColumn: number;
+  readonly toRow: number;
+  readonly isFailurePropagation: boolean;
 };
 
 export type ResolvedDagEdge = {
@@ -144,7 +62,6 @@ export type ResolvedDagEdge = {
   readonly fromRow: number;
   readonly toColumn: number;
   readonly toRow: number;
-  readonly onCriticalPath: boolean;
   readonly isFailurePropagation: boolean;
   readonly edges: readonly DagEdge[];
 };
@@ -153,36 +70,29 @@ export type DagFocusItem =
   | { readonly kind: "group"; readonly id: string; readonly entry: DagGroupEntry }
   | { readonly kind: "node"; readonly id: string; readonly node: DagNode };
 
+export type DagTopology = {
+  readonly columns: readonly DagColumn[];
+  readonly nodes: readonly DagNode[];
+  readonly edges: readonly DagEdge[];
+  readonly nodeById: ReadonlyMap<string, DagNode>;
+  readonly ordered: readonly JobView[];
+  readonly parentsById: ReadonlyMap<string, readonly string[]>;
+};
+
+export type DagLiveOverlay = {
+  readonly criticalPathJobIds: readonly string[];
+  readonly criticalPathJobSet: ReadonlySet<string>;
+  readonly criticalPathEdgeIds: ReadonlySet<string>;
+  readonly criticalPathLabel: string;
+  readonly durationLabelByJobId: ReadonlyMap<string, string>;
+};
+
 export type JobLineage = {
   focusedId: string;
   upstreamIds: ReadonlySet<string>;
   downstreamIds: ReadonlySet<string>;
   relatedIds: ReadonlySet<string>;
 };
-
-export type RunDag = {
-  columns: DagColumn[];
-  nodes: DagNode[];
-  edges: DagEdge[];
-  nodeById: ReadonlyMap<string, DagNode>;
-  criticalPathJobIds: string[];
-  criticalPathJobSet: ReadonlySet<string>;
-  criticalPathEdgeIds: ReadonlySet<string>;
-  criticalPathDurationMs: number;
-  criticalPathLabel: string;
-};
-
-type LineageGraph = {
-  readonly nodeById: ReadonlyMap<
-    string,
-    {
-      readonly upstreamIds: ReadonlySet<string>;
-      readonly downstreamIds: ReadonlySet<string>;
-    }
-  >;
-};
-
-const ZERO_TIMING: JobTiming = { waitMs: null, execMs: null, totalMs: 0 };
 
 const MAX_DAG_NODES = 1024;
 
@@ -338,13 +248,13 @@ function contributesToCriticalPath(job: JobView, timing: JobTiming): boolean {
   if (job.state === "cancelled" && job.startedAt === null) {
     return false;
   }
-  if (job.state === "queued" && timing.waitMs === null) {
+  if (job.state === "queued" && timing.wait === null) {
     return false;
   }
   return true;
 }
 
-function requireNode<T>(nodeById: ReadonlyMap<string, T>, jobId: string): T {
+function requireNode(nodeById: ReadonlyMap<string, DagNode>, jobId: string): DagNode {
   const node = nodeById.get(jobId);
   assertInvariant(node !== undefined, `DAG has no node for job ${jobId}`);
   return node;
@@ -387,14 +297,13 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
     rawColumns[col].push(job);
   }
 
-  const nodes: StaticDagNode[] = [];
-  const nodeById = new Map<string, StaticDagNode>();
-  const columns: StaticDagColumn[] = rawColumns.map((colJobs, colIndex) => {
+  const nodes: DagNode[] = [];
+  const nodeById = new Map<string, DagNode>();
+  const columns: DagColumn[] = rawColumns.map((colJobs, colIndex) => {
     colJobs.sort((a, b) => (originalOrder.get(a.id) ?? 0) - (originalOrder.get(b.id) ?? 0));
     const colNodes = colJobs.map((job, rowIndex) => {
-      const node: StaticDagNode = {
+      const node: DagNode = {
         job,
-        index: nodes.length,
         column: colIndex,
         row: rowIndex,
         upstreamIds: collectTransitive(job.id, parentsById, jobs.length),
@@ -404,19 +313,16 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
       nodeById.set(job.id, node);
       return node;
     });
-    const entries = groupJobsByMatrixPrefix(colJobs).map((grouped): StaticDagColumnEntry => {
+    const entries = groupJobsByMatrixPrefix(colJobs).map((grouped): DagColumnEntry => {
       if (grouped.kind === "single") {
         return { kind: "single", node: requireNode(nodeById, grouped.job.id) };
       }
       const [firstItem, ...restItems] = grouped.items;
-      const toChild = (item: MatrixJobItem): StaticDagGroupChild => ({
+      const toChild = (item: MatrixJobItem): DagGroupChild => ({
         node: requireNode(nodeById, item.job.id),
         displayName: item.displayName,
       });
-      const children: StaticDagGroupEntry["nodes"] = [
-        toChild(firstItem),
-        ...restItems.map(toChild),
-      ];
+      const children: DagGroupEntry["nodes"] = [toChild(firstItem), ...restItems.map(toChild)];
       return {
         kind: "group",
         id: `group:${colIndex}:${grouped.family}`,
@@ -428,7 +334,7 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
     return { index: colIndex, nodes: colNodes, entries };
   });
 
-  const edges: StaticDagEdge[] = [];
+  const edges: DagEdge[] = [];
   for (const node of nodes) {
     for (const parentId of parentsById.get(node.job.id) ?? []) {
       const parent = nodeById.get(parentId);
@@ -459,27 +365,21 @@ export function buildDagTopology(jobs: readonly JobView[]): DagTopology {
   return { columns, nodes, edges, nodeById, ordered, parentsById };
 }
 
-export function buildDagLiveOverlay(topology: DagTopology, timings: RunJobTimings): DagLiveOverlay {
-  if (topology.nodes.length === 0) {
-    return {
-      criticalPathJobIds: [],
-      criticalPathJobSet: new Set(),
-      criticalPathEdgeIds: new Set(),
-      criticalPathDurationMs: 0,
-      criticalPathLabel: "0s",
-      nodeDurations: [],
-    };
-  }
-
+export function buildDagLiveOverlay(
+  topology: DagTopology,
+  timings: LiveRunTimings,
+): DagLiveOverlay {
+  const durationLabelByJobId = new Map<string, string>();
   const bestDurationById = new Map<string, number>();
   const bestDepthById = new Map<string, number>();
   const predecessorById = new Map<string, string | null>();
   const eligibleEndIds = new Set<string>();
 
   for (const job of topology.ordered) {
-    const timing = timings.byJobId.get(job.id) ?? ZERO_TIMING;
+    const timing = requireJobTiming(timings, job.id);
+    durationLabelByJobId.set(job.id, spanLabel(timing.exec ?? timing.wait));
     const contributes = contributesToCriticalPath(job, timing);
-    const weightMs = contributes ? timing.totalMs : 0;
+    const weightMs = contributes ? spanDurationMs(timing.wait) + spanDurationMs(timing.exec) : 0;
     if (contributes) {
       eligibleEndIds.add(job.id);
     }
@@ -542,112 +442,16 @@ export function buildDagLiveOverlay(topology: DagTopology, timings: RunJobTiming
   }
   criticalPathJobIds.reverse();
 
-  const nodeDurations: DagNodeTimingOverlay[] = new Array(topology.nodes.length);
-  for (let i = 0; i < topology.nodes.length; i += 1) {
-    const node = topology.nodes[i];
-    const timing = timings.byJobId.get(node.job.id) ?? ZERO_TIMING;
-    const execMs = timing.execMs;
-    const durationMs = execMs ?? timing.totalMs;
-    const durationLabel =
-      execMs !== null
-        ? formatDuration(Math.floor(execMs / 1000))
-        : timing.waitMs !== null
-          ? formatDuration(Math.floor(timing.waitMs / 1000))
-          : "—";
-    nodeDurations[i] = { timing, durationMs, durationLabel };
-  }
-
-  const criticalPathDurationMs = Math.max(0, maxDurationMs);
   return {
     criticalPathJobIds,
     criticalPathJobSet,
     criticalPathEdgeIds,
-    criticalPathDurationMs,
-    criticalPathLabel: formatDuration(Math.floor(criticalPathDurationMs / 1000)),
-    nodeDurations,
+    criticalPathLabel: formatDuration(Math.floor(Math.max(0, maxDurationMs) / 1000)),
+    durationLabelByJobId,
   };
 }
 
-export function buildRunDag(run: RunView, jobs: readonly JobView[], now: Date): RunDag {
-  if (jobs.length === 0) {
-    return {
-      columns: [],
-      nodes: [],
-      edges: [],
-      nodeById: new Map(),
-      criticalPathJobIds: [],
-      criticalPathJobSet: new Set(),
-      criticalPathEdgeIds: new Set(),
-      criticalPathDurationMs: 0,
-      criticalPathLabel: "0s",
-    };
-  }
-
-  const topology = buildDagTopology(jobs);
-  const timings = computeJobTimings(run, jobs, now);
-  const overlay = buildDagLiveOverlay(topology, timings);
-
-  const nodes: DagNode[] = [];
-  const nodeById = new Map<string, DagNode>();
-  const columns: DagColumn[] = topology.columns.map((column) => {
-    const colNodes = column.nodes.map((staticNode) => {
-      const duration = overlay.nodeDurations[staticNode.index];
-      const node: DagNode = {
-        job: staticNode.job,
-        column: staticNode.column,
-        row: staticNode.row,
-        timing: duration.timing,
-        durationMs: duration.durationMs,
-        durationLabel: duration.durationLabel,
-        onCriticalPath: overlay.criticalPathJobSet.has(staticNode.job.id),
-        upstreamIds: staticNode.upstreamIds,
-        downstreamIds: staticNode.downstreamIds,
-      };
-      nodes.push(node);
-      nodeById.set(staticNode.job.id, node);
-      return node;
-    });
-    const entries: DagColumnEntry[] = column.entries.map((entry): DagColumnEntry => {
-      if (entry.kind === "single") {
-        return { kind: "single", node: requireNode(nodeById, entry.node.job.id) };
-      }
-      const [firstChild, ...restChildren] = entry.nodes;
-      const toChild = (child: StaticDagGroupChild): DagGroupChild => ({
-        node: requireNode(nodeById, child.node.job.id),
-        displayName: child.displayName,
-      });
-      const children: DagGroupEntry["nodes"] = [toChild(firstChild), ...restChildren.map(toChild)];
-      return {
-        kind: "group",
-        id: entry.id,
-        family: entry.family,
-        nodes: children,
-        rollup: entry.rollup,
-        onCriticalPath: children.some((child) => child.node.onCriticalPath),
-      };
-    });
-    return { index: column.index, nodes: colNodes, entries };
-  });
-
-  const edges: DagEdge[] = topology.edges.map((edge) => ({
-    ...edge,
-    onCriticalPath: overlay.criticalPathEdgeIds.has(edge.id),
-  }));
-
-  return {
-    columns,
-    nodes,
-    edges,
-    nodeById,
-    criticalPathJobIds: [...overlay.criticalPathJobIds],
-    criticalPathJobSet: overlay.criticalPathJobSet,
-    criticalPathEdgeIds: overlay.criticalPathEdgeIds,
-    criticalPathDurationMs: overlay.criticalPathDurationMs,
-    criticalPathLabel: overlay.criticalPathLabel,
-  };
-}
-
-export function lineageForJob(dag: LineageGraph, jobId: string | null): JobLineage | null {
+export function lineageForJob(dag: DagTopology, jobId: string | null): JobLineage | null {
   if (jobId === null) {
     return null;
   }
@@ -670,26 +474,12 @@ export function lineageForJob(dag: LineageGraph, jobId: string | null): JobLinea
   };
 }
 
-type EdgeBundlingGraph<TEdge extends StaticDagEdge> = {
-  readonly columns: readonly {
-    readonly entries: readonly (
-      | { readonly kind: "single" }
-      | {
-          readonly kind: "group";
-          readonly id: string;
-          readonly nodes: readonly { readonly node: { readonly job: JobView } }[];
-        }
-    )[];
-  }[];
-  readonly edges: readonly TEdge[];
-};
-
-function bundleDagEdges<TEdge extends StaticDagEdge>(
-  graph: EdgeBundlingGraph<TEdge>,
+export function resolveDagEdges(
+  dag: DagTopology,
   collapsedGroupIds: ReadonlySet<string>,
-): Map<string, { fromAnchorId: string; toAnchorId: string; edges: [TEdge, ...TEdge[]] }> {
+): ResolvedDagEdge[] {
   const anchorByJobId = new Map<string, string>();
-  for (const column of graph.columns) {
+  for (const column of dag.columns) {
     for (const entry of column.entries) {
       if (entry.kind === "group" && collapsedGroupIds.has(entry.id)) {
         for (const child of entry.nodes) {
@@ -699,11 +489,9 @@ function bundleDagEdges<TEdge extends StaticDagEdge>(
     }
   }
 
-  const bundles = new Map<
-    string,
-    { fromAnchorId: string; toAnchorId: string; edges: [TEdge, ...TEdge[]] }
-  >();
-  for (const edge of graph.edges) {
+  type Bundle = { fromAnchorId: string; toAnchorId: string; edges: [DagEdge, ...DagEdge[]] };
+  const bundles = new Map<string, Bundle>();
+  for (const edge of dag.edges) {
     const fromAnchorId = anchorByJobId.get(edge.fromJobId) ?? edge.fromJobId;
     const toAnchorId = anchorByJobId.get(edge.toJobId) ?? edge.toJobId;
     assertInvariant(fromAnchorId !== toAnchorId, `edge ${edge.id} stays inside one anchor`);
@@ -715,14 +503,7 @@ function bundleDagEdges<TEdge extends StaticDagEdge>(
       bundle.edges.push(edge);
     }
   }
-  return bundles;
-}
 
-export function resolveStaticDagEdges(
-  topology: DagTopology,
-  collapsedGroupIds: ReadonlySet<string>,
-): StaticResolvedDagEdge[] {
-  const bundles = bundleDagEdges(topology, collapsedGroupIds);
   return Array.from(bundles, ([id, { fromAnchorId, toAnchorId, edges }]) => ({
     id,
     fromAnchorId,
@@ -736,62 +517,29 @@ export function resolveStaticDagEdges(
   }));
 }
 
-export function resolveDagEdges(
-  dag: RunDag,
-  collapsedGroupIds: ReadonlySet<string>,
-): ResolvedDagEdge[] {
-  const bundles = bundleDagEdges(dag, collapsedGroupIds);
-  return Array.from(bundles, ([id, { fromAnchorId, toAnchorId, edges }]) => ({
-    id,
-    fromAnchorId,
-    toAnchorId,
-    fromColumn: edges[0].fromColumn,
-    fromRow: edges[0].fromRow,
-    toColumn: edges[0].toColumn,
-    toRow: edges[0].toRow,
-    onCriticalPath: edges.some((edge) => edge.onCriticalPath),
-    isFailurePropagation: edges.some((edge) => edge.isFailurePropagation),
-    edges,
-  }));
-}
-
-export function buildVisibleDagFocusColumns(
-  dag: RunDag,
-  collapsedGroupIds: ReadonlySet<string>,
-): DagFocusItem[][];
 export function buildVisibleDagFocusColumns(
   dag: DagTopology,
   collapsedGroupIds: ReadonlySet<string>,
-): StaticDagFocusItem[][];
-export function buildVisibleDagFocusColumns(
-  dag: RunDag | DagTopology,
-  collapsedGroupIds: ReadonlySet<string>,
-): (DagFocusItem | StaticDagFocusItem)[][] {
+): DagFocusItem[][] {
   return dag.columns.map((column) =>
-    column.entries.flatMap((entry): (DagFocusItem | StaticDagFocusItem)[] => {
+    column.entries.flatMap((entry): DagFocusItem[] => {
       if (entry.kind === "single") {
-        return [
-          { kind: "node", id: entry.node.job.id, node: entry.node } as
-            DagFocusItem | StaticDagFocusItem,
-        ];
+        return [{ kind: "node", id: entry.node.job.id, node: entry.node }];
       }
-      const group = { kind: "group", id: entry.id, entry } as DagFocusItem | StaticDagFocusItem;
+      const group: DagFocusItem = { kind: "group", id: entry.id, entry };
       if (collapsedGroupIds.has(entry.id)) {
         return [group];
       }
       return [
         group,
-        ...entry.nodes.map(
-          ({ node }) =>
-            ({ kind: "node", id: node.job.id, node }) as DagFocusItem | StaticDagFocusItem,
-        ),
+        ...entry.nodes.map(({ node }): DagFocusItem => ({ kind: "node", id: node.job.id, node })),
       ];
     }),
   );
 }
 
 export function nextDagFocusId(
-  columns: readonly (readonly { readonly id: string }[])[],
+  columns: readonly (readonly DagFocusItem[])[],
   currentFocusId: string,
   key: string,
 ): string | null {
@@ -803,7 +551,7 @@ export function nextDagFocusId(
   }
   const column = columns[columnIndex];
   const rowIndex = column.findIndex((item) => item.id === currentFocusId);
-  const idInColumn = (target: readonly { readonly id: string }[] | undefined): string =>
+  const idInColumn = (target: readonly DagFocusItem[] | undefined): string =>
     target?.[Math.min(rowIndex, target.length - 1)]?.id ?? currentFocusId;
   switch (key) {
     case "ArrowDown":

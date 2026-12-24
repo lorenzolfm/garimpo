@@ -3,14 +3,14 @@
   import {
     buildVisibleDagFocusColumns,
     nextDagFocusId,
-    resolveStaticDagEdges,
+    resolveDagEdges,
     type DagLiveOverlay,
     type DagTopology,
-    type StaticDagColumnEntry,
-    type StaticDagFocusItem,
-    type StaticDagGroupEntry,
-    type StaticDagNode,
-    type StaticResolvedDagEdge,
+    type DagColumnEntry,
+    type DagFocusItem,
+    type DagGroupEntry,
+    type DagNode,
+    type ResolvedDagEdge,
   } from "$lib/run-dag";
   import { jobStatusBadge, type JobView } from "$lib/runs";
   import { horizontalScrollFades, NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
@@ -53,11 +53,11 @@
 
   const columnCount = $derived(Math.max(1, topology.columns.length));
 
-  function entryKey(entry: StaticDagColumnEntry): string {
+  function entryKey(entry: DagColumnEntry): string {
     return entry.kind === "single" ? entry.node.job.id : entry.id;
   }
 
-  function isGroupExpanded(entry: StaticDagGroupEntry): boolean {
+  function isGroupExpanded(entry: DagGroupEntry): boolean {
     if (Object.hasOwn(groupOverrides, entry.id)) {
       return groupOverrides[entry.id];
     }
@@ -67,7 +67,7 @@
     );
   }
 
-  function toggleGroup(entry: StaticDagGroupEntry) {
+  function toggleGroup(entry: DagGroupEntry) {
     const next = !isGroupExpanded(entry);
     groupOverrides = { ...groupOverrides, [entry.id]: next };
     onAnnounce?.(
@@ -108,10 +108,10 @@
     return collapsed;
   });
 
-  const resolvedEdges = $derived(resolveStaticDagEdges(topology, collapsedGroupIds));
+  const resolvedEdges = $derived(resolveDagEdges(topology, collapsedGroupIds));
   const focusColumns = $derived(buildVisibleDagFocusColumns(topology, collapsedGroupIds));
   const focusItemById = $derived.by(() => {
-    const map = new Map<string, StaticDagFocusItem>();
+    const map = new Map<string, DagFocusItem>();
     for (const col of focusColumns) {
       for (const item of col) {
         map.set(item.id, item);
@@ -209,11 +209,14 @@
     rightX: number;
     centerY: number;
   } {
-    const colCount = Math.max(1, topology.columns.length);
     const colNodes = topology.columns[column]?.nodes.length ?? 1;
-    const maxGap = colCount > 1 ? Math.floor((measuredSize.width - colCount) / (colCount - 1)) : 0;
+    const maxGap =
+      columnCount > 1 ? Math.floor((measuredSize.width - columnCount) / (columnCount - 1)) : 0;
     const gap = Math.max(0, Math.min(24, maxGap));
-    const colWidth = Math.max(1, (measuredSize.width - gap * Math.max(0, colCount - 1)) / colCount);
+    const colWidth = Math.max(
+      1,
+      (measuredSize.width - gap * Math.max(0, columnCount - 1)) / columnCount,
+    );
     const leftX = column * (colWidth + gap);
     const rightX = leftX + colWidth;
     const stepY = measuredSize.height / (colNodes + 1);
@@ -221,7 +224,7 @@
     return { leftX, rightX, centerY };
   }
 
-  function edgePath(edge: StaticResolvedDagEdge): string {
+  function edgePath(edge: ResolvedDagEdge): string {
     const fromPort =
       measuredPorts[edge.fromAnchorId] ?? fallbackPort(edge.fromColumn, edge.fromRow);
     const toPort = measuredPorts[edge.toAnchorId] ?? fallbackPort(edge.toColumn, edge.toRow);
@@ -238,18 +241,20 @@
     );
   }
 
-  function isEdgeOnCriticalPath(edge: StaticResolvedDagEdge): boolean {
+  function isEdgeOnCriticalPath(edge: ResolvedDagEdge): boolean {
     return edge.edges.some((item) => overlay.criticalPathEdgeIds.has(item.id));
   }
 
-  function edgeVisuals(edge: StaticResolvedDagEdge): {
+  function edgeVisuals(
+    edge: ResolvedDagEdge,
+    isCritical: boolean,
+  ): {
     stroke: string;
     strokeWidth: number;
     dasharray: string | undefined;
     opacity: number;
     className: string;
   } {
-    const isCritical = criticalPathActive && isEdgeOnCriticalPath(edge);
     const isRelated =
       relatedJobIds === null ||
       edge.edges.some(
@@ -292,7 +297,7 @@
     };
   }
 
-  function announceFocusItem(item: StaticDagFocusItem) {
+  function announceFocusItem(item: DagFocusItem) {
     if (item.kind === "group") {
       const expanded = isGroupExpanded(item.entry);
       onHoverJob(null);
@@ -338,10 +343,10 @@
   }
 </script>
 
-{#snippet jobCard(node: StaticDagNode, matrixLabel: string | null, groupDimmed: boolean)}
+{#snippet jobCard(node: DagNode, matrixLabel: string | null, groupDimmed: boolean)}
   {@const compact = matrixLabel !== null}
   {@const { tone, label } = jobStatusBadge(node.job)}
-  {@const durationLabel = overlay.nodeDurations[node.index]?.durationLabel ?? "—"}
+  {@const durationLabel = overlay.durationLabelByJobId.get(node.job.id) ?? "—"}
   {@const isSelected = selectedJobId === node.job.id}
   {@const isDimmed = !groupDimmed && relatedJobIds !== null && !relatedJobIds.has(node.job.id)}
   {@const isCritical = criticalPathActive && overlay.criticalPathJobSet.has(node.job.id)}
@@ -453,8 +458,8 @@
           preserveAspectRatio="none"
         >
           {#each resolvedEdges as edge (edge.id)}
-            {@const style = edgeVisuals(edge)}
             {@const edgeCritical = criticalPathActive && isEdgeOnCriticalPath(edge)}
+            {@const style = edgeVisuals(edge, edgeCritical)}
             <path
               d={edgePath(edge)}
               fill="none"

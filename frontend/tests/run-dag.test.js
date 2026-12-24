@@ -89,9 +89,21 @@ function makeJob(overrides) {
   };
 }
 
+/**
+ * @param {import("../src/lib/runs").RunView} run
+ * @param {import("../src/lib/runs").JobView[]} jobs
+ * @param {Date} now
+ */
+function timingProps(run, jobs, now) {
+  const waterfallStatic = waterfall.buildWaterfallStaticModel(run, jobs);
+  const liveTimings = waterfall.evaluateRunTimings(waterfallStatic, now);
+  const waterfallOverlay = waterfall.buildWaterfallLiveOverlay(waterfallStatic, liveTimings);
+  return { waterfallStatic, liveTimings, waterfallOverlay };
+}
+
 describe("run-dag graph analysis", () => {
   /**
-   * @param {import("../src/lib/run-dag").RunDag} dag
+   * @param {import("../src/lib/run-dag").DagTopology} dag
    * @param {string} id
    * @param {string} key
    */
@@ -156,7 +168,7 @@ describe("run-dag graph analysis", () => {
       }),
     ];
 
-    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const dag = runDag.buildDagTopology(jobs);
     assert.equal(dag.columns.length, 4);
     assert.deepEqual(
       dag.columns.map((col) => col.nodes.map((node) => node.job.name)),
@@ -170,13 +182,15 @@ describe("run-dag graph analysis", () => {
     assert.equal(buildLineage.relatedIds.has("2"), false);
     assert.equal(buildLineage.relatedIds.has("4"), false);
 
-    assert.deepEqual(dag.criticalPathJobIds, ["1", "3"]);
-    assert.equal(dag.criticalPathJobSet.has("5"), false);
-    assert.equal(dag.criticalPathJobSet.has("6"), false);
-    assert.equal(dag.criticalPathEdgeIds.has("1->3"), true);
-    assert.equal(dag.criticalPathEdgeIds.has("3->5"), false);
-    assert.equal(dag.criticalPathEdgeIds.has("2->4"), false);
-    assert.equal(dag.criticalPathLabel, "2m 7s");
+    const { liveTimings } = timingProps(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const overlay = runDag.buildDagLiveOverlay(dag, liveTimings);
+    assert.deepEqual(overlay.criticalPathJobIds, ["1", "3"]);
+    assert.equal(overlay.criticalPathJobSet.has("5"), false);
+    assert.equal(overlay.criticalPathJobSet.has("6"), false);
+    assert.equal(overlay.criticalPathEdgeIds.has("1->3"), true);
+    assert.equal(overlay.criticalPathEdgeIds.has("3->5"), false);
+    assert.equal(overlay.criticalPathEdgeIds.has("2->4"), false);
+    assert.equal(overlay.criticalPathLabel, "2m 7s");
 
     const failureEdge = dag.edges.find((edge) => edge.id === "3->5");
     assert.equal(failureEdge?.isFailurePropagation, true);
@@ -190,7 +204,7 @@ describe("run-dag graph analysis", () => {
       makeJob({ id: "4", name: "island-child", dependsOn: ["island"] }),
     ];
 
-    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const dag = runDag.buildDagTopology(jobs);
     assert.equal(dag.columns.length, 2);
     assert.deepEqual(
       dag.columns.map((col) => col.nodes.map((node) => node.job.name)),
@@ -210,7 +224,7 @@ describe("run-dag graph analysis", () => {
         dependsOn: index === 0 ? [] : [String(index - 1)],
       }),
     );
-    const dag = runDag.buildRunDag(sampleRun, jobs.reverse(), new Date("2026-12-15T10:05:00.000Z"));
+    const dag = runDag.buildDagTopology(jobs.reverse());
     assert.equal(dag.columns.length, jobs.length);
     assert.equal(dag.edges.length, jobs.length - 1);
     assert.equal(dag.nodes[0].job.name, "0");
@@ -218,16 +232,12 @@ describe("run-dag graph analysis", () => {
   });
 
   it("keeps navigation and independent edges intact on a malformed cycle", () => {
-    const dag = runDag.buildRunDag(
-      sampleRun,
-      [
-        makeJob({ id: "1", name: "a", dependsOn: ["b"] }),
-        makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
-        makeJob({ id: "3", name: "root" }),
-        makeJob({ id: "4", name: "child", dependsOn: ["root"] }),
-      ],
-      new Date("2026-12-15T10:05:00.000Z"),
-    );
+    const dag = runDag.buildDagTopology([
+      makeJob({ id: "1", name: "a", dependsOn: ["b"] }),
+      makeJob({ id: "2", name: "b", dependsOn: ["a"] }),
+      makeJob({ id: "3", name: "root" }),
+      makeJob({ id: "4", name: "child", dependsOn: ["root"] }),
+    ]);
     assert.equal(dag.nodes.length, 4);
     assert.equal(dag.edges.length, 1);
     assert.equal(dag.edges[0].fromJobId, "3");
@@ -240,30 +250,26 @@ describe("run-dag graph analysis", () => {
   });
 
   it("distinguishes blocked cancellations from jobs cancelled after starting", () => {
-    const dag = runDag.buildRunDag(
-      sampleRun,
-      [
-        makeJob({ id: "1", name: "build", state: "failed", exitCode: 1 }),
-        makeJob({
-          id: "2",
-          name: "test",
-          state: "cancelled",
-          dependsOn: ["build"],
-          startedAt: null,
-          workerId: null,
-          exitCode: null,
-          attempt: 0,
-        }),
-        makeJob({
-          id: "3",
-          name: "cleanup",
-          state: "cancelled",
-          dependsOn: ["build"],
-          exitCode: null,
-        }),
-      ],
-      new Date("2026-12-15T10:05:00.000Z"),
-    );
+    const dag = runDag.buildDagTopology([
+      makeJob({ id: "1", name: "build", state: "failed", exitCode: 1 }),
+      makeJob({
+        id: "2",
+        name: "test",
+        state: "cancelled",
+        dependsOn: ["build"],
+        startedAt: null,
+        workerId: null,
+        exitCode: null,
+        attempt: 0,
+      }),
+      makeJob({
+        id: "3",
+        name: "cleanup",
+        state: "cancelled",
+        dependsOn: ["build"],
+        exitCode: null,
+      }),
+    ]);
     const blocked = dag.edges.find((edge) => edge.id === "1->2");
     const startedThenCancelled = dag.edges.find((edge) => edge.id === "1->3");
     assert.equal(blocked?.isFailurePropagation, true);
@@ -276,7 +282,7 @@ describe("run-dag graph analysis", () => {
       makeJob({ id: "2", name: "b" }),
       makeJob({ id: "3", name: "c", dependsOn: ["a"] }),
     ];
-    const dag = runDag.buildRunDag(sampleRun, jobs, new Date());
+    const dag = runDag.buildDagTopology(jobs);
     assert.equal(nextFocus(dag, "1", "ArrowDown"), "2");
     assert.equal(nextFocus(dag, "2", "ArrowUp"), "1");
     assert.equal(nextFocus(dag, "1", "ArrowRight"), "3");
@@ -305,7 +311,7 @@ describe("run-dag graph analysis", () => {
       }),
     ];
 
-    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const dag = runDag.buildDagTopology(jobs);
     assert.equal(dag.columns.length, 3);
     assert.equal(dag.columns[0].entries.length, 1);
     assert.equal(dag.columns[0].entries[0].kind, "single");
@@ -390,7 +396,7 @@ describe("run-dag graph analysis", () => {
         }),
       ),
     ];
-    const dag = runDag.buildRunDag(sampleRun, jobs, new Date("2026-12-15T10:05:00.000Z"));
+    const dag = runDag.buildDagTopology(jobs);
     const collapsed = new Set(["group:0:build", "group:1:test"]);
     const bundles = runDag.resolveDagEdges(dag, collapsed);
     assert.equal(bundles.length, 1);
@@ -411,7 +417,7 @@ describe("run-dag graph analysis", () => {
     assert.equal(runs.isRerunnableJob("failed"), true);
   });
 
-  it("preserves static topology identity and skips Date.parse across live now ticks", () => {
+  it("moves the critical path and running labels between ticks without parsing timestamps", () => {
     const activeRun = { ...sampleRun, state: "running", finishedAt: null };
     const jobs = [
       makeJob({
@@ -454,11 +460,6 @@ describe("run-dag graph analysis", () => {
 
     const topology = runDag.buildDagTopology(jobs);
     const waterfallStatic = waterfall.buildWaterfallStaticModel(activeRun, jobs);
-    const initialColumns = topology.columns;
-    const initialNodes = topology.nodes;
-    const initialEdges = topology.edges;
-    const initialLineage = runDag.lineageForJob(topology, "3");
-
     const ticks = [
       new Date("2026-12-15T10:00:35.000Z"),
       new Date("2026-12-15T10:00:50.000Z"),
@@ -475,107 +476,59 @@ describe("run-dag graph analysis", () => {
     try {
       for (const tickNow of ticks) {
         const liveTimings = waterfall.evaluateRunTimings(waterfallStatic, tickNow);
-        const dagOverlay = runDag.buildDagLiveOverlay(topology, liveTimings);
-        overlays.push({ tickNow, dagOverlay });
+        overlays.push(runDag.buildDagLiveOverlay(topology, liveTimings));
       }
     } finally {
       Date.parse = originalDateParse;
     }
 
     assert.equal(parseCalls, 0);
-    assert.strictEqual(topology.columns, initialColumns);
-    assert.strictEqual(topology.nodes, initialNodes);
-    assert.strictEqual(topology.edges, initialEdges);
-    assert.strictEqual(initialLineage?.upstreamIds, topology.nodeById.get("3")?.upstreamIds);
-    assert.strictEqual(initialLineage?.downstreamIds, topology.nodeById.get("3")?.downstreamIds);
+    assert.deepEqual(
+      overlays.map((overlay) => [
+        overlay.criticalPathLabel,
+        overlay.criticalPathJobIds,
+        Array.from(overlay.criticalPathEdgeIds),
+      ]),
+      [
+        ["45s", ["2"], []],
+        ["50s", ["1", "3"], ["1->3"]],
+        ["1m 15s", ["1", "3"], ["1->3"]],
+      ],
+    );
+    assert.deepEqual(
+      overlays.map((overlay) => jobs.map((job) => overlay.durationLabelByJobId.get(job.id))),
+      [
+        ["18s", "43s", "10s", "—"],
+        ["18s", "43s", "25s", "—"],
+        ["18s", "43s", "50s", "—"],
+      ],
+    );
+  });
 
-    // At 10:00:35 lint (45s) leads; by 10:01:15 nix-eval -> build-worker (75s) overtakes.
-    assert.deepEqual(overlays[0].dagOverlay.criticalPathJobIds, ["2"]);
-    assert.deepEqual(overlays[2].dagOverlay.criticalPathJobIds, ["1", "3"]);
+  it("returns an empty graph and a zero critical path without jobs", () => {
+    const topology = runDag.buildDagTopology([]);
+    const { liveTimings } = timingProps(sampleRun, [], new Date("2026-12-15T10:05:00.000Z"));
+    const overlay = runDag.buildDagLiveOverlay(topology, liveTimings);
+    assert.deepEqual(topology.columns, []);
+    assert.deepEqual(overlay.criticalPathJobIds, []);
+    assert.equal(overlay.criticalPathLabel, "0s");
+  });
 
-    for (const { tickNow, dagOverlay } of overlays) {
-      const fullDag = runDag.buildRunDag(activeRun, jobs, tickNow);
-      assert.deepEqual(dagOverlay.criticalPathJobIds, fullDag.criticalPathJobIds);
-      assert.deepEqual(
-        Array.from(dagOverlay.criticalPathJobSet),
-        Array.from(fullDag.criticalPathJobSet),
-      );
-      assert.deepEqual(
-        Array.from(dagOverlay.criticalPathEdgeIds),
-        Array.from(fullDag.criticalPathEdgeIds),
-      );
-      assert.equal(dagOverlay.criticalPathDurationMs, fullDag.criticalPathDurationMs);
-      assert.equal(dagOverlay.criticalPathLabel, fullDag.criticalPathLabel);
-      assert.deepEqual(
-        dagOverlay.nodeDurations.map((item) => item.durationLabel),
-        fullDag.nodes.map((node) => node.durationLabel),
-      );
-    }
+  it("rejects timings that were computed from other jobs", () => {
+    const topology = runDag.buildDagTopology([makeJob({ id: "1", name: "build" })]);
+    const { liveTimings } = timingProps(
+      sampleRun,
+      [makeJob({ id: "2", name: "build" })],
+      new Date("2026-12-15T10:05:00.000Z"),
+    );
+    assert.throws(
+      () => runDag.buildDagLiveOverlay(topology, liveTimings),
+      /Invariant violation: missing timing for job 1/,
+    );
   });
 });
 
 describe("RunPipelineSplitView and /runs/[id] SSR", () => {
-  it("renders identical split view markup with split static/live props and timeline prop", () => {
-    const jobs = [
-      makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
-      makeJob({
-        id: "2",
-        name: "build-worker",
-        state: "failed",
-        exitCode: 1,
-        dependsOn: ["nix-eval"],
-      }),
-      makeJob({
-        id: "3",
-        name: "test/linux",
-        state: "skipped",
-        workerId: null,
-        exitCode: null,
-        attempt: 0,
-        dependsOn: ["build-worker"],
-        startedAt: null,
-      }),
-      makeJob({
-        id: "4",
-        name: "test/darwin",
-        state: "skipped",
-        workerId: null,
-        exitCode: null,
-        attempt: 0,
-        dependsOn: ["build-worker"],
-        startedAt: null,
-      }),
-    ];
-    const now = new Date("2026-12-15T10:05:00.000Z");
-    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
-    const waterfallStatic = waterfall.buildWaterfallStaticModel(sampleRun, jobs);
-    const liveTimings = waterfall.evaluateRunTimings(waterfallStatic, now);
-    const waterfallOverlay = waterfall.buildWaterfallLiveOverlay(waterfallStatic, liveTimings);
-
-    const commonProps = {
-      run: sampleRun,
-      jobs,
-      now,
-      failedJob: jobs[1],
-      selectedJobId: "2",
-      rerunning: null,
-      submitRerun: () => () => {},
-      onSelectJob: () => {},
-      onJumpToJob: () => {},
-    };
-
-    /** @param {string} html */
-    const normalizeIds = (html) => html.replace(/c\d+-(wf|dag)-/g, "id-$1-");
-    const fromTimeline = render(splitViewComponent, {
-      props: { ...commonProps, timeline },
-    }).body;
-    const fromSplit = render(splitViewComponent, {
-      props: { ...commonProps, waterfallStatic, liveTimings, waterfallOverlay },
-    }).body;
-
-    assert.equal(normalizeIds(fromSplit), normalizeIds(fromTimeline));
-  });
-
   it("renders split view with critical path, Skipped badges, and shared rerun footer bar", () => {
     const jobs = [
       makeJob({ id: "1", name: "nix-eval", state: "succeeded" }),
@@ -599,13 +552,11 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       }),
     ];
     const now = new Date("2026-12-15T10:05:00.000Z");
-    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
     const { body } = render(splitViewComponent, {
       props: {
         run: sampleRun,
         jobs,
-        now,
-        timeline,
+        ...timingProps(sampleRun, jobs, now),
         failedJob: jobs[2],
         selectedJobId: "3",
         rerunning: null,
@@ -663,13 +614,11 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       }),
     ];
     const now = new Date("2026-12-15T10:05:00.000Z");
-    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
     const { body } = render(splitViewComponent, {
       props: {
         run: sampleRun,
         jobs,
-        now,
-        timeline,
+        ...timingProps(sampleRun, jobs, now),
         failedJob: jobs[7],
         selectedJobId: "8",
         rerunning: null,
@@ -702,8 +651,7 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       props: {
         run: sampleRun,
         jobs,
-        now,
-        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, now),
+        ...timingProps(sampleRun, jobs, now),
         failedJob: jobs[1],
         selectedJobId: "1",
         rerunning: null,
@@ -723,14 +671,12 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       makeJob({ id: "2", name: "publish", state: "cancelled", dependsOn: ["build-worker"] }),
     ];
     const now = new Date("2026-12-15T10:05:00.000Z");
-    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
     for (const includeDownstream of [false, true]) {
       const { body } = render(splitViewComponent, {
         props: {
           run: sampleRun,
           jobs,
-          now,
-          timeline,
+          ...timingProps(sampleRun, jobs, now),
           failedJob: jobs[0],
           selectedJobId: "1",
           rerunning: { kind: "job", id: "1", name: "build-worker", includeDownstream },
@@ -764,13 +710,11 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       }),
     ];
     const now = new Date("2026-12-15T10:05:00.000Z");
-    const timeline = waterfall.buildWaterfallTimeline(sampleRun, jobs, now);
     const skippedSelected = render(splitViewComponent, {
       props: {
         run: sampleRun,
         jobs,
-        now,
-        timeline,
+        ...timingProps(sampleRun, jobs, now),
         failedJob: jobs[0],
         selectedJobId: "2",
         rerunning: null,
@@ -783,12 +727,12 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
     assert.doesNotMatch(skippedSelected, /action="\?\/rerun"/);
 
     const succeededRun = { ...sampleRun, state: "succeeded" };
+    const succeededJobs = [makeJob({ id: "1", name: "build-worker", state: "succeeded" })];
     const succeededSelected = render(splitViewComponent, {
       props: {
         run: succeededRun,
-        jobs: [makeJob({ id: "1", name: "build-worker", state: "succeeded" })],
-        now,
-        timeline,
+        jobs: succeededJobs,
+        ...timingProps(succeededRun, succeededJobs, now),
         failedJob: null,
         selectedJobId: "1",
         rerunning: null,
@@ -856,8 +800,7 @@ describe("RunPipelineSplitView and /runs/[id] SSR", () => {
       props: {
         run: sampleRun,
         jobs,
-        now,
-        timeline: waterfall.buildWaterfallTimeline(sampleRun, jobs, now),
+        ...timingProps(sampleRun, jobs, now),
         failedJob: null,
         selectedJobId: "2",
         rerunning: null,

@@ -8,22 +8,19 @@
   } from "$lib/components/ui";
   import {
     nextWaterfallIndex,
-    type WaterfallGroupOverlay,
+    type WaterfallGroupEntry,
     type WaterfallLiveOverlay,
-    type WaterfallRowOverlay,
+    type WaterfallRow,
     type WaterfallSegment,
     type WaterfallStaticModel,
-    type WaterfallTimeline,
   } from "$lib/run-waterfall";
-  import type { MatrixGroupRollup } from "$lib/run-matrix-groups";
   import { jobStatusBadge, type JobView } from "$lib/runs";
   import { NO_SCROLL_FADES, verticalScrollFades } from "$lib/scroll-fades";
   import { STATUS_DOT_CLASSES } from "$lib/status-tone-classes";
 
   interface Props {
-    timeline?: WaterfallTimeline;
-    staticModel?: WaterfallStaticModel;
-    overlay?: WaterfallLiveOverlay;
+    staticModel: WaterfallStaticModel;
+    overlay: WaterfallLiveOverlay;
     failedJob?: JobView | null;
     selectedJobId?: string | null;
     embedded?: boolean;
@@ -35,50 +32,25 @@
     onAnnounce?: (message: string) => void;
   }
 
-  type StaticRowView = {
-    readonly job: JobView;
-    readonly index: number;
-    readonly tone: StatusTone;
-    readonly isError: boolean;
-  };
-
-  type StaticGroupEntryView = {
-    readonly kind: "group";
-    readonly key: string;
-    readonly family: string;
-    readonly children: readonly { readonly row: StaticRowView; readonly displayName: string }[];
-    readonly rollup: MatrixGroupRollup;
-    readonly tone: StatusTone;
-    readonly isError: boolean;
-  };
-
-  type StaticEntryView =
-    | { readonly kind: "single"; readonly key: string; readonly row: StaticRowView }
-    | StaticGroupEntryView;
-
   type VisibleWaterfallItem =
-    | { readonly kind: "single"; readonly key: string; readonly row: StaticRowView }
+    | { readonly kind: "single"; readonly key: string; readonly row: WaterfallRow }
     | {
         readonly kind: "group";
         readonly key: string;
-        readonly entry: StaticGroupEntryView;
+        readonly entry: WaterfallGroupEntry;
         readonly expanded: boolean;
       }
     | {
         readonly kind: "child";
         readonly key: string;
-        readonly row: StaticRowView;
+        readonly row: WaterfallRow;
         readonly displayName: string;
         readonly family: string;
       };
 
-  const EMPTY_ROW_OVERLAY: WaterfallRowOverlay = { wait: null, exec: null };
-  const EMPTY_GROUP_OVERLAY: WaterfallGroupOverlay = { wait: null, exec: null, spanLabel: "—" };
-
   let {
-    timeline = undefined,
-    staticModel = undefined,
-    overlay = undefined,
+    staticModel,
+    overlay,
     failedJob = null,
     selectedJobId = null,
     embedded = false,
@@ -96,91 +68,6 @@
   let groupOverrides = $state<Record<string, boolean>>({});
   const instanceId = $props.id();
 
-  const resolvedEntries = $derived.by((): readonly StaticEntryView[] => {
-    if (staticModel !== undefined) {
-      return staticModel.entries as readonly StaticEntryView[];
-    }
-    if (timeline === undefined) {
-      return [];
-    }
-    const indexByJobId = new Map<string, number>();
-    timeline.rows.forEach((row, index) => {
-      indexByJobId.set(row.job.id, index);
-    });
-    return timeline.entries.map((entry): StaticEntryView => {
-      if (entry.kind === "single") {
-        const index = indexByJobId.get(entry.row.job.id) ?? 0;
-        return {
-          kind: "single",
-          key: `job:${entry.row.job.id}`,
-          row: {
-            job: entry.row.job,
-            index,
-            tone: entry.row.tone,
-            isError: entry.row.isError,
-          },
-        };
-      }
-      return {
-        kind: "group",
-        key: `group:${entry.family}`,
-        family: entry.family,
-        children: entry.children.map((child) => ({
-          row: {
-            job: child.row.job,
-            index: indexByJobId.get(child.row.job.id) ?? 0,
-            tone: child.row.tone,
-            isError: child.row.isError,
-          },
-          displayName: child.displayName,
-        })),
-        rollup: entry.rollup,
-        tone: entry.tone,
-        isError: entry.isError,
-      };
-    });
-  });
-
-  const totalRowCount = $derived(
-    staticModel !== undefined ? staticModel.rows.length : (timeline?.rows.length ?? 0),
-  );
-
-  const totalLabel = $derived(
-    overlay !== undefined ? overlay.totalLabel : (timeline?.totalLabel ?? "0s"),
-  );
-
-  const legacyGroupOverlayByFamily = $derived.by(() => {
-    if (overlay !== undefined || timeline === undefined) {
-      return null;
-    }
-    const map = new Map<string, WaterfallGroupOverlay>();
-    for (const entry of timeline.entries) {
-      if (entry.kind === "group") {
-        map.set(entry.family, {
-          wait: entry.wait,
-          exec: entry.exec,
-          spanLabel: entry.spanLabel,
-        });
-      }
-    }
-    return map;
-  });
-
-  function rowOverlayFor(row: StaticRowView): WaterfallRowOverlay {
-    if (overlay !== undefined) {
-      return overlay.rowOverlays[row.index] ?? EMPTY_ROW_OVERLAY;
-    }
-    const legacyRow = timeline?.rows[row.index];
-    return legacyRow ? { wait: legacyRow.wait, exec: legacyRow.exec } : EMPTY_ROW_OVERLAY;
-  }
-
-  function groupOverlayFor(family: string): WaterfallGroupOverlay {
-    if (overlay !== undefined) {
-      return overlay.groupOverlaysByFamily.get(family) ?? EMPTY_GROUP_OVERLAY;
-    }
-    return legacyGroupOverlayByFamily?.get(family) ?? EMPTY_GROUP_OVERLAY;
-  }
-
   function updateScrollFades() {
     if (!embedded || !listEl) {
       return;
@@ -188,7 +75,7 @@
     verticalFades = verticalScrollFades(listEl);
   }
 
-  function isGroupExpanded(entry: StaticGroupEntryView): boolean {
+  function isGroupExpanded(entry: WaterfallGroupEntry): boolean {
     if (Object.hasOwn(groupOverrides, entry.family)) {
       return groupOverrides[entry.family];
     }
@@ -198,7 +85,7 @@
     );
   }
 
-  function toggleGroup(entry: StaticGroupEntryView) {
+  function toggleGroup(entry: WaterfallGroupEntry) {
     const next = !isGroupExpanded(entry);
     groupOverrides = { ...groupOverrides, [entry.family]: next };
     onAnnounce?.(
@@ -208,7 +95,7 @@
 
   const visibleItems = $derived.by((): VisibleWaterfallItem[] => {
     const items: VisibleWaterfallItem[] = [];
-    for (const entry of resolvedEntries) {
+    for (const entry of staticModel.entries) {
       if (entry.kind === "single") {
         items.push({ kind: "single", key: entry.key, row: entry.row });
       } else {
@@ -266,17 +153,17 @@
 
   function announceItem(item: VisibleWaterfallItem) {
     if (item.kind === "group") {
-      const groupOverlay = groupOverlayFor(item.entry.family);
+      const groupOverlay = overlay.groupByFamily.get(item.entry.family);
       onAnnounce?.(
         `${item.entry.family} group, ${item.entry.children.length} jobs, ` +
-          `${item.entry.rollup.label}, span ${groupOverlay.spanLabel}.`,
+          `${item.entry.rollup.label}, span ${groupOverlay?.spanLabel ?? "—"}.`,
       );
       return;
     }
-    const rowOverlay = rowOverlayFor(item.row);
+    const rowOverlay = overlay.rowByJobId.get(item.row.job.id);
     onAnnounce?.(
       `${item.row.job.name}, ${jobStatusBadge(item.row.job).label}, ` +
-        `wait ${rowOverlay.wait?.label ?? "—"}, execution ${rowOverlay.exec?.label ?? "—"}.`,
+        `wait ${rowOverlay?.wait?.label ?? "—"}, execution ${rowOverlay?.exec?.label ?? "—"}.`,
     );
   }
 
@@ -354,8 +241,8 @@
   </span>
 {/snippet}
 
-{#snippet jobRowButton(row: StaticRowView, rowIndex: number, matrixLabel: string | null)}
-  {@const rowOverlay = rowOverlayFor(row)}
+{#snippet jobRowButton(row: WaterfallRow, rowIndex: number, matrixLabel: string | null)}
+  {@const rowOverlay = overlay.rowByJobId.get(row.job.id)}
   {@const stateLabel = jobStatusBadge(row.job).label}
   {@const selected = selectedJobId === row.job.id}
   {@const isDimmed = relatedJobIds !== null && !relatedJobIds.has(row.job.id)}
@@ -376,8 +263,8 @@
       data-critical-row={isCritical ? "true" : undefined}
       aria-current={selected ? "true" : undefined}
       tabindex={activeIndex === rowIndex ? 0 : -1}
-      aria-label={`${row.job.name}, ${stateLabel}, wait ${rowOverlay.wait?.label ?? "—"}, ` +
-        `execution ${rowOverlay.exec?.label ?? "—"}`}
+      aria-label={`${row.job.name}, ${stateLabel}, wait ${rowOverlay?.wait?.label ?? "—"}, ` +
+        `execution ${rowOverlay?.exec?.label ?? "—"}`}
       onmouseenter={() => onHoverJob?.(row.job.id)}
       onmouseleave={() => onHoverJob?.(null)}
       onfocus={() => {
@@ -434,7 +321,13 @@
           {/if}
         </span>
 
-        {@render spanBar(rowOverlay.wait, rowOverlay.exec, row.tone, isCritical, isSkipped)}
+        {@render spanBar(
+          rowOverlay?.wait ?? null,
+          rowOverlay?.exec ?? null,
+          row.tone,
+          isCritical,
+          isSkipped,
+        )}
 
         {#if embedded}
           <span
@@ -443,11 +336,11 @@
               row.isError ? "text-status-error-text" : "text-fg-muted",
             ]}
           >
-            {isSkipped ? stateLabel : (rowOverlay.exec?.label ?? rowOverlay.wait?.label ?? "—")}
+            {isSkipped ? stateLabel : (rowOverlay?.exec?.label ?? rowOverlay?.wait?.label ?? "—")}
           </span>
         {:else}
           <span class="font-mono text-xs text-fg-muted md:text-right">
-            wait {rowOverlay.wait?.label ?? "—"} · exec {rowOverlay.exec?.label ?? "—"}
+            wait {rowOverlay?.wait?.label ?? "—"} · exec {rowOverlay?.exec?.label ?? "—"}
           </span>
         {/if}
       </span>
@@ -466,9 +359,9 @@
         ? "max-h-[50vh] scroll-py-6 space-y-1.5 overflow-y-auto pr-0.5"
         : "mt-3 max-h-[50vh] space-y-1.5 overflow-y-auto p-1"}
     >
-      {#each resolvedEntries as entry (entry.key)}
+      {#each staticModel.entries as entry (entry.key)}
         {#if entry.kind === "group"}
-          {@const groupOverlay = groupOverlayFor(entry.family)}
+          {@const groupOverlay = overlay.groupByFamily.get(entry.family)}
           {@const expanded = isGroupExpanded(entry)}
           {@const groupIndex = rowIndexByKey.get(entry.key) ?? 0}
           {@const groupId = `${instanceId}-wf-${entry.family}`}
@@ -494,7 +387,7 @@
               aria-controls={expanded ? groupId : undefined}
               tabindex={activeIndex === groupIndex ? 0 : -1}
               aria-label={`${entry.family} matrix group, ${entry.children.length} jobs, ` +
-                `${entry.rollup.label}, span ${groupOverlay.spanLabel}`}
+                `${entry.rollup.label}, span ${groupOverlay?.spanLabel ?? "—"}`}
               onmouseenter={() => onHoverJob?.(null)}
               onfocus={() => {
                 activeIndex = groupIndex;
@@ -551,8 +444,8 @@
                 </span>
 
                 {@render spanBar(
-                  groupOverlay.wait,
-                  groupOverlay.exec,
+                  groupOverlay?.wait ?? null,
+                  groupOverlay?.exec ?? null,
                   entry.tone,
                   groupCritical,
                   false,
@@ -567,7 +460,7 @@
                       ]
                     : "font-mono text-xs text-fg-muted md:text-right"}
                 >
-                  {groupOverlay.spanLabel}
+                  {groupOverlay?.spanLabel ?? "—"}
                 </span>
               </span>
             </Button>
@@ -616,7 +509,7 @@
       <span class="font-mono text-[11px] font-medium tracking-wider text-fg-secondary uppercase">
         Execution timeline
       </span>
-      <span class="font-mono text-[11px] text-fg-muted">0s · span {totalLabel}</span>
+      <span class="font-mono text-[11px] text-fg-muted">0s · span {overlay.totalLabel}</span>
     </div>
     {@render waterfallRows()}
   </div>
@@ -624,8 +517,11 @@
   <SurfaceCard as="section" padding="sm" ariaLabelledby="run-waterfall-heading">
     <div class="flex flex-wrap items-center justify-between gap-3">
       <div class="flex flex-wrap items-center gap-3">
-        <SectionHeading id="run-waterfall-heading" title={`Job timeline (${totalRowCount})`} />
-        <span class="font-mono text-xs text-fg-muted">span {totalLabel}</span>
+        <SectionHeading
+          id="run-waterfall-heading"
+          title={`Job timeline (${staticModel.rows.length})`}
+        />
+        <span class="font-mono text-xs text-fg-muted">span {overlay.totalLabel}</span>
         <div class="flex flex-wrap items-center gap-3 font-mono text-xs text-fg-muted">
           <span class="inline-flex items-center gap-1.5">
             <span
