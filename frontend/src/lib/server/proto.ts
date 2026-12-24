@@ -1,5 +1,10 @@
-import type { WorkerStatusName } from "$lib/machines";
-import { ProjectMode, WorkerStatus } from "$lib/proto/garimpo/v1/types";
+import type { WorkerBatchLaneView, WorkerGateKindName, WorkerStatusName } from "$lib/machines";
+import {
+  ProjectMode,
+  WorkerGateKind,
+  WorkerStatus,
+  type Worker,
+} from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import { InvalidResponseError } from "$lib/server/grpc";
 
@@ -56,6 +61,44 @@ export function workerStatusName(status: WorkerStatus): WorkerStatusName {
     default:
       return "unknown";
   }
+}
+
+export function workerGateKindName(kind: WorkerGateKind): WorkerGateKindName {
+  switch (kind) {
+    case WorkerGateKind.DISK:
+      return "disk";
+    case WorkerGateKind.INHIBIT:
+      return "inhibit";
+    case WorkerGateKind.POWER:
+      return "power";
+    case WorkerGateKind.IDLE:
+      return "idle";
+    case WorkerGateKind.TIME_WINDOW:
+      return "time_window";
+    case WorkerGateKind.PROCESS:
+      return "process";
+    case WorkerGateKind.GPU:
+      return "gpu";
+    case WorkerGateKind.MEMORY:
+      return "memory";
+    case WorkerGateKind.CONFLICT_UNIT:
+      return "conflict_unit";
+    case WorkerGateKind.CUSTOM:
+      return "custom";
+    case WorkerGateKind.PRESSURE:
+      return "pressure";
+    default:
+      return "unknown";
+  }
+}
+
+export function workerBatchLaneView(
+  worker: Pick<Worker, "capabilities">,
+): WorkerBatchLaneView | null {
+  const lane = worker.capabilities?.batchLane;
+  return lane === undefined
+    ? null
+    : { maxCpuMillicores: lane.maxCpuMillicores, maxMemoryMib: lane.maxMemoryMib };
 }
 
 export function projectMode(mode: ProjectMode): ProjectModeName {

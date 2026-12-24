@@ -30,6 +30,8 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
 );
 
 const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
+const COPY_BUTTON_TAG_PATTERN = /<CopyButton\b([\s\S]*?)\/>/g;
+const COPY_BUTTON_FORBIDDEN_CLASS_PATTERN = /(?:^|[\s:!])((?:min-h|border|px|py|bg)-[\w./[\]-]+)/g;
 
 /**
  * Per-file baseline ratchet for hardcoded Tailwind palette classes.
@@ -48,7 +50,7 @@ const PALETTE_CLASS_BASELINE = Object.freeze({
  * @type {Readonly<Record<string, number>>}
  */
 const RAW_HTML_CONTROL_BASELINE = Object.freeze({
-  "lib/components/insights/InsightCard.svelte": 4,
+  "lib/components/insights/InsightCard.svelte": 3,
   "routes/+error.svelte": 1,
   "routes/+page.svelte": 1,
   "routes/MorningBriefingCards.svelte": 1,
@@ -57,7 +59,7 @@ const RAW_HTML_CONTROL_BASELINE = Object.freeze({
   "routes/admin/password/+page.svelte": 1,
   "routes/insights/+page.svelte": 1,
   "routes/login/+page.svelte": 1,
-  "routes/projects/+page.svelte": 5,
+  "routes/projects/+page.svelte": 1,
 });
 
 /**
@@ -142,6 +144,38 @@ function findMatchesByLine(relativePath, content, pattern) {
     }
   }
   return matches;
+}
+
+/**
+ * @param {string} relativePath
+ * @param {string} content
+ * @returns {string[]}
+ */
+function findCopyButtonClassOverrides(relativePath, content) {
+  assert.ok(relativePath.length > 0, "relativePath must be non-empty");
+  /** @type {string[]} */
+  const violations = [];
+  for (const tagMatch of content.matchAll(COPY_BUTTON_TAG_PATTERN)) {
+    const attrs = tagMatch[1] ?? "";
+    const classAttrMatch = attrs.match(/\bclass\s*=\s*(?:"([^"]*)"|'([^']*)'|\{)/);
+    if (!classAttrMatch) {
+      continue;
+    }
+    const classLiteral = classAttrMatch[1] ?? classAttrMatch[2];
+    const tagIndex = tagMatch.index ?? 0;
+    const lineNumber = content.slice(0, tagIndex).split(/\r?\n/).length;
+    if (classLiteral === undefined || classLiteral.includes("{")) {
+      violations.push(`${relativePath}:${lineNumber}: class must be a plain string`);
+      continue;
+    }
+    for (const tokenMatch of classLiteral.matchAll(COPY_BUTTON_FORBIDDEN_CLASS_PATTERN)) {
+      const token = tokenMatch[1];
+      if (token) {
+        violations.push(`${relativePath}:${lineNumber}: ${token}`);
+      }
+    }
+  }
+  return violations;
 }
 
 /**
@@ -323,6 +357,42 @@ describe("design system token and primitive guard", () => {
       [],
       "New raw HTML controls detected outside src/lib/components/ui/ (use shared primitives " +
         `like Button, TextInput, or SelectInput instead):\n${regressions.join("\n")}`,
+    );
+  });
+
+  it("blocks bespoke sizing and border class overrides on CopyButton callers", async () => {
+    const sample = [
+      '<CopyButton value="x" label="Copy" variant="secondary" size="sm" class="font-mono" />',
+      '<CopyButton value="x" label="Copy" class="min-h-9 border-border-default px-3 py-1.5" />',
+      '<CopyButton value="x" label="Copy" class={copyButtonClass} />',
+      '<CopyButton value="x" label="Copy" class="font-mono {copyButtonClass}" />',
+    ].join("\n");
+    assert.deepEqual(findCopyButtonClassOverrides("sample.svelte", sample), [
+      "sample.svelte:2: min-h-9",
+      "sample.svelte:2: border-border-default",
+      "sample.svelte:2: px-3",
+      "sample.svelte:2: py-1.5",
+      "sample.svelte:3: class must be a plain string",
+      "sample.svelte:4: class must be a plain string",
+    ]);
+
+    const files = await listSourceFiles(SRC_DIR);
+    /** @type {string[]} */
+    const violations = [];
+    for (const file of files) {
+      const relative = path.relative(SRC_DIR, file).split(path.sep).join("/");
+      if (!relative.endsWith(".svelte") || relative.startsWith(UI_PRIMITIVES_PREFIX)) {
+        continue;
+      }
+      const content = await readFile(file, "utf8");
+      violations.push(...findCopyButtonClassOverrides(relative, content));
+    }
+
+    assert.deepEqual(
+      violations,
+      [],
+      "CopyButton callers must use variant/size props instead of custom sizing or border " +
+        `classes:\n${violations.join("\n")}`,
     );
   });
 });

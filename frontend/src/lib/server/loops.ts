@@ -21,7 +21,6 @@ import {
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
-  type InboxTrayName,
   type LoopCadenceName,
   type LoopReadName,
   type LoopRunView,
@@ -41,7 +40,6 @@ import {
   ContextKind,
   DesignCheck,
   DesignGoal,
-  InboxTray,
   LoopCadence,
   LoopRead,
   LoopSpentBudget,
@@ -72,8 +70,6 @@ import {
   loops,
   unary,
 } from "$lib/server/grpc";
-
-const START_TIMEOUT_MS = 20_000;
 
 const CADENCES: Partial<Record<LoopCadence, LoopCadenceName>> = {
   [LoopCadence.MANUAL]: "manual",
@@ -159,12 +155,6 @@ const RUN_STATES: Partial<Record<RunState, string>> = {
   [RunState.CANCELLED]: "cancelled",
   [RunState.HELD]: "held",
   [RunState.WAITING]: "waiting",
-};
-
-const TRAYS: Record<InboxTrayName, InboxTray> = {
-  "needs-you": InboxTray.NEEDS_YOU,
-  "in-flight": InboxTray.IN_FLIGHT,
-  done: InboxTray.DONE,
 };
 
 function valueOf<Value extends number, Name extends string>(
@@ -309,25 +299,6 @@ function itemView(raw: InboxItem): InboxItemView {
     loopPublicId: raw.loopPublicId,
     loopName: raw.loopName,
     projectSlug: raw.projectSlug,
-  };
-}
-
-export async function listInbox(token: string, tray: InboxTrayName) {
-  const client = loops();
-  const response = await unary(
-    client,
-    client.listInbox,
-    { tray: TRAYS[tray] },
-    { metadata: authMetadata(token) },
-  );
-  return {
-    items: response.items.map(itemView),
-    hasMore: response.hasMore,
-    counts: {
-      "needs-you": response.needsYou,
-      "in-flight": response.inFlight,
-      done: response.done,
-    } satisfies Record<InboxTrayName, number>,
   };
 }
 
@@ -595,33 +566,6 @@ export async function removeContextItem(token: string, itemPublicId: string) {
     client,
     client.removeContextItem,
     { itemPublicId },
-    { metadata: authMetadata(token) },
-  );
-}
-
-export async function startSuggestion(
-  token: string,
-  start: {
-    suggestionPublicId: string;
-    option: number;
-    issueTitle: string;
-    issueBody: string;
-    designVersionPublicId?: string;
-  },
-) {
-  const client = loops();
-  await unary(client, client.startSuggestion, start, {
-    metadata: authMetadata(token),
-    timeoutMs: START_TIMEOUT_MS,
-  });
-}
-
-export async function dismissSuggestion(token: string, suggestionPublicId: string, reason: string) {
-  const client = loops();
-  await unary(
-    client,
-    client.dismissSuggestion,
-    { suggestionPublicId, reason },
     { metadata: authMetadata(token) },
   );
 }

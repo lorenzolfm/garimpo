@@ -10,7 +10,8 @@ const projectId = "01900000-0000-7000-8000-000000000001";
 const loopId = "01900000-0000-7000-8000-000000000002";
 const suggestionId = "01900000-0000-7000-8000-000000000003";
 const issueUrl = "https://github.com/acme/elo/issues/7";
-const suggestionPath = `/suggestions/${suggestionId}`;
+const suggestionPath = `/inbox/suggestion/${suggestionId}`;
+const screensPath = `/suggestions/${suggestionId}/screens`;
 const at = { seconds: 1_790_000_000n, nanos: 0 };
 const rpc = new Server();
 
@@ -32,8 +33,6 @@ let calls;
 let detail;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").Loop[]} */
 let loops;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").InboxItem[]} */
-let items;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").LoopTemplate[]} */
 let templates;
 /** @type {{ code: number; message: string } | null} */
@@ -114,6 +113,7 @@ before(async () => {
   };
   register(RunsService, () => ({ project }), false);
   register(proto.LoopsService, (method, request) => {
+    if (method === "CountActNow") return {};
     calls.push({ method, request });
     if (refusal && !method.startsWith("Get") && !method.startsWith("List")) {
       throw Object.assign(new Error(refusal.message), {
@@ -122,8 +122,6 @@ before(async () => {
       });
     }
     switch (method) {
-      case "ListInbox":
-        return { items, hasMore: false, needsYou: items.length, inFlight: 2, done: 3 };
       case "GetLoop":
         return {
           projectSlug: "elo",
@@ -135,6 +133,8 @@ before(async () => {
         return { projectPublicId: projectId, loops, templates, context: [] };
       case "GetSuggestion":
         return detail;
+      case "GetInboxItem":
+        return inboxItem();
       case "CreateLoop":
         return { loopPublicId: loopId };
       case "GetDesignScreen":
@@ -173,6 +173,56 @@ function option(issueBody) {
   });
 }
 
+function inboxItem() {
+  const suggestion = detail.item?.suggestion;
+  assert.ok(suggestion);
+  const isNew = suggestion.state === proto.SuggestionState.NEW;
+  const item = { kind: proto.InboxKind.SUGGESTION, id: suggestionId };
+  const solutions = detail.options.map(({ title, summary, issueTitle, issueBody }, option) => ({
+    option,
+    title,
+    summary,
+    impact: { level: proto.SuggestionLevel.HIGH, note: "No reruns." },
+    text: { title: issueTitle, body: issueBody },
+  }));
+  solutions.unshift(...solutions.splice(detail.recommendedOption, 1));
+  return {
+    member: {
+      item,
+      title: suggestion.title,
+      projectSlug: "elo",
+      loopName: "Tests",
+      state: isNew ? proto.InboxState.SUGGESTED : proto.InboxState.FILED,
+      grade: proto.InboxGrade.MEDIUM,
+      ruledGrade: proto.InboxGrade.MEDIUM,
+      reason: "it helps a lot.",
+      startedAt: at,
+      changedAt: at,
+    },
+    goal: "Tests",
+    claims: [{ text: suggestion.problem }],
+    sources: [{ id: "run1", label: "Run 42", text: "It failed.", url: "/runs/42", at }],
+    solutions,
+    recommendedOption: detail.recommendedOption,
+    chosenOption: detail.chosenOption,
+    origin: proto.InboxOrigin.LOOP,
+    start: isNew
+      ? {
+          oneofKind: "ready",
+          ready: {
+            verb: proto.InboxVerb.OPEN,
+            repository: "acme/elo",
+            labels: ["garimpo-loop"],
+            ending: detail.issueFooter,
+            warning: detail.startWasInterrupted ? "An earlier start didn't finish." : "",
+          },
+        }
+      : { oneofKind: "blockedReason", blockedReason: "It is started." },
+    activity: "The loop suggested it.",
+    events: [{ at, title: "The loop suggested it" }],
+  };
+}
+
 beforeEach(() => {
   calls = [];
   refusal = null;
@@ -186,7 +236,6 @@ beforeEach(() => {
     stateChangedAt: at,
   });
   const item = { suggestion, loopPublicId: loopId, loopName: "Tests", projectSlug: "elo" };
-  items = [item];
   detail = proto.GetSuggestionResponse.create({
     item,
     options: [option("Body one"), option("Body two")],
@@ -289,47 +338,18 @@ function requestOf(method) {
   return calls.find((call) => call.method === method)?.request;
 }
 
-describe("inbox", () => {
-  it("lists what needs a person and links each row to its suggestion", async () => {
-    const { status: code, body } = await page("/inbox");
-    assert.equal(code, 200);
-    assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
-    assert.match(body, new RegExp(`<a[^>]*href="${suggestionPath}"`));
-    assert.match(body, /High impact/);
-    assert.match(body, /aria-current="page"[^>]*>\s*Needs you/);
-    assert.match(body, /fails &lt;b>once/);
-  });
-
-  it("says what to do when a tray is empty", async () => {
-    items = [];
-    assert.match((await page("/inbox")).body, /Nothing needs you/);
-    assert.match((await page("/inbox?tray=in-flight")).body, /Nothing is in flight/);
-    assert.equal(calls.at(-1)?.request.tray, proto.InboxTray.IN_FLIGHT);
-  });
-
-  it("asks for a session first", async () => {
-    const response = await fetch(`${origin}/inbox`, { redirect: "manual" });
-    assert.equal(response.status, 303);
-    assert.equal(calls.length, 0);
-  });
-
-  it("moves between rows with j and k and stops at the ends", () => {
-    assert.equal(lib.nextRowIndex("j", -1, 3), 0);
-    assert.equal(lib.nextRowIndex("k", -1, 3), 2);
-    assert.equal(lib.nextRowIndex("j", 2, 3), 2);
-    assert.equal(lib.nextRowIndex("k", 1, 3), 0);
-    assert.equal(lib.nextRowIndex("j", -1, 0), null);
-    assert.equal(lib.nextRowIndex("x", 0, 3), null);
-  });
-});
-
 describe("suggestion", () => {
-  it("shows the issue of the recommended option for editing", async () => {
+  it("puts the recommended option first and shows the text that Start files", async () => {
     const { body } = await page(suggestionPath);
-    assert.match(body, /<textarea[^>]*name="body"[^>]*>\s*Body two<\/textarea>/);
-    assert.match(body, /<input[^>]*type="hidden"[^>]*name="option"[^>]*value="1"/);
+    const first = body.indexOf('id="solution-1"');
+    const second = body.indexOf('id="solution-2"');
+    assert.ok(first > 0 && second > first);
+    const recommended = body.slice(first, second);
+    assert.match(recommended, /name="option"[^>]*value="1"/);
+    assert.match(recommended, /name="body"[^>]*value="Body two"/);
+    assert.match(body.slice(second), /name="body"[^>]*value="Body one"/);
     assert.match(body, /href="\/runs\/42"/);
-    assert.equal(body.match(/type="radio"/g)?.length, 2);
+    assert.match(body, /It fails &lt;b>once/);
     assert.doesNotMatch(body, /lune start/);
   });
 
@@ -337,20 +357,13 @@ describe("suggestion", () => {
     const { status: code, body } = await submit(`${suggestionPath}?/start`, [
       ["option", "0"],
       ["title", "Mine"],
-      ["body", "Edited"],
+      ["body", " Edited\n\n- `x` "],
     ]);
     assert.equal(code, 200);
     assert.match(body, /The issue is filed/);
-    const {
-      suggestionPublicId,
-      option: chosen,
-      issueTitle,
-      issueBody,
-    } = requestOf("StartSuggestion");
-    assert.deepEqual(
-      [suggestionPublicId, chosen, issueTitle, issueBody],
-      [suggestionId, 0, "Mine", "Edited"],
-    );
+    const { item, option: chosen, text } = requestOf("StartInboxItem");
+    assert.deepEqual([item.kind, item.id], [proto.InboxKind.SUGGESTION, suggestionId]);
+    assert.deepEqual([chosen, text.title, text.body], [0, "Mine", " Edited\n\n- `x` "]);
   });
 
   it("keeps the address of an issue that wasn't recorded in front of the person", async () => {
@@ -364,13 +377,6 @@ describe("suggestion", () => {
     assert.ok(sent.body.includes(issueUrl));
   });
 
-  it("refuses to dismiss without a reason", async () => {
-    assert.equal((await submit(`${suggestionPath}?/dismiss`, [["reason", " "]])).status, 400);
-    assert.equal(requestOf("DismissSuggestion"), undefined);
-    await submit(`${suggestionPath}?/dismiss`, [["reason", "Not now"]]);
-    assert.equal(requestOf("DismissSuggestion").reason, "Not now");
-  });
-
   it("offers the ship command once started and a reflection once merged", async () => {
     assert.ok(detail.item?.suggestion);
     const { suggestion } = detail.item;
@@ -378,7 +384,8 @@ describe("suggestion", () => {
     detail.chosenOption = 0;
     const started = (await page(suggestionPath)).body;
     assert.ok(started.includes(`lune start --ship ${issueUrl}`));
-    assert.doesNotMatch(started, /\?\/start|\?\/dismiss|\?\/reflect|type="radio"/);
+    assert.match(started, /You can't start it: It is started\./);
+    assert.doesNotMatch(started, /aria-label="Start solution|\?\/reflect/);
     suggestion.state = proto.SuggestionState.MERGED;
     suggestion.pullRequestNumber = 8;
     suggestion.pullRequestUrl = "https://github.com/acme/elo/pull/8";
@@ -396,9 +403,7 @@ describe("suggestion", () => {
 
   it("warns when an earlier start may have left an issue", async () => {
     detail.startWasInterrupted = true;
-    const { body } = await page(suggestionPath);
-    assert.match(body, /An earlier start didn't finish/);
-    assert.match(body, /https:\/\/github\.com\/acme\/elo\/issues\?q=/);
+    assert.match((await page(suggestionPath)).body, /An earlier start didn't finish/);
   });
 
   it("chooses options by number", () => {
@@ -443,7 +448,7 @@ describe("evidence of a template", () => {
     detail.comparison = [{ aspect: "Guest checkout", ours: "Not shown", theirs: "Yes" }];
     const { status: code, body } = await page(suggestionPath);
     assert.equal(code, 200);
-    assert.ok(body.includes(`src="${suggestionPath}/screens/${detail.pages[0].screen?.publicId}"`));
+    assert.ok(body.includes(`src="${screensPath}/${detail.pages[0].screen?.publicId}"`));
     assert.match(body, /&lt;p\.hint>/);
     assert.match(body, /The total &lt;b>hides/);
     assert.match(body, /Largest contentful paint: 4,200 ms/);
@@ -552,7 +557,7 @@ describe("design canvas", () => {
     detail.recommendedOption = 0;
     const { status: code, body } = await page(suggestionPath);
     assert.equal(code, 200);
-    assert.ok(body.includes(`src="${suggestionPath}/screens/${screenId}"`));
+    assert.ok(body.includes(`src="${screensPath}/${screenId}"`));
     const frames = body.match(/<iframe.*?><\/iframe>/gs) ?? [];
     assert.equal(frames.length, 2);
     for (const frame of frames) {
@@ -562,7 +567,7 @@ describe("design canvas", () => {
       assert.doesNotMatch(frame, /allow-/);
     }
     assert.match(body, /4 ways/);
-    assert.match(body, /<textarea[^>]*name="body"[^>]*>\s*Body of design 0<\/textarea>/);
+    assert.match(body, /name="body"[^>]*value="Body of design 0"/);
     assert.match(body, new RegExp(`name="version"[^>]*value="${versionIds[0]}"`));
   });
 
@@ -570,8 +575,12 @@ describe("design canvas", () => {
     designed();
     detail.recommendedOption = 1;
     const { body } = await page(suggestionPath);
-    assert.match(body, /No version of option 2 passes/);
-    assert.match(body, /<button[^>]*\sdisabled[^>]*>(?:\s|<!--[^>]*-->)*Start option 2/);
+    assert.match(body, /No version of this design passes the checks/);
+    const starts = body.match(/<button[^>]*aria-label="Start solution[^>]*>/g) ?? [];
+    assert.deepEqual(
+      starts.map((button) => /\sdisabled(?=[\s>=])/.test(button)),
+      [true, false],
+    );
   });
 
   it("files the picked version", async () => {
@@ -583,7 +592,7 @@ describe("design canvas", () => {
       ["body", "Edited"],
     ]);
     assert.equal((await submit(`${suggestionPath}?/start`, fields)).status, 200);
-    assert.equal(requestOf("StartSuggestion").designVersionPublicId, versionIds[0]);
+    assert.equal(requestOf("StartInboxItem").designVersionPublicId, versionIds[0]);
     fields[1][1] = "nope";
     assert.equal((await submit(`${suggestionPath}?/start`, fields)).status, 400);
   });
@@ -640,7 +649,7 @@ describe("design canvas", () => {
   });
 
   it("serves a screen as an image and nothing else", async () => {
-    const path = `${origin}${suggestionPath}/screens/${screenId}`;
+    const path = `${origin}${screensPath}/${screenId}`;
     const response = await fetch(path, { headers: { cookie: `garimpo_session=${token}` } });
     assert.equal(response.headers.get("content-type"), "image/webp");
     assert.equal(response.headers.get("x-content-type-options"), "nosniff");

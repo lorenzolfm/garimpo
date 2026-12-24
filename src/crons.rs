@@ -118,11 +118,18 @@ pub const REFLECT_INSIGHTS: crate::cron::Cron = crate::cron::Cron::new(
     },
 );
 
+const SENTINEL_SWEEP_EVERY: std::time::Duration = std::time::Duration::from_mins(5);
+
+const _: () = assert!(
+    crate::sentinel::service::SWEEP_TIMEOUT.as_secs() < SENTINEL_SWEEP_EVERY.as_secs(),
+    "a sweep ends before the next one is due"
+);
+
 pub const SENTINEL_SWEEP: crate::cron::Cron = crate::cron::Cron::new(
     "sentinel-sweep",
-    std::time::Duration::from_mins(5),
-    std::time::Duration::from_mins(2),
-    database::Budget::of(3),
+    SENTINEL_SWEEP_EVERY,
+    crate::sentinel::service::SWEEP_TIMEOUT,
+    database::Budget::of(6),
     |context, _stop| {
         Box::pin(async move {
             let Some(runtime) = context.sentinel else {
@@ -187,7 +194,7 @@ pub const CI_SCHEDULE_TICK: crate::cron::Cron = crate::cron::Cron::new(
     "ci-schedule-tick",
     std::time::Duration::from_mins(1),
     std::time::Duration::from_secs(30),
-    database::Budget::of(1),
+    database::Budget::of(features::ci_schedules::TICK_TRANSACTIONS_MAX),
     |context, _stop| {
         Box::pin(async move {
             let summary =

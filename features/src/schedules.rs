@@ -4250,6 +4250,7 @@ memory_mib = 4096
                     gate,
                     headroom.as_ref(),
                     report,
+                    None,
                 )
                 .await
             })
@@ -4344,6 +4345,13 @@ memory_mib = 4096
                  2026-12-17 01:00 UTC"
             ),
         );
+        let readings = harness.pool.read(crate::delivery::read).await.unwrap();
+        let failing: Vec<f64> = readings
+            .iter()
+            .filter(|reading| reading.metric == crate::delivery::SCHEDULE_FAILING_SLOTS)
+            .map(|reading| reading.value)
+            .collect();
+        assert_eq!(failing, [1.0]);
     }
 
     #[tokio::test]

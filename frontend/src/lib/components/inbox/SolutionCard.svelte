@@ -1,0 +1,204 @@
+<script lang="ts">
+  import { enhance, type SubmitFunction } from "$app/forms";
+  import {
+    Button,
+    CopyButton,
+    HiddenInput,
+    StatusBadge,
+    TextInput,
+    TextareaInput,
+  } from "$lib/components/ui";
+  import {
+    hasTitle,
+    promptText,
+    solutionHeading,
+    solutionLetter,
+    tagView,
+    type ReadyView,
+    type SolutionView,
+    type TagName,
+  } from "$lib/inbox-item";
+  import { ISSUE_TITLE_MAX_LENGTH } from "$lib/loops";
+
+  export interface PromptDraft {
+    title: string;
+    body: string;
+  }
+
+  interface Props {
+    solution: SolutionView;
+    index: number;
+    count: number;
+    ready: ReadyView | null;
+    draft: PromptDraft;
+    isEdited: boolean;
+    isChosen: boolean;
+    isPending: boolean;
+    version: string | null;
+    problem: string | null;
+    onedit: (change: Partial<PromptDraft>) => void;
+    onreset: () => void;
+    onstart: SubmitFunction;
+  }
+
+  let {
+    solution,
+    index,
+    count,
+    ready,
+    draft,
+    isEdited,
+    isChosen,
+    isPending,
+    version,
+    problem,
+    onedit,
+    onreset,
+    onstart,
+  }: Props = $props();
+
+  const uid = $props.id();
+  let isEditing = $state(false);
+
+  const letter = $derived(solutionLetter(index));
+  const fixed = $derived(ready?.fixedText ?? null);
+  const withTitle = $derived(fixed === null && hasTitle(ready));
+  const body = $derived(fixed ?? draft.body);
+  const prompt = $derived(promptText(draft.title, body, withTitle));
+  const tags = $derived(
+    (["impact", "scope", "risk"] satisfies TagName[]).map((tag) => ({
+      tag,
+      note: solution[tag].note,
+      ...tagView(tag, solution[tag].level),
+    })),
+  );
+  const notes = $derived(tags.filter(({ note }) => note !== ""));
+</script>
+
+<article
+  id={`solution-${index + 1}`}
+  tabindex="-1"
+  aria-labelledby={`${uid}-title`}
+  class={[
+    "surface-card min-w-0 scroll-mt-20 space-y-4 rounded-card border p-5 sm:p-6",
+    index === 0 ? "border-accent/60" : "border-border-subtle",
+  ]}
+>
+  <div class="space-y-2">
+    <p class="flex flex-wrap items-center gap-2 text-xs font-semibold text-fg-secondary">
+      <span
+        aria-hidden="true"
+        class="inline-flex h-6 w-6 items-center justify-center rounded-full border
+               border-border-strong font-mono">{letter}</span
+      >
+      {solutionHeading(index, count)}
+      {#if isChosen}<StatusBadge tone="ok" label="Started" size="sm" live={false} />{/if}
+    </p>
+    <h3 id={`${uid}-title`} class="text-lg font-semibold wrap-anywhere">{solution.title}</h3>
+    <p class="max-w-3xl text-sm whitespace-pre-wrap wrap-anywhere">{solution.summary}</p>
+  </div>
+
+  <div class="flex flex-wrap gap-2">
+    {#each tags as { tag, tone, label } (tag)}
+      <StatusBadge {tone} {label} size="sm" live={false} />
+    {/each}
+  </div>
+  {#if notes.length > 0}
+    <dl class="grid gap-x-4 gap-y-1 text-sm sm:grid-cols-[4rem_1fr]">
+      {#each notes as { tag, note } (tag)}
+        <dt class="text-fg-muted capitalize">{tag}</dt>
+        <dd class="whitespace-pre-wrap wrap-anywhere">{note}</dd>
+      {/each}
+    </dl>
+  {/if}
+
+  <form method="POST" action="?/start" use:enhance={onstart} class="space-y-3">
+    <HiddenInput name="option" value={String(solution.option)} />
+    <HiddenInput name="solution" value={solution.title} />
+    {#if ready?.digest}<HiddenInput name="digest" value={ready.digest} />{/if}
+    {#if version}<HiddenInput name="version" value={version} />{/if}
+    {#if isEditing && fixed === null}
+      {#if withTitle}
+        <TextInput
+          name="title"
+          label="Issue title"
+          required
+          maxlength={ISSUE_TITLE_MAX_LENGTH}
+          bind:value={() => draft.title, (title) => onedit({ title })}
+        />
+      {:else}
+        <HiddenInput name="title" value={draft.title} />
+      {/if}
+      <TextareaInput
+        name="body"
+        label="Prompt"
+        required
+        rows={18}
+        mono
+        bind:value={() => draft.body, (next) => onedit({ body: next })}
+      />
+    {:else}
+      {#if fixed === null}
+        <HiddenInput name="title" value={draft.title} />
+        <HiddenInput name="body" value={draft.body} />
+      {/if}
+      <div class="rounded-control bg-canvas p-4">
+        {#if withTitle}<p class="mb-3 font-medium wrap-anywhere">{draft.title}</p>{/if}
+        <!-- svelte-ignore a11y_no_noninteractive_tabindex -->
+        <pre
+          tabindex="0"
+          role="region"
+          aria-label={`Prompt of solution ${letter}`}
+          class="max-h-80 overflow-auto font-mono text-xs whitespace-pre-wrap
+                 wrap-anywhere">{body}</pre>
+      </div>
+    {/if}
+    {#if ready?.ending}
+      <details class="text-sm text-fg-secondary">
+        <summary class="cursor-pointer py-1">garimpo adds this at the end</summary>
+        <pre class="mt-2 font-mono text-xs whitespace-pre-wrap wrap-anywhere">{ready.ending}</pre>
+      </details>
+    {/if}
+    {#if problem}<p class="text-sm text-status-warning-text">{problem}</p>{/if}
+    <div class="flex flex-wrap items-center gap-2">
+      {#if fixed === null}
+        <Button
+          variant="secondary"
+          size="sm"
+          class="min-h-11 sm:min-h-9"
+          aria-label={`${isEditing ? "Close the editor" : "Edit the prompt"} of solution ${letter}`}
+          aria-pressed={isEditing}
+          onclick={() => (isEditing = !isEditing)}
+        >
+          {isEditing ? "Done" : "Edit"}
+        </Button>
+      {/if}
+      <CopyButton
+        value={prompt}
+        label="Copy"
+        statusMessage="Prompt copied to clipboard"
+        ariaLabels={{
+          idle: `Copy the prompt of solution ${letter}`,
+          copied: "Copied",
+          failed: "Copy failed",
+        }}
+      />
+      {#if isEdited && fixed === null}
+        <Button variant="secondary" size="sm" class="min-h-11 sm:min-h-9" onclick={onreset}>
+          Undo my edits
+        </Button>
+      {/if}
+      {#if ready}
+        <Button
+          type="submit"
+          size="sm"
+          class="ml-auto min-h-11 sm:min-h-9"
+          disabled={isPending || problem !== null}
+          aria-label={`Start solution ${letter}: ${solution.title}`}
+        >
+          {isPending ? "Starting…" : "Start"}
+        </Button>
+      {/if}
+    </div>
+  </form>
+</article>

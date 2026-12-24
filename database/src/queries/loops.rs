@@ -30,7 +30,7 @@ const fn nonzero(value: u16) -> std::num::NonZeroU16 {
     diesel::deserialize::Queryable,
     diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::loops, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::loops)]
 pub struct LoopReads {
     pub reads_runs: bool,
     pub reads_job_logs: bool,
@@ -79,7 +79,7 @@ impl LoopReads {
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::loops, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::loops)]
 pub struct Loop {
     pub id: crate::types::LoopId,
     pub public_id: crate::types::Uuidv7,
@@ -305,7 +305,7 @@ pub struct Used {
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::analyses, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analyses)]
 struct RunUse {
     input_tokens: crate::types::NonNegativeBigint,
     output_tokens: crate::types::NonNegativeBigint,
@@ -349,7 +349,7 @@ pub async fn used_since(
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::project_context_items, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::project_context_items)]
 pub struct ContextItem {
     pub public_id: crate::types::Uuidv7,
     pub kind: crate::types::loops::ContextKind,

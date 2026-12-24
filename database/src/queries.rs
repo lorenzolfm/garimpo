@@ -23,10 +23,13 @@ pub mod ci_workers;
 pub mod cron_runs;
 pub mod crons;
 pub mod data_sources;
+pub mod delivery;
 pub mod designs;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
+pub mod inbox;
 pub mod insights;
+pub mod integration_reads;
 pub mod job_resources;
 pub mod key_checks;
 pub mod loops;
@@ -46,6 +49,7 @@ pub mod pull_requests;
 pub mod runs;
 pub mod schedules;
 pub mod sentinel;
+pub mod sentinel_learning;
 pub mod signal_queries;
 pub mod suggestions;
 pub mod tours;
@@ -196,6 +200,14 @@ pub(crate) mod sql_functions {
     }
 
     diesel::define_sql_function! {
+        #[sql_name = "concat"]
+        fn branch_ref_name(
+            prefix: diesel::sql_types::Text,
+            branch: crate::schema::sql_types::NonEmptyText,
+        ) -> crate::schema::sql_types::GitRefName;
+    }
+
+    diesel::define_sql_function! {
         #[sql_name = "jsonb_extract_path_text"]
         fn jsonb_extract_path_text(
             target: diesel::sql_types::Jsonb,
@@ -283,6 +295,26 @@ pub(crate) mod sql_functions {
                 crate::schema::sql_types::MutationShardCount,
             >,
         ) -> diesel::sql_types::Array<diesel::sql_types::SmallInt>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "expected_job_sizes_batch"]
+        fn expected_job_sizes_batch(
+            target_project_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            target_job_names: diesel::sql_types::Array<crate::schema::sql_types::JobName>,
+            target_required_arches: diesel::sql_types::Array<crate::schema::sql_types::WorkerArch>,
+            cutoff: diesel::sql_types::Timestamptz,
+            window_limit: diesel::sql_types::Integer,
+        ) -> diesel::sql_types::Array<diesel::sql_types::Nullable<diesel::sql_types::Integer>>;
+    }
+
+    diesel::define_sql_function! {
+        #[sql_name = "record_job_offers"]
+        fn record_job_offers(
+            job_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            worker_ids: diesel::sql_types::Array<diesel::sql_types::BigInt>,
+            offered_at: diesel::sql_types::Timestamptz,
+        ) -> diesel::sql_types::Integer;
     }
 }
 

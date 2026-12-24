@@ -199,7 +199,7 @@ impl diesel::serialize::ToSql<crate::schema::sql_types::WebauthnCounter, diesel:
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_passkeys, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_passkeys)]
 struct LiveRow {
     id: crate::types::AdminPasskeyId,
     name: Name,
@@ -289,7 +289,7 @@ pub async fn any_live_of_found(
 }
 
 #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
-#[diesel(table_name = crate::schema::admin_user_passkeys, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::admin_user_passkeys)]
 struct AssertedRow {
     id: crate::types::AdminPasskeyId,
     admin_user_id: crate::types::AdminUserId,

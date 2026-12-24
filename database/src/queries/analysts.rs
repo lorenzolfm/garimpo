@@ -9,7 +9,7 @@ pub const PAIRING_TTL: time::Duration = time::Duration::minutes(15);
 #[derive(
     Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
 )]
-#[diesel(table_name = crate::schema::analysts, check_for_backend(diesel::pg::Pg))]
+#[diesel(table_name = crate::schema::analysts)]
 pub struct Analyst {
     pub id: crate::types::AnalystId,
     pub name: crate::types::analyses::AnalystName,

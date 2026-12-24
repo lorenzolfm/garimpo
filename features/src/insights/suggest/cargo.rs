@@ -701,6 +701,7 @@ mod tests {
                 .iter()
                 .map(|(check, _)| crate::performance::CheckDurationSeries {
                     check_name: (*check).to_owned(),
+                    kind: database::types::JobKind::NixBuild,
                     sample_count: runs,
                     p50_seconds: Some(100.0),
                     p95_seconds: Some(JOB_P95_SECONDS),

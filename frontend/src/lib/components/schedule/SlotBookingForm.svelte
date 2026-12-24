@@ -7,7 +7,7 @@
     ChoiceInput,
     DataTable,
     HiddenInput,
-    SelectField,
+    SelectInput,
     StatusBadge,
     SurfaceCard,
     TextInput,
@@ -25,9 +25,11 @@
     allocateTargetSlices,
     buildMachineChoices,
     checkBookingConflicts,
+    checkTargetsFitBatchLane,
     enabledTargetsForKind,
     everyNightDays,
     findWorkerByName,
+    formatCpuMemory,
     formatMinuteOfDay,
     formatSliceDuration,
     formatWorkerOptionLabel,
@@ -307,6 +309,8 @@
     projects.find((candidate) => candidate.publicId === projectPublicId),
   );
   const matchingTargets = $derived(enabledTargetsForKind(selectedProject, batchKind));
+  const batchLaneCheck = $derived(checkTargetsFitBatchLane(selectedWorker, matchingTargets));
+  const willBeEnabled = $derived(mode.kind !== "edit-schedule" || scheduleEnabled);
   const durationSeconds = $derived(
     Number.isFinite(durationMinutes) && durationMinutes > 0 ? Math.round(durationMinutes) * 60 : 0,
   );
@@ -363,6 +367,7 @@
     !submitting &&
       projectPublicId.trim().length > 0 &&
       conflictCheck.ok &&
+      (batchLaneCheck.ok || !willBeEnabled) &&
       durationSeconds >= 60 &&
       durationSeconds <= 86_400 &&
       (!showShardConfig || isValidMutationShardCount(shardCount)),
@@ -452,7 +457,7 @@
       <div class="grid grid-cols-1 items-start gap-4 sm:grid-cols-2">
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Project</span>
-          <SelectField
+          <SelectInput
             name="projectPublicId"
             bind:value={projectPublicId}
             disabled={mode.kind !== "new"}
@@ -461,7 +466,7 @@
             {#each projectOptions as project (project.publicId)}
               <option value={project.publicId}>{project.slug}</option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
 
         <fieldset class="space-y-1.5">
@@ -511,7 +516,7 @@
               class={controlClass}
             />
           {:else}
-            <SelectField
+            <SelectInput
               id="schedule-machine"
               name="capacityUnit"
               bind:value={capacityUnit}
@@ -520,7 +525,7 @@
               {#each machineChoices as choice (choice.name)}
                 <option value={choice.name}>{formatWorkerOptionLabel(choice)}</option>
               {/each}
-            </SelectField>
+            </SelectInput>
           {/if}
           {#if capacityUnit.trim().length > 0}
             <div class="flex flex-wrap items-center gap-1.5 pt-0.5" aria-label="Machine metadata">
@@ -534,6 +539,15 @@
 
       {#if selectedWorkerWarning}
         <AlertBanner tone="warning">{selectedWorkerWarning}</AlertBanner>
+      {/if}
+
+      {#if !batchLaneCheck.ok}
+        <AlertBanner tone={willBeEnabled ? "error" : "warning"}>
+          {batchLaneCheck.message}
+          {willBeEnabled
+            ? "Choose a larger machine to continue."
+            : "You can save this paused schedule, but it cannot resume until every target fits."}
+        </AlertBanner>
       {/if}
 
       {#if mode.kind !== "edit-slot"}
@@ -680,7 +694,7 @@
 
         <label class="grid gap-1.5 text-xs font-medium text-fg-secondary">
           <span>Time zone</span>
-          <SelectField
+          <SelectInput
             name="timeZone"
             bind:value={timeZone}
             onchange={() => (userEditedTimeZone = true)}
@@ -691,7 +705,7 @@
                 {tz === browserTimeZone ? `${tz} (browser)` : tz}
               </option>
             {/each}
-          </SelectField>
+          </SelectInput>
         </label>
       </div>
 
@@ -764,14 +778,39 @@
             density="compact"
           >
             {#each targetSlices as slice (slice.target.publicId)}
-              <tr>
-                <td class="px-4 py-2 font-mono text-xs text-fg-primary">{slice.target.name}</td>
-                <td class="px-4 py-2 font-mono text-xs text-accent-hover">
+              {@const exceedsLane =
+                !batchLaneCheck.ok && batchLaneCheck.exceedingTargetIds.has(slice.target.publicId)}
+              <tr class={exceedsLane ? "bg-status-error-bg text-status-error-text" : undefined}>
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "font-medium text-status-error-text" : "text-fg-primary",
+                  ]}
+                >
+                  {slice.target.name}
+                </td>
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "text-status-error-text" : "text-accent-hover",
+                  ]}
+                >
                   {formatSliceDuration(slice.seconds)}
                 </td>
-                <td class="px-4 py-2 font-mono text-xs text-fg-muted">
-                  {(slice.target.cpuMillicores / 1000).toFixed(1)} CPU · {slice.target.memoryMib}
-                  MiB
+                <td
+                  class={[
+                    "px-4 py-2 font-mono text-xs",
+                    exceedsLane ? "text-status-error-text" : "text-fg-muted",
+                  ]}
+                >
+                  <span class="inline-flex flex-wrap items-center gap-2">
+                    <span>
+                      {formatCpuMemory(slice.target.cpuMillicores, slice.target.memoryMib)}
+                    </span>
+                    {#if exceedsLane}
+                      <StatusBadge tone="error" label="Exceeds lane" size="sm" live={false} />
+                    {/if}
+                  </span>
                 </td>
               </tr>
             {/each}

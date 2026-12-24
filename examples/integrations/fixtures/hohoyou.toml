@@ -1,0 +1,28 @@
+project = "hohoyou"
+schema = """
+CREATE SCHEMA loops;
+CREATE TABLE loops.checkouts (started_at timestamptz NOT NULL, paid_at timestamptz);"""
+
+[[case]]
+query = "abandoned-checkouts"
+when = "nine in ten are never paid"
+rows = """
+INSERT INTO loops.checkouts
+SELECT now() - INTERVAL '1 day', CASE WHEN n % 10 = 0 THEN now() END
+  FROM generate_series(1, 20) AS n"""
+fires = true
+
+[[case]]
+query = "abandoned-checkouts"
+when = "half are paid"
+rows = """
+INSERT INTO loops.checkouts
+SELECT now() - INTERVAL '1 day', CASE WHEN n % 2 = 0 THEN now() END
+  FROM generate_series(1, 20) AS n"""
+fires = false
+
+[[case]]
+query = "abandoned-checkouts"
+when = "too few checkouts to tell"
+rows = "INSERT INTO loops.checkouts VALUES (now() - INTERVAL '1 day', NULL)"
+fires = false

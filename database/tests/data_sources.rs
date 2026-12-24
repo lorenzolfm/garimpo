@@ -1,6 +1,12 @@
 const UP: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/up.sql");
 const DOWN: &str = include_str!("../../migrations/2026-12-19-100500-0000_data_sources/down.sql");
 
+const ITEM_DETAIL_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-100000-0000_item_detail/down.sql");
+const INBOX_GRADES_DOWN: &str =
+    include_str!("../../migrations/2026-12-24-030000-0000_inbox_grades/down.sql");
+const INTEGRATION_READS_DOWN: &str =
+    include_str!("../../migrations/2026-12-23-180000-0000_integration_reads/down.sql");
 const LOOP_TEMPLATES_DOWN: &str =
     include_str!("../../migrations/2026-12-23-120000-0000_loop_templates/down.sql");
 const DESIGN_CANVAS_DOWN: &str =
@@ -29,6 +35,9 @@ async fn the_migration_refuses_probes_that_name_no_data_source_and_keeps_them() 
     let (client, connection) =
         tokio_postgres::connect(test_database.url(), tokio_postgres::NoTls).await.unwrap();
     tokio::spawn(connection);
+    client.batch_execute(ITEM_DETAIL_DOWN).await.unwrap();
+    client.batch_execute(INBOX_GRADES_DOWN).await.unwrap();
+    client.batch_execute(INTEGRATION_READS_DOWN).await.unwrap();
     client.batch_execute(LOOP_TEMPLATES_DOWN).await.unwrap();
     client.batch_execute(DESIGN_CANVAS_DOWN).await.unwrap();
     client.batch_execute(LOOPS_DOWN).await.unwrap();

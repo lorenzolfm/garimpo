@@ -46,6 +46,17 @@ pub struct Threshold {
 pub struct Investigated {
     pub summary: String,
     pub insights: Vec<Insight>,
+    #[serde(default)]
+    pub fix: Option<Fix>,
+    #[serde(default)]
+    pub solutions: Vec<sentinel::solution::Solution>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Fix {
+    pub title: String,
+    pub brief: String,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -56,6 +67,28 @@ pub struct Insight {
     pub summary: String,
     pub action: String,
     pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub database_evidence: Vec<DatabaseEvidence>,
+}
+
+impl Insight {
+    #[must_use]
+    pub const fn cited(&self) -> usize {
+        self.evidence.len() + self.database_evidence.len()
+    }
+
+    pub(super) fn cited_results(&self) -> impl Iterator<Item = &str> {
+        let from_databases = self.database_evidence.iter().map(|cited| cited.result_id.as_str());
+        self.evidence.iter().map(|cited| cited.result_id.as_str()).chain(from_databases)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DatabaseEvidence {
+    pub result_id: String,
+    pub column: Option<String>,
+    pub value: f64,
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Deserialize)]
@@ -123,6 +156,10 @@ pub struct Choice {
     pub scope: String,
     pub risk: String,
     pub risk_level: String,
+    #[serde(default)]
+    pub impact_level: Option<String>,
+    #[serde(default)]
+    pub scope_level: Option<String>,
     pub brief: String,
 }
 
@@ -274,7 +311,7 @@ pub fn parse(
             if investigated.insights.len() > INSIGHTS_MAX {
                 return Err(InvalidAnswer("the result has more than 8 insights"));
             }
-            if investigated.insights.iter().any(|insight| insight.evidence.len() > EVIDENCE_MAX) {
+            if investigated.insights.iter().any(|insight| insight.cited() > EVIDENCE_MAX) {
                 return Err(InvalidAnswer("an insight has more than 8 pieces of evidence"));
             }
             Ok(Answer::Investigated(investigated))
@@ -358,15 +395,48 @@ fn option_schema() -> serde_json::Value {
     serde_json::json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["title", "summary", "impact", "scope", "risk", "risk_level", "brief"],
+        "required": [
+            "title", "summary", "impact", "impact_level", "scope", "scope_level", "risk",
+            "risk_level", "brief"
+        ],
         "properties": {
             "title": { "type": "string" },
             "summary": { "type": "string" },
             "impact": { "type": "string" },
+            "impact_level": { "type": "string", "enum": levels() },
             "scope": { "type": "string" },
+            "scope_level": { "type": "string", "enum": levels() },
             "risk": { "type": "string" },
             "risk_level": { "type": "string", "enum": levels() },
             "brief": { "type": "string" }
+        }
+    })
+}
+
+fn solution_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+            "title", "summary", "impact", "scope", "risk", "where_to_look", "what_to_change",
+            "how_to_know_it_worked", "what_not_to_touch", "evidence"
+        ],
+        "properties": {
+            "title": { "type": "string" },
+            "summary": { "type": "string" },
+            "impact": { "type": "string", "enum": levels() },
+            "scope": { "type": "string", "enum": levels() },
+            "risk": { "type": "string", "enum": levels() },
+            "where_to_look": { "type": "string" },
+            "what_to_change": { "type": "string" },
+            "how_to_know_it_worked": { "type": "string" },
+            "what_not_to_touch": { "type": "string" },
+            "evidence": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": sentinel::solution::CITATIONS_MAX,
+                "items": { "type": "string" }
+            }
         }
     })
 }
@@ -538,6 +608,52 @@ fn data_schema() -> serde_json::Value {
     })
 }
 
+fn investigated_schema(severities: &[&str]) -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["summary", "insights"],
+        "properties": {
+            "summary": { "type": "string" },
+            "insights": { "type": "array", "maxItems": INSIGHTS_MAX, "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                    "severity", "title", "summary", "action", "evidence",
+                    "database_evidence"
+                ],
+                "properties": {
+                    "severity": { "type": "string", "enum": severities },
+                    "title": { "type": "string" },
+                    "summary": { "type": "string" },
+                    "action": { "type": "string" },
+                    "evidence": {
+                        "type": "array",
+                        "maxItems": EVIDENCE_MAX,
+                        "items": evidence_schema()
+                    },
+                    "database_evidence": {
+                        "type": "array",
+                        "maxItems": EVIDENCE_MAX,
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["result_id", "column", "value"],
+                            "properties": {
+                                "result_id": { "type": "string" },
+                                "column": {
+                                    "anyOf": [{ "type": "null" }, { "type": "string" }]
+                                },
+                                "value": { "type": "number" }
+                            }
+                        }
+                    }
+                }
+            } }
+        }
+    })
+}
+
 #[must_use]
 pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
     let severities = labels(
@@ -596,31 +712,16 @@ pub fn schema(ask: &database::queries::analyses::Ask) -> serde_json::Value {
                 }
             })
         },
-        database::queries::analyses::Ask::Review | database::queries::analyses::Ask::Explain(_) => {
-            serde_json::json!({
-                "type": "object",
-                "additionalProperties": false,
-                "required": ["summary", "insights"],
-                "properties": {
-                    "summary": { "type": "string" },
-                    "insights": { "type": "array", "maxItems": INSIGHTS_MAX, "items": {
-                        "type": "object",
-                        "additionalProperties": false,
-                        "required": ["severity", "title", "summary", "action", "evidence"],
-                        "properties": {
-                            "severity": { "type": "string", "enum": severities },
-                            "title": { "type": "string" },
-                            "summary": { "type": "string" },
-                            "action": { "type": "string" },
-                            "evidence": {
-                                "type": "array",
-                                "maxItems": EVIDENCE_MAX,
-                                "items": evidence_schema()
-                            }
-                        }
-                    } }
-                }
-            })
+        database::queries::analyses::Ask::Review => investigated_schema(&severities),
+        database::queries::analyses::Ask::Explain(_) => {
+            let mut schema = investigated_schema(&severities);
+            schema["required"] = serde_json::json!(["summary", "insights", "solutions"]);
+            schema["properties"]["solutions"] = serde_json::json!({
+                "type": "array",
+                "maxItems": sentinel::solution::SOLUTIONS_MAX,
+                "items": solution_schema()
+            });
+            schema
         },
         database::queries::analyses::Ask::Suggest { tour, .. } => suggested_schema(tour),
         database::queries::analyses::Ask::Design { .. } => designed_schema(),

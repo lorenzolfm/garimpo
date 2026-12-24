@@ -150,6 +150,43 @@ fn log_queries_are_exact_logql() {
 }
 
 #[test]
+fn excluded_texts_filter_lines_before_the_level_does() {
+    let input = CONFIG.replacen(
+        "levels = [\"error\", \"fatal\"]",
+        "levels = [\"error\"]\nexclude = ['said \"no\"', 'back\\slash']",
+        1,
+    );
+    let config = sentinel::config::parse(&input).unwrap();
+    let probe = &config.log_probes()[0];
+    let filter = r#"!= "said \"no\"" != "back\\slash" | detected_level=~"error""#;
+    assert_eq!(
+        sentinel::detect::log_volume_query(probe, false),
+        format!(r#"sum by (app) (count_over_time({{namespace="default"}} {filter} [15m]))"#)
+    );
+    assert_eq!(
+        sentinel::detect::log_lines_query(probe, "web"),
+        format!(r#"{{namespace="default", app="web"}} {filter}"#)
+    );
+}
+
+#[test]
+fn an_excluded_label_value_drops_an_alert_that_the_matchers_keep() {
+    let input = format!("{CONFIG}\nexclude = {{ alertname = [\"disk\"], app = [\"litd\"] }}\n");
+    let config = sentinel::config::parse(&input).unwrap();
+    let long_ago = "2026-12-12T20:00:00Z";
+    let found = alerts(&[
+        (serde_json::json!({"alertname": "disk", "cluster": "homelab"}), long_ago),
+        (serde_json::json!({"alertname": "down", "cluster": "homelab", "app": "litd"}), long_ago),
+        (serde_json::json!({"alertname": "down", "cluster": "homelab", "app": "elo"}), long_ago),
+        (serde_json::json!({"alertname": "disk full", "cluster": "homelab"}), long_ago),
+    ])
+    .unwrap();
+    let findings = sentinel::detect::alerts(&config.alert_probes()[0], &found, now().unwrap());
+    let subjects: Vec<&str> = findings.iter().map(|finding| finding.subject().as_str()).collect();
+    assert_eq!(subjects, ["elo", "disk full"]);
+}
+
+#[test]
 fn metric_findings_differ_by_identity_labels_within_one_subject() {
     let config = config().unwrap();
     let found = sentinel::detect::metric(

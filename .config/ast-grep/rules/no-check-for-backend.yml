@@ -1,0 +1,13 @@
+id: no-check-for-backend
+language: rust
+severity: error
+message: >-
+  Leave out diesel's `check_for_backend`. The query that loads the row already checks its fields.
+note: |
+  It repeats the check that `load` makes of each row, with a better message. The compiler takes up
+  to a second for each struct, in every build of the crate: 240 of them took more than half of the
+  time that `database` needed to compile. To find the field that a query refuses, add it to that
+  struct for a moment.
+rule:
+  kind: attribute_item
+  regex: \bcheck_for_backend\b

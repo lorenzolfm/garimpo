@@ -102,7 +102,8 @@ pub fn metric(
             runbook: probe.runbook.clone(),
             evidence: crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
                 datasource_uid: probe.datasource_uid.as_str().to_owned(),
-                query: probe.promql.as_str().to_owned(),
+                language: probe.language,
+                query: probe.query.as_str().to_owned(),
                 value: sample.value,
                 comparison: probe.comparison,
                 threshold: probe.threshold,
@@ -120,9 +121,18 @@ pub fn metric(
     findings
 }
 
-fn level_filter(probe: &crate::config::LogProbe) -> String {
+fn line_filter(probe: &crate::config::LogProbe) -> String {
+    let mut filter = String::new();
+    for line in &probe.exclude {
+        filter.push_str("!= \"");
+        filter.push_str(&crate::config::escape_logql(line.as_str()));
+        filter.push_str("\" ");
+    }
     let levels: Vec<&str> = probe.levels.iter().map(crate::config::LogLevel::as_str).collect();
-    format!("| detected_level=~\"{}\"", levels.join("|"))
+    filter.push_str("| detected_level=~\"");
+    filter.push_str(&levels.join("|"));
+    filter.push('"');
+    filter
 }
 
 #[must_use]
@@ -133,7 +143,7 @@ pub fn log_volume_query(probe: &crate::config::LogProbe, baseline: bool) -> Stri
         "sum by ({}) (count_over_time({} {} [{}m]{offset}))",
         probe.subject_label.as_str(),
         probe.selector.as_str(),
-        level_filter(probe),
+        line_filter(probe),
         probe.window_minutes,
     )
 }
@@ -143,7 +153,7 @@ pub fn log_lines_query(probe: &crate::config::LogProbe, label_value: &str) -> St
     format!(
         "{} {}",
         probe.selector.with_label(&probe.subject_label, label_value),
-        level_filter(probe)
+        line_filter(probe)
     )
 }
 
@@ -309,9 +319,9 @@ pub(crate) fn alert_finding(
     include: impl FnOnce(crate::fingerprint::Fingerprint) -> bool,
 ) -> Option<crate::finding::Finding> {
     let min_active = time::Duration::minutes(i64::from(probe.min_active_minutes));
-    let matches =
-        probe.matchers.iter().all(|(name, value)| alert.labels.get(name.as_str()) == Some(value));
-    if !matches || ends_at.unwrap_or(now).min(now) - alert.starts_at < min_active {
+    if !probe.watches(&alert.labels)
+        || ends_at.unwrap_or(now).min(now) - alert.starts_at < min_active
+    {
         return None;
     }
     let subject_value = probe
@@ -407,7 +417,52 @@ pub fn test_signal(
     repo: &crate::config::Repo,
     signal: crate::finding::TestSignal,
 ) -> crate::finding::Finding {
-    let subject = crate::finding::Subject::from_label(Some(&probe.project));
+    project_signal(&probe.name, &probe.project, repo, signal)
+}
+
+#[must_use]
+pub fn flaky(
+    project: &str,
+    repo: &crate::config::Repo,
+    flake: crate::flaky::Flake,
+) -> crate::finding::Finding {
+    let test = match flake.name {
+        crate::flaky::Name::Test(test) => Some(test),
+        crate::flaky::Name::Check(_) => None,
+    };
+    let signal = crate::finding::TestSignal::Flaky {
+        test,
+        check: flake.check,
+        proof: flake.proof,
+        failures: flake.failures,
+        attempts: flake.attempts,
+        commits: flake.commits,
+        runs: flake.runs,
+    };
+    project_signal(&crate::config::ProbeName::flaky_tests(), project, repo, signal)
+}
+
+#[must_use]
+pub fn flaky_fingerprint(
+    project: &str,
+    repo: &crate::config::Repo,
+    name: &crate::flaky::Name,
+) -> crate::fingerprint::Fingerprint {
+    crate::fingerprint::Fingerprint::of(
+        crate::finding::ProbeKind::Flaky,
+        &crate::config::ProbeName::flaky_tests(),
+        &crate::finding::Subject::from_label(Some(project)),
+        &[("repo".to_owned(), repo.key()), name.identity()],
+    )
+}
+
+fn project_signal(
+    probe: &crate::config::ProbeName,
+    project: &str,
+    repo: &crate::config::Repo,
+    signal: crate::finding::TestSignal,
+) -> crate::finding::Finding {
+    let subject = crate::finding::Subject::from_label(Some(project));
     let mut identity = vec![("repo".to_owned(), repo.key())];
     let (kind, severity, title) = match &signal {
         crate::finding::TestSignal::Crash { signature, target, crash_kind, .. } => {
@@ -435,11 +490,22 @@ pub fn test_signal(
                 format!("{} consecutive failures in {target}", runs.len()),
             )
         },
+        crate::finding::TestSignal::Flaky { test, check, .. } => {
+            let name = test
+                .clone()
+                .map_or_else(|| crate::flaky::Name::Check(check.clone()), crate::flaky::Name::Test);
+            identity.push(name.identity());
+            (
+                crate::finding::ProbeKind::Flaky,
+                crate::finding::Severity::Warning,
+                format!("Flaky {name}"),
+            )
+        },
     };
-    let fingerprint = crate::fingerprint::Fingerprint::of(kind, &probe.name, &subject, &identity);
+    let fingerprint = crate::fingerprint::Fingerprint::of(kind, probe, &subject, &identity);
     crate::finding::Finding::from_parts(
         fingerprint,
-        probe.name.clone(),
+        probe.clone(),
         kind,
         subject,
         severity,
@@ -509,7 +575,7 @@ pub fn project_metric(
             spec.probe_name,
             spec.comparison.as_str(),
             crate::config::format_value(spec.threshold),
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, false),
         );
         findings.push(crate::finding::Finding::from_parts(
             fingerprint,
@@ -521,6 +587,7 @@ pub fn project_metric(
             None,
             crate::finding::Evidence::Metric(crate::finding::MetricEvidence {
                 datasource_uid: spec.datasource_uid.as_str().to_owned(),
+                language: crate::config::QueryLanguage::Promql,
                 query: spec.query.clone(),
                 value: sample.value,
                 comparison: spec.comparison,
@@ -586,7 +653,7 @@ pub fn project_log_metric(
         let title = format!(
             "{} matched {} log events in {}m",
             spec.probe_name,
-            crate::config::format_value(sample.value),
+            crate::config::rounded(sample.value, true),
             window_minutes,
         );
         findings.push(crate::finding::Finding::from_parts(
@@ -723,14 +790,14 @@ pub fn project_mimir_traces(
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
             None => format!(
                 "trace metric {} breached {} {} (observed {})",
                 spec.probe_name,
                 spec.comparison.as_str(),
                 crate::config::format_value(spec.threshold),
-                crate::config::format_value(sample.value),
+                crate::config::rounded(sample.value, false),
             ),
         };
         findings.push(crate::finding::Finding::from_parts(

@@ -8614,6 +8614,7 @@ mod tests {
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             }),
             clone_token: None,
             cache_push_name: None,
@@ -9573,6 +9574,7 @@ command = "touch {dir}/late-started"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
             id: 10,
@@ -10045,6 +10047,7 @@ when.paths = ["docs/**"]
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
             id: 11,
@@ -10873,6 +10876,7 @@ command = \"true\"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
             id: 1,
@@ -12347,6 +12351,7 @@ command = "echo publish"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let run = crate::proto::Run {
             id: 10,
@@ -12474,6 +12479,7 @@ command = "echo publish"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
         let mut run = crate::proto::Run {
             id: 42,
@@ -12777,6 +12783,7 @@ image = "alpine:3.21"
             default_branch: "main".to_owned(),
             config_sync_error: None,
             config_sync_error_at: None,
+            hold_bot_pull_requests: false,
         };
 
         let cases = [
@@ -13062,6 +13069,7 @@ image = "alpine:3.21"
                 default_branch: "main".to_owned(),
                 config_sync_error: None,
                 config_sync_error_at: None,
+                hold_bot_pull_requests: false,
             };
             let run = crate::proto::Run {
                 id: run_id,

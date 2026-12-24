@@ -175,8 +175,14 @@ async fn observe_metric_probe(
     limit: std::sync::Arc<tokio::sync::Semaphore>,
     now: time::OffsetDateTime,
 ) -> Result<Vec<sentinel::finding::Finding>, (sentinel::config::ProbeName, String)> {
-    let result = with_permit(&limit, || {
-        grafana.prometheus_instant(probe.datasource_uid(), probe.promql().as_str(), now)
+    let result = with_permit(&limit, async || {
+        let (uid, query) = (probe.datasource_uid(), probe.query().as_str());
+        match probe.language() {
+            sentinel::config::QueryLanguage::Promql => {
+                grafana.prometheus_instant(uid, query, now).await
+            },
+            sentinel::config::QueryLanguage::Logql => grafana.loki_instant(uid, query, now).await,
+        }
     })
     .await;
     match result {
@@ -668,16 +674,21 @@ pub async fn sweep(
             },
             ClassifiedDecision::Write(planned) => {
                 let repo = planned.repo();
-                let audience = config.audience(item.finding, repo, tests.visibilities.of(repo));
+                let context = features::sentinel::suggestions::render_context(
+                    config,
+                    item.finding,
+                    repo,
+                    &tests.visibilities,
+                    now,
+                );
+                let audience = context.audience;
                 let triage = if clients.model.is_some() && audience.explained() {
                     if budget.try_reserve(now) {
                         model_calls += 1;
                         let packet = sentinel::explain::EvidencePacket::build(
                             item.finding,
                             planned.kind(),
-                            config.policy().grafana_url(),
-                            config.policy().garimpo_url(),
-                            now,
+                            context,
                             if audience == sentinel::render::Audience::Private {
                                 &mcp_context
                             } else {

@@ -1,0 +1,19 @@
+id: no-check-for-backend
+valid:
+  - |
+      #[derive(diesel::deserialize::Queryable, diesel::expression::Selectable)]
+      #[diesel(table_name = runs)]
+      struct Row { id: i64 }
+invalid:
+  - |
+      #[diesel(table_name = runs, check_for_backend(diesel::pg::Pg))]
+      struct Row;
+  - |
+      #[diesel(check_for_backend(diesel::pg::Pg))]
+      struct Row;
+  - |
+      #[diesel(
+          table_name = runs,
+          check_for_backend(diesel::pg::Pg),
+      )]
+      struct Row;

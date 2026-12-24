@@ -65,6 +65,12 @@ commands:
   admin sentinel file <fingerprint>
                           file the finding's suggestion on GitHub
   sentinel sweep          print what one Sentinel sweep would suggest, and change nothing
+  integrations check <directory>
+                          validate the projects' integration files, print what the analyst may
+                          read, and test the PromQL and LogQL queries on their fixtures
+  integrations test <directory> --scratch-url-file <file>
+                          also test the SQL queries on their fixtures, in transactions
+                          that are rolled back in an empty scratch database
   --version               print garimpo version
   --help                  show this help message";
 
@@ -76,6 +82,7 @@ pub(crate) enum Command {
     Serve,
     Admin(AdminCommand),
     Sentinel(SentinelCommand),
+    Integrations(IntegrationsCommand),
     Version,
     Help,
 }
@@ -92,6 +99,12 @@ pub(crate) enum AdminSentinelCommand {
     Resume,
     List,
     File { fingerprint: database::types::sentinel::SentinelFingerprint },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct IntegrationsCommand {
+    pub(crate) directory: std::path::PathBuf,
+    pub(crate) scratch_url_file: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -242,6 +255,7 @@ pub(crate) enum UsageError {
     UnknownCacheSubcommand,
     InvalidCacheArgs(&'static str),
     MissingSentinelSubcommand,
+    InvalidIntegrationsArgs,
     UnknownSentinelSubcommand,
     InvalidSentinelSweepArgs,
 }
@@ -307,6 +321,11 @@ impl std::fmt::Display for UsageError {
             Self::InvalidCacheArgs(reason) => {
                 write!(f, "invalid arguments for 'admin cache': {reason}\n\n{USAGE}")
             },
+            Self::InvalidIntegrationsArgs => write!(
+                f,
+                "expected 'integrations check <directory>' or 'integrations test <directory> \
+                 --scratch-url-file <file>'\n\n{USAGE}"
+            ),
             Self::MissingSentinelSubcommand => {
                 write!(f, "missing sentinel subcommand\n\n{USAGE}")
             },
@@ -1387,6 +1406,21 @@ impl Command {
             ["sentinel", "sweep"] => Ok(Self::Sentinel(SentinelCommand::Sweep)),
             ["sentinel", "sweep", ..] => Err(UsageError::InvalidSentinelSweepArgs),
             ["sentinel", _, ..] => Err(UsageError::UnknownSentinelSubcommand),
+            ["integrations", "check", directory] if !directory.starts_with('-') => {
+                Ok(Self::Integrations(IntegrationsCommand {
+                    directory: directory.into(),
+                    scratch_url_file: None,
+                }))
+            },
+            ["integrations", "test", directory, "--scratch-url-file", file]
+                if !directory.starts_with('-') =>
+            {
+                Ok(Self::Integrations(IntegrationsCommand {
+                    directory: directory.into(),
+                    scratch_url_file: Some(file.into()),
+                }))
+            },
+            ["integrations", ..] => Err(UsageError::InvalidIntegrationsArgs),
             [command, rest @ ..] => {
                 let command = match *command {
                     "serve" => Self::Serve,
@@ -1416,8 +1450,8 @@ pub(crate) fn write_version(out: &mut impl std::io::Write) -> std::io::Result<()
 fn read_sentinel_config(path: &std::path::Path) -> Result<sentinel::config::Config, String> {
     let named =
         |error: &dyn std::fmt::Display| format!("SENTINEL_CONFIG={}: {error}", path.display());
-    let text =
-        read_bounded(path, sentinel::config::CONFIG_BYTES_MAX).map_err(|error| named(&error))?;
+    let text = garimpo::files::read_bounded(path, sentinel::config::CONFIG_BYTES_MAX)
+        .map_err(|error| named(&error))?;
     sentinel::config::parse(&text).map_err(|error| named(&error))
 }
 
@@ -1624,9 +1658,11 @@ fn load_model_budget(
         return Ok(sentinel::explain::CallBudget::new(limit));
     };
     validate_state_file_path(path)?;
-    let text = match read_bounded(path, sentinel::explain::STATE_FILE_BYTES_MAX) {
+    let text = match garimpo::files::read_bounded(path, sentinel::explain::STATE_FILE_BYTES_MAX) {
         Ok(text) => text,
-        Err(ReadBoundedError::Io(ref error)) if error.kind() == std::io::ErrorKind::NotFound => {
+        Err(garimpo::files::ReadBoundedError::Io(ref error))
+            if error.kind() == std::io::ErrorKind::NotFound =>
+        {
             return Ok(sentinel::explain::CallBudget::new(limit));
         },
         Err(error) => {
@@ -1683,33 +1719,96 @@ fn save_model_budget(
     Ok(())
 }
 
-#[derive(Debug)]
-enum ReadBoundedError {
-    Io(std::io::Error),
-    TooLarge { max: usize },
-    InvalidUtf8(std::string::FromUtf8Error),
+pub(crate) fn load_integrations(
+    directory: &std::path::Path,
+) -> Result<features::integrations::Configs, String> {
+    let loaded = garimpo::integrations::load(directory).map_err(|errors| {
+        let reasons: Vec<String> = errors.iter().map(ToString::to_string).collect();
+        format!("INTEGRATIONS_DIR: {}", reasons.join("; "))
+    })?;
+    let configs =
+        features::integrations::Configs::new(loaded.into_iter().map(|loaded| loaded.config))
+            .map_err(|error| format!("INTEGRATIONS_DIR: {error}"))?;
+    for config in configs.iter() {
+        tracing::info!(
+            project = config.project(),
+            saved_queries = config.queries().len(),
+            "integrations configured"
+        );
+    }
+    Ok(configs)
 }
 
-impl std::fmt::Display for ReadBoundedError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Io(error) => std::fmt::Display::fmt(error, formatter),
-            Self::TooLarge { max } => write!(formatter, "over {max} bytes"),
-            Self::InvalidUtf8(error) => std::fmt::Display::fmt(error, formatter),
+const SCRATCH_URL_BYTES_MAX: usize = 4_096;
+
+fn scratch_database(
+    file: &std::path::Path,
+) -> Result<tokio_postgres::Config, Box<dyn std::error::Error>> {
+    let url = garimpo::files::read_bounded(file, SCRATCH_URL_BYTES_MAX)
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let config =
+        url.trim().parse().map_err(|_| format!("{}: isn't a Postgres URL", file.display()))?;
+    Ok(config)
+}
+
+pub(crate) async fn integrations(
+    command: IntegrationsCommand,
+    out: &mut impl std::io::Write,
+) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let IntegrationsCommand { directory, scratch_url_file } = command;
+    let scratch = scratch_url_file.as_deref().map(scratch_database).transpose()?;
+    let loaded = match garimpo::integrations::load(&directory) {
+        Ok(loaded) => loaded,
+        Err(errors) => return Ok(not_valid(out, &errors)?),
+    };
+    if loaded.is_empty() {
+        writeln!(out, "{}: no project's .toml file", directory.display())?;
+        return Ok(std::process::ExitCode::FAILURE);
+    }
+    let mut failures = 0_usize;
+    for garimpo::integrations::Loaded { config, .. } in &loaded {
+        writeln!(out, "{}: {}", config.project(), config.reads())?;
+        for line in integrations::statement::lines(config) {
+            writeln!(out, "  {line}")?;
+        }
+        let fixtures = match garimpo::integrations::fixtures::load(&directory, config) {
+            Ok(Some(fixtures)) => fixtures,
+            Ok(None) => continue,
+            Err(errors) => return Ok(not_valid(out, &errors)?),
+        };
+        let tested =
+            garimpo::integrations::fixtures::run(config, &fixtures, scratch.as_ref()).await;
+        for garimpo::integrations::fixtures::Tested { query, when, result } in &tested {
+            match result {
+                Ok(()) => writeln!(out, "  ok: {query}: {when}")?,
+                Err(reason) => {
+                    failures += 1;
+                    writeln!(out, "  FAILED: {query}: {when}: {reason}")?;
+                },
+            }
+        }
+        let skipped = fixtures.cases().len() - tested.len();
+        if skipped > 0 {
+            writeln!(out, "  not run: {skipped} SQL cases, which 'integrations test' runs")?;
         }
     }
+    out.flush()?;
+    Ok(if failures == 0 {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
+    })
 }
 
-fn read_bounded(path: &std::path::Path, max: usize) -> Result<String, ReadBoundedError> {
-    let file = std::fs::File::open(path).map_err(ReadBoundedError::Io)?;
-    let mut bytes = Vec::new();
-    let limit = u64::try_from(max).unwrap_or(u64::MAX).saturating_add(1);
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, limit), &mut bytes)
-        .map_err(ReadBoundedError::Io)?;
-    if bytes.len() > max {
-        return Err(ReadBoundedError::TooLarge { max });
+fn not_valid(
+    out: &mut impl std::io::Write,
+    errors: &[garimpo::integrations::LoadError],
+) -> std::io::Result<std::process::ExitCode> {
+    for error in errors {
+        writeln!(out, "{error}")?;
     }
-    String::from_utf8(bytes).map_err(ReadBoundedError::InvalidUtf8)
+    out.flush()?;
+    Ok(std::process::ExitCode::FAILURE)
 }
 
 async fn with_command_database<F>(
@@ -1732,6 +1831,23 @@ where
     close_pool.close();
     close_sessions.close();
     result
+}
+
+const LOCK_TIMEOUT_ATTEMPTS_MAX: u16 = 5;
+
+async fn retry_lock_timeouts<T>(
+    transaction: impl AsyncFn() -> Result<T, database::Error>,
+) -> Result<T, database::Error> {
+    database::within(database::Budget::of(LOCK_TIMEOUT_ATTEMPTS_MAX), async {
+        for _ in 1..LOCK_TIMEOUT_ATTEMPTS_MAX {
+            match transaction().await {
+                Err(error) if error.is_lock_timeout() => {},
+                ended => return ended,
+            }
+        }
+        transaction().await
+    })
+    .await
 }
 
 async fn ensure_no_pending_migrations(sessions: &database_runtime::Sessions) -> Result<(), String> {
@@ -1958,10 +2074,9 @@ async fn worker_revoke(
 ) -> Result<(), String> {
     ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::ci_workers::revoke_worker_by_name(&pool, machine),
-    )
+    let outcome = retry_lock_timeouts(async || {
+        features::ci_workers::revoke_worker_by_name(&pool, machine).await
+    })
     .await
     .map_err(|error| format!("admin worker revoke: {error}"))?;
     match outcome {
@@ -1998,10 +2113,9 @@ async fn worker_update(
 ) -> Result<(), String> {
     ensure_no_pending_migrations(sessions).await?;
     let pool = database.pool();
-    let outcome = database::within(
-        database::Budget::of(1),
-        features::ci_workers::update_worker_by_name(&pool, &args.machine, &args.patch),
-    )
+    let outcome = retry_lock_timeouts(async || {
+        features::ci_workers::update_worker_by_name(&pool, &args.machine, &args.patch).await
+    })
     .await
     .map_err(|error| format!("admin worker update: {error}"))?;
     match outcome {
@@ -2337,8 +2451,10 @@ async fn run_admin_sentinel(
                 std::sync::Arc::new(config),
                 fingerprint,
                 features::sentinel::suggestions::FilingRequest::WhateverWaits,
+                None,
             );
-            let outcome = database::within(budget, filing).await.map_err(|error| failed(&error))?;
+            let outcome =
+                Box::pin(database::within(budget, filing)).await.map_err(|error| failed(&error))?;
             sentinel_filed_text(&outcome).map_err(|reason| failed(&reason))?
         },
     };
@@ -3082,6 +3198,85 @@ mod tests {
         client.execute(restore, &[&previous]).await.unwrap();
         client.execute(restore, &[&newest]).await.unwrap();
         crate::commands::ensure_no_pending_migrations(&sessions).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worker_update_and_revoke_wait_out_four_lock_timeouts_and_no_more() {
+        let (_test_database, database, sessions, client) = setup().await;
+        client
+            .batch_execute(
+                "INSERT INTO pairing_tokens (code_rule, token_sha256, labels, created_at,
+                     expires_at, consumed_at)
+                 VALUES ('any_run', decode(repeat('aa', 32), 'hex'), '{}', now(),
+                     now() + interval '1 hour', now());
+                 INSERT INTO workers (code_rule, name, paired_from_token_id, token_sha256, status,
+                     os, arch, cpu_cores, memory_mib, disk_free_mib, cap_nix, cap_nix_eval_jobs,
+                     cap_podman, cap_docker, labels, max_concurrency, paused, accepting_work,
+                     created_at, last_heartbeat_at)
+                 SELECT 'any_run', 'builder-1', id, decode(repeat('bb', 32), 'hex'), 'online',
+                     'linux', 'x86_64', 4, 8192, 16384, true, true, false, false, '{}', 1, false,
+                     true, now(), now()
+                   FROM pairing_tokens;
+                 CREATE SEQUENCE attempts;
+                 CREATE FUNCTION time_out() RETURNS trigger LANGUAGE plpgsql AS $body$
+                 BEGIN
+                   IF nextval('attempts') <= TG_ARGV[0]::bigint THEN
+                     RAISE EXCEPTION 'canceling statement due to lock timeout'
+                       USING ERRCODE = '55P03';
+                   END IF;
+                   RETURN NEW;
+                 END $body$;",
+            )
+            .await
+            .unwrap();
+        let time_out_first = async |timeouts: u16| {
+            let trigger = format!(
+                "ALTER SEQUENCE attempts RESTART;
+                 CREATE OR REPLACE TRIGGER time_out BEFORE UPDATE ON workers FOR EACH ROW
+                   EXECUTE FUNCTION time_out({timeouts});"
+            );
+            client.batch_execute(&trigger).await.unwrap();
+        };
+        let attempts = async || -> i64 {
+            client.query_one("SELECT last_value FROM attempts", &[]).await.unwrap().get(0)
+        };
+        let machine: database::types::WorkerName = "builder-1".parse().unwrap();
+        let args = crate::commands::WorkerUpdateArgs {
+            machine: machine.clone(),
+            patch: database::queries::ci_workers::WorkerUpdate {
+                paused: Some(true),
+                ..database::queries::ci_workers::WorkerUpdate::default()
+            },
+        };
+        let update = async || {
+            let mut out = Writes(Vec::new());
+            crate::commands::worker_update(&database, &sessions, &args, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+        let revoke = async || {
+            let mut out = Writes(Vec::new());
+            crate::commands::worker_revoke(&database, &sessions, &machine, &mut out)
+                .await
+                .map(|()| String::from_utf8(out.0.concat()).unwrap())
+        };
+
+        time_out_first(5).await;
+        let refused = update().await.unwrap_err();
+        assert_eq!(refused, "admin worker update: canceling statement due to lock timeout");
+        assert_eq!(attempts().await, 5);
+        time_out_first(5).await;
+        let refused = revoke().await.unwrap_err();
+        assert_eq!(refused, "admin worker revoke: canceling statement due to lock timeout");
+        assert_eq!(attempts().await, 5);
+
+        time_out_first(4).await;
+        let updated = update().await.unwrap();
+        assert!(updated.starts_with("updated worker builder-1 "), "{updated}");
+        assert!(updated.contains("paused=true"), "{updated}");
+        time_out_first(4).await;
+        let revoked = revoke().await.unwrap();
+        assert!(revoked.starts_with("revoked worker builder-1 "), "{revoked}");
     }
 
     #[tokio::test]
@@ -4393,16 +4588,13 @@ mod tests {
         std::fs::create_dir_all(&directory).unwrap();
         let exact = directory.join("exact.toml");
         std::fs::write(&exact, "abcde").unwrap();
-        assert_eq!(crate::commands::read_bounded(&exact, 5).unwrap(), "abcde");
-        let over = crate::commands::read_bounded(&exact, 4).unwrap_err().to_string();
+        assert_eq!(garimpo::files::read_bounded(&exact, 5).unwrap(), "abcde");
+        let over = garimpo::files::read_bounded(&exact, 4).unwrap_err().to_string();
         assert_eq!(over, "over 4 bytes");
         let utf8 = directory.join("utf8.toml");
         std::fs::write(&utf8, "aaaé").unwrap();
-        assert_eq!(
-            crate::commands::read_bounded(&utf8, 3).unwrap_err().to_string(),
-            "over 3 bytes"
-        );
-        assert!(crate::commands::read_bounded(&directory.join("missing.toml"), 10).is_err());
+        assert_eq!(garimpo::files::read_bounded(&utf8, 3).unwrap_err().to_string(), "over 3 bytes");
+        assert!(garimpo::files::read_bounded(&directory.join("missing.toml"), 10).is_err());
         std::fs::remove_dir_all(&directory).unwrap();
     }
 
@@ -4432,6 +4624,73 @@ mod tests {
             crate::commands::load_model_budget(Some(&missing_parent), 2, now).unwrap_err();
         assert!(parent_err.contains("parent directory"), "{parent_err}");
 
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    #[test]
+    fn parses_integrations_commands_and_refuses_bad_arguments() {
+        let command = |scratch_url_file: Option<&str>| {
+            Ok(crate::commands::Command::Integrations(crate::commands::IntegrationsCommand {
+                directory: "examples".into(),
+                scratch_url_file: scratch_url_file.map(Into::into),
+            }))
+        };
+        assert_eq!(parse(&["integrations", "check", "examples"]), command(None));
+        assert_eq!(
+            parse(&["integrations", "test", "examples", "--scratch-url-file", "url"]),
+            command(Some("url"))
+        );
+        for refused in [
+            &["integrations"][..],
+            &["integrations", "check"][..],
+            &["integrations", "check", "--help"][..],
+            &["integrations", "check", "examples", "more"][..],
+            &["integrations", "test", "examples"][..],
+            &["integrations", "test", "examples", "--scratch-url", "postgres://x"][..],
+        ] {
+            assert_eq!(
+                parse(refused),
+                Err(crate::commands::UsageError::InvalidIntegrationsArgs),
+                "{refused:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn integrations_are_described_and_their_saved_queries_tested() {
+        let name = format!("garimpo-integrations-command-{}", std::process::id());
+        let directory = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(directory.join("fixtures")).unwrap();
+        let test_database = database::testing::test_database().await;
+        let url_file = directory.join("url");
+        std::fs::write(&url_file, test_database.url()).unwrap();
+        let config = include_str!("../examples/integrations/palheiro.toml");
+        let fixtures = include_str!("../examples/integrations/fixtures/palheiro.toml");
+        let run = async |config: &str, scratch_url_file: Option<&std::path::Path>| {
+            std::fs::write(directory.join("palheiro.toml"), config).unwrap();
+            std::fs::write(directory.join("fixtures/palheiro.toml"), fixtures).unwrap();
+            let command = crate::commands::IntegrationsCommand {
+                directory: directory.clone(),
+                scratch_url_file: scratch_url_file.map(Into::into),
+            };
+            let mut out = Vec::new();
+            let code = crate::commands::integrations(command, &mut out).await.unwrap();
+            (code == std::process::ExitCode::SUCCESS, String::from_utf8(out).unwrap())
+        };
+        let (passed, said) = run(config, None).await;
+        assert!(passed, "{said}");
+        assert!(said.starts_with("palheiro: How many games start and finish"), "{said}");
+        assert!(said.contains("  ok: panics: it panicked once\n"), "{said}");
+        assert!(said.contains("not run: 5 SQL cases"), "{said}");
+        let (passed, said) = run(config, Some(&url_file)).await;
+        assert!(passed && !said.contains("not run"), "{said}");
+        let (passed, said) =
+            run(&config.replace("threshold = 250", "threshold = 999"), Some(&url_file)).await;
+        assert!(!passed, "{said}");
+        let expected = "  FAILED: slowest-queries: a frequent query is slow: stayed quiet";
+        assert!(said.contains(expected), "{said}");
+        let (passed, said) = run(&config.replace("[github]", "[gitlab]"), None).await;
+        assert!(!passed && said.contains("palheiro.toml: invalid TOML: unknown field"), "{said}");
         std::fs::remove_dir_all(&directory).unwrap();
     }
 

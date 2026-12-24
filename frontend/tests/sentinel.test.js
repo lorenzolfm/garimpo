@@ -7,10 +7,8 @@ import { UnknownFieldHandler, WireType } from "@protobuf-ts/runtime";
 import { createServer } from "vite";
 
 const fingerprint = "1234567890abcdef";
-const findingPath = `/sentinel/${fingerprint}`;
+const findingPath = `/inbox/finding/${fingerprint}`;
 const token = "test-admin-token";
-const password = "test-admin-password";
-const issueUrl = "https://github.com/acme/ops/issues/42";
 const grafanaUrl = "https://grafana.example/explore";
 const rpc = new Server();
 /** @type {import("vite").ViteDevServer} */
@@ -28,18 +26,19 @@ let listed;
 const pageToken = "1700000000000000:1234567890abcdef";
 let moreFindings = false;
 let emptyFindings = false;
-let adminDown = false;
-let passkeyListMode = "empty";
-let verified = 0;
-let filed = 0;
 /** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelSuggestion | undefined} */
 let suggestion;
 /** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelPause | undefined} */
 let pause;
-/** @type {string | undefined} */
-let filedSuggestion;
 /** @type {number | undefined} */
 let snoozedHours;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelScorecard | undefined} */
+let scorecard;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").SentinelChange} */
+let change;
+/** @type {import("../src/lib/proto/garimpo/v1/sentinel").DecideChangeRequest | undefined} */
+let decided;
+const lastDecided = () => decided;
 
 /** @typedef {import("@grpc/grpc-js").ServerUnaryCall<any, any>} UnaryCall */
 
@@ -96,39 +95,8 @@ before(async () => {
   const { SentinelService } = await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/sentinel.ts");
   register(AdminService, {
     WhoAmI: ({ metadata }) => {
-      if (adminDown) throw Object.assign(new Error("down"), { code: status.UNAVAILABLE });
       assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
       return { publicId: "admin", totpEnabled: true };
-    },
-    ListPasskeys: ({ metadata }) => {
-      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
-      if (passkeyListMode === "error") {
-        throw Object.assign(new Error("passkey service unavailable"), {
-          code: status.UNAVAILABLE,
-        });
-      }
-      if (passkeyListMode === "present") {
-        return {
-          passkeys: [
-            {
-              name: "YubiKey",
-              credentialId: Uint8Array.of(1, 2, 3, 4),
-              addedAt: { seconds: 1_700_000_000n, nanos: 0 },
-            },
-          ],
-        };
-      }
-      return { passkeys: [] };
-    },
-    VerifyStepUp: ({ request, metadata }) => {
-      verified++;
-      assert.deepEqual(metadata.get("authorization"), [`Bearer ${token}`]);
-      if (request.proof.by.password?.password !== password) {
-        throw Object.assign(new Error("Verify your credentials."), {
-          code: status.PERMISSION_DENIED,
-        });
-      }
-      return {};
     },
   });
   register(SentinelService, {
@@ -142,25 +110,6 @@ before(async () => {
         return { findings: [{ ...finding, title: "Older incident" }] };
       }
       return { findings: [finding], nextPageToken: moreFindings ? pageToken : undefined };
-    },
-    GetFilingStatus: ({ request }) => {
-      assert.equal(request.fingerprint, fingerprint);
-      if (request.actionId !== undefined) assert.equal(request.actionId, action.id);
-      if (!filed) return { finding, suggestion, filing: { oneofKind: "idle", idle: {} } };
-      if (action.status === 2) {
-        return { finding, filing: { oneofKind: "queuedActionId", queuedActionId: action.id } };
-      }
-      if (action.status === 4)
-        return { finding, suggestion, filing: { oneofKind: "failed", failed: {} } };
-      const filedIssue = { label: "acme/ops#42", url: action.issueUrl };
-      return { finding, filing: { oneofKind: "filedIssue", filedIssue } };
-    },
-    FileIssue: ({ request, metadata }) => {
-      assert.equal(request.fingerprint, fingerprint);
-      assert.deepEqual(metadata.get("authorization"), []);
-      filed++;
-      filedSuggestion = request.suggestionDigest;
-      return { action, finding };
     },
     Mute: ({ request }) => {
       assert.equal(request.fingerprint, fingerprint);
@@ -178,6 +127,17 @@ before(async () => {
       waiting: suggestion ? 1 : 0,
       budget: { suggestedLastHour: 2, maxPerHour: 5, suggestedLastDay: 4, maxPerDay: 20 },
     }),
+    GetLearning: () => ({ scorecard, changes: [change] }),
+    DecideChange: ({ request }) => {
+      if (request.digest !== change.digest) {
+        throw Object.assign(new Error("the suggested change is different now: read it again"), {
+          code: status.ABORTED,
+        });
+      }
+      decided = request;
+      change = { ...change, status: [0, 2, 3, 4][request.decision] };
+      return { change };
+    },
     SweepNow: () => {
       const tally = {
         held: 1,
@@ -211,10 +171,20 @@ before(async () => {
 });
 
 beforeEach(() => {
-  moreFindings = emptyFindings = adminDown = false;
-  passkeyListMode = "empty";
-  verified = filed = 0;
-  suggestion = pause = filedSuggestion = snoozedHours = undefined;
+  moreFindings = emptyFindings = false;
+  suggestion = pause = snoozedHours = undefined;
+  scorecard = decided = undefined;
+  change = {
+    id: 5n,
+    title: "Change threshold of api-errors from 5 to 9",
+    status: 1,
+    evidence: ["Nobody acted on api: <b>errors</b> (measured 7)"],
+    affected: 6,
+    fileText: '[[metric_probe]]\nname = "api-errors"\nthreshold = 9\n',
+    fingerprints: [fingerprint],
+    digest: "ab".repeat(32),
+    suggestedAt: { seconds: 1_700_000_000n, nanos: 0 },
+  };
   finding = {
     fingerprint,
     subject: "scheduler",
@@ -260,14 +230,14 @@ describe("Sentinel inbox", () => {
     assert.match(html, /scheduler/);
     assert.match(html, /2023-11-14 22:13:20 UTC/);
     assert.ok(html.includes(`href="${grafanaUrl}"`));
-    assert.ok(html.includes(`href="${findingPath}#file-issue"`));
+    assert.ok(html.includes(`href="${findingPath}#solutions"`));
     assert.ok(!html.includes(token));
     assert.doesNotMatch(html, /<script>bad\(\)<\/script>|href="data:/);
     assert.deepEqual(listed?.state?.state, { oneofKind: "held", held: {} });
     assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
   });
 
-  it("keeps raw log examples out of inbox and detail page data", async () => {
+  it("keeps raw log examples out of the page data", async () => {
     const evidence = {
       kind: "logs",
       templates: [
@@ -275,13 +245,11 @@ describe("Sentinel inbox", () => {
       ],
     };
     finding = { ...finding, kind: 2, evidenceJson: JSON.stringify(evidence) };
-    for (const path of ["/sentinel", findingPath]) {
-      const response = await visit(path);
-      assert.equal(response.status, 200);
-      const html = await response.text();
-      assert.match(html, /masked request failed/);
-      assert.doesNotMatch(html, /123456 failed/);
-    }
+    const response = await visit("/sentinel");
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /masked request failed/);
+    assert.doesNotMatch(html, /123456 failed/);
   });
 
   it("paginates matching findings while preserving filters in links and actions", async () => {
@@ -309,98 +277,7 @@ describe("Sentinel inbox", () => {
     assert.deepEqual(listed?.minSeverity?.severity, { oneofKind: "warning", warning: {} });
   });
 
-  it("requires a signed-in admin and fresh proof before dispatching FileIssue", async () => {
-    const anonymous = await fetch(origin + findingPath, {
-      method: "POST",
-      headers: { origin, accept: "text/html" },
-      body: new URLSearchParams({ password }),
-      redirect: "manual",
-    });
-    assert.equal(anonymous.status, 303);
-    assert.match(anonymous.headers.get("location") ?? "", /^\/login/);
-    assert.equal((await visit(findingPath, {})).status, 400);
-    assert.equal(verified, 0);
-    const refused = await visit(findingPath, { password: "incorrect" });
-    assert.equal(refused.status, 403);
-    assert.equal(verified, 1);
-    assert.equal(filed, 0);
-
-    const filedResponse = await visit(findingPath, { password });
-    assert.equal(filedResponse.status, 303);
-    assert.equal(verified, 2);
-    assert.equal(filed, 1);
-    const location = filedResponse.headers.get("location");
-    assert.equal(location, `${findingPath}?action=99`);
-    const pending = await (await visit(location)).text();
-    assert.match(pending, /Queued for GitHub/);
-    assert.ok(!pending.includes(password));
-
-    action = { ...action, status: 3, issueUrl };
-    finding = { ...finding, state: 2, issueRepo: "acme/ops", issueNumber: 42n, issueUrl };
-    const done = await (await visit(location)).text();
-    assert.ok(done.includes(`href="${issueUrl}"`));
-    assert.doesNotMatch(done, /Queued for GitHub/);
-    const inbox = await (await visit("/sentinel")).text();
-    assert.ok(inbox.includes("acme/ops#42"));
-    assert.doesNotMatch(inbox, /#file-issue/);
-  });
-
-  it("reads every filing response as a redirect or a visible problem", async () => {
-    const { readFilingOutcome } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
-    const submit = async (/** @type {string} */ attempt, cookie = `garimpo_session=${token}`) => {
-      const response = await fetch(origin + findingPath, {
-        method: "POST",
-        headers: { origin, accept: "application/json", "x-sveltekit-action": "true", cookie },
-        body: new URLSearchParams({ password: attempt }),
-      });
-      return readFilingOutcome(await response.json());
-    };
-    assert.deepEqual(await submit(password), {
-      kind: "redirect",
-      location: `${findingPath}?action=99`,
-    });
-    assert.deepEqual(await submit(password, ""), {
-      kind: "redirect",
-      location: `/login?next=${encodeURIComponent(findingPath)}`,
-    });
-    adminDown = true;
-    assert.deepEqual(await submit(password), {
-      kind: "failed",
-      problem: "An unexpected error occurred.",
-    });
-    assert.equal(filed, 1);
-    const problem = "Verify your credentials.";
-    assert.deepEqual(readFilingOutcome({ type: "failure", data: { problem } }), {
-      kind: "failed",
-      problem,
-    });
-    assert.deepEqual(readFilingOutcome({ type: "error", error: { message: problem } }), {
-      kind: "failed",
-      problem,
-    });
-    for (const result of [null, undefined, "", { type: "success" }, { type: "redirect" }]) {
-      assert.deepEqual(readFilingOutcome(result), {
-        kind: "failed",
-        problem: "Could not file GitHub issue.",
-      });
-    }
-  });
-
-  it("shows a queued sweep filing and offers a verified retry after failure", async () => {
-    filed = 1;
-    action = { ...action, kind: 1 };
-    const queued = await (await visit(findingPath)).text();
-    assert.match(queued, /Queued for GitHub/);
-    assert.doesNotMatch(queued, /id="file-issue"/);
-    action = { ...action, status: 4 };
-    const failed = await (await visit(findingPath)).text();
-    assert.match(failed, /GitHub issue filing failed/);
-    assert.match(failed, /id="file-issue"/);
-    assert.match(failed, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
-    assert.doesNotMatch(failed, /Queued for GitHub/);
-  });
-
-  it("renders StatusBadge chips, accessible mute triggers, and CopyButton on detail", async () => {
+  it("renders StatusBadge chips and accessible mute triggers", async () => {
     const inbox = await (await visit("/sentinel?state=held")).text();
     assert.match(inbox, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
     assert.match(inbox, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
@@ -414,19 +291,12 @@ describe("Sentinel inbox", () => {
           `aria-label="Mute Missed jobs"`,
       ),
     );
-    assert.match(inbox, /href="\/sentinel\/1234567890abcdef#file-issue"[^>]*bg-accent/);
+    assert.match(inbox, new RegExp(`href="${findingPath}#solutions"[^>]*bg-accent`));
     assert.match(
       inbox,
       /href="\/sentinel"[^>]*border-border-default[^>]*>(?:<!--[^>]*-->|\s)*Clear filters/,
     );
     assert.doesNotMatch(inbox, new RegExp(`id="mute-finding-panel-${fingerprint}"`));
-
-    const detail = await (await visit(findingPath)).text();
-    assert.match(detail, /border-status-error-border[^>]*>[\s\S]*?>Critical</);
-    assert.match(detail, /border-status-warning-border[^>]*>[\s\S]*?>Held</);
-    assert.match(detail, /Copy evidence/);
-    assert.match(detail, /role="status"[^>]*aria-live="polite"/);
-    assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*File issue/);
   });
 
   it("renders empty states inside SurfaceCard with inline Clear filters", async () => {
@@ -443,7 +313,7 @@ describe("Sentinel inbox", () => {
     assert.equal(clearButtons?.length, 2);
   });
 
-  it("shows the exact suggested text and files that suggestion", async () => {
+  it("counts the suggestions that wait and links to each", async () => {
     suggestion = {
       id: 77n,
       kind: 2,
@@ -456,34 +326,13 @@ describe("Sentinel inbox", () => {
       digest: "5e1ec7ed",
     };
     finding = { ...finding, state: 2, suggested: 2 };
-    const detail = await (await visit(findingPath)).text();
-    assert.match(detail, /acme\/ops#42/);
-    assert.match(detail, /\*\*Still happening\.\*\* &lt;b/);
-    assert.match(detail, /<span aria-hidden="true"[^>]*>▶<\/span>\s*Comment on #42/);
-    assert.equal(
-      (await visit(findingPath, { password, suggestionDigest: suggestion.digest })).status,
-      303,
-    );
-    assert.equal(filedSuggestion, "5e1ec7ed");
-
     const inbox = await (await visit("/sentinel?state=suggested")).text();
     assert.equal(listed?.suggestedOnly, true);
     assert.equal(listed?.state, undefined);
     assert.match(inbox, /1 waiting for you/);
     assert.match(inbox, /2 of 5 suggestions this hour/);
     assert.match(inbox, /aria-label="Review suggestion for Missed jobs"/);
-  });
-
-  it("names what each suggestion does to the issue", async () => {
-    const { suggestionLabel } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
-    const issueNumber = "42";
-    const label = (/** @type {string} */ kind, closesIssue = false) =>
-      suggestionLabel({ kind, issueNumber, closesIssue });
-    assert.equal(suggestionLabel({ kind: "open", closesIssue: false }), "File issue");
-    assert.equal(label("comment"), "Comment on #42");
-    assert.equal(label("reopen"), "Reopen #42");
-    assert.equal(label("quiet"), "Report recovery on #42");
-    assert.equal(label("quiet", true), "Close #42");
+    assert.ok(inbox.includes(`href="${findingPath}#solutions"`));
   });
 
   it("shows why Sentinel is paused and stops new sweeps", async () => {
@@ -543,30 +392,6 @@ describe("Sentinel inbox", () => {
     assert.equal(helpers.countCodePoints("🛠".repeat(3)), 3);
   });
 
-  it("loads passkeyEnrollment and totpEnabled with finding status on Sentinel detail", async () => {
-    const { load } = await vite.ssrLoadModule("/src/routes/sentinel/[fingerprint]/+page.server.ts");
-    const callLoad = () =>
-      load({
-        params: { fingerprint },
-        url: new URL(`https://garimpo.local${findingPath}`),
-        locals: {
-          session: { status: "authenticated", token, publicId: "admin", totpEnabled: true },
-        },
-        depends: () => {},
-      });
-
-    passkeyListMode = "empty";
-    const empty = await callLoad();
-    assert.equal(empty.passkeyEnrollment, "none");
-    assert.equal(empty.totpEnabled, true);
-
-    passkeyListMode = "present";
-    assert.equal((await callLoad()).passkeyEnrollment, "registered");
-
-    passkeyListMode = "error";
-    assert.equal((await callLoad()).passkeyEnrollment, "unknown");
-  });
-
   it("shows the sweep tally, probe failures and individual plan actions", async () => {
     const result = await visit("/sentinel?/sweep", {});
     assert.equal(result.status, 200);
@@ -575,5 +400,104 @@ describe("Sentinel inbox", () => {
     const summary = html.match(/<p>([^<]*findings observed[^<]*)<\/p>/)?.[1];
     assert.equal(summary?.replace(/\s+/g, " "), "2 findings observed · 1 probe failure");
     assert.match(html, /Daily budget reached/);
+  });
+});
+
+describe("Sentinel learning", () => {
+  const path = "/sentinel/learning";
+  const digest = "ab".repeat(32);
+
+  it("requires a signed-in admin", async () => {
+    const anonymous = await fetch(origin + path, { redirect: "manual" });
+    assert.equal(anonymous.status, 303);
+    assert.match(anonymous.headers.get("location") ?? "", /^\/login/);
+  });
+
+  it("shows how useful the findings were", async () => {
+    assert.match(await (await visit(path)).text(), /No numbers yet/);
+    const tallies = { raised: 9, acted: 2, dismissed: 3, ignored: 3, undecided: 1 };
+    scorecard = {
+      since: { seconds: 1_697_580_800n, nanos: 0 },
+      until: { seconds: 1_700_000_000n, nanos: 0 },
+      total: { ...tallies, precision: 0.25, minutesToAction: 90 },
+      fixes: { gone: 4, reduced: 0, unchanged: 1, tooEarly: 0, unknown: 0 },
+      regrades: { up: 6, down: 7 },
+      opinions: { useful: 11, notWorthIt: 12, expected: 13, wrong: 14 },
+      probes: [
+        {
+          probe: "api-errors",
+          project: "shop",
+          kind: 1,
+          tallies,
+          regrades: { up: 2, down: 1 },
+          opinions: { useful: 0, notWorthIt: 3, expected: 0, wrong: 1 },
+        },
+      ],
+    };
+    const html = await (await visit(path)).text();
+    assert.match(html, /25%/);
+    assert.match(html, />2 h</);
+    assert.match(html, /api-errors/);
+    assert.match(html, /metric[^<]*· shop/);
+    assert.match(html, /Grade raised by a person<\/dt>\s*<dd[^>]*>6</);
+    assert.match(html, /Grade lowered by a person<\/dt>\s*<dd[^>]*>7</);
+    assert.match(html, /2 up, 1 down/);
+    assert.match(html, /Expected<\/dt>\s*<dd[^>]*>13</);
+    assert.match(html, /3 not worth it, 1 wrong/);
+  });
+
+  it("offers a suggested change with its evidence and applies nothing by itself", async () => {
+    const html = await (await visit(path)).text();
+    assert.match(html, /Change threshold of api-errors from 5 to 9/);
+    assert.match(html, /Nobody acted on api: &lt;b/);
+    assert.match(html, /threshold = 9/);
+    assert.ok(html.includes(`href="${findingPath}"`));
+    assert.match(html, /aria-label="Accept: Change threshold/);
+    assert.match(html, /aria-label="Reject: Change threshold/);
+    assert.doesNotMatch(html, /aria-label="Revert:/);
+    assert.equal(decided, undefined);
+  });
+
+  it("accepts the change that was shown, and reverts it", async () => {
+    for (const form of [
+      { id: "x", digest },
+      { id: "5", digest: "" },
+    ]) {
+      assert.equal((await visit(`${path}?/accept`, form)).status, 400);
+    }
+    assert.equal(decided, undefined);
+    const stale = await visit(`${path}?/accept`, { id: "5", digest: "cd".repeat(32) });
+    assert.equal(stale.status, 409);
+    assert.match(await stale.text(), /read it again/);
+
+    const accepted = await visit(`${path}?/accept`, { id: "5", digest });
+    assert.equal(accepted.status, 200);
+    assert.deepEqual([lastDecided()?.id, lastDecided()?.decision], [5n, 1]);
+    const html = await accepted.text();
+    assert.match(html, /It counts from the next sweep/);
+    assert.match(html, /aria-label="Revert: Change threshold/);
+    assert.doesNotMatch(html, /aria-label="Accept:/);
+
+    assert.equal((await visit(`${path}?/revert`, { id: "5", digest })).status, 200);
+    assert.equal(lastDecided()?.decision, 3);
+    assert.match(await (await visit(path)).text(), /Rejected and reverted/);
+  });
+
+  it("rejects a change", async () => {
+    assert.equal((await visit(`${path}?/reject`, { id: "5", digest })).status, 200);
+    assert.equal(lastDecided()?.decision, 2);
+  });
+
+  it("reads ratios and times aloud", async () => {
+    const { percent, timeToAction } = await vite.ssrLoadModule("/src/lib/sentinel.ts");
+    assert.deepEqual([percent(null), percent(0), percent(0.257)], ["—", "0%", "26%"]);
+    assert.deepEqual([null, 0, 59, 60, 2_879, 4_320].map(timeToAction), [
+      "—",
+      "0 min",
+      "59 min",
+      "1 h",
+      "2 days",
+      "3 days",
+    ]);
   });
 });

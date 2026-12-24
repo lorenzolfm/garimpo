@@ -548,13 +548,20 @@ describe("machines route accessibility", () => {
     assertAccessibleTable(tables[0], "Machines", [
       "Machine",
       "Status",
-      "Headroom",
-      "Hardware",
-      "Slots",
+      "Capacity",
       "Labels",
-      "Heartbeat",
+      { label: "Heartbeat", align: "right" },
       { label: "Actions", align: "right" },
     ]);
+    assertSingleButton(
+      tables[0],
+      {
+        "aria-label": "Show details for homelab-2",
+        "aria-expanded": "false",
+        "aria-controls": "details-row-7",
+      },
+      "Details",
+    );
     assertSingleButton(tables[0], { "aria-label": "Pause homelab-2" }, "Pause");
     assertSingleButton(tables[0], { "aria-label": "Drain homelab-2" }, "Drain");
     assertSingleButton(
@@ -676,31 +683,16 @@ describe("runs route accessibility", () => {
       "commit",
       "trigger",
       "created",
+      "held",
       "waited",
       "ran",
+      { label: "actions", align: "right" },
     ]);
   });
 });
 
 describe("projects route accessibility", () => {
-  /**
-   * Assert that an isolated `<fieldset>` block contains the project's sr-only legend and
-   * WCAG 2.5.3 Label-in-Name-compliant submit button.
-   * @param {string} fieldsetHtml
-   * @param {string} slug
-   */
-  function assertProjectFieldset(fieldsetHtml, slug) {
-    assert.ok(slug.length > 0, "slug must be non-empty");
-    assert.match(
-      fieldsetHtml,
-      new RegExp(
-        `<legend[^>]*class="[^"]*\\bsr-only\\b[^"]*"[^>]*>Run ${escapeRegExp(slug)}</legend>`,
-      ),
-    );
-    assertSingleButton(fieldsetHtml, { "aria-label": `Run now for ${slug}` }, "Run now");
-  }
-
-  it("wraps project run forms in fieldsets with sr-only legends and scoped submit labels", () => {
+  it("renders one Run… dialog trigger per project and keeps the local mode fieldset", () => {
     const { body } = render(projectsPage, {
       props: {
         data: {
@@ -748,14 +740,10 @@ describe("projects route accessibility", () => {
       },
     });
 
+    assertSingleButton(body, { "aria-label": "Run garimpo", "aria-haspopup": "dialog" }, "Run…");
+    assertSingleButton(body, { "aria-label": "Run elo", "aria-haspopup": "dialog" }, "Run…");
     const fieldsets = extractElements(body, "fieldset");
-    assert.equal(
-      fieldsets.length,
-      3,
-      "expected one run fieldset per project plus local project mode fieldset",
-    );
-    assertProjectFieldset(fieldsets[0], "garimpo");
-    assertProjectFieldset(fieldsets[1], "elo");
-    assert.match(fieldsets[2], /<legend[^>]*>Mode<\/legend>/);
+    assert.equal(fieldsets.length, 1, "expected only the local project mode fieldset");
+    assert.match(fieldsets[0], /<legend[^>]*>Mode<\/legend>/);
   });
 });

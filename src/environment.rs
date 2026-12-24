@@ -43,6 +43,7 @@ pub(crate) struct Settings {
     pub(crate) grafana_webhook_secret: Option<Secret<features::github::WebhookSecret>>,
     pub(crate) github_app: Option<GithubAppSettings>,
     pub(crate) projects_file: Option<std::path::PathBuf>,
+    pub(crate) integrations_dir: Option<std::path::PathBuf>,
     pub(crate) sentinel: Option<Box<SentinelSettings>>,
     pub(crate) admin_hasher_slots: std::num::NonZeroU8,
     pub(crate) admin_error_floor: handlers::grpc::admin::floor::ErrorFloor,
@@ -84,7 +85,8 @@ impl Settings {
         let cache = sources.cache()?;
         let ca_cert_file = sources.ca_cert_file()?;
         let github_app = sources.github_app(relying_party.origin(), ca_cert_file.clone())?;
-        let projects_file = sources.projects_file()?;
+        let projects_file = sources.maybe_path("PROJECTS_FILE")?;
+        let integrations_dir = sources.maybe_path("INTEGRATIONS_DIR")?;
         let sentinel = sources.sentinel(ca_cert_file.clone())?;
         let grafana_webhook_secret = sources.maybe_secret("GRAFANA_WEBHOOK_SECRET")?;
         if grafana_webhook_secret.is_some() && sentinel.is_none() {
@@ -105,6 +107,7 @@ impl Settings {
             webhook,
             github_app,
             projects_file,
+            integrations_dir,
             sentinel,
             admin_hasher_slots,
             admin_error_floor,
@@ -393,6 +396,7 @@ const _: fn(&Settings, &Entry, &WebhookSettings, &GithubAppSettings) =
             grafana_webhook_secret,
             github_app: _,
             projects_file: _,
+            integrations_dir: _,
             sentinel: _,
             admin_hasher_slots: _,
             admin_error_floor: _,
@@ -731,12 +735,12 @@ impl<P: Process> Sources<P> {
         }
     }
 
-    fn projects_file(&mut self) -> Result<Option<std::path::PathBuf>, String> {
-        let Some(raw) = self.maybe_take("PROJECTS_FILE")? else {
+    fn maybe_path(&mut self, key: &'static str) -> Result<Option<std::path::PathBuf>, String> {
+        let Some(raw) = self.maybe_take(key)? else {
             return Ok(None);
         };
         if raw.contains('\0') {
-            return Err("PROJECTS_FILE: must not contain NUL".to_owned());
+            return Err(format!("{key}: must not contain NUL"));
         }
         Ok(Some(std::path::PathBuf::from(raw.as_str())))
     }
@@ -1516,13 +1520,22 @@ D=postgres://host/db?options=-c%20x=y
             .unwrap();
         assert!(empty_ssl_cert.github_app.is_none());
         assert!(empty_ssl_cert.projects_file.is_none());
+        assert!(empty_ssl_cert.integrations_dir.is_none());
 
         let with_projects =
             crate::environment::Settings::from_sources(crate::environment::Sources {
                 files: files(base),
-                process: process(&[db, ("PROJECTS_FILE", "/etc/garimpo/projects.toml")]),
+                process: process(&[
+                    db,
+                    ("PROJECTS_FILE", "/etc/garimpo/projects.toml"),
+                    ("INTEGRATIONS_DIR", "/etc/garimpo/integrations"),
+                ]),
             })
             .unwrap();
+        assert_eq!(
+            with_projects.integrations_dir,
+            Some(std::path::PathBuf::from("/etc/garimpo/integrations"))
+        );
         assert_eq!(
             with_projects.projects_file,
             Some(std::path::PathBuf::from("/etc/garimpo/projects.toml"))

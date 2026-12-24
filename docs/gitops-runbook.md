@@ -19,7 +19,7 @@ kubectl exec deploy/garimpo -c garimpo -- /proc/1/exe <subcommand>
 
 - Projects in `projects.toml` are upserted with `managed_in_git = true` and shown **read-only** in `/projects` with a **managed in git** badge.
 - `github_repo_id` and `installation_id` are both optional in `[[projects]]` (and `installation_id` is optional in `[defaults]`). When omitted, `garimpo` resolves them at load time from the GitHub App installation (`GET /repos/{owner}/{repo}/installation` and `GET /repos/{owner}/{repo}`), logs the resolved IDs, caches them per repository, and refreshes the installation ID automatically on `404`/`401` (for example, after reinstalling the App). Explicit `github_repo_id` or `installation_id` values still override automatic lookup.
-- If the GitHub App cannot see a declared repository (not installed or missing access), `garimpo` logs an error naming the repository, continues booting, fails loudly on `/projects` (marking the project **App not installed** / **Repo ID unresolved** and disabling **Run now**), and retries resolution automatically once the App gains access.
+- If the GitHub App cannot see a declared repository (not installed or missing access), `garimpo` logs an error naming the repository, continues booting, fails loudly on `/projects` (marking the project **App not installed** / **Repo ID unresolved** and disabling **Run…**), and retries resolution automatically once the App gains access.
 - `/projects` also lists every repository visible to the GitHub App that is not yet declared in `projects.toml`, each with its ready-to-paste `[[projects]]` block (config stays in git — `garimpo` never enrolls a repo on its own), and shows per project whether its root flake exposed `checks.x86_64-linux` on the last run.
 - Removing a project from `projects.toml` sets `enabled = false` and emits one log line (`disabled project removed from projects.toml`). The project row and all its past runs stay intact and visible in `/runs`.
 - Reload errors (syntax error, duplicate slug/repo, invalid field) are logged and ignored without modifying or disabling existing projects.
@@ -190,7 +190,7 @@ pages wait until [a runner with a browser](analyst.md#pages-need-a-browser) runs
 2. When removed from `projects.toml`, `garimpo` sets `enabled = false` and emits one log line:
    `disabled project removed from projects.toml`.
 3. Verify:
-   - `/projects` shows the project marked **managed in git** and **disabled** ("Run now" is disabled, webhooks reject new runs).
+   - `/projects` shows the project marked **managed in git** and **disabled** ("Run…" is disabled, webhooks reject new runs).
    - Past runs remain visible in `/runs` and `/runs/<id>`.
 
 ---
@@ -327,7 +327,12 @@ project probes, but holds each finding, because it has no GitHub to file on. The
 server's Deployment in `lorenzolfm/homelab`. No CronJob is needed. Start with
 `examples/sentinel-garimpo.toml` for `garimpo`-only probes or `examples/sentinel-homelab.toml`
 to sweep every homelab service and route findings per repository (`garimpo`, `elo`, `serialmint`,
-`lune`, `hohoyou`, `despesas`, and fallback `homelab`).
+`lune`, `hohoyou`, `despesas`, `palheiro`, and fallback `homelab`).
+[The design note](design/007-sentinel.md#the-homelab-probes) says what each probe means and what to
+do.
+
+A server refuses to start on a key that it doesn't know. When a new version of the example uses a
+new key, such as `logql` or `exclude`, deploy the server first and copy the file to homelab after.
 
 ### Required Environment and Credentials (SealedSecret)
 
@@ -381,6 +386,12 @@ Create and seal tokens with `kubeseal --scope strict` (tracked in `#110`):
   `[[mute]]` entry to `sentinel.toml`.
 
 ---
+
+### Integrations
+
+`INTEGRATIONS_DIR` is the path of a mounted ConfigMap with one TOML file for each project. garimpo
+reads it at boot, and a wrong file fails the boot. [Integrations](integrations.md) has the files, the
+database roles and the secrets to mount.
 
 ## 7. Deploy garimpo
 
@@ -479,7 +490,7 @@ either image. A failed build or smoke test marks the run as failed.
   for it to end.
 - It links its two images under `/nix/var/nix/gcroots/deploy` too, so the next run builds only what
   changed. The deploy's links and its own don't replace each other.
-- To run it by hand, start a manual run of the `main` branch: **Run now** on the Projects page, or
+- To run it by hand, start a manual run of the `main` branch: **Run…** on the Projects page, or
   the MCP tool `trigger_run` with `main` as its `ref`. `trigger_run` with a commit's SHA runs a ref
   that is no branch, so it skips the step. A manual run executes every other step too, as a
   scheduled one does.

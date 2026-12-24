@@ -1,3 +1,7 @@
+pub mod filing;
+pub mod flaky;
+pub mod investigation;
+pub mod learning;
 pub mod observability;
 pub mod signals;
 pub mod suggestions;
@@ -118,6 +122,7 @@ pub struct ListedFindings {
 pub struct FindingDetail {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub suggestion: Option<suggestions::Suggestion>,
+    pub investigation: Option<investigation::Investigation>,
     pub sightings: Vec<database::queries::sentinel::SentinelSighting>,
     pub actions: Vec<database::queries::sentinel::SentinelAction>,
 }
@@ -191,7 +196,7 @@ pub enum PlannedActiveDecision {
 pub struct PlannedActiveItem {
     pub finding: sentinel::finding::Finding,
     pub decision: PlannedActiveDecision,
-    pub explained: bool,
+    pub explanation: Option<Box<sentinel::explain::Explanation>>,
 }
 
 #[derive(Debug, Clone)]
@@ -216,6 +221,7 @@ pub struct CommitSweepInput {
     pub active_items: Vec<PlannedActiveItem>,
     pub quiet_items: Vec<PlannedQuietItem>,
     pub coverage: Coverage,
+    pub study: Option<learning::Study>,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +284,10 @@ pub const fn to_db_kind(
         sentinel::finding::ProbeKind::Traces => {
             database::types::sentinel::SentinelProbeKind::Traces
         },
+        sentinel::finding::ProbeKind::Flaky => database::types::sentinel::SentinelProbeKind::Flaky,
+        sentinel::finding::ProbeKind::Digest => {
+            database::types::sentinel::SentinelProbeKind::Digest
+        },
     }
 }
 
@@ -300,6 +310,10 @@ pub const fn from_db_kind(
         database::types::sentinel::SentinelProbeKind::Crash => sentinel::finding::ProbeKind::Crash,
         database::types::sentinel::SentinelProbeKind::Traces => {
             sentinel::finding::ProbeKind::Traces
+        },
+        database::types::sentinel::SentinelProbeKind::Flaky => sentinel::finding::ProbeKind::Flaky,
+        database::types::sentinel::SentinelProbeKind::Digest => {
+            sentinel::finding::ProbeKind::Digest
         },
     }
 }
@@ -340,7 +354,7 @@ fn db_issue_number(number: u64) -> Option<database::types::PositiveBigint> {
     database::types::PositiveBigint::try_from(signed).ok()
 }
 
-fn non_empty(text: &str) -> Option<database::types::NonEmptyText> {
+pub(crate) fn non_empty(text: &str) -> Option<database::types::NonEmptyText> {
     let trimmed = text.replace('\0', "\u{FFFD}");
     database::types::NonEmptyText::try_from(trimmed).ok()
 }
@@ -436,7 +450,7 @@ const fn suggestion_kind(
     }
 }
 
-fn reconstruct_finding(
+pub(crate) fn reconstruct_finding(
     row: &database::queries::sentinel::SentinelFinding,
 ) -> Result<sentinel::finding::Finding, String> {
     let fingerprint = sentinel::fingerprint::Fingerprint::parse(row.fingerprint.as_str())
@@ -490,6 +504,16 @@ async fn delivery_is_live(
         &(*id).to_string(),
     )
     .await
+}
+
+pub(crate) async fn is_filing(
+    connection: &mut database::ReadConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+) -> Result<bool, database::Error> {
+    match database::queries::sentinel::find_pending_action(connection, fingerprint).await? {
+        Some(pending) => delivery_is_live(connection, pending.id).await,
+        None => Ok(false),
+    }
 }
 
 async fn reconcile_pending_action(
@@ -610,6 +634,7 @@ pub struct SweepHistory {
     pub tracked: Vec<sentinel::triage::TrackedFinding>,
     pub suggested: Vec<sentinel::budget::Suggested>,
     pub explained_at: Vec<time::OffsetDateTime>,
+    pub changes: Vec<sentinel::learn::Change>,
 }
 
 pub async fn load_history(pool: &database::Pool) -> Result<SweepHistory, database::Error> {
@@ -629,7 +654,8 @@ pub async fn load_history(pool: &database::Pool) -> Result<SweepHistory, databas
             .iter()
             .map(|row| to_tracked(row, waiting.get(&row.fingerprint).copied()))
             .collect();
-        Ok(SweepHistory { now, control, tracked, suggested, explained_at })
+        let changes = learning::accepted(connection).await?;
+        Ok(SweepHistory { now, control, tracked, suggested, explained_at, changes })
     })
     .await
 }
@@ -671,9 +697,11 @@ pub async fn get_finding(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
+        let investigation = investigation::load(connection, &fingerprint).await?;
         Ok(GetFindingOutcome::Found(Box::new(FindingDetail {
             finding,
             suggestion,
+            investigation,
             sightings,
             actions,
         })))
@@ -692,6 +720,7 @@ pub struct FilingStatus {
     pub finding: database::queries::sentinel::SentinelFinding,
     pub filing: Filing,
     pub suggestion: Option<suggestions::Suggestion>,
+    pub investigation: Option<investigation::Investigation>,
 }
 
 pub async fn filing_status(
@@ -736,9 +765,43 @@ pub async fn filing_status(
         let suggestion = suggestions::waiting_for(connection, &fingerprint)
             .await?
             .and_then(suggestions::Suggestion::from_action);
-        Ok(GetFindingOutcome::Found(Box::new(FilingStatus { finding, filing, suggestion })))
+        let investigation = investigation::load(connection, &fingerprint).await?;
+        let status = FilingStatus { finding, filing, suggestion, investigation };
+        Ok(GetFindingOutcome::Found(Box::new(status)))
     })
     .await
+}
+
+pub(crate) async fn mute(
+    connection: &mut database::WriteConnection<'_>,
+    fingerprint: &database::types::sentinel::SentinelFingerprint,
+    reason: &database::types::NonEmptyText,
+) -> Result<MuteOutcome, database::Error> {
+    let now = connection.now().get();
+    let Some(existing) =
+        database::queries::sentinel::get_finding_for_update(connection, fingerprint).await?
+    else {
+        return Ok(MuteOutcome::NotFound);
+    };
+    let existing_issue = existing.issue_ref();
+    let Some(finding) =
+        database::queries::sentinel::mute_finding(connection, fingerprint, reason, now).await?
+    else {
+        return Ok(MuteOutcome::NotFound);
+    };
+    if let Some(waiting) = suggestions::waiting_for(connection, fingerprint).await? {
+        suggestions::withdraw(connection, waiting.id, "the finding was muted").await?;
+    }
+    let action = record_action(
+        connection,
+        &finding.fingerprint,
+        database::types::sentinel::SentinelActionKind::Mute,
+        Some(reason.clone()),
+        existing_issue,
+        now,
+    )
+    .await?;
+    Ok(MuteOutcome::Muted { finding: Box::new(finding), action: Box::new(action) })
 }
 
 pub async fn mute_finding(
@@ -746,35 +809,7 @@ pub async fn mute_finding(
     fingerprint: database::types::sentinel::SentinelFingerprint,
     reason: database::types::NonEmptyText,
 ) -> Result<MuteOutcome, database::Error> {
-    pool.write(async move |connection| {
-        let now = connection.now().get();
-        let Some(existing) =
-            database::queries::sentinel::get_finding_for_update(connection, &fingerprint).await?
-        else {
-            return Ok(MuteOutcome::NotFound);
-        };
-        let existing_issue = existing.issue_ref();
-        let Some(finding) =
-            database::queries::sentinel::mute_finding(connection, &fingerprint, &reason, now)
-                .await?
-        else {
-            return Ok(MuteOutcome::NotFound);
-        };
-        if let Some(waiting) = suggestions::waiting_for(connection, &fingerprint).await? {
-            suggestions::withdraw(connection, waiting.id, "the finding was muted").await?;
-        }
-        let action = record_action(
-            connection,
-            &finding.fingerprint,
-            database::types::sentinel::SentinelActionKind::Mute,
-            Some(reason.clone()),
-            existing_issue,
-            now,
-        )
-        .await?;
-        Ok(MuteOutcome::Muted { finding: Box::new(finding), action: Box::new(action) })
-    })
-    .await
+    pool.write(async move |connection| mute(connection, &fingerprint, &reason).await).await
 }
 
 pub async fn file_issue(
@@ -782,6 +817,7 @@ pub async fn file_issue(
     config: std::sync::Arc<sentinel::config::Config>,
     fingerprint: database::types::sentinel::SentinelFingerprint,
     request: suggestions::FilingRequest,
+    by: crate::inbox::deeds::By,
 ) -> Result<FileIssueOutcome, database::Error> {
     pool.write(async move |connection| {
         let now = connection.now().get();
@@ -817,54 +853,62 @@ pub async fn file_issue(
                 suggestions::withdraw(connection, waiting.id, reason).await?;
                 return Ok(FileIssueOutcome::SuggestionChanged(Box::new(finding)));
             }
-            let action = database::queries::sentinel::queue_suggestion(connection, waiting.id)
-                .await?
-                .unwrap_or_else(|| unreachable!("the finding's lock holds its suggestion"));
+        }
+        let reconstructed = reconstruct_finding(&finding);
+        let planned = match (filing::waiting(connection, &fingerprint).await?, &reconstructed) {
+            (Some(planned), _) => planned,
+            (None, Ok(readable)) => {
+                let visibilities = suggestions::Visibilities::load(connection).await?;
+                filing::plan(connection, &config, &finding, readable, &visibilities).await?
+            },
+            (None, Err(error)) => return Ok(FileIssueOutcome::CorruptEvidence(error.clone())),
+        };
+        let filing = match planned {
+            filing::Planned::Ready(filing) => *filing,
+            filing::Planned::AlreadyOpen => {
+                return Ok(FileIssueOutcome::AlreadyOpen(Box::new(finding)));
+            },
+            filing::Planned::Unreadable => {
+                let error = "the waiting suggestion can't be read".to_owned();
+                return Ok(FileIssueOutcome::CorruptEvidence(error));
+            },
+        };
+        let (write, solution) = match &request {
+            suggestions::FilingRequest::Written(written) => {
+                let readable = match &reconstructed {
+                    Ok(readable) => readable,
+                    Err(error) => return Ok(FileIssueOutcome::CorruptEvidence(error.clone())),
+                };
+                let ending = filing.ending(readable, &config);
+                let write = filing
+                    .written(&written.draft, &ending)
+                    .filter(|_| filing.digest() == written.digest);
+                let Some(write) = write else {
+                    return Ok(FileIssueOutcome::SuggestionChanged(Box::new(finding)));
+                };
+                (write, written.solution.as_ref())
+            },
+            suggestions::FilingRequest::WhateverWaits | suggestions::FilingRequest::Shown(_) => {
+                (filing.write, None)
+            },
+        };
+        let action = if let Some(waiting) = filing.waiting {
+            let action = database::queries::sentinel::queue_suggestion(
+                connection,
+                waiting,
+                &write.to_json(),
+            )
+            .await?
+            .unwrap_or_else(|| unreachable!("the finding's lock holds its suggestion"));
             send_github_write(connection, action.id).await?;
-            return Ok(FileIssueOutcome::Queued { finding: Box::new(finding), action });
-        }
-        if matches!(
-            finding.state,
-            database::types::sentinel::SentinelFindingState::Open
-                | database::types::sentinel::SentinelFindingState::Quiet
-        ) {
-            return Ok(FileIssueOutcome::AlreadyOpen(Box::new(finding)));
-        }
-        let reconstructed = match reconstruct_finding(&finding) {
-            Ok(reconstructed) => reconstructed,
-            Err(error) => return Ok(FileIssueOutcome::CorruptEvidence(error)),
-        };
-        let visibilities = suggestions::Visibilities::load(connection).await?;
-        let context = |repo: &sentinel::config::Repo| {
-            suggestions::render_context(&config, &reconstructed, repo, &visibilities, now)
-        };
-        let (write, issue_ref) = if finding.state
-            == database::types::sentinel::SentinelFindingState::ClosedCompleted
-            && let Some(existing_issue) = finding.issue_ref()
-            && let Ok(parsed_repo) = sentinel::config::Repo::parse(existing_issue.repo.as_str())
-            && let Ok(number) = u64::try_from(*existing_issue.number)
-        {
-            let context = context(&parsed_repo);
-            let write = SentinelWritePayload::Reopen {
-                repo: existing_issue.repo.as_str().to_owned(),
-                number,
-                body: sentinel::render::regression_comment(&reconstructed, context),
-            };
-            (suggestions::SentinelWrite { audience: context.audience, write }, Some(existing_issue))
+            action
         } else {
-            let route = config.route_finding(&reconstructed);
-            let context = context(route.repo);
-            let draft = sentinel::render::issue(&reconstructed, route, context);
-            let write = SentinelWritePayload::Open {
-                repo: route.repo.to_string(),
-                title: draft.title,
-                body: draft.body,
-                labels: draft.labels,
-            };
-            (suggestions::SentinelWrite { audience: context.audience, write }, None)
+            enqueue_github_action(connection, &finding.fingerprint, filing.issue, &write, now)
+                .await?
         };
-        let action =
-            enqueue_github_action(connection, &finding.fingerprint, issue_ref, &write, now).await?;
+        let item = database::queries::inbox::Item::Finding(finding.fingerprint.clone());
+        let deed = database::queries::inbox::Deed::Start;
+        crate::inbox::deeds::record(connection, &item, &deed, solution, by).await?;
         Ok(FileIssueOutcome::Queued { finding: Box::new(finding), action })
     })
     .await
@@ -1048,19 +1092,19 @@ pub async fn commit_plan(
                 kind: database::types::sentinel::SentinelActionKind::Open,
                 issue: None,
                 write,
-                explained: item.explained,
+                explanation: item.explanation.as_deref(),
             }),
             PlannedActiveDecision::Comment { entry, write } => Some(Planned {
                 kind: database::types::sentinel::SentinelActionKind::Comment,
                 issue: issue_ref_from_ledger(entry),
                 write,
-                explained: item.explained,
+                explanation: item.explanation.as_deref(),
             }),
             PlannedActiveDecision::Reopen { entry, write } => Some(Planned {
                 kind: database::types::sentinel::SentinelActionKind::Reopen,
                 issue: issue_ref_from_ledger(entry),
                 write,
-                explained: item.explained,
+                explanation: item.explanation.as_deref(),
             }),
             PlannedActiveDecision::Open { .. }
             | PlannedActiveDecision::Keep { .. }
@@ -1202,7 +1246,7 @@ pub async fn commit_plan(
                     kind: database::types::sentinel::SentinelActionKind::Quiet,
                     issue: issue_ref_from_ledger(entry),
                     write,
-                    explained: false,
+                    explanation: None,
                 };
                 resolve(connection, &fp, planned, waiting.as_ref(), snoozed_until, &mut budget, now)
                     .await?
@@ -1220,6 +1264,9 @@ pub async fn commit_plan(
         let slow_swept_at = if *slow { Some(*started_at) } else { control.slow_swept_at };
         database::queries::sentinel::record_sweep(connection, swept_at, slow_swept_at).await?;
     }
+    if let Some(study) = &input.study {
+        learning::save(connection, study).await?;
+    }
     Ok(CommitPlanOutcome::Committed(CommittedPlan { tally, refusals, actions }))
 }
 
@@ -1227,7 +1274,7 @@ struct Planned<'p> {
     kind: database::types::sentinel::SentinelActionKind,
     issue: Option<database::queries::sentinel::IssueRef>,
     write: &'p suggestions::SentinelWrite,
-    explained: bool,
+    explanation: Option<&'p sentinel::explain::Explanation>,
 }
 
 enum Step<'p> {
@@ -1319,6 +1366,18 @@ async fn carry_out(
     let hold = database::types::sentinel::SentinelActionKind::Hold;
     match step {
         Step::Suggest(planned) => {
+            let explained = planned.explanation.map(|explanation| {
+                suggestions::Explained::new(planned.write.audience, explanation.clone()).to_json()
+            });
+            if planned.kind != database::types::sentinel::SentinelActionKind::Quiet {
+                database::queries::sentinel::replace_explanation(
+                    connection,
+                    fingerprint,
+                    explained.as_ref(),
+                )
+                .await?;
+            }
+            let write = investigation::enrich(connection, fingerprint, planned.write).await?;
             database::queries::sentinel::insert_action(
                 connection,
                 &database::queries::sentinel::NewSentinelAction {
@@ -1327,8 +1386,8 @@ async fn carry_out(
                     status: database::types::sentinel::SentinelActionStatus::Suggested,
                     reason: None,
                     issue: planned.issue,
-                    payload_json: Some(planned.write.to_json()),
-                    explained: planned.explained,
+                    payload_json: Some(write.to_json()),
+                    explained: planned.explanation.is_some(),
                     created_at: now,
                     completed_at: None,
                 },
@@ -1362,10 +1421,11 @@ async fn refresh(
     if current {
         return Ok(waiting.clone());
     }
+    let write = investigation::enrich(connection, &waiting.fingerprint, planned.write).await?;
     let refreshed = database::queries::sentinel::refresh_suggestion(
         connection,
         waiting.id,
-        &planned.write.to_json(),
+        &write.to_json(),
         planned.issue.as_ref(),
     )
     .await?;

@@ -1,0 +1,367 @@
+<script lang="ts">
+  import { deserialize, type SubmitFunction } from "$app/forms";
+  import { goto, invalidate } from "$app/navigation";
+  import StepUpModal, {
+    StepUpActionError,
+    type StepUpPayload,
+  } from "$lib/components/StepUpModal.svelte";
+  import DesignCanvas from "$lib/components/loops/DesignCanvas.svelte";
+  import DesignSystem from "$lib/components/loops/DesignSystem.svelte";
+  import SuggestionEvidence from "$lib/components/loops/SuggestionEvidence.svelte";
+  import SuggestionProgress from "$lib/components/loops/SuggestionProgress.svelte";
+  import { AlertBanner, SurfaceCard, TabList } from "$lib/components/ui";
+  import { pickable, type DesignVersionView } from "$lib/design-canvas";
+  import { itemHref } from "$lib/inbox";
+  import {
+    ITEM_TABS,
+    STARTED_POLLS_MAX,
+    STARTED_POLL_MS,
+    needsStepUp,
+    neighbourOfKey,
+    originText,
+    startText,
+    type ItemTabName,
+    type ItemView,
+    type SolutionView,
+  } from "$lib/inbox-item";
+  import { hasExternalOpenDialog, isEditableTarget } from "$lib/keyboard-shortcuts";
+  import { optionOfKey, type SuggestionDetailView } from "$lib/loops";
+  import { readFilingOutcome } from "$lib/sentinel";
+  import type { PasskeyEnrollment } from "$lib/step-up";
+  import { tick, untrack } from "svelte";
+  import ItemActivity from "./ItemActivity.svelte";
+  import ItemEvidence from "./ItemEvidence.svelte";
+  import ItemHeader from "./ItemHeader.svelte";
+  import SolutionCard, { type PromptDraft } from "./SolutionCard.svelte";
+
+  interface Props {
+    item: ItemView;
+    suggestion: SuggestionDetailView | null;
+    hasFailed: boolean;
+    now: number;
+    passkeyEnrollment: PasskeyEnrollment | null;
+    totpEnabled: boolean;
+    problem?: string;
+    message?: string;
+  }
+
+  let {
+    item,
+    suggestion,
+    hasFailed,
+    now,
+    passkeyEnrollment,
+    totpEnabled,
+    problem,
+    message,
+  }: Props = $props();
+
+  const uid = $props.id();
+  const design = $derived(suggestion?.design ?? null);
+  const ready = $derived(item.start.kind === "ready" ? item.start.ready : null);
+  const isQueued = $derived(item.start.kind === "queued");
+  const issue = $derived(suggestion === null ? item.member.issueUrl : null);
+  const link = "text-accent underline underline-offset-2 hover:text-accent-hover";
+
+  let tab = $state<ItemTabName>("solutions");
+  let edits = $state<Record<string, Partial<PromptDraft>>>({});
+  let startingOption = $state<number | null>(null);
+  let toConfirm = $state<{ form: FormData; title: string } | null>(null);
+  let isPollingPaused = $state(false);
+  let pickedId = $state(
+    untrack(() => {
+      const option = item.chosen ?? item.recommended;
+      return design && (design.chosenVersion ?? pickable(design, option)?.publicId ?? null);
+    }),
+  );
+
+  const picked = $derived(
+    design?.versions.find((version) => version.publicId === pickedId) ?? null,
+  );
+
+  function versionOf({ option }: SolutionView): DesignVersionView | null {
+    if (design === null) {
+      return null;
+    }
+    return picked?.option === option ? picked : pickable(design, option);
+  }
+
+  function keyOf(solution: SolutionView): string {
+    return `${solution.option}:${versionOf(solution)?.publicId ?? ""}`;
+  }
+
+  function draftOf(solution: SolutionView): PromptDraft {
+    const { issueTitle, issueBody } = versionOf(solution) ?? solution;
+    return { title: issueTitle, body: issueBody, ...edits[keyOf(solution)] };
+  }
+
+  function problemOf(solution: SolutionView): string | null {
+    return design !== null && versionOf(solution) === null
+      ? "No version of this design passes the checks. Ask for a revision first."
+      : null;
+  }
+
+  function submitting(solution: SolutionView): SubmitFunction {
+    return ({ formData, cancel }) => {
+      if (needsStepUp(item.member.kind)) {
+        cancel();
+        toConfirm = { form: formData, title: solution.title };
+        return;
+      }
+      startingOption = solution.option;
+      return async ({ update }) => {
+        try {
+          await update({ reset: false });
+        } finally {
+          startingOption = null;
+        }
+      };
+    };
+  }
+
+  async function confirmStart(stepUp: StepUpPayload) {
+    if (toConfirm === null) {
+      return;
+    }
+    const body = toConfirm.form;
+    for (const name of ["assertion", "password", "secondFactorKind", "secondFactorCode"]) {
+      body.delete(name);
+    }
+    if (stepUp.kind === "passkey") {
+      body.set("assertion", JSON.stringify(stepUp.assertion));
+    } else {
+      body.set("password", stepUp.password);
+      body.set("secondFactorKind", stepUp.secondFactorKind);
+      if (stepUp.secondFactorKind !== "none") {
+        body.set("secondFactorCode", stepUp.secondFactorCode);
+      }
+    }
+    let responseText: string;
+    try {
+      const response = await fetch(`${itemHref(item.member)}?/start`, {
+        method: "POST",
+        headers: { accept: "application/json", "x-sveltekit-action": "true" },
+        body,
+      });
+      responseText = await response.text();
+    } catch {
+      throw new StepUpActionError("Could not reach the server. Please try again.");
+    }
+    let result: unknown;
+    try {
+      result = deserialize(responseText);
+    } catch {
+      throw new StepUpActionError("Unexpected server response. Please try again.");
+    }
+    const outcome = readFilingOutcome(result);
+    if (outcome.kind === "failed") {
+      await invalidate("garimpo:inbox-item");
+      throw new StepUpActionError(outcome.problem);
+    }
+    toConfirm = null;
+    await goto(outcome.location, { refreshAll: true });
+  }
+
+  async function openSource(id: string) {
+    tab = "evidence";
+    await tick();
+    document.getElementById(`source-${id}`)?.focus();
+  }
+
+  async function handleKeydown(event: KeyboardEvent) {
+    if (
+      event.defaultPrevented ||
+      event.ctrlKey ||
+      event.metaKey ||
+      event.altKey ||
+      isEditableTarget(event.target) ||
+      hasExternalOpenDialog(document, null)
+    ) {
+      return;
+    }
+    const neighbour = neighbourOfKey(event.key, item);
+    if (neighbour !== null) {
+      event.preventDefault();
+      await goto(itemHref(neighbour));
+      return;
+    }
+    const solution = optionOfKey(event.key, item.solutions.length);
+    if (solution !== null) {
+      event.preventDefault();
+      tab = "solutions";
+      await tick();
+      document.getElementById(`solution-${solution + 1}`)?.focus();
+    }
+  }
+
+  $effect(() => {
+    isPollingPaused = false;
+    if (!isQueued) {
+      return;
+    }
+    let remaining = STARTED_POLLS_MAX;
+    let isActive = true;
+    let timer: ReturnType<typeof setTimeout>;
+    async function refresh() {
+      remaining -= 1;
+      try {
+        await invalidate("garimpo:inbox-item");
+      } catch {
+        remaining = 0;
+      }
+      if (!isActive) {
+        return;
+      }
+      if (remaining > 0) {
+        timer = setTimeout(refresh, STARTED_POLL_MS);
+      } else {
+        isPollingPaused = true;
+      }
+    }
+    timer = setTimeout(refresh, STARTED_POLL_MS);
+    return () => {
+      isActive = false;
+      clearTimeout(timer);
+    };
+  });
+</script>
+
+<svelte:window onkeydown={handleKeydown} />
+
+<div class="space-y-6">
+  <ItemHeader {item} {now} onsource={openSource} />
+
+  {#if problem}
+    <AlertBanner>{problem}</AlertBanner>
+  {:else if message}
+    <AlertBanner tone="ok">{message}</AlertBanner>
+  {/if}
+  {#if isQueued}
+    <AlertBanner tone="status">
+      Started. It waits for GitHub.
+      {#if isPollingPaused}
+        Automatic updates paused. <a href={itemHref(item.member)} class={link} data-sveltekit-reload
+          >Check again</a
+        >
+      {/if}
+    </AlertBanner>
+  {:else if hasFailed}
+    <AlertBanner>GitHub didn't take it. Activity says why. You can start it again.</AlertBanner>
+  {/if}
+  {#if ready?.warning}
+    <AlertBanner tone="warning">{ready.warning}</AlertBanner>
+  {/if}
+  {#if issue}
+    <AlertBanner tone="ok">
+      It is on GitHub: <a class={link} href={issue} rel="noopener noreferrer">open the issue</a>
+    </AlertBanner>
+  {/if}
+  {#if suggestion}
+    <SuggestionProgress suggestion={suggestion.item.suggestion} />
+  {/if}
+
+  <div class="space-y-5">
+    <TabList
+      label="About this item"
+      items={ITEM_TABS}
+      bind:value={tab}
+      tabIdPrefix={`${uid}-tab`}
+      panelIdPrefix={`${uid}-panel`}
+    />
+
+    <div
+      role="tabpanel"
+      id={`${uid}-panel-solutions`}
+      aria-labelledby={`${uid}-tab-solutions`}
+      hidden={tab !== "solutions"}
+      class="space-y-5"
+    >
+      <h2 id="solutions" class="sr-only">Solutions</h2>
+      <div class="max-w-3xl space-y-1 text-sm text-fg-secondary">
+        <p>{originText(item.origin)}</p>
+        {#if ready}
+          <p>
+            {startText(ready)}
+            {#if ready.labels.length > 0}Labels: {ready.labels.join(", ")}.{/if}
+            Nothing is sent before that.
+          </p>
+        {:else if item.start.kind === "blocked"}
+          <p>You can't start it: {item.start.reason}</p>
+        {/if}
+      </div>
+      {#if design && suggestion}
+        <DesignCanvas
+          suggestionId={suggestion.item.suggestion.publicId}
+          {design}
+          isNew={suggestion.item.suggestion.state === "new"}
+          picked={pickedId}
+          onpick={(version) => (pickedId = version.publicId)}
+        />
+      {/if}
+      {#each item.solutions as solution, index (solution.option)}
+        <SolutionCard
+          {solution}
+          {index}
+          count={item.solutions.length}
+          {ready}
+          draft={draftOf(solution)}
+          isEdited={edits[keyOf(solution)] !== undefined}
+          isChosen={item.chosen === solution.option}
+          isPending={startingOption === solution.option}
+          version={versionOf(solution)?.publicId ?? null}
+          problem={problemOf(solution)}
+          onedit={(change) => {
+            const key = keyOf(solution);
+            edits[key] = { ...edits[key], ...change };
+          }}
+          onreset={() => delete edits[keyOf(solution)]}
+          onstart={submitting(solution)}
+        />
+      {/each}
+      {#if design}<DesignSystem system={design.system} />{/if}
+    </div>
+
+    <div
+      role="tabpanel"
+      id={`${uid}-panel-activity`}
+      aria-labelledby={`${uid}-tab-activity`}
+      hidden={tab !== "activity"}
+    >
+      <SurfaceCard as="section" ariaLabelledby={`${uid}-activity`} class="space-y-4">
+        <h2 id={`${uid}-activity`} class="text-lg font-semibold tracking-tight">Activity</h2>
+        <ItemActivity summary={item.activity} events={item.events} />
+      </SurfaceCard>
+    </div>
+
+    <div
+      role="tabpanel"
+      id={`${uid}-panel-evidence`}
+      aria-labelledby={`${uid}-tab-evidence`}
+      hidden={tab !== "evidence"}
+    >
+      <SurfaceCard as="section" ariaLabelledby={`${uid}-evidence`} class="space-y-4">
+        <h2 id={`${uid}-evidence`} class="text-lg font-semibold tracking-tight">Evidence</h2>
+        <ItemEvidence sources={item.sources} chart={item.chart} {now} />
+        {#if suggestion}<SuggestionEvidence detail={suggestion} />{/if}
+      </SurfaceCard>
+    </div>
+  </div>
+</div>
+
+{#if passkeyEnrollment}
+  <StepUpModal
+    open={toConfirm !== null}
+    title="Start"
+    description="Verify your identity to authorize this write to GitHub."
+    summaryItems={[
+      { label: "Finding", value: item.member.title },
+      { label: "Solution", value: toConfirm?.title ?? "" },
+    ]}
+    confirmLabel="Start"
+    confirmTone="primary"
+    {passkeyEnrollment}
+    {totpEnabled}
+    onConfirm={confirmStart}
+    onClose={() => (toConfirm = null)}
+  />
+{/if}

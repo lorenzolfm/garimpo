@@ -751,10 +751,11 @@ host's Nix daemon and its operator's budget.
 
 ### 7. Tests
 
-`nixosWorkstationShare` and `nixosWorkstationSteps` boot a VM with the real worker, real Nix builds
-and a fake control plane. They cover the CPU share, priorities, the memory limit, confinement, both
-budgets, one shed job under memory pressure, a game that stops every job within 20 seconds, and
-pauses. The macOS module is evaluated and its scripts run on Linux; its launchd daemon needs a Mac.
+`nixosWorkstationShare`, `nixosWorkstationSteps` and `nixosWorkstationStops` boot a VM with the real
+worker, real Nix builds and a fake control plane. They cover the CPU share, priorities, the memory
+limit, confinement, both budgets, one shed job under memory pressure, a game that stops every job
+within 20 seconds, and pauses. The macOS module is evaluated and its scripts run on Linux; its
+launchd daemon needs a Mac.
 
 ---
 

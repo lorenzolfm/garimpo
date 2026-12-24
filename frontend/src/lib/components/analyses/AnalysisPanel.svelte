@@ -266,9 +266,8 @@
                     label="Copy query"
                     statusMessage={`Copied query for ${probe.name}`}
                     errorMessage="Could not copy query to clipboard"
-                    class="inline-flex items-center rounded-control border border-border-default
-                           bg-surface-subtle px-3.5 py-1.5 text-xs font-medium text-fg-primary
-                           transition-colors hover:border-border-strong hover:bg-surface-elevated"
+                    variant="secondary"
+                    size="sm"
                   />
                 </div>
               </div>
@@ -299,6 +298,14 @@
                       {measured.format(cited.observedValue)}, cited as
                       {measured.format(cited.citedValue)}: {cited.query || "every line"}
                       (<Timestamp iso={cited.windowStart} /> to <Timestamp iso={cited.windowEnd} />)
+                    </li>
+                  {/each}
+                  {#each insight.databaseEvidence as cited, index (index)}
+                    <li class="font-mono break-all">
+                      {cited.column ?? "rows"} = {measured.format(cited.observedValue)}, cited as
+                      {measured.format(cited.citedValue)}:
+                      {cited.savedQuery ? `${cited.savedQuery}: ` : ""}{cited.query}
+                      (<Timestamp iso={cited.askedAt} />)
                     </li>
                   {/each}
                 </ul>

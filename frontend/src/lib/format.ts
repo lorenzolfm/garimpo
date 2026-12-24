@@ -24,10 +24,7 @@ export function formatDuration(seconds: number | null): string {
 
 const formatters = new Map<string, Intl.DateTimeFormat>();
 
-export function formatTimestamp(iso: string, zone: string, style: "full" | "log" = "full"): string {
-  const date = new Date(iso);
-  if (!Number.isFinite(date.getTime())) return "—";
-
+function getTimestampFormatter(zone: string): Intl.DateTimeFormat {
   let formatter = formatters.get(zone);
   if (!formatter) {
     formatter = new Intl.DateTimeFormat("en-US", {
@@ -43,11 +40,38 @@ export function formatTimestamp(iso: string, zone: string, style: "full" | "log"
     });
     formatters.set(zone, formatter);
   }
+  return formatter;
+}
+
+export function formatTimeZoneSuffix(iso: string, zone: string): string {
+  if (zone === "UTC") {
+    return "UTC";
+  }
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) {
+    return zone;
+  }
+  const parts = getTimestampFormatter(zone).formatToParts(date);
+  return parts.find(({ type }) => type === "timeZoneName")?.value ?? zone;
+}
+
+export function formatTimestamp(
+  iso: string,
+  zone: string,
+  style: "full" | "log" | "clock" = "full",
+): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return "—";
+
+  const formatter = getTimestampFormatter(zone);
   const { year, month, day, hour, minute, second, timeZoneName } = Object.fromEntries(
     formatter.formatToParts(date).map(({ type, value }) => [type, value]),
   );
   const suffix = zone === "UTC" ? "UTC" : timeZoneName;
   const clock = `${hour}:${minute}:${second}`;
+  if (style === "clock") {
+    return clock;
+  }
   if (style === "log") {
     return `${clock}.${date.getMilliseconds().toString().padStart(3, "0")} ${suffix}`;
   }
@@ -59,6 +83,14 @@ export function utcTitle(iso: string): string {
     .toISOString()
     .replace("T", " ")
     .replace(/(?:\.000)?Z$/, " UTC");
+}
+
+export function utcFullTitle(iso: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) {
+    return "—";
+  }
+  return date.toISOString().replace("T", " ").replace(/Z$/, " UTC");
 }
 
 export function shortId(id: string): string {

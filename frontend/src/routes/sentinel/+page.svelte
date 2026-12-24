@@ -116,7 +116,12 @@
 </script>
 
 <div class="space-y-6">
-  <PageHeader title="Sentinel inbox">
+  <PageHeader title="Sentinel">
+    Every finding, its state and the health of Sentinel. What to do first is in
+    <a
+      class="text-accent underline underline-offset-2 hover:text-accent-hover"
+      href="/inbox?kind=finding">the inbox</a
+    >.
     {#snippet status()}
       <form
         method="POST"
@@ -156,6 +161,7 @@
       · {status.budget.lastHour} of {status.budget.perHour} suggestions this hour ·
       {status.budget.lastDay} of {status.budget.perDay} today
     {/if}
+    · <a class={link} href="/sentinel/learning">What Sentinel learned</a>
   </p>
 
   {#if form?.problem}
@@ -188,7 +194,7 @@
       <ul class="divide-y divide-border-subtle text-sm">
         {#each plan.actions as action (action.id)}
           <li class="flex flex-wrap items-baseline gap-3 py-2">
-            <a href={`/sentinel/${action.fingerprint}`} class={[link, "font-mono"]}>
+            <a href={`/inbox/finding/${action.fingerprint}`} class={[link, "font-mono"]}>
               {action.fingerprint}
             </a>
             <span class="capitalize">{action.kind} · {action.status}</span>
@@ -289,7 +295,7 @@
               <a
                 id={`finding-title-${finding.fingerprint}`}
                 class={link}
-                href={`/sentinel/${finding.fingerprint}`}
+                href={`/inbox/finding/${finding.fingerprint}`}
               >
                 {finding.title}
               </a>
@@ -327,7 +333,7 @@
                 {#if finding.suggested || finding.state === "held"}
                   {@const verb = finding.suggested ? "Review suggestion" : "File issue"}
                   <Button
-                    href={`/sentinel/${finding.fingerprint}#file-issue`}
+                    href={`/inbox/finding/${finding.fingerprint}#solutions`}
                     variant="primary"
                     size="sm"
                     class="whitespace-nowrap"

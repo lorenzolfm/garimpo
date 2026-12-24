@@ -1014,7 +1014,7 @@ async fn at_the_stop_the_worker_takes_no_new_message_and_finishes_what_every_slo
     assert_eq!(ids, [after.to_string()]);
     assert!(!held.contains(&after));
     assert_eq!((rows[0].attempts, rows[0].claimed), (0, false));
-    assert_eq!(listeners(&client).await, 0);
+    until_listening(&client, 0).await;
 }
 
 static LARGE_SIZE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

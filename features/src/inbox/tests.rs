@@ -1,0 +1,380 @@
+const NOW: time::OffsetDateTime = time::macros::datetime!(2026-12-24 12:00 UTC);
+
+fn ago(minutes: i64) -> time::OffsetDateTime {
+    NOW - time::Duration::minutes(minutes)
+}
+
+fn plain(
+    id: crate::inbox::item::ItemId,
+    grade: sentinel::grade::Grade,
+    state: crate::inbox::item::State,
+) -> crate::inbox::item::Item {
+    let goal = match id {
+        crate::inbox::item::ItemId::Finding(_) => crate::inbox::item::Goal::Reliability,
+        crate::inbox::item::ItemId::Insight(_) => crate::inbox::item::Goal::Delivery,
+        crate::inbox::item::ItemId::Suggestion(_) => crate::inbox::item::Goal::Loop {
+            name: "Tests".to_owned(),
+            public_id: "0198b2f0-0000-7000-8000-000000000001".parse().unwrap(),
+        },
+    };
+    crate::inbox::item::Item {
+        id,
+        title: "a title".to_owned(),
+        subject: None,
+        probe: None,
+        project: None,
+        goal,
+        state,
+        note: None,
+        grade,
+        reason: "why.".to_owned(),
+        ruled: sentinel::grade::Graded::new(grade, "why."),
+        choice: None,
+        weight: 0.0,
+        started_at: ago(60),
+        raised_at: ago(60),
+        changed_at: ago(60),
+        issue_url: None,
+        signal: None,
+        repeats: None,
+    }
+}
+
+fn fingerprint(number: u8) -> database::types::sentinel::SentinelFingerprint {
+    format!("{number:016x}").parse().unwrap()
+}
+
+fn finding(
+    number: u8,
+    grade: sentinel::grade::Grade,
+    state: crate::inbox::item::State,
+) -> crate::inbox::item::Item {
+    plain(crate::inbox::item::ItemId::Finding(fingerprint(number)), grade, state)
+}
+
+fn insight(
+    number: i64,
+    grade: sentinel::grade::Grade,
+    state: crate::inbox::item::State,
+) -> crate::inbox::item::Item {
+    plain(crate::inbox::item::ItemId::Insight(number.try_into().unwrap()), grade, state)
+}
+
+fn suggestion(
+    number: u8,
+    grade: sentinel::grade::Grade,
+    state: crate::inbox::item::State,
+) -> crate::inbox::item::Item {
+    let id = format!("0198b2f0-0000-7000-8000-{number:012}").parse().unwrap();
+    plain(crate::inbox::item::ItemId::Suggestion(id), grade, state)
+}
+
+fn restarting(number: u8, subject: &str, minutes: i64) -> crate::inbox::item::Item {
+    let evidence = serde_json::json!({
+        "kind": "metric", "datasource_uid": "mimir", "query": "restarts", "value": 3.0,
+        "comparison": ">", "threshold": 1.0, "labels": [],
+    });
+    let signal = crate::inbox::item::Signal {
+        finding: sentinel::finding::Finding::from_parts(
+            sentinel::fingerprint::Fingerprint::parse(&format!("{number:016x}")).unwrap(),
+            sentinel::config::ProbeName::parse("container-restarts").unwrap(),
+            sentinel::finding::ProbeKind::Metric,
+            sentinel::finding::Subject::from_label(Some(subject)),
+            sentinel::finding::Severity::Warning,
+            "restarted 3 times",
+            None,
+            serde_json::from_value(evidence).unwrap(),
+        ),
+        started_at: ago(minutes),
+    };
+    crate::inbox::item::Item {
+        title: format!("{subject} restarted 3 times"),
+        subject: Some(subject.to_owned()),
+        started_at: ago(minutes),
+        signal: Some(signal),
+        ..finding(number, sentinel::grade::Grade::High, crate::inbox::item::State::Suggested)
+    }
+}
+
+fn query(tray: crate::inbox::item::Tray) -> crate::inbox::view::Query {
+    crate::inbox::view::Query {
+        tray,
+        filter: crate::inbox::view::Filter::default(),
+        grouping: crate::inbox::view::Grouping::Goal,
+        group: None,
+        skip: 0,
+    }
+}
+
+fn ids(rows: &[crate::inbox::view::Row]) -> Vec<crate::inbox::item::ItemId> {
+    rows.iter().map(|row| row.head().id.clone()).collect()
+}
+
+#[test]
+fn the_three_kinds_are_ranked_together() {
+    let critical = sentinel::grade::Grade::Critical;
+    let high = sentinel::grade::Grade::High;
+    let medium = sentinel::grade::Grade::Medium;
+    let suggested = crate::inbox::item::State::Suggested;
+    let wanted = vec![
+        insight(1, critical, crate::inbox::item::State::Held),
+        suggestion(1, high, crate::inbox::item::State::ReadyForReview),
+        crate::inbox::item::Item { started_at: ago(90), ..finding(1, high, suggested) },
+        finding(2, high, suggested),
+        finding(3, high, suggested),
+        crate::inbox::item::Item { weight: 9.0, ..insight(2, high, suggested) },
+        crate::inbox::item::Item {
+            weight: 1.0,
+            started_at: ago(900),
+            ..insight(3, high, suggested)
+        },
+        crate::inbox::item::Item { weight: 9.0, ..suggestion(2, high, suggested) },
+        finding(4, high, crate::inbox::item::State::Held),
+        suggestion(3, high, crate::inbox::item::State::Reflect),
+        finding(5, medium, suggested),
+    ];
+    let ordered: Vec<_> = wanted.iter().map(|item| item.id.clone()).collect();
+    for turn in 0..wanted.len() {
+        let mut items = wanted.clone();
+        items.rotate_left(turn);
+        assert_eq!(ids(&crate::inbox::view::rows(items)), ordered, "{turn}");
+    }
+}
+
+#[test]
+fn what_is_done_shows_the_latest_first() {
+    let critical = sentinel::grade::Grade::Critical;
+    let low = sentinel::grade::Grade::Low;
+    let rows = crate::inbox::view::rows(vec![
+        crate::inbox::item::Item {
+            changed_at: ago(9),
+            ..finding(1, critical, crate::inbox::item::State::Closed)
+        },
+        crate::inbox::item::Item {
+            changed_at: ago(1),
+            ..insight(1, low, crate::inbox::item::State::Dismissed)
+        },
+        crate::inbox::item::Item {
+            changed_at: ago(5),
+            ..suggestion(1, low, crate::inbox::item::State::Resolved)
+        },
+    ]);
+    let kinds: Vec<_> = rows.iter().map(|row| row.head().id.kind()).collect();
+    assert_eq!(
+        kinds,
+        [
+            crate::inbox::item::Kind::Insight,
+            crate::inbox::item::Kind::Suggestion,
+            crate::inbox::item::Kind::Finding
+        ]
+    );
+    assert_eq!(crate::inbox::view::act_now(&rows), Vec::<&crate::inbox::view::Row>::new());
+}
+
+#[test]
+fn critical_rows_are_pinned_oldest_first_and_no_filter_hides_them() {
+    let critical = sentinel::grade::Grade::Critical;
+    let high = sentinel::grade::Grade::High;
+    let rows = crate::inbox::view::rows(vec![
+        finding(1, critical, crate::inbox::item::State::Suggested),
+        crate::inbox::item::Item {
+            started_at: ago(500),
+            ..finding(2, critical, crate::inbox::item::State::Filed)
+        },
+        finding(3, critical, crate::inbox::item::State::Snoozed),
+        finding(4, high, crate::inbox::item::State::Suggested),
+    ]);
+    let mut asked = query(crate::inbox::item::Tray::NeedsYou);
+    let shown = crate::inbox::view::view(&rows, &asked, NOW);
+    assert_eq!((shown.act_now.len(), shown.act_now_total), (2, 2));
+    assert_eq!(shown.act_now[0].started_at, ago(500));
+    assert_eq!(shown.counts.map(|(_, count)| count), [2, 1, 1, 0]);
+    assert_eq!(shown.cards.len(), 1);
+    assert_eq!(shown.cards[0].rows_total, 1, "a pinned row isn't repeated");
+    asked.filter.search = "nothing has this".to_owned();
+    let filtered = crate::inbox::view::view(&rows, &asked, NOW);
+    assert_eq!((filtered.act_now.len(), filtered.cards.len()), (2, 0));
+    assert_eq!(filtered.counts.map(|(_, count)| count), [0; 4]);
+}
+
+#[test]
+fn findings_with_one_cause_are_one_row_that_takes_the_highest_grade() {
+    let mut items =
+        vec![restarting(1, "api", 20), restarting(2, "web", 15), restarting(3, "db", 10)];
+    items[1].grade = sentinel::grade::Grade::Critical;
+    let rows = crate::inbox::view::rows(items.clone());
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].title, "3 services restarting");
+    assert!(rows[0].shares_cause);
+    assert_eq!(rows[0].grade, sentinel::grade::Grade::Critical);
+    assert_eq!(rows[0].started_at, ago(20));
+    assert_eq!(rows[0].members.len(), 3);
+    items[2].state = crate::inbox::item::State::Snoozed;
+    assert_eq!(crate::inbox::view::rows(items.clone()).len(), 3, "another tray isn't merged");
+    items[2].state = crate::inbox::item::State::Suggested;
+    items[2].signal = None;
+    assert_eq!(crate::inbox::view::rows(items).len(), 3, "a finding that stopped isn't merged");
+}
+
+#[test]
+fn an_insight_that_repeats_a_finding_follows_it() {
+    let high = sentinel::grade::Grade::High;
+    let low = sentinel::grade::Grade::Low;
+    let repeats = || crate::inbox::item::Item {
+        repeats: Some(fingerprint(1)),
+        ..insight(1, low, crate::inbox::item::State::Suggested)
+    };
+    let muted = crate::inbox::view::rows(vec![
+        finding(1, high, crate::inbox::item::State::Muted),
+        repeats(),
+    ]);
+    assert_eq!((muted.len(), muted[0].members.len()), (1, 2));
+    assert_eq!(muted[0].tray(), crate::inbox::item::Tray::Done);
+    assert_eq!(muted[0].grade, high);
+    let choice = crate::inbox::item::Choice { grade: low, ruled_then: high };
+    let chosen = crate::inbox::item::Item {
+        choice: Some(choice),
+        ..finding(1, low, crate::inbox::item::State::Held)
+    };
+    let together = crate::inbox::view::rows(vec![chosen, repeats()]);
+    assert!(together[0].members.iter().all(|item| item.choice == Some(choice)));
+    let filed = crate::inbox::item::Item {
+        state: crate::inbox::item::State::Filed,
+        issue_url: Some("https://github.com/acme/web/issues/1".to_owned()),
+        ..repeats()
+    };
+    let apart =
+        crate::inbox::view::rows(vec![finding(1, high, crate::inbox::item::State::Held), filed]);
+    assert_eq!(apart.len(), 2);
+    assert!(apart.iter().all(|row| row.grade == high));
+    assert_eq!(crate::inbox::view::rows(vec![repeats()])[0].grade, low);
+}
+
+#[test]
+fn a_persons_grade_wins_until_the_item_gets_worse() {
+    let low = sentinel::grade::Grade::Low;
+    let medium = sentinel::grade::Grade::Medium;
+    let high = sentinel::grade::Grade::High;
+    let critical = sentinel::grade::Grade::Critical;
+    for (chosen, then, now, wanted, reason) in [
+        (low, high, high, low, "Someone graded it Low. By the rules it's High."),
+        (low, high, medium, low, "Someone graded it Low. By the rules it's Medium."),
+        (low, high, critical, critical, "why. It got worse after someone graded it Low."),
+        (critical, medium, high, critical, "Someone graded it Critical. By the rules it's High."),
+        (high, high, high, high, "why."),
+    ] {
+        let choice = crate::inbox::item::Choice { grade: chosen, ruled_then: then };
+        let graded = choice.apply(&sentinel::grade::Graded::new(now, "why."));
+        assert_eq!((graded.grade, graded.reason.as_str()), (wanted, reason));
+    }
+}
+
+#[test]
+fn filters_look_at_every_member_and_every_word() {
+    let mut items =
+        vec![restarting(1, "api", 20), restarting(2, "web", 15), restarting(3, "db", 10)];
+    items[0].project = Some("elo".to_owned());
+    items[1].project = Some("lune".to_owned());
+    items.push(suggestion(1, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested));
+    let rows = crate::inbox::view::rows(items);
+    let count = |change: &dyn Fn(&mut crate::inbox::view::Filter)| {
+        let mut asked = query(crate::inbox::item::Tray::NeedsYou);
+        change(&mut asked.filter);
+        crate::inbox::view::view(&rows, &asked, NOW).counts[0].1
+    };
+    assert_eq!(count(&|_| {}), 2);
+    assert_eq!(count(&|filter| filter.search = "WEB services".to_owned()), 1);
+    assert_eq!(count(&|filter| filter.search = "web missing".to_owned()), 0);
+    assert_eq!(count(&|filter| filter.search = "tests".to_owned()), 1, "the loop's name");
+    assert_eq!(count(&|filter| filter.project = Some("lune".to_owned())), 1);
+    assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Suggestion)), 1);
+    assert_eq!(count(&|filter| filter.kind = Some(crate::inbox::item::Kind::Insight)), 0);
+    assert_eq!(count(&|filter| filter.grade = Some(sentinel::grade::Grade::High)), 1);
+    assert_eq!(count(&|filter| filter.state = Some(crate::inbox::item::State::Held)), 0);
+}
+
+#[test]
+fn rows_are_in_one_card_by_goal_or_by_project() {
+    let low = sentinel::grade::Grade::Low;
+    let of = |project: &str, mut item: crate::inbox::item::Item| {
+        item.project = Some(project.to_owned());
+        item
+    };
+    let mut items = vec![
+        of("elo", restarting(1, "api", 20)),
+        of("lune", restarting(2, "web", 15)),
+        of("lune", restarting(3, "db", 10)),
+        of("elo", suggestion(1, low, crate::inbox::item::State::Suggested)),
+        of("elo", insight(1, low, crate::inbox::item::State::Measuring)),
+        of("elo", insight(2, low, crate::inbox::item::State::Suggested)),
+        finding(9, low, crate::inbox::item::State::Held),
+    ];
+    items[4].raised_at = ago(60 * 24 * 13);
+    items[5].raised_at = ago(60 * 24 * 14);
+    let rows = crate::inbox::view::rows(items);
+    let mut asked = query(crate::inbox::item::Tray::NeedsYou);
+    let keys = |asked: &crate::inbox::view::Query| {
+        let cards = crate::inbox::view::view(&rows, asked, NOW).cards;
+        cards.iter().map(|card| (card.group.key(), card.rows_total)).collect::<Vec<_>>()
+    };
+    let tests = "loop:0198b2f0-0000-7000-8000-000000000001".to_owned();
+    let goals = [("reliability".to_owned(), 2), ("delivery".to_owned(), 1), (tests, 1)];
+    assert_eq!(keys(&asked), goals);
+    let delivery = &crate::inbox::view::view(&rows, &asked, NOW).cards[1];
+    assert_eq!((delivery.suggested, delivery.in_progress, delivery.ready_for_review), (1, 1, 0));
+    assert_eq!(delivery.new_by_day, [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    asked.grouping = crate::inbox::view::Grouping::Project;
+    let several = (crate::inbox::view::SEVERAL_PROJECTS.to_owned(), 1);
+    let none = (crate::inbox::view::NO_PROJECT.to_owned(), 1);
+    assert_eq!(keys(&asked), [("project:elo".to_owned(), 2), several, none]);
+    asked.tray = crate::inbox::item::Tray::Snoozed;
+    assert_eq!(keys(&asked), []);
+}
+
+#[test]
+fn a_card_shows_three_rows_and_an_open_group_shows_every_page() {
+    let low = sentinel::grade::Grade::Low;
+    let rows: Vec<_> = crate::inbox::view::rows(
+        (1..=230).map(|id| insight(id, low, crate::inbox::item::State::Suggested)).collect(),
+    );
+    let mut asked = query(crate::inbox::item::Tray::NeedsYou);
+    let card = &crate::inbox::view::view(&rows, &asked, NOW).cards[0];
+    assert_eq!((card.rows.len(), card.rows_total), (crate::inbox::view::ROWS_PER_CARD, 230));
+    asked.group = Some("delivery".to_owned());
+    let mut seen = Vec::new();
+    for skip in (0..230).step_by(crate::inbox::view::ROWS_PER_PAGE) {
+        asked.skip = skip;
+        seen.extend(ids(&crate::inbox::view::view(&rows, &asked, NOW).cards[0].rows));
+    }
+    assert_eq!(seen, ids(&rows));
+    asked.skip = 1_000;
+    assert_eq!(crate::inbox::view::view(&rows, &asked, NOW).cards[0].rows, []);
+    asked.group = Some("gone".to_owned());
+    assert_eq!(crate::inbox::view::view(&rows, &asked, NOW).cards, []);
+}
+
+#[test]
+fn one_failed_source_is_named_and_three_are_an_error() {
+    let found = database::Found::Exactly(0);
+    let failed = || Err(database::Error::RowCount { expected: 1..=1, found });
+    let earlier = NOW - time::Duration::seconds(1);
+    let loaded =
+        |items, is_cut, read_at| Ok(crate::inbox::sources::Loaded { items, is_cut, read_at });
+    let items = vec![insight(1, sentinel::grade::Grade::Low, crate::inbox::item::State::Suggested)];
+    let everything = crate::inbox::put_together([
+        (crate::inbox::item::Kind::Finding, failed()),
+        (crate::inbox::item::Kind::Insight, loaded(items, true, NOW)),
+        (crate::inbox::item::Kind::Suggestion, loaded(vec![], false, earlier)),
+    ])
+    .unwrap();
+    assert_eq!(everything.items.len(), 1);
+    assert_eq!(everything.missing, [crate::inbox::item::Kind::Finding]);
+    assert!(everything.is_cut);
+    assert_eq!(everything.read_at, NOW);
+    let nothing = crate::inbox::put_together([
+        (crate::inbox::item::Kind::Finding, failed()),
+        (crate::inbox::item::Kind::Insight, failed()),
+        (crate::inbox::item::Kind::Suggestion, failed()),
+    ]);
+    assert!(nothing.is_err());
+}

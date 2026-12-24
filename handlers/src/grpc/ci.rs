@@ -1162,6 +1162,7 @@ fn proto_project(
         default_branch: (*project.default_branch).to_owned(),
         config_sync_error: None,
         config_sync_error_at: None,
+        hold_bot_pull_requests: project.hold_bot_pull_requests,
     }
 }
 
@@ -1891,6 +1892,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let headroom = parse_worker_headroom_report(request.headroom)?;
         let budget_report =
             parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
+        let build = request
+            .build
+            .map(database::types::WorkerBuild::try_from)
+            .transpose()
+            .map_err(|_| tonic::Status::invalid_argument("invalid worker build"))?;
         if gate.is_some() && request.accepting_work {
             return Err(tonic::Status::invalid_argument(
                 "gated worker must not report accepting_work = true",
@@ -1918,6 +1924,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             gate,
             headroom,
             budget_report,
+            build,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
@@ -5251,45 +5258,21 @@ impl crate::grpc::whole::public::ControlService for ControlGrpc {
             .transpose()?;
         let opener: Option<&dyn features::insights::IssueOpener> =
             self.state.issue_opener.as_deref();
-        match features::insights::handoff_insight_to_github(
+        let outcome = features::insights::handoff_insight_to_github(
             &self.state.database,
             opener,
             insight_id,
             option_index,
         )
         .await
-        .map_err(|error| crate::grpc::database_status(&error))?
-        {
-            features::insights::HandoffInsightOutcome::Filed {
-                insight,
-                issue_number,
-                issue_url,
-            } => Ok(tonic::Response::new(crate::proto::HandoffInsightResponse {
-                insight: Some(proto_insight(&insight)),
-                github_issue_number: u32::try_from(*issue_number)
-                    .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
-                issue_url,
-            })),
-            features::insights::HandoffInsightOutcome::NotFound => {
-                Err(tonic::Status::not_found("insight not found"))
-            },
-            features::insights::HandoffInsightOutcome::NotOpenOrAlreadyFiled => {
-                Err(tonic::Status::failed_precondition(
-                    "insight is not open or already has a linked GitHub issue",
-                ))
-            },
-            features::insights::HandoffInsightOutcome::InvalidOptionIndex => {
-                Err(tonic::Status::invalid_argument("option_index is out of range"))
-            },
-            features::insights::HandoffInsightOutcome::GithubNotConfigured => {
-                Err(tonic::Status::failed_precondition(
-                    "GitHub App is not configured for issue hand-off",
-                ))
-            },
-            features::insights::HandoffInsightOutcome::GithubError(message) => {
-                Err(tonic::Status::unavailable(message))
-            },
-        }
+        .map_err(|error| crate::grpc::database_status(&error))?;
+        let (insight, issue_number, issue_url) = handed_off(outcome)?;
+        Ok(tonic::Response::new(crate::proto::HandoffInsightResponse {
+            insight: Some(proto_insight(&insight)),
+            github_issue_number: u32::try_from(*issue_number)
+                .unwrap_or_else(|_| unreachable!("PositiveInteger fits in u32")),
+            issue_url,
+        }))
     }
 
     async fn dismiss_insight(
@@ -5698,6 +5681,36 @@ fn proto_insight_option_effort(effort: database::types::insights::OptionEffort) 
         database::types::insights::OptionEffort::High => crate::proto::InsightOptionEffort::High,
     };
     value.into()
+}
+
+type HandedOff =
+    (Box<database::queries::insights::Insight>, database::types::PositiveInteger, String);
+
+pub(super) fn handed_off(
+    outcome: features::insights::HandoffInsightOutcome,
+) -> Result<HandedOff, tonic::Status> {
+    match outcome {
+        features::insights::HandoffInsightOutcome::Filed { insight, issue_number, issue_url } => {
+            Ok((insight, issue_number, issue_url))
+        },
+        features::insights::HandoffInsightOutcome::NotFound => {
+            Err(tonic::Status::not_found("insight not found"))
+        },
+        features::insights::HandoffInsightOutcome::NotOpenOrAlreadyFiled => {
+            Err(tonic::Status::failed_precondition(
+                "insight is not open or already has a linked GitHub issue",
+            ))
+        },
+        features::insights::HandoffInsightOutcome::InvalidOptionIndex => {
+            Err(tonic::Status::invalid_argument("option_index is out of range"))
+        },
+        features::insights::HandoffInsightOutcome::GithubNotConfigured => Err(
+            tonic::Status::failed_precondition("GitHub App is not configured for issue hand-off"),
+        ),
+        features::insights::HandoffInsightOutcome::GithubError(message) => {
+            Err(tonic::Status::unavailable(message))
+        },
+    }
 }
 
 fn proto_insight(insight: &database::queries::insights::Insight) -> crate::proto::Insight {

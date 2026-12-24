@@ -3,6 +3,7 @@ pub const BODY_MAX_CHARS: usize = 60_000;
 pub const LABEL_VALUE_SHOWN_MAX_CHARS: usize = 256;
 pub const TITLE_PREFIX: &str = "[sentinel]";
 
+const DIGEST_PROBES_SHOWN: usize = 20;
 const HEX_DIGITS: &[u8; 16] = b"0123456789ABCDEF";
 const TRUNCATED: &str = "\n\n_(evidence truncated)_\n\n";
 
@@ -47,7 +48,8 @@ impl Audience {
         }
     }
 
-    fn clean(self, text: &str) -> String {
+    #[must_use]
+    pub fn clean(self, text: &str) -> String {
         let without_secrets = crate::redact::redact_lines(text);
         match self {
             Self::Private => without_secrets,
@@ -73,6 +75,15 @@ pub fn issue_with_explanation(
     explanation: Option<&crate::explain::Explanation>,
 ) -> IssueDraft {
     let marker = crate::ledger::marker(finding.fingerprint, &finding.probe);
+    if let crate::finding::Evidence::Digest(digest) = &finding.evidence {
+        let mut body = digest_body(digest, context);
+        body.push_str(&footer(finding));
+        return IssueDraft {
+            title: title(finding),
+            body: finish(body, &marker),
+            labels: labels(finding, route),
+        };
+    }
     let mut body = facts(finding, context);
     body.push_str("\n#### What happened\n\n");
     body.push_str(&what_happened(finding, context));
@@ -133,7 +144,7 @@ pub fn regression_comment_with_explanation(
     finish(body, "")
 }
 
-fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
+pub(crate) fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> String {
     let at = when(context.now);
     if context.audience == Audience::PublicUnclaimed {
         return format!(
@@ -178,6 +189,14 @@ fn what_happened(finding: &crate::finding::Finding, context: Context<'_>) -> Str
             crate::finding::TestSignal::Failures { runs, .. } => {
                 format!("At {at}, the last {} runs of {subject} had all failed.", runs.len())
             },
+            crate::finding::TestSignal::Flaky { failures, attempts, .. } => format!(
+                "At {at}, a test or check of {subject} had failed {failures} of {attempts} times \
+                 in {} days without a reason in the code.",
+                crate::flaky::WINDOW.whole_days(),
+            ),
+        },
+        crate::finding::Evidence::Digest(digest) => {
+            format!("At {at}, Sentinel measured itself for {}.", digest.week)
         },
     };
     format!("{text}\n")
@@ -205,7 +224,7 @@ fn details(
     out
 }
 
-const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Something changed at about the time the value crossed the threshold: a deploy, a \
@@ -238,11 +257,24 @@ const fn likely_cause(finding: &crate::finding::Finding) -> &'static str {
             crate::finding::TestSignal::Failures { .. } => {
                 "Each recent run failed, so this is a broken target and not a flaky one."
             },
+            crate::finding::TestSignal::Flaky { proof, .. } => match proof {
+                crate::flaky::Proof::SameCommit => {
+                    "The same commit failed and then passed, so the result depends on something \
+                     other than the code: timing, order, load or the network."
+                },
+                crate::flaky::Proof::UnrelatedChanges => {
+                    "It fails on branches that have nothing in common while others pass, so the \
+                     changes on those branches are probably not the cause."
+                },
+            },
+        },
+        crate::finding::Evidence::Digest(_) => {
+            "The numbers come from what people did with the findings."
         },
     }
 }
 
-const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
+pub(crate) const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
     match &finding.evidence {
         crate::finding::Evidence::Metric(_) => {
             "Find when the value crossed the threshold and undo or fix what changed then. If the \
@@ -269,11 +301,18 @@ const fn suggested_fix(finding: &crate::finding::Finding) -> &'static str {
             crate::finding::TestSignal::Failures { .. } => {
                 "Read the log of the newest run above and fix its first error."
             },
+            crate::finding::TestSignal::Flaky { .. } => {
+                "Compare the log of a failed run above with one that passed. Wait for the event \
+                 instead of a fixed time, and don't share ports, files or rows with other tests. A \
+                 retry only hides it."
+            },
         },
+        crate::finding::Evidence::Digest(_) => "Decide the suggested changes in garimpo.",
     }
 }
 
-fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
+#[must_use]
+pub fn public_title(finding: &crate::finding::Finding, audience: Audience) -> String {
     match audience {
         Audience::Private | Audience::Public => {
             crate::finding::one_line(&audience.clean(&title(finding)), TITLE_MAX_CHARS)
@@ -335,7 +374,9 @@ pub fn explore_links(
                 label: "Open the trace query in Grafana Explore".to_owned(),
                 url: explore_url(grafana, &traces.datasource_uid, &traces.query, from, now),
             }),
-            crate::finding::Evidence::Alert(_) | crate::finding::Evidence::Test { .. } => {},
+            crate::finding::Evidence::Alert(_)
+            | crate::finding::Evidence::Test { .. }
+            | crate::finding::Evidence::Digest(_) => {},
         }
     }
     if let crate::finding::Evidence::Alert(alert) = evidence
@@ -345,6 +386,86 @@ pub fn explore_links(
         links.push(Link { label: "Open the alert rule in Grafana".to_owned(), url: url.clone() });
     }
     links
+}
+
+const INVESTIGATION: &str = "\n#### Investigation\n\nAn agent with read-only tools looked into \
+                             this. garimpo measured each piece of evidence again. The conclusions \
+                             are the agent's.\n\n";
+const FOOTER: &str = "\n<sub>Filed by garimpo sentinel.";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cause {
+    pub title: String,
+    pub summary: String,
+    pub action: String,
+    pub evidence: Vec<String>,
+    pub database_evidence: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Fix {
+    pub title: String,
+    pub brief: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Investigation {
+    pub summary: String,
+    pub causes: Vec<Cause>,
+    pub fix: Option<Fix>,
+}
+
+fn investigation_section(investigation: &Investigation, audience: Audience) -> String {
+    let quoted = |text: &str| fenced(&audience.clean(text), "text");
+    let mut section = format!("{INVESTIGATION}{}", quoted(&investigation.summary));
+    for cause in &investigation.causes {
+        section.push_str("\n**Possible cause**\n\n");
+        section.push_str(&quoted(&format!(
+            "{}\n\n{}\n\nWhat to do: {}",
+            cause.title, cause.summary, cause.action
+        )));
+        let from_database = match audience {
+            Audience::Private => &cause.database_evidence[..],
+            Audience::Public | Audience::PublicUnclaimed => &[],
+        };
+        if !cause.evidence.is_empty() || !from_database.is_empty() {
+            section.push_str("\nEvidence:\n\n");
+        }
+        for evidence in cause.evidence.iter().chain(from_database) {
+            section.push_str("- ");
+            section.push_str(&code(&audience.clean(evidence)));
+            section.push('\n');
+        }
+        if from_database.len() < cause.database_evidence.len() {
+            section.push_str(
+                "\nThis repository is public, so the numbers from the project's database stay in \
+                 garimpo.\n",
+            );
+        }
+    }
+    if let Some(fix) = &investigation.fix {
+        section.push_str("\n**Small fix, ready for an agent to build**\n\n");
+        section.push_str(&quoted(&format!("{}\n\n{}", fix.title, fix.brief)));
+    }
+    section
+}
+
+#[must_use]
+pub fn with_investigation(body: &str, investigation: &Investigation, audience: Audience) -> String {
+    if !audience.explained() {
+        return body.to_owned();
+    }
+    let Some(end) = body.rfind(FOOTER) else {
+        return body.to_owned();
+    };
+    let (before, footer) = body.split_at(end);
+    let before = before.find(INVESTIGATION).map_or(before, |start| &before[..start]);
+    let section = investigation_section(investigation, audience);
+    let full = format!("{before}{section}{footer}");
+    if full.chars().count() > BODY_MAX_CHARS {
+        return body.to_owned();
+    }
+    full
 }
 
 fn triage_section(explanation: &crate::explain::Explanation) -> String {
@@ -421,11 +542,25 @@ fn table_code(text: &str) -> String {
     format!("{fence}{pad}{escaped}{pad}{fence}")
 }
 
+#[must_use]
+pub fn ending(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+    has_marker: bool,
+) -> String {
+    let link = link_to(finding, garimpo_url)
+        .map_or_else(String::new, |link| format!("[{}]({}).", link.label, link.url));
+    let marker = if has_marker {
+        format!("\n{}\n", crate::ledger::marker(finding.fingerprint, &finding.probe))
+    } else {
+        String::new()
+    };
+    let link = if link.is_empty() { link } else { format!("\n{link}\n") };
+    format!("{link}{}{marker}", footer(finding))
+}
+
 fn footer(finding: &crate::finding::Finding) -> String {
-    format!(
-        "\n<sub>Filed by garimpo sentinel. Fingerprint {}.</sub>\n",
-        code(&finding.fingerprint.to_string())
-    )
+    format!("{FOOTER} Fingerprint {}.</sub>\n", code(&finding.fingerprint.to_string()))
 }
 
 fn finish(body: String, marker: &str) -> String {
@@ -483,6 +618,7 @@ fn evidence(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         crate::finding::Evidence::Logs(logs) => log_evidence(logs, context),
         crate::finding::Evidence::Traces(traces) => trace_evidence(traces),
         crate::finding::Evidence::Alert(alert) => return alert_evidence(alert, context),
+        crate::finding::Evidence::Digest(digest) => return digest_body(digest, context),
     };
     context.audience.clean(&shown)
 }
@@ -494,7 +630,7 @@ fn metric_evidence(metric: &crate::finding::MetricEvidence) -> String {
         metric.comparison.as_str(),
         code(&crate::config::format_value(metric.threshold)),
     );
-    out.push_str(&fenced(&metric.query, "promql"));
+    out.push_str(&fenced(&metric.query, metric.language.as_str()));
     out.push_str(&label_list(&metric.labels));
     out
 }
@@ -621,18 +757,24 @@ fn links(finding: &crate::finding::Finding, context: Context<'_>) -> String {
         },
         Audience::PublicUnclaimed => Vec::new(),
     };
-    if let Some(garimpo) = context.garimpo_url {
-        items.push(Link {
-            label: "Open the finding in garimpo".to_owned(),
-            url: format!("{}/sentinel/{}", garimpo.as_str(), finding.fingerprint),
-        });
-    }
+    items.extend(link_to(finding, context.garimpo_url));
     if items.is_empty() {
         return String::new();
     }
     let lines: Vec<String> =
         items.into_iter().map(|link| format!("- [{}]({})", link.label, link.url)).collect();
     format!("\n#### Look closer\n\n{}\n", lines.join("\n"))
+}
+
+pub(crate) fn link_to(
+    finding: &crate::finding::Finding,
+    garimpo_url: Option<&crate::config::GarimpoUrl>,
+) -> Option<Link> {
+    let garimpo = garimpo_url?;
+    Some(Link {
+        label: "Open the finding in garimpo".to_owned(),
+        url: format!("{}/inbox/finding/{}", garimpo.as_str(), finding.fingerprint),
+    })
 }
 
 pub(crate) fn is_safe_url(url: &str) -> bool {
@@ -799,5 +941,107 @@ fn test_evidence(signal: &crate::finding::TestSignal) -> String {
             code(target),
             fenced(&runs.join("\n"), "text")
         ),
+        crate::finding::TestSignal::Flaky {
+            test,
+            check,
+            failures,
+            attempts,
+            commits,
+            runs,
+            ..
+        } => {
+            let name = match test {
+                Some(test) => format!("Test {} in check {}", code(test), code(check)),
+                None => format!("Check {}", code(check)),
+            };
+            format!(
+                "{name} failed {failures} of {attempts} times ({}), on {commits} {}. Newest \
+                 failures first:\n\n{}",
+                percent(f64::from(*failures) / f64::from((*attempts).max(1))),
+                if *commits == 1 { "commit" } else { "commits" },
+                fenced(&runs.join("\n"), "text")
+            )
+        },
     }
+}
+
+#[must_use]
+pub fn percent(ratio: f64) -> String {
+    format!("{:.0}%", ratio * 100.0)
+}
+
+pub(crate) fn digest_body(digest: &crate::learn::Digest, context: Context<'_>) -> String {
+    let card = &digest.scorecard;
+    let total = &card.total;
+    let precision = total.precision().map_or_else(
+        || "not known yet, because nobody has decided a finding".to_owned(),
+        |precision| {
+            let (acted, decided) = (total.acted, total.decided());
+            format!("{} ({acted} acted on, of {decided} decided)", percent(precision))
+        },
+    );
+    let time_to_action = card.minutes_to_action.map_or_else(
+        || "not known yet".to_owned(),
+        |minutes| format!("{} (median)", span(time::Duration::minutes(i64::from(minutes)))),
+    );
+    let fixes = card.fixes;
+    let days = crate::learn::WINDOW.whole_days();
+    let mut out = format!(
+        "What people did with Sentinel's findings in the {days} days up to {}.\n\n| | |\n| --- | \
+         --- |\n| **Raised** | {} |\n| **Precision** | {precision} |\n| **Not planned or muted** \
+         | {} |\n| **Ignored** | {} |\n| **Not decided yet** | {} |\n| **Time to action** | \
+         {time_to_action} |\n| **Fixes** | {} stopped the signal, {} reduced it, {} didn't, {} \
+         too early to tell |\n| **Flaky tests** | {} |\n",
+        when(card.until),
+        total.raised,
+        total.dismissed,
+        total.ignored,
+        total.undecided,
+        fixes.gone,
+        fixes.reduced,
+        fixes.unchanged,
+        fixes.too_early,
+        digest.flaky_tests,
+    );
+    let private = context.audience == Audience::Private;
+    out.push_str("\n#### Top improvements\n\n");
+    if digest.improvements.is_empty() {
+        out.push_str("Sentinel has no change to suggest.\n");
+    }
+    for (index, improvement) in digest.improvements.iter().enumerate() {
+        let text = if private {
+            escape(&context.audience.clean(&improvement.title))
+        } else {
+            improvement.label.clone()
+        };
+        out.push_str(&(index + 1).to_string());
+        out.push_str(". ");
+        out.push_str(&text);
+        out.push('\n');
+    }
+    if private && !card.probes.is_empty() {
+        out.push_str(
+            "\n#### By probe\n\n| Probe | Raised | Acted on | Not planned | Ignored | Precision \
+             |\n| --- | --- | --- | --- | --- | --- |\n",
+        );
+        for score in card.probes.iter().take(DIGEST_PROBES_SHOWN) {
+            let tallies = &score.tallies;
+            let row = format!(
+                "| {} | {} | {} | {} | {} | {} |\n",
+                table_code(&score.probe.to_string()),
+                tallies.raised,
+                tallies.acted,
+                tallies.dismissed,
+                tallies.ignored,
+                tallies.precision().map_or_else(|| "-".to_owned(), percent),
+            );
+            out.push_str(&row);
+        }
+    }
+    if let Some(garimpo) = context.garimpo_url {
+        out.push_str("\nAccept or reject the changes in [garimpo](");
+        out.push_str(garimpo.as_str());
+        out.push_str("/sentinel/learning).\n");
+    }
+    out
 }

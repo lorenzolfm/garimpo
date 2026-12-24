@@ -426,8 +426,8 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(waiting, /Waiting for a deploy worker…/);
     assert.equal(
       (waiting.match(/Waiting for a deploy worker(?=<\/span>)/g) ?? []).length,
-      3,
-      "expected deploy-wait badge in sidebar, mobile selector, and job header",
+      4,
+      "expected deploy-wait badge in action bar, sidebar, mobile selector, and job header",
     );
 
     const replaced = page([build, { ...deploy, state: "skipped", replacedByRunId: "4824" }]);
@@ -436,8 +436,8 @@ describe("run detail master-detail SSR layout", () => {
     assert.match(replaced, /· replaced by #4824/);
     assert.equal(
       (replaced.match(/tracking-tight">Replaced<\/span>/g) ?? []).length,
-      3,
-      "expected Replaced badge in sidebar, mobile selector, and job header",
+      4,
+      "expected Replaced badge in action bar, sidebar, mobile selector, and job header",
     );
     assert.doesNotMatch(replaced, /Skipped/);
     assert.match(replaced, /aria-label="deploy, Replaced, wait /);
@@ -446,16 +446,33 @@ describe("run detail master-detail SSR layout", () => {
     assert.doesNotMatch(queued, /deploy worker/);
     assert.match(queued, /Waiting for a worker…/);
 
+    const gatedReason = "waiting for macbook: root disk at 85%, limit 85%";
     const gated = page([
       build,
       {
         ...deploy,
         name: "ios-build",
-        waitReason: "waiting for macbook: root disk at 85%, limit 85%",
+        waitReason: gatedReason,
       },
     ]);
-    assert.match(gated, /waiting for macbook: root disk at 85%, limit 85%/);
-    assert.match(gated, /Job ios-build is waiting for a worker/);
+    assert.equal(
+      gated.split(gatedReason).length - 1,
+      1,
+      "waitReason should appear exactly once in the selected job header",
+    );
+    assert.match(gated, /Job ios-build is waiting for a gated worker/);
+    assert.match(gated, /Waiting for gated worker/);
+    assert.match(gated, /Waiting for a worker…/);
+
+    const heldReason = "held from macbook for 4 more min after it was shed (owner active)";
+    const held = page([{ ...deploy, name: "ios-build", waitReason: heldReason }]);
+    assert.match(held, /Job ios-build is held from a worker/);
+    assert.equal(held.split(heldReason).length - 1, 1);
+
+    const releasedReason = "released by macbook: owner active";
+    const released = page([{ ...deploy, name: "ios-build", waitReason: releasedReason }]);
+    assert.match(released, /Job ios-build was released back to the queue/);
+    assert.equal(released.split(releasedReason).length - 1, 1);
 
     const busy = "no able worker has 6.0 GiB and 2.0 cores free";
     const shared = page([
@@ -463,10 +480,11 @@ describe("run detail master-detail SSR layout", () => {
       { ...deploy, id: "303", name: "clippy", waitReason: busy },
     ]);
     assert.match(shared, /2 queued jobs are waiting for a worker/);
-    assert.match(shared, /deploy, clippy:/);
+    assert.match(shared, /deploy, clippy/);
+    assert.equal(shared.split(busy).length - 1, 1);
 
     const placement = "best score: 11.2 job slots; next is desktop with 3.4 job slots";
-    assert.match(page([{ ...build, placement }]), /placement:[^]*best score: 11\.2 job slots/);
+    assert.match(page([{ ...build, placement }]), /Placement:[^]*best score: 11\.2 job slots/);
 
     const networkNote = /This job failed only on a network fetch/;
     assert.match(page([{ ...build, state: "worker_lost", networkFailure: true }]), networkNote);
@@ -722,8 +740,19 @@ describe("run detail master-detail SSR layout", () => {
         form: null,
       },
     });
-    assert.match(body, /1\.5 GiB peak · cpu 1m 10s · 2\.0c · wall 35\.0s/);
-    assert.match(body, /2\.0 GiB · 2\.5c \(p90 of 12\)/);
+    assert.match(body, /1\.5 GiB peak memory, 2\.0 cores/);
+    assert.match(body, /2\.0 GiB memory, 2\.5 cores/);
+    assert.match(body, /aria-expanded="false"[^>]*aria-controls="selected-job-resource-details"/);
+    assert.match(body, /Resource details/);
+    assert.match(
+      body,
+      new RegExp(
+        'id="selected-job-resource-details"[^>]*hidden[\\s\\S]*' +
+          "1\\.5 GiB peak memory, 2\\.0 cores, 1m 10s CPU time, 35\\.0s wall time",
+      ),
+    );
+    assert.match(body, /2\.0 GiB memory, 2\.5 cores \(90th percentile from 12 runs\)/);
+    assert.doesNotMatch(body, /mem unknown|cpu unknown|cores unknown|p90 of 12/);
 
     const rounded = runsLib.formatJobMeasuredSize({
       peakMemoryMib: 512,
@@ -731,6 +760,23 @@ describe("run detail master-detail SSR layout", () => {
       cpuCoresMillicores: 1000,
       wallTimeMs: "59960",
     });
-    assert.equal(rounded, "512 MiB peak · cpu 2m 0s · 1.0c · wall 1m 0s");
+    assert.equal(rounded, "512 MiB peak memory, 1.0 core, 2m 0s CPU time, 1m 0s wall time");
+
+    const partial = runsLib.formatJobMeasuredSize({
+      peakMemoryMib: 512,
+      cpuTimeMs: null,
+      cpuCoresMillicores: null,
+      wallTimeMs: null,
+    });
+    assert.equal(partial, "512 MiB peak memory");
+    assert.equal(
+      runsLib.formatJobMeasuredSize({
+        peakMemoryMib: null,
+        cpuTimeMs: null,
+        cpuCoresMillicores: null,
+        wallTimeMs: null,
+      }),
+      null,
+    );
   });
 });

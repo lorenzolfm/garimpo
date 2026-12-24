@@ -23,7 +23,7 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
                 ("container", "garimpo-web"),
                 ("reason", "ImagePullBackOff"),
             ]),
-            1.0,
+            30.0,
         ),
         sentinel::sources::Sample::new(
             labels(&[
@@ -32,7 +32,7 @@ fn stuck_findings(config: &sentinel::config::Config) -> Vec<sentinel::finding::F
                 ("container", "garimpo"),
                 ("reason", "ContainerCreating"),
             ]),
-            1.0,
+            30.0,
         ),
         sentinel::sources::Sample::new(
             labels(&[
@@ -119,7 +119,7 @@ fn metric_breaches_become_findings_with_label_titles() {
     let found = stuck_findings(&config);
     assert_eq!(found.len(), 2);
     assert_eq!(found[0].subject().as_str(), "garimpo-web");
-    assert_eq!(found[0].title(), "stuck in ImagePullBackOff for at least 30 minutes");
+    assert_eq!(found[0].title(), "stuck in ImagePullBackOff for 30 of the last 30 minutes");
     assert_eq!(found[0].kind(), sentinel::finding::ProbeKind::Metric);
     assert_ne!(found[0].fingerprint(), found[1].fingerprint());
 }
@@ -226,18 +226,18 @@ fn a_log_finding_carries_templates_and_both_queries() {
     };
     assert_eq!(logs.templates()[0].count(), 2);
     let selector = r#"{namespace="default"}"#;
-    let levels = r#"| detected_level=~"error|critical|fatal""#;
+    let filter = r#"!= "opentelemetry_sdk" | detected_level=~"error|critical|fatal""#;
     assert_eq!(
         logs.lines_query(),
-        format!(r#"{{namespace="default", service_name="atlas"}} {levels}"#)
+        format!(r#"{{namespace="default", service_name="atlas"}} {filter}"#)
     );
     assert_eq!(
         logs.volume_query(),
-        format!("sum by (service_name) (count_over_time({selector} {levels} [60m]))")
+        format!("sum by (service_name) (count_over_time({selector} {filter} [60m]))")
     );
     assert_eq!(
         sentinel::detect::log_volume_query(probe, true),
-        format!("sum by (service_name) (count_over_time({selector} {levels} [60m] offset 24h))")
+        format!("sum by (service_name) (count_over_time({selector} {filter} [60m] offset 24h))")
     );
 }
 
@@ -246,7 +246,7 @@ fn alerts_respect_state_age_and_severity_labels() {
     let config = config().unwrap();
     let body = br#"[
       {"labels":{"alertname":"young","severity":"critical"},"annotations":{},
-       "startsAt":"2026-12-13T00:20:00Z","status":{"state":"active"}},
+       "startsAt":"2026-12-13T00:26:00Z","status":{"state":"active"}},
       {"labels":{"alertname":"silenced"},"annotations":{},
        "startsAt":"2026-12-12T00:00:00Z","status":{"state":"suppressed"}},
       {"labels":{"alertname":"old","severity":"critical","app":"elo"},"annotations":{},
@@ -404,7 +404,7 @@ fn a_rendered_issue_carries_title_labels_links_and_a_parseable_marker() {
     );
     assert_eq!(
         draft.title,
-        "[sentinel] garimpo-web: stuck in ImagePullBackOff for at least 30 minutes"
+        "[sentinel] garimpo-web: stuck in ImagePullBackOff for 30 of the last 30 minutes"
     );
     assert_eq!(draft.labels, ["sentinel", "sentinel:warning", "sentinel:metric", "ops"]);
     assert!(draft.body.contains("https://grafana.lorenzo.sh/explore?schemaVersion=1"));
@@ -625,7 +625,7 @@ title = "load is {value}"
     };
     let route = config.route_for(finding.subject());
     let draft = sentinel::render::issue(&finding, route, context);
-    let link = format!("https://garimpo.example/sentinel/{}", finding.fingerprint());
+    let link = format!("https://garimpo.example/inbox/finding/{}", finding.fingerprint());
     for text in [
         draft.title,
         draft.body.clone(),

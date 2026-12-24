@@ -355,7 +355,12 @@
   </svg>
 {/snippet}
 
-<SurfaceCard as="section" padding="sm" ariaLabelledby={headingId} class="min-w-0 wrap-anywhere">
+<SurfaceCard
+  as="section"
+  padding="sm"
+  ariaLabelledby={headingId}
+  class="always-dark min-w-0 wrap-anywhere"
+>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <div class="flex min-w-0 flex-col gap-3" onkeydown={handleCardKeydown}>
     <div class="flex flex-wrap items-start justify-between gap-2">
