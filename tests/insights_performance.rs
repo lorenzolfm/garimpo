@@ -1435,6 +1435,17 @@ struct RecordingIssueOpener {
 }
 
 impl features::insights::IssueOpener for RecordingIssueOpener {
+    fn answer_issue<'a>(
+        &'a self,
+        _: &'a database::types::GithubLogin,
+        _: &'a database::types::GithubRepoName,
+        _: Option<database::types::PositiveBigint>,
+        issue_number: database::types::PositiveInteger,
+        _: features::insights::IssueAnswer<'a>,
+    ) -> features::insights::Answering<'a> {
+        unreachable!("nothing answers issue #{} here", *issue_number)
+    }
+
     fn open_issue<'a>(
         &'a self,
         owner: &'a database::types::GithubLogin,

@@ -15,10 +15,10 @@ pub struct Loaded {
     pub read_at: time::OffsetDateTime,
 }
 
-pub(super) struct Projects(Vec<database::queries::inbox::ProjectName>);
+pub(crate) struct Projects(Vec<database::queries::inbox::ProjectName>);
 
 impl Projects {
-    pub(super) async fn load(
+    pub(crate) async fn load(
         connection: &mut database::ReadConnection<'_>,
     ) -> Result<Self, database::Error> {
         Ok(Self(database::queries::inbox::projects(connection).await?))
@@ -42,7 +42,7 @@ impl Projects {
             .map(|project| project.slug.as_str().to_owned())
     }
 
-    pub(super) fn id_of_repo(&self, repo: &str) -> Option<database::types::ProjectId> {
+    pub(crate) fn id_of_repo(&self, repo: &str) -> Option<database::types::ProjectId> {
         let slug = self.of_repo(repo)?;
         self.0.iter().find(|project| project.slug.as_str() == slug).map(|project| project.id)
     }
@@ -155,7 +155,13 @@ fn note_of_finding(
         },
         crate::inbox::item::State::Closed if row.state == refused => Some("not planned".to_owned()),
         crate::inbox::item::State::Closed => Some("completed".to_owned()),
-        crate::inbox::item::State::ReadyForReview
+        crate::inbox::item::State::GotWorse
+        | crate::inbox::item::State::NotFixed
+        | crate::inbox::item::State::CheckNow
+        | crate::inbox::item::State::CantTell
+        | crate::inbox::item::State::Verifying
+        | crate::inbox::item::State::Fixed
+        | crate::inbox::item::State::ReadyForReview
         | crate::inbox::item::State::Suggested
         | crate::inbox::item::State::Reflect
         | crate::inbox::item::State::Filing
@@ -258,10 +264,18 @@ pub(super) async fn finding_items(
         .await?,
         now: connection.now().get(),
     };
+    let checked =
+        crate::fixes::view::Checked::load(connection, database::queries::inbox::Kind::Finding)
+            .await?;
     Ok(rows
         .into_iter()
         .filter_map(|row| match crate::sentinel::reconstruct_finding(&row) {
-            Ok(finding) => Some(item_of_finding(&row, finding, &around)),
+            Ok(finding) => {
+                let mut item = item_of_finding(&row, finding, &around);
+                let id = database::queries::inbox::Item::Finding(row.fingerprint.clone());
+                checked.apply(&mut item, &id, row.last_seen);
+                Some(item)
+            },
             Err(error) => {
                 let fingerprint = row.fingerprint.as_str();
                 tracing::error!(fingerprint, %error, "the inbox can't show a stored finding");
@@ -399,6 +413,7 @@ pub(super) async fn insight_items(
     let projects = Projects::load(connection).await?;
     let kind = database::queries::inbox::Kind::Insight;
     let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
     Ok(insights
         .into_iter()
         .map(|insight| {
@@ -438,6 +453,7 @@ pub(super) async fn insight_items(
                     .and_then(|fingerprint| repeated_finding(fingerprint.as_str())),
             };
             item.grade_by(ruled);
+            checked.apply(&mut item, &id, insight.created_at);
             item
         })
         .collect())
@@ -523,6 +539,7 @@ pub(super) async fn suggestion_items(
     let measured = database::queries::inbox::measured_suggestions(connection, &ids).await?;
     let kind = database::queries::inbox::Kind::Suggestion;
     let regrades = database::queries::inbox::last_regrades(connection, kind).await?;
+    let checked = crate::fixes::view::Checked::load(connection, kind).await?;
     Ok(rows
         .into_iter()
         .map(|listed| {
@@ -563,6 +580,9 @@ pub(super) async fn suggestion_items(
                 repeats: None,
             };
             item.grade_by(ruled);
+            let answered_at =
+                suggestion.outcome.map_or(suggestion.created_at, |_| suggestion.state_changed_at);
+            checked.apply(&mut item, &id, answered_at);
             item
         })
         .collect())

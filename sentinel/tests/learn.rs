@@ -75,6 +75,7 @@ fn past(number: u32) -> sentinel::learn::Past {
         present: true,
         seen_before_fix: 0,
         seen_after_fix: 0,
+        checked: None,
     }
 }
 

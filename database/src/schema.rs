@@ -242,6 +242,26 @@ pub mod sql_types {
     pub struct EvidenceMeasure;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "fix_event_kind"))]
+    pub struct FixEventKind;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "fix_read_outcome"))]
+    pub struct FixReadOutcome;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "fix_stage"))]
+    pub struct FixStage;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "fix_verdict"))]
+    pub struct FixVerdict;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "fix_watch_state"))]
+    pub struct FixWatchState;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "git_commit"))]
     pub struct GitCommit;
 
@@ -402,6 +422,10 @@ pub mod sql_types {
     pub struct McpTokenScope;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "metric_goal"))]
+    pub struct MetricGoal;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "minute_of_day"))]
     pub struct MinuteOfDay;
 
@@ -552,6 +576,10 @@ pub mod sql_types {
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "run_trigger_event"))]
     pub struct RunTriggerEvent;
+
+    #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
+    #[diesel(postgres_type(name = "running_version"))]
+    pub struct RunningVersion;
 
     #[derive(diesel::query_builder::QueryId, diesel::sql_types::SqlType)]
     #[diesel(postgres_type(name = "schedule_duration_seconds"))]
@@ -1326,6 +1354,84 @@ diesel::table! {
 
 diesel::table! {
     use diesel::sql_types::*;
+    use super::sql_types::FixEventKind;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::RunningVersion;
+    use super::sql_types::FixVerdict;
+
+    fix_events (id) {
+        id -> Int8,
+        watch_id -> Int8,
+        kind -> FixEventKind,
+        at -> Timestamptz,
+        note -> Nullable<NonEmptyText>,
+        version -> Nullable<RunningVersion>,
+        verdict -> Nullable<FixVerdict>,
+        admin_user_id -> Nullable<Int4>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::FixStage;
+    use super::sql_types::FixReadOutcome;
+    use super::sql_types::NonEmptyText;
+
+    fix_readings (watch_id, round, stage, position) {
+        watch_id -> Int8,
+        round -> NonNegativeSmallint,
+        stage -> FixStage,
+        position -> NonNegativeSmallint,
+        outcome -> FixReadOutcome,
+        value -> Nullable<Float8>,
+        note -> Nullable<NonEmptyText>,
+        read_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
+    use super::sql_types::Uuidv7;
+    use super::sql_types::SentinelFingerprint;
+    use super::sql_types::NonEmptyText;
+    use super::sql_types::FixWatchState;
+    use super::sql_types::PositiveInteger;
+    use super::sql_types::GitCommit;
+    use super::sql_types::NonNegativeSmallint;
+    use super::sql_types::RunningVersion;
+    use super::sql_types::FixVerdict;
+
+    fix_watches (id) {
+        id -> Int8,
+        public_id -> Uuidv7,
+        finding_fingerprint -> Nullable<SentinelFingerprint>,
+        insight_id -> Nullable<Int8>,
+        suggestion_id -> Nullable<Int8>,
+        solution -> Nullable<NonEmptyText>,
+        plan_json -> Jsonb,
+        started_at -> Timestamptz,
+        admin_user_id -> Nullable<Int4>,
+        state -> FixWatchState,
+        next_look_at -> Timestamptz,
+        asked_at -> Nullable<Timestamptz>,
+        stuck_reason -> Nullable<NonEmptyText>,
+        pull_request_number -> Nullable<PositiveInteger>,
+        merge_commit -> Nullable<GitCommit>,
+        merged_at -> Nullable<Timestamptz>,
+        round -> NonNegativeSmallint,
+        deployed_at -> Nullable<Timestamptz>,
+        deployed_version -> Nullable<RunningVersion>,
+        verdict -> Nullable<FixVerdict>,
+        verdict_reason -> Nullable<NonEmptyText>,
+        judged_at -> Nullable<Timestamptz>,
+        overruled_verdict -> Nullable<FixVerdict>,
+        overruled_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    use diesel::sql_types::*;
     use super::sql_types::PositiveInteger;
 
     github_pr_human_pushes (project_id, pr_number) {
@@ -1523,12 +1629,13 @@ diesel::table! {
     integration_reads (id) {
         id -> Int8,
         public_id -> Uuidv7,
-        token_id -> Int8,
+        token_id -> Nullable<Int8>,
         project_id -> Int8,
         kind -> IntegrationKind,
         saved_query -> Nullable<SentinelProbeName>,
         request -> IntegrationRequest,
         asked_at -> Timestamptz,
+        fix_watch_id -> Nullable<Int8>,
     }
 }
 
@@ -2683,6 +2790,7 @@ diesel::table! {
     use super::sql_types::SignalQueryText;
     use super::sql_types::EvidenceMeasure;
     use super::sql_types::AnalystSeries;
+    use super::sql_types::MetricGoal;
 
     suggestion_signals (suggestion_id, position) {
         suggestion_id -> Int8,
@@ -2698,6 +2806,7 @@ diesel::table! {
         cited_value -> Float8,
         observed_value -> Float8,
         points_json -> Jsonb,
+        goal -> Nullable<MetricGoal>,
     }
 }
 
@@ -2887,6 +2996,13 @@ diesel::joinable!(design_comments -> design_pages (suggestion_id));
 diesel::joinable!(design_pages -> suggestions (suggestion_id));
 diesel::joinable!(design_screens -> design_pages (suggestion_id));
 diesel::joinable!(design_versions -> design_pages (suggestion_id));
+diesel::joinable!(fix_events -> admin_users (admin_user_id));
+diesel::joinable!(fix_events -> fix_watches (watch_id));
+diesel::joinable!(fix_readings -> fix_watches (watch_id));
+diesel::joinable!(fix_watches -> admin_users (admin_user_id));
+diesel::joinable!(fix_watches -> insights (insight_id));
+diesel::joinable!(fix_watches -> sentinel_findings (finding_fingerprint));
+diesel::joinable!(fix_watches -> suggestions (suggestion_id));
 diesel::joinable!(github_pr_human_pushes -> projects (project_id));
 diesel::joinable!(github_ref_heads -> projects (project_id));
 diesel::joinable!(github_run_refs -> runs (run_id));
@@ -2902,6 +3018,7 @@ diesel::joinable!(inbox_regrades -> sentinel_findings (finding_fingerprint));
 diesel::joinable!(inbox_regrades -> suggestions (suggestion_id));
 diesel::joinable!(insights -> projects (project_id));
 diesel::joinable!(integration_read_outcomes -> integration_reads (read_id));
+diesel::joinable!(integration_reads -> fix_watches (fix_watch_id));
 diesel::joinable!(issue_pull_requests -> projects (project_id));
 diesel::joinable!(job_artifact_payloads -> job_artifacts (artifact_id));
 diesel::joinable!(job_artifacts -> jobs (job_id));

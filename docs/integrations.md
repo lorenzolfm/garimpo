@@ -87,7 +87,9 @@ The file never holds a secret, only the path of the file that does. An unknown k
 
 Reads per day count over the last 24 hours, for the project and not for each analysis. A read that
 was refused by the source or failed counts too. When garimpo verifies an insight it runs the cited
-query again. That is logged and counted, but a spent budget doesn't stop it. Grafana queries keep
+query again. That is logged and counted, but a spent budget doesn't stop it. A
+[check of a fix](design/009-loops.md#did-the-fix-work) counts too, and does stop at a spent budget: it
+then says "not read". Grafana queries keep
 their [own bounds](observability.md#analyst-queries).
 
 An answer also has at most 32 columns, 256 characters per value and 64 KiB in total.
@@ -247,7 +249,9 @@ threshold = 0.01
 `op` is `>`, `>=`, `<` or `<=`. `logql` is a pipeline without a stream selector. garimpo adds the
 project's scope to PromQL and LogQL, as it does for `query_metrics` and `query_logs`.
 
-The analyst runs one by name with `run_saved_query`. garimpo doesn't run them on a schedule.
+The analyst runs one by name with `run_saved_query`. garimpo doesn't run them on a schedule. A
+[check of a fix](design/009-loops.md#did-the-fix-work) can name a `sql` one, and then reads how many
+rows breach the threshold.
 
 ### Test Them
 
@@ -301,10 +305,11 @@ kept for 90 days and can't be changed. They hold the query or the path, never th
 queries are in `signal_queries`.
 
 ```sql
-SELECT r.asked_at, t.name AS who, p.slug AS project, r.kind, r.saved_query, r.request,
+SELECT r.asked_at, coalesce(t.name, 'check of a fix') AS who, p.slug AS project, r.kind,
+       r.saved_query, r.request,
        coalesce(o.outcome::text, 'interrupted') AS outcome, o.items, o.bytes, o.elapsed_ms, o.cost
   FROM integration_reads r
-  JOIN mcp_tokens t ON t.id = r.token_id
+  LEFT JOIN mcp_tokens t ON t.id = r.token_id
   JOIN projects p ON p.id = r.project_id
   LEFT JOIN integration_read_outcomes o ON o.read_id = r.id
  ORDER BY r.id DESC

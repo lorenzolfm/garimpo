@@ -1,5 +1,6 @@
 pub mod budget;
 pub mod cause;
+pub mod check;
 pub mod config;
 pub mod detect;
 pub mod explain;

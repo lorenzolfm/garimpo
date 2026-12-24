@@ -25,6 +25,7 @@ pub mod crons;
 pub mod data_sources;
 pub mod delivery;
 pub mod designs;
+pub mod fixes;
 pub mod fuzz;
 pub mod github_webhook_deliveries;
 pub mod inbox;

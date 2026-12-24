@@ -530,6 +530,7 @@ async fn an_idle_server_exports_no_spans_or_logs() {
     let keys = [
         "artifact-retention",
         "batch-scheduler-tick",
+        "check-fixes",
         "ci-schedule-tick",
         "enqueue-analyses",
         "expire-passkey-challenges",
