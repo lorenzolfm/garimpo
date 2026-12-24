@@ -321,7 +321,11 @@ pub fn footer(suggestion: database::types::Uuidv7, base_url: Option<&str>) -> St
     let id = *suggestion;
     let origin = base_url.map_or_else(
         || format!("Started by a person from garimpo suggestion `{id}`."),
-        |base| format!("Started by a person from [a garimpo suggestion]({base}/suggestions/{id})."),
+        |base| {
+            format!(
+                "Started by a person from [a garimpo suggestion]({base}/inbox/suggestion/{id})."
+            )
+        },
     );
     format!("---\n\n{origin}\n\n<!-- garimpo-suggestion: {id} -->")
 }
@@ -358,7 +362,7 @@ mod tests {
         let marker = "<!-- garimpo-suggestion: 0198b2f0-0000-7000-8000-000000000001 -->";
         assert!(super::footer(id, None).ends_with(marker));
         let linked = super::footer(id, Some("https://garimpo.test"));
-        assert!(linked.contains("(https://garimpo.test/suggestions/0198b2f0-"));
+        assert!(linked.contains("(https://garimpo.test/inbox/suggestion/0198b2f0-"));
         assert!(linked.ends_with(marker));
     }
 }

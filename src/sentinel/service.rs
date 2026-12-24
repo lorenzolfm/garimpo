@@ -1,8 +1,8 @@
 const MODEL_CONCURRENCY_MAX: usize = 4;
-const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(2);
+const SWEEP_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(4);
 
 const _: () = assert!(MODEL_CONCURRENCY_MAX > 0);
-const _: () = assert!(!SWEEP_TIMEOUT.is_zero());
+const _: () = assert!(SWEEP_TIMEOUT.as_secs() >= 2 * crate::sentinel::model::TIMEOUT.as_secs());
 
 pub struct SentinelRuntime {
     configured: Option<Configured>,
@@ -229,7 +229,7 @@ impl Planner<'_> {
             active_items.push(features::sentinel::PlannedActiveItem {
                 finding: item.finding.clone(),
                 decision,
-                explained: explanation.is_some(),
+                explanation: explanation.map(Box::new),
             });
         }
 
@@ -286,7 +286,7 @@ impl Planner<'_> {
         now: time::OffsetDateTime,
     ) -> Vec<Option<sentinel::explain::Explanation>> {
         let nothing = vec![None; plan.items().len()];
-        let wanted: Vec<Option<(sentinel::explain::PlannedAction, sentinel::render::Audience)>> =
+        let wanted: Vec<Option<(sentinel::explain::PlannedAction, sentinel::render::Context<'_>)>> =
             plan.items()
                 .iter()
                 .map(|item| {
@@ -306,8 +306,14 @@ impl Planner<'_> {
                         sentinel::triage::Decision::Keep { .. }
                         | sentinel::triage::Decision::Held(_) => return None,
                     };
-                    let audience = self.config.audience(item.finding, repo, visibilities.of(repo));
-                    audience.explained().then_some((action, audience))
+                    let context = features::sentinel::suggestions::render_context(
+                        &self.config,
+                        item.finding,
+                        repo,
+                        visibilities,
+                        now,
+                    );
+                    context.audience.explained().then_some((action, context))
                 })
                 .collect();
         let Some(model) = self.configured.model.as_ref() else {
@@ -327,7 +333,7 @@ impl Planner<'_> {
         let private = wanted
             .iter()
             .flatten()
-            .any(|(_, audience)| *audience == sentinel::render::Audience::Private);
+            .any(|(_, context)| context.audience == sentinel::render::Audience::Private);
         let everything = match self.configured.mcp.as_ref().filter(|_| private) {
             Some(mcp) => {
                 let (gathered, warnings) = mcp.gather_context().await;
@@ -345,11 +351,11 @@ impl Planner<'_> {
         {
             let mut budget = self.configured.model_budget.lock().await;
             for (item, wanted) in plan.items().iter().zip(wanted) {
-                let Some((action, audience)) = wanted.filter(|_| budget.try_reserve(now)) else {
+                let Some((action, context)) = wanted.filter(|_| budget.try_reserve(now)) else {
                     slots.push(false);
                     continue;
                 };
-                let mcp_context = if audience == sentinel::render::Audience::Private {
+                let mcp_context = if context.audience == sentinel::render::Audience::Private {
                     &everything
                 } else {
                     &nothing_else
@@ -357,9 +363,7 @@ impl Planner<'_> {
                 packets.push(sentinel::explain::EvidencePacket::build(
                     item.finding,
                     action,
-                    self.config.policy().grafana_url(),
-                    self.config.policy().garimpo_url(),
-                    now,
+                    context,
                     mcp_context,
                 ));
                 slots.push(true);
@@ -648,7 +652,7 @@ fn plan_without_github(
                     hold: sentinel::triage::Hold::NoGithub,
                     entry: None,
                 },
-                explained: false,
+                explanation: None,
             })
             .collect(),
         quiet_items: Vec::new(),

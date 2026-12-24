@@ -86,6 +86,7 @@ pub struct Analysis {
     pub tour: crate::types::loops::Tour,
     pub fix_title: Option<crate::types::insights::InsightTitle>,
     pub fix_brief: Option<crate::types::analyses::AnalystProse>,
+    pub solutions_json: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -742,9 +743,13 @@ pub async fn complete(
     verified: &Analysis,
     summary: &crate::types::analyses::AnalystProse,
     fix: Option<&Fix>,
+    solutions: Option<&serde_json::Value>,
 ) -> Result<(), crate::Error> {
     assert_eq!(verified.state, crate::types::analyses::AnalysisState::Verifying);
-    assert!(fix.is_none() || verified.finding_fingerprint.is_some());
+    assert!(
+        (fix.is_none() && solutions.is_none()) || verified.finding_fingerprint.is_some(),
+        "only an explanation of a finding says how to fix it"
+    );
     let now = connection.now().get();
     diesel::update(
         crate::schema::analyses::table.filter(crate::schema::analyses::id.eq(verified.id)),
@@ -757,6 +762,7 @@ pub async fn complete(
         crate::schema::analyses::summary.eq(Some(summary)),
         crate::schema::analyses::fix_title.eq(fix.map(|fix| &fix.title)),
         crate::schema::analyses::fix_brief.eq(fix.map(|fix| &fix.brief)),
+        crate::schema::analyses::solutions_json.eq(solutions),
         crate::schema::analyses::finished_at.eq(Some(now)),
     ))
     .execute_one(connection)

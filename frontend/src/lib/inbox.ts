@@ -187,22 +187,12 @@ export function labelIn<Id extends string>(
 }
 
 export function itemHref(item: Pick<InboxMemberView, "kind" | "id">): string {
-  switch (item.kind) {
-    case "finding":
-      return `/sentinel/${item.id}`;
-    case "insight":
-      return `/insights?focus=${item.id}`;
-    case "suggestion":
-      return `/suggestions/${item.id}`;
-  }
+  return `/inbox/${item.kind}/${encodeURIComponent(item.id)}`;
 }
 
 export function startHref(item: Pick<InboxMemberView, "kind" | "id" | "state">): string | null {
-  if (item.kind === "finding") {
-    const canFile = item.state === "suggested" || item.state === "held";
-    return canFile ? `${itemHref(item)}#file-issue` : null;
-  }
-  return item.state === "suggested" ? itemHref(item) : null;
+  const canStart = item.state === "suggested" || (item.kind === "finding" && item.state === "held");
+  return canStart ? `${itemHref(item)}#solutions` : null;
 }
 
 export function stateText(item: Pick<InboxMemberView, "state" | "note">): string {

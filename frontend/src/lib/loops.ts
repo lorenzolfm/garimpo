@@ -403,7 +403,12 @@ export interface ChartPointView {
   value: number;
 }
 
-export function chartOf(points: readonly ChartPointView[], width: number, height: number) {
+export function chartOf(
+  points: readonly ChartPointView[],
+  width: number,
+  height: number,
+  line: number | null = null,
+) {
   if (points.length < 2) {
     return null;
   }
@@ -412,8 +417,9 @@ export function chartOf(points: readonly ChartPointView[], width: number, height
   const [first, last] = [times[0], times[times.length - 1]];
   const steps = times.slice(1).map((time, index) => time - times[index]);
   const usual = [...steps].sort((one, other) => one - other)[Math.floor(steps.length / 2)];
-  const low = Math.min(0, ...values);
-  const high = Math.max(0, ...values);
+  const shown = line === null ? values : [...values, line];
+  const low = Math.min(0, ...shown);
+  const high = Math.max(0, ...shown);
   const span = high - low || 1;
   const placed = points.map((point, index) => ({
     ...point,
@@ -426,7 +432,8 @@ export function chartOf(points: readonly ChartPointView[], width: number, height
       return `${isGap ? "M" : "L"}${x.toFixed(1)} ${y.toFixed(1)}`;
     })
     .join("");
-  return { placed, path, low, high, zeroY: height + (low / span) * height };
+  const lineY = line === null ? null : height - ((line - low) / span) * height;
+  return { placed, path, low, high, zeroY: height + (low / span) * height, lineY };
 }
 
 type Tone = "ok" | "error" | "warning" | "info" | "neutral";

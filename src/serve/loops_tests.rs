@@ -194,11 +194,12 @@ impl Bench {
         let draft =
             features::loops::brief::Draft::parse(&chosen.issue_title, &chosen.issue_body).unwrap();
         let id = id.parse().unwrap();
-        let starting = features::loops::start(self.pool(), Some(opener), id, option, None, &draft);
+        let starting =
+            features::loops::start(self.pool(), Some(opener), id, option, None, &draft, None);
         database::within(database::Budget::of(2), starting).await.unwrap()
     }
 
-    async fn track(&self, tracker: &FakeTracker) -> features::loops::Tracked {
+    pub(super) async fn track(&self, tracker: &FakeTracker) -> features::loops::Tracked {
         let tracking = features::loops::track(self.pool(), tracker);
         let budget = database::Budget::of(features::loops::TRACK_TRANSACTIONS_MAX);
         database::within(budget, tracking).await.unwrap()
@@ -259,10 +260,10 @@ impl features::insights::IssueOpener for FakeOpener {
     }
 }
 
-struct FakeTracker(Result<features::loops::TrackedIssue, ()>);
+pub(super) struct FakeTracker(Result<features::loops::TrackedIssue, ()>);
 
 impl FakeTracker {
-    fn saw(is_open: bool, closed_by: Option<features::loops::PullRequestState>) -> Self {
+    pub(super) fn saw(is_open: bool, closed_by: Option<features::loops::PullRequestState>) -> Self {
         let closed_by = closed_by
             .map(|state| features::loops::ClosingPullRequest {
                 number: 8.try_into().unwrap(),
@@ -466,7 +467,7 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     assert_eq!(issues.len(), 1);
     assert_eq!(issues[0].0, "Flaky");
     assert!(issues[0].1.contains(&format!("<!-- garimpo-suggestion: {id} -->")));
-    assert!(issues[0].1.contains(&format!("https://garimpo.test/suggestions/{id}")));
+    assert!(issues[0].1.contains(&format!("https://garimpo.test/inbox/suggestion/{id}")));
     assert_eq!(
         bench.start_with(&opener, &id, 0).await,
         features::loops::StartOutcome::NotNew(database::types::loops::SuggestionState::Started)

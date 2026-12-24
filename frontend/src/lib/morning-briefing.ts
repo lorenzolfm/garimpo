@@ -280,7 +280,7 @@ export function findingHref(fingerprint: string): string {
   assertInvariant(typeof fingerprint === "string", "finding fingerprint must be a string");
   const normalized = fingerprint.trim();
   if (SENTINEL_FINGERPRINT_PATTERN.test(normalized)) {
-    return `/sentinel/${encodeURIComponent(normalized)}`;
+    return `/inbox/finding/${encodeURIComponent(normalized)}`;
   }
   return "/sentinel";
 }

@@ -42,6 +42,11 @@ impl Projects {
             .map(|project| project.slug.as_str().to_owned())
     }
 
+    pub(super) fn id_of_repo(&self, repo: &str) -> Option<database::types::ProjectId> {
+        let slug = self.of_repo(repo)?;
+        self.0.iter().find(|project| project.slug.as_str() == slug).map(|project| project.id)
+    }
+
     fn of_subject(&self, subject: &str) -> Option<String> {
         self.0
             .iter()

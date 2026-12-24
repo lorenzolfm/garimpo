@@ -10,6 +10,11 @@ service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
   rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
   rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
+  rpc GetInboxItem(GetInboxItemRequest) returns (GetInboxItemResponse);
+  rpc StartInboxItem(StartInboxItemRequest) returns (StartInboxItemResponse);
+  rpc ArchiveInboxItem(ArchiveInboxItemRequest) returns (ArchiveInboxItemResponse);
+  rpc SetInboxHeart(SetInboxHeartRequest) returns (SetInboxHeartResponse);
+  rpc SnoozeInboxItem(SnoozeInboxItemRequest) returns (SnoozeInboxItemResponse);
   rpc GetProjectLoops(GetProjectLoopsRequest) returns (GetProjectLoopsResponse);
   rpc GetLoop(GetLoopRequest) returns (GetLoopResponse);
   rpc GetSuggestion(GetSuggestionRequest) returns (GetSuggestionResponse);
@@ -132,6 +137,31 @@ enum InboxState {
   INBOX_STATE_STOPPED = 12;
   INBOX_STATE_RESOLVED = 13;
   INBOX_STATE_DISMISSED = 14;
+}
+
+enum InboxOrigin {
+  INBOX_ORIGIN_UNSPECIFIED = 0;
+  INBOX_ORIGIN_INVESTIGATION = 1;
+  INBOX_ORIGIN_MODEL = 2;
+  INBOX_ORIGIN_RUNBOOK = 3;
+  INBOX_ORIGIN_RULES = 4;
+  INBOX_ORIGIN_LOOP = 5;
+}
+
+enum InboxVerb {
+  INBOX_VERB_UNSPECIFIED = 0;
+  INBOX_VERB_OPEN = 1;
+  INBOX_VERB_COMMENT = 2;
+  INBOX_VERB_REOPEN = 3;
+  INBOX_VERB_NOTE = 4;
+  INBOX_VERB_NOTE_AND_CLOSE = 5;
+}
+
+enum InboxArchiveReason {
+  INBOX_ARCHIVE_REASON_UNSPECIFIED = 0;
+  INBOX_ARCHIVE_REASON_NOT_WORTH_IT = 1;
+  INBOX_ARCHIVE_REASON_EXPECTED = 2;
+  INBOX_ARCHIVE_REASON_WRONG = 3;
 }
 
 enum InboxGrouping {
@@ -481,6 +511,137 @@ message SetInboxGradeResponse {
   InboxGrade grade = 1;
   string reason = 2;
 }
+
+message InboxClaim {
+  string text = 1;
+  repeated string source_ids = 2;
+}
+
+message InboxSource {
+  string id = 1;
+  string label = 2;
+  string text = 3;
+  optional string url = 4;
+  google.protobuf.Timestamp at = 5;
+}
+
+message InboxRating {
+  SuggestionLevel level = 1;
+  string note = 2;
+}
+
+message InboxSolution {
+  uint32 option = 1;
+  string title = 2;
+  string summary = 3;
+  InboxRating impact = 4;
+  InboxRating scope = 5;
+  InboxRating risk = 6;
+  InboxText text = 7;
+}
+
+message InboxText {
+  string title = 1;
+  string body = 2;
+}
+
+message InboxReady {
+  InboxVerb verb = 1;
+  string repository = 2;
+  optional uint64 issue_number = 3;
+  repeated string labels = 4;
+  string ending = 5;
+  optional string digest = 6;
+  optional string fixed_text = 7;
+  string warning = 8;
+}
+
+message InboxChart {
+  string label = 1;
+  repeated ChartPoint points = 2;
+  optional InboxChartLine line = 3;
+}
+
+message InboxChartLine {
+  string label = 1;
+  double value = 2;
+}
+
+message InboxEvent {
+  google.protobuf.Timestamp at = 1;
+  string title = 2;
+  string text = 3;
+  repeated string points = 4;
+  optional string url = 5;
+  bool is_by_person = 6;
+  string email = 7;
+}
+
+message InboxNeighbour {
+  InboxRef item = 1;
+  string title = 2;
+}
+
+message GetInboxItemRequest {
+  InboxRef item = 1;
+}
+
+message GetInboxItemResponse {
+  InboxMember member = 1;
+  string goal = 2;
+  repeated InboxClaim claims = 3;
+  repeated InboxSource sources = 4;
+  repeated InboxSolution solutions = 5;
+  uint32 recommended_option = 6;
+  optional uint32 chosen_option = 7;
+  InboxOrigin origin = 8;
+  optional InboxReady ready = 9;
+  bool is_queued = 10;
+  string blocked_reason = 11;
+  optional InboxChart chart = 12;
+  string activity = 13;
+  repeated InboxEvent events = 14;
+  bool is_hearted = 15;
+  optional InboxNeighbour previous = 16;
+  optional InboxNeighbour next = 17;
+}
+
+message StartInboxItemRequest {
+  InboxRef item = 1;
+  uint32 option = 2;
+  optional InboxText text = 3;
+  optional string digest = 4;
+  optional string design_version_public_id = 5;
+  string solution_title = 6;
+}
+
+message StartInboxItemResponse {
+  optional uint32 issue_number = 1;
+  optional string issue_url = 2;
+  optional int64 action_id = 3;
+}
+
+message ArchiveInboxItemRequest {
+  InboxRef item = 1;
+  InboxArchiveReason reason = 2;
+  string note = 3;
+}
+
+message ArchiveInboxItemResponse {}
+
+message SetInboxHeartRequest {
+  InboxRef item = 1;
+  bool is_hearted = 2;
+}
+
+message SetInboxHeartResponse {}
+
+message SnoozeInboxItemRequest {
+  InboxRef item = 1;
+  uint32 hours = 2;
+}
+
+message SnoozeInboxItemResponse {}
 
 message GetProjectLoopsRequest {
   string project_slug = 1;

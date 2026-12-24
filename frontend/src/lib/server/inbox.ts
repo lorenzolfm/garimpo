@@ -10,19 +10,37 @@ import type {
   InboxTrayName,
   InboxView,
 } from "$lib/inbox";
+import type {
+  ArchiveReasonName,
+  ItemView,
+  LevelName,
+  OriginName,
+  RatingView,
+  SourceView,
+  VerbName,
+} from "$lib/inbox-item";
 import {
+  InboxArchiveReason,
   InboxGrade,
   InboxGrouping,
   InboxKind,
+  InboxOrigin,
   InboxState,
   InboxTray,
+  InboxVerb,
+  SuggestionLevel,
   type InboxMember,
+  type InboxNeighbour,
+  type InboxRating,
+  type InboxReady,
   type InboxRow,
+  type InboxSource,
 } from "$lib/proto/garimpo/v1/loops";
 import { authMetadata, InvalidResponseError, loops, unary } from "./grpc";
 import { timestampToIso } from "./proto";
 
 const ACT_NOW_TIMEOUT_MS = 1_500;
+const START_TIMEOUT_MS = 20_000;
 
 const TRAYS: Record<InboxTrayName, InboxTray> = {
   "needs-you": InboxTray.NEEDS_YOU,
@@ -66,12 +84,44 @@ const GROUPINGS: Record<InboxGroupingName, InboxGrouping> = {
   project: InboxGrouping.PROJECT,
 };
 
+const ORIGINS: Record<OriginName, InboxOrigin> = {
+  investigation: InboxOrigin.INVESTIGATION,
+  model: InboxOrigin.MODEL,
+  runbook: InboxOrigin.RUNBOOK,
+  rules: InboxOrigin.RULES,
+  loop: InboxOrigin.LOOP,
+};
+
+const VERBS: Record<VerbName, InboxVerb> = {
+  open: InboxVerb.OPEN,
+  comment: InboxVerb.COMMENT,
+  reopen: InboxVerb.REOPEN,
+  note: InboxVerb.NOTE,
+  "note-and-close": InboxVerb.NOTE_AND_CLOSE,
+};
+
+const LEVELS: Record<LevelName, SuggestionLevel> = {
+  low: SuggestionLevel.LOW,
+  medium: SuggestionLevel.MEDIUM,
+  high: SuggestionLevel.HIGH,
+};
+
+const REASONS: Record<ArchiveReasonName, InboxArchiveReason> = {
+  "not-worth-it": InboxArchiveReason.NOT_WORTH_IT,
+  expected: InboxArchiveReason.EXPECTED,
+  wrong: InboxArchiveReason.WRONG,
+};
+
 function nameOf<Name extends string>(names: Record<Name, number>, value: number): Name {
   const found = (Object.keys(names) as Name[]).find((name) => names[name] === value);
   if (found === undefined) {
     throw new InvalidResponseError(`The inbox has an unknown value ${value}`);
   }
   return found;
+}
+
+function webUrl(url: string | undefined): string | null {
+  return url !== undefined && /^https?:\/\//.test(url) ? url : null;
 }
 
 function memberView(member: InboxMember): InboxMemberView {
@@ -95,7 +145,7 @@ function memberView(member: InboxMember): InboxMemberView {
       member.chosenGrade === InboxGrade.UNSPECIFIED ? null : nameOf(GRADES, member.chosenGrade),
     startedAt: timestampToIso(member.startedAt),
     changedAt: timestampToIso(member.changedAt),
-    issueUrl: /^https?:\/\//.test(member.issueUrl) ? member.issueUrl : null,
+    issueUrl: webUrl(member.issueUrl),
   };
 }
 
@@ -193,4 +243,172 @@ export async function setInboxGrade(
     { metadata: authMetadata(token) },
   );
   return { grade: nameOf(GRADES, response.grade), reason: response.reason };
+}
+
+export interface ItemRef {
+  kind: InboxKindName;
+  id: string;
+}
+
+function toRef({ kind, id }: ItemRef) {
+  return { kind: KINDS[kind], id };
+}
+
+function linkOf(url: string | undefined): string | null {
+  return url !== undefined && /^\/(?![/\\])/.test(url) ? url : webUrl(url);
+}
+
+function sourceView({ id, label, text, url, at }: InboxSource): SourceView {
+  return { id, label, text, url: linkOf(url), at: timestampToIso(at) };
+}
+
+function ratingView(rating: InboxRating | undefined): RatingView {
+  const level = rating?.level ?? SuggestionLevel.UNSPECIFIED;
+  return {
+    level: level === SuggestionLevel.UNSPECIFIED ? null : nameOf(LEVELS, level),
+    note: rating?.note ?? "",
+  };
+}
+
+function readyView(ready: InboxReady) {
+  return {
+    verb: nameOf(VERBS, ready.verb),
+    repository: ready.repository,
+    issueNumber: ready.issueNumber === undefined ? null : String(ready.issueNumber),
+    labels: ready.labels,
+    ending: ready.ending,
+    digest: ready.digest ?? null,
+    fixedText: ready.fixedText ?? null,
+    warning: ready.warning || null,
+  };
+}
+
+function neighbourView(neighbour: InboxNeighbour | undefined) {
+  if (!neighbour?.item) {
+    return null;
+  }
+  const { kind, id } = neighbour.item;
+  return { kind: nameOf(KINDS, kind), id, title: neighbour.title };
+}
+
+export async function getInboxItem(token: string, item: ItemRef): Promise<ItemView> {
+  const client = loops();
+  const found = await unary(
+    client,
+    client.getInboxItem,
+    { item: toRef(item) },
+    { metadata: authMetadata(token) },
+  );
+  if (!found.member || found.solutions.length === 0) {
+    throw new InvalidResponseError("An inbox item has no member or no solution");
+  }
+  return {
+    member: memberView(found.member),
+    goal: found.goal,
+    claims: found.claims.map(({ text, sourceIds }) => ({ text, sourceIds })),
+    sources: found.sources.map(sourceView),
+    solutions: found.solutions.map((solution) => ({
+      option: solution.option,
+      title: solution.title,
+      summary: solution.summary,
+      impact: ratingView(solution.impact),
+      scope: ratingView(solution.scope),
+      risk: ratingView(solution.risk),
+      issueTitle: solution.text?.title ?? "",
+      issueBody: solution.text?.body ?? "",
+    })),
+    recommended: found.recommendedOption,
+    chosen: found.chosenOption ?? null,
+    origin: nameOf(ORIGINS, found.origin),
+    ready: found.ready ? readyView(found.ready) : null,
+    isQueued: found.isQueued,
+    blockedReason: found.blockedReason || null,
+    chart: found.chart
+      ? {
+          label: found.chart.label,
+          points: found.chart.points.map(({ unixSeconds, value }) => ({
+            at: new Date(Number(unixSeconds) * 1000).toISOString(),
+            value,
+          })),
+          line: found.chart.line ?? null,
+        }
+      : null,
+    activity: found.activity,
+    events: found.events.map((event) => {
+      const at = timestampToIso(event.at);
+      if (at === null) {
+        throw new InvalidResponseError("An event of an inbox item has no time");
+      }
+      const { title, text, points, isByPerson } = event;
+      const email = event.email || null;
+      return { at, title, text, points, url: linkOf(event.url), isByPerson, email };
+    }),
+    isHearted: found.isHearted,
+    previous: neighbourView(found.previous),
+    next: neighbourView(found.next),
+  };
+}
+
+export interface ItemStart {
+  option: number;
+  solutionTitle: string;
+  text: { title: string; body: string } | null;
+  digest: string | null;
+  designVersion: string | null;
+}
+
+export async function startInboxItem(token: string, item: ItemRef, start: ItemStart) {
+  const client = loops();
+  const { issueUrl, actionId } = await unary(
+    client,
+    client.startInboxItem,
+    {
+      item: toRef(item),
+      option: start.option,
+      solutionTitle: start.solutionTitle,
+      text: start.text ?? undefined,
+      digest: start.digest ?? undefined,
+      designVersionPublicId: start.designVersion ?? undefined,
+    },
+    { metadata: authMetadata(token), timeoutMs: START_TIMEOUT_MS },
+  );
+  return {
+    issueUrl: webUrl(issueUrl),
+    actionId: actionId === undefined ? null : String(actionId),
+  };
+}
+
+export async function archiveInboxItem(
+  token: string,
+  item: ItemRef,
+  reason: ArchiveReasonName,
+  note: string,
+) {
+  const client = loops();
+  await unary(
+    client,
+    client.archiveInboxItem,
+    { item: toRef(item), reason: REASONS[reason], note },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function setInboxHeart(token: string, item: ItemRef, isHearted: boolean) {
+  const client = loops();
+  await unary(
+    client,
+    client.setInboxHeart,
+    { item: toRef(item), isHearted },
+    { metadata: authMetadata(token) },
+  );
+}
+
+export async function snoozeInboxItem(token: string, item: ItemRef, hours: number) {
+  const client = loops();
+  await unary(
+    client,
+    client.snoozeInboxItem,
+    { item: toRef(item), hours },
+    { metadata: authMetadata(token) },
+  );
 }

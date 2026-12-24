@@ -200,7 +200,10 @@ describe("morning briefing branch matching and parsers", () => {
     assert.equal(briefing.parseFindingState("closed completed"), "closed completed");
     assert.equal(briefing.parseFindingState(""), "unknown");
 
-    assert.equal(briefing.findingHref(VALID_FINGERPRINT_A), `/sentinel/${VALID_FINGERPRINT_A}`);
+    assert.equal(
+      briefing.findingHref(VALID_FINGERPRINT_A),
+      `/inbox/finding/${VALID_FINGERPRINT_A}`,
+    );
     assert.equal(briefing.findingHref("short"), "/sentinel");
     assert.equal(briefing.findingHref("../admin"), "/sentinel");
   });
@@ -477,9 +480,9 @@ describe("deriveMorningBriefing", () => {
         item.href,
       ]),
       [
-        [VALID_FINGERPRINT_B, "critical", `/sentinel/${VALID_FINGERPRINT_B}`],
-        [VALID_FINGERPRINT_D, "warning", `/sentinel/${VALID_FINGERPRINT_D}`],
-        [VALID_FINGERPRINT_A, "info", `/sentinel/${VALID_FINGERPRINT_A}`],
+        [VALID_FINGERPRINT_B, "critical", `/inbox/finding/${VALID_FINGERPRINT_B}`],
+        [VALID_FINGERPRINT_D, "warning", `/inbox/finding/${VALID_FINGERPRINT_D}`],
+        [VALID_FINGERPRINT_A, "info", `/inbox/finding/${VALID_FINGERPRINT_A}`],
       ],
     );
   });
@@ -700,7 +703,7 @@ describe("MorningBriefingCards SSR", () => {
     assert.match(body, /href="\/projects"/);
     assert.match(body, /href="\/insights"/);
     assert.match(body, /href="\/sentinel"/);
-    assert.match(body, new RegExp(`href="/sentinel/${VALID_FINGERPRINT_A}"`));
+    assert.match(body, new RegExp(`href="/inbox/finding/${VALID_FINGERPRINT_A}"`));
     assert.match(body, /href="\/schedule"/);
     assert.match(body, /href="\/schedule\?slot=slot-1"/);
     assert.match(body, /12/);

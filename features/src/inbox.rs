@@ -1,3 +1,5 @@
+pub mod deeds;
+pub mod detail;
 pub mod item;
 mod sources;
 pub mod view;
@@ -156,17 +158,20 @@ pub async fn set_grade(
     pool: &database::Pool,
     id: item::ItemId,
     chosen: Option<sentinel::grade::Grade>,
+    by: deeds::By,
 ) -> Result<SetGradeOutcome, database::Error> {
     pool.write(async move |connection| {
         let Some((stored, items)) = find(connection, &id).await? else {
             return Ok(SetGradeOutcome::NotFound);
         };
         let Some(before) = pick(items, &id) else { return Ok(SetGradeOutcome::NotFound) };
+        let admin = deeds::admin(connection, by).await?;
         database::queries::inbox::insert_regrade(
             connection,
             before.follows.as_ref().unwrap_or(&stored),
             item::to_db(before.item.ruled.grade),
             chosen.map(item::to_db),
+            admin,
         )
         .await?;
         let after = find(connection, &id).await?.and_then(|(_, items)| pick(items, &id));

@@ -402,6 +402,59 @@ pub struct Regrade {
     pub is_up: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Opinions {
+    pub useful: u32,
+    pub not_worth_it: u32,
+    pub expected: u32,
+    pub wrong: u32,
+}
+
+impl Opinions {
+    fn of<'o>(opinions: impl IntoIterator<Item = &'o Opinion>) -> Self {
+        let mut found = Self::default();
+        for opinion in opinions {
+            *match opinion.view {
+                View::Useful => &mut found.useful,
+                View::NotWorthIt => &mut found.not_worth_it,
+                View::Expected => &mut found.expected,
+                View::Wrong => &mut found.wrong,
+            } += 1;
+        }
+        found
+    }
+
+    fn told(self) -> Option<String> {
+        let told: Vec<_> = [
+            (self.not_worth_it, "not worth it"),
+            (self.expected, "expected"),
+            (self.wrong, "wrong"),
+            (self.useful, "useful"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, view)| format!("{count} {view}"))
+        .collect();
+        (!told.is_empty()).then(|| format!("People called them: {}.", told.join(", ")))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum View {
+    Useful,
+    NotWorthIt,
+    Expected,
+    Wrong,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opinion {
+    pub probe: ProbeKey,
+    pub kind: crate::finding::ProbeKind,
+    pub view: View,
+    pub at: time::OffsetDateTime,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProbeScore {
     #[serde(flatten)]
@@ -412,6 +465,8 @@ pub struct ProbeScore {
     pub minutes_to_action: Option<u32>,
     #[serde(default)]
     pub regrades: Regrades,
+    #[serde(default)]
+    pub opinions: Opinions,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -428,6 +483,8 @@ pub struct Scorecard {
     pub probes: Vec<ProbeScore>,
     #[serde(default)]
     pub regrades: Regrades,
+    #[serde(default)]
+    pub opinions: Opinions,
 }
 
 fn median(records: &[&Record]) -> Option<u32> {
@@ -473,6 +530,7 @@ impl Scorecard {
                 tallies: Tallies::of(group.iter().copied(), now),
                 minutes_to_action: median(&group),
                 regrades: Regrades::default(),
+                opinions: Opinions::default(),
             })
             .collect();
         probes.sort_by(|left, right| {
@@ -488,6 +546,7 @@ impl Scorecard {
             fixes,
             probes,
             regrades: Regrades::default(),
+            opinions: Opinions::default(),
         }
     }
 
@@ -495,20 +554,40 @@ impl Scorecard {
     pub fn with_regrades(mut self, regrades: &[Regrade]) -> Self {
         for regrade in regrades {
             self.regrades.count(regrade.is_up);
-            let known = self.probes.iter().position(|score| score.probe == regrade.probe);
-            let index = known.unwrap_or_else(|| {
-                self.probes.push(ProbeScore {
-                    probe: regrade.probe.clone(),
-                    kind: regrade.kind,
-                    tallies: Tallies::default(),
-                    minutes_to_action: None,
-                    regrades: Regrades::default(),
-                });
-                self.probes.len() - 1
-            });
-            self.probes[index].regrades.count(regrade.is_up);
+            self.score_of(&regrade.probe, regrade.kind).regrades.count(regrade.is_up);
         }
         self
+    }
+
+    #[must_use]
+    pub fn with_opinions(mut self, opinions: &[Opinion]) -> Self {
+        self.opinions = Opinions::of(opinions);
+        let mut groups: std::collections::BTreeMap<&ProbeKey, Vec<&Opinion>> =
+            std::collections::BTreeMap::new();
+        for opinion in opinions {
+            groups.entry(&opinion.probe).or_default().push(opinion);
+        }
+        for (probe, group) in groups {
+            let kind = group[0].kind;
+            self.score_of(probe, kind).opinions = Opinions::of(group);
+        }
+        self
+    }
+
+    fn score_of(&mut self, probe: &ProbeKey, kind: crate::finding::ProbeKind) -> &mut ProbeScore {
+        let known = self.probes.iter().position(|score| score.probe == *probe);
+        let index = known.unwrap_or_else(|| {
+            self.probes.push(ProbeScore {
+                probe: probe.clone(),
+                kind,
+                tallies: Tallies::default(),
+                minutes_to_action: None,
+                regrades: Regrades::default(),
+                opinions: Opinions::default(),
+            });
+            self.probes.len() - 1
+        });
+        &mut self.probes[index]
     }
 }
 
@@ -527,6 +606,7 @@ pub struct Lessons {
     pub uncovered: Vec<Uncovered>,
     pub changed_at: std::collections::BTreeMap<ProbeKey, time::OffsetDateTime>,
     pub settled: std::collections::BTreeSet<String>,
+    pub opinions: Vec<Opinion>,
 }
 
 #[must_use]
@@ -540,7 +620,14 @@ pub fn propose(lessons: &Lessons, now: time::OffsetDateTime) -> Vec<Proposal> {
             .filter(|record| record.in_window(now))
             .filter(|record| changed_at.is_none_or(|at| record.raised_at > *at))
             .collect();
-        let quieter = quieten(probe, &recent, lessons.settings.get(probe), now)
+        let opinions = Opinions::of(
+            lessons
+                .opinions
+                .iter()
+                .filter(|opinion| opinion.probe == *probe)
+                .filter(|opinion| changed_at.is_none_or(|at| opinion.at > *at)),
+        );
+        let quieter = quieten(probe, &recent, opinions, lessons.settings.get(probe), now)
             .filter(|proposal| !lessons.settled.contains(&proposal.change.key()));
         match quieter {
             Some(proposal) => proposals.push(proposal),
@@ -561,6 +648,7 @@ pub fn propose(lessons: &Lessons, now: time::OffsetDateTime) -> Vec<Proposal> {
 fn quieten(
     probe: &ProbeKey,
     records: &[&Record],
+    opinions: Opinions,
     setting: Option<&Setting>,
     now: time::OffsetDateTime,
 ) -> Option<Proposal> {
@@ -590,6 +678,7 @@ fn quieten(
         tallies.dismissed,
         tallies.ignored,
     )];
+    evidence.extend(opinions.told());
     evidence.push(reason);
     evidence.extend(examples("Nobody acted on", &dropped));
     evidence.extend(examples("Someone acted on", &acted));

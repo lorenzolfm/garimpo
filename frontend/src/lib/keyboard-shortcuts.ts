@@ -64,7 +64,7 @@ export const NAV_SECTIONS: readonly NavSection[] = [
     tier: "primary",
     chordKey: "b",
     keywords: ["loops", "suggestions", "review", "findings", "insights", "act now"],
-    owns: (id: string) => id === "/inbox" || id.startsWith("/suggestions/"),
+    owns: (id: string) => id === "/inbox" || id.startsWith("/inbox/"),
   },
   {
     href: "/projects",

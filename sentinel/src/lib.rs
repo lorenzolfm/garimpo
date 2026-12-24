@@ -12,6 +12,7 @@ pub mod ledger;
 pub mod redact;
 pub mod render;
 pub mod scope;
+pub mod solution;
 pub mod sources;
 pub mod template;
 pub mod triage;
