@@ -153,6 +153,7 @@ describe("dispatch inputs helpers and modal", () => {
     });
 
     assert.match(body, /role="dialog"/);
+    assert.match(body, /action="\?\/run"/);
     assert.match(body, /Run garimpo/);
     assert.match(body, /lorenzolfm\/garimpo · Inputs from ci\.toml/);
     assert.match(body, /Dispatch inputs/);
@@ -168,6 +169,19 @@ describe("dispatch inputs helpers and modal", () => {
     assert.match(body, /type="checkbox"/);
     assert.match(body, /Cancel/);
     assert.match(body, /Run now/);
+    assert.match(body, /max-h-\[calc\(100dvh-2rem\)\]/);
+    assert.match(body, /min-h-0 flex-1 space-y-5 overflow-y-auto/);
+    const busyFieldset = /<fieldset[^>]*aria-busy="false"[^>]*>[\s\S]*<\/fieldset>/.exec(body);
+    assert.ok(busyFieldset, "expected the dispatch inputs fieldset");
+    assert.match(busyFieldset[0], /name="input:environment"/);
+    assert.doesNotMatch(busyFieldset[0], /aria-live=/, "a busy subtree can mute its live region");
+    assert.match(body, /\*<\/span>\s*Required/);
+    assert.match(
+      body,
+      /Branch(?:<!--[^>]*-->|\s)*<span aria-hidden="true" class="text-accent">\*<\/span>/,
+    );
+    assert.doesNotMatch(body, /\bw-28\b/);
+    assert.doesNotMatch(body, /<button[^>]*type="submit"[^>]*\sdisabled=""/);
   });
 
   it("leaves optional choice without default unset and prunes empty unset fields on submit", () => {
@@ -312,28 +326,7 @@ describe("dispatch inputs helpers and modal", () => {
     );
   });
 
-  it("enforces branch-dirty modal open and submission sync guards", () => {
-    const emptySpecs = /** @type {import("../src/lib/runs").DispatchInputSpecView[]} */ ([]);
-    const nonEmptySpecs = [
-      {
-        name: "environment",
-        inputType: /** @type {const} */ ("choice"),
-        description: null,
-        defaultValue: "staging",
-        required: true,
-        options: ["staging", "production"],
-      },
-    ];
-
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", "main"), false);
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", "  main  "), false);
-    assert.equal(runsLib.shouldOpenDispatchModal(emptySpecs, "main", ""), false);
-    assert.equal(
-      runsLib.shouldOpenDispatchModal(emptySpecs, "main", "feat/release-pipeline"),
-      true,
-    );
-    assert.equal(runsLib.shouldOpenDispatchModal(nonEmptySpecs, "main", "main"), true);
-
+  it("accepts a submission only for the branch whose inputs are loaded", () => {
     assert.equal(runsLib.isDispatchBranchSynced("main", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("  main  ", "main"), true);
     assert.equal(runsLib.isDispatchBranchSynced("feat/new", "main"), false);
@@ -344,6 +337,28 @@ describe("dispatch inputs helpers and modal", () => {
     assert.equal(runsLib.branchFromRefName("refs/pull/42/head"), null);
     assert.equal(runsLib.branchFromRefName("refs/tags/v1.0.0"), null);
     assert.equal(runsLib.branchFromRefName("refs/heads/"), null);
+  });
+
+  it("describes a failed or unexpected dispatch result", () => {
+    const location = "/projects";
+    const status = 500;
+    const fallback = "The run could not be started. Please try again.";
+    /** @param {Record<string, unknown> | undefined} data */
+    const failure = (data) =>
+      runsLib.dispatchFailureMessage({ type: "failure", status, data, location });
+    assert.equal(failure({ problem: "Queue full." }), "Queue full.");
+    assert.equal(failure({ problem: " " }), fallback);
+    assert.equal(failure({ problem: 7 }), fallback);
+    assert.equal(failure(undefined), fallback);
+
+    /** @param {Omit<App.Error, "status">} error */
+    const unexpected = (error) =>
+      runsLib.dispatchFailureMessage({ type: "error", error: { status, ...error } });
+    const message = "An unexpected error occurred.";
+    const errorId = /** @type {import("../src/lib/error-id").ErrorId} */ ("0123456789abcdef");
+    assert.equal(unexpected({ message }), message);
+    assert.equal(unexpected({ message, errorId }), `${message} Error reference: ${errorId}`);
+    assert.equal(unexpected({ message: "" }), fallback);
   });
 
   it("links live status and field helper descriptions via aria-live and aria-describedby", () => {
@@ -491,6 +506,7 @@ describe("dispatch inputs helpers and modal", () => {
             defaultBranch: "main",
             visibility: "private",
             enabled: true,
+            appVisible: true,
             mode: "gate",
             configSyncError: null,
             configSyncErrorAt: null,

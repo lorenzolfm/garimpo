@@ -56,6 +56,8 @@ pub enum ProbeKind {
     Mutants,
     Crash,
     Traces,
+    Flaky,
+    Digest,
 }
 
 impl ProbeKind {
@@ -69,6 +71,8 @@ impl ProbeKind {
             Self::Mutants => "mutants",
             Self::Crash => "crash",
             Self::Traces => "traces",
+            Self::Flaky => "flaky",
+            Self::Digest => "digest",
         }
     }
 }
@@ -82,6 +86,13 @@ impl std::fmt::Display for ProbeKind {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(transparent)]
 pub struct Subject(String);
+
+impl<'de> serde::Deserialize<'de> for Subject {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = <String as serde::Deserialize>::deserialize(deserializer)?;
+        Ok(Self::from_label(Some(&text)))
+    }
+}
 
 impl Subject {
     #[must_use]
@@ -180,13 +191,18 @@ impl Finding {
     }
 
     #[must_use]
+    pub const fn can_be_explained(&self) -> bool {
+        !matches!(self.evidence, Evidence::Digest(_))
+    }
+
+    #[must_use]
     pub const fn project_repo(&self) -> Option<&crate::config::Repo> {
         match &self.evidence {
             Evidence::Test { repo, .. } => Some(repo),
             Evidence::Metric(metric) => metric.project_repo.as_ref(),
             Evidence::Logs(logs) => logs.project_repo.as_ref(),
             Evidence::Traces(traces) => traces.project_repo.as_ref(),
-            Evidence::Alert(_) => None,
+            Evidence::Alert(_) | Evidence::Digest(_) => None,
         }
     }
 
@@ -196,7 +212,7 @@ impl Finding {
             Evidence::Metric(metric) => metric.project_slug.as_deref(),
             Evidence::Logs(logs) => logs.project_slug.as_deref(),
             Evidence::Traces(traces) => traces.project_slug.as_deref(),
-            Evidence::Alert(_) | Evidence::Test { .. } => None,
+            Evidence::Alert(_) | Evidence::Test { .. } | Evidence::Digest(_) => None,
         }
     }
 
@@ -222,6 +238,7 @@ pub enum Evidence {
     Traces(TraceEvidence),
     Alert(AlertEvidence),
     Test { repo: crate::config::Repo, signal: TestSignal },
+    Digest(Box<crate::learn::Digest>),
 }
 
 impl Evidence {
@@ -231,8 +248,24 @@ impl Evidence {
             Self::Metric(metric) => metric.project_slug.is_some(),
             Self::Logs(logs) => logs.project_slug.is_some(),
             Self::Traces(traces) => traces.project_slug.is_some(),
-            Self::Alert(_) | Self::Test { .. } => false,
+            Self::Alert(_) | Self::Test { .. } | Self::Digest(_) => false,
         }
+    }
+
+    #[must_use]
+    pub fn observed(&self, last_seen: time::OffsetDateTime) -> Option<f64> {
+        match self {
+            Self::Metric(metric) => Some(metric.value),
+            Self::Logs(logs) => Some(logs.current),
+            Self::Traces(traces) => Some(traces.value),
+            Self::Alert(alert) => {
+                let until = alert.ends_at.unwrap_or(last_seen);
+                let minutes = (until - alert.starts_at).whole_minutes().max(0);
+                Some(u32::try_from(minutes).map_or(f64::INFINITY, f64::from))
+            },
+            Self::Test { .. } | Self::Digest(_) => None,
+        }
+        .filter(|value| value.is_finite())
     }
 }
 
@@ -256,6 +289,16 @@ pub enum TestSignal {
     },
     Failures {
         target: String,
+        runs: Vec<String>,
+    },
+    Flaky {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        test: Option<String>,
+        check: String,
+        proof: crate::flaky::Proof,
+        failures: u32,
+        attempts: u32,
+        commits: u32,
         runs: Vec<String>,
     },
 }

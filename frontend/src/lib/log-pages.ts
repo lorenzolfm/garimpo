@@ -102,19 +102,17 @@ export class LogPages {
     return styles;
   }
 
-  hasGroups(): boolean {
-    return this.#committedGroups.size > 0 || this.#tailGroups.size > 0;
-  }
-
   group(id: string): LogGroup | undefined {
     return this.#tailGroups.get(id) ?? this.#committedGroups.get(id);
   }
 
-  *groupIds(): Iterable<string> {
-    yield* this.#committedGroups.keys();
-    for (const id of this.#tailGroups.keys()) {
+  *groups(): Iterable<LogGroup> {
+    for (const [id, group] of this.#committedGroups) {
+      yield this.#tailGroups.get(id) ?? group;
+    }
+    for (const [id, group] of this.#tailGroups) {
       if (!this.#committedGroups.has(id)) {
-        yield id;
+        yield group;
       }
     }
   }

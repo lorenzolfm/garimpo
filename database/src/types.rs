@@ -116,6 +116,7 @@ pub use self::ids::RunAnnotationId;
 pub use self::ids::RunId;
 pub use self::ids::ScheduleId;
 pub use self::ids::SentinelActionId;
+pub use self::ids::SentinelChangeId;
 pub use self::ids::SentinelSightingId;
 pub use self::ids::SlotId;
 pub use self::ids::SuggestionId;

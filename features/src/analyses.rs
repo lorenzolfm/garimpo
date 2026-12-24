@@ -319,7 +319,7 @@ pub async fn enqueue_due(pool: &database::Pool) -> Result<Enqueued, database::Er
             .await?;
             due.extend(findings.into_iter().map(|finding| (project.project_id, finding)));
         }
-        due.sort_by_key(|(_, finding)| finding.first_seen);
+        due.sort_by_key(|(_, finding)| (std::cmp::Reverse(finding.severity), finding.first_seen));
         for (project_id, finding) in due {
             let new = database::queries::analyses::NewAnalysis {
                 project_id,

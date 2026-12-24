@@ -63,6 +63,7 @@ pub struct PerformanceRun {
 )]
 #[diesel(table_name = crate::schema::job_attempt_outcomes, check_for_backend(diesel::pg::Pg))]
 pub struct AttemptOutcome {
+    pub attempt: crate::types::NonNegativeSmallint,
     pub state: crate::types::JobState,
     pub summary_markdown: Option<crate::types::SummaryMarkdown>,
     pub finished_at: time::OffsetDateTime,

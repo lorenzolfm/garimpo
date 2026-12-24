@@ -142,10 +142,11 @@ describe("projects page", () => {
       body,
       /Shadow mode: posts neutral GitHub checks immediately and yields worker priority/,
     );
-    assert.match(body, /value="trunk"/);
+    assert.match(body, /aria-label="Run elo"[^>]*>(?:<!--[^>]*-->)*Run…/);
+    assert.match(body, /disabled=""[^>]*aria-label="Run paused-repo"/);
     assert.doesNotMatch(body, /lorenzolfm\/homelab/);
-    assert.match(body, /trusted: lorenzolfm/);
-    assert.match(body, /labels: nix, homelab-2/);
+    assert.doesNotMatch(body, /trusted: lorenzolfm/);
+    assert.doesNotMatch(body, /labels: nix, homelab-2/);
     assert.match(body, /Last run found no[\s\S]*checks\.x86_64-linux/);
     assert.match(body, /role="status"[^>]*>[\s\S]*Loading undeclared repositories…/);
     assert.doesNotMatch(body, /Install the GitHub App on/);
@@ -231,7 +232,7 @@ describe("projects page", () => {
     );
     assert.doesNotMatch(body, /Last run found no/);
     assert.equal((body.match(/role="alert"/g) ?? []).length, 1);
-    assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run now/);
+    assert.match(body, /<button[^>]*disabled[^>]*>[\s\S]*Run…/);
   });
 
   it("renders generic projects.toml guidance, labeled copy buttons, and live region", () => {

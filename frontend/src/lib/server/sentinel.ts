@@ -1,15 +1,21 @@
 import {
   SentinelActionKind,
   SentinelActionStatus,
+  SentinelChangeDecision,
+  SentinelChangeStatus,
   SentinelFindingState,
   SentinelProbeKind,
   SentinelSeverity,
   type GetFilingStatusResponse,
   type SentinelAction,
+  type SentinelChange,
   type SentinelFinding,
   type SentinelFindingStateChoice,
+  type SentinelInvestigation,
+  type SentinelScorecard,
   type SentinelSuggestion,
   type SentinelSeverityChoice,
+  type SentinelTallies,
 } from "$lib/proto/garimpo/v1/sentinel";
 import type { StepUpProof } from "$lib/proto/garimpo/admin/v1/admin";
 import { parseId } from "$lib/server/ci";
@@ -113,6 +119,20 @@ function suggestionView(suggestion: SentinelSuggestion) {
   };
 }
 
+function investigationView(found: SentinelInvestigation) {
+  return {
+    finishedAt: timestampToIso(found.finishedAt),
+    summary: found.summary,
+    causes: found.causes.map(({ title, summary, action, evidence }) => ({
+      title,
+      summary,
+      action,
+      evidence,
+    })),
+    fix: found.fix ? { title: found.fix.title, brief: found.fix.brief } : null,
+  };
+}
+
 function actionView(action: SentinelAction) {
   return {
     id: String(action.id),
@@ -182,10 +202,14 @@ function filingView(filing: GetFilingStatusResponse["filing"]) {
 
 export async function getFilingStatus(fingerprint: string, actionId: string | null) {
   const client = sentinel();
-  const { finding, filing, suggestion } = await unary(client, client.getFilingStatus, {
-    fingerprint,
-    actionId: parseId(actionId) ?? undefined,
-  });
+  const { finding, filing, suggestion, investigation } = await unary(
+    client,
+    client.getFilingStatus,
+    {
+      fingerprint,
+      actionId: parseId(actionId) ?? undefined,
+    },
+  );
   if (!finding || finding.fingerprint !== fingerprint) {
     throw new InvalidResponseError("GetFilingStatus returned the wrong finding");
   }
@@ -193,6 +217,7 @@ export async function getFilingStatus(fingerprint: string, actionId: string | nu
     finding: findingView(finding),
     filing: filingView(filing),
     suggestion: suggestion ? suggestionView(suggestion) : null,
+    investigation: investigation ? investigationView(investigation) : null,
   };
 }
 
@@ -222,6 +247,91 @@ export async function muteFinding(fingerprint: string, reason: string) {
 export async function snoozeFinding(fingerprint: string, hours: number) {
   const client = sentinel();
   await unary(client, client.snooze, { fingerprint, hours });
+}
+
+function talliesView(tallies?: SentinelTallies) {
+  if (!tallies) throw new InvalidResponseError("Missing Sentinel tallies");
+  const { raised, acted, dismissed, ignored, undecided, precision, minutesToAction } = tallies;
+  return {
+    raised,
+    acted,
+    dismissed,
+    ignored,
+    undecided,
+    precision: precision ?? null,
+    minutesToAction: minutesToAction ?? null,
+  };
+}
+
+function scorecardView({ since, until, total, fixes, probes }: SentinelScorecard) {
+  return {
+    since: timestampToIso(since),
+    until: timestampToIso(until),
+    total: talliesView(total),
+    fixes: {
+      gone: fixes?.gone ?? 0,
+      reduced: fixes?.reduced ?? 0,
+      unchanged: fixes?.unchanged ?? 0,
+      tooEarly: fixes?.tooEarly ?? 0,
+      unknown: fixes?.unknown ?? 0,
+    },
+    probes: probes.map(({ probe, project, kind, tallies }) => ({
+      probe,
+      project: project ?? null,
+      kind: label(SentinelProbeKind[kind]),
+      ...talliesView(tallies),
+    })),
+  };
+}
+
+function changeView(change: SentinelChange) {
+  return {
+    id: String(change.id),
+    title: change.title,
+    status: label(SentinelChangeStatus[change.status]),
+    evidence: change.evidence,
+    fileText: change.fileText ?? null,
+    fingerprints: change.fingerprints,
+    digest: change.digest,
+    suggestedAt: timestampToIso(change.suggestedAt),
+    decidedAt: change.decidedAt ? timestampToIso(change.decidedAt) : null,
+    revertedAt: change.revertedAt ? timestampToIso(change.revertedAt) : null,
+  };
+}
+
+export type SentinelChangeView = ReturnType<typeof changeView>;
+
+export async function getLearning() {
+  const client = sentinel();
+  const { scorecard, changes } = await unary(client, client.getLearning, {});
+  const views = changes.map(changeView);
+  return {
+    scorecard: scorecard ? scorecardView(scorecard) : null,
+    suggested: views.filter((change) => change.status === "suggested"),
+    accepted: views.filter((change) => change.status === "accepted"),
+    past: views.filter((change) => change.status === "rejected" || change.status === "reverted"),
+  };
+}
+
+const DECISIONS = {
+  accept: SentinelChangeDecision.ACCEPT,
+  reject: SentinelChangeDecision.REJECT,
+  revert: SentinelChangeDecision.REVERT,
+} as const;
+
+export type SentinelDecision = keyof typeof DECISIONS;
+
+export async function decideChange(id: bigint, decision: SentinelDecision, digest: string) {
+  const client = sentinel();
+  const { change } = await unary(client, client.decideChange, {
+    id,
+    decision: DECISIONS[decision],
+    digest,
+  });
+  if (!change || change.id !== id) {
+    throw new InvalidResponseError("DecideChange returned the wrong change");
+  }
+  return changeView(change);
 }
 
 export async function sweepNow() {

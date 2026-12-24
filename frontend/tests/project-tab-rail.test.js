@@ -44,6 +44,7 @@ function makeProjectData(unackedCount = 0) {
     defaultBranch: "main",
     visibility: "private",
     enabled: true,
+    appVisible: true,
     mode: "gate",
     configSyncError: null,
     configSyncErrorAt: null,

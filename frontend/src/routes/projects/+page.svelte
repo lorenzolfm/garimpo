@@ -10,7 +10,6 @@
     AlertBanner,
     Button,
     CopyButton,
-    HiddenInput,
     LiveRefreshControl,
     PageHeader,
     SectionHeading,
@@ -30,7 +29,7 @@
     starterCiTemplate,
     type StarterCiTemplateId,
   } from "$lib/projects";
-  import { shortSha, shouldOpenDispatchModal, stateTone } from "$lib/runs";
+  import { shortSha, stateTone } from "$lib/runs";
   import type { ActionData, PageData, SubmitFunction } from "./$types";
 
   const REFRESH_MS = 5_000;
@@ -97,7 +96,25 @@
     inputs: Record<string, string> | null;
     problem: string | null;
   };
-  let dispatchModal = $state<DispatchModalState | null>(null);
+
+  function dispatchModalFromForm(): DispatchModalState | null {
+    if (form?.action !== "run" || !form.projectId || !form.problem) {
+      return null;
+    }
+    const target = data.projects.find((candidate) => candidate.id === form.projectId);
+    if (!target) {
+      return null;
+    }
+    return {
+      project: target,
+      branch: form.values?.branch ?? target.defaultBranch,
+      sha: form.values?.sha ?? "",
+      inputs: form.values?.inputs ?? null,
+      problem: form.problem,
+    };
+  }
+
+  let dispatchModal = $state<DispatchModalState | null>(untrack(() => dispatchModalFromForm()));
   const pollingPausedByForm = $derived(localFormOpen || dispatchModal !== null || pending !== null);
   let advancedOpen = $state(initialAdvanced);
   let localFormDetails = $state<HTMLDetailsElement | undefined>(undefined);
@@ -222,14 +239,11 @@
     return () => clearInterval(timer);
   });
 
-  function openDispatchModal(project: DispatchRunProject, formEl: HTMLFormElement) {
-    const formData = new FormData(formEl);
-    const branch = String(formData.get("branch") ?? project.defaultBranch).trim();
-    const sha = String(formData.get("sha") ?? "").trim();
+  function openDispatchModal(project: DispatchRunProject) {
     dispatchModal = {
       project,
-      branch: branch.length > 0 ? branch : project.defaultBranch,
-      sha,
+      branch: project.defaultBranch,
+      sha: "",
       inputs: null,
       problem: null,
     };
@@ -238,27 +252,6 @@
   function closeDispatchModal() {
     dispatchModal = null;
   }
-
-  let handledForm: ActionData = null;
-
-  $effect(() => {
-    if (form === handledForm) {
-      return;
-    }
-    handledForm = form;
-    if (form?.action === "run" && form.projectId && form.problem) {
-      const target = data.projects.find((candidate) => candidate.id === form.projectId);
-      if (target) {
-        dispatchModal = {
-          project: target,
-          branch: form.values?.branch ?? target.defaultBranch,
-          sha: form.values?.sha ?? "",
-          inputs: form.values?.inputs ?? null,
-          problem: form.problem,
-        };
-      }
-    }
-  });
 
   function openStarterCiConfig() {
     if (starterTemplateId === "nix") {
@@ -273,21 +266,21 @@
 
 <div class="space-y-6">
   <PageHeader title="Projects">
-    "Run now" queues
+    "Run…" opens manual dispatch to queue
     <code
       class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
              text-xs text-fg-primary"
     >
       nix-eval
     </code>
-    on a branch head (or a commit you paste) to evaluate flake checks and
+    on a branch head (or a commit you paste), with any
     <code
       class="rounded-control border border-border-default bg-surface-subtle px-1.5 py-0.5 font-mono
              text-xs text-fg-primary"
     >
       ci.toml
     </code>
-    steps across free workers.
+    inputs for that branch, across free workers.
     {#snippet status()}
       <LiveRefreshControl
         paused={paused || pollingPausedByForm}
@@ -384,7 +377,6 @@
           {@const syncErrorPreview = project.enabled
             ? formatConfigSyncErrorPreview(project.configSyncError)
             : null}
-          {@const hasDispatchInputs = (project.dispatchInputs ?? []).length > 0}
           <li class="space-y-3 px-6 py-5">
             <div class="flex flex-wrap items-center justify-between gap-4">
               <div class="min-w-0 space-y-1.5">
@@ -449,15 +441,6 @@
                       <StatusBadge tone="warning" label={heldLabel} size="sm" live={false} />
                     </a>
                   {/if}
-                  <a
-                    href={`/projects/${project.slug}/fuzzing`}
-                    class="inline-flex items-center rounded-control border border-border-default
-                         bg-surface-subtle px-2 py-0.5 font-mono text-[11px] font-medium
-                         text-fg-secondary transition-colors hover:border-accent/50
-                         hover:text-accent"
-                  >
-                    Fuzzing
-                  </a>
                 </div>
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-secondary">
                   <a
@@ -473,28 +456,7 @@
                     <span aria-hidden="true" class="text-fg-muted">·</span>
                     <span>managed in git</span>
                   {/if}
-                  {#if project.trustedAuthors.length > 0}
-                    <span aria-hidden="true" class="text-fg-muted">·</span>
-                    <span class="font-mono text-fg-muted">
-                      trusted: {project.trustedAuthors.join(", ")}
-                    </span>
-                  {/if}
-                  {#if project.labels.length > 0}
-                    <span aria-hidden="true" class="text-fg-muted">·</span>
-                    <span class="font-mono text-fg-muted">
-                      labels: {project.labels.join(", ")}
-                    </span>
-                  {/if}
                 </div>
-                {#if project.mode === "shadow"}
-                  <p
-                    class="inline-block rounded-control border border-status-info-border
-                           bg-status-info-bg px-2.5 py-1 text-[11px] text-status-info-text"
-                  >
-                    Shadow mode: posts neutral GitHub checks immediately and yields worker priority
-                    to gating projects.
-                  </p>
-                {/if}
                 {#if status.kind === "app_access_needed"}
                   <p class="text-xs text-status-error-text">
                     Install the GitHub App on
@@ -547,70 +509,20 @@
                 {/if}
               </div>
 
-              <form
-                method="POST"
-                action="?/run"
-                use:enhance={(input) => {
-                  const enteredBranch = String(input.formData.get("branch") ?? defaultBranch);
-                  if (
-                    shouldOpenDispatchModal(project.dispatchInputs, defaultBranch, enteredBranch)
-                  ) {
-                    input.cancel();
-                    openDispatchModal(project, input.formElement);
-                    return;
-                  }
-                  return submit({ action: "run", projectId: project.id })(input);
-                }}
-              >
-                <HiddenInput name="projectId" value={project.id} />
-                <fieldset class="flex min-w-0 flex-wrap items-end gap-2 border-0 p-0">
-                  <legend class="sr-only">Run {project.slug}</legend>
-                  <TextInput
-                    id={`run-branch-${project.id}`}
-                    name="branch"
-                    label="Branch"
-                    defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.branch ?? defaultBranch)
-                      : defaultBranch}
-                    required
-                    size="sm"
-                    mono
-                    class="w-32"
-                  />
-                  <TextInput
-                    id={`run-sha-${project.id}`}
-                    name="sha"
-                    label="Commit (optional)"
-                    defaultValue={form?.action === "run" && form.projectId === project.id
-                      ? (form.values?.sha ?? "")
-                      : ""}
-                    placeholder="Latest on branch"
-                    pattern={"[0-9a-fA-F]{40}"}
-                    size="sm"
-                    mono
-                    class="w-44"
-                  />
-                  <Button
-                    type="submit"
-                    variant="primary"
-                    size="sm"
-                    disabled={pending !== null || !project.enabled || !project.appVisible}
-                    aria-label={hasDispatchInputs
-                      ? `Configure inputs and run ${project.slug}`
-                      : queuingProject === project.id
-                        ? `Queuing… ${project.slug}`
-                        : `Run now for ${project.slug}`}
-                  >
-                    {queuingProject === project.id ? "Queuing…" : "Run now"}
-                  </Button>
-                </fieldset>
-              </form>
+              <div class="shrink-0">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  disabled={pending !== null || !project.enabled || !project.appVisible}
+                  aria-haspopup="dialog"
+                  aria-label={`Run ${project.slug}`}
+                  onclick={() => openDispatchModal(project)}
+                >
+                  Run…
+                </Button>
+              </div>
             </div>
-            {#if form?.action === "run" && form.projectId === project.id && form.problem}
-              {#if dispatchModal?.project.id !== project.id}
-                <AlertBanner tone="error" class="px-3.5 py-2.5 text-xs">{form.problem}</AlertBanner>
-              {/if}
-            {/if}
           </li>
         {/each}
       </ul>

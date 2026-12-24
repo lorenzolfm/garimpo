@@ -240,7 +240,27 @@ fn check_hashes(raw: &str, public_key: &str, fingerprint: &str, signature: &str)
     std::hint::black_box(&verified);
 }
 
+fn check_path_info_json(data: &[u8]) {
+    if let Ok(entries) = nix_cache_core::parse_path_info_json(data) {
+        assert!(entries.len() <= nix_cache_core::CLOSURE_PATHS_MAX);
+        assert!(entries.windows(2).all(|pair| pair[0].store_path <= pair[1].store_path));
+        for entry in &entries {
+            assert!(nix_cache_core::is_store_path(&entry.store_path));
+            assert!(entry.nar_size > 0);
+            assert!(entry.nar_size <= nix_cache_core::CACHE_NAR_UNCOMPRESSED_BYTES_MAX);
+            assert!(entry.references.len() <= nix_cache_core::NIX_REFERENCES_COUNT_MAX);
+            assert!(entry.references.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(entry.references.iter().all(|name| nix_cache_core::is_store_basename(name)));
+            assert!(entry.deriver.as_deref().is_none_or(nix_cache_core::is_deriver_name));
+            assert!(entry.signatures.len() <= nix_cache_core::NIX_SIGNATURES_COUNT_MAX);
+            assert!(entry.signatures.iter().all(|text| nix_cache_core::is_signature_text(text)));
+            assert!(entry.ca.as_deref().is_none_or(nix_cache_core::is_ca_text));
+        }
+    }
+}
+
 pub fn run(data: &[u8]) {
+    check_path_info_json(data);
     if let Ok(text) = std::str::from_utf8(data) {
         check_http_path(text);
         check_narinfo(text);

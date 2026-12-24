@@ -407,7 +407,52 @@ pub fn test_signal(
     repo: &crate::config::Repo,
     signal: crate::finding::TestSignal,
 ) -> crate::finding::Finding {
-    let subject = crate::finding::Subject::from_label(Some(&probe.project));
+    project_signal(&probe.name, &probe.project, repo, signal)
+}
+
+#[must_use]
+pub fn flaky(
+    project: &str,
+    repo: &crate::config::Repo,
+    flake: crate::flaky::Flake,
+) -> crate::finding::Finding {
+    let test = match flake.name {
+        crate::flaky::Name::Test(test) => Some(test),
+        crate::flaky::Name::Check(_) => None,
+    };
+    let signal = crate::finding::TestSignal::Flaky {
+        test,
+        check: flake.check,
+        proof: flake.proof,
+        failures: flake.failures,
+        attempts: flake.attempts,
+        commits: flake.commits,
+        runs: flake.runs,
+    };
+    project_signal(&crate::config::ProbeName::flaky_tests(), project, repo, signal)
+}
+
+#[must_use]
+pub fn flaky_fingerprint(
+    project: &str,
+    repo: &crate::config::Repo,
+    name: &crate::flaky::Name,
+) -> crate::fingerprint::Fingerprint {
+    crate::fingerprint::Fingerprint::of(
+        crate::finding::ProbeKind::Flaky,
+        &crate::config::ProbeName::flaky_tests(),
+        &crate::finding::Subject::from_label(Some(project)),
+        &[("repo".to_owned(), repo.key()), name.identity()],
+    )
+}
+
+fn project_signal(
+    probe: &crate::config::ProbeName,
+    project: &str,
+    repo: &crate::config::Repo,
+    signal: crate::finding::TestSignal,
+) -> crate::finding::Finding {
+    let subject = crate::finding::Subject::from_label(Some(project));
     let mut identity = vec![("repo".to_owned(), repo.key())];
     let (kind, severity, title) = match &signal {
         crate::finding::TestSignal::Crash { signature, target, crash_kind, .. } => {
@@ -435,11 +480,22 @@ pub fn test_signal(
                 format!("{} consecutive failures in {target}", runs.len()),
             )
         },
+        crate::finding::TestSignal::Flaky { test, check, .. } => {
+            let name = test
+                .clone()
+                .map_or_else(|| crate::flaky::Name::Check(check.clone()), crate::flaky::Name::Test);
+            identity.push(name.identity());
+            (
+                crate::finding::ProbeKind::Flaky,
+                crate::finding::Severity::Warning,
+                format!("Flaky {name}"),
+            )
+        },
     };
-    let fingerprint = crate::fingerprint::Fingerprint::of(kind, &probe.name, &subject, &identity);
+    let fingerprint = crate::fingerprint::Fingerprint::of(kind, probe, &subject, &identity);
     crate::finding::Finding::from_parts(
         fingerprint,
-        probe.name.clone(),
+        probe.clone(),
         kind,
         subject,
         severity,
