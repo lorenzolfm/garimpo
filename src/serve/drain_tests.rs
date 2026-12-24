@@ -36,15 +36,11 @@ async fn not_ready_is_said_on_open_listeners_and_only_the_windows_end_closes_the
     let crate::testing::Served {
         test_database: _test_database,
         grpc_url,
-        state,
-        draining,
+        rest_address,
         drain,
-        mut tasks,
+        tasks,
         ..
     } = crate::testing::Served::start().await.unwrap();
-    let rest = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let rest_address = rest.local_addr().unwrap();
-    tasks.spawn("REST", |stop| crate::serve::rest(rest, state, draining, stop.closed()));
 
     let service_names: Vec<_> = crate::serve::services(handlers::proto::FILE_DESCRIPTOR_SET)
         .into_iter()
@@ -83,7 +79,7 @@ async fn not_ready_is_said_on_open_listeners_and_only_the_windows_end_closes_the
         assert_eq!(next_status(watch).await, None, "{service:?}");
     }
     let ran = within("the stop", stopped).await.unwrap();
-    assert!(matches!(ran, crate::Ran::Stopped { .. }));
+    assert!(matches!(ran, crate::Ran::Stopped { .. }), "{ran:?}");
     let grpc_address = grpc_url.strip_prefix("http://").unwrap();
     assert!(tokio::net::TcpStream::connect(grpc_address).await.is_err());
     assert!(tokio::net::TcpStream::connect(rest_address).await.is_err());

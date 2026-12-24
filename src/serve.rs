@@ -40,7 +40,33 @@ fn names(services: &[String]) -> impl Iterator<Item = &str> {
     [""].into_iter().chain(services.iter().map(String::as_str))
 }
 
-pub(crate) async fn grpc(
+pub(crate) struct DrainedListeners {
+    pub(crate) grpc: tokio::net::TcpListener,
+    pub(crate) admin_grpc: tokio::net::TcpListener,
+    pub(crate) rest: tokio::net::TcpListener,
+}
+
+#[must_use = "dropping the drain begins it"]
+pub(crate) fn spawn_drained(
+    tasks: &mut stop::Tasks,
+    listeners: DrainedListeners,
+    state: handlers::state::AppState,
+    admin: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
+) -> (stop::Draining, stop::Drain) {
+    let DrainedListeners { grpc, admin_grpc, rest } = listeners;
+    let (draining, drain) = stop::Draining::within(tasks);
+    let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
+    tasks.spawn("gRPC", |stop| crate::serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
+    let admin_draining = draining.clone();
+    tasks.spawn("admin gRPC", |stop| {
+        crate::serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
+    });
+    let rest_draining = draining.clone();
+    tasks.spawn("REST", |stop| crate::serve::rest(rest, state, rest_draining, stop.closed()));
+    (draining, drain)
+}
+
+async fn grpc(
     listener: tokio::net::TcpListener,
     state: handlers::state::AppState,
     draining: stop::Draining,
@@ -51,7 +77,7 @@ pub(crate) async fn grpc(
         .await
 }
 
-pub(crate) async fn admin_grpc(
+async fn admin_grpc(
     listener: tokio::net::TcpListener,
     state: handlers::grpc::admin::AdminState<garimpo::cron::Schedule>,
     draining: stop::Draining,
@@ -159,7 +185,7 @@ where
     }
 }
 
-pub(crate) async fn rest(
+async fn rest(
     listener: tokio::net::TcpListener,
     state: handlers::state::AppState,
     draining: stop::Draining,

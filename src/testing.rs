@@ -20,8 +20,7 @@ pub(crate) struct Served {
     pub(crate) test_database: database::testing::TestDatabase,
     pub(crate) grpc_url: String,
     pub(crate) admin_url: String,
-    pub(crate) state: handlers::state::AppState,
-    pub(crate) draining: stop::Draining,
+    pub(crate) rest_address: std::net::SocketAddr,
     pub(crate) drain: stop::Drain,
     pub(crate) tasks: stop::Tasks,
     router: axum::Router,
@@ -116,26 +115,20 @@ impl Served {
             ),
         };
 
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let address: std::net::SocketAddr = listener.local_addr()?;
+        let listeners = crate::serve::DrainedListeners {
+            grpc: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            admin_grpc: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            rest: tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+        };
+        let grpc_url = format!("http://{}", listeners.grpc.local_addr()?);
+        let admin_url = format!("http://{}", listeners.admin_grpc.local_addr()?);
+        let rest_address = listeners.rest.local_addr()?;
         let mut tasks = stop::Tasks::new();
         tasks.spawn("watch", |stop| garimpo::watch::run(watches, database, sessions, stop));
-        let (draining, drain) = stop::Draining::within(&tasks);
-        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| {
-            crate::serve::grpc(listener, grpc_state, grpc_draining, stop.closed())
-        });
-        let admin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let admin_address: std::net::SocketAddr = admin_listener.local_addr()?;
-        let admin_draining = draining.clone();
-        tasks.spawn("admin gRPC", |stop| {
-            crate::serve::admin_grpc(admin_listener, admin, admin_draining, stop.closed())
-        });
-
-        let router = handlers::rest::router(state.clone(), draining.clone());
-        let grpc_url = format!("http://{address}");
-        let admin_url = format!("http://{admin_address}");
-        Ok(Self { test_database, grpc_url, admin_url, state, draining, drain, tasks, router })
+        let (draining, drain) =
+            crate::serve::spawn_drained(&mut tasks, listeners, state.clone(), admin);
+        let router = handlers::rest::router(state, draining);
+        Ok(Self { test_database, grpc_url, admin_url, rest_address, drain, tasks, router })
     }
 
     pub(crate) async fn rest(

@@ -577,13 +577,8 @@ async fn serve(
                 garimpo::cache::retention::run(pool, store, policy, stop)
             });
         }
-        let (draining, drain) = stop::Draining::within(&tasks);
-        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
-        let admin_draining = draining.clone();
-        tasks.spawn("admin gRPC", |stop| {
-            serve::admin_grpc(admin_grpc, admin, admin_draining, stop.closed())
-        });
+        let listeners = serve::DrainedListeners { grpc, admin_grpc, rest };
+        let (draining, drain) = serve::spawn_drained(&mut tasks, listeners, state, admin);
         let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
             databases.outbox.clone(),
             databases.crons.clone(),
@@ -598,7 +593,7 @@ async fn serve(
                 signals: cron_signals,
                 integrations: Some(cron_integrations),
             },
-            draining.clone(),
+            draining,
         );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
@@ -619,7 +614,6 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
-        tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
@@ -695,6 +689,7 @@ async fn serve(
     Ok(code)
 }
 
+#[derive(Debug)]
 enum Ran {
     Stopped { flush_by: tokio::time::Instant },
     Failed { flush_by: tokio::time::Instant },
