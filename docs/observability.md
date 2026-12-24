@@ -50,6 +50,30 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 
 > Note: Mimir's OTLP endpoint in `dev lgtm` translates dots to underscores without adding `_total` or `_seconds` suffixes (for example, `garimpo_jobs_completed` and `garimpo_job_queue_wait_bucket`). Collectors or Prometheus backends configured with OTel suffix translation will append `_total` to counters, `_seconds` to durations and `_ratio` to gauges with the unit `1`.
 
+### Delivery Gauges
+
+The leader reads these from Postgres once a minute, and they stop when it stops leading. The
+[Sentinel probes](design/007-sentinel.md#the-homelab-probes) of the homelab read them.
+
+| OTel Name | Mimir Name (`dev lgtm`) | Type | Unit | Labels | Value |
+| --- | --- | --- | --- | --- | --- |
+| `garimpo.job.running.duration` | `garimpo_job_running_duration` | ObservableGauge (`f64`) | `s` | `project.slug`, `check.name` | How long the oldest running job of a check has run, once that is 10 minutes. Leaves out fuzz and mutation jobs. |
+| `garimpo.job.running.p95` | `garimpo_job_running_p95` | ObservableGauge (`f64`) | `s` | `project.slug`, `check.name` | The p95 of the last 100 uncached successes of that check in 30 days. Only next to `garimpo.job.running.duration`, and only from 5 successes. |
+| `garimpo.job.queued.oldest` | `garimpo_job_queued_oldest` | ObservableGauge (`f64`) | `s` | `project.slug`, `job.lane` | How long the job that has waited longest has been ready: its needs are met and its run isn't held. Leaves out fuzz and mutation jobs. |
+| `garimpo.job.network_failures` | `garimpo_job_network_failures` | ObservableGauge (`f64`) | `{job}` | `project.slug` | Jobs of the last 24 hours that failed on the network. |
+| `garimpo.deploy.last.duration` | `garimpo_deploy_last_duration` | ObservableGauge (`f64`) | `s` | `project.slug`, `check.name` | How long the last finished deploy of the default branch ran, within 7 days. A deploy is a step with secrets on a push. |
+| `garimpo.deploy.last.failed` | `garimpo_deploy_last_failed` | ObservableGauge (`f64`) | `{deploy}` | `project.slug`, `check.name` | `1` when that deploy failed and `0` when it worked. A cancelled deploy doesn't count. |
+| `garimpo.schedule.failing_slots` | `garimpo_schedule_failing_slots` | ObservableGauge (`f64`) | `{slot}` | `project.slug`, `job.kind` | Latest slots in a row that failed or didn't run, within 28 days. The highest of the project's schedules. |
+| `garimpo.worker.unavailable` | `garimpo_worker_unavailable` | ObservableGauge (`f64`) | `s` | `worker.name`, `worker.status`, `worker.gate` | How long a worker has been offline or gated. |
+| `garimpo.worker.build.behind` | `garimpo_worker_build_behind` | ObservableGauge (`f64`) | `s` | `worker.name` | `0` on the newest build, or how long ago a worker first reported a newer one. Leaves out offline workers. |
+
+A worker's build is a hash of the sources that it was built from (`nix/worker-build.nix`), so two
+machines with the same sources report the same build on any platform. A worker built without Nix
+reports none.
+
+The homelab's Mimir adds the unit to a name, so `garimpo.job.queued.oldest` is
+`garimpo_job_queued_oldest_seconds` there.
+
 #### Label Reference
 
 | Label | Bounded Values / Source | Present On |
@@ -64,6 +88,8 @@ All instruments below are created on the `garimpo` meter (`features::SERVICE_NAM
 | `check_run.stage` | Check Run report stage: `queued`, `in_progress`, `completed`. | `garimpo.github.check_run.failures` |
 | `nix.build.result` | Nix build cache outcome: `built` (executed on worker) or `cached` (served from cache). | `garimpo.worker.nix.builds` |
 | `eval.cache.status` | `nix-eval-jobs` derivation cache status: `local`, `cached`, `not_built`, `unknown`. | `garimpo.worker.eval.cache` |
+| `job.lane` | `deploy` for jobs that get secrets, which the deploy worker runs one at a time, or `build` for the others. | `garimpo.job.queued.oldest` |
+| `worker.gate` | What holds a gated worker back (`workers.gate_kind`), or `none` for an offline worker. | `garimpo.worker.unavailable` |
 | `worker.phase` | `checkout`, `eval`, `build`, `upload` | `garimpo.worker.phase.duration` |
 | `pull_request.author` | GitHub login of the pull request author (or `ghost` for deleted accounts), bounded per project to the 8 authors with the most pull requests across all states (ties broken alphabetically), with all remaining authors summed under `other`. | `garimpo.github.pull_requests` |
 | `pull_request.state` | Pull request state: `open` (open now), `merged` (merged, all time), or `closed` (closed without a merge, all time). | `garimpo.github.pull_requests` |

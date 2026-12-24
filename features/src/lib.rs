@@ -18,6 +18,7 @@ pub mod ci_workers;
 pub mod cron;
 pub mod crons;
 pub mod data_sources;
+pub mod delivery;
 pub mod designs;
 pub mod forwarded;
 pub mod fuzz;
