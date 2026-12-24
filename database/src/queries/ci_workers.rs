@@ -1248,6 +1248,8 @@ struct WorkerHeartbeatRow {
     budget_max_jobs: Option<crate::types::PositiveSmallint>,
     budget_memory_floor_mib: Option<crate::types::PositiveInteger>,
     budget_reserved_job_id: Option<crate::types::JobId>,
+    build: Option<crate::types::WorkerBuild>,
+    build_since: Option<time::OffsetDateTime>,
 }
 
 #[cfg(feature = "testing")]
@@ -1269,6 +1271,7 @@ pub async fn heartbeat(
         None,
         None,
         WorkerBudgetReport::Unsupported,
+        None,
     )
     .await
 }
@@ -1298,13 +1301,14 @@ pub async fn heartbeat_with_gate(
         gate,
         headroom,
         WorkerBudgetReport::Unsupported,
+        None,
     )
     .await
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "heartbeat updates worker state, gate, headroom, and budget capability atomically"
+    reason = "heartbeat updates worker state, gate, headroom, budget, and build atomically"
 )]
 pub async fn heartbeat_with_gate_and_budget(
     connection: &mut crate::WriteConnection<'_>,
@@ -1316,6 +1320,7 @@ pub async fn heartbeat_with_gate_and_budget(
     gate: Option<&WorkerGateReport>,
     headroom: Option<&WorkerHeadroom>,
     budget_report: WorkerBudgetReport,
+    build: Option<&crate::types::WorkerBuild>,
 ) -> Result<HeartbeatOutcome, crate::Error> {
     let now = connection.now();
     let current: Option<WorkerHeartbeatRow> = crate::schema::workers::table
@@ -1398,12 +1403,19 @@ pub async fn heartbeat_with_gate_and_budget(
     let next_budget = owner.map(|owner| owner.budget).or(stored_budget);
     assert!(!next_budget_enabled || next_budget.is_some());
     assert!(current.budget_reserved_job_id.is_none() || next_budget_enabled);
+    let next_build_since = match (build, current.build_since) {
+        (None, _) => None,
+        (Some(reported), Some(since)) if current.build.as_ref() == Some(reported) => Some(since),
+        (Some(_), _) => Some(now.get()),
+    };
     let row: WorkerRow = diesel::update(
         crate::schema::workers::table
             .filter(crate::schema::workers::id.eq(worker_id))
             .filter(crate::schema::workers::status.ne(crate::types::WorkerStatus::Revoked)),
     )
     .set((
+        crate::schema::workers::build.eq(build),
+        crate::schema::workers::build_since.eq(next_build_since),
         crate::schema::workers::status.eq(next_status),
         crate::schema::workers::cpu_cores.eq(hardware.cpu_cores),
         crate::schema::workers::memory_mib.eq(hardware.memory_mib),

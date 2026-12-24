@@ -4250,6 +4250,7 @@ memory_mib = 4096
                     gate,
                     headroom.as_ref(),
                     report,
+                    None,
                 )
                 .await
             })

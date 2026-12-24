@@ -298,11 +298,17 @@
             }
           );
 
+          workerBuild = import ./nix/worker-build.nix {
+            inherit (pkgs) lib;
+            root = ./.;
+          };
+
           ciWorker = craneLib.buildPackage (
             common
             // {
               pname = "garimpo-worker";
               cargoArtifacts = deps;
+              GARIMPO_WORKER_BUILD = workerBuild;
               cargoExtraArgs = "--locked ${ciWorkerArgs}";
               doCheck = false;
 
@@ -501,6 +507,7 @@
               version
               src
               revision
+              workerBuild
               ;
             inherit (ciWorker.meta) homepage;
             inherit (ciWorker) meta;

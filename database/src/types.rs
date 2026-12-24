@@ -56,6 +56,7 @@ pub use self::domain_text::PULL_REQUEST_GHOST_AUTHOR;
 pub use self::domain_text::PullRequestAuthor;
 pub use self::domain_text::SUMMARY_MARKDOWN_BYTES_MAX;
 pub use self::domain_text::SummaryMarkdown;
+pub use self::domain_text::WorkerBuild;
 pub use self::enums::AnnotationStyle;
 pub use self::enums::ArtifactKind;
 pub use self::enums::CommitPusher;

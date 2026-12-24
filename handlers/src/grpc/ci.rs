@@ -1891,6 +1891,11 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
         let headroom = parse_worker_headroom_report(request.headroom)?;
         let budget_report =
             parse_budget_report(request.supports_budget_leasing, request.owner_budget)?;
+        let build = request
+            .build
+            .map(database::types::WorkerBuild::try_from)
+            .transpose()
+            .map_err(|_| tonic::Status::invalid_argument("invalid worker build"))?;
         if gate.is_some() && request.accepting_work {
             return Err(tonic::Status::invalid_argument(
                 "gated worker must not report accepting_work = true",
@@ -1918,6 +1923,7 @@ impl crate::grpc::whole::public::WorkerService for WorkerGrpc {
             gate,
             headroom,
             budget_report,
+            build,
         )
         .await
         .map_err(|error| crate::grpc::retried_database_status(&error))?;
