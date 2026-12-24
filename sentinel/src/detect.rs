@@ -437,6 +437,7 @@ pub fn flaky(
         failures: flake.failures,
         attempts: flake.attempts,
         commits: flake.commits,
+        streak: Some(flake.streak),
         runs: flake.runs,
     };
     project_signal(&crate::config::ProbeName::flaky_tests(), project, repo, signal)

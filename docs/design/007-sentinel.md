@@ -436,10 +436,39 @@ from the JUnit report, or from the nextest log.
 | Unrelated changes | A test fails on 3 or more branches, with 3 or more passes in between |
 
 Each flaky test or check gets one finding, with its failure rate and its runs, for the project's own
-repository. Closing the issue as completed starts a new count one day later, so branches without the
-fix don't reopen it. A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest
-for the next hour. Once an issue is filed, each sweep also reads the issues of that repository, so
-the GitHub token needs access to it.
+repository. The finding also says when it last failed and how many times it has passed since.
+
+A flake that was fixed leaves the findings without waiting for 14 days, and nobody has to close an
+issue. It leaves when so many passes in a row would be unlikely if it still failed as often as before:
+
+- **Rate** is its failures divided by its attempts, up to and including the last failure. An attempt
+  is one of its failures, or a pass of a check that it failed in.
+- **Streak** is the number of passes of those checks after the last failure. Cached passes don't
+  count, because nothing ran.
+- It leaves when `(1 - rate) ^ streak` is less than 0.05 and the streak is 5 or more. The minimum only
+  matters when it failed in almost half of its attempts or more. Without it, one lucky pass would
+  clear a test that had always failed.
+
+| Failures / attempts until the last one | Passes since | Chance | Result |
+| --- | --- | --- | --- |
+| 4 / 194 | 204 | 1% | Leaves |
+| 5 / 57 | 82 | under 1% | Leaves |
+| 7 / 67 | 25 | 6% | Stays, and leaves after 28 passes |
+| 3 / 244 | 153 | 15% | Stays |
+| 17 / 93 | 3 | 55% | Stays |
+
+A failure after the last one it left with brings it back in the next sweep, with its history of the
+last 14 days. A failure that a sweep reads late counts too. Nothing else brings it back: when old
+runs drop out of the 14 days, the rate changes, but a flake that left stays away until it fails again.
+The exception is a flake that failed again after its issue was closed. Sweeps don't count how often
+they miss a finding whose issue is closed, so a changed rate can bring that flake back.
+
+Closing the issue as completed also counts as a fix. It starts a new count one day later, so branches
+without the fix don't reopen it.
+
+A sweep reads at most 20 new failures and 64 MiB of logs, and leaves the rest for the next hour. Once
+an issue is filed, each sweep also reads the issues of that repository, so the GitHub token needs
+access to it.
 
 ### Investigations
 

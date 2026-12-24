@@ -417,8 +417,10 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 2. Runs the `migrations-only-grow` rule of `dev lint` against the commit homelab pins. The
    `lint-base` step compares with the previous push, so it can miss an earlier violation.
 3. Pushes the four images as `sha-<commit>` and `<commit>`, then `main` if the commit is still its tip.
-4. Reads homelab again, opens the pull request and waits for its merge.
-5. Reads homelab once more. If an older deploy landed on top, it deploys once more.
+4. Uploads the packages `garimpo`, `web` and `garimpo-worker` to the
+   [public cache](#the-public-cache). If that fails, it says so in its log and deploys anyway.
+5. Reads homelab again, opens the pull request and waits for its merge.
+6. Reads homelab once more. If an older deploy landed on top, it deploys once more.
 
 | homelab pins | The step |
 | --- | --- |
@@ -428,10 +430,11 @@ their `main` tag, so [another step](#the-fuzz-and-mutants-images) pushes them on
 | Anything else: an unrelated commit, pins that disagree, a missing pin or one without a digest | Fails and changes nothing |
 
 If the pins disagree, make them agree in homelab, then rerun the step. It also fails before the pull
-request if a secret is missing or an upload fails.
+request if a secret is missing or an image upload fails.
 
-The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only) and `HOMELAB_REPO_TOKEN`
-(Contents and Pull requests on homelab), on the project's Secrets tab, for `refs/heads/main`.
+The secrets are `GHCR_USERNAME`, `GHCR_TOKEN` (`write:packages` only), `HOMELAB_REPO_TOKEN`
+(Contents and Pull requests on homelab) and `CACHIX_AUTH_TOKEN` (write access to the cache `garimpo`
+only), on the project's Secrets tab, for `refs/heads/main`.
 
 ### The deploy restarts garimpo
 
@@ -465,7 +468,7 @@ build parallelism. So a deploy takes as long as what the push changed takes to b
 | The push changes | The deploy builds |
 | --- | --- |
 | Only `frontend/` | The web app, then the four image archives. It compiles no Rust |
-| Rust sources, migrations, `proto/` or `.env` | The server, the analyst and the static worker, then the image archives. Also the web app if `proto/` changed |
+| Rust sources, migrations, `proto/` or `.env` | The server, the analyst, the static worker and the public cache's worker, then the image archives. Also the web app if `proto/` changed |
 | `Cargo.toml` or `Cargo.lock` | The dependencies too, before the three binaries |
 | Only docs, `ci.toml` or workflows | The four image archives |
 
@@ -474,6 +477,19 @@ its environment. The binaries don't: the server reads its commit from `GARIMPO_C
 starts, and the `rust-builds-ignore-commit` step fails if a Rust derivation changes with the commit
 or with `frontend/`. A released image whose `GARIMPO_COMMIT` is missing or isn't a commit doesn't
 start. A build of no commit, like a local one, sets `none`, as `.env` does.
+
+### The public cache
+
+[garimpo.cachix.org](https://garimpo.cachix.org) lets people install garimpo on `x86_64-linux`
+without compiling it, as [the quick start](quickstart.md) says. garimpo's own CI doesn't use it.
+
+- Cachix signs what it gets. Whoever has `CACHIX_AUTH_TOKEN` can put programs on every machine that
+  trusts the cache, so only the deploy worker gets it. If it leaks, revoke it in Cachix first.
+- Only this step uploads. A commit that it skips because a newer one is ready is never in the cache,
+  and neither is a deploy from GitHub Actions.
+- The free plan has 5 GB, about a week of pushes at 40 MB each. When it is full, Cachix deletes what
+  nobody used for the longest time. The last three versions of each package are pinned and stay.
+- The deploy worker compiles `garimpo-worker` twice: static for the image, and dynamic for the cache.
 
 ### The fuzz and mutants images
 

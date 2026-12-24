@@ -16,6 +16,7 @@ pub const RUNS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwr
 pub const FAILED_TESTS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const DAILY_SIGHTINGS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(20_000).unwrap();
 pub const FLAKY_REPOS_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(1_024).unwrap();
+pub const FLAKES_LEFT_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(5_000).unwrap();
 pub const PRUNED_AT_ONCE_MAX: std::num::NonZeroU16 = std::num::NonZeroU16::new(512).unwrap();
 
 #[derive(
@@ -267,6 +268,36 @@ pub async fn end_snooze(
     ))
     .execute_at_most_one(connection)
     .await
+}
+
+#[derive(
+    Debug, Clone, PartialEq, Eq, diesel::deserialize::Queryable, diesel::expression::Selectable,
+)]
+#[diesel(table_name = crate::schema::sentinel_findings)]
+pub struct FlakeLeft {
+    pub fingerprint: crate::types::sentinel::SentinelFingerprint,
+    pub evidence_json: serde_json::Value,
+    pub last_seen: time::OffsetDateTime,
+}
+
+pub async fn flakes_left_since(
+    connection: &mut crate::ReadConnection<'_>,
+    since: time::OffsetDateTime,
+) -> Result<Vec<FlakeLeft>, crate::Error> {
+    let flaky = crate::types::sentinel::SentinelProbeKind::Flaky;
+    let zero = crate::types::NonNegativeInteger::try_from(0)
+        .unwrap_or_else(|_| unreachable!("0 is non-negative"));
+    crate::schema::sentinel_findings::table
+        .filter(crate::schema::sentinel_findings::kind.eq(flaky))
+        .filter(crate::schema::sentinel_findings::absent_sweeps.gt(zero))
+        .filter(crate::schema::sentinel_findings::last_seen.ge(since))
+        .order((
+            crate::schema::sentinel_findings::last_seen.desc(),
+            crate::schema::sentinel_findings::fingerprint.asc(),
+        ))
+        .select(FlakeLeft::as_select())
+        .load_up_to(connection, FLAKES_LEFT_MAX)
+        .await
 }
 
 pub async fn flaky_issue_repos(

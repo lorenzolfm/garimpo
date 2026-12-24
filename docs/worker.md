@@ -438,6 +438,23 @@ after other infrastructure failures, Garimpo leases it again while it has attemp
 included. A commit that `git` can't fetch gets the same mark, but has its own retries. A fetch that
 fails inside a Nix build, like a crate or a source tarball, isn't recognised.
 
+### Status of fuzz and mutation runs
+
+While a fuzz or mutation run is active, the worker keeps asking Kubernetes or Podman for its state.
+A timeout, a refused or dropped connection, HTTP 429 or HTTP 5xx doesn't end the job, because the
+run itself may be fine.
+
+- The worker asks again after 1, 2, 4, 8 and 16 seconds, then after 30 seconds each time, until 5
+  minutes after the first failure. The run's deadline, a cancellation and a lost lease still apply.
+- The job's log says when the status can't be read and when it can be read again. Output from the
+  run in between arrives after that.
+- If the status still can't be read after 5 minutes, the job ends as `worker_lost` with the last
+  error.
+- If the run was still waiting to start, its time to start begins again once the status can be read,
+  because the worker can't tell what happened in between.
+- Any other error, like a missing job, a refused permission or an invalid answer, ends the job at
+  once.
+
 ### Measure how often deploys need the network
 
 Count one night's deploys in the deploy worker's logs. Each deploy with a `flake.lock` logs one

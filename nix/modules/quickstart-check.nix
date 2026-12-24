@@ -133,7 +133,10 @@ let
   };
 
   serverModule = {
-    imports = [ (module "garimpo-server.nix") ];
+    imports = [
+      (module "garimpo-cache.nix")
+      (module "garimpo-server.nix")
+    ];
     systemd.services.garimpo.environment.GITHUB_API_BASE_URL = "http://127.0.0.1:9000";
   };
 
@@ -196,10 +199,11 @@ in
 assert lib.assertMsg (
   map baseNameOf garimpo-host.modules == [
     "configuration.nix"
+    "garimpo-cache.nix"
     "garimpo-server.nix"
   ]
   && garimpo-host.specialArgs == { inherit garimpo; }
-) "docs/quickstart.md: flake.nix doesn't pass garimpo to garimpo-server.nix";
+) "docs/quickstart.md: flake.nix misses a module or doesn't pass garimpo to it";
 assert
   workerNames == [
     "mac-1"

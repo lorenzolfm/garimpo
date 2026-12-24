@@ -578,13 +578,8 @@ async fn serve(
                 garimpo::cache::retention::run(pool, store, policy, stop)
             });
         }
-        let (draining, drain) = stop::Draining::within(&tasks);
-        let (grpc_state, grpc_draining) = (state.clone(), draining.clone());
-        tasks.spawn("gRPC", |stop| serve::grpc(grpc, grpc_state, grpc_draining, stop.closed()));
-        let (admin_app_state, admin_draining) = (state.clone(), draining.clone());
-        tasks.spawn("admin gRPC", |stop| {
-            serve::admin_grpc(admin_grpc, admin, admin_app_state, admin_draining, stop.closed())
-        });
+        let listeners = serve::DrainedListeners { grpc, admin_grpc, rest };
+        let (draining, drain) = serve::spawn_drained(&mut tasks, listeners, state, admin);
         let (leader_outbox, leader_reaper, leader_sessions, leader_draining) = (
             databases.outbox.clone(),
             databases.crons.clone(),
@@ -599,7 +594,7 @@ async fn serve(
                 signals: cron_signals,
                 integrations: Some(cron_integrations),
             },
-            draining.clone(),
+            draining,
         );
         tasks.spawn("crons", |stop| {
             garimpo::cron::run(schedule, cron_context, crons_draining, stop)
@@ -620,7 +615,6 @@ async fn serve(
         tasks.spawn("watch", |stop| {
             garimpo::watch::run(watches, watch_database, watch_sessions, stop)
         });
-        tasks.spawn("REST", |stop| serve::rest(rest, state, draining, stop.closed()));
         tasks.spawn("MCP", |stop| serve::mcp(mcp, mcp_state, stop.closed()));
         if let Some((listener, webhook_state)) = webhook_listener {
             tasks.spawn("webhook", |stop| serve::webhook(listener, webhook_state, stop.closed()));
@@ -653,27 +647,11 @@ async fn serve(
             failure = tasks.failure() => break 'ran failed(&failure),
         };
         let signalled = tokio::time::Instant::now();
-        let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
         let drain_seconds = drain_window.get().as_secs();
         tracing::info!(signal = signal.name(), drain_seconds, "draining");
-        drop(drain);
         assert!(drain_window.get() <= crate::shutdown::DRAIN_MAX, "{:?}", drain_window.get());
-        let window = tokio::select! {
-            () = tokio::time::sleep(drain_window.get()) => Window::RanItsCourse,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-            failure = tasks.failure() => {
-                stopped(&failure);
-                Window::CutShort
-            },
-        };
-
-        let stopping = tasks.stop();
-
-        let waited = tokio::select! {
-            waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
-            signal = signals.next() => break 'ran Ran::Interrupted(signal),
-        };
-        ended(window, waited, flush_by)
+        let window = tokio::time::sleep(drain_window.get());
+        drain_and_stop(signalled, drain, window, tasks, &mut signals).await
     };
     let (code, flush_by) = match ran {
         Ran::Stopped { flush_by } => (std::process::ExitCode::SUCCESS, flush_by),
@@ -712,6 +690,7 @@ async fn serve(
     Ok(code)
 }
 
+#[derive(Debug)]
 enum Ran {
     Stopped { flush_by: tokio::time::Instant },
     Failed { flush_by: tokio::time::Instant },
@@ -722,6 +701,33 @@ enum Ran {
 enum Window {
     RanItsCourse,
     CutShort,
+}
+
+async fn drain_and_stop(
+    signalled: tokio::time::Instant,
+    drain: stop::Drain,
+    window: impl Future<Output = ()>,
+    mut tasks: stop::Tasks,
+    signals: &mut crate::shutdown::Signals,
+) -> Ran {
+    let flush_by = signalled + crate::shutdown::SHUTDOWN_MAX;
+    drop(drain);
+    let window = tokio::select! {
+        () = window => Window::RanItsCourse,
+        signal = signals.next() => return Ran::Interrupted(signal),
+        failure = tasks.failure() => {
+            stopped(&failure);
+            Window::CutShort
+        },
+    };
+
+    let stopping = tasks.stop();
+
+    let waited = tokio::select! {
+        waited = stopping.wait(signalled + crate::shutdown::FINISHED_BY) => waited,
+        signal = signals.next() => return Ran::Interrupted(signal),
+    };
+    ended(window, waited, flush_by)
 }
 
 fn ended(
