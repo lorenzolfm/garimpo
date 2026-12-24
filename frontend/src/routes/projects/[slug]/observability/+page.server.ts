@@ -1,25 +1,15 @@
-import { parseAnalysisKind, type ProjectAnalysesView } from "$lib/analyses";
+import { parseAnalysisKind, type ProbeReviewView, type ProjectAnalysesView } from "$lib/analyses";
 import { isValidProjectSlug } from "$lib/fuzz";
 import {
-  COMPARATOR_OPTIONS,
-  OBSERVABILITY_WINDOW_SECONDS_MAX,
-  OBSERVABILITY_WINDOW_SECONDS_MIN,
-  PROBE_KIND_OPTIONS,
-  SEVERITY_OPTIONS,
   feedsOfSources,
   isValidKubernetesNamespace,
   isValidLokiSelector,
   isValidProbeName,
-  isValidProbeQuery,
   isValidServiceName,
   isValidUuid,
   normalizeProbeQueryInput,
   parseServiceNamesInput,
   type ProbeFeedView,
-  type ProbeThresholdComparatorName,
-  type ProbeThresholdView,
-  type ProjectProbeKindName,
-  type ProjectProbeSeverityName,
 } from "$lib/observability";
 import {
   parseCheckName,
@@ -28,7 +18,15 @@ import {
   type ProjectPerformanceView,
   type WindowDays,
 } from "$lib/performance";
-import { listProjectAnalyses, requestAnalysis, setAnalysisEnabled } from "$lib/server/analyses";
+import {
+  acceptProbe,
+  listProjectAnalyses,
+  rejectProbe,
+  requestAnalysis,
+  setAnalysisEnabled,
+  tryProbe,
+  type EditedProbe,
+} from "$lib/server/analyses";
 import { readFormString, requireAuthenticatedSession } from "$lib/server/auth";
 import { getProjectPerformance, grpcCode, grpcProblem } from "$lib/server/ci";
 import { handleCreateInsightAction } from "$lib/server/insights";
@@ -41,9 +39,14 @@ import {
   setProjectProbeEnabled,
   upsertProjectProbe,
 } from "$lib/server/observability";
+import { parseProbeKind, parseSeverity, readEditedProbe } from "$lib/server/probe-form";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
+
+const PROBE_NAME_PROBLEM =
+  "Probe name must start with a lowercase letter and use only lowercase letters, digits, " +
+  "or '-' (max 64 bytes).";
 
 interface ConnectedFeeds {
   dataSources: number | null;
@@ -166,21 +169,19 @@ export const load: PageServerLoad = async ({ params, parent, locals, url, depend
   };
 };
 
-function parseKind(raw: string): ProjectProbeKindName | null {
-  return PROBE_KIND_OPTIONS.includes(raw as ProjectProbeKindName)
-    ? (raw as ProjectProbeKindName)
-    : null;
+function readProposal(form: FormData): string | null {
+  const proposalPublicId = readFormString(form, "proposalPublicId").trim();
+  return isValidUuid(proposalPublicId) ? proposalPublicId : null;
 }
 
-function parseComparator(raw: string): ProbeThresholdComparatorName | null {
-  const found = COMPARATOR_OPTIONS.find((item) => item.value === raw);
-  return found ? found.value : null;
+function readReviewedProbe(form: FormData): EditedProbe | string {
+  const kind = parseProbeKind(readFormString(form, "kind").trim());
+  return kind === null ? "Kind must be metrics, logs, or traces." : readEditedProbe(form, kind);
 }
 
-function parseSeverity(raw: string): ProjectProbeSeverityName | null {
-  return SEVERITY_OPTIONS.includes(raw as ProjectProbeSeverityName)
-    ? (raw as ProjectProbeSeverityName)
-    : null;
+function reviewFailure(status: number, proposalPublicId: string, problem: string) {
+  const review: ProbeReviewView = { proposalPublicId, problem, tried: null };
+  return fail(status, { review });
 }
 
 export const actions: Actions = {
@@ -236,6 +237,80 @@ export const actions: Actions = {
     } catch (caught) {
       const problem = observabilityProblem(caught);
       return fail(problem.status, { analysisError: problem.message });
+    }
+  },
+
+  tryProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const form = await event.request.formData();
+    const proposalPublicId = readProposal(form);
+    if (proposalPublicId === null) {
+      return fail(400, { analysisError: "No such proposed probe." });
+    }
+    const edited = readReviewedProbe(form);
+    if (typeof edited === "string") {
+      return reviewFailure(400, proposalPublicId, edited);
+    }
+    try {
+      const tried = await tryProbe(session.token, proposalPublicId, edited);
+      const review: ProbeReviewView = { proposalPublicId, problem: null, tried };
+      return { review };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return reviewFailure(problem.status, proposalPublicId, problem.message);
+    }
+  },
+
+  acceptProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const form = await event.request.formData();
+    const proposalPublicId = readProposal(form);
+    if (proposalPublicId === null) {
+      return fail(400, { analysisError: "No such proposed probe." });
+    }
+    const name = readFormString(form, "name").trim();
+    if (!isValidProbeName(name)) {
+      return reviewFailure(400, proposalPublicId, PROBE_NAME_PROBLEM);
+    }
+    const severity = parseSeverity(readFormString(form, "severity").trim());
+    if (severity === null) {
+      const problem = "Severity must be info, warning, high, or critical.";
+      return reviewFailure(400, proposalPublicId, problem);
+    }
+    const edited = readReviewedProbe(form);
+    if (typeof edited === "string") {
+      return reviewFailure(400, proposalPublicId, edited);
+    }
+    try {
+      const accepted = { ...edited, name, severity };
+      const probe = await acceptProbe(session.token, proposalPublicId, accepted);
+      return {
+        analysisMessage: `Accepted. The probe ${probe.name} runs from the next Sentinel sweep.`,
+      };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return reviewFailure(problem.status, proposalPublicId, problem.message);
+    }
+  },
+
+  rejectProbe: async (event) => {
+    const session = requireAuthenticatedSession(event.locals);
+    const form = await event.request.formData();
+    const proposalPublicId = readProposal(form);
+    if (proposalPublicId === null) {
+      return fail(400, { analysisError: "No such proposed probe." });
+    }
+    const reason = readFormString(form, "reason").trim();
+    if (reason === "") {
+      const problem = "Say why, so the next proposals learn from it.";
+      return reviewFailure(400, proposalPublicId, problem);
+    }
+    try {
+      await rejectProbe(session.token, proposalPublicId, reason);
+      return { analysisMessage: "Rejected. The next analysis reads your reason." };
+    } catch (caught) {
+      const problem = observabilityProblem(caught);
+      return reviewFailure(problem.status, proposalPublicId, problem.message);
     }
   },
 
@@ -395,73 +470,27 @@ export const actions: Actions = {
     }
     if (!isValidProbeName(name)) {
       return fail(400, {
-        probeError:
-          "Probe name must start with a lowercase letter and use only lowercase letters, digits, " +
-          "or '-' (max 64 bytes).",
+        probeError: PROBE_NAME_PROBLEM,
         probeValues,
       });
     }
-    const kind = parseKind(kindRaw);
+    const kind = parseProbeKind(kindRaw);
     if (!kind) {
       return fail(400, { probeError: "Kind must be metrics, logs, or traces.", probeValues });
     }
     if (!isValidUuid(feedPublicId)) {
       return fail(400, { probeError: "Choose a feed of a connected data source.", probeValues });
     }
-    if (!isValidProbeQuery(query)) {
-      return fail(400, {
-        probeError: "Query must be 1..=4096 bytes with no invalid control characters.",
-        probeValues,
-      });
+    const edited = readEditedProbe(form, kind);
+    if (typeof edited === "string") {
+      return fail(400, { probeError: edited, probeValues });
     }
-
-    const windowSeconds = Number(windowRaw);
-    if (
-      !/^[0-9]+$/.test(windowRaw) ||
-      !Number.isInteger(windowSeconds) ||
-      windowSeconds < OBSERVABILITY_WINDOW_SECONDS_MIN ||
-      windowSeconds > OBSERVABILITY_WINDOW_SECONDS_MAX
-    ) {
-      return fail(400, {
-        probeError:
-          `Window must be between ${OBSERVABILITY_WINDOW_SECONDS_MIN} and ` +
-          `${OBSERVABILITY_WINDOW_SECONDS_MAX} seconds.`,
-        probeValues,
-      });
-    }
-
     const severity = parseSeverity(severityRaw);
     if (!severity) {
       return fail(400, {
         probeError: "Severity must be info, warning, high, or critical.",
         probeValues,
       });
-    }
-
-    let threshold: ProbeThresholdView | null = null;
-    if (kind === "logs") {
-      if (comparatorRaw.length > 0 || thresholdValueRaw.length > 0) {
-        return fail(400, {
-          probeError: "Log probes do not accept a numeric threshold.",
-          probeValues,
-        });
-      }
-    } else if (comparatorRaw.length > 0 || thresholdValueRaw.length > 0) {
-      if (comparatorRaw.length === 0 || thresholdValueRaw.length === 0) {
-        return fail(400, {
-          probeError: "Provide both threshold comparator and value, or leave both blank.",
-          probeValues,
-        });
-      }
-      const comparator = parseComparator(comparatorRaw);
-      const value = Number(thresholdValueRaw);
-      if (!comparator || !Number.isFinite(value)) {
-        return fail(400, {
-          probeError: "Threshold must have a valid comparator and finite number.",
-          probeValues,
-        });
-      }
-      threshold = { comparator, value };
     }
 
     try {
@@ -471,9 +500,7 @@ export const actions: Actions = {
         name,
         kind,
         feedPublicId,
-        query,
-        threshold,
-        windowSeconds,
+        ...edited,
         severity,
         enabled,
       });

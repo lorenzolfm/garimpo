@@ -357,6 +357,10 @@ async fn serve(
         let lister: std::sync::Arc<dyn features::pull_request_sync::PullRequestLister> = cloned;
         lister
     });
+    let cron_signals = Some(garimpo::cron::Signals {
+        cipher: std::sync::Arc::clone(&cipher),
+        reader: grafana_connector.clone(),
+    });
     let mut state = handlers::state::AppState {
         cache_url: cache.as_ref().and_then(|settings| settings.url.clone()),
         database: databases.public.pool(),
@@ -588,6 +592,7 @@ async fn serve(
                 database: databases.crons.clone(),
                 github: github_client.clone(),
                 sentinel: Some(std::sync::Arc::clone(&sentinel_runtime)),
+                signals: cron_signals,
             },
             draining.clone(),
         );

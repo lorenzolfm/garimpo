@@ -78,7 +78,8 @@ again, through the same scope, and rejects the insight when:
 
 - it cites nothing, or a result from elsewhere
 - a cited value is more than 5% away from what the query returns now
-- an open insight has the same title
+- an earlier insight has the same title or cites the same evidence, unless its outcome was measured. A
+  dismissed one counts too
 - the project already has 100 open insights
 
 An explanation of a finding also has one to three [solutions](design/007-sentinel.md#solutions) when its
@@ -94,8 +95,56 @@ are already waiting.
 A suggestion must have two or three options and cite a signal, a CI run of the project or a page that
 the run visited. See [what is checked](design/009-loops.md#what-is-checked).
 
-Proposed probes are stored and shown, and don't run. Accepting them is
-[#375](https://github.com/lorenzolfm/garimpo/issues/375).
+Proposed probes and insights wait for a person. See [Review](#review).
+
+## Review
+
+The project's Observability page lists the proposed probes and the insights. A proposed probe doesn't
+run, and no issue is filed, until a signed-in person presses the button.
+
+### Proposed Probes
+
+Each one shows what it watches and why, its query, and the last 7 days of data with the threshold on
+the chart and how often it would have fired. A link opens the same query in Grafana.
+
+- Edit the query, threshold or window, and **Try on the last 7 days** to see the week again. garimpo
+  keeps an edited query inside the project's scope, both when you try it and when you accept it.
+- **Accept** makes it a [project probe](observability.md#data-sources), which the next sweep runs.
+- **Reject** asks why. Later `observe` runs get the last 40 rejected probes with their reasons.
+
+### Insights
+
+An insight says what is happening, why it matters, how confident the agent is, and two or three ways
+to deal with it, with one recommended. It charts each cited query, links it to Grafana, and names the
+harness and the model that wrote it. The most severe and most confident ones come first.
+
+**Dismiss** asks why: wrong, already known, or not worth it. The next analyses get the title, the reason
+and your note. Insights that share a query with one that was wrong or not worth it rank lower.
+
+**File this issue** shows the exact text first, and you can edit it. garimpo never files one alone. The
+issue gets the label `garimpo-insight` and a link back. The text leaves out:
+
+| What | When |
+| --- | --- |
+| Log lines that the agent copied | Always |
+| Log queries, as they can quote a line | Always |
+| Personal details of known shapes | In a public repository |
+| The cited queries of the project's database, with their numbers | In a public repository |
+
+To find copied log lines, garimpo reads again the logs and the CI job logs that the analysis read, and
+replaces each run of 5 or more of their words with `[log line left out]`. A shorter line counts from
+3 words. It does that before it stores the insight. When it can't read the logs again, the analysis goes
+back to the queue. An agent can still describe a line in other words, or write a number that it read in
+the database, so read the text before you file it.
+
+### Did It Help?
+
+An agent can name one of the cited queries as the one that shows whether the work paid off. When the
+issue closes, garimpo waits for that query's window and one more hour, and runs it again. It says
+whether the value improved, got worse or didn't change, with 10% as the least change that counts, and
+shows both charts. It measures again every 7 days, for 28 days. Later analyses get the outcome.
+
+The `reflect-insights` cron does this every 5 minutes, together with the [CI insights](ci-insights.md).
 
 ## Run It
 

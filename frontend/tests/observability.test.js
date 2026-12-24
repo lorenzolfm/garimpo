@@ -361,6 +361,8 @@ describe("/projects/[slug]/observability SSR rendering", () => {
                   rationale: "Watches sustained 5xx errors.",
                   pointsEvaluated: 168,
                   pointsFired: 3,
+                  points: [],
+                  state: "open",
                 },
               ],
               insights: [
@@ -372,11 +374,16 @@ describe("/projects/[slug]/observability SSR rendering", () => {
                   action: "Increase DB_POOL_MAX_CONNS to 32.",
                   evidence: [],
                   databaseEvidence: [],
+                  state: "open",
                 },
               ],
               rejections: [],
             },
           ],
+          openProbes: [],
+          insights: [],
+          runnerLastSeenAt: null,
+          runnerOnline: true,
         },
       },
       {
@@ -393,8 +400,7 @@ describe("/projects/[slug]/observability SSR rendering", () => {
     assert.match(body, /Insight added/);
     assert.match(body, /Open project insights →/);
     assert.match(body, /href="\/insights\?project=garimpo"/);
-    assert.match(body, /Load into probe editor/);
-    assert.match(body, /Copy query/);
-    assert.match(body, /Track in Insights/);
+    assert.match(body, /http-5xx-rate<\/span>:\s+waits for you/);
+    assert.match(body, /href="\/projects\/garimpo\/observability\/insights\/[^"]*"/);
   });
 });

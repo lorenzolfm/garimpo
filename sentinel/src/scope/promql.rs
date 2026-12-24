@@ -172,7 +172,8 @@ impl std::fmt::Display for Scoped<'_> {
             Expr::Number(text) => formatter.write_str(text),
             Expr::Text(value) => formatter.write_str(&crate::scope::lex::quote(value)),
             Expr::Selector { matchers, window, offset_ms } => {
-                let all = std::iter::once(self.scope).chain(matchers);
+                let others = matchers.iter().filter(|matcher| *matcher != self.scope);
+                let all = std::iter::once(self.scope).chain(others);
                 write!(formatter, "{{{}}}", crate::scope::join(all, ", "))?;
                 if let Some(window) = window {
                     write!(formatter, "[{}ms]", window.range_ms)?;

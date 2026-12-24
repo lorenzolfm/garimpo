@@ -158,7 +158,7 @@ fn parse_comparator(
     }
 }
 
-fn parse_severity(
+pub(super) fn parse_severity(
     raw: crate::proto::ProjectProbeSeverity,
 ) -> Result<database::types::observability::ProjectProbeSeverity, tonic::Status> {
     match raw {
@@ -180,7 +180,26 @@ fn parse_severity(
     }
 }
 
-fn parse_window_seconds(
+pub(super) fn threshold_audit(
+    raw: Option<&crate::grpc::whole::public::ProbeThreshold>,
+) -> Option<serde_json::Value> {
+    raw.map(
+        |raw| serde_json::json!({ "comparator": raw.comparator.as_str_name(), "value": raw.value }),
+    )
+}
+
+pub(super) fn parse_threshold(
+    raw: Option<crate::grpc::whole::public::ProbeThreshold>,
+) -> Result<Option<database::types::observability::ProbeThreshold>, tonic::Status> {
+    raw.map(|raw| {
+        let comparator = parse_comparator(raw.comparator)?;
+        database::types::observability::ProbeThreshold::try_new(comparator, raw.value)
+            .map_err(|error| tonic::Status::invalid_argument(format!("threshold: {error}")))
+    })
+    .transpose()
+}
+
+pub(super) fn parse_window_seconds(
     raw: u32,
 ) -> Result<database::types::observability::ObservabilityWindowSeconds, tonic::Status> {
     let narrow = i32::try_from(raw).map_err(|_| {
@@ -393,10 +412,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             "kind": req.kind.as_str_name(),
             "feed_public_id": req.feed_public_id,
             "query": req.query,
-            "threshold": req.threshold.as_ref().map(|t| serde_json::json!({
-                "comparator": t.comparator.as_str_name(),
-                "value": t.value,
-            })),
+            "threshold": threshold_audit(req.threshold.as_ref()),
             "window_seconds": req.window_seconds,
             "severity": req.severity.as_str_name(),
             "enabled": req.enabled,
@@ -433,16 +449,7 @@ impl crate::grpc::whole::public::ObservabilityService for Observability {
             let query =
                 database::types::observability::ObservabilityProbeQuery::parse_trimmed(&req.query)
                     .map_err(|error| tonic::Status::invalid_argument(format!("query: {error}")))?;
-            let threshold = req
-                .threshold
-                .map(|raw| {
-                    let comparator = parse_comparator(raw.comparator)?;
-                    database::types::observability::ProbeThreshold::try_new(comparator, raw.value)
-                        .map_err(|error| {
-                            tonic::Status::invalid_argument(format!("threshold: {error}"))
-                        })
-                })
-                .transpose()?;
+            let threshold = parse_threshold(req.threshold)?;
             let window_seconds = parse_window_seconds(req.window_seconds)?;
             let severity = parse_severity(req.severity)?;
             let outcome = features::observability::upsert_project_probe(

@@ -230,6 +230,7 @@ async fn verify_probe(
         points_fired: count(tried.points_fired)
             .try_into()
             .unwrap_or_else(|_| unreachable!("a count isn't negative")),
+        points_json: serde_json::json!(tried.points),
     }))
 }
 
@@ -248,17 +249,12 @@ fn series_text(labels: &crate::signals::Labels) -> String {
     format!("{{{}}}", pairs.join(", "))
 }
 
-struct Evidence {
-    accepted: database::queries::analyses::NewEvidence,
-    points: Vec<(i64, f64)>,
-}
-
 async fn verify_evidence(
     garimpo: crate::signals::Garimpo<'_>,
     project_id: database::types::ProjectId,
     results: &[database::queries::signal_queries::Recorded],
     cited: &crate::analyses::answer::Evidence,
-) -> Result<Verdict<Evidence>, database::Error> {
+) -> Result<Verdict<database::queries::analyses::NewEvidence>, database::Error> {
     let reject = |reason| Ok(Verdict::Rejected(reason));
     let measure = database::types::analyses::EvidenceMeasure::ALL
         .iter()
@@ -278,12 +274,12 @@ async fn verify_evidence(
         cited.series.iter().map(|label| (label.name.clone(), label.value.clone())).collect();
     let citation = crate::signals::Citation { result, measure, series: &labels };
     let measured = crate::signals::measure_again(garimpo, project_id, citation).await?;
-    let crate::signals::Measurement { value: observed, points } = match measured {
-        crate::signals::Outcome::Read(observed) => observed,
+    let measurement = match measured {
+        crate::signals::Outcome::Read(measurement) => measurement,
         crate::signals::Outcome::Refused(refusal) => return Ok(refused(&refusal)),
     };
-    let Some(observed_value) = observed.filter(|observed| reproduces(cited.value, *observed))
-    else {
+    let crate::signals::Measurement { value, points, feed_id, scoped_query, .. } = measurement;
+    let Some(observed_value) = value.filter(|observed| reproduces(cited.value, *observed)) else {
         return reject(database::types::analyses::AnalysisRejection::ValueNotReproduced);
     };
     let series = match result.kind {
@@ -295,7 +291,7 @@ async fn verify_evidence(
         database::types::observability::ProjectProbeKind::Logs
         | database::types::observability::ProjectProbeKind::Traces => None,
     };
-    let accepted = database::queries::analyses::NewEvidence {
+    Ok(Verdict::Accepted(database::queries::analyses::NewEvidence {
         result_id: result.public_id,
         kind: result.kind,
         query: result.query.clone(),
@@ -306,8 +302,12 @@ async fn verify_evidence(
         series,
         cited_value: cited.value,
         observed_value,
-    };
-    Ok(Verdict::Accepted(Evidence { accepted, points }))
+        feed_id,
+        scoped_query: database::types::observability::ObservabilityProbeQuery::parse(scoped_query)
+            .ok(),
+        labels_json: serde_json::json!(labels),
+        points_json: serde_json::json!(points),
+    }))
 }
 
 fn unread<T>(refusal: &crate::integrations::Refusal) -> Verdict<T> {
@@ -410,6 +410,18 @@ struct Cited {
     reads: Vec<database::queries::integration_reads::Recorded>,
 }
 
+fn tracked(
+    given: &crate::analyses::answer::Tracked,
+    evidence_count: usize,
+) -> Option<database::queries::analyses::Tracked> {
+    let better = database::types::analyses::BetterDirection::ALL
+        .iter()
+        .copied()
+        .find(|better| better.label() == given.better)?;
+    let evidence = given.evidence;
+    (evidence < evidence_count).then_some(database::queries::analyses::Tracked { evidence, better })
+}
+
 async fn verify_insight(
     sources: Sources<'_>,
     asker: crate::signals::Asker,
@@ -421,14 +433,34 @@ async fn verify_insight(
     if insight.cited() == 0 {
         return reject(database::types::analyses::AnalysisRejection::CitesNothing);
     }
-    let (Some(title), Some(summary), Some(action), Ok(severity)) = (
+    let options: Option<Vec<_>> = insight.options.iter().map(choice).collect();
+    let (
+        Some(title),
+        Some(summary),
+        Some(importance),
+        Some(confidence),
+        Some(options),
+        Ok(tracked),
+        Ok(severity),
+    ) = (
         title(&insight.title),
         prose(&insight.summary),
-        prose(&insight.action),
+        prose(&insight.importance),
+        level(&insight.confidence),
+        options,
+        insight
+            .tracked
+            .as_ref()
+            .map(|given| tracked(given, insight.evidence.len()).ok_or(given))
+            .transpose(),
         insight.severity.parse::<database::types::observability::ProjectProbeSeverity>(),
-    ) else {
+    )
+    else {
         return reject(database::types::analyses::AnalysisRejection::Invalid);
     };
+    if insight.recommended >= options.len() {
+        return reject(database::types::analyses::AnalysisRejection::Invalid);
+    }
     let words = same_words(title.as_str());
     if known.insight_titles.iter().any(|open| same_words(open.as_str()) == words) {
         return reject(database::types::analyses::AnalysisRejection::Duplicate);
@@ -437,7 +469,7 @@ async fn verify_insight(
     for given in &insight.evidence {
         let project_id = asker.project_id;
         match verify_evidence(sources.garimpo, project_id, &cited.results, given).await? {
-            Verdict::Accepted(found) => evidence.push(found.accepted),
+            Verdict::Accepted(accepted) => evidence.push(accepted),
             Verdict::Rejected(reason) => return reject(reason),
             Verdict::Unavailable => return Ok(Verdict::Unavailable),
         }
@@ -458,7 +490,11 @@ async fn verify_insight(
         severity,
         title,
         summary,
-        action,
+        importance,
+        confidence,
+        options,
+        recommended: insight.recommended,
+        tracked,
         fingerprint,
         evidence,
         database_evidence,
@@ -674,7 +710,7 @@ async fn verify_suggestion(
         };
         let verdict =
             verify_evidence(garimpo, grounds.project_id, grounds.results, &cited.evidence).await?;
-        let Evidence { accepted: evidence, points } = match verdict {
+        let evidence = match verdict {
             Verdict::Accepted(evidence) => evidence,
             Verdict::Rejected(reason) => return reject(reason),
             Verdict::Unavailable => return Ok(Verdict::Unavailable),
@@ -690,7 +726,7 @@ async fn verify_suggestion(
             series: evidence.series,
             cited_value: evidence.cited_value,
             observed_value: evidence.observed_value,
-            points_json: serde_json::json!(points),
+            points_json: evidence.points_json,
         });
     }
     let new = database::queries::suggestions::NewSuggestion {
@@ -777,6 +813,18 @@ pub(crate) async fn verify(
     answer: &crate::analyses::answer::Answer,
 ) -> Result<Result<Verified, Unavailable>, database::Error> {
     let garimpo = sources.garimpo;
+    let unquoted;
+    let answer = if let crate::analyses::answer::Answer::Investigated(found) = answer {
+        match crate::analyses::quotes::left_out(garimpo, analysis, token_id, found).await? {
+            Ok(found) => {
+                unquoted = crate::analyses::answer::Answer::Investigated(found);
+                &unquoted
+            },
+            Err(unavailable) => return Ok(Err(unavailable)),
+        }
+    } else {
+        answer
+    };
     let (project_id, loop_id) = (analysis.project_id, analysis.loop_id);
     let asker = crate::signals::Asker { token_id, project_id };
     let wanted = cited_ids(answer);

@@ -1,0 +1,133 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { createServer as createHttpServer } from "node:http";
+import { Server, ServerCredentials } from "@grpc/grpc-js";
+import { createServer } from "vite";
+
+export const token = "test-admin-token";
+
+/**
+ * @typedef {(name: string, request: any) => object} Answer
+ * @typedef {import("@protobuf-ts/runtime-rpc").ServiceType} ServiceType
+ */
+
+/**
+ * The web app over an in-process gRPC server that the test answers for.
+ */
+export async function startFakeGarimpo() {
+  const rpc = new Server();
+  const port = await new Promise((resolve, reject) => {
+    rpc.bindAsync("127.0.0.1:0", ServerCredentials.createInsecure(), (error, port) => {
+      if (error) reject(error);
+      else resolve(port);
+    });
+  });
+  process.env.GARIMPO_GRPC_URL = process.env.GARIMPO_ADMIN_GRPC_URL = `127.0.0.1:${port}`;
+  const vite = await createServer({
+    logLevel: "error",
+    server: { middlewareMode: true, hmr: false, ws: false },
+  });
+  const http = createHttpServer((request, response) => {
+    vite.middlewares(request, response);
+  });
+  http.listen(0, "127.0.0.1");
+  await once(http, "listening");
+  const address = /** @type {import("node:net").AddressInfo} */ (http.address());
+  const origin = `http://127.0.0.1:${address.port}`;
+
+  /**
+   * @param {ServiceType} service
+   * @param {Answer} answer
+   * @param {boolean} needsSession
+   */
+  function register(service, answer, needsSession = true) {
+    /** @type {Record<string, import("@grpc/grpc-js").MethodDefinition<any, any>>} */
+    const definition = {};
+    /** @type {import("@grpc/grpc-js").UntypedServiceImplementation} */
+    const implementation = {};
+    for (const method of service.methods) {
+      definition[method.name] = {
+        path: `/${service.typeName}/${method.name}`,
+        requestStream: false,
+        responseStream: false,
+        requestSerialize: (data) => Buffer.from(method.I.toBinary(data)),
+        requestDeserialize: (data) => method.I.fromBinary(data),
+        responseSerialize: (data) => Buffer.from(method.O.toBinary(data)),
+        responseDeserialize: (data) => method.O.fromBinary(data),
+      };
+      implementation[method.name] = (
+        /** @type {import("@grpc/grpc-js").ServerUnaryCall<any, any>} */ call,
+        /** @type {import("@grpc/grpc-js").sendUnaryData<any>} */ reply,
+      ) => {
+        try {
+          const sent = needsSession ? [`Bearer ${token}`] : [];
+          assert.deepEqual(call.metadata.get("authorization"), sent);
+          reply(null, method.O.create(answer(method.name, call.request)));
+        } catch (error) {
+          reply(/** @type {Error} */ (error));
+        }
+      };
+    }
+    rpc.addService(definition, implementation);
+  }
+
+  /** @param {string} path */
+  async function page(path) {
+    const response = await fetch(`${origin}${path}`, {
+      headers: { cookie: `garimpo_session=${token}` },
+      redirect: "manual",
+    });
+    return { status: response.status, body: await response.text() };
+  }
+
+  /**
+   * @param {string} path
+   * @param {[string, string][]} fields
+   */
+  async function submit(path, fields) {
+    const response = await fetch(`${origin}${path}`, {
+      method: "POST",
+      headers: { cookie: `garimpo_session=${token}`, origin, accept: "text/html" },
+      body: new URLSearchParams(fields),
+      redirect: "manual",
+    });
+    return {
+      status: response.status,
+      location: response.headers.get("location"),
+      body: await response.text(),
+    };
+  }
+
+  /**
+   * What the page gets when it sends a form with JavaScript, without a load.
+   * @param {string} path
+   * @param {[string, string][]} fields
+   */
+  async function act(path, fields) {
+    const response = await fetch(`${origin}${path}`, {
+      method: "POST",
+      headers: {
+        cookie: `garimpo_session=${token}`,
+        origin,
+        accept: "application/json",
+        "x-sveltekit-action": "true",
+      },
+      body: new URLSearchParams(fields),
+    });
+    return await response.json();
+  }
+
+  async function stop() {
+    http.closeAllConnections();
+    http.close();
+    await vite.close();
+    rpc.forceShutdown();
+  }
+
+  return { vite, origin, register, page, submit, act, stop };
+}
+
+/** @param {{ code: number; message: string }} refusal */
+export function refused({ code, message }) {
+  return Object.assign(new Error(message), { code, details: message });
+}

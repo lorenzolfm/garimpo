@@ -56,16 +56,6 @@ const fn proto_state(
     }
 }
 
-const fn proto_level(
-    level: database::types::loops::SuggestionLevel,
-) -> crate::proto::SuggestionLevel {
-    match level {
-        database::types::loops::SuggestionLevel::Low => crate::proto::SuggestionLevel::Low,
-        database::types::loops::SuggestionLevel::Medium => crate::proto::SuggestionLevel::Medium,
-        database::types::loops::SuggestionLevel::High => crate::proto::SuggestionLevel::High,
-    }
-}
-
 const fn proto_outcome(
     outcome: database::types::loops::SuggestionOutcome,
 ) -> crate::proto::SuggestionOutcome {
@@ -230,7 +220,7 @@ fn proto_suggestion(
         public_id: suggestion.public_id.to_string(),
         title: suggestion.title.as_str().to_owned(),
         problem: suggestion.problem.as_str().to_owned(),
-        impact: proto_level(suggestion.impact).into(),
+        impact: crate::grpc::reviews::proto_level(suggestion.impact).into(),
         state: proto_state(suggestion.state).into(),
         issue_number: suggestion.issue_number.map(positive),
         issue_url: suggestion.issue_url.as_ref().map(|url| url.as_str().to_owned()),
@@ -269,21 +259,8 @@ fn proto_signal(
         series: signal.series.as_ref().map(|series| series.as_str().to_owned()),
         cited_value: signal.cited_value,
         observed_value: signal.observed_value,
-        points: proto_points(&signal.points_json),
+        points: crate::grpc::reviews::proto_points(&signal.points_json),
     }
-}
-
-fn proto_points(points: &serde_json::Value) -> Vec<crate::proto::ChartPoint> {
-    let points = points.as_array().map_or(&[][..], Vec::as_slice);
-    points
-        .iter()
-        .filter_map(|point| {
-            Some(crate::proto::ChartPoint {
-                unix_seconds: point.get(0)?.as_i64()?,
-                value: point.get(1)?.as_f64()?,
-            })
-        })
-        .collect()
 }
 
 fn proto_page(page: &database::queries::tours::PageEvidence) -> crate::proto::SuggestionPage {
@@ -489,7 +466,7 @@ fn proto_detail(
                     impact: option.impact.as_str().to_owned(),
                     scope: option.scope.as_str().to_owned(),
                     risk: option.risk.as_str().to_owned(),
-                    risk_level: proto_level(option.risk_level).into(),
+                    risk_level: crate::grpc::reviews::proto_level(option.risk_level).into(),
                     issue_title: draft.title,
                     issue_body: draft.body,
                 }

@@ -85,6 +85,31 @@ crate::types::ci::sql_enum! {
     }
 }
 
+crate::types::ci::sql_enum! {
+    pub InsightDismissal as crate::schema::sql_types::InsightDismissal, "an", "insight_dismissal" {
+        Wrong => "wrong",
+        Known => "known",
+        NotWorthIt => "not_worth_it",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub BetterDirection as crate::schema::sql_types::BetterDirection, "better_direction" {
+        Lower => "lower",
+        Higher => "higher",
+    }
+}
+
+crate::types::ci::sql_enum! {
+    pub AnalystInsightOutcome as crate::schema::sql_types::AnalystInsightOutcome,
+    "an", "analyst_insight_outcome" {
+        Improved => "improved",
+        NoChange => "no_change",
+        Worse => "worse",
+        Unclear => "unclear",
+    }
+}
+
 impl EvidenceMeasure {
     #[must_use]
     pub const fn measures(self, kind: crate::types::observability::ProjectProbeKind) -> bool {

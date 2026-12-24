@@ -800,15 +800,43 @@ pub fn explore_url(
     from: time::OffsetDateTime,
     to: time::OffsetDateTime,
 ) -> String {
+    let query = serde_json::json!({
+        "refId": "A",
+        "expr": expr,
+        "datasource": { "uid": datasource_uid },
+    });
+    explore(grafana, datasource_uid, &query, from, to)
+}
+
+#[must_use]
+pub fn explore_traces_url(
+    grafana: &crate::config::GrafanaUrl,
+    datasource_uid: &str,
+    traceql: &str,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> String {
+    let query = serde_json::json!({
+        "refId": "A",
+        "queryType": "traceql",
+        "query": traceql,
+        "datasource": { "type": "tempo", "uid": datasource_uid },
+    });
+    explore(grafana, datasource_uid, &query, from, to)
+}
+
+fn explore(
+    grafana: &crate::config::GrafanaUrl,
+    datasource_uid: &str,
+    query: &serde_json::Value,
+    from: time::OffsetDateTime,
+    to: time::OffsetDateTime,
+) -> String {
     let millis = |at: time::OffsetDateTime| (at.unix_timestamp_nanos() / 1_000_000).to_string();
     let panes = serde_json::json!({
         "sentinel": {
             "datasource": datasource_uid,
-            "queries": [{
-                "refId": "A",
-                "expr": expr,
-                "datasource": { "uid": datasource_uid },
-            }],
+            "queries": [query],
             "range": { "from": millis(from), "to": millis(to) },
         }
     });

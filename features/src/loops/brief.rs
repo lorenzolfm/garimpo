@@ -42,7 +42,7 @@ impl Draft {
     }
 }
 
-fn quiet(text: &str) -> String {
+pub(crate) fn quiet(text: &str) -> String {
     let mut quiet = String::with_capacity(text.len());
     for found in text.chars() {
         quiet.push(found);
@@ -53,11 +53,11 @@ fn quiet(text: &str) -> String {
     quiet.replace("<!--", "&lt;!--")
 }
 
-fn line(text: &str) -> String {
+pub(crate) fn line(text: &str) -> String {
     quiet(text).replace('\n', " ")
 }
 
-fn section(out: &mut String, heading: &str, text: &str) {
+pub(crate) fn section(out: &mut String, heading: &str, text: &str) {
     if !out.is_empty() {
         out.push_str("\n\n");
     }
@@ -290,30 +290,49 @@ pub fn draft(
     if !comparison.is_empty() {
         section(&mut body, "Compared with competitors", &comparison);
     }
-    let plan = format!(
+    section(&mut body, "What to do", &plan(option, str::to_owned));
+    section(&mut body, "Brief", &quiet(&option.brief));
+    section(&mut body, "Options not taken", &not_taken(&detail.options, chosen, str::to_owned));
+    Draft { title: titled(suggestion.title.as_str()), body }
+}
+
+pub(crate) fn titled(text: &str) -> String {
+    let mut title = line(text);
+    if let Some((end, _)) = title.char_indices().nth(TITLE_CHARS_MAX) {
+        title.truncate(end);
+    }
+    title
+}
+
+pub(crate) fn plan(
+    option: &database::queries::suggestions::SuggestedOption,
+    clean: fn(&str) -> String,
+) -> String {
+    let line = |text: &str| line(&clean(text));
+    format!(
         "**{}**\n\n{}\n\n- Impact: {}\n- Scope: {}\n- Risk ({}): {}",
         line(option.title.as_str()),
-        quiet(&option.summary),
+        quiet(&clean(&option.summary)),
         line(&option.impact),
         line(&option.scope),
         option.risk_level.label(),
         line(&option.risk)
-    );
-    section(&mut body, "What to do", &plan);
-    section(&mut body, "Brief", &quiet(&option.brief));
-    let others: Vec<String> = detail
-        .options
+    )
+}
+
+pub(crate) fn not_taken(
+    options: &[database::queries::suggestions::SuggestedOption],
+    chosen: usize,
+    clean: fn(&str) -> String,
+) -> String {
+    let line = |text: &str| line(&clean(text));
+    let others: Vec<String> = options
         .iter()
         .enumerate()
         .filter(|(index, _)| *index != chosen)
         .map(|(_, other)| format!("- **{}**: {}", line(other.title.as_str()), line(&other.summary)))
         .collect();
-    section(&mut body, "Options not taken", &others.join("\n"));
-    let mut title = line(suggestion.title.as_str());
-    if let Some((end, _)) = title.char_indices().nth(TITLE_CHARS_MAX) {
-        title.truncate(end);
-    }
-    Draft { title, body }
+    others.join("\n")
 }
 
 #[must_use]
