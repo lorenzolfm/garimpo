@@ -68,7 +68,8 @@
     "M6.22 3.22a.75.75 0 0 1 1.06 0l4.25 4.25a.75.75 0 0 1 0 1.06l-4.25 4.25" +
     "a.75.75 0 0 1-1.06-1.06L9.94 8 6.22 4.28a.75.75 0 0 1 0-1.06Z";
   const LOG_CLASS =
-    "max-h-[70vh] lg:max-h-[max(18rem,calc(100vh-16rem))] overflow-auto bg-canvas py-2 " +
+    "always-dark max-h-[70vh] lg:max-h-[max(18rem,calc(100vh-16rem))] overflow-auto " +
+    "bg-canvas py-2 " +
     "font-mono text-xs leading-relaxed whitespace-pre-wrap break-all " +
     "focus-visible:-outline-offset-2";
 

@@ -49,6 +49,11 @@ impl Hold {
             | Self::NoGithub => None,
         }
     }
+
+    #[must_use]
+    pub fn says_muted(text: &str) -> bool {
+        text.starts_with("muted")
+    }
 }
 
 impl std::fmt::Display for Hold {
@@ -62,20 +67,26 @@ impl std::fmt::Display for Hold {
             Self::MutedByHuman { repo, number } => {
                 write!(formatter, "muted: {repo}#{number} was closed as not planned")
             },
-            Self::WrongRepository => formatter.write_str("issue outside the project repository"),
-            Self::BelowSeverity => formatter.write_str("below min_severity"),
+            Self::WrongRepository => {
+                formatter.write_str("its issue is outside the project's repository")
+            },
+            Self::BelowSeverity => {
+                formatter.write_str("its severity is below the lowest that Sentinel suggests")
+            },
             Self::Snoozed { until } => {
                 write!(formatter, "snoozed until {}", crate::render::when(*until))
             },
-            Self::HourBudget => formatter.write_str("max_suggestions_per_hour reached"),
-            Self::DayBudget => formatter.write_str("max_suggestions_per_day reached"),
+            Self::HourBudget => formatter.write_str("this hour's suggestions are used up"),
+            Self::DayBudget => formatter.write_str("today's suggestions are used up"),
             Self::RepoHourBudget { repo } => {
-                write!(formatter, "max_suggestions_per_repo_per_hour reached for {repo}")
+                write!(formatter, "this hour's suggestions for {repo} are used up")
             },
             Self::RepoDayBudget { repo } => {
-                write!(formatter, "max_suggestions_per_repo_per_day reached for {repo}")
+                write!(formatter, "today's suggestions for {repo} are used up")
             },
-            Self::NoGithub => formatter.write_str("no SENTINEL_CONFIG, so no GitHub to file it on"),
+            Self::NoGithub => {
+                formatter.write_str("Sentinel has no sentinel.toml, so it can't file issues")
+            },
         }
     }
 }

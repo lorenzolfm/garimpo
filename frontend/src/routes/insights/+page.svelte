@@ -239,6 +239,11 @@
     {/snippet}
     CI suggestions are ranked by estimated minutes lost per week.
     <span>Estimates can overlap across cards.</span>
+    What to do first is in
+    <a
+      class="text-accent underline underline-offset-2 hover:text-accent-hover"
+      href="/inbox?kind=insight">the inbox</a
+    >.
     {#snippet status()}
       <form
         method="POST"

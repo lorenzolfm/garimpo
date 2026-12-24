@@ -32,8 +32,6 @@ let calls;
 let detail;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").Loop[]} */
 let loops;
-/** @type {import("../src/lib/proto/garimpo/v1/loops").InboxItem[]} */
-let items;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").LoopTemplate[]} */
 let templates;
 /** @type {{ code: number; message: string } | null} */
@@ -114,6 +112,7 @@ before(async () => {
   };
   register(RunsService, () => ({ project }), false);
   register(proto.LoopsService, (method, request) => {
+    if (method === "CountActNow") return {};
     calls.push({ method, request });
     if (refusal && !method.startsWith("Get") && !method.startsWith("List")) {
       throw Object.assign(new Error(refusal.message), {
@@ -122,8 +121,6 @@ before(async () => {
       });
     }
     switch (method) {
-      case "ListInbox":
-        return { items, hasMore: false, needsYou: items.length, inFlight: 2, done: 3 };
       case "GetLoop":
         return {
           projectSlug: "elo",
@@ -186,7 +183,6 @@ beforeEach(() => {
     stateChangedAt: at,
   });
   const item = { suggestion, loopPublicId: loopId, loopName: "Tests", projectSlug: "elo" };
-  items = [item];
   detail = proto.GetSuggestionResponse.create({
     item,
     options: [option("Body one"), option("Body two")],
@@ -288,40 +284,6 @@ async function submit(path, fields) {
 function requestOf(method) {
   return calls.find((call) => call.method === method)?.request;
 }
-
-describe("inbox", () => {
-  it("lists what needs a person and links each row to its suggestion", async () => {
-    const { status: code, body } = await page("/inbox");
-    assert.equal(code, 200);
-    assert.equal(requestOf("ListInbox").tray, proto.InboxTray.NEEDS_YOU);
-    assert.match(body, new RegExp(`<a[^>]*href="${suggestionPath}"`));
-    assert.match(body, /High impact/);
-    assert.match(body, /aria-current="page"[^>]*>\s*Needs you/);
-    assert.match(body, /fails &lt;b>once/);
-  });
-
-  it("says what to do when a tray is empty", async () => {
-    items = [];
-    assert.match((await page("/inbox")).body, /Nothing needs you/);
-    assert.match((await page("/inbox?tray=in-flight")).body, /Nothing is in flight/);
-    assert.equal(calls.at(-1)?.request.tray, proto.InboxTray.IN_FLIGHT);
-  });
-
-  it("asks for a session first", async () => {
-    const response = await fetch(`${origin}/inbox`, { redirect: "manual" });
-    assert.equal(response.status, 303);
-    assert.equal(calls.length, 0);
-  });
-
-  it("moves between rows with j and k and stops at the ends", () => {
-    assert.equal(lib.nextRowIndex("j", -1, 3), 0);
-    assert.equal(lib.nextRowIndex("k", -1, 3), 2);
-    assert.equal(lib.nextRowIndex("j", 2, 3), 2);
-    assert.equal(lib.nextRowIndex("k", 1, 3), 0);
-    assert.equal(lib.nextRowIndex("j", -1, 0), null);
-    assert.equal(lib.nextRowIndex("x", 0, 3), null);
-  });
-});
 
 describe("suggestion", () => {
   it("shows the issue of the recommended option for editing", async () => {

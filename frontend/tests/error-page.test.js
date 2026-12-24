@@ -269,7 +269,8 @@ describe("primary navigation", () => {
   const overviewLink = (body) => {
     const nav = body.match(/<nav aria-label="Primary"[\s\S]*?<\/nav>/);
     assert.ok(nav, "the layout renders the primary navigation");
-    const link = nav[0].match(/<a href="\/"[^>]*>\s*Overview\s*<\/a>/);
+    const markup = nav[0].replaceAll(/<!--[^>]*-->/g, "");
+    const link = markup.match(/<a href="\/"[^>]*>\s*Overview\s*<\/a>/);
     assert.ok(link, "the primary navigation links to the overview");
     return link[0];
   };

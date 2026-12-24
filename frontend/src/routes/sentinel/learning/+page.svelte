@@ -85,7 +85,7 @@
 {/snippet}
 
 <div class="space-y-6">
-  <a href="/sentinel" class={link}>← Sentinel inbox</a>
+  <a href="/sentinel" class={link}>← Sentinel</a>
   <PageHeader title="What Sentinel learned">
     Sentinel suggests changes to itself. Nothing changes until you accept it, and you can revert it.
   </PageHeader>
@@ -116,6 +116,8 @@
           {@render number("Dismissed", total.dismissed)}
           {@render number("Ignored", total.ignored)}
           {@render number("Undecided", total.undecided)}
+          {@render number("Grade raised by a person", scorecard.regrades.up)}
+          {@render number("Grade lowered by a person", scorecard.regrades.down)}
         </dl>
         <h3 class="font-medium">After a fix, the signal</h3>
         <dl class="grid grid-cols-2 gap-4 sm:grid-cols-5">
@@ -137,6 +139,7 @@
             { label: "Ignored", align: "right" },
             { label: "Precision", align: "right" },
             { label: "Time to action", align: "right" },
+            { label: "Grade changed", align: "right" },
           ]}
         >
           {#each scorecard.probes as probe (`${probe.project ?? ""}/${probe.probe}`)}
@@ -153,6 +156,9 @@
               <td class="px-4 py-3 text-right font-mono">{probe.ignored}</td>
               <td class="px-4 py-3 text-right font-mono">{percent(probe.precision)}</td>
               <td class="px-4 py-3 text-right font-mono">{timeToAction(probe.minutesToAction)}</td>
+              <td class="px-4 py-3 text-right font-mono whitespace-nowrap">
+                {probe.regrades.up} up, {probe.regrades.down} down
+              </td>
             </tr>
           {/each}
         </DataTable>

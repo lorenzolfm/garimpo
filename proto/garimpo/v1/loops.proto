@@ -8,6 +8,8 @@ import "google/protobuf/timestamp.proto";
 
 service LoopsService {
   rpc ListInbox(ListInboxRequest) returns (ListInboxResponse);
+  rpc CountActNow(CountActNowRequest) returns (CountActNowResponse);
+  rpc SetInboxGrade(SetInboxGradeRequest) returns (SetInboxGradeResponse);
   rpc GetProjectLoops(GetProjectLoopsRequest) returns (GetProjectLoopsResponse);
   rpc GetLoop(GetLoopRequest) returns (GetLoopResponse);
   rpc GetSuggestion(GetSuggestionRequest) returns (GetSuggestionResponse);
@@ -96,6 +98,46 @@ enum InboxTray {
   INBOX_TRAY_NEEDS_YOU = 1;
   INBOX_TRAY_IN_FLIGHT = 2;
   INBOX_TRAY_DONE = 3;
+  INBOX_TRAY_SNOOZED = 4;
+}
+
+enum InboxKind {
+  INBOX_KIND_UNSPECIFIED = 0;
+  INBOX_KIND_FINDING = 1;
+  INBOX_KIND_INSIGHT = 2;
+  INBOX_KIND_SUGGESTION = 3;
+}
+
+enum InboxGrade {
+  INBOX_GRADE_UNSPECIFIED = 0;
+  INBOX_GRADE_LOW = 1;
+  INBOX_GRADE_MEDIUM = 2;
+  INBOX_GRADE_HIGH = 3;
+  INBOX_GRADE_CRITICAL = 4;
+}
+
+enum InboxState {
+  INBOX_STATE_UNSPECIFIED = 0;
+  INBOX_STATE_READY_FOR_REVIEW = 1;
+  INBOX_STATE_SUGGESTED = 2;
+  INBOX_STATE_HELD = 3;
+  INBOX_STATE_REFLECT = 4;
+  INBOX_STATE_FILING = 5;
+  INBOX_STATE_FILED = 6;
+  INBOX_STATE_IN_PROGRESS = 7;
+  INBOX_STATE_MEASURING = 8;
+  INBOX_STATE_SNOOZED = 9;
+  INBOX_STATE_MUTED = 10;
+  INBOX_STATE_CLOSED = 11;
+  INBOX_STATE_STOPPED = 12;
+  INBOX_STATE_RESOLVED = 13;
+  INBOX_STATE_DISMISSED = 14;
+}
+
+enum InboxGrouping {
+  INBOX_GROUPING_UNSPECIFIED = 0;
+  INBOX_GROUPING_GOAL = 1;
+  INBOX_GROUPING_PROJECT = 2;
 }
 
 enum LoopSpentBudget {
@@ -352,16 +394,92 @@ message Design {
   uint32 versions_per_option_max = 10;
 }
 
+message InboxRef {
+  InboxKind kind = 1;
+  string id = 2;
+}
+
+message InboxMember {
+  InboxRef item = 1;
+  string title = 2;
+  string subject = 3;
+  string probe = 4;
+  string project_slug = 5;
+  string loop_name = 6;
+  InboxState state = 7;
+  string note = 8;
+  InboxGrade grade = 9;
+  string reason = 10;
+  InboxGrade ruled_grade = 11;
+  InboxGrade chosen_grade = 12;
+  google.protobuf.Timestamp started_at = 13;
+  google.protobuf.Timestamp changed_at = 14;
+  string issue_url = 15;
+}
+
+message InboxRow {
+  string title = 1;
+  bool shares_cause = 2;
+  InboxGrade grade = 3;
+  string reason = 4;
+  google.protobuf.Timestamp started_at = 5;
+  repeated InboxMember members = 6;
+}
+
+message InboxGroup {
+  string key = 1;
+  string name = 2;
+  uint32 suggested = 3;
+  uint32 in_progress = 4;
+  uint32 ready_for_review = 5;
+  repeated uint32 new_by_day = 6;
+  uint32 rows_total = 7;
+  repeated InboxRow rows = 8;
+}
+
 message ListInboxRequest {
   InboxTray tray = 1;
+  string search = 2;
+  string project_slug = 3;
+  InboxKind kind = 4;
+  InboxGrade grade = 5;
+  InboxState state = 6;
+  InboxGrouping grouping = 7;
+  string group = 8;
+  uint32 skip = 9;
 }
 
 message ListInboxResponse {
-  repeated InboxItem items = 1;
-  bool has_more = 2;
+  reserved 1, 2;
+  reserved "items", "has_more";
   uint32 needs_you = 3;
   uint32 in_flight = 4;
   uint32 done = 5;
+  uint32 snoozed = 6;
+  repeated InboxRow act_now = 7;
+  uint32 act_now_total = 8;
+  repeated InboxGroup groups = 9;
+  repeated string project_slugs = 10;
+  repeated InboxKind missing = 11;
+  bool is_cut = 12;
+  bool sentinel_paused = 13;
+}
+
+message CountActNowRequest {}
+
+message CountActNowResponse {
+  uint32 rows = 1;
+  bool is_partial = 2;
+}
+
+message SetInboxGradeRequest {
+  InboxRef item = 1;
+  InboxGrade grade = 2;
+}
+
+message SetInboxGradeResponse {
+  InboxGrade grade = 1;
+  string reason = 2;
 }
 
 message GetProjectLoopsRequest {

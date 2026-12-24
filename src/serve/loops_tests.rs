@@ -122,7 +122,7 @@ impl Bench {
     }
 
     async fn inbox(&self, tray: crate::proto::InboxTray) -> crate::proto::ListInboxResponse {
-        let request = crate::proto::ListInboxRequest { tray: tray.into() };
+        let request = crate::proto::ListInboxRequest { tray: tray.into(), ..Default::default() };
         let request = self.analyses.with_session(request);
         self.loops.clone().list_inbox(request).await.unwrap().into_inner()
     }
@@ -170,7 +170,11 @@ impl Bench {
         last().await
     }
 
-    async fn suggestion(&self) -> (String, String) {
+    pub(super) fn client(&self) -> &tokio_postgres::Client {
+        &self.analyses.signals.client
+    }
+
+    pub(super) async fn suggestion(&self) -> (String, String) {
         let id = self.create("Tests").await.unwrap();
         let run =
             self.work(&id, serde_json::json!([suggestion("Flaky", &EMPTY, &cites(RUN))])).await;
@@ -412,7 +416,7 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     let bench = Bench::start().await;
     let (_, id) = bench.suggestion().await;
     let needs_you = bench.inbox(crate::proto::InboxTray::NeedsYou).await;
-    assert_eq!((needs_you.items.len(), needs_you.needs_you, needs_you.in_flight), (1, 1, 0));
+    assert_eq!((needs_you.groups.len(), needs_you.needs_you, needs_you.in_flight), (1, 1, 0));
 
     let request = crate::proto::StartSuggestionRequest {
         suggestion_public_id: id.clone(),
@@ -469,7 +473,7 @@ async fn only_a_start_files_an_issue_and_it_files_one() {
     );
     let refused = bench.dismiss(&id, "Too late").await.unwrap_err();
     assert_eq!(refused.code(), tonic::Code::FailedPrecondition);
-    assert_eq!(bench.inbox(crate::proto::InboxTray::InFlight).await.items.len(), 1);
+    assert_eq!(bench.inbox(crate::proto::InboxTray::InFlight).await.groups.len(), 1);
     bench.analyses.signals.closer.close();
 }
 
@@ -501,7 +505,7 @@ async fn a_started_suggestion_follows_github_until_a_person_reflects() {
         let tracked = bench.track(&FakeTracker::saw(is_open, closed_by)).await;
         assert_eq!((tracked.moved, bench.state(&id).await), (moved, state));
     }
-    assert_eq!(bench.inbox(crate::proto::InboxTray::NeedsYou).await.items.len(), 1);
+    assert_eq!(bench.inbox(crate::proto::InboxTray::NeedsYou).await.groups.len(), 1);
     bench.reflect(&id).await.unwrap();
     let detail = bench.detail(&id).await;
     let found = detail.item.unwrap().suggestion.unwrap();

@@ -769,7 +769,7 @@ min_active_minutes = 0
     assert_eq!(held_list.findings.len(), 1);
     assert_eq!(held_list.findings[0].fingerprint, held_fp);
     assert!(
-        held_list.findings[0].hold_reason.as_deref().unwrap().contains("max_suggestions_per_hour")
+        held_list.findings[0].hold_reason.as_deref().unwrap().contains("this hour's suggestions")
     );
 
     let critical_list = harness
@@ -1248,7 +1248,7 @@ min_active_minutes = 0
         if response
             .findings
             .iter()
-            .any(|row| row.hold_reason.as_deref() == Some("max_suggestions_per_day reached"))
+            .any(|row| row.hold_reason.as_deref() == Some("today's suggestions are used up"))
         {
             break;
         }
@@ -1442,7 +1442,7 @@ min_active_minutes = 0
     wait_for_webhook_sql(
         &db,
         "SELECT EXISTS (SELECT FROM sentinel_findings WHERE title = 'Second'
-         AND hold_reason = 'max_suggestions_per_day reached')",
+         AND hold_reason = 'today''s suggestions are used up')",
     )
     .await;
     assert!(

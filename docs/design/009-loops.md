@@ -33,14 +33,13 @@ The shape comes from Stitch Loop. What garimpo keeps, changes and leaves out:
 
 | Part | What it does | What happens to it |
 | --- | --- | --- |
-| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Unchanged. The inbox links to it |
-| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Unchanged. The inbox links to them, and a loop may read them |
+| Sentinel ([007](007-sentinel.md)) | Fixed rules over telemetry, with its own ledger and policy for GitHub issues | Unchanged. The inbox lists its findings |
+| CI insights ([#156](https://github.com/lorenzolfm/garimpo/issues/156)) | Fixed rules over CI timings, measured again after the issue closes | Unchanged. The inbox lists them, and a loop may read them |
 | Analyst ([#250](https://github.com/lorenzolfm/garimpo/issues/250)) | An agent under a lease, with a read-only token, whose answers are verified | Reused. A loop run is a third kind of analysis |
 
 Sentinel and CI insights keep their own tables. They come from rules, repeat, and are deduplicated by
-fingerprint. A suggestion comes from an agent, is made once, and has options. Putting the three in one
-list is a later slice, on the way to the single ranked inbox of
-[#589](https://github.com/lorenzolfm/garimpo/issues/589).
+fingerprint. A suggestion comes from an agent, is made once, and has options. Only [the
+inbox](#the-inbox) puts the three in one list.
 
 ## Model
 
@@ -185,31 +184,152 @@ is left alone.
 
 Start needs an admin session and is written to the audit log, like handing off a CI insight.
 
+## The Inbox
+
+`/inbox` is the one list of what garimpo found: Sentinel findings, CI insights and the suggestions of
+loops. Each kind keeps its own table, its own actions and its own policy for filing issues. The inbox
+only reads them, grades them and groups them. A row opens the page of its own kind, and nothing is
+filed from the inbox.
+
+### Trays
+
+| Tray | Sentinel findings | CI insights | Suggestions |
+| --- | --- | --- | --- |
+| **Needs you** | A suggestion waits, or the finding is held | Open, with no issue | New, ready for review, or merged or closed with no reflection |
+| **In flight** | The issue is open, or is being filed | The issue is open, or the fix is being measured | Started or in progress |
+| **Snoozed** | Snoozed | | |
+| **Done** | Muted, closed, or stopped by itself | Resolved, measured or dismissed | Reflected or dismissed |
+
+A held finding that nobody acted on, and that Sentinel hasn't seen for 24 hours, stopped by itself.
+
+An insight that repeats a finding follows that finding until it has an issue of its own: it takes the
+finding's tray and grade, and shows inside the finding's row. So muting a finding also takes its
+insight out of the way, and changing the grade of either changes the finding's.
+
+### Grades
+
+Every item has one of four grades. Fixed rules decide it, and the item says in one sentence why. A
+model's opinion alone never decides a grade.
+
+| Grade | Meaning |
+| --- | --- |
+| **Critical** | Act now. Users are affected or data is at risk now |
+| **High** | A regression, or it becomes critical if left alone |
+| **Medium** | Worth fixing this week |
+| **Low** | An improvement |
+
+The rules for findings are in [Sentinel's design](007-sentinel.md#grades). The others are:
+
+| Item | Grade |
+| --- | --- |
+| Insight that repeats a finding | The grade of the finding, or Medium when the finding is gone |
+| Insight about something that was fixed and came back | High |
+| Insight about a fuzz crash | High |
+| Insight about flaky checks, crash rate, fuzzing speed, queue wait or a trace anomaly | Medium |
+| Insight that a person wrote | Medium |
+| Any other insight, such as a slow check or surviving mutants | Low |
+| Suggestion that claims a high impact and cites a measurement or a run that garimpo checked | Medium |
+| Any other suggestion | Low |
+
+No insight or suggestion is Critical by rule, because neither says what is happening now.
+
+**A person can change the grade** in the row's details, or go back to the rules. Each change is kept
+in `inbox_regrades`, with what the rules said at that time, and is written to the audit log. The
+Learning page counts the changes of Sentinel findings beside the other
+[outcomes](007-sentinel.md#outcomes). A person's grade stays until the rules grade the item higher
+than they did when the person decided. Then the higher of the two applies, so a site that goes down
+isn't hidden by an old "Low".
+
+### Act Now
+
+Critical items in **Needs you** and **In flight** are pinned above everything in their own lane, the
+one that has been open for longest first. The lane ignores the search and the filters, so a filter
+that someone forgot can't hide an outage. The navigation shows how many rows it has on every page, and
+refreshes the number each minute. It stops after 5 minutes without input, so an open page that nobody
+uses doesn't keep its session alive, and starts again at the next input. With none, the lane is one
+quiet line. When Sentinel is paused, or its findings can't be loaded, the page says so instead of
+claiming that all is well.
+
+### Groups
+
+Below the lane, each item is in one group, and each group is a card:
+
+| Group | Holds |
+| --- | --- |
+| **Reliability** | Findings of metrics, logs and alerts |
+| **CI and delivery** | Findings of probes and alerts about CI, runners, workers, builds or deploys, and insights about CI time |
+| **Tests** | Crashes, mutants, repeated failures and flaky tests, from findings and insights |
+| **Performance** | Findings and insights about traces, latency or speed |
+| One for each loop | The suggestions of that loop |
+
+A card shows its name, how many items are new in each of the last 14 days, and the last 7 days
+against the 7 before. Then it counts its suggestions, what is in progress and what is ready for
+review, and shows its first three rows. **Show all** opens the whole group, 50 rows at a time. Cards
+collapse.
+
+A person can group by project instead. A cookie remembers the choice. A finding belongs to the project
+that its evidence, its issue or its suggestion names, or that has the name of its subject. Findings of
+no project, and rows that span several, have their own cards.
+
+### Order
+
+Rows are sorted by:
+
+1. grade
+2. state: ready for review, waiting suggestion, held, then waiting for a reflection
+3. kind: findings, insights, then suggestions
+4. what the kind itself ranks by: the score of an insight, or the impact that a suggestion claims
+5. age, the oldest first
+
+**Done** is sorted by when it ended, the latest first.
+
+### One Cause, One Row
+
+Findings that share a probable cause are one row, such as "4 services restarting since 20:05", that
+opens to its members. [The rules](007-sentinel.md#one-cause-one-row) are fixed, and when they are
+unsure they don't merge. A row has the highest grade of its members.
+
+### Limits and Failures
+
+- Each source loads by itself. When one fails, the others still show, and the page names the one that
+  is missing. When all three fail, the page is an error.
+- The inbox reads up to 2,000 active and 1,000 finished items of each kind, and says so when there are
+  more.
+
 ## Screens
 
 | Route | Shows |
 | --- | --- |
-| `/inbox` | Suggestions of every project: **Needs you**, **In flight** and **Done** |
+| `/inbox` | [The inbox](#the-inbox): the Act now lane, then a card for each group |
+| `/inbox?group=<key>` | One group with all its rows |
 | `/projects/<slug>/loops` | The project's context, its loops with their last run, and the templates for a new one |
 | `/projects/<slug>/loops/<loop>` | The loop's board by lifecycle, its runs with tokens and cost, and its settings |
 | `/suggestions/<id>` | Evidence, options side by side, the editable issue, and the history. A design suggestion also has [a canvas](010-design-canvas.md) |
 
-- **Needs you** is what waits for a person: ready for review first, then new, then merged or closed
-  without a reflection. New ones are ordered by the impact that the agent claims, then by age.
-- The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `?` lists the shortcuts. Each
-  row is also a plain link. On a suggestion, `1` to `3` choose an option.
-- The board's columns stack on a phone. States have a label and not only a color.
+- A row is one line: a state icon, the title, the age and, on hover or focus, **Start**. **Start**
+  opens the item where its issue text is read and filed. The details of a row hold the reason of its
+  grade, its state in words, its members and the control to change the grade.
+- One search box covers titles, subjects, projects, loops and probes. The filters are tray, project,
+  kind, grade and state. They are in the address, so a filtered inbox can be linked.
+- The inbox works from the keyboard: `j` and `k` move, `Enter` opens, `/` searches, `?` lists the
+  shortcuts. Each row is also a plain link. On a suggestion, `1` to `3` choose an option.
+- Times are relative, with the exact time on hover. Numbers in titles are rounded for people.
+- A grade has an icon and a word, and never only a color. Text meets WCAG AA in the light and the dark
+  theme, which follow the system setting.
+- The board's columns and the cards stack on a phone. States have a label and not only a color.
 - Each page has its empty, loading and error states. An empty one says what to do next.
 
 ## Slices
 
 The first slice shipped the whole path with one template, "Trustworthy tests": model, runs, inbox, Start,
-tracking and a Reflect that a person fills in.
+tracking and a Reflect that a person fills in. The next one put Sentinel findings and CI insights in
+the inbox ([#637](https://github.com/lorenzolfm/garimpo/issues/637)).
 
 Later slices, each an issue of its own:
 
-- Sentinel findings and CI insights in the one inbox
-  ([#599](https://github.com/lorenzolfm/garimpo/issues/599))
+- One detail page for the three kinds, with solutions and a ready prompt
+  ([#638](https://github.com/lorenzolfm/garimpo/issues/638))
+- A check after the deploy ([#639](https://github.com/lorenzolfm/garimpo/issues/639))
 - Reflect by measuring the cited signals again
   ([#600](https://github.com/lorenzolfm/garimpo/issues/600))
 - Hand a started suggestion to lune from garimpo

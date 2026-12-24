@@ -12,6 +12,7 @@ import {
   type SentinelFinding,
   type SentinelFindingStateChoice,
   type SentinelInvestigation,
+  type SentinelRegrades,
   type SentinelScorecard,
   type SentinelSuggestion,
   type SentinelSeverityChoice,
@@ -263,7 +264,11 @@ function talliesView(tallies?: SentinelTallies) {
   };
 }
 
-function scorecardView({ since, until, total, fixes, probes }: SentinelScorecard) {
+function regradesView(regrades?: SentinelRegrades) {
+  return { up: regrades?.up ?? 0, down: regrades?.down ?? 0 };
+}
+
+function scorecardView({ since, until, total, fixes, probes, regrades }: SentinelScorecard) {
   return {
     since: timestampToIso(since),
     until: timestampToIso(until),
@@ -275,11 +280,13 @@ function scorecardView({ since, until, total, fixes, probes }: SentinelScorecard
       tooEarly: fixes?.tooEarly ?? 0,
       unknown: fixes?.unknown ?? 0,
     },
-    probes: probes.map(({ probe, project, kind, tallies }) => ({
+    regrades: regradesView(regrades),
+    probes: probes.map(({ probe, project, kind, tallies, regrades }) => ({
       probe,
       project: project ?? null,
       kind: label(SentinelProbeKind[kind]),
       ...talliesView(tallies),
+      regrades: regradesView(regrades),
     })),
   };
 }

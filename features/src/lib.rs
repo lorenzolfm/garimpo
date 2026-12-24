@@ -23,6 +23,7 @@ pub mod designs;
 pub mod forwarded;
 pub mod fuzz;
 pub mod github;
+pub mod inbox;
 pub mod insights;
 pub mod integrations;
 pub mod junit;

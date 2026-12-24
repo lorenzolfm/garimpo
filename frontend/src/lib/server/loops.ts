@@ -21,7 +21,6 @@ import {
   type ContextItemView,
   type ContextKindName,
   type InboxItemView,
-  type InboxTrayName,
   type LoopCadenceName,
   type LoopReadName,
   type LoopRunView,
@@ -41,7 +40,6 @@ import {
   ContextKind,
   DesignCheck,
   DesignGoal,
-  InboxTray,
   LoopCadence,
   LoopRead,
   LoopSpentBudget,
@@ -159,12 +157,6 @@ const RUN_STATES: Partial<Record<RunState, string>> = {
   [RunState.CANCELLED]: "cancelled",
   [RunState.HELD]: "held",
   [RunState.WAITING]: "waiting",
-};
-
-const TRAYS: Record<InboxTrayName, InboxTray> = {
-  "needs-you": InboxTray.NEEDS_YOU,
-  "in-flight": InboxTray.IN_FLIGHT,
-  done: InboxTray.DONE,
 };
 
 function valueOf<Value extends number, Name extends string>(
@@ -309,25 +301,6 @@ function itemView(raw: InboxItem): InboxItemView {
     loopPublicId: raw.loopPublicId,
     loopName: raw.loopName,
     projectSlug: raw.projectSlug,
-  };
-}
-
-export async function listInbox(token: string, tray: InboxTrayName) {
-  const client = loops();
-  const response = await unary(
-    client,
-    client.listInbox,
-    { tray: TRAYS[tray] },
-    { metadata: authMetadata(token) },
-  );
-  return {
-    items: response.items.map(itemView),
-    hasMore: response.hasMore,
-    counts: {
-      "needs-you": response.needsYou,
-      "in-flight": response.inFlight,
-      done: response.done,
-    } satisfies Record<InboxTrayName, number>,
   };
 }
 

@@ -845,7 +845,9 @@ fn audited_settings(raw: &crate::grpc::whole::public::LoopSettings) -> serde_jso
 
 #[tonic::async_trait]
 impl crate::grpc::whole::public::LoopsService for Loops {
-    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(3);
+    const LIST_INBOX_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const COUNT_ACT_NOW_TRANSACTIONS: database::Budget = database::Budget::of(5);
+    const SET_INBOX_GRADE_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_PROJECT_LOOPS_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_LOOP_TRANSACTIONS: database::Budget = database::Budget::of(3);
     const GET_SUGGESTION_TRANSACTIONS: database::Budget = database::Budget::of(3);
@@ -868,32 +870,56 @@ impl crate::grpc::whole::public::LoopsService for Loops {
         request: tonic::Request<crate::grpc::whole::public::ListInboxRequest>,
     ) -> Result<tonic::Response<crate::proto::ListInboxResponse>, tonic::Status> {
         self.authorize(request.metadata()).await?;
-        let tray = match request.into_inner().tray {
-            crate::proto::InboxTray::NeedsYou => features::loops::Tray::NeedsYou,
-            crate::proto::InboxTray::InFlight => features::loops::Tray::InFlight,
-            crate::proto::InboxTray::Done => features::loops::Tray::Done,
-            crate::proto::InboxTray::Unspecified => {
-                return Err(crate::grpc::analyses::invalid("tray", "must be given"));
-            },
-        };
-        let inbox = features::loops::inbox(&self.state.database, tray)
+        let query = crate::grpc::inbox::parse_query(request.into_inner())?;
+        let inbox = features::inbox::inbox(&self.state.database, &query)
             .await
             .map_err(|error| crate::grpc::database_status(&error))?;
-        let count = |tray: features::loops::Tray| {
-            inbox
-                .counts
-                .iter()
-                .filter(|(state, _)| tray.states().contains(state))
-                .map(|(_, count)| count)
-                .sum()
-        };
-        Ok(tonic::Response::new(crate::proto::ListInboxResponse {
-            items: inbox.suggestions.iter().map(proto_item).collect(),
-            has_more: inbox.has_more,
-            needs_you: count(features::loops::Tray::NeedsYou),
-            in_flight: count(features::loops::Tray::InFlight),
-            done: count(features::loops::Tray::Done),
+        Ok(tonic::Response::new(crate::grpc::inbox::proto_inbox(inbox)))
+    }
+
+    async fn count_act_now(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::CountActNowRequest>,
+    ) -> Result<tonic::Response<crate::proto::CountActNowResponse>, tonic::Status> {
+        self.authorize(request.metadata()).await?;
+        let found = features::inbox::count_act_now(&self.state.database)
+            .await
+            .map_err(|error| crate::grpc::database_status(&error))?;
+        Ok(tonic::Response::new(crate::proto::CountActNowResponse {
+            rows: found.rows,
+            is_partial: found.is_partial,
         }))
+    }
+
+    async fn set_inbox_grade(
+        &self,
+        request: tonic::Request<crate::grpc::whole::public::SetInboxGradeRequest>,
+    ) -> Result<tonic::Response<crate::proto::SetInboxGradeResponse>, tonic::Status> {
+        let (metadata, _, body) = request.into_parts();
+        let audit_body = serde_json::json!({
+            "kind": body.item.kind.as_str_name(),
+            "id": body.item.id,
+            "grade": body.grade.as_str_name(),
+        });
+        self.write(&metadata, "SetInboxGrade", &audit_body, || async {
+            let id = crate::grpc::inbox::parse_ref(&body.item)?;
+            let grade = crate::grpc::inbox::parse_grade(body.grade);
+            let outcome = features::inbox::set_grade(&self.state.database, id, grade)
+                .await
+                .map_err(|error| crate::grpc::database_status(&error))?;
+            match outcome {
+                features::inbox::SetGradeOutcome::Set { grade, reason } => {
+                    Ok(crate::proto::SetInboxGradeResponse {
+                        grade: crate::grpc::inbox::proto_grade(grade).into(),
+                        reason,
+                    })
+                },
+                features::inbox::SetGradeOutcome::NotFound => {
+                    Err(tonic::Status::not_found("this item is gone"))
+                },
+            }
+        })
+        .await
     }
 
     async fn get_project_loops(

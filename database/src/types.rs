@@ -7,6 +7,7 @@ pub mod design;
 mod domain_text;
 mod enums;
 mod ids;
+pub mod inbox;
 pub mod insights;
 mod integer;
 pub mod integrations;

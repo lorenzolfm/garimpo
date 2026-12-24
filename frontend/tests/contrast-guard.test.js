@@ -29,7 +29,8 @@ const LOW_CONTRAST_ZINC_PATTERN = new RegExp(
 
 const THEME_TOKEN_PATTERN = /^\s*(--color-[a-z0-9-]+)\s*:\s*([^;]+);/gm;
 const HEX_COLOR_PATTERN = /^#([0-9a-fA-F]{6})$/;
-const HIGH_CONTRAST_ZINC_VAR_PATTERN = /^var\(--color-zinc-(?:50|100|200|300|400)\)$/;
+const LIGHT_DARK_PATTERN = /^light-dark\(\s*(\S.*?),\s*((?:#|rgb\(|var\().*)\)$/s;
+const THEMES = /** @type {const} */ (["light", "dark"]);
 
 /**
  * @param {string} rootDir
@@ -141,6 +142,22 @@ function parseThemeColorTokens(css) {
 }
 
 /**
+ * @param {Map<string, string>} tokens
+ * @param {string} name
+ * @param {(typeof THEMES)[number]} theme
+ * @returns {string}
+ */
+function hexOf(tokens, name, theme) {
+  const value = tokens.get(name);
+  assert.ok(value !== undefined, `missing ${name} in app.css`);
+  const match = LIGHT_DARK_PATTERN.exec(value);
+  assert.ok(match !== null, `expected ${name} to be light-dark(…), got: ${value}`);
+  const color = theme === "light" ? match[1] : match[2];
+  assert.match(color, HEX_COLOR_PATTERN, `expected a hex ${theme} color for ${name}`);
+  return color;
+}
+
+/**
  * @param {string} hex
  * @returns {number}
  */
@@ -241,54 +258,29 @@ describe("contrast guard", () => {
     );
   });
 
-  it("defines semantic foreground tokens in app.css meeting WCAG AA on dark surfaces", async () => {
-    const css = await readFile(APP_CSS_PATH, "utf8");
-    const tokens = parseThemeColorTokens(css);
-
-    const surfaceNames = [
-      "--color-canvas",
-      "--color-surface",
-      "--color-surface-header",
-      "--color-surface-elevated",
-    ];
-    /** @type {Array<[string, string]>} */
-    const surfaces = surfaceNames.map((name) => {
-      const value = tokens.get(name);
-      assert.ok(value !== undefined, `missing surface token ${name} in app.css`);
-      assert.ok(HEX_COLOR_PATTERN.test(value), `expected hex surface token ${name}, got: ${value}`);
-      return [name, value];
-    });
-
-    for (const fgName of ["--color-fg-primary", "--color-fg-muted"]) {
-      const fgHex = tokens.get(fgName);
-      assert.ok(fgHex !== undefined, `missing foreground token ${fgName} in app.css`);
-      for (const [surfaceName, surfaceHex] of surfaces) {
-        const ratio = contrastRatio(fgHex, surfaceHex);
-        assert.ok(
-          ratio >= WCAG_AA_NORMAL_TEXT_RATIO_MIN,
-          `${fgName} (${fgHex}) on ${surfaceName} (${surfaceHex}) contrast ${ratio.toFixed(2)}:1 ` +
-            `is below WCAG AA (${WCAG_AA_NORMAL_TEXT_RATIO_MIN}:1)`,
-        );
-      }
-    }
-
-    const secondaryValue = tokens.get("--color-fg-secondary");
-    assert.ok(secondaryValue !== undefined, "missing --color-fg-secondary token in app.css");
-    if (HEX_COLOR_PATTERN.test(secondaryValue)) {
-      for (const [surfaceName, surfaceHex] of surfaces) {
-        const ratio = contrastRatio(secondaryValue, surfaceHex);
-        assert.ok(
-          ratio >= WCAG_AA_NORMAL_TEXT_RATIO_MIN,
-          `--color-fg-secondary (${secondaryValue}) on ${surfaceName} (${surfaceHex}) contrast ` +
-            `${ratio.toFixed(2)}:1 is below WCAG AA (${WCAG_AA_NORMAL_TEXT_RATIO_MIN}:1)`,
-        );
-      }
-    } else {
-      assert.ok(
-        HIGH_CONTRAST_ZINC_VAR_PATTERN.test(secondaryValue),
-        `expected --color-fg-secondary to be a hex color or high-contrast zinc var, got: ` +
-          `${secondaryValue}`,
-      );
+  it("gives every color token a light and a dark value", async () => {
+    const tokens = parseThemeColorTokens(await readFile(APP_CSS_PATH, "utf8"));
+    for (const [name, value] of tokens) {
+      assert.match(value, LIGHT_DARK_PATTERN, `${name} has one value for both themes: ${value}`);
     }
   });
+
+  for (const theme of THEMES) {
+    it(`meets WCAG AA for text on every surface in the ${theme} theme`, async () => {
+      const tokens = parseThemeColorTokens(await readFile(APP_CSS_PATH, "utf8"));
+      const surfaces = ["canvas", "surface", "surface-header", "surface-elevated"];
+      for (const text of ["fg-primary", "fg-secondary", "fg-muted"]) {
+        const textHex = hexOf(tokens, `--color-${text}`, theme);
+        for (const surface of surfaces) {
+          const surfaceHex = hexOf(tokens, `--color-${surface}`, theme);
+          const ratio = contrastRatio(textHex, surfaceHex);
+          assert.ok(
+            ratio >= WCAG_AA_NORMAL_TEXT_RATIO_MIN,
+            `${text} (${textHex}) on ${surface} (${surfaceHex}) is ${ratio.toFixed(2)}:1 in the ` +
+              `${theme} theme, below ${WCAG_AA_NORMAL_TEXT_RATIO_MIN}:1`,
+          );
+        }
+      }
+    });
+  }
 });

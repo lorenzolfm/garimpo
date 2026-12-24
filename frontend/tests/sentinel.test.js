@@ -613,13 +613,25 @@ describe("Sentinel learning", () => {
       until: { seconds: 1_700_000_000n, nanos: 0 },
       total: { ...tallies, precision: 0.25, minutesToAction: 90 },
       fixes: { gone: 4, reduced: 0, unchanged: 1, tooEarly: 0, unknown: 0 },
-      probes: [{ probe: "api-errors", project: "shop", kind: 1, tallies }],
+      regrades: { up: 6, down: 7 },
+      probes: [
+        {
+          probe: "api-errors",
+          project: "shop",
+          kind: 1,
+          tallies,
+          regrades: { up: 2, down: 1 },
+        },
+      ],
     };
     const html = await (await visit(path)).text();
     assert.match(html, /25%/);
     assert.match(html, />2 h</);
     assert.match(html, /api-errors/);
     assert.match(html, /metric[^<]*· shop/);
+    assert.match(html, /Grade raised by a person<\/dt>\s*<dd[^>]*>6</);
+    assert.match(html, /Grade lowered by a person<\/dt>\s*<dd[^>]*>7</);
+    assert.match(html, /2 up, 1 down/);
   });
 
   it("offers a suggested change with its evidence and applies nothing by itself", async () => {
