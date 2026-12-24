@@ -117,14 +117,19 @@ fn compare_items(
 }
 
 fn compare_rows(left: &Row, right: &Row) -> std::cmp::Ordering {
+    let is_done = |row: &Row| row.tray() == crate::inbox::item::Tray::Done;
     let (first, second) = (left.head(), right.head());
-    let by_time = || left.started_at.cmp(&right.started_at).then_with(|| first.id.cmp(&second.id));
-    if left.tray() == crate::inbox::item::Tray::Done
-        && right.tray() == crate::inbox::item::Tray::Done
-    {
-        return second.changed_at.cmp(&first.changed_at).then_with(by_time);
-    }
-    compare_rank(first, second).then_with(by_time)
+    let within = || {
+        if is_done(left) {
+            second.changed_at.cmp(&first.changed_at)
+        } else {
+            compare_rank(first, second)
+        }
+    };
+    (is_done(left).cmp(&is_done(right)))
+        .then_with(within)
+        .then_with(|| left.started_at.cmp(&right.started_at))
+        .then_with(|| first.id.cmp(&second.id))
 }
 
 #[derive(Debug)]
