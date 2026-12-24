@@ -5,6 +5,7 @@
   import Timestamp from "$lib/components/Timestamp.svelte";
   import { page } from "$app/state";
   import { AlertBanner, Button, StatusBadge } from "$lib/components/ui";
+  import { normalizeDefaultBranch } from "$lib/projects";
   import {
     isProjectTabActive,
     PROJECT_TABS,
@@ -20,19 +21,20 @@
   const routeId = $derived(page.route.id);
   const slug = $derived(data.project.slug);
   const unackedCount = $derived(data.unacknowledgedCrashCount);
+  const defaultBranch = $derived(normalizeDefaultBranch(data.project.defaultBranch));
+  const canDispatch = $derived(data.project.enabled && data.project.appVisible);
+  const dispatchProject = $derived<DispatchRunProject>({
+    id: data.project.id,
+    slug,
+    repository: data.project.repository,
+    defaultBranch,
+  });
 
   let tabRail = $state<HTMLDivElement | undefined>(undefined);
   let scrollFades = $state.raw(NO_SCROLL_FADES);
   let hasScrolledInitialTab = false;
   let dispatchModalOpen = $state(false);
   let dispatchSubmitting = $state(false);
-
-  const dispatchProject = $derived<DispatchRunProject>({
-    id: data.project.id,
-    slug: data.project.slug,
-    repository: data.project.repository,
-    defaultBranch: data.project.defaultBranch,
-  });
 
   $effect(() => {
     void slug;
@@ -153,8 +155,11 @@
           variant="primary"
           size="sm"
           class="min-h-9"
-          disabled={!data.project.enabled || dispatchSubmitting}
-          onclick={() => (dispatchModalOpen = true)}
+          disabled={dispatchSubmitting || !canDispatch}
+          aria-label={`Run now for ${slug}`}
+          onclick={() => {
+            dispatchModalOpen = true;
+          }}
         >
           Run now
         </Button>
@@ -259,12 +264,12 @@
 <DispatchRunModal
   open={dispatchModalOpen}
   project={dispatchProject}
-  initialBranch={data.project.defaultBranch}
+  initialBranch={defaultBranch}
   initialSha=""
   action={`/projects/${encodeURIComponent(slug)}?/run`}
   submitting={dispatchSubmitting}
   onSubmitStart={() => {
-    if (dispatchSubmitting) {
+    if (dispatchSubmitting || !canDispatch) {
       return false;
     }
     dispatchSubmitting = true;
@@ -273,5 +278,7 @@
   onSubmitEnd={() => {
     dispatchSubmitting = false;
   }}
-  onClose={() => (dispatchModalOpen = false)}
+  onClose={() => {
+    dispatchModalOpen = false;
+  }}
 />

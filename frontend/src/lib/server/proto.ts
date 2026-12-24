@@ -1,5 +1,5 @@
-import type { WorkerStatusName } from "$lib/machines";
-import { ProjectMode, WorkerStatus } from "$lib/proto/garimpo/v1/types";
+import type { WorkerBatchLaneView, WorkerStatusName } from "$lib/machines";
+import { ProjectMode, WorkerStatus, type Worker } from "$lib/proto/garimpo/v1/types";
 import { Timestamp } from "$lib/proto/google/protobuf/timestamp";
 import { InvalidResponseError } from "$lib/server/grpc";
 
@@ -56,6 +56,15 @@ export function workerStatusName(status: WorkerStatus): WorkerStatusName {
     default:
       return "unknown";
   }
+}
+
+export function workerBatchLaneView(
+  worker: Pick<Worker, "capabilities">,
+): WorkerBatchLaneView | null {
+  const lane = worker.capabilities?.batchLane;
+  return lane === undefined
+    ? null
+    : { maxCpuMillicores: lane.maxCpuMillicores, maxMemoryMib: lane.maxMemoryMib };
 }
 
 export function projectMode(mode: ProjectMode): ProjectModeName {

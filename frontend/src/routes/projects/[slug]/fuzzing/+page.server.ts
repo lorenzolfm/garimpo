@@ -2,6 +2,7 @@ import { isValidProjectSlug, isValidUuid, parseCrashFilterTab } from "$lib/fuzz"
 import { requireAuthenticatedSession } from "$lib/server/auth";
 import { grpcCode, grpcProblem } from "$lib/server/ci";
 import { acknowledgeCrashGroup, getCrashReport, getProjectFuzzingBySlug } from "$lib/server/fuzz";
+import { listProjectSchedulesByKind } from "$lib/server/schedule";
 import { status as GrpcStatus } from "@grpc/grpc-js";
 import { error, fail } from "@sveltejs/kit";
 import type { Actions, PageServerLoad } from "./$types";
@@ -11,10 +12,17 @@ export const load: PageServerLoad = async ({ locals, parent, url }) => {
   const { project } = await parent();
   const crashesTab = parseCrashFilterTab(url.searchParams.get("crashes"));
   try {
-    const fuzzing = await getProjectFuzzingBySlug(project.slug, session.token);
+    const [fuzzing, schedules] = await Promise.all([
+      getProjectFuzzingBySlug(project.slug, session.token),
+      listProjectSchedulesByKind(project.publicId, "fuzz").catch((caught) => {
+        console.error("ListSchedules failed on project fuzzing page:", caught);
+        return [];
+      }),
+    ]);
     return {
       pageTitle: `${project.slug} · Fuzzing`,
       fuzzing,
+      schedules,
       crashesTab,
     };
   } catch (caught) {

@@ -619,6 +619,126 @@ cargo check -p worker -pshared
     assert.doesNotMatch(collapsedContinuationBody, /aria-keyshortcuts="F2"/);
     assert.match(collapsedContinuationBody, /data-group-id="group-1"[^>]*aria-expanded="false"/);
   });
+
+  it("renders compact aligned timestamps, toolbar zone, and full UTC metadata", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+    const t0 = "2026-12-13T19:05:04.000Z";
+    const t1 = "2026-12-13T19:05:04.400Z";
+    const t2 = "2026-12-13T19:05:16.345Z";
+    const { body } = render(viewer, {
+      props: {
+        runId: "42",
+        job: { ...baseJob, startedAt: t0 },
+        log: {
+          segments: [
+            { stream: "stdout", text: "::group::Compile workspace\n", receivedAt: t0 },
+            { stream: "stdout", text: "compiling crate\n".repeat(999), receivedAt: t1 },
+            { stream: "stdout", text: "error: timed failure\n", receivedAt: t2 },
+            { stream: "system", text: "untimed notice\n" },
+            { stream: "stdout", text: "::endgroup::\n" },
+          ],
+          bytes: 16_000,
+        },
+        connection: "ended",
+        pinnedPage: 1,
+        showTimes: true,
+        onPinnedPageChange: () => {},
+      },
+    });
+
+    assert.match(body, /Hide times \(UTC\)/);
+    assert.match(body, /aria-pressed="true"/);
+    assert.doesNotMatch(body, /min-w-\[32ch\]/);
+    assert.match(body, /sm:grid-cols-\[17ch_var\(--log-line-col\)_minmax\(0,1fr\)\]/);
+    assert.match(body, />19:05:16 \+12\.3s<\/time>/);
+    assert.match(body, /title="2026-12-13 19:05:16\.345 UTC"/);
+    assert.match(body, /<time\b[^>]*aria-hidden="true"/);
+    assert.doesNotMatch(body, /<time\b[^>]*aria-label=/);
+    assert.match(body, /col-start-2 row-start-1/);
+    assert.match(body, /data-group-continuation="true"/);
+    assert.equal((body.match(/tabindex="0"/g) ?? []).length, 2);
+  });
+
+  it("sets min-h-9 on group headers and disables satisfied bulk group controls", async () => {
+    assert.ok(vite);
+    const viewer = (await vite.ssrLoadModule("/src/lib/components/JobLogViewer.svelte")).default;
+
+    /**
+     * @param {string} html
+     * @param {string} label
+     */
+    const isButtonDisabled = (html, label) => {
+      const match = html.match(new RegExp(`<button\\b[^>]*aria-label="${label}"[^>]*>`));
+      assert.ok(match, `expected button with aria-label="${label}"`);
+      return /\sdisabled(?:=""|\s|>)/.test(match[0]);
+    };
+
+    const allCollapsedText = [
+      "::group::Alpha",
+      "line a",
+      "::endgroup::",
+      "::group::Beta",
+      "line b",
+      "::endgroup::",
+    ].join("\n");
+    const collapsedBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: `${allCollapsedText}\n` }],
+          bytes: allCollapsedText.length + 1,
+        },
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.match(collapsedBody, /data-group-header="true"[^>]*class="[^"]*\bmin-h-9\b/);
+    assert.equal(
+      isButtonDisabled(collapsedBody, "Collapse all log groups in build-and-test"),
+      true,
+    );
+    assert.equal(isButtonDisabled(collapsedBody, "Expand all log groups in build-and-test"), false);
+
+    const allExpandedText = "+++ Alpha\nline a\n+++ Beta\nline b\n";
+    const expandedBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: allExpandedText }],
+          bytes: allExpandedText.length,
+        },
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal(isButtonDisabled(expandedBody, "Expand all log groups in build-and-test"), true);
+    assert.equal(
+      isButtonDisabled(expandedBody, "Collapse all log groups in build-and-test"),
+      false,
+    );
+
+    const mixedText = "::group::Alpha\nline a\n::endgroup::\n+++ Beta\nline b\n";
+    const mixedBody = render(viewer, {
+      props: {
+        runId: "42",
+        job: baseJob,
+        log: {
+          segments: [{ stream: "stdout", text: mixedText }],
+          bytes: mixedText.length,
+        },
+        connection: "ended",
+        pinnedPage: null,
+        onPinnedPageChange: () => {},
+      },
+    }).body;
+    assert.equal(isButtonDisabled(mixedBody, "Expand all log groups in build-and-test"), false);
+    assert.equal(isButtonDisabled(mixedBody, "Collapse all log groups in build-and-test"), false);
+  });
 });
 
 describe("log keyboard navigation", () => {
@@ -708,7 +828,6 @@ describe("log keyboard navigation", () => {
     const t1 = "2026-12-13T19:05:06.000Z";
     const t2 = "2026-12-13T19:05:07.500Z";
     const stripComments = (/** @type {string} */ html) => html.replace(/<!--[\s\S]*?-->/g, "");
-    const spacer = /<span aria-hidden="true" class="mr-3 inline-block min-w-\[32ch\]"><\/span>/;
 
     const mixed = stripComments(
       render(viewer, {
@@ -729,12 +848,12 @@ describe("log keyboard navigation", () => {
         },
       }).body,
     );
-    assert.match(mixed, /Hide times/);
+    assert.match(mixed, /Hide times \(UTC\)/);
     assert.match(mixed, /aria-pressed="true"/);
-    assert.match(mixed, /19:05:06\.000 UTC \+2\.000s/);
+    assert.match(mixed, />19:05:06 \+2\.0s<\/time>/);
     assert.match(mixed, /aria-label="Line 1 of build-and-test, 19:05:06\.000 UTC \+2\.000s"/);
     assert.match(mixed, /aria-label="Line 2 of build-and-test"/);
-    assert.match(mixed, new RegExp(`${spacer.source}2</a>`));
+    assert.match(mixed, /<a\b[^>]*\bsm:col-start-2 sm:row-start-1\b[^>]*>2<\/a>/);
 
     const continuedText = `::group::Compile workspace\n${"compiling crate\n".repeat(999)}`;
     const continued = stripComments(
@@ -761,8 +880,8 @@ describe("log keyboard navigation", () => {
       }).body,
     );
     assert.match(continued, /data-group-continuation="true"/);
-    assert.match(continued, new RegExp(`${spacer.source}…</span>`));
-    assert.match(continued, /19:05:07\.500 UTC \+3\.500s/);
+    assert.match(continued, /<span\b[^>]*\bsm:col-start-2 sm:row-start-1\b[^>]*>…<\/span>/);
+    assert.match(continued, />19:05:07 \+3\.5s<\/time>/);
 
     const untimed = render(viewer, {
       props: {
@@ -779,7 +898,7 @@ describe("log keyboard navigation", () => {
       },
     }).body;
     assert.doesNotMatch(untimed, /Show times|Hide times/);
-    assert.doesNotMatch(untimed, /min-w-\[32ch\]/);
+    assert.doesNotMatch(untimed, /sm:grid-cols-\[17ch_var\(--log-line-col\)_minmax\(0,1fr\)\]/);
     assert.doesNotMatch(untimed, /<time\b/);
   });
 });

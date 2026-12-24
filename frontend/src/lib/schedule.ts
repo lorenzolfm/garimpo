@@ -2,7 +2,12 @@ import type { StatusTone } from "$lib/components/ui";
 import { formatDuration as formatSecondsDuration } from "$lib/format";
 import { assertInvariant, assertNever } from "$lib/invariant";
 import { workerArchLabel } from "$lib/labels";
-import { workerStatusTone, type WorkerStatusName } from "$lib/machines";
+import {
+  formatExactCores,
+  workerStatusTone,
+  type WorkerBatchLaneView,
+  type WorkerStatusName,
+} from "$lib/machines";
 import { isNullableTrimmedUuid as isValidUuid } from "$lib/uuid";
 
 export { isValidUuid };
@@ -126,6 +131,7 @@ export interface WorkerOption {
   arch: string;
   fuzzCapable: boolean;
   paused: boolean;
+  batchLane: WorkerBatchLaneView | null;
 }
 
 export interface MutationShardView {
@@ -1751,6 +1757,12 @@ export function formatWorkerOptionLabel(choice: MachineChoice): string {
       if (worker.paused) {
         parts.push("paused");
       }
+      if (worker.batchLane) {
+        parts.push(
+          `batch ${formatExactCores(worker.batchLane.maxCpuMillicores)}c / ` +
+            `${worker.batchLane.maxMemoryMib} MiB`,
+        );
+      }
       return parts.join(" · ");
     }
     default:
@@ -1773,8 +1785,55 @@ export function workerMetadataBadges(worker: WorkerOption | null): WorkerBadgeCh
   if (worker.paused) {
     chips.push({ tone: "warning", label: "paused" });
   }
+  if (worker.batchLane) {
+    chips.push({
+      tone: "neutral",
+      label:
+        `batch ${formatExactCores(worker.batchLane.maxCpuMillicores)}c · ` +
+        `${worker.batchLane.maxMemoryMib} MiB`,
+    });
+  }
   assertInvariant(chips.length >= 3, "paired worker badges must include status, arch, and fuzz");
   return chips;
+}
+
+export type BatchLaneCheckResult =
+  { ok: true } | { ok: false; exceedingTargetIds: ReadonlySet<string>; message: string };
+
+export function formatCpuMemory(cpuMillicores: number, memoryMib: number): string {
+  return `${formatExactCores(cpuMillicores)} CPU · ${memoryMib} MiB`;
+}
+
+export function checkTargetsFitBatchLane(
+  worker: WorkerOption | null,
+  targets: readonly TargetView[],
+): BatchLaneCheckResult {
+  const lane = worker?.batchLane ?? null;
+  if (!worker || !lane) {
+    return { ok: true };
+  }
+
+  const exceeding = targets.filter(
+    (target) =>
+      target.enabled &&
+      (target.cpuMillicores > lane.maxCpuMillicores || target.memoryMib > lane.maxMemoryMib),
+  );
+  if (exceeding.length === 0) {
+    return { ok: true };
+  }
+
+  const laneLimit = formatCpuMemory(lane.maxCpuMillicores, lane.maxMemoryMib);
+  const noun = exceeding.length === 1 ? "target" : "targets";
+  const requests = exceeding
+    .map((target) => `${target.name} (${formatCpuMemory(target.cpuMillicores, target.memoryMib)})`)
+    .join(", ");
+  return {
+    ok: false,
+    exceedingTargetIds: new Set(exceeding.map((target) => target.publicId)),
+    message:
+      `${worker.name.trim()} batch lane (${laneLimit}) cannot run ` +
+      `${exceeding.length} enabled ${noun}: ${requests}.`,
+  };
 }
 
 export function workerBookingWarning(
