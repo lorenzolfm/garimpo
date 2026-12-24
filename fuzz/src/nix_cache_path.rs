@@ -5,6 +5,26 @@ const RAW_SIGS_COLLECT_MAX: usize = database::types::nix_cache::NIX_SIGNATURES_C
 const _: () = assert!(NARINFO_LINES_MAX > 0);
 const _: () = assert!(RAW_SIGS_COLLECT_MAX > database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX);
 
+struct SigningFixture {
+    cache_name: database::types::nix_cache::NixCacheName,
+    signing_key: ed25519_dalek::SigningKey,
+    pub_text: String,
+}
+
+fn signing_fixture() -> &'static SigningFixture {
+    static FIXTURE: std::sync::OnceLock<SigningFixture> = std::sync::OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let cache_name = database::types::nix_cache::NixCacheName::parse("garimpo")
+            .unwrap_or_else(|error| unreachable!("garimpo is a valid cache name: {error}"));
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&SIGNING_SEED);
+        let public_key = database::types::nix_cache::Ed25519PublicKey::from_bytes(
+            signing_key.verifying_key().to_bytes(),
+        );
+        let pub_text = features::nix_cache::format_public_key(&cache_name, &public_key);
+        SigningFixture { cache_name, signing_key, pub_text }
+    })
+}
+
 #[derive(Debug, arbitrary::Arbitrary)]
 enum Input<'text> {
     HttpPath(&'text str),
@@ -116,7 +136,11 @@ fn check_narinfo(text: &str) {
                 }
             },
             "References" => {
-                let items: Vec<String> = value.split_whitespace().map(str::to_owned).collect();
+                let items: Vec<String> = value
+                    .split_whitespace()
+                    .take(database::types::nix_cache::NIX_REFERENCES_COUNT_MAX + 1)
+                    .map(str::to_owned)
+                    .collect();
                 if let Ok(parsed) = database::types::nix_cache::NixReferences::parse_and_sort(items)
                 {
                     assert!(
@@ -148,45 +172,50 @@ fn check_narinfo(text: &str) {
         }
     }
 
-    let parsed_sigs = database::types::nix_cache::NixSignatures::parse(raw_sigs.clone());
-    if raw_sigs.len() > database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX {
-        assert!(parsed_sigs.is_err());
-    } else if let Ok(sigs) = parsed_sigs {
-        assert!(sigs.as_slice().len() <= database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX);
-        assert!(sigs.as_slice().len() <= raw_sigs.len());
-    }
-
     if let (Some(store_path), Some(nar_sha256), Some(nar_size)) = (store_path, nar_sha256, nar_size)
     {
+        let fixture = signing_fixture();
         let fingerprint = features::nix_cache::narinfo_fingerprint(
             &store_path,
             &nar_sha256,
             nar_size,
             &references,
         );
-        let cache_name = database::types::nix_cache::NixCacheName::parse("garimpo")
-            .unwrap_or_else(|error| unreachable!("garimpo is a valid cache name: {error}"));
-        let signing_key = ed25519_dalek::SigningKey::from_bytes(&SIGNING_SEED);
-        let public_key = database::types::nix_cache::Ed25519PublicKey::from_bytes(
-            signing_key.verifying_key().to_bytes(),
+        let sig_text = features::nix_cache::sign_fingerprint(
+            &fixture.cache_name,
+            &fixture.signing_key,
+            &fingerprint,
         );
-        let pub_text = features::nix_cache::format_public_key(&cache_name, &public_key);
-        let sig_text =
-            features::nix_cache::sign_fingerprint(&cache_name, &signing_key, &fingerprint);
         assert_eq!(
-            features::nix_cache::verify_nix_signature(&pub_text, &fingerprint, &sig_text),
+            features::nix_cache::verify_nix_signature(&fixture.pub_text, &fingerprint, &sig_text),
             Ok(())
         );
         let tampered_fingerprint = format!("{fingerprint}x");
         assert!(
-            features::nix_cache::verify_nix_signature(&pub_text, &tampered_fingerprint, &sig_text)
-                .is_err()
+            features::nix_cache::verify_nix_signature(
+                &fixture.pub_text,
+                &tampered_fingerprint,
+                &sig_text,
+            )
+            .is_err()
         );
         for untrusted_sig in &raw_sigs {
-            let outcome =
-                features::nix_cache::verify_nix_signature(&pub_text, &fingerprint, untrusted_sig);
+            let outcome = features::nix_cache::verify_nix_signature(
+                &fixture.pub_text,
+                &fingerprint,
+                untrusted_sig,
+            );
             std::hint::black_box(&outcome);
         }
+    }
+
+    let raw_sigs_len = raw_sigs.len();
+    let parsed_sigs = database::types::nix_cache::NixSignatures::parse(raw_sigs);
+    if raw_sigs_len > database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX {
+        assert!(parsed_sigs.is_err());
+    } else if let Ok(sigs) = parsed_sigs {
+        assert!(sigs.as_slice().len() <= database::types::nix_cache::NIX_SIGNATURES_COUNT_MAX);
+        assert!(sigs.as_slice().len() <= raw_sigs_len);
     }
 }
 
@@ -259,11 +288,51 @@ fn check_path_info_json(data: &[u8]) {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RawRoute<'data> {
+    PathInfoJson,
+    HttpPath(&'data str),
+    Narinfo(&'data str),
+    Arbitrary,
+}
+
+fn route_raw(data: &[u8]) -> RawRoute<'_> {
+    let trimmed = data.trim_ascii_start();
+    if matches!(trimmed.first(), Some(b'{' | b'[')) {
+        return RawRoute::PathInfoJson;
+    }
+    let Ok(text) = std::str::from_utf8(data) else {
+        return RawRoute::Arbitrary;
+    };
+    if text.starts_with("/cache/") {
+        return RawRoute::HttpPath(text);
+    }
+    if text
+        .as_bytes()
+        .first()
+        .is_some_and(|byte| byte.is_ascii_alphabetic() || byte.is_ascii_whitespace())
+        && text.contains(':')
+    {
+        return RawRoute::Narinfo(text);
+    }
+    RawRoute::Arbitrary
+}
+
 pub fn run(data: &[u8]) {
-    check_path_info_json(data);
-    if let Ok(text) = std::str::from_utf8(data) {
-        check_http_path(text);
-        check_narinfo(text);
+    match route_raw(data) {
+        RawRoute::PathInfoJson => {
+            check_path_info_json(data);
+            return;
+        },
+        RawRoute::HttpPath(path) => {
+            check_http_path(path);
+            return;
+        },
+        RawRoute::Narinfo(text) => {
+            check_narinfo(text);
+            return;
+        },
+        RawRoute::Arbitrary => {},
     }
     let Ok(input) = <Input<'_> as arbitrary::Arbitrary>::arbitrary_take_rest(
         arbitrary::Unstructured::new(data),
@@ -276,5 +345,30 @@ pub fn run(data: &[u8]) {
         Input::Hashes { raw, public_key, fingerprint, signature } => {
             check_hashes(raw, public_key, fingerprint, signature);
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn routes_raw_inputs_to_a_single_parser_and_falls_back_to_arbitrary() {
+        assert_eq!(super::route_raw(b"  [{\"path\":\"x\"}]"), super::RawRoute::PathInfoJson);
+        assert_eq!(super::route_raw(b"{\"k\":{}}"), super::RawRoute::PathInfoJson);
+        assert_eq!(
+            super::route_raw(b"/cache/main/nix-cache-info"),
+            super::RawRoute::HttpPath("/cache/main/nix-cache-info")
+        );
+        assert_eq!(
+            super::route_raw(b"StorePath: /nix/store/abc"),
+            super::RawRoute::Narinfo("StorePath: /nix/store/abc")
+        );
+        assert_eq!(super::route_raw(&[0xff, 0xfe, 0x02]), super::RawRoute::Arbitrary);
+        assert_eq!(super::route_raw(b"\x02garimpo:key"), super::RawRoute::Arbitrary);
+
+        super::run(b"[]");
+        super::run(b"/cache/main/nix-cache-info");
+        super::run(b"StorePath: /nix/store/2al3w435kf5zd3b46yspkwg0vbkabcyb-public.key\n");
+        super::run(b"\x02garimpo:key\x00\x00\x00\x00");
+        super::run(&[0xff, 0xfe, 0x02, 0x61, 0x62]);
     }
 }
