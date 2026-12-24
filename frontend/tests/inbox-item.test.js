@@ -23,6 +23,8 @@ let origin;
 let lib;
 /** @type {typeof import("../src/lib/proto/garimpo/v1/loops")} */
 let proto;
+/** @type {typeof import("../src/lib/proto/garimpo/v1/analyses")} */
+let analyses;
 /** @type {{ method: string; request: any }[]} */
 let calls;
 /** @type {import("../src/lib/proto/garimpo/v1/loops").GetInboxItemResponse} */
@@ -89,6 +91,9 @@ before(async () => {
   proto = /** @type {typeof proto} */ (
     await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/loops.ts")
   );
+  analyses = /** @type {typeof analyses} */ (
+    await vite.ssrLoadModule("/src/lib/proto/garimpo/v1/analyses.ts")
+  );
   lib = /** @type {typeof lib} */ (await vite.ssrLoadModule("/src/lib/inbox-item.ts"));
   register(AdminService, (method, request) => {
     if (method === "VerifyStepUp") {
@@ -131,7 +136,7 @@ after(async () => {
 
 /** @param {number} option */
 function solution(option) {
-  const { SuggestionLevel: Level } = proto;
+  const { SuggestionLevel: Level } = analyses;
   return proto.InboxSolution.create({
     option,
     title: `Way ${option}`,

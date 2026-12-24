@@ -30,7 +30,6 @@ import {
   type LoopTemplateView,
   type LoopView,
   type SuggestionDetailView,
-  type SuggestionLevelName,
   type SuggestionOutcomeName,
   type SuggestionStateName,
   type SuggestionView,
@@ -45,7 +44,6 @@ import {
   LoopSpentBudget,
   LoopTemplateArea,
   LoopTemplatePages,
-  SuggestionLevel,
   SuggestionOutcome,
   SuggestionState,
   type Design,
@@ -60,7 +58,18 @@ import {
   type Suggestion,
 } from "$lib/proto/garimpo/v1/loops";
 import { RunState } from "$lib/proto/garimpo/v1/types";
-import { FAILURES, REJECTIONS, STATES, TRIGGERS, iso, named } from "$lib/server/analyses";
+import {
+  FAILURES,
+  LEVELS,
+  REJECTIONS,
+  STATES,
+  TRIGGERS,
+  iso,
+  named,
+  optionViews,
+  pointViews,
+  webUrl,
+} from "$lib/server/analyses";
 import { readFormString } from "$lib/server/auth";
 import {
   InvalidResponseError,
@@ -133,12 +142,6 @@ const SUGGESTION_STATES: Partial<Record<SuggestionState, SuggestionStateName>> =
   [SuggestionState.CLOSED]: "closed",
   [SuggestionState.REFLECTED]: "reflected",
   [SuggestionState.DISMISSED]: "dismissed",
-};
-
-const LEVELS: Partial<Record<SuggestionLevel, SuggestionLevelName>> = {
-  [SuggestionLevel.LOW]: "low",
-  [SuggestionLevel.MEDIUM]: "medium",
-  [SuggestionLevel.HIGH]: "high",
 };
 
 const OUTCOMES: Partial<Record<SuggestionOutcome, SuggestionOutcomeName>> = {
@@ -255,16 +258,6 @@ export function loopView(raw: Loop): LoopView {
     lastRun: raw.lastRun ? runView(raw.lastRun) : null,
     newSuggestions: raw.newSuggestions,
   };
-}
-
-function webUrl(raw: string | undefined): string | null {
-  if (raw === undefined) {
-    return null;
-  }
-  if (!/^https?:\/\//.test(raw)) {
-    throw new InvalidResponseError("An address in the response isn't http(s)");
-  }
-  return raw;
 }
 
 function knownUrl(raw: string): string {
@@ -428,16 +421,7 @@ export async function getSuggestion(
   }
   return {
     item: itemView(present(response.item, "suggestion")),
-    options: response.options.map((option) => ({
-      title: option.title,
-      summary: option.summary,
-      impact: option.impact,
-      scope: option.scope,
-      risk: option.risk,
-      riskLevel: named(LEVELS, option.riskLevel, "SuggestionLevel"),
-      issueTitle: option.issueTitle,
-      issueBody: option.issueBody,
-    })),
+    options: optionViews(response.options),
     recommended: response.recommendedOption,
     chosen: response.chosenOption ?? null,
     signals: response.signals.map((signal) => ({
@@ -449,10 +433,7 @@ export async function getSuggestion(
       observedValue: signal.observedValue,
       windowStart: iso(signal.windowStart),
       windowEnd: iso(signal.windowEnd),
-      points: signal.points.map((point) => ({
-        at: new Date(Number(point.unixSeconds) * 1_000).toISOString(),
-        value: point.value,
-      })),
+      points: pointViews(signal.points),
     })),
     pages: response.pages.map((page) => ({
       url: knownUrl(page.url),
