@@ -31,7 +31,7 @@ const TAILWIND_PALETTE_CLASS_PATTERN = new RegExp(
 
 const RAW_HTML_CONTROL_PATTERN = /<(button|input|select|textarea)(?=[\s/>]|$)/g;
 const COPY_BUTTON_TAG_PATTERN = /<CopyButton\b([\s\S]*?)\/>/g;
-const SELECT_INPUT_TAG_PATTERN = /<SelectInput\b(?:=>|[^>])*>/g;
+const SELECT_INPUT_TAG_PATTERN = /<SelectInput\b(?:=>|\S >=?\s|[^>])*>/g;
 const SELECT_INPUT_FORBIDDEN_CLASS_PATTERN = /[\s"'`:!]((?:font|p[xrlse]?)-[\w.[\]-]+)/g;
 const COPY_BUTTON_FORBIDDEN_CLASS_PATTERN = /(?:^|[\s:!])((?:min-h|border|px|py|bg)-[\w./[\]-]+)/g;
 
@@ -422,11 +422,13 @@ describe("design system token and primitive guard", () => {
       '  class="sm:px-4 pr-2"',
       ">",
       '<TextInput class="font-mono px-3" />',
+      '<SelectInput disabled={count > 0} class="font-mono">',
     ].join("\n");
     assert.deepEqual(findSelectInputClassOverrides("sample.svelte", sample), [
       "sample.svelte:2: font-mono",
       "sample.svelte:3: px-4",
       "sample.svelte:3: pr-2",
+      "sample.svelte:7: font-mono",
     ]);
 
     /** @type {string[]} */

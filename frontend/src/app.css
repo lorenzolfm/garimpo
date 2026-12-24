@@ -118,7 +118,8 @@
 /*
  * A chevron in place of the browser's arrow on a native <select>. The browser ignores the padding
  * when it places its own. The value is the space before the text and after the chevron, whose two
- * halves overlap by a pixel at the tip.
+ * halves overlap by a pixel at the tip. Forced colors remove the gradients, so the browser's arrow
+ * comes back there.
  */
 @utility select-chevron-* {
   --chevron-inset: --spacing(--value(number));
@@ -135,6 +136,10 @@
     right var(--chevron-inset) center;
   background-size: var(--chevron-half) var(--chevron-half);
   background-repeat: no-repeat;
+
+  @media (forced-colors: active) {
+    appearance: auto;
+  }
 }
 
 @utility no-scrollbar {
